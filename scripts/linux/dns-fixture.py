@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Synthetic DNS peer/probes for the VPN harnesses' isolated namespaces."""
+import argparse
+import asyncio
+import ipaddress
+import os
+from pathlib import Path
+import socket
+import struct
+from dns_counters import Counts
+
+NAME = "probe.mastervpn.test"
+ADDRESSES = {1: "10.200.0.2", 28: "fdc0:200::2"}
+ENDPOINT_NAME = "endpoint.mastervpn.test"
+ENDPOINT_ADDRESSES = {1: "192.0.2.2", 28: "2001:db8:0::2"}
+RECORDS = {NAME: ADDRESSES, ENDPOINT_NAME: ENDPOINT_ADDRESSES}
+PORTS = (53, 853, 5353, 5355)
+
+
+def question(kind, name=NAME):
+    labels = b"".join(bytes([len(label)]) + label.encode() for label in name.split("."))
+    return labels + b"\0" + struct.pack("!HH", kind, 1)
+
+
+def response(data, counts=None):
+    if len(data) < 17 or len(data) > 4096:
+        return None
+    ident, flags, count, _, _, _ = struct.unpack("!6H", data[:12])
+    if flags & 0x8000 or count != 1:
+        return None
+    cursor, labels = 12, []
+    while cursor < len(data):
+        size = data[cursor]
+        cursor += 1
+        if size == 0:
+            break
+        if size > 63 or cursor + size > len(data):
+            return None
+        labels.append(data[cursor:cursor + size])
+        cursor += size
+    if cursor + 4 > len(data):
+        return None
+    kind, cls = struct.unpack("!HH", data[cursor:cursor + 4])
+    query = data[12:cursor + 4]
+    name = b".".join(labels).decode("ascii", errors="replace").lower()
+    if counts is not None:
+        counts.record("probe" if name == NAME else "endpoint" if name == ENDPOINT_NAME else "other")
+    addresses = RECORDS.get(name)
+    answer = b""
+    if addresses and cls == 1 and kind in addresses:
+        address = ipaddress.ip_address(addresses[kind]).packed
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 0, len(address)) + address
+    return struct.pack("!6H", ident, 0x8400 | (flags & 0x0100) | (0 if addresses else 3), 1, bool(answer), 0, 0) + query + answer
+
+
+class Datagram(asyncio.DatagramProtocol):
+    def __init__(self, counts=None):
+        self.counts = counts
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, address):
+        result = response(data, self.counts)
+        if result is not None:
+            self.transport.sendto(result, address)
+
+
+async def stream(reader, writer, counts=None):
+    try:
+        size = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), 2))[0]
+        if size > 4096:
+            return
+        result = response(await asyncio.wait_for(reader.readexactly(size), 2), counts)
+        if result is not None:
+            writer.write(struct.pack("!H", len(result)) + result)
+            await asyncio.wait_for(writer.drain(), 2)
+    except (OSError, TimeoutError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        writer.close()
+
+
+async def serve(ready, counts_path=None):
+    counts = Counts(counts_path) if counts_path else None
+    loop = asyncio.get_running_loop()
+    servers, transports = [], []
+    for family, host in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
+        for port in PORTS:
+            for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]:
+                sock = socket.socket(family, kind)
+                if family == socket.AF_INET6:
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                sock.bind((host, port))
+                sock.setblocking(False)
+                if kind == socket.SOCK_STREAM:
+                    sock.listen(16)
+                    servers.append(await asyncio.start_server(lambda reader, writer: stream(reader, writer, counts), sock=sock))
+                else:
+                    transport, _ = await loop.create_datagram_endpoint(lambda: Datagram(counts), sock=sock)
+                    transports.append(transport)
+    Path(ready).write_text("ready\n")
+    await asyncio.Event().wait()
+
+
+def probe(args):
+    destination = ipaddress.ip_address(args.server)
+    family = socket.AF_INET if destination.version == 4 else socket.AF_INET6
+    kind = 1 if args.record == "A" else 28
+    request = os.urandom(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + question(kind)
+    with socket.socket(family, socket.SOCK_STREAM if args.tcp else socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        try:
+            sock.connect((str(destination), args.port))
+            if args.tcp:
+                sock.sendall(struct.pack("!H", len(request)) + request)
+                reader = sock.makefile("rb")
+                size = struct.unpack("!H", reader.read(2))[0]
+                result = reader.read(size)
+            else:
+                sock.send(request)
+                result = sock.recv(4096)
+        except TimeoutError:
+            assert args.blocked, "DNS query timed out unexpectedly"
+            return
+    assert not args.blocked, "Off-tunnel DNS escaped the traffic guard"
+    validate_reply(result, request, kind)
+
+
+def validate_reply(result, request, kind, addresses=ADDRESSES):
+    assert 12 <= len(result) <= 4096 and result[:2] == request[:2]
+    _, flags, questions, answers, _, _ = struct.unpack("!6H", result[:12])
+    assert flags & 0x8000 and not flags & 0x020F and questions == 1 and 1 <= answers <= 16
+    assert result[12:len(request)] == request[12:]
+    cursor, found = len(request), []
+    for _ in range(answers):
+        while True:
+            size = result[cursor]
+            cursor += 1
+            if size & 0xC0 == 0xC0:
+                cursor += 1
+                break
+            assert size <= 63
+            if size == 0:
+                break
+            cursor += size
+        rrtype, cls, _, size = struct.unpack("!HHIH", result[cursor:cursor + 10])
+        cursor += 10
+        data = result[cursor:cursor + size]
+        cursor += size
+        assert len(data) == size
+        if rrtype == kind and cls == 1:
+            found.append(ipaddress.ip_address(data))
+    assert ipaddress.ip_address(addresses[kind]) in found, "Unexpected synthetic DNS response"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    server = sub.add_parser("serve")
+    server.add_argument("ready")
+    server.add_argument("--counts")
+    query = sub.add_parser("query")
+    query.add_argument("server")
+    query.add_argument("--record", choices=["A", "AAAA"], default="A")
+    query.add_argument("--port", type=int, choices=PORTS, default=53)
+    query.add_argument("--tcp", action="store_true")
+    query.add_argument("--blocked", action="store_true")
+    sub.add_parser("self-test")
+    args = parser.parse_args()
+    if args.command == "serve":
+        asyncio.run(serve(args.ready, args.counts))
+    elif args.command == "query":
+        probe(args)
+    else:
+        for name, addresses in RECORDS.items():
+            for kind in addresses:
+                request = struct.pack("!6H", 42, 0x0100, 1, 0, 0, 0) + question(kind, name)
+                answer = response(request)
+                validate_reply(answer, request, kind, addresses)
+                assert answer[:2] == request[:2] and answer.endswith(ipaddress.ip_address(addresses[kind]).packed)
+                assert response(answer) is None
+        for invalid in [b"", b"\0" * 12, b"\0" * 4097]:
+            assert response(invalid) is None
+        print("DNS fixture encoding checks passed; no sockets opened.")
+
+
+if __name__ == "__main__":
+    main()

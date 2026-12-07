@@ -1,0 +1,152 @@
+use super::*;
+use crate::model::{OpenVpnRemoteSettings, OpenVpnSettings};
+
+impl OpenVpnProfile {
+    pub fn settings(&self) -> OpenVpnSettings {
+        OpenVpnSettings {
+            remotes: self
+                .remotes
+                .iter()
+                .map(|remote| OpenVpnRemoteSettings {
+                    endpoint: remote.endpoint().to_string(),
+                    transport: remote.transport().into(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Only remote selection is editable. Preserve native authentication material
+    /// and reparse the result through the same allowlist used for imports.
+    pub fn with_settings(&self, settings: &OpenVpnSettings) -> Result<Self, ImportError> {
+        let invalid = || {
+            invalid(
+                1,
+                "Use one to eight valid server endpoints with ports and a supported UDP/TCP transport.",
+            )
+        };
+        if !(1..=8).contains(&settings.remotes.len()) {
+            return Err(invalid());
+        }
+        let mut source = Zeroizing::new(String::with_capacity(MAX_PROFILE_BYTES));
+        for remote in &settings.remotes {
+            if remote.endpoint.len() > 300 || remote.transport.len() > 20 {
+                return Err(invalid());
+            }
+            let endpoint = parse_endpoint(remote.endpoint.trim()).map_err(|_| invalid())?;
+            let transport = protocol(&remote.transport).ok_or_else(invalid)?;
+            writeln!(
+                &mut *source,
+                "remote {} {} {transport}",
+                endpoint.host(),
+                endpoint.port()
+            )
+            .unwrap();
+        }
+        let mut material = false;
+        for line in self.source.lines() {
+            material |= line.starts_with('<');
+            if material || !line.starts_with("remote ") {
+                writeln!(&mut *source, "{line}").unwrap();
+            }
+        }
+        Self::parse(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const FIXTURE: &str = include_str!("../../../../experiments/openvpn/fixture.ovpn");
+
+    #[test]
+    fn remote_edits_preserve_material_and_security_options_with_canonical_round_trip() {
+        let original = OpenVpnProfile::parse(
+            format!("{FIXTURE}static-challenge \"Token <remote>\" 0\n").into(),
+        )
+        .unwrap();
+        let settings = OpenVpnSettings {
+            remotes: vec![
+                OpenVpnRemoteSettings {
+                    endpoint: "[2001:db8::2]:443".into(),
+                    transport: "tcp6-client".into(),
+                },
+                OpenVpnRemoteSettings {
+                    endpoint: "VPN.Example.com:1194".into(),
+                    transport: "udp".into(),
+                },
+            ],
+        };
+        let edited = original.with_settings(&settings).unwrap();
+        assert_eq!(
+            edited.remotes()[0]
+                .numeric_target()
+                .unwrap()
+                .address()
+                .to_string(),
+            "[2001:db8::2]:443"
+        );
+        assert_eq!(
+            edited.settings().remotes[1].endpoint,
+            "vpn.example.com:1194"
+        );
+        assert_eq!(
+            edited.source().split_once("\n<ca>").unwrap().1,
+            original.source().split_once("\n<ca>").unwrap().1
+        );
+        for option in original
+            .source()
+            .lines()
+            .take_while(|line| !line.starts_with('<'))
+            .filter(|line| !line.starts_with("remote "))
+        {
+            assert!(edited.source().lines().any(|line| line == option));
+        }
+        assert!(edited.requires_password() && edited.has_static_challenge());
+        assert_eq!(
+            OpenVpnProfile::parse(edited.source().clone())
+                .unwrap()
+                .settings(),
+            edited.settings()
+        );
+        let public = serde_json::to_string(&edited.settings()).unwrap();
+        assert!(!public.contains("BEGIN") && !public.contains("Token") && !public.contains("MIIB"));
+    }
+
+    #[test]
+    fn refuses_directives_family_conflicts_unusable_endpoints_and_unbounded_edits() {
+        let original = OpenVpnProfile::parse(FIXTURE.to_owned().into()).unwrap();
+        for (endpoint, transport) in [
+            ("192.0.2.1:1194\nup secret", "udp"),
+            ("secret-sentinel", "udp"),
+            ("192.0.2.1:1194", "udp\nscript-security 2"),
+            ("192.0.2.1:1194", "tcp-server"),
+            ("192.0.2.1:0", "udp"),
+            ("0.0.0.0:1194", "udp"),
+            ("192.0.2.1:1194", "udp6"),
+            ("[2001:db8::2]:443", "tcp4-client"),
+        ] {
+            let settings = OpenVpnSettings {
+                remotes: vec![OpenVpnRemoteSettings {
+                    endpoint: endpoint.into(),
+                    transport: transport.into(),
+                }],
+            };
+            let error = original.with_settings(&settings).err().unwrap().to_string();
+            assert!(!error.contains("secret") && !error.contains(endpoint));
+        }
+        let mut settings = original.settings();
+        settings.remotes.clear();
+        assert!(original.with_settings(&settings).is_err());
+        settings.remotes = vec![original.settings().remotes[0].clone(); 9];
+        assert!(original.with_settings(&settings).is_err());
+        settings = original.settings();
+        settings.remotes[0].endpoint = "x".repeat(MAX_PROFILE_BYTES);
+        assert!(original.with_settings(&settings).is_err());
+        assert!(
+            serde_json::from_str::<crate::model::EditableSettings>(
+                r#"{"protocol":"OpenVPN","remotes":[],"privateKey":"secret"}"#
+            )
+            .is_err()
+        );
+    }
+}

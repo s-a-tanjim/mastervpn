@@ -1,0 +1,169 @@
+/*
+ * Optical Alabaster & Carbon Graphite palette with Precision Ultramarine.
+ * Signal hues are strictly reserved for operational state:
+ * - --signal: verified active tunnel and detected readiness checks
+ * - --guard: blocking/retained traffic protection and operational warnings
+ * - --danger: failures, denied access, and destructive actions
+ * - --accent: interactive focus, primary actions, and active navigation
+ */
+:root {
+  color-scheme: light;
+  --font-sans:
+    "Schibsted Grotesk Variable", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --canvas: #f2f4f7;
+  --sidebar: #e7ebf0;
+  --surface: #ffffff;
+  --surface-subtle: #f6f8fb;
+  --well: #edf0f5;
+
+  --ink: #11151d;
+  --ink-secondary: #2d3544;
+  --muted: #545e70;
+  --faint: #677285;
+
+  --line: #d8dee7;
+  --line-subtle: #e5e9f0;
+  --line-strong: #b6c0cf;
+  --hover: #dde3ec;
+  --hover-surface: #f1f4f9;
+
+  --accent: #2451d1;
+  --accent-hover: #1c42b3;
+  --on-accent: #ffffff;
+  --accent-soft: #e6edfc;
+  --accent-ink: #1a3ea3;
+  --focus-ring: rgb(36 81 209 / 0.24);
+
+  --notice: #eef2f7;
+
+  --signal: #0a875a;
+  --signal-bright: #10a36e;
+  --signal-soft: #def5ec;
+  --positive: #086e49;
+  --positive-soft: #def5ec;
+
+  --guard: #c66a06;
+  --warning: #944d05;
+  --warning-soft: #fef2de;
+  --warning-border: #efc789;
+
+  --danger: #c72f37;
+  --danger-hover: #a8232a;
+  --danger-soft: #fdeaea;
+  --danger-border: #f0b2b5;
+
+  --backdrop: rgb(15 20 30 / 0.48);
+  --shadow-card: 0 1px 2px rgb(15 23 42 / 0.04), 0 1px 1px rgb(15 23 42 / 0.03);
+  --shadow-dialog:
+    0 28px 64px -20px rgb(12 18 32 / 0.36), 0 2px 6px rgb(12 18 32 / 0.08);
+  --grid-dot: rgb(17 21 29 / 0.08);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #0f1218;
+  --sidebar: #0a0c10;
+  --surface: #161b23;
+  --surface-subtle: #12161e;
+  --well: #0d1016;
+
+  --ink: #eef2f7;
+  --ink-secondary: #cfd7e3;
+  --muted: #98a4b8;
+  --faint: #7f8ca1;
+
+  --line: #252d3b;
+  --line-subtle: #1e2531;
+  --line-strong: #394458;
+  --hover: #1e2533;
+  --hover-surface: #1d2430;
+
+  --accent: #3164eb;
+  --accent-hover: #4676f4;
+  --on-accent: #ffffff;
+  --accent-soft: rgb(76 125 255 / 0.16);
+  --accent-ink: #8eb0ff;
+  --focus-ring: rgb(76 125 255 / 0.36);
+
+  --notice: #171d27;
+
+  --signal: #2dd496;
+  --signal-bright: #4ee2aa;
+  --signal-soft: rgb(45 212 150 / 0.14);
+  --positive: #5ce0af;
+  --positive-soft: rgb(45 212 150 / 0.14);
+
+  --guard: #f5a638;
+  --warning: #f9be68;
+  --warning-soft: rgb(245 166 56 / 0.14);
+  --warning-border: rgb(245 166 56 / 0.34);
+
+  --danger: #f47174;
+  --danger-hover: #f8898c;
+  --danger-soft: rgb(244 113 116 / 0.15);
+  --danger-border: rgb(244 113 116 / 0.34);
+
+  --backdrop: rgb(4 6 10 / 0.72);
+  --shadow-card:
+    0 1px 0 rgb(255 255 255 / 0.03) inset, 0 2px 6px rgb(0 0 0 / 0.25);
+  --shadow-dialog:
+    0 32px 72px -18px rgb(0 0 0 / 0.78), 0 0 0 1px rgb(255 255 255 / 0.05) inset;
+  --grid-dot: rgb(238 242 247 / 0.07);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    color-scheme: dark;
+    --canvas: #0f1218;
+    --sidebar: #0a0c10;
+    --surface: #161b23;
+    --surface-subtle: #12161e;
+    --well: #0d1016;
+
+    --ink: #eef2f7;
+    --ink-secondary: #cfd7e3;
+    --muted: #98a4b8;
+    --faint: #7f8ca1;
+
+    --line: #252d3b;
+    --line-subtle: #1e2531;
+    --line-strong: #394458;
+    --hover: #1e2533;
+    --hover-surface: #1d2430;
+
+    --accent: #3164eb;
+    --accent-hover: #4676f4;
+    --on-accent: #ffffff;
+    --accent-soft: rgb(76 125 255 / 0.16);
+    --accent-ink: #8eb0ff;
+    --focus-ring: rgb(76 125 255 / 0.36);
+
+    --notice: #171d27;
+
+    --signal: #2dd496;
+    --signal-bright: #4ee2aa;
+    --signal-soft: rgb(45 212 150 / 0.14);
+    --positive: #5ce0af;
+    --positive-soft: rgb(45 212 150 / 0.14);
+
+    --guard: #f5a638;
+    --warning: #f9be68;
+    --warning-soft: rgb(245 166 56 / 0.14);
+    --warning-border: rgb(245 166 56 / 0.34);
+
+    --danger: #f47174;
+    --danger-hover: #f8898c;
+    --danger-soft: rgb(244 113 116 / 0.15);
+    --danger-border: rgb(244 113 116 / 0.34);
+
+    --backdrop: rgb(4 6 10 / 0.72);
+    --shadow-card:
+      0 1px 0 rgb(255 255 255 / 0.03) inset, 0 2px 6px rgb(0 0 0 / 0.25);
+    --shadow-dialog:
+      0 32px 72px -18px rgb(0 0 0 / 0.78),
+      0 0 0 1px rgb(255 255 255 / 0.05) inset;
+    --grid-dot: rgb(238 242 247 / 0.07);
+  }
+}

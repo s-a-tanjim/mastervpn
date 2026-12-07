@@ -1,0 +1,253 @@
+#ifndef MASTERVPN_OPENVPN_SPIKE_H
+#define MASTERVPN_OPENVPN_SPIKE_H
+#include <stddef.h>
+#include <stdint.h>
+#if defined(_WIN32)
+#ifdef MVP_OVPN_BUILDING
+#define MVP_OVPN_API __declspec(dllexport)
+#else
+#define MVP_OVPN_API __declspec(dllimport)
+#endif
+#else
+#define MVP_OVPN_API __attribute__((visibility("default")))
+#endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Experimental, process-local C ABI used by the isolated Linux lab.
+ * Check ABI version 10 before using the interface. All buffers are borrowed
+ * for the call and must be valid for their length.
+ * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
+ * The host serializes create/credentials/transport_pin/transport_pin_resolved/start/destroy; cancel and snapshot
+ * may run concurrently with the worker. Destroy requires all host calls to
+ * have finished and joins the worker before releasing the handle.
+ * Socket/TUN approval requires a trusted host's verified OS protection.
+ * Production integration and live VPN qualification remain pending.
+ */
+typedef struct mvp_ovpn mvp_ovpn;
+enum mvp_result {
+    MVP_OK = 0, MVP_INVALID_ARGUMENT = 1, MVP_INVALID_PROFILE = 2,
+    MVP_UNSUPPORTED = 3, MVP_INVALID_STATE = 4, MVP_ENGINE_ERROR = 5
+};
+enum mvp_phase {
+    MVP_READY = 0, MVP_RUNNING = 1, MVP_FINISHED = 2, MVP_CANCELLED = 3, MVP_FAILED = 4
+};
+enum mvp_event {
+    MVP_EVENT_NONE = 0, MVP_EVENT_PROGRESS = 1, MVP_EVENT_AUTH_REQUIRED = 2,
+    MVP_EVENT_AUTH_FAILED = 3, MVP_EVENT_ENGINE_ERROR = 4, MVP_EVENT_TRANSPORT_DENIED = 5,
+    MVP_EVENT_TUN_DENIED = 6
+};
+/* A sticky, sanitized cause for this native handle. Progress cannot clear it;
+ * a non-retryable cause can supersede a transient one. Never contains engine text. */
+enum mvp_failure {
+    MVP_FAILURE_NONE = 0, MVP_FAILURE_TRANSPORT = 1,
+    MVP_FAILURE_AUTHENTICATION = 2, MVP_FAILURE_CERTIFICATE = 3,
+    MVP_FAILURE_UNSUPPORTED = 4, MVP_FAILURE_POLICY = 5,
+    MVP_FAILURE_ENGINE = 6, MVP_FAILURE_PEER_UNREACHABLE = 7
+};
+typedef struct {
+    uint32_t requires_password;
+    uint32_t static_challenge;
+    uint32_t challenge_echo;
+} mvp_profile_info;
+typedef struct {
+    uint32_t phase;
+    uint32_t event;
+    uint64_t event_count;
+    uint64_t tun_bytes_in;
+    uint64_t tun_bytes_out;
+    uint64_t transport_bytes_in;
+    uint64_t transport_bytes_out;
+    uint32_t stats_available;
+    /* Core's CONNECTED event, cleared on interruption/cancel/worker exit.
+     * This is not verification of host routing, DNS, or traffic protection. */
+    uint32_t connected;
+    uint64_t connection_generation;
+    uint32_t failure;
+    uint32_t reserved;
+} mvp_snapshot;
+
+#define MVP_AUTH_MAX_PROMPT 1024
+enum mvp_auth_state {
+    MVP_AUTH_NONE = 0, MVP_AUTH_STATIC = 1, MVP_AUTH_DYNAMIC = 2,
+    MVP_AUTH_WAITING = 3, MVP_AUTH_INVALID = 4, MVP_AUTH_CANCELLED = 5,
+    MVP_AUTH_CONSUMED = 6
+};
+/* Only STATIC/DYNAMIC expose a prompt. UTF-8 bytes are length-delimited and
+ * untrusted display text, never HTML, a URL to open, or diagnostics. Cookies,
+ * state IDs, and usernames stay inside the native handle. */
+typedef struct {
+    uint64_t generation;
+    uint32_t state;
+    uint32_t echo;
+    uint32_t response_required;
+    uint32_t prompt_length;
+    uint8_t prompt[MVP_AUTH_MAX_PROMPT];
+} mvp_auth_offer;
+
+#define MVP_TUN_MAX_ADDRESSES 2
+#define MVP_TUN_MAX_ROUTES 256
+#define MVP_TUN_MAX_DNS 16
+enum mvp_tun_state {
+    MVP_TUN_EMPTY = 0, MVP_TUN_BUILDING = 1, MVP_TUN_REVIEW = 2,
+    MVP_TUN_REJECTED = 3, MVP_TUN_CANCELLED = 4, MVP_TUN_TIMED_OUT = 5,
+    MVP_TUN_INVALID = 6, MVP_TUN_CLOSED = 7,
+    MVP_TUN_APPROVED = 8, MVP_TUN_HANDED_OFF = 9
+};
+enum mvp_tun_error {
+    MVP_TUN_NO_ERROR = 0, MVP_TUN_BAD_VALUE = 1, MVP_TUN_LIMIT = 2,
+    MVP_TUN_UNSUPPORTED = 3, MVP_TUN_BAD_ORDER = 4
+};
+/* Network-order bytes; IPv4 uses the first four bytes and twelve zero bytes.
+ * family is 4 or 6; zero denotes an absent optional address. */
+typedef struct { uint32_t family; uint8_t bytes[16]; } mvp_ip;
+enum mvp_transport_protocol { MVP_TRANSPORT_TCP = 6, MVP_TRANSPORT_UDP = 17 };
+typedef struct {
+    mvp_ip remote;
+    uint32_t port;
+    uint32_t protocol;
+} mvp_transport_target;
+enum mvp_transport_state {
+    MVP_TRANSPORT_EMPTY = 0, MVP_TRANSPORT_REVIEW = 1, MVP_TRANSPORT_APPROVED = 2,
+    MVP_TRANSPORT_RELEASED = 3, MVP_TRANSPORT_REJECTED = 4, MVP_TRANSPORT_CANCELLED = 5,
+    MVP_TRANSPORT_TIMED_OUT = 6, MVP_TRANSPORT_INVALID = 7, MVP_TRANSPORT_CLOSED = 8
+};
+enum mvp_transport_error {
+    MVP_TRANSPORT_NO_ERROR = 0, MVP_TRANSPORT_MISMATCH = 1,
+    MVP_TRANSPORT_BAD_SOCKET = 2, MVP_TRANSPORT_LIMIT = 3, MVP_TRANSPORT_BAD_ORDER = 4
+};
+/* Only REVIEW exposes metadata. No socket descriptor crosses the ABI. A socket
+ * cookie identifies a socket during its lifetime, never authorization by itself. */
+typedef struct {
+    uint64_t generation;
+    uint32_t state;
+    uint32_t error;
+    mvp_transport_target target;
+    uint32_t mark;
+    uint64_t socket_cookie;
+    uint64_t namespace_device;
+    uint64_t namespace_inode;
+} mvp_transport_offer;
+typedef struct {
+    mvp_ip local;
+    uint32_t prefix;
+    mvp_ip gateway;
+    uint32_t net30;
+} mvp_tun_address;
+typedef struct {
+    mvp_ip network;
+    uint32_t prefix;
+    int32_t metric;
+    uint32_t exclude;
+} mvp_tun_route;
+typedef struct { mvp_ip address; int32_t priority; } mvp_tun_dns;
+typedef struct {
+    uint64_t generation;
+    uint32_t state;
+    uint32_t error;
+    uint32_t mtu;
+    int32_t route_metric;
+    uint32_t redirect_ipv4;
+    uint32_t redirect_ipv6;
+    uint32_t redirect_flags;
+    uint32_t allow_ipv4;
+    uint32_t allow_ipv6;
+    uint32_t allow_local_dns;
+    mvp_ip remote;
+    uint32_t address_count;
+    uint32_t route_count;
+    uint32_t dns_count;
+    mvp_tun_address addresses[MVP_TUN_MAX_ADDRESSES];
+    mvp_tun_route routes[MVP_TUN_MAX_ROUTES];
+    mvp_tun_dns dns[MVP_TUN_MAX_DNS];
+} mvp_tun_offer;
+
+MVP_OVPN_API uint32_t mvp_ovpn_abi_version(void);
+MVP_OVPN_API int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out);
+MVP_OVPN_API int mvp_ovpn_credentials(mvp_ovpn *, const uint8_t *username, size_t username_length,
+                         const uint8_t *password, size_t password_length,
+                         const uint8_t *response, size_t response_length);
+/* Pin one exact numeric remote from this handle's profile before start. READY,
+ * uncancelled handles accept one successful selection; failure leaves it unset.
+ * Copies the target. Core's remote override uses a cached numeric IP and explicit
+ * family/port/protocol on every attempt; changing targets requires a new handle.
+ * This is selection only, never socket/route/firewall authorization. Unpinned
+ * numeric-only handles remain usable for failure probes; their sockets are denied. */
+MVP_OVPN_API int mvp_ovpn_transport_pin(mvp_ovpn *, const mvp_transport_target *);
+/* Pin a trusted host's validated DNS result to one zero-based profile remote.
+ * Only hostname remotes accept this path; port, transport and explicit IP family
+ * must match Core's parsing of that remote. No DNS lookup occurs here. The host
+ * must authorize and resolve the selected name before protection or through its
+ * own qualified protected resolver. The copied address stays fixed on this
+ * handle; Core receives it as a cached override and performs no name lookup.
+ * Any profile containing hostnames must be pinned before start, including when
+ * selecting a numeric alternative. This does not authorize sockets or TUN. */
+MVP_OVPN_API int mvp_ovpn_transport_pin_resolved(mvp_ovpn *, uint32_t remote_index, const mvp_transport_target *);
+MVP_OVPN_API int mvp_ovpn_transport_read(mvp_ovpn *, mvp_transport_offer *out);
+MVP_OVPN_API int mvp_ovpn_transport_reject(mvp_ovpn *, uint64_t generation);
+/* Linux only, concurrently callable with the worker. Approve the exact pending
+ * socket within its 10-second deadline, using a nonzero controller-owned mark.
+ * Before calling, the trusted host must bind the offer to this handle/session,
+ * independently match the selected endpoint and namespace, and verify owned
+ * routes/firewall protection for that endpoint/mark. This library does not apply
+ * or verify firewall/routes. SIOCGSKNS requires CAP_NET_ADMIN in the socket's
+ * namespace; approval requires that namespace on the calling thread as well.
+ * Rechecks socket identity, family/type/protocol, unconnected/unbound state, and
+ * zero mark; sets SO_MARK and reads it back before waking Core. OK is queued
+ * permission, not a handshake or Connected state. Failure may have set the mark
+ * but never releases transport. Core always owns its original socket; the gate
+ * closes only its own CLOEXEC duplicate. After RELEASED, cancellation can race
+ * Core's connect/send: retain the guard until stop/join and verified cleanup. */
+MVP_OVPN_API int mvp_ovpn_transport_approve(mvp_ovpn *, uint64_t generation, uint32_t mark);
+MVP_OVPN_API int mvp_ovpn_start(mvp_ovpn *);
+MVP_OVPN_API int mvp_ovpn_cancel(mvp_ovpn *);
+MVP_OVPN_API int mvp_ovpn_snapshot(mvp_ovpn *, mvp_snapshot *out);
+MVP_OVPN_API int mvp_ovpn_auth_read(mvp_ovpn *, mvp_auth_offer *out);
+/* Join a terminal FINISHED/FAILED attempt without a classified failure, preserving its
+ * pending dynamic challenge. Rejects running/ready/cancelled attempts, missing
+ * or stale generations, and classified failures. Successful repeated calls for
+ * the same pending generation are idempotent. Serialize with start, reply,
+ * another join and destroy; cancellation/snapshot may run concurrently.
+ * Success proves the old worker has joined, not host-policy cleanup. The host
+ * may now reconcile the old tunnel under a retained guard before showing a
+ * prompt. No cookie leaves this owner. Cancellation still erases the offer. */
+MVP_OVPN_API int mvp_ovpn_auth_join(mvp_ovpn *source, uint64_t generation);
+/* Answer a pending dynamic challenge from a FINISHED/FAILED source handle into
+ * a different READY handle created from byte-identical profile input with the
+ * same selected remote index and numeric target (or both numeric-only, unpinned
+ * failure probes). The target
+ * must have no submitted credentials. The source generation must have passed
+ * auth_join and have no classified failure. A matching generation is consumed once,
+ * only after Core accepts credentials; errors preserve it for correction.
+ * response is borrowed/copied. No cookie crosses this boundary. The host must
+ * bind both handles to its authorized session and endpoint, independently of
+ * profile identity. It must
+ * serialize this with other lifecycle commands, destroy the joined source, then
+ * start the target. This does not start a connection or approve networking. */
+MVP_OVPN_API int mvp_ovpn_auth_reply(mvp_ovpn *source, uint64_t generation, mvp_ovpn *target,
+                                    const uint8_t *response, size_t response_length);
+/* Only REVIEW contains settings. Copy before returning; no borrowed pointers.
+ * This is a proposal, not permission to apply routes/DNS or proof of a tunnel.
+ * Reads, rejection, and approval may run concurrently with the worker. */
+MVP_OVPN_API int mvp_ovpn_tun_read(mvp_ovpn *, mvp_tun_offer *out);
+MVP_OVPN_API int mvp_ovpn_tun_reject(mvp_ovpn *, uint64_t generation);
+/* Linux only: supply an independently configured, protected TUN (IFF_TUN|IFF_NO_PI).
+ * Requires CAP_NET_ADMIN and the descriptor's network namespace on the calling
+ * thread. Explicit rtnetlink TUN attributes disambiguate the ioctl's PI/filter bit.
+ * The host must validate this handle's proposal and verify its OS policy first.
+ * fd is borrowed for the call. On OK the adapter owns a CLOEXEC duplicate; the
+ * host still owns the original and should close it when no longer needed.
+ * All errors leave the original owned by the host. The host must not reconfigure
+ * or use it for packet I/O while Core owns the duplicate. File status flags are
+ * shared; Core may enable nonblocking I/O on the shared open-file description.
+ * OK means queued, not established or protected. Cancellation/teardown closes a
+ * queued duplicate; after HANDED_OFF Core owns and closes it. Never close a raw
+ * descriptor reported/remembered by another owner. Non-Linux returns UNSUPPORTED.
+ * The controller remains responsible for routes/DNS/guard cleanup after join. */
+MVP_OVPN_API int mvp_ovpn_tun_approve(mvp_ovpn *, uint64_t generation, int32_t fd);
+MVP_OVPN_API int mvp_ovpn_destroy(mvp_ovpn *);
+#ifdef __cplusplus
+}
+#endif
+#endif

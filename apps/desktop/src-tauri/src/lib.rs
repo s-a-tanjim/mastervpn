@@ -1,0 +1,798 @@
+mod diagnostics;
+#[cfg(test)]
+mod edit_tests;
+#[cfg(test)]
+mod import_tests;
+mod network;
+mod quit;
+mod store;
+mod tray;
+
+#[cfg(test)]
+use mastervpn_core::import::parse_import;
+use mastervpn_core::{
+    import::{ImportDraft, ImportMaterial, ImportedProfile, ProfileSource, start_import},
+    model::{
+        CheckState, EditableSettings, ImportPreview, ImportStep, ProfileEditPreview, ProfileRecord,
+        ProfileSettings, RuntimeStatus,
+    },
+    readiness::{check, host_checks},
+};
+#[cfg(test)]
+use rusqlite::Connection;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use store::{ProfileStore, SystemKeychain};
+use tauri::{Manager, State};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+struct PendingImport {
+    token: String,
+    created: Instant,
+    profile: ImportDraft,
+    edit: Option<(String, u32)>,
+}
+struct DesktopState {
+    profiles: ProfileStore<SystemKeychain>,
+    pending: Option<PendingImport>,
+}
+type SharedState = Arc<Mutex<DesktopState>>;
+
+async fn access<T: Send + 'static>(
+    state: SharedState,
+    work: impl FnOnce(&mut DesktopState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = state
+            .lock()
+            .map_err(|_| "Profile storage is unavailable. Restart MasterVPN.".to_string())?;
+        if guard
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.created.elapsed() > Duration::from_secs(600))
+        {
+            guard.pending = None;
+        }
+        work(&mut guard)
+    })
+    .await
+    .map_err(|_| "The profile operation could not finish. Restart MasterVPN.".to_string())?
+}
+
+#[tauri::command]
+async fn preview_import(
+    content: String,
+    state: State<'_, SharedState>,
+) -> Result<ImportStep, String> {
+    let content = Zeroizing::new(content);
+    access(state.inner().clone(), move |s| {
+        s.pending = None;
+        match start_import(content).map_err(|e| e.to_string())? {
+            ImportDraft::Ready(profile) => {
+                review_import(s, profile).map(|preview| ImportStep::Ready { preview })
+            }
+            ImportDraft::NeedsMaterial(draft) => {
+                let token = Uuid::new_v4().to_string();
+                let step = ImportStep::NeedsMaterial {
+                    token: token.clone(),
+                    required: draft.required(),
+                };
+                s.pending = Some(PendingImport {
+                    token,
+                    created: Instant::now(),
+                    profile: ImportDraft::NeedsMaterial(draft),
+                    edit: None,
+                });
+                Ok(step)
+            }
+        }
+    })
+    .await
+}
+
+fn review_import(
+    state: &mut DesktopState,
+    profile: ImportedProfile,
+) -> Result<ImportPreview, String> {
+    profile
+        .validate_at(std::time::SystemTime::now())
+        .map_err(|e| e.to_string())?;
+    let token = Uuid::new_v4().to_string();
+    let mut summary = profile.summary().clone();
+    summary.warnings.extend(profile.import_notes());
+    let preview = ImportPreview {
+        token: token.clone(),
+        summary,
+    };
+    state.pending = Some(PendingImport {
+        token,
+        created: Instant::now(),
+        profile: ImportDraft::Ready(profile),
+        edit: None,
+    });
+    Ok(preview)
+}
+
+#[tauri::command]
+async fn complete_import(
+    token: String,
+    materials: Vec<ImportMaterial>,
+    state: State<'_, SharedState>,
+) -> Result<ImportPreview, String> {
+    access(state.inner().clone(), move |s| {
+        let pending = s
+            .pending
+            .as_ref()
+            .filter(|p| p.token == token && p.edit.is_none())
+            .ok_or("This file selection expired. Select the configuration file again.")?;
+        let ImportDraft::NeedsMaterial(draft) = &pending.profile else {
+            return Err("This import no longer needs certificate/key files.".into());
+        };
+        let profile = draft.complete(materials).map_err(|e| e.to_string())?;
+        review_import(s, ImportedProfile::OpenVpn(profile))
+    })
+    .await
+}
+
+/// Accepts every selected certificate/key file at once; Rust assigns roles from
+/// content. Filenames are not sent, and files for roles already present are dropped.
+#[tauri::command]
+async fn complete_import_files(
+    token: String,
+    contents: Vec<String>,
+    state: State<'_, SharedState>,
+) -> Result<ImportPreview, String> {
+    let contents: Vec<Zeroizing<String>> = contents.into_iter().map(Zeroizing::new).collect();
+    access(state.inner().clone(), move |s| {
+        let pending = s
+            .pending
+            .as_ref()
+            .filter(|p| p.token == token && p.edit.is_none())
+            .ok_or("This file selection expired. Select the configuration file again.")?;
+        let ImportDraft::NeedsMaterial(draft) = &pending.profile else {
+            return Err("This import no longer needs certificate/key files.".into());
+        };
+        let profile = draft
+            .complete_unlabeled(contents)
+            .map_err(|e| e.to_string())?;
+        review_import(s, ImportedProfile::OpenVpn(profile))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn discard_import(token: String, state: State<'_, SharedState>) -> Result<(), String> {
+    access(state.inner().clone(), move |s| {
+        if s.pending.as_ref().is_some_and(|p| p.token == token) {
+            s.pending = None;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_import(
+    token: String,
+    name: String,
+    remember: bool,
+    state: State<'_, SharedState>,
+) -> Result<ProfileRecord, String> {
+    access(state.inner().clone(), move |s| {
+        let pending = s
+            .pending
+            .as_ref()
+            .filter(|p| p.token == token && p.edit.is_none())
+            .ok_or("This import expired. Select the configuration file again.")?;
+        let ImportDraft::Ready(profile) = &pending.profile else {
+            return Err("Select the required files and review the profile before saving.".into());
+        };
+        profile
+            .validate_at(std::time::SystemTime::now())
+            .map_err(|e| e.to_string())?;
+        let record = s.profiles.save(&name, profile, remember)?;
+        s.pending = None;
+        Ok(record)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_profiles(state: State<'_, SharedState>) -> Result<Vec<ProfileRecord>, String> {
+    access(state.inner().clone(), |s| s.profiles.list()).await
+}
+
+#[tauri::command]
+async fn profile_settings(
+    id: String,
+    state: State<'_, SharedState>,
+) -> Result<ProfileSettings, String> {
+    access(state.inner().clone(), move |s| {
+        let loaded = s.profiles.load(&id)?;
+        Ok(ProfileSettings {
+            settings: loaded.profile.settings(),
+            profile: loaded.record,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn preview_profile_edit(
+    id: String,
+    expected_revision: u32,
+    settings: EditableSettings,
+    state: State<'_, SharedState>,
+) -> Result<ProfileEditPreview, String> {
+    access(state.inner().clone(), move |s| {
+        s.pending = None;
+        let record = s.profiles.record(&id)?;
+        if record.revision != expected_revision {
+            return Err("This profile changed. Reopen its settings before editing.".into());
+        }
+        let loaded = s.profiles.load(&record.id)?;
+        let profile = loaded
+            .profile
+            .with_settings(&settings)
+            .map_err(|e| e.to_string())?;
+        profile
+            .validate_at(std::time::SystemTime::now())
+            .map_err(|e| e.to_string())?;
+        let token = Uuid::new_v4().to_string();
+        let preview = ProfileEditPreview {
+            settings: profile.settings(),
+            token: token.clone(),
+            summary: profile.summary().clone(),
+        };
+        s.pending = Some(PendingImport {
+            token,
+            profile: ImportDraft::Ready(profile),
+            created: Instant::now(),
+            edit: Some((record.id, expected_revision)),
+        });
+        Ok(preview)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn save_profile_edit(
+    token: String,
+    state: State<'_, SharedState>,
+) -> Result<ProfileRecord, String> {
+    access(state.inner().clone(), move |s| {
+        let pending = s
+            .pending
+            .as_ref()
+            .filter(|p| p.token == token && p.edit.is_some())
+            .ok_or("This edit preview expired. Review the settings again before saving.")?;
+        let (id, revision) = pending.edit.as_ref().unwrap();
+        let ImportDraft::Ready(profile) = &pending.profile else {
+            return Err("Review the profile settings before saving.".into());
+        };
+        profile
+            .validate_at(std::time::SystemTime::now())
+            .map_err(|e| e.to_string())?;
+        let updated = s.profiles.update(id, *revision, profile)?;
+        s.pending = None;
+        Ok(updated)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn profile_storage_status(state: State<'_, SharedState>) -> Result<bool, String> {
+    access(state.inner().clone(), |s| s.profiles.cleanup_required()).await
+}
+
+#[tauri::command]
+async fn cleanup_profile_credentials(state: State<'_, SharedState>) -> Result<(), String> {
+    access(state.inner().clone(), |s| s.profiles.cleanup()).await
+}
+
+#[tauri::command]
+async fn delete_profile(id: String, state: State<'_, SharedState>) -> Result<(), String> {
+    access(state.inner().clone(), move |s| s.profiles.delete(&id)).await
+}
+
+#[tauri::command]
+async fn rename_profile(
+    id: String,
+    name: String,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    access(state.inner().clone(), move |s| {
+        s.profiles.rename(&id, &name)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
+    let result = mastervpn_ipc::client::status().await;
+    let mut status = controller_status(result);
+    status.checks.push(tray::readiness(&app));
+    status
+}
+
+#[tauri::command]
+async fn connect_profile(
+    id: String,
+    input: Option<mastervpn_core::model::WireGuardConnectInput>,
+    state: State<'_, SharedState>,
+) -> Result<RuntimeStatus, String> {
+    if let Some(input) = input {
+        network::connect_reviewed(state.inner().clone(), id, input).await
+    } else {
+        network::connect(state.inner().clone(), id).await
+    }
+}
+
+#[tauri::command]
+async fn wireguard_connection_options(
+    id: String,
+    expected_revision: u32,
+    state: State<'_, SharedState>,
+) -> Result<mastervpn_core::model::WireGuardConnectionOptions, String> {
+    network::wireguard_options(state.inner().clone(), id, expected_revision).await
+}
+
+#[tauri::command]
+async fn openvpn_connection_options(
+    id: String,
+    expected_revision: u32,
+    state: State<'_, SharedState>,
+) -> Result<mastervpn_core::model::OpenVpnConnectionOptions, String> {
+    network::openvpn::options(state.inner().clone(), id, expected_revision).await
+}
+
+#[tauri::command]
+async fn connect_openvpn_profile(
+    id: String,
+    input: mastervpn_core::model::OpenVpnConnectInput,
+    state: State<'_, SharedState>,
+) -> Result<RuntimeStatus, String> {
+    network::openvpn::connect(state.inner().clone(), id, input).await
+}
+
+#[tauri::command]
+async fn disconnect_session(session_id: String) -> Result<RuntimeStatus, String> {
+    network::disconnect(session_id).await
+}
+
+#[tauri::command]
+async fn authentication_prompt(
+    session_id: String,
+) -> Result<mastervpn_core::model::AuthenticationPrompt, String> {
+    network::authentication::prompt(session_id).await
+}
+
+#[tauri::command]
+async fn answer_authentication(
+    input: mastervpn_core::model::AuthenticationResponse,
+) -> Result<RuntimeStatus, String> {
+    network::authentication::answer(input).await
+}
+
+fn controller_status(
+    result: Result<mastervpn_ipc::ControllerStatus, mastervpn_ipc::client::ClientError>,
+) -> RuntimeStatus {
+    use mastervpn_ipc::client::ClientError;
+    let available = network::ENABLED && result.as_ref().is_ok_and(|status| status.tunnel_available);
+    let supported_protocols = result
+        .as_ref()
+        .map(|status| status.supported_protocols.clone())
+        .unwrap_or_default();
+    let (connection, mut checks, controller_check) = match result {
+        Ok(status) => (
+            Some(status.connection),
+            status.checks,
+            check(
+                "controller",
+                "VPN controller",
+                CheckState::Detected,
+                format!(
+                    "Connected to system controller {}. {}",
+                    status.version,
+                    if available {
+                        "Experimental Linux lab controls are enabled."
+                    } else {
+                        "Connection controls are unavailable."
+                    }
+                ),
+            ),
+        ),
+        Err(error) => {
+            let state = match error {
+                ClientError::NotRunning => CheckState::Missing,
+                ClientError::PermissionDenied | ClientError::UntrustedController => {
+                    CheckState::Denied
+                }
+                _ => CheckState::Unverified,
+            };
+            (
+                None,
+                host_checks(),
+                check("controller", "VPN controller", state, error.to_string()),
+            )
+        }
+    };
+    checks.insert(0, controller_check);
+    RuntimeStatus {
+        platform: std::env::consts::OS.into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        // Availability permits commands; only the connection snapshot verifies a tunnel.
+        controller_available: available,
+        controller_reachable: connection.is_some(),
+        supported_protocols,
+        connection,
+        checks,
+        message: if available { "Experimental Linux lab mode. Use test profiles inside the isolated VM; live traffic protection is not yet qualified." }
+            else { "VPN connections are not available in this build or controller. You can securely prepare your profiles." }.into(),
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(diagnostics::ExportState::default())
+        .manage(quit::QuitState::default())
+        .manage(tray::TrayState::default())
+        .setup(|app| {
+            let directory = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&directory)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let profiles =
+                ProfileStore::open(&directory, SystemKeychain).map_err(std::io::Error::other)?;
+            app.manage(Arc::new(Mutex::new(DesktopState {
+                profiles,
+                pending: None,
+            })));
+            let _ = tray::install(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            tray::take_tray_action,
+            quit::request_desktop_quit,
+            quit::pending_desktop_quit,
+            quit::cancel_desktop_quit,
+            quit::confirm_desktop_quit,
+            diagnostics::preview_diagnostics,
+            diagnostics::discard_diagnostics,
+            diagnostics::export_diagnostics,
+            preview_import,
+            complete_import,
+            complete_import_files,
+            discard_import,
+            save_import,
+            list_profiles,
+            profile_settings,
+            preview_profile_edit,
+            save_profile_edit,
+            profile_storage_status,
+            cleanup_profile_credentials,
+            delete_profile,
+            rename_profile,
+            runtime_status,
+            connect_profile,
+            wireguard_connection_options,
+            openvpn_connection_options,
+            connect_openvpn_profile,
+            disconnect_session,
+            authentication_prompt,
+            answer_authentication
+        ])
+        .build(tauri::generate_context!())
+        .expect("MasterVPN could not start")
+        .run(quit::handle);
+}
+
+#[cfg(test)]
+mod tests {
+    // Existing inline-only tests exercise the same command and require Ready.
+    async fn preview_import(
+        content: String,
+        state: tauri::State<'_, super::SharedState>,
+    ) -> Result<mastervpn_core::model::ImportPreview, String> {
+        match super::preview_import(content, state).await? {
+            mastervpn_core::model::ImportStep::Ready { preview } => Ok(preview),
+            mastervpn_core::model::ImportStep::NeedsMaterial { .. } => {
+                Err("Select missing certificate/key files.".into())
+            }
+        }
+    }
+    use super::*;
+
+    #[test]
+    fn diagnostics_distinguish_controller_access_from_tunnel_support() {
+        use mastervpn_core::connection::model::{
+            ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState, SessionIdentity,
+        };
+        let reported = ConnectionSnapshot {
+            routing: Some(mastervpn_core::connection::model::SessionRouting {
+                mode: mastervpn_core::model::RoutingMode::Split,
+                destination_count: 2,
+            }),
+            history: Default::default(),
+            statistics: None,
+            session: Some(SessionIdentity {
+                id: Uuid::new_v4().to_string(),
+                profile_id: Uuid::new_v4().to_string(),
+                profile_revision: 1,
+            }),
+            phase: ConnectionPhase::Failed,
+            protection: ProtectionState::Blocking,
+            sequence: "23".into(),
+            cleanup_required: true,
+            retry_count: 1,
+            failure: Some(FailureCode::CleanupIncomplete),
+        };
+        let status = controller_status(Ok(mastervpn_ipc::ControllerStatus {
+            version: "test".into(),
+            tunnel_available: true,
+            supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+            checks: vec![],
+            connection: reported.clone(),
+        }));
+        assert!(status.controller_reachable);
+        assert_eq!(status.connection, Some(reported));
+        assert_eq!(status.controller_available, network::ENABLED);
+        assert_eq!(status.checks[0].state, CheckState::Detected);
+        let status =
+            controller_status(Err(mastervpn_ipc::client::ClientError::UntrustedController));
+        assert!(!status.controller_reachable);
+        assert!(status.connection.is_none());
+        assert!(!status.controller_available);
+        assert_eq!(status.checks[0].state, CheckState::Denied);
+    }
+
+    pub(super) fn app() -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        let profiles =
+            ProfileStore::new(Connection::open_in_memory().unwrap(), SystemKeychain).unwrap();
+        app.manage(Arc::new(Mutex::new(DesktopState {
+            profiles,
+            pending: None,
+        })));
+        app
+    }
+
+    #[test]
+    fn openvpn_import_can_be_reviewed_saved_and_listed_but_not_edited_as_wireguard() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let preview = preview_import(
+                include_str!("../../../../experiments/openvpn/fixture.ovpn").into(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                preview.summary.protocol,
+                mastervpn_core::model::Protocol::OpenVPN
+            );
+            let token = preview.token;
+            let record = save_import(token.clone(), "OpenVPN".into(), false, app.state())
+                .await
+                .unwrap();
+            assert!(
+                save_import(token, "Replay".into(), false, app.state())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(list_profiles(app.state()).await.unwrap()[0].id, record.id);
+            assert!(matches!(
+                profile_settings(record.id.clone(), app.state())
+                    .await
+                    .unwrap()
+                    .settings,
+                EditableSettings::OpenVPN(_)
+            ));
+            let source = access(app.state::<SharedState>().inner().clone(), move |state| {
+                let loaded = state.profiles.load(&record.id)?;
+                Ok(loaded.profile.source().clone())
+            })
+            .await
+            .unwrap();
+            assert!(source.contains("BEGIN CERTIFICATE"));
+        });
+    }
+
+    #[test]
+    fn certificate_dates_are_checked_at_preview_and_again_before_save() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let source = format!(
+                "{}<cert>\n{}</cert>\n<key>\n{}</key>\n",
+                include_str!("../../../../experiments/openvpn/fixture.ovpn"),
+                include_str!("../../../../tests/fixtures/openvpn/expired.crt"),
+                include_str!("../../../../tests/fixtures/openvpn/ed25519.key")
+            );
+            assert!(
+                preview_import(source.clone(), app.state())
+                    .await
+                    .unwrap_err()
+                    .contains("expired")
+            );
+            let token = Uuid::new_v4().to_string();
+            let save_token = token.clone();
+            // Model a certificate that was valid at preview but expired before save.
+            access(app.state::<SharedState>().inner().clone(), move |state| {
+                state.pending = Some(PendingImport {
+                    token,
+                    created: Instant::now(),
+                    profile: ImportDraft::Ready(parse_import(source.into()).unwrap()),
+                    edit: None,
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(
+                save_import(save_token.clone(), "Expired".into(), false, app.state())
+                    .await
+                    .unwrap_err()
+                    .contains("expired")
+            );
+            assert!(list_profiles(app.state()).await.unwrap().is_empty());
+            discard_import(save_token, app.state()).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn editing_previews_preserve_keys_enforce_revision_and_cannot_be_replayed_as_imports() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let imported = preview_import(
+                include_str!("../../../../tests/fixtures/wireguard-test.conf").into(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+            let record = save_import(imported.token, "Office".into(), false, app.state())
+                .await
+                .unwrap();
+            let mut draft = profile_settings(record.id.clone(), app.state())
+                .await
+                .unwrap();
+            let serialized = serde_json::to_string(&draft).unwrap();
+            assert!(!serialized.contains("AQEBA") && !serialized.contains("PrivateKey"));
+            let EditableSettings::WireGuard(settings) = &mut draft.settings else {
+                panic!("WireGuard settings");
+            };
+            settings.mtu = Some(1360);
+            settings.dns_servers = vec!["10.8.0.53".into()];
+            let preview =
+                preview_profile_edit(record.id.clone(), 1, draft.settings.clone(), app.state())
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(&preview.settings, EditableSettings::WireGuard(settings) if settings.mtu == Some(1360))
+            );
+            assert!(
+                save_import(preview.token.clone(), "Copy".into(), false, app.state())
+                    .await
+                    .is_err()
+            );
+            let updated = save_profile_edit(preview.token.clone(), app.state())
+                .await
+                .unwrap();
+            assert_eq!(updated.revision, 2);
+            assert!(save_profile_edit(preview.token, app.state()).await.is_err());
+            assert!(
+                preview_profile_edit(record.id.clone(), 1, draft.settings.clone(), app.state())
+                    .await
+                    .is_err()
+            );
+            let preview = preview_profile_edit(record.id.clone(), 2, draft.settings, app.state())
+                .await
+                .unwrap();
+            {
+                let state = app.state::<SharedState>();
+                let mut guard = state.lock().unwrap();
+                let loaded = guard.profiles.load(&record.id).unwrap();
+                guard
+                    .profiles
+                    .update(&record.id, 2, &loaded.profile)
+                    .unwrap();
+            }
+            assert!(
+                save_profile_edit(preview.token, app.state())
+                    .await
+                    .unwrap_err()
+                    .contains("changed")
+            );
+            assert_eq!(
+                profile_settings(record.id, app.state())
+                    .await
+                    .unwrap()
+                    .profile
+                    .revision,
+                3
+            );
+        });
+    }
+
+    #[test]
+    fn native_import_save_rename_delete_flow_rejects_replayed_tokens() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let preview = preview_import(
+                include_str!("../../../../tests/fixtures/wireguard-test.conf").into(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+            assert!(!serde_json::to_string(&preview).unwrap().contains("AQEBA"));
+            assert!(
+                save_import("wrong-token".into(), "Office".into(), false, app.state())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                save_import(preview.token.clone(), "".into(), false, app.state())
+                    .await
+                    .is_err()
+            );
+            let record = save_import(preview.token.clone(), "Office".into(), false, app.state())
+                .await
+                .unwrap();
+            assert!(
+                save_import(preview.token, "Duplicate".into(), false, app.state())
+                    .await
+                    .is_err()
+            );
+            rename_profile(record.id.clone(), "Work".into(), app.state())
+                .await
+                .unwrap();
+            assert_eq!(list_profiles(app.state()).await.unwrap()[0].name, "Work");
+            delete_profile(record.id, app.state()).await.unwrap();
+            assert!(list_profiles(app.state()).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn expired_or_discarded_imports_cannot_be_saved() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let preview = preview_import(
+                include_str!("../../../../tests/fixtures/wireguard-test.conf").into(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+            app.state::<SharedState>()
+                .lock()
+                .unwrap()
+                .pending
+                .as_mut()
+                .unwrap()
+                .created = Instant::now() - Duration::from_secs(601);
+            assert!(
+                save_import(preview.token, "Expired".into(), false, app.state())
+                    .await
+                    .is_err()
+            );
+            let preview = preview_import(
+                include_str!("../../../../tests/fixtures/wireguard-test.conf").into(),
+                app.state(),
+            )
+            .await
+            .unwrap();
+            discard_import(preview.token.clone(), app.state())
+                .await
+                .unwrap();
+            assert!(
+                save_import(preview.token, "Discarded".into(), false, app.state())
+                    .await
+                    .is_err()
+            );
+        });
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "openvpn3",
+  "version": "3.11.8",
+  "revision": "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef",
+  "archiveSha256": "522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef",
+  "declaredLicense": "AGPL-3.0-only OR MPL-2.0",
+  "licenseFile": "LICENSE.md",
+  "licenseSha256": "47cde1d952474a972d869ee871d5befbe4638385a6a481755d01bf1a3d394c8f",
+  "note": "The pinned LICENSE.md also describes an additional OpenSSL linking permission for AGPLv3. This record does not select a license or establish distribution compliance."
+}

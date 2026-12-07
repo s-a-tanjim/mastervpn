@@ -1,0 +1,249 @@
+//! Policy review of copied OpenVPN TUN proposals. No engine linking or OS mutations.
+pub mod abi;
+pub mod auth;
+pub mod observation;
+pub mod profile;
+pub mod remote;
+pub mod transport;
+
+use crate::policy::{DnsPlan, MAX_DESTINATIONS, PolicyError, usable_unicast};
+use abi::{Ip, TunOffer};
+use ipnet::IpNet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use thiserror::Error;
+
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum TunPolicyError {
+    #[error("The TUN proposal is not a complete, pending review.")]
+    NotPending,
+    #[error("The TUN proposal contains invalid fields or exceeds supported limits.")]
+    Malformed,
+    #[error("The proposed endpoint differs from the selected transport endpoint.")]
+    Endpoint,
+    #[error("The proposal requires unsupported bypass, topology, or family-blocking behavior.")]
+    Unsupported,
+    #[error("The proposed routes differ from the user's selected networks.")]
+    Routes,
+    #[error(transparent)]
+    Policy(#[from] PolicyError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelAddress {
+    pub address: IpNet,
+    pub gateway: Option<IpAddr>,
+}
+
+/// An owned policy result for one handle-scoped generation, not permission to establish.
+/// The caller must bind it to that live handle/session and apply verified OS protection.
+pub struct TunPlan {
+    generation: u64,
+    remote: IpAddr,
+    mtu: u16,
+    addresses: Vec<TunnelAddress>,
+    destinations: Vec<IpNet>,
+    dns: DnsPlan,
+}
+
+impl TunPlan {
+    /// `selected` and `expected_remote` must come from the user's pinned policy and
+    /// independently authorized transport, never from this offer. Full means both /0s.
+    /// shortcut: require exact route coverage and subnet topology until the controller
+    /// can qualify selective route filtering, net30, and blocked address families.
+    pub fn compile(
+        offer: &TunOffer,
+        selected: &[IpNet],
+        expected_remote: IpAddr,
+    ) -> Result<Self, TunPolicyError> {
+        if offer.state != 2 || offer.error != 0 || offer.generation == 0 {
+            return Err(TunPolicyError::NotPending);
+        }
+        if !(1..=2).contains(&offer.address_count)
+            || offer.route_count > 256
+            || offer.dns_count > 16
+            || !(576..=9000).contains(&offer.mtu)
+            || !(-1..=1_000_000).contains(&offer.route_metric)
+        {
+            return Err(TunPolicyError::Malformed);
+        }
+        let redirects = [flag(offer.redirect_ipv4)?, flag(offer.redirect_ipv6)?];
+        let allowed = [flag(offer.allow_ipv4)?, flag(offer.allow_ipv6)?];
+        if flag(offer.allow_local_dns)? {
+            return Err(TunPolicyError::Unsupported);
+        }
+        let remote = ip(offer.remote)?;
+        if !usable_unicast(remote) || remote != expected_remote {
+            return Err(TunPolicyError::Endpoint);
+        }
+        if selected.is_empty() || selected.len() > MAX_DESTINATIONS {
+            return Err(PolicyError::DestinationLimit.into());
+        }
+        let selected = IpNet::aggregate(&selected.iter().map(IpNet::trunc).collect::<Vec<_>>());
+        let mut addresses = Vec::new();
+        let mut families = [false; 2];
+        for entry in &offer.addresses[..offer.address_count as usize] {
+            let local = ip(entry.local)?;
+            let address = network(local, entry.prefix)?;
+            let family = usize::from(local.is_ipv6());
+            if families[family] || !usable_host(address) || local == remote {
+                return Err(PolicyError::InvalidAddress.into());
+            }
+            if flag(entry.net30)? {
+                return Err(TunPolicyError::Unsupported);
+            }
+            let gateway = if entry.gateway.family == 0 && entry.gateway.bytes == [0; 16] {
+                None
+            } else {
+                let gateway = ip(entry.gateway)?;
+                if !address.contains(&gateway)
+                    || gateway == local
+                    || gateway == remote
+                    || !usable_host(network(gateway, entry.prefix)?)
+                {
+                    return Err(PolicyError::InvalidAddress.into());
+                }
+                Some(gateway)
+            };
+            families[family] = true;
+            addresses.push(TunnelAddress { address, gateway });
+        }
+        if families[1] && offer.mtu < 1280 {
+            return Err(TunPolicyError::Malformed);
+        }
+        for family in 0..2 {
+            // Core ignores allow-family for a family that has a tunnel address.
+            if !families[family] && !allowed[family] {
+                return Err(TunPolicyError::Unsupported);
+            }
+        }
+        if selected
+            .iter()
+            .any(|prefix| !families[usize::from(prefix.addr().is_ipv6())])
+        {
+            return Err(PolicyError::AddressFamily.into());
+        }
+        validate_redirects(offer.redirect_flags, redirects, families)?;
+        let mut proposed = Vec::new();
+        for entry in &offer.routes[..offer.route_count as usize] {
+            if !(-1..=1_000_000).contains(&entry.metric) {
+                return Err(TunPolicyError::Malformed);
+            }
+            if flag(entry.exclude)? {
+                return Err(TunPolicyError::Unsupported);
+            }
+            let prefix = network(ip(entry.network)?, entry.prefix)?;
+            if prefix != prefix.trunc() {
+                return Err(TunPolicyError::Malformed);
+            }
+            proposed.push(prefix);
+        }
+        for (enabled, network) in redirects.into_iter().zip(["0.0.0.0/0", "::/0"]) {
+            if enabled {
+                proposed.push(network.parse().expect("constant network"));
+            }
+        }
+        let destinations = IpNet::aggregate(&proposed);
+        if destinations != selected {
+            return Err(TunPolicyError::Routes);
+        }
+        let mut servers = offer.dns[..offer.dns_count as usize].to_vec();
+        if servers
+            .iter()
+            .any(|server| !(-128..=127).contains(&server.priority))
+        {
+            return Err(TunPolicyError::Malformed);
+        }
+        servers.sort_by_key(|server| server.priority);
+        let servers = servers
+            .iter()
+            .map(|server| ip(server.address))
+            .collect::<Result<Vec<_>, _>>()?;
+        let dns = DnsPlan::from_servers(&servers, &destinations)?;
+        Ok(Self {
+            generation: offer.generation,
+            remote,
+            mtu: offer.mtu as u16,
+            addresses,
+            destinations,
+            dns,
+        })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn remote(&self) -> IpAddr {
+        self.remote
+    }
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+    pub fn addresses(&self) -> &[TunnelAddress] {
+        &self.addresses
+    }
+    pub fn destinations(&self) -> &[IpNet] {
+        &self.destinations
+    }
+    pub fn dns(&self) -> &DnsPlan {
+        &self.dns
+    }
+}
+
+fn flag(value: u32) -> Result<bool, TunPolicyError> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(TunPolicyError::Malformed),
+    }
+}
+
+fn ip(value: Ip) -> Result<IpAddr, TunPolicyError> {
+    match value.family {
+        4 if value.bytes[4..] == [0; 12] => Ok(Ipv4Addr::new(
+            value.bytes[0],
+            value.bytes[1],
+            value.bytes[2],
+            value.bytes[3],
+        )
+        .into()),
+        6 => Ok(Ipv6Addr::from(value.bytes).into()),
+        _ => Err(TunPolicyError::Malformed),
+    }
+}
+
+fn network(address: IpAddr, prefix: u32) -> Result<IpNet, TunPolicyError> {
+    let prefix = u8::try_from(prefix).map_err(|_| TunPolicyError::Malformed)?;
+    IpNet::new(address, prefix).map_err(|_| TunPolicyError::Malformed)
+}
+
+fn usable_host(network: IpNet) -> bool {
+    usable_unicast(network.addr())
+        && !matches!(network, IpNet::V4(net) if net.prefix_len() < 31
+            && (net.addr() == net.network() || net.addr() == net.broadcast()))
+}
+
+fn validate_redirects(
+    flags: u32,
+    redirects: [bool; 2],
+    families: [bool; 2],
+) -> Result<(), TunPolicyError> {
+    // Pinned Core rgopt.hpp: enable, reroute, def1, IPv4, IPv6 only.
+    // Local/DHCP/DNS bypass, block-local, route emulation, and unknown bits need adapters.
+    const SUPPORTED: u32 = 1 | 2 | 16 | 256 | 512;
+    if flags & !SUPPORTED != 0 || !matches!(flags & 3, 0 | 3) {
+        return Err(TunPolicyError::Unsupported);
+    }
+    let enabled = flags & 3 == 3;
+    if redirects
+        != [
+            enabled && families[0] && flags & 256 != 0,
+            enabled && families[1] && flags & 512 != 0,
+        ]
+    {
+        return Err(TunPolicyError::Malformed);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

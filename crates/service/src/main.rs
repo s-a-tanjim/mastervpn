@@ -1,0 +1,184 @@
+use mastervpn_service::Controller;
+use std::error::Error;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["--build-info"] => println!(
+            "{}",
+            serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": mastervpn_ipc::PROTOCOL_VERSION,
+                "serveMode": "readOnly",
+                "maintenanceProtocol": maintenance_protocol(),
+            })
+        ),
+        ["doctor"] => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&mastervpn_core::readiness::host_checks())?
+            );
+        }
+        ["status"] => {
+            let status = runtime()?.block_on(mastervpn_ipc::client::status())?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        ["connect", "--profile-id", id, "--revision", revision] => {
+            use std::io::Read;
+            let revision = revision.parse()?;
+            mastervpn_core::connection::ProfileRef::new(id, revision)?;
+            let mut source = zeroize::Zeroizing::new(String::new());
+            std::io::stdin()
+                .lock()
+                .take((mastervpn_core::config::MAX_PROFILE_BYTES + 1) as u64)
+                .read_to_string(&mut source)?;
+            if source.len() > mastervpn_core::config::MAX_PROFILE_BYTES {
+                return Err("The profile exceeds the 256 KiB limit.".into());
+            }
+            let status = runtime()?.block_on(mastervpn_ipc::client::request(
+                mastervpn_ipc::Command::Connect {
+                    profile_id: (*id).into(),
+                    profile_revision: revision,
+                    source,
+                    allow_bootstrap_dns: false,
+                    destinations: None,
+                },
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        [
+            "connect-openvpn",
+            "--profile-id",
+            id,
+            "--revision",
+            revision,
+        ] => {
+            use std::io::Read;
+            let revision = revision.parse()?;
+            mastervpn_core::connection::ProfileRef::new(id, revision)?;
+            let mut input = zeroize::Zeroizing::new(String::new());
+            let limit = mastervpn_ipc::frame::MAX_MESSAGE_BYTES;
+            std::io::stdin()
+                .lock()
+                .take((limit + 1) as u64)
+                .read_to_string(&mut input)?;
+            if input.len() > limit {
+                return Err("The OpenVPN input exceeds the message limit.".into());
+            }
+            let configuration =
+                serde_json::from_str(&input).map_err(|_| "Invalid OpenVPN input JSON.")?;
+            let status = runtime()?.block_on(mastervpn_ipc::client::request(
+                mastervpn_ipc::Command::ConnectOpenVpn {
+                    profile_id: (*id).into(),
+                    profile_revision: revision,
+                    configuration,
+                },
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        ["disconnect", "--session", id] => {
+            let status = runtime()?.block_on(mastervpn_ipc::client::request(
+                mastervpn_ipc::Command::Disconnect {
+                    session_id: (*id).into(),
+                },
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        ["wireguard-lab"] | ["wireguard-lab", "--retry"] => {
+            #[cfg(target_os = "linux")]
+            runtime()?.block_on(mastervpn_service::wireguard::run_lab(args.len() == 2))?;
+            #[cfg(not(target_os = "linux"))]
+            return Err("The isolated WireGuard experiment requires Linux.".into());
+        }
+        ["wireguard-lab", "--recover"] => {
+            #[cfg(target_os = "linux")]
+            runtime()?.block_on(mastervpn_service::wireguard::recover_lab())?;
+            #[cfg(not(target_os = "linux"))]
+            return Err("The isolated WireGuard experiment requires Linux.".into());
+        }
+        ["openvpn-transport-lab", "--recover", "--owner", uid] => {
+            #[cfg(target_os = "linux")]
+            runtime()?.block_on(mastervpn_service::openvpn::recover_lab(uid.parse()?))?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = uid;
+                return Err("The isolated OpenVPN transport experiment requires Linux.".into());
+            }
+        }
+        ["wireguard-session-lab", "--owner", uid] => {
+            #[cfg(target_os = "linux")]
+            runtime()?.block_on(mastervpn_service::wireguard::run_session_lab(uid.parse()?))?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = uid;
+                return Err("The isolated WireGuard experiment requires Linux.".into());
+            }
+        }
+        ["serve", "--allow-uid", uid] => {
+            let controller = Controller::new(uid.parse()?)?;
+            #[cfg(target_os = "linux")]
+            {
+                mastervpn_service::linux::require_root()?;
+                runtime()?.block_on(mastervpn_service::linux::serve(controller))?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = controller;
+                return Err(
+                    "The system controller is currently implemented for Linux only.".into(),
+                );
+            }
+        }
+        ["serve-lab", "--allow-uid", uid] => {
+            #[cfg(target_os = "linux")]
+            runtime()?.block_on(mastervpn_service::linux::serve_lab(uid.parse()?))?;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = uid;
+                return Err("The isolated controller experiment requires Linux.".into());
+            }
+        }
+        ["--help"] | ["-h"] => println!(
+            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service connect --profile-id <uuid> --revision <number> < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
+        ),
+        _ => {
+            return Err(
+                "Use doctor, status, serve --allow-uid <ordinary-user-uid>, or wireguard-lab. See --help.".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+fn maintenance_protocol() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        mastervpn_service::linux::MAINTENANCE_PROTOCOL
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}

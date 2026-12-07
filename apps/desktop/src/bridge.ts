@@ -1,0 +1,135 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import type {
+  ImportPreview,
+  ImportStep,
+  ImportMaterial,
+  ProfileRecord,
+  RuntimeStatus,
+  DiagnosticPreview,
+  ProfileSettings,
+  ProfileEditPreview,
+  EditableSettings,
+  OpenVpnConnectionOptions,
+  OpenVpnConnectInput,
+  WireGuardConnectInput,
+  WireGuardConnectionOptions,
+  AuthenticationPrompt,
+  AuthenticationResponse,
+} from "./bindings/models";
+
+export const isDesktop = () => isTauri();
+const desktopOnly = () =>
+  Promise.reject(
+    new Error("Open the MasterVPN desktop app to manage your profiles."),
+  );
+
+export const backend = {
+  settings: (id: string): Promise<ProfileSettings> =>
+    isDesktop() ? invoke("profile_settings", { id }) : desktopOnly(),
+  previewEdit: (
+    id: string,
+    expectedRevision: number,
+    settings: EditableSettings,
+  ): Promise<ProfileEditPreview> =>
+    isDesktop()
+      ? invoke("preview_profile_edit", { id, expectedRevision, settings })
+      : desktopOnly(),
+  saveEdit: (token: string): Promise<ProfileRecord> =>
+    isDesktop() ? invoke("save_profile_edit", { token }) : desktopOnly(),
+  storageStatus: (): Promise<boolean> =>
+    isDesktop() ? invoke("profile_storage_status") : Promise.resolve(false),
+  cleanupCredentials: (): Promise<void> =>
+    isDesktop() ? invoke("cleanup_profile_credentials") : desktopOnly(),
+  previewDiagnostics: (): Promise<DiagnosticPreview> =>
+    isDesktop() ? invoke("preview_diagnostics") : desktopOnly(),
+  discardDiagnostics: (token: string): Promise<void> =>
+    isDesktop() ? invoke("discard_diagnostics", { token }) : desktopOnly(),
+  exportDiagnostics: (token: string): Promise<string> =>
+    isDesktop() ? invoke("export_diagnostics", { token }) : desktopOnly(),
+  status: (): Promise<RuntimeStatus> =>
+    isDesktop()
+      ? invoke("runtime_status")
+      : Promise.resolve({
+          platform: "browser",
+          version: "0.1.0",
+          controllerAvailable: false,
+          supportedProtocols: [],
+          controllerReachable: false,
+          connection: null,
+          checks: [],
+          message:
+            "This is a preview. Open the desktop app to import and securely store profiles.",
+        }),
+  profiles: (): Promise<ProfileRecord[]> =>
+    isDesktop() ? invoke("list_profiles") : Promise.resolve([]),
+  openVpnOptions: (
+    id: string,
+    expectedRevision: number,
+  ): Promise<OpenVpnConnectionOptions> =>
+    isDesktop()
+      ? invoke("openvpn_connection_options", { id, expectedRevision })
+      : desktopOnly(),
+  wireguardOptions: (
+    id: string,
+    expectedRevision: number,
+  ): Promise<WireGuardConnectionOptions> =>
+    isDesktop()
+      ? invoke("wireguard_connection_options", { id, expectedRevision })
+      : desktopOnly(),
+  connect: (
+    id: string,
+    input?: OpenVpnConnectInput | WireGuardConnectInput,
+  ): Promise<RuntimeStatus> =>
+    isDesktop()
+      ? input && "remote" in input
+        ? invoke("connect_openvpn_profile", { id, input })
+        : invoke("connect_profile", { id, input })
+      : desktopOnly(),
+  disconnect: (sessionId: string): Promise<RuntimeStatus> =>
+    isDesktop() ? invoke("disconnect_session", { sessionId }) : desktopOnly(),
+  authentication: (sessionId: string): Promise<AuthenticationPrompt> =>
+    isDesktop()
+      ? invoke("authentication_prompt", { sessionId })
+      : desktopOnly(),
+  answerAuthentication: (
+    input: AuthenticationResponse,
+  ): Promise<RuntimeStatus> =>
+    isDesktop() ? invoke("answer_authentication", { input }) : desktopOnly(),
+  preview: (content: string): Promise<ImportStep> =>
+    isDesktop() ? invoke("preview_import", { content }) : desktopOnly(),
+  completeImport: (
+    token: string,
+    materials: ImportMaterial[],
+  ): Promise<ImportPreview> =>
+    isDesktop()
+      ? invoke("complete_import", { token, materials })
+      : desktopOnly(),
+  completeImportFiles: (
+    token: string,
+    contents: string[],
+  ): Promise<ImportPreview> =>
+    isDesktop()
+      ? invoke("complete_import_files", { token, contents })
+      : desktopOnly(),
+  discard: (token: string): Promise<void> =>
+    isDesktop() ? invoke("discard_import", { token }) : desktopOnly(),
+  save: (
+    token: string,
+    name: string,
+    remember: boolean,
+  ): Promise<ProfileRecord> =>
+    isDesktop()
+      ? invoke("save_import", { token, name, remember })
+      : desktopOnly(),
+  rename: (id: string, name: string): Promise<void> =>
+    isDesktop() ? invoke("rename_profile", { id, name }) : desktopOnly(),
+  delete: (id: string): Promise<void> =>
+    isDesktop() ? invoke("delete_profile", { id }) : desktopOnly(),
+};
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return typeof error === "string"
+    ? error
+    : "The operation could not finish. Please try again.";
+}

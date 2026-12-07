@@ -1,0 +1,340 @@
+use super::*;
+use std::net::IpAddr;
+
+/// Directives that are accepted and dropped from the normalized profile. Each
+/// is logging, Windows-only, or local tuning whose engine default is safe;
+/// routing is chosen in the app. Arguments are never interpreted or stored.
+const IGNORED: [&str; 9] = [
+    "verb",
+    "mute",
+    "float",
+    "route-method",
+    "explicit-exit-notify",
+    "tun-mtu",
+    "mssfix",
+    "reneg-sec",
+    "redirect-gateway",
+];
+
+/// Server-authentication EKU names that OpenVPN Core compares exactly.
+const SERVER_EKU: [&str; 2] = ["TLS Web Server Authentication", "1.3.6.1.5.5.7.3.1"];
+
+pub(super) fn parse(
+    source: Zeroizing<String>,
+    allow_files: bool,
+) -> Result<OpenVpnDraft, ImportError> {
+    if source.is_empty() || source.len() > MAX_PROFILE_BYTES {
+        return Err(invalid(1, "Choose a nonempty profile of at most 256 KiB."));
+    }
+    if source
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+    {
+        return Err(invalid(1, "Unsupported control characters."));
+    }
+    let mut options = BTreeMap::new();
+    let mut remotes = Vec::new();
+    let mut blocks = BTreeMap::new();
+    let mut required = BTreeMap::new();
+    let mut ignored: Vec<&'static str> = Vec::new();
+    let mut lines = source.trim_start_matches('\u{feff}').lines().enumerate();
+    while let Some((index, raw)) = lines.next() {
+        let number = index + 1;
+        let tokens = lex::tokens(raw.trim_end_matches('\r'), number)?;
+        if tokens.is_empty() {
+            continue;
+        }
+        let name = tokens[0].as_str();
+        if name.starts_with('<') {
+            let name = name
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .ok_or_else(|| invalid(number, "Unsupported inline block."))?;
+            if tokens.len() != 1
+                || !matches!(name, "ca" | "cert" | "key" | "tls-auth" | "tls-crypt")
+                || blocks.contains_key(name)
+                || MaterialKind::from_tag(name).is_some_and(|k| required.contains_key(&k))
+            {
+                return Err(invalid(number, "Unknown or duplicate inline block."));
+            }
+            let closing = format!("</{name}>");
+            let mut body = Zeroizing::new(String::with_capacity(16_384));
+            let mut body_bytes = 0;
+            let mut closed = false;
+            for (_, value) in lines.by_ref() {
+                if value.trim() == closing {
+                    closed = true;
+                    break;
+                }
+                body_bytes += value.len() + 1;
+                if body_bytes > 16_384 {
+                    return Err(invalid(number, "Inline material exceeds 16 KiB."));
+                }
+                // PEM readers differ on comments inside encoded material.
+                // Remove them before handing canonical text to an engine.
+                if value.trim().is_empty() || value.trim().starts_with('#') {
+                    continue;
+                }
+                writeln!(&mut *body, "{}", value.trim()).unwrap();
+            }
+            if !closed {
+                return Err(invalid(number, "Unclosed inline block."));
+            }
+            blocks.insert(name.to_owned(), (number, body));
+            continue;
+        }
+        if let Some(kind) = MaterialKind::from_tag(name) {
+            if !allow_files {
+                return Err(invalid(
+                    number,
+                    "Certificate/key paths require explicit file selection during import.",
+                ));
+            }
+            if !(tokens.len() == 2 || (kind == MaterialKind::TlsAuth && tokens.len() == 3))
+                || !reference_is_safe(&tokens[1])
+                || blocks.contains_key(name)
+                || required.insert(kind, number).is_some()
+            {
+                return Err(invalid(
+                    number,
+                    "Invalid or duplicate material reference. Traversal, URLs, and inline placeholders are unsupported.",
+                ));
+            }
+            if tokens.len() == 3 {
+                if !matches!(tokens[2].as_str(), "0" | "1") || options.contains_key("key-direction")
+                {
+                    return Err(invalid(number, "Invalid or duplicate key direction."));
+                }
+                options.insert(
+                    "key-direction".into(),
+                    vec![Zeroizing::new("key-direction".into()), tokens[2].clone()],
+                );
+            }
+            continue;
+        }
+        if name == "remote" {
+            if !(2..=4).contains(&tokens.len()) || remotes.len() == 8 {
+                return Err(invalid(
+                    number,
+                    "Use one to eight remote servers with optional port and transport.",
+                ));
+            }
+            remotes.push((number, tokens));
+            continue;
+        }
+        if let Some(&known) = IGNORED.iter().find(|&&known| known == name) {
+            if !ignored.contains(&known) {
+                ignored.push(known);
+            }
+            continue;
+        }
+        let args = &tokens[1..];
+        let valid = match name {
+            "client" | "nobind" | "persist-key" | "persist-tun" | "auth-user-pass" => {
+                args.is_empty()
+            }
+            "dev" => args.len() == 1 && *args[0] == "tun",
+            "proto" => args.len() == 1 && protocol(&args[0]).is_some(),
+            "remote-cert-tls" => args.len() == 1 && *args[0] == "server",
+            "remote-cert-eku" => args.len() == 1 && SERVER_EKU.contains(&args[0].as_str()),
+            "key-direction" => args.len() == 1 && matches!(args[0].as_str(), "0" | "1"),
+            "cipher" => args.len() == 1 && aead(&args[0]),
+            "auth" => args.len() == 1 && matches!(args[0].as_str(), "SHA256" | "SHA384" | "SHA512"),
+            "tls-version-min" => args.len() == 1 && matches!(args[0].as_str(), "1.2" | "1.3"),
+            "data-ciphers" => {
+                args.len() == 1 && {
+                    let values: Vec<_> = args[0].split(':').collect();
+                    !values.is_empty()
+                        && values.len() <= 3
+                        && values.iter().all(|v| aead(v))
+                        && values
+                            .iter()
+                            .enumerate()
+                            .all(|(i, v)| !values[..i].contains(v))
+                }
+            }
+            "static-challenge" => {
+                args.len() == 2
+                    && Challenge::from_profile(&args[0], false).is_ok()
+                    && matches!(args[1].as_str(), "0" | "1")
+            }
+            _ => {
+                return Err(invalid(
+                    number,
+                    "Unsupported directive. Scripts, plugins, nested files, compression, and unlisted options are not imported.",
+                ));
+            }
+        };
+        if !valid || options.insert(name.to_owned(), tokens).is_some() {
+            return Err(invalid(number, "Invalid arguments or duplicate directive."));
+        }
+    }
+    if !options.contains_key("client")
+        || !options.contains_key("dev")
+        || !(options.contains_key("remote-cert-tls") || options.contains_key("remote-cert-eku"))
+        || remotes.is_empty()
+    {
+        return Err(invalid(
+            1,
+            "Require client, dev tun, a server certificate check (remote-cert-tls server or remote-cert-eku), and a remote server.",
+        ));
+    }
+    let password = options.contains_key("auth-user-pass");
+    if options.contains_key("static-challenge") && !password {
+        return Err(invalid(
+            1,
+            "Static challenges require username/password authentication.",
+        ));
+    }
+    let certificate = !password
+        || blocks.contains_key("cert")
+        || blocks.contains_key("key")
+        || required.contains_key(&MaterialKind::ClientCertificate)
+        || required.contains_key(&MaterialKind::PrivateKey);
+    for kind in [
+        MaterialKind::Ca,
+        MaterialKind::ClientCertificate,
+        MaterialKind::PrivateKey,
+    ] {
+        if kind != MaterialKind::Ca && !certificate {
+            continue;
+        }
+        if !blocks.contains_key(kind.tag()) && !required.contains_key(&kind) {
+            if !allow_files {
+                return Err(invalid(
+                    1,
+                    "Required inline certificate/key material is missing.",
+                ));
+            }
+            required.insert(kind, 1);
+        }
+    }
+    let has = |name: &str| {
+        blocks.contains_key(name)
+            || MaterialKind::from_tag(name).is_some_and(|k| required.contains_key(&k))
+    };
+    if (has("tls-auth") && has("tls-crypt"))
+        || (options.contains_key("key-direction") && !has("tls-auth"))
+    {
+        return Err(invalid(
+            1,
+            "Choose one control-channel key type. Key direction requires tls-auth.",
+        ));
+    }
+    let default_protocol = options
+        .get("proto")
+        .and_then(|v| protocol(&v[1]))
+        .unwrap_or("udp");
+    let mut endpoints = Vec::new();
+    let mut selected_remotes = Vec::new();
+    let mut normalized = Zeroizing::new(String::with_capacity(MAX_PROFILE_BYTES));
+    for (name, tokens) in &options {
+        normalized.push_str(name);
+        if name == "proto" {
+            normalized.push(' ');
+            lex::quote(protocol(&tokens[1]).unwrap(), &mut normalized);
+        } else {
+            for token in &tokens[1..] {
+                normalized.push(' ');
+                lex::quote(token, &mut normalized);
+            }
+        }
+        normalized.push('\n');
+    }
+    if !options.contains_key("tls-version-min") {
+        normalized.push_str("tls-version-min \"1.2\"\n");
+    }
+    for (number, tokens) in remotes {
+        let host = tokens[1].as_str();
+        let port = tokens.get(2).map(|s| s.as_str()).unwrap_or("1194");
+        let transport = match tokens.get(3) {
+            Some(p) => {
+                protocol(p).ok_or_else(|| invalid(number, "Unsupported remote transport."))?
+            }
+            None => default_protocol,
+        };
+        let address = host.parse::<IpAddr>().ok();
+        let endpoint = if address.is_some_and(|a| a.is_ipv6()) {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let endpoint = parse_endpoint(&endpoint).map_err(|_| {
+            invalid(
+                number,
+                "Use a numeric IP or DNS hostname and a port from 1 to 65535.",
+            )
+        })?;
+        if endpoint
+            .socket_addr()
+            .map(|socket| socket.ip())
+            .is_some_and(|a| {
+                !crate::policy::usable_unicast(a)
+                    || (transport.contains('4') && a.is_ipv6())
+                    || (transport.contains('6') && a.is_ipv4())
+            })
+        {
+            return Err(invalid(
+                number,
+                "The remote address is unusable or conflicts with its transport family.",
+            ));
+        }
+        writeln!(
+            &mut *normalized,
+            "remote {} {} {transport}",
+            endpoint.host(),
+            endpoint.port()
+        )
+        .unwrap();
+        endpoints.push(format!("{} ({transport})", endpoint));
+        selected_remotes.push(Remote {
+            endpoint,
+            transport,
+        });
+    }
+    let auth = if password && certificate {
+        "Username/password and a client certificate are required."
+    } else if password {
+        "This profile requires a username and password."
+    } else {
+        "This profile uses an inline client certificate and private key."
+    };
+    Ok(OpenVpnDraft {
+        summary: ProfileSummary {
+            protocol: Protocol::OpenVPN,
+            addresses: vec![],
+            endpoints,
+            dns_servers: vec![],
+            routes: vec![],
+            peer_count: 0,
+            routing: RoutingMode::ServerAssigned,
+            warnings: vec![
+                "Saving this profile does not verify its certificates or the VPN server.".into(),
+                auth.into(),
+            ],
+        },
+        source: normalized,
+        blocks,
+        required,
+        remotes: selected_remotes,
+        requires_password: password,
+        ignored,
+        static_challenge: options.get("static-challenge").map(|option| {
+            Challenge::from_profile(&option[1], *option[2] == "1")
+                .expect("validated static challenge")
+        }),
+    })
+}
+
+// References are discarded, never interpreted as paths or used for I/O.
+fn reference_is_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value != "[inline]"
+        && !value.contains("://")
+        && !value.starts_with("\\\\")
+        && !value.starts_with("//")
+        && !value.chars().any(|c| c.is_control())
+        && !value.split(['/', '\\']).any(|part| part == "..")
+        && !value.ends_with(['/', '\\'])
+        && value != "."
+}

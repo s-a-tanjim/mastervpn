@@ -1,0 +1,520 @@
+#include "adapter.h"
+// Disable free-text logging before all Core headers, including external transport.
+#define OPENVPN_LOG(...) do {} while (false)
+#define OPENVPN_LOG_NTNL(...) do {} while (false)
+#define OPENVPN_LOG_STRING(...) do {} while (false)
+// Follow the upstream embedding example: one translation unit keeps logging
+// macros and conditional class definitions consistent throughout Core.
+#include <client/ovpncli.cpp>
+#include <openvpn/common/options.hpp>
+#include <openssl/crypto.h>
+#include <openssl/sha.h>
+#ifdef MVP_OVPN_TEST_TRANSPORT
+#include "test_transport.hpp"
+#endif
+#include <atomic>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
+#include "tun_negotiation.hpp"
+#include "auth_exchange.hpp"
+#include "remote_selection.hpp"
+#include "transport_gate.hpp"
+#include "failure.hpp"
+#ifdef MVP_OVPN_TEST_TRANSPORT
+#include "test_tun_fixture.hpp"
+#include "test_transport_socket.hpp"
+#endif
+
+namespace {
+namespace api = openvpn::ClientAPI;
+constexpr size_t profile_limit = 256 * 1024;
+void initialize() {
+    // Core's static helpers also require process initialization (not just clients).
+    static api::OpenVPNClientHelper process;
+}
+bool valid_buffer(const uint8_t *data, size_t size, size_t limit) {
+    return size <= limit && (size == 0 || (data && !std::memchr(data, 0, size)));
+}
+std::string copy(const uint8_t *data, size_t size) {
+    return size ? std::string(reinterpret_cast<const char *>(data), size) : std::string();
+}
+struct Wipe {
+    std::string &text;
+    ~Wipe() { if (!text.empty()) OPENSSL_cleanse(text.data(), text.size()); }
+};
+// Use upstream tokenization so quoting, inline blocks, and escaped options have
+// the same meaning at the policy gate and in the engine. Never merge file paths.
+bool allowed_profile(const std::string &text, bool &password_only, RemoteSelection &selection) {
+    openvpn::OptionList options;
+    openvpn::OptionList::Limits limits("Profile too large", profile_limit * 4, 64, 16, 16384, 64);
+    options.parse_from_config(text, &limits);
+    std::set<std::string> seen;
+    size_t remotes = 0;
+    const std::set<std::string> allowed = {"client", "dev", "proto", "remote", "nobind",
+        "persist-key", "persist-tun", "auth-user-pass", "remote-cert-tls", "remote-cert-eku", "static-challenge",
+        "ca", "cert", "key", "tls-auth", "tls-crypt", "key-direction", "cipher", "data-ciphers",
+        "auth", "tls-version-min"};
+    const std::set<std::string> inline_only = {"ca", "cert", "key", "tls-auth", "tls-crypt"};
+    for (const auto &option : options) {
+        const auto &name = option.ref(0);
+        if (!allowed.count(name)) return false;
+        if (name != "remote" && !seen.insert(name).second) return false;
+        if (inline_only.count(name)) {
+            if (!option.meta() || option.size() != 2 || !option.is_multiline()) return false;
+        } else if (option.meta()) return false;
+        if (name == "remote") {
+            if (++remotes > 8 || option.size() < 2 || option.size() > 4) return false;
+        }
+        if (name == "dev" && (option.size() != 2 || option.ref(1) != "tun")) return false;
+        if (name == "auth-user-pass" && option.size() != 1) return false;
+        if (name == "remote-cert-tls" && (option.size() != 2 || option.ref(1) != "server")) return false;
+        if (name == "remote-cert-eku" && (option.size() != 2
+            || (option.ref(1) != "TLS Web Server Authentication" && option.ref(1) != "1.3.6.1.5.5.7.3.1"))) return false;
+        if (name == "static-challenge" && (option.size() != 3
+            || !AuthExchange::safe_text(option.ref(1), MVP_AUTH_MAX_PROMPT)
+            || (option.ref(2) != "0" && option.ref(2) != "1"))) return false;
+    }
+    password_only = seen.count("auth-user-pass") && !seen.count("cert") && !seen.count("key");
+    if (!(remotes && seen.count("client") && seen.count("dev") && seen.count("ca")
+        && (seen.count("remote-cert-tls") || seen.count("remote-cert-eku")) && (password_only || (seen.count("cert") && seen.count("key"))))) return false;
+    options.update_map();
+    return selection.load(options);
+}
+uint64_t counter(long long value) { return value < 0 ? 0 : static_cast<uint64_t>(value); }
+}
+
+struct mvp_ovpn : NegotiatingClient {
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> run_ready{false};
+    std::atomic<bool> ever_ready{false};
+    std::thread worker;
+    std::mutex mutex;
+    mvp_snapshot snapshot{};
+    AuthExchange auth;
+    RemoteSelection remotes;
+    unsigned char profile_digest[SHA256_DIGEST_LENGTH]{};
+    bool requires_password = false;
+    bool credentials_ready = false;
+    uint64_t auth_joined_generation = 0;
+#ifdef MVP_OVPN_TEST_TRANSPORT
+    uint32_t test_tun = 0;
+    uint32_t test_auth = 0;
+    bool test_socket = false;
+    TransportGate<FixtureTransportSocket> transport;
+#else
+    TransportGate<> transport;
+#endif
+
+    void note_locked(uint32_t event) {
+        snapshot.event = event;
+        if (snapshot.event_count != std::numeric_limits<uint64_t>::max()) ++snapshot.event_count;
+    }
+    void fail_locked(uint32_t cause) {
+        if (cancelled.load() || !cause) return;
+        if (mastervpn::failure_priority(cause) > mastervpn::failure_priority(snapshot.failure))
+            snapshot.failure = cause;
+        snapshot.connected = 0;
+    }
+    void finish_status(const api::Status &status) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (status.error) {
+            const auto cause = mastervpn::failure_label(status.status);
+            if (cause) fail_locked(cause);
+            else if (!snapshot.failure && auth.state() != MVP_AUTH_DYNAMIC && auth.state() != MVP_AUTH_WAITING)
+                fail_locked(MVP_FAILURE_ENGINE);
+        }
+        // An interrupted deferred authentication exchange cannot be treated as
+        // an ordinary timeout and replayed by this host's retry policy.
+        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_UNSUPPORTED);
+    }
+    void note(uint32_t event) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (event == MVP_EVENT_TRANSPORT_DENIED || event == MVP_EVENT_TUN_DENIED)
+            fail_locked(MVP_FAILURE_POLICY);
+        else if (event == MVP_EVENT_ENGINE_ERROR) fail_locked(MVP_FAILURE_ENGINE);
+        note_locked(event);
+    }
+    void sample() {
+        if (!ever_ready.load()) return;
+        const auto tun = tun_stats();
+        const auto transport = transport_stats();
+        std::lock_guard<std::mutex> lock(mutex);
+        snapshot.tun_bytes_in = counter(tun.bytesIn);
+        snapshot.tun_bytes_out = counter(tun.bytesOut);
+        snapshot.transport_bytes_in = counter(transport.bytesIn);
+        snapshot.transport_bytes_out = counter(transport.bytesOut);
+        snapshot.stats_available = tun.bytesIn >= 0 && tun.bytesOut >= 0
+            && transport.bytesIn >= 0 && transport.bytesOut >= 0;
+    }
+    void connect_run() override {
+        // Core enables cross-thread stop/stats immediately before this hook.
+        // Check intent after publishing readiness so startup cannot lose cancel.
+        ever_ready.store(true);
+        run_ready.store(true);
+        struct Reset {
+            std::atomic<bool> &ready;
+            ~Reset() { ready.store(false); }
+        } reset{run_ready};
+        if (cancelled.load()) stop();
+        api::OpenVPNClient::connect_run();
+    }
+    void cancel() {
+        cancelled.store(true);
+        { std::lock_guard<std::mutex> lock(mutex); auth.cancel(); snapshot.connected = 0; }
+        cancel_offer();
+        transport.cancel();
+        if (run_ready.load()) stop();
+    }
+    void event(const api::Event &event) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        uint32_t kind = MVP_EVENT_PROGRESS;
+        const auto cause = mastervpn::failure_label(event.name);
+        fail_locked(cause);
+        if (event.name == "AUTH_FAILED") {
+            kind = MVP_EVENT_AUTH_FAILED;
+            auth.failed();
+        } else if (event.name == "DYNAMIC_CHALLENGE") {
+            kind = auth.set_dynamic(event.info) ? MVP_EVENT_AUTH_REQUIRED : MVP_EVENT_ENGINE_ERROR;
+        } else if (event.name == "AUTH_PENDING") {
+            kind = MVP_EVENT_AUTH_REQUIRED;
+            auth.waiting();
+        }
+        else if (cause || event.error || event.fatal) {
+            kind = MVP_EVENT_ENGINE_ERROR;
+            if (!cause) fail_locked(MVP_FAILURE_ENGINE);
+        }
+        if (kind == MVP_EVENT_ENGINE_ERROR && auth.state() == MVP_AUTH_INVALID)
+            fail_locked(MVP_FAILURE_UNSUPPORTED);
+        if (event.error || event.fatal || event.name == "DISCONNECTED" || event.name == "RECONNECTING"
+            || event.name == "CONNECTING" || event.name == "PAUSE" || event.name == "RESUME"
+            || kind == MVP_EVENT_AUTH_REQUIRED || kind == MVP_EVENT_AUTH_FAILED) snapshot.connected = 0;
+        else if (event.name == "CONNECTED" && !cancelled.load() && !snapshot.failure && snapshot.phase == MVP_RUNNING && !snapshot.connected) {
+            if (snapshot.connection_generation == std::numeric_limits<uint64_t>::max()) { kind = MVP_EVENT_ENGINE_ERROR; fail_locked(MVP_FAILURE_ENGINE); }
+            else { ++snapshot.connection_generation; snapshot.connected = 1; }
+        }
+        note_locked(kind);
+    }
+    void log(const api::LogInfo &) override {} // Engine text may contain credentials or identifiers.
+    void acc_event(const api::AppCustomControlMessageEvent &) override {}
+    bool pause_on_connection_timeout() override { return false; }
+    bool remote_override_enabled() override { return remotes.pinned(); }
+    void remote_override(api::RemoteOverride &out) override {
+        if (cancelled.load()) { out = {}; out.error = "Transport selection cancelled"; }
+        else out = remotes.get();
+    }
+    bool socket_protect(openvpn_io::detail::socket_type socket, std::string remote, bool ipv6) override {
+        if (!cancelled.load() && remotes.pinned() && transport.protect(socket, remotes.target(), remote, ipv6)
+            && !cancelled.load()) return true;
+        note(MVP_EVENT_TRANSPORT_DENIED);
+        return false;
+    }
+#ifdef MVP_OVPN_TEST_TRANSPORT
+    bool test_auth_credentials(uint32_t fixture) {
+        if (!state || !state->creds) return false;
+        auto password = state->creds->get_password(); Wipe wipe{password};
+        return state->creds->get_username() == "test"
+            && password == (fixture == 1 ? "CRV1::test-state::123456" : "CRV1::test-state::");
+    }
+    openvpn::TransportClientFactory *new_transport_factory(const openvpn::ExternalTransport::Config &config) override {
+        std::function<void()> negotiate;
+        if (test_tun) negotiate = [this] {
+            configure_test_tun(*this, test_tun_source(test_tun));
+            openvpn::ScopedFD fd(tun_builder_establish());
+            if (!fd.defined()) throw std::runtime_error("Test TUN proposal refused");
+            // Ownership-only fixture. It never performs packet I/O or reports connected.
+            tun_builder_teardown(true);
+        };
+        if (test_auth) negotiate = [this] {
+            api::Event fixture;
+            fixture.name = test_auth == 4 ? "AUTH_PENDING" : test_auth == 5 ? "AUTH_FAILED" : "DYNAMIC_CHALLENGE";
+            fixture.info = test_auth == 2 ? "CRV1::test-state:dGVzdA==:Approve sign-in"
+                : test_auth == 3 ? "CRV1:R,X:test-state:dGVzdA==:Invalid flags"
+                : "CRV1:R,E:test-state:dGVzdA==:One-time code";
+            event(fixture);
+            if (test_auth == 4 || test_auth == 6) return; // Keep a pending event observable on a running reactor.
+            throw std::runtime_error("Synthetic authentication exchange completed");
+        };
+        if (test_socket) negotiate = [this] {
+            int pipe[2];
+            if (::pipe2(pipe, O_CLOEXEC) < 0) throw std::runtime_error("Synthetic socket fixture unavailable");
+            openvpn::ScopedFD reader(pipe[0]), writer(pipe[1]);
+            const auto target = remotes.get();
+            (void)socket_protect(reader(), target.ip, remotes.target().remote.family == 6);
+            throw std::runtime_error("Synthetic socket exchange completed");
+        };
+        return new WaitingTransportFactory(config.protocol, std::move(negotiate));
+    }
+#endif
+    void external_pki_cert_request(api::ExternalPKICertRequest &request) override { request.error = true; }
+    void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
+};
+
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 10; }
+extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out) {
+    if (out) *out = nullptr;
+    if (info) *info = {};
+    if (!out || !info || !length || !valid_buffer(profile, length, profile_limit)) return MVP_INVALID_ARGUMENT;
+    try {
+        initialize();
+        api::Config config;
+        config.content = copy(profile, length);
+        Wipe wipe{config.content};
+        auto client = std::make_unique<mvp_ovpn>();
+        if (!allowed_profile(config.content, config.disableClientCert, client->remotes)) return MVP_UNSUPPORTED;
+        config.connTimeout = 5;
+        // Avoid Core 3.11.8's convenience-timer destruction after its io_context.
+        config.clockTickMS = 0;
+        config.googleDnsFallback = false;
+        config.autologinSessions = false;
+        config.retryOnAuthFailed = false;
+        config.tunPersist = false;
+        config.compressionMode = "no";
+        const auto evaluated = client->eval_config(config);
+        if (evaluated.error) return MVP_INVALID_PROFILE;
+        if (evaluated.privateKeyPasswordRequired || (evaluated.externalPki && !config.disableClientCert)) return MVP_UNSUPPORTED;
+        client->requires_password = !evaluated.autologin;
+        if (!evaluated.staticChallenge.empty()
+            && !client->auth.set_static(evaluated.staticChallenge, evaluated.staticChallengeEcho)) return MVP_UNSUPPORTED;
+        if (!SHA256(profile, length, client->profile_digest)) return MVP_ENGINE_ERROR;
+        info->requires_password = client->requires_password;
+        info->static_challenge = !evaluated.staticChallenge.empty();
+        info->challenge_echo = evaluated.staticChallengeEcho;
+        *out = client.release();
+        return MVP_OK;
+    } catch (...) { return MVP_INVALID_PROFILE; }
+}
+
+extern "C" int mvp_ovpn_credentials(mvp_ovpn *client, const uint8_t *user, size_t user_size,
+    const uint8_t *pass, size_t pass_size, const uint8_t *response, size_t response_size) {
+    if (!client || !valid_buffer(user, user_size, 4096) || !valid_buffer(pass, pass_size, 4096)
+        || !valid_buffer(response, response_size, 4096)) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->credentials_ready) return MVP_INVALID_STATE;
+        if ((client->auth.state() == MVP_AUTH_STATIC) != (response_size != 0)) return MVP_INVALID_ARGUMENT;
+        api::ProvideCreds creds;
+        Wipe u{creds.username}, p{creds.password}, r{creds.response};
+        creds.username = copy(user, user_size); creds.password = copy(pass, pass_size);
+        creds.response = copy(response, response_size);
+        if (client->provide_creds(creds).error) return MVP_ENGINE_ERROR;
+        client->credentials_ready = true;
+        client->auth.consume();
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+
+extern "C" int mvp_ovpn_transport_pin(mvp_ovpn *client, const mvp_transport_target *target) {
+    if (!client || !target || !RemoteSelection::valid(*target)) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->remotes.pinned()) return MVP_INVALID_STATE;
+        return client->remotes.pin(*target) ? MVP_OK : MVP_INVALID_PROFILE;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+
+extern "C" int mvp_ovpn_transport_pin_resolved(mvp_ovpn *client, uint32_t remote_index,
+    const mvp_transport_target *target) {
+    if (!client || !target || !RemoteSelection::valid(*target)) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->remotes.pinned()) return MVP_INVALID_STATE;
+        return client->remotes.pin_resolved(remote_index, *target) ? MVP_OK : MVP_INVALID_PROFILE;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+
+extern "C" int mvp_ovpn_start(mvp_ovpn *client) {
+    if (!client) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->snapshot.failure
+            || (client->remotes.requires_pin() && !client->remotes.pinned())
+            || ((client->requires_password || client->auth.state() == MVP_AUTH_STATIC) && !client->credentials_ready)) return MVP_INVALID_STATE;
+        if (client->cancelled.load()) { client->snapshot.phase = MVP_CANCELLED; return MVP_OK; }
+        client->worker = std::thread([client] {
+            bool error = false;
+            try {
+                if (!client->cancelled.load()) {
+                    auto result = client->connect();
+                    Wipe wipe{result.message};
+                    Wipe label{result.status};
+                    error = result.error;
+                    client->finish_status(result);
+                }
+                client->sample();
+            } catch (...) {
+                error = true;
+                api::Status unknown; unknown.error = true;
+                client->finish_status(unknown);
+            }
+            client->close_offer();
+            client->transport.close();
+            std::lock_guard<std::mutex> done(client->mutex);
+            client->auth.finish();
+            client->snapshot.connected = 0;
+            client->snapshot.phase = client->cancelled.load() ? MVP_CANCELLED
+                : (error || client->snapshot.failure) ? MVP_FAILED : MVP_FINISHED;
+        });
+        client->snapshot.phase = MVP_RUNNING;
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_cancel(mvp_ovpn *client) {
+    if (!client) return MVP_INVALID_ARGUMENT;
+    try { client->cancel(); return MVP_OK; }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_snapshot(mvp_ovpn *client, mvp_snapshot *out) {
+    if (out) *out = {};
+    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    try {
+        if (client->run_ready.load()) client->sample();
+        std::lock_guard<std::mutex> lock(client->mutex);
+        *out = client->snapshot;
+        if (client->cancelled.load()) out->connected = 0;
+        return MVP_OK;
+    }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_destroy(mvp_ovpn *client) {
+    if (!client) return MVP_OK;
+    try {
+        client->cancel();
+        if (client->worker.joinable()) client->worker.join();
+        delete client;
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+
+extern "C" int mvp_ovpn_auth_read(mvp_ovpn *client, mvp_auth_offer *out) {
+    if (out) *out = {};
+    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        *out = client->auth.read();
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_auth_reply(mvp_ovpn *source, uint64_t generation, mvp_ovpn *target,
+    const uint8_t *response, size_t length) {
+    if (!source || !target || source == target || !generation || !valid_buffer(response, length, 4096)) return MVP_INVALID_ARGUMENT;
+    try {
+        std::scoped_lock lock(source->mutex, target->mutex);
+        if (!source->auth.pending(generation) || source->cancelled.load() || target->cancelled.load()
+            || (source->snapshot.phase != MVP_FINISHED && source->snapshot.phase != MVP_FAILED)
+            || source->auth_joined_generation != generation || source->worker.joinable()
+            || source->snapshot.failure
+            || target->snapshot.phase != MVP_READY || target->credentials_ready) return MVP_INVALID_STATE;
+        if (CRYPTO_memcmp(source->profile_digest, target->profile_digest, SHA256_DIGEST_LENGTH) != 0
+            || !source->remotes.same_selection(target->remotes)) return MVP_INVALID_PROFILE;
+        if (source->auth.response_required() && !length) return MVP_INVALID_ARGUMENT;
+        api::ProvideCreds creds;
+        Wipe r{creds.response}, c{creds.dynamicChallengeCookie};
+        creds.response = copy(response, length);
+        creds.dynamicChallengeCookie = source->auth.private_cookie();
+        if (target->provide_creds(creds).error) return MVP_ENGINE_ERROR;
+        target->credentials_ready = true;
+        target->auth.consume();
+        source->auth.consume();
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+
+extern "C" int mvp_ovpn_auth_join(mvp_ovpn *source, uint64_t generation) {
+    if (!source || !generation) return MVP_INVALID_ARGUMENT;
+    try {
+        {
+            std::lock_guard<std::mutex> lock(source->mutex);
+            if (!source->auth.pending(generation) || source->cancelled.load() || source->snapshot.failure
+                || (source->snapshot.phase != MVP_FINISHED && source->snapshot.phase != MVP_FAILED)) return MVP_INVALID_STATE;
+        }
+        // Never hold the callback mutex while joining. The terminal snapshot is
+        // published at the end of the worker; running attempts are refused above.
+        if (source->worker.joinable()) source->worker.join();
+        std::lock_guard<std::mutex> lock(source->mutex);
+        if (!source->auth.pending(generation) || source->cancelled.load() || source->snapshot.failure) return MVP_INVALID_STATE;
+        source->auth_joined_generation = generation;
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+
+extern "C" int mvp_ovpn_tun_read(mvp_ovpn *client, mvp_tun_offer *out) {
+    if (out) *out = {};
+    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    try { *out = client->read_offer(); return MVP_OK; }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_transport_read(mvp_ovpn *client, mvp_transport_offer *out) {
+    if (out) *out = {};
+    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    try { *out = client->transport.read(); return MVP_OK; }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_transport_reject(mvp_ovpn *client, uint64_t generation) {
+    if (!client || !generation) return MVP_INVALID_ARGUMENT;
+    try { return client->transport.reject(generation); }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_transport_approve(mvp_ovpn *client, uint64_t generation, uint32_t mark) {
+    if (!client || !generation || !mark) return MVP_INVALID_ARGUMENT;
+    try { return client->transport.approve(generation, mark); }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_tun_reject(mvp_ovpn *client, uint64_t generation) {
+    if (!client || !generation) return MVP_INVALID_ARGUMENT;
+    try { return client->reject_offer(generation) ? MVP_OK : MVP_INVALID_STATE; }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_tun_approve(mvp_ovpn *client, uint64_t generation, int32_t fd) {
+    if (!client || !generation || fd < 0) return MVP_INVALID_ARGUMENT;
+    try { return client->approve_offer(generation, fd); }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+#ifdef MVP_OVPN_TEST_TRANSPORT
+extern "C" MVP_OVPN_API int mvp_ovpn_test_approve_pipe(mvp_ovpn *client, uint64_t generation, int32_t fd) {
+    if (!client || !generation || fd < 0) return MVP_INVALID_ARGUMENT;
+    try { return client->approve_offer(generation, fd, true); }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+// Exists only in the test library. Production callers cannot inject negotiation.
+extern "C" MVP_OVPN_API int mvp_ovpn_test_prepare_tun(mvp_ovpn *client, uint32_t fixture) {
+    if (!client || fixture < 1 || fixture > 2) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->test_auth || client->test_socket) return MVP_INVALID_STATE;
+        client->test_tun = fixture;
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" MVP_OVPN_API int mvp_ovpn_test_prepare_auth(mvp_ovpn *client, uint32_t fixture) {
+    if (!client || fixture < 1 || fixture > 6) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->test_tun || client->test_socket) return MVP_INVALID_STATE;
+        client->test_auth = fixture;
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" MVP_OVPN_API int mvp_ovpn_test_auth_credentials(mvp_ovpn *client, uint32_t fixture) {
+    if (!client || fixture < 1 || fixture > 2) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || !client->credentials_ready) return MVP_INVALID_STATE;
+        return client->test_auth_credentials(fixture) ? MVP_OK : MVP_ENGINE_ERROR;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" MVP_OVPN_API int mvp_ovpn_test_prepare_transport(mvp_ovpn *client) {
+    if (!client) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->snapshot.phase != MVP_READY || client->cancelled.load() || client->test_tun || client->test_auth
+            || client->test_socket || !client->remotes.pinned()) return MVP_INVALID_STATE;
+        client->test_socket = true;
+        client->transport.test_enable_pipe();
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+#endif

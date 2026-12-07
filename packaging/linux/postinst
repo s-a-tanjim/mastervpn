@@ -1,0 +1,11 @@
+case "${1:-}" in
+    configure)
+        deb-systemd-helper unmask mastervpn.service
+        deb-systemd-helper update-state mastervpn.service
+        reload_manager
+        finish_maintenance /run
+        printf '%s\n' 'MasterVPN read-only controller installed. Review /etc/mastervpn/controller.env before explicitly starting mastervpn.service.'
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure) ;;
+    *) exit 1 ;;
+esac

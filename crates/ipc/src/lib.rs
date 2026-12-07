@@ -1,0 +1,137 @@
+pub mod client;
+pub mod frame;
+
+use mastervpn_core::connection::model::ConnectionSnapshot;
+use mastervpn_core::model::ReadinessCheck;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+pub const PROTOCOL_VERSION: u16 = 14;
+pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    pub protocol_version: u16,
+    pub request_id: u64,
+    pub command: Command,
+}
+
+impl Request {
+    pub fn status(request_id: u64) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id,
+            command: Command::Status {},
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Command {
+    Status {},
+    Connect {
+        profile_id: String,
+        profile_revision: u32,
+        source: Zeroizing<String>,
+        #[serde(default)]
+        allow_bootstrap_dns: bool,
+        #[serde(default)]
+        destinations: Option<Vec<String>>,
+    },
+    ConnectOpenVpn {
+        profile_id: String,
+        profile_revision: u32,
+        configuration: OpenVpnInput,
+    },
+    Disconnect {
+        session_id: String,
+    },
+    Authentication {
+        session_id: String,
+    },
+    AnswerAuthentication {
+        session_id: String,
+        challenge_id: String,
+        response: Zeroizing<String>,
+    },
+}
+
+/// Secret input only; never derive Debug or echo this in a response or log.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnInput {
+    pub source: Zeroizing<String>,
+    pub remote: u32,
+    #[serde(default)]
+    pub allow_bootstrap_dns: bool,
+    pub destinations: Vec<String>,
+    #[serde(default)]
+    pub username: Zeroizing<String>,
+    #[serde(default)]
+    pub password: Zeroizing<String>,
+    #[serde(default)]
+    pub response: Zeroizing<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Response {
+    pub protocol_version: u16,
+    pub request_id: u64,
+    pub result: Result<Reply, ErrorCode>,
+}
+
+/// The authentication variant is private display data, never a status extension.
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    content = "data",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Reply {
+    Status(Box<ControllerStatus>),
+    Authentication(mastervpn_core::model::AuthenticationPrompt),
+}
+
+impl Reply {
+    pub fn into_status(self) -> Option<ControllerStatus> {
+        match self {
+            Self::Status(status) => Some(*status),
+            Self::Authentication(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerStatus {
+    pub version: String,
+    pub tunnel_available: bool,
+    pub supported_protocols: Vec<mastervpn_core::model::Protocol>,
+    pub checks: Vec<ReadinessCheck>,
+    pub connection: ConnectionSnapshot,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ErrorCode {
+    PermissionDenied,
+    UnsupportedVersion,
+    NetworkingUnavailable,
+    InvalidProfile,
+    Busy,
+    StaleSession,
+    StaleChallenge,
+    ChallengeExpired,
+    InvalidAuthenticationResponse,
+    RecoveryRequired,
+    RateLimited,
+}

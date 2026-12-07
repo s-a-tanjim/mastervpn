@@ -1,0 +1,287 @@
+use super::{EngineError, RoutePlan, TransportTarget};
+use mastervpn_core::connection::RetryPolicy;
+use mastervpn_core::{openvpn::profile::OpenVpnProfile, policy::MAX_DESTINATIONS};
+use mastervpn_ipc::OpenVpnInput;
+use std::{
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
+};
+use tokio::sync::watch;
+use zeroize::Zeroizing;
+
+/// Independently validated service input with a one-use challenge response. Native parsing and pinning
+/// must still run for every fresh handle. Secrets have no Debug/Serialize surface.
+pub struct Configuration {
+    profile: OpenVpnProfile,
+    remote: u32,
+    target: OnceLock<TransportTarget>,
+    pub(super) routes: RoutePlan,
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
+    response: Mutex<Option<Zeroizing<String>>>,
+}
+
+impl Configuration {
+    pub fn parse(input: OpenVpnInput) -> Result<Self, EngineError> {
+        let valid_credential = |value: &str| value.len() <= 4096 && !value.contains('\0');
+        if input.destinations.is_empty()
+            || input.destinations.len() > MAX_DESTINATIONS
+            || !valid_credential(&input.username)
+            || !valid_credential(&input.password)
+            || !valid_credential(&input.response)
+        {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        let profile =
+            OpenVpnProfile::parse(input.source).map_err(|_| EngineError::InvalidConfiguration)?;
+        profile
+            .validate_at(SystemTime::now())
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        if profile.has_static_challenge() != !input.response.is_empty()
+            || (profile.requires_password()
+                && (input.username.is_empty() || input.password.is_empty()))
+            || (!profile.requires_password()
+                && (!input.username.is_empty() || !input.password.is_empty()))
+        {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        let remote = profile
+            .remotes()
+            .get(input.remote as usize)
+            .ok_or(EngineError::InvalidConfiguration)?;
+        let target = OnceLock::new();
+        if let Some(numeric) = remote.numeric_target() {
+            let _ = target.set(numeric);
+        } else if !input.allow_bootstrap_dns {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        let destinations = input
+            .destinations
+            .iter()
+            .map(|value| value.parse())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        let routes = RoutePlan::from_destinations(&destinations)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        Ok(Self {
+            profile,
+            remote: input.remote,
+            target,
+            routes,
+            username: input.username,
+            password: input.password,
+            response: Mutex::new((!input.response.is_empty()).then_some(input.response)),
+        })
+    }
+    pub fn profile(&self) -> &OpenVpnProfile {
+        &self.profile
+    }
+    pub fn target(&self) -> Result<TransportTarget, EngineError> {
+        self.target
+            .get()
+            .copied()
+            .ok_or(EngineError::EndpointResolution)
+    }
+    pub fn remote_index(&self) -> u32 {
+        self.remote
+    }
+    pub(super) async fn prepare_target(
+        &self,
+        clean: bool,
+        cancelled: &watch::Receiver<bool>,
+    ) -> Result<TransportTarget, EngineError> {
+        self.prepare_target_using(clean, cancelled, async {
+            let resolver = super::super::dns::Resolved::connect()
+                .await
+                .map_err(|_| EngineError::EndpointResolution)?;
+            super::super::bootstrap::resolve_remote(
+                &self.profile.remotes()[self.remote as usize],
+                &resolver,
+                cancelled,
+            )
+            .await
+            .map_err(|error| {
+                if error == EngineError::Cancelled {
+                    error
+                } else {
+                    EngineError::EndpointResolution
+                }
+            })
+        })
+        .await
+    }
+    async fn prepare_target_using(
+        &self,
+        clean: bool,
+        cancelled: &watch::Receiver<bool>,
+        resolution: impl std::future::Future<Output = Result<TransportTarget, EngineError>>,
+    ) -> Result<TransportTarget, EngineError> {
+        if *cancelled.borrow() {
+            return Err(EngineError::Cancelled);
+        }
+        if let Some(target) = self.target.get() {
+            return Ok(*target);
+        }
+        if !clean {
+            return Err(EngineError::ProtectionRetained);
+        }
+        let target = resolution.await?;
+        if *cancelled.borrow() {
+            return Err(EngineError::Cancelled);
+        }
+        self.target
+            .set(target)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
+        Ok(target)
+    }
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+    pub fn retry_policy(&self) -> RetryPolicy {
+        if self.profile.has_static_challenge() {
+            RetryPolicy::SingleAttempt
+        } else {
+            RetryPolicy::Automatic
+        }
+    }
+    /// Transfer once into the native factory. Failure after transfer also consumes
+    /// the response; a caller must not reconstruct it from retained configuration.
+    pub fn take_response(&self) -> Result<Zeroizing<String>, EngineError> {
+        if !self.profile.has_static_challenge() {
+            return Ok(Zeroizing::new(String::new()));
+        }
+        self.response
+            .lock()
+            .map_err(|_| EngineError::InvalidConfiguration)?
+            .take()
+            .ok_or(EngineError::InvalidConfiguration)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn input() -> OpenVpnInput {
+        OpenVpnInput {
+            source: format!(
+                "{}remote vpn.example.com 443 tcp6-client\n",
+                include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+            )
+            .into(),
+            remote: 1,
+            allow_bootstrap_dns: true,
+            destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            username: "synthetic-user".to_owned().into(),
+            password: "synthetic-password".to_owned().into(),
+            response: Default::default(),
+        }
+    }
+    fn answer(config: &Configuration) -> TransportTarget {
+        config.profile.remotes()[1]
+            .resolved_target("2001:db8::42".parse().unwrap())
+            .unwrap()
+    }
+    #[tokio::test]
+    async fn missing_approval_retained_policy_and_cancellation_refuse_lookup() {
+        let mut denied = input();
+        denied.allow_bootstrap_dns = false;
+        assert!(Configuration::parse(denied).is_err());
+        let config = Configuration::parse(input()).unwrap();
+        assert!(config.target().is_err());
+        let (sender, cancel) = watch::channel(false);
+        assert_eq!(
+            config
+                .prepare_target_using(false, &cancel, async {
+                    panic!("retained guard must not resolve")
+                })
+                .await
+                .err(),
+            Some(EngineError::ProtectionRetained)
+        );
+        sender.send_replace(true);
+        assert_eq!(
+            config
+                .prepare_target_using(true, &cancel, async {
+                    panic!("cancelled attempt must not resolve")
+                })
+                .await
+                .err(),
+            Some(EngineError::Cancelled)
+        );
+        assert!(config.target().is_err());
+    }
+    #[tokio::test]
+    async fn pins_one_answer_across_retries_and_restarts_resolution_only_for_a_new_configuration() {
+        let (_sender, cancel) = watch::channel(false);
+        for _ in 0..2 {
+            let config = Configuration::parse(input()).unwrap();
+            assert!(config.target().is_err());
+            let target = config
+                .prepare_target_using(true, &cancel, async { Ok(answer(&config)) })
+                .await
+                .unwrap();
+            assert_eq!(target.address().to_string(), "[2001:db8::42]:443");
+            assert_eq!(config.remote_index(), 1);
+            assert_eq!(
+                config.profile.remotes()[1].endpoint().host(),
+                "vpn.example.com"
+            );
+            for clean in [false, true] {
+                assert!(
+                    config
+                        .prepare_target_using(clean, &cancel, async {
+                            panic!("cached session must not resolve again")
+                        })
+                        .await
+                        .unwrap()
+                        == target
+                );
+            }
+        }
+        let mut numeric = input();
+        numeric.remote = 0;
+        numeric.allow_bootstrap_dns = false;
+        let numeric = Configuration::parse(numeric).unwrap();
+        assert!(
+            numeric
+                .prepare_target_using(false, &cancel, async {
+                    panic!("numeric remote must not resolve")
+                })
+                .await
+                .is_ok()
+        );
+    }
+    #[tokio::test]
+    async fn lookup_failure_or_late_cancellation_cannot_pin_or_consume_a_static_response() {
+        for late_cancel in [false, true] {
+            let mut input = input();
+            input.source.push_str("static-challenge 'Code' 0\n");
+            input.response = "synthetic-code".to_owned().into();
+            let config = Configuration::parse(input).unwrap();
+            let (sender, cancel) = watch::channel(false);
+            let result = config
+                .prepare_target_using(true, &cancel, async {
+                    if late_cancel {
+                        sender.send_replace(true);
+                        Ok(answer(&config))
+                    } else {
+                        Err(EngineError::EndpointResolution)
+                    }
+                })
+                .await;
+            assert_eq!(
+                result.err(),
+                Some(if late_cancel {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::EndpointResolution
+                })
+            );
+            assert!(config.target().is_err());
+            assert_eq!(&*config.take_response().unwrap(), "synthetic-code");
+        }
+    }
+}

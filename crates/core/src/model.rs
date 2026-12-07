@@ -1,0 +1,274 @@
+use crate::connection::model::ConnectionSnapshot;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSummary {
+    pub protocol: Protocol,
+    pub addresses: Vec<String>,
+    pub endpoints: Vec<String>,
+    pub dns_servers: Vec<String>,
+    pub routes: Vec<String>,
+    pub peer_count: u32,
+    pub routing: RoutingMode,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub enum Protocol {
+    WireGuard,
+    OpenVPN,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum RoutingMode {
+    Full,
+    Ipv4Only,
+    Ipv6Only,
+    Split,
+    ServerAssigned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageMode {
+    Keychain,
+    Session,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub summary: ProfileSummary,
+    pub storage: StorageMode,
+    pub revision: u32,
+}
+
+/// A one-use desktop intent from a native menu; contains no configuration secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TrayAction {
+    Connect {
+        profile_id: String,
+        profile_revision: u32,
+    },
+    Disconnect {
+        session_id: String,
+    },
+    Authentication {
+        session_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireGuardSettings {
+    pub addresses: Vec<String>,
+    pub dns_servers: Vec<String>,
+    pub mtu: Option<u16>,
+    pub listen_port: Option<u16>,
+    pub peers: Vec<PeerSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PeerSettings {
+    pub endpoint: String,
+    pub allowed_ips: Vec<String>,
+    pub persistent_keepalive: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnRemoteSettings {
+    pub endpoint: String,
+    pub transport: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnSettings {
+    pub remotes: Vec<OpenVpnRemoteSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "protocol")]
+pub enum EditableSettings {
+    WireGuard(WireGuardSettings),
+    OpenVPN(OpenVpnSettings),
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileSettings {
+    pub profile: ProfileRecord,
+    pub settings: EditableSettings,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileEditPreview {
+    pub token: String,
+    pub summary: ProfileSummary,
+    pub settings: EditableSettings,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenVpnRemoteChoice {
+    pub endpoint: String,
+    pub transport: String,
+    pub requires_bootstrap_dns: bool,
+}
+
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WireGuardConnectionOptions {
+    pub profile: ProfileRecord,
+    pub requires_bootstrap_dns: bool,
+}
+
+#[derive(Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WireGuardConnectInput {
+    pub expected_revision: u32,
+    pub allow_bootstrap_dns: bool,
+    pub destinations: Option<Vec<String>>,
+}
+
+/// Profile-provided text. Display as untrusted plain text; never log or persist.
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct StaticChallengePrompt {
+    #[ts(type = "string")]
+    pub prompt: zeroize::Zeroizing<String>,
+    pub echo: bool,
+}
+
+/// Private, explicitly requested server prompt. Never put in status or diagnostics.
+#[derive(Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AuthenticationPrompt {
+    pub session_id: String,
+    pub challenge_id: String,
+    #[ts(type = "string")]
+    pub prompt: zeroize::Zeroizing<String>,
+    pub echo: bool,
+    pub response_required: bool,
+    pub expires_in_millis: u32,
+}
+
+/// Transient reply input; the service consumes this challenge ID at most once.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AuthenticationResponse {
+    pub session_id: String,
+    pub challenge_id: String,
+    #[ts(type = "string")]
+    pub response: zeroize::Zeroizing<String>,
+}
+
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenVpnConnectionOptions {
+    pub profile: ProfileRecord,
+    pub remotes: Vec<OpenVpnRemoteChoice>,
+    pub requires_password: bool,
+    pub static_challenge: Option<StaticChallengePrompt>,
+}
+
+/// Transient credential entry. Never log, serialize back to the UI, or persist.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnConnectInput {
+    pub expected_revision: u32,
+    pub remote: u32,
+    #[serde(default)]
+    pub allow_bootstrap_dns: bool,
+    pub destinations: Vec<String>,
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub username: zeroize::Zeroizing<String>,
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub password: zeroize::Zeroizing<String>,
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub response: zeroize::Zeroizing<String>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreview {
+    pub token: String,
+    pub summary: ProfileSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum MaterialKind {
+    Ca,
+    ClientCertificate,
+    PrivateKey,
+    TlsAuth,
+    TlsCrypt,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ImportStep {
+    Ready {
+        preview: ImportPreview,
+    },
+    NeedsMaterial {
+        token: String,
+        required: Vec<MaterialKind>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticPreview {
+    pub token: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub platform: String,
+    pub version: String,
+    pub controller_available: bool,
+    pub controller_reachable: bool,
+    pub supported_protocols: Vec<Protocol>,
+    pub connection: Option<ConnectionSnapshot>,
+    pub checks: Vec<ReadinessCheck>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckState {
+    Detected,
+    Missing,
+    Unverified,
+    Denied,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadinessCheck {
+    pub id: String,
+    pub label: String,
+    pub state: CheckState,
+    pub detail: String,
+}

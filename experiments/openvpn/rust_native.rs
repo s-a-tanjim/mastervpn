@@ -1,0 +1,273 @@
+//! Owning native adapter shared by the guarded lab and its real-ABI proof.
+use mastervpn_core::openvpn::{
+    abi::{ABI_VERSION, AuthOffer, Snapshot, TransportOffer, TransportTarget, TunOffer},
+    profile::OpenVpnProfile,
+};
+use mastervpn_service::{
+    openvpn::{self, ObservedEngine, TransportEngine, TunnelEngine},
+    wireguard::EngineError,
+};
+use std::{
+    ffi::c_void,
+    marker::PhantomData,
+    os::fd::{AsRawFd, BorrowedFd},
+    ptr::NonNull,
+    rc::Rc,
+    time::SystemTime,
+};
+
+#[repr(C)]
+#[derive(Default)]
+struct Info {
+    requires_password: u32,
+    static_challenge: u32,
+    challenge_echo: u32,
+}
+unsafe extern "C" {
+    fn mvp_ovpn_abi_version() -> u32;
+    fn mvp_ovpn_create(
+        profile: *const u8,
+        length: usize,
+        info: *mut Info,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn mvp_ovpn_credentials(
+        handle: *mut c_void,
+        user: *const u8,
+        ulen: usize,
+        password: *const u8,
+        plen: usize,
+        response: *const u8,
+        rlen: usize,
+    ) -> i32;
+    fn mvp_ovpn_transport_pin(handle: *mut c_void, target: *const TransportTarget) -> i32;
+    fn mvp_ovpn_transport_pin_resolved(
+        handle: *mut c_void,
+        remote: u32,
+        target: *const TransportTarget,
+    ) -> i32;
+    fn mvp_ovpn_start(handle: *mut c_void) -> i32;
+    fn mvp_ovpn_transport_read(handle: *mut c_void, out: *mut TransportOffer) -> i32;
+    fn mvp_ovpn_transport_approve(handle: *mut c_void, generation: u64, mark: u32) -> i32;
+    fn mvp_ovpn_tun_read(handle: *mut c_void, out: *mut TunOffer) -> i32;
+    fn mvp_ovpn_tun_approve(handle: *mut c_void, generation: u64, fd: i32) -> i32;
+    fn mvp_ovpn_snapshot(handle: *mut c_void, out: *mut Snapshot) -> i32;
+    fn mvp_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
+    fn mvp_ovpn_auth_join(handle: *mut c_void, generation: u64) -> i32;
+    fn mvp_ovpn_auth_reply(
+        source: *mut c_void,
+        generation: u64,
+        target: *mut c_void,
+        response: *const u8,
+        length: usize,
+    ) -> i32;
+    fn mvp_ovpn_destroy(handle: *mut c_void) -> i32;
+}
+pub(crate) struct Native {
+    handle: Option<NonNull<c_void>>,
+    target: TransportTarget,
+    _serialized: PhantomData<Rc<()>>,
+}
+fn checked(result: i32) -> Result<(), EngineError> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(EngineError::OpenVpn)
+    }
+}
+impl Native {
+    pub(crate) fn new(
+        profile: &OpenVpnProfile,
+        target: &TransportTarget,
+        username: &str,
+        password: &str,
+        response: &str,
+        allow_challenge: bool,
+    ) -> Result<Self, EngineError> {
+        let (session, info) = Self::create(profile, target, None)?;
+        session.credentials(info, username, password, response, allow_challenge)?;
+        Ok(session)
+    }
+    fn credentials(
+        &self,
+        info: Info,
+        username: &str,
+        password: &str,
+        response: &str,
+        allow_challenge: bool,
+    ) -> Result<(), EngineError> {
+        if !allow_challenge && (info.static_challenge != 0 || !response.is_empty()) {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        if info.requires_password != 0 || info.static_challenge != 0 {
+            checked(unsafe {
+                mvp_ovpn_credentials(
+                    self.ptr()?,
+                    username.as_ptr(),
+                    username.len(),
+                    password.as_ptr(),
+                    password.len(),
+                    response.as_ptr(),
+                    response.len(),
+                )
+            })?;
+        }
+        Ok(())
+    }
+    fn create(
+        profile: &OpenVpnProfile,
+        target: &TransportTarget,
+        resolved_remote: Option<u32>,
+    ) -> Result<(Self, Info), EngineError> {
+        // ABI is checked before any record/handle is exchanged.
+        if unsafe { mvp_ovpn_abi_version() } != ABI_VERSION {
+            return Err(EngineError::OpenVpn);
+        }
+        let mut handle = std::ptr::null_mut();
+        let mut info = Info::default();
+        checked(unsafe {
+            mvp_ovpn_create(
+                profile.source().as_ptr(),
+                profile.source().len(),
+                &mut info,
+                &mut handle,
+            )
+        })?;
+        let session = Self {
+            handle: Some(NonNull::new(handle).ok_or(EngineError::OpenVpn)?),
+            target: *target,
+            _serialized: PhantomData,
+        };
+        checked(unsafe {
+            match resolved_remote {
+                Some(remote) => mvp_ovpn_transport_pin_resolved(session.ptr()?, remote, target),
+                None => mvp_ovpn_transport_pin(session.ptr()?, target),
+            }
+        })?;
+        Ok((session, info))
+    }
+    pub(crate) fn configured(config: &openvpn::Configuration) -> Result<Self, EngineError> {
+        let (session, info) = Self::create_configured(config)?;
+        let response = config.take_response()?;
+        session.credentials(
+            info,
+            config.username(),
+            config.password(),
+            &response,
+            config.profile().has_static_challenge(),
+        )?;
+        Ok(session)
+    }
+    fn create_configured(config: &openvpn::Configuration) -> Result<(Self, Info), EngineError> {
+        config
+            .profile()
+            .validate_at(SystemTime::now())
+            .map_err(|_| EngineError::OpenVpn)?;
+        let remote = config.remote_index();
+        let resolved_remote = config.profile().remotes()[remote as usize]
+            .numeric_target()
+            .is_none()
+            .then_some(remote);
+        Self::create(
+            config.profile(),
+            &config.target()?.to_abi(),
+            resolved_remote,
+        )
+    }
+    pub(crate) fn ptr(&self) -> Result<*mut c_void, EngineError> {
+        self.handle
+            .map(NonNull::as_ptr)
+            .ok_or(EngineError::NotRunning)
+    }
+}
+impl TransportEngine for Native {
+    fn start(&mut self) -> Result<(), EngineError> {
+        checked(unsafe { mvp_ovpn_start(self.ptr()?) })
+    }
+    fn auth_offer(&mut self) -> Result<AuthOffer, EngineError> {
+        let mut auth = AuthOffer::default();
+        checked(unsafe { mvp_ovpn_auth_read(self.ptr()?, &mut auth) })?;
+        Ok(auth)
+    }
+    fn transport_offer(&mut self) -> Result<TransportOffer, EngineError> {
+        let mut offer = TransportOffer::default();
+        checked(unsafe { mvp_ovpn_transport_read(self.ptr()?, &mut offer) })?;
+        Ok(offer)
+    }
+    fn approve_transport(&mut self, generation: u64, mark: u32) -> Result<(), EngineError> {
+        checked(unsafe { mvp_ovpn_transport_approve(self.ptr()?, generation, mark) })
+    }
+    fn failure(
+        &mut self,
+    ) -> Result<Option<mastervpn_core::connection::model::FailureCode>, EngineError> {
+        mastervpn_core::openvpn::observation::EngineObservation::compile(&self.snapshot()?)
+            .map(|value| value.failure())
+            .map_err(|_| EngineError::OpenVpn)
+    }
+    fn stop_join(&mut self) {
+        if let Some(handle) = self.handle.take()
+            && unsafe { mvp_ovpn_destroy(handle.as_ptr()) } != 0
+        {
+            // A failed join cannot release the journal lock to another owner.
+            eprintln!("Native engine shutdown failed; terminating with protection retained.");
+            std::process::abort();
+        }
+    }
+}
+impl TunnelEngine for Native {
+    fn tun_offer(&mut self) -> Result<TunOffer, EngineError> {
+        let mut offer = TunOffer::default();
+        checked(unsafe { mvp_ovpn_tun_read(self.ptr()?, &mut offer) })?;
+        Ok(offer)
+    }
+    fn approve_tun(&mut self, generation: u64, fd: BorrowedFd<'_>) -> Result<(), EngineError> {
+        checked(unsafe { mvp_ovpn_tun_approve(self.ptr()?, generation, fd.as_raw_fd()) })
+    }
+}
+impl ObservedEngine for Native {
+    fn join_authentication(&mut self, generation: u64) -> Result<(), EngineError> {
+        checked(unsafe { mvp_ovpn_auth_join(self.ptr()?, generation) })
+    }
+    fn continue_authentication(
+        &mut self,
+        config: &openvpn::Configuration,
+        generation: u64,
+        response: &str,
+    ) -> Result<Self, EngineError> {
+        config
+            .profile()
+            .validate_at(SystemTime::now())
+            .map_err(|_| EngineError::OpenVpn)?;
+        let target = config.target()?.to_abi();
+        if target.remote.family != self.target.remote.family
+            || target.remote.bytes != self.target.remote.bytes
+            || target.port != self.target.port
+            || target.protocol != self.target.protocol
+        {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        // No original password or static response is submitted to this handle.
+        // Core independently binds its byte-identical profile and joined source.
+        let (next, _) = Self::create_configured(config)?;
+        checked(unsafe {
+            mvp_ovpn_auth_reply(
+                self.ptr()?,
+                generation,
+                next.ptr()?,
+                response.as_ptr(),
+                response.len(),
+            )
+        })?;
+        Ok(next)
+    }
+    fn snapshot(&mut self) -> Result<Snapshot, EngineError> {
+        let mut snapshot = Snapshot::default();
+        checked(unsafe { mvp_ovpn_snapshot(self.ptr()?, &mut snapshot) })?;
+        Ok(snapshot)
+    }
+}
+impl Drop for Native {
+    fn drop(&mut self) {
+        self.stop_join();
+    }
+}

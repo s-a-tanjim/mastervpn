@@ -1,0 +1,127 @@
+import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ProfileRecord, RuntimeStatus } from "./bindings/models";
+import { Connections } from "./views/Connections";
+import { Overview } from "./views/Overview";
+import { connectionControl } from "./connection";
+
+const profile: ProfileRecord = {
+  id: "openvpn",
+  name: "Office VPN",
+  revision: 1,
+  storage: "session",
+  summary: {
+    protocol: "OpenVPN",
+    addresses: [],
+    endpoints: ["vpn.example.com:443 (tcp-client)"],
+    routes: [],
+    dnsServers: [],
+    peerCount: 0,
+    routing: "serverAssigned",
+    warnings: [
+      "Saving this profile does not verify its certificates or the VPN server.",
+    ],
+  },
+};
+const status: RuntimeStatus = {
+  platform: "linux",
+  version: "test",
+  controllerAvailable: true,
+  supportedProtocols: ["WireGuard"],
+  controllerReachable: true,
+  checks: [],
+  message: "Test",
+  connection: {
+    session: null,
+    phase: "disconnected",
+    protection: "off",
+    cleanupRequired: false,
+    sequence: "1",
+    retryCount: 0,
+    failure: null,
+    statistics: null,
+    routing: null,
+    history: { events: [], truncated: false },
+  },
+};
+const noop = () => {};
+
+describe("saved OpenVPN profile", () => {
+  it("shows server-proposed fields and enables endpoint editing", () => {
+    const html = renderToStaticMarkup(
+      <Connections
+        profiles={[profile]}
+        selected={profile}
+        onSelect={noop}
+        onImport={noop}
+        onRename={noop}
+        onDelete={noop}
+        onEdit={noop}
+      />,
+    );
+    expect(html).toContain("Negotiated on connection");
+    expect(html).toContain("Assigned on connection");
+    expect(html).toContain("Proposed by the server");
+    expect(html).toContain("Edit settings");
+    expect(html).not.toContain('disabled=""');
+    expect(html).toContain("Rename");
+    expect(html).toContain("Delete");
+  });
+  it("never enables OpenVPN connect just because the WireGuard controller is available", () => {
+    const control = connectionControl(status, true, false, "OpenVPN");
+    expect(control.disabled).toBe(true);
+    expect(control.reason).toContain("OpenVPN");
+    const html = renderToStaticMarkup(
+      <Overview
+        profileLoadState="ready"
+        onRetryProfiles={() => {}}
+        onDiagnostics={() => {}}
+        selected={profile}
+        status={status}
+        pending={false}
+        onConnect={noop}
+        onDisconnect={noop}
+        onImport={noop}
+        onManage={noop}
+      />,
+    );
+    expect(html).toContain("Connection controls are unavailable");
+    expect(html).not.toContain("Connect using this profile");
+  });
+  it("uses protocol capabilities while retaining the build gate", () => {
+    const openvpn: RuntimeStatus = {
+      ...status,
+      supportedProtocols: ["OpenVPN"],
+    };
+    expect(connectionControl(openvpn, true, false, "OpenVPN").disabled).toBe(
+      false,
+    );
+    expect(
+      connectionControl(openvpn, true, false, "WireGuard").reason,
+    ).toContain("does not support WireGuard");
+    expect(
+      connectionControl(
+        { ...openvpn, controllerAvailable: false },
+        true,
+        false,
+        "OpenVPN",
+      ).disabled,
+    ).toBe(true);
+  });
+  it("preserves cleanup controls for an existing session when OpenVPN is selected", () => {
+    const active: RuntimeStatus = {
+      ...status,
+      connection: {
+        ...status.connection!,
+        session: { id: "active", profileId: "wireguard", profileRevision: 1 },
+        phase: "failed",
+        protection: "blocking",
+        cleanupRequired: true,
+      },
+    };
+    const control = connectionControl(active, true, false, "OpenVPN");
+    expect(control.disabled).toBe(false);
+    expect(control.action).toBe("disconnect");
+    expect(control.label).toBe("Restore networking");
+  });
+});

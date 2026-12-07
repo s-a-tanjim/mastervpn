@@ -1,0 +1,214 @@
+//! Native menus hold metadata and one-use intents; the main window owns commands.
+mod model;
+
+use mastervpn_core::model::{CheckState, ReadinessCheck, TrayAction};
+use model::{Layout, Model};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tauri::{
+    Emitter, Manager,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::TrayIconBuilder,
+};
+
+#[derive(Default)]
+pub(super) struct TrayState {
+    ready: AtomicBool,
+    model: Mutex<Model>,
+}
+
+pub(super) fn show(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supported() -> bool {
+    // Probe the same system libraries the upstream backend loads. That backend
+    // panics if neither is present; a missing optional tray must not abort startup.
+    ["libayatana-appindicator3.so.1", "libappindicator3.so.1"]
+        .iter()
+        .any(|name| {
+            // SAFETY: these are the desktop backend's fixed, trusted system sonames.
+            unsafe { libloading::Library::new(name).is_ok() }
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn supported() -> bool {
+    true
+}
+
+fn render(app: &tauri::AppHandle, menu: &Menu<tauri::Wry>, layout: &Layout) -> tauri::Result<()> {
+    // Retain the menu object on Linux; replace its contents only.
+    while menu.remove_at(0)?.is_some() {}
+    menu.append(&MenuItem::with_id(
+        app,
+        "mastervpn-open",
+        "Open MasterVPN",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "mastervpn-state",
+        layout.connection,
+        false,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "mastervpn-protection",
+        layout.protection,
+        false,
+        None::<&str>,
+    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    for entry in &layout.entries {
+        menu.append(&MenuItem::with_id(
+            app,
+            &entry.id,
+            &entry.label,
+            entry.action.is_some(),
+            None::<&str>,
+        )?)?;
+    }
+    menu.append(&MenuItem::with_id(
+        app,
+        "mastervpn-open-profiles",
+        "Open MasterVPN for more profiles…",
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&PredefinedMenuItem::separator(app)?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "mastervpn-quit",
+        "Quit MasterVPN…",
+        true,
+        None::<&str>,
+    )?)?;
+    Ok(())
+}
+
+pub(super) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
+    if !supported() {
+        return Ok(());
+    }
+    let Some(icon) = app.default_window_icon().cloned() else {
+        return Ok(());
+    };
+    let menu = Menu::new(app)?;
+    let initial = Model::default().layout(None, None);
+    render(app, &menu, &initial)?;
+    TrayIconBuilder::with_id("mastervpn-tray")
+        .icon(icon)
+        .tooltip("MasterVPN")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "mastervpn-open" | "mastervpn-open-profiles" => show(app),
+            "mastervpn-quit" => {
+                let _ = super::quit::request(app);
+            }
+            id if id.starts_with("mastervpn-") => {
+                show(app);
+                if app
+                    .state::<TrayState>()
+                    .model
+                    .lock()
+                    .is_ok_and(|mut model| model.select(id, Instant::now()))
+                {
+                    let _ = app.emit_to(
+                        tauri::EventTarget::webview_window("main"),
+                        "desktop-tray-action",
+                        (),
+                    );
+                }
+            }
+            _ => {}
+        })
+        .build(app)?;
+    app.state::<TrayState>()
+        .ready
+        .store(true, Ordering::Relaxed);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let status = super::controller_status(mastervpn_ipc::client::status().await);
+            let observed = Instant::now();
+            let profiles = app.state::<super::SharedState>().inner().clone();
+            let records = tauri::async_runtime::spawn_blocking(move || {
+                profiles
+                    .try_lock()
+                    .ok()
+                    .and_then(|state| state.profiles.list().ok())
+            })
+            .await
+            .unwrap_or_default();
+            let app_for_update = app.clone();
+            let menu = menu.clone();
+            if app
+                .run_on_main_thread(move || {
+                    let state = app_for_update.state::<TrayState>();
+                    // All menu callbacks and updates run on the main thread. Do not
+                    // hold this lock while calling native menu APIs.
+                    let layout = match state.model.lock() {
+                        Ok(mut model) => model.layout(Some(&status), records.as_deref()),
+                        Err(_) => return,
+                    };
+                    let changed = state
+                        .model
+                        .lock()
+                        .is_ok_and(|model| model.layout.as_ref() != Some(&layout));
+                    let rendered = !changed || render(&app_for_update, &menu, &layout).is_ok();
+                    if let Ok(mut model) = state.model.lock() {
+                        model.layout = rendered.then_some(layout);
+                        model.updated = rendered.then_some(observed);
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+    Ok(())
+}
+
+pub(super) fn readiness(app: &tauri::AppHandle) -> ReadinessCheck {
+    let ready = app.state::<TrayState>().ready.load(Ordering::Relaxed);
+    mastervpn_core::readiness::check(
+        "desktop-tray",
+        "Desktop tray",
+        if ready {
+            CheckState::Detected
+        } else {
+            CheckState::Unverified
+        },
+        if ready {
+            "Tray icon registered. Visibility depends on your desktop's tray support; ordinary window controls remain available."
+        } else {
+            "The tray could not be registered. Use the main window for connection controls and Settings to quit."
+        },
+    )
+}
+
+#[tauri::command]
+pub(super) fn take_tray_action(
+    state: tauri::State<'_, TrayState>,
+) -> Result<Option<TrayAction>, String> {
+    Ok(state
+        .model
+        .lock()
+        .map_err(|_| "The tray action is unavailable. Use the main window.")?
+        .take(Instant::now()))
+}

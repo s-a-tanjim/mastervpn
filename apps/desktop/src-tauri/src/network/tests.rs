@@ -1,0 +1,539 @@
+use super::*;
+use crate::{
+    DesktopState,
+    store::{ProfileStore, SystemKeychain},
+};
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+use mastervpn_core::import::ProfileSource;
+use mastervpn_core::{
+    config::parse_profile,
+    connection::model::{ConnectionSnapshot, SessionIdentity},
+};
+use std::sync::{Arc, Mutex};
+
+struct Fake {
+    snapshot: Mutex<ConnectionSnapshot>,
+    calls: Mutex<Vec<&'static str>>,
+    available: bool,
+    protocols: Vec<mastervpn_core::model::Protocol>,
+    destinations: Mutex<Option<Vec<String>>>,
+}
+
+impl Fake {
+    fn new(available: bool) -> Self {
+        Self {
+            snapshot: Mutex::new(ConnectionSnapshot::default()),
+            calls: Mutex::new(vec![]),
+            available,
+            destinations: Mutex::new(None),
+            protocols: if available {
+                vec![mastervpn_core::model::Protocol::WireGuard]
+            } else {
+                vec![]
+            },
+        }
+    }
+}
+
+impl ControllerClient for Fake {
+    async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        let mut snapshot = self.snapshot.lock().unwrap();
+        self.calls.lock().unwrap().push(match command {
+            Command::Authentication { .. } | Command::AnswerAuthentication { .. } => {
+                panic!("authentication sent to WireGuard controller")
+            }
+            Command::ConnectOpenVpn { .. } => {
+                panic!("OpenVPN input reached the WireGuard-only test controller")
+            }
+            Command::Status {} => "status",
+            Command::Connect {
+                profile_id,
+                profile_revision,
+                source,
+                allow_bootstrap_dns,
+                destinations,
+            } => {
+                assert!(profile_revision > 0);
+                *self.destinations.lock().unwrap() = destinations;
+                assert!(source.contains("PrivateKey = AQEBA"));
+                snapshot.session = Some(SessionIdentity {
+                    id: Uuid::new_v4().to_string(),
+                    profile_id,
+                    profile_revision,
+                });
+                snapshot.phase = ConnectionPhase::Preparing;
+                if allow_bootstrap_dns {
+                    "connect-bootstrap"
+                } else {
+                    "connect"
+                }
+            }
+            Command::Disconnect { session_id } => {
+                assert_eq!(snapshot.session.as_ref().unwrap().id, session_id);
+                *snapshot = ConnectionSnapshot::default();
+                "disconnect"
+            }
+        });
+        Ok(ControllerStatus {
+            version: "test".into(),
+            tunnel_available: self.available,
+            supported_protocols: self.protocols.clone(),
+            checks: vec![],
+            connection: snapshot.clone(),
+        })
+    }
+}
+
+fn profile() -> (SharedState, String) {
+    let mut profiles = ProfileStore::new(
+        rusqlite::Connection::open_in_memory().unwrap(),
+        SystemKeychain,
+    )
+    .unwrap();
+    let parsed = parse_profile(zeroize::Zeroizing::new(
+        include_str!("../../../../../tests/fixtures/wireguard-test.conf")
+            .replace("vpn.example.com", "192.0.2.2"),
+    ))
+    .unwrap();
+    let record = profiles.save("Test", &parsed, false).unwrap();
+    (
+        Arc::new(Mutex::new(DesktopState {
+            profiles,
+            pending: None,
+        })),
+        record.id,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_selection() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let source = state
+            .lock()
+            .unwrap()
+            .profiles
+            .load(&id)
+            .unwrap()
+            .profile
+            .source()
+            .clone();
+        let client = Fake::new(true);
+        for (revision, destinations) in [
+            (2, vec!["10.8.0.0/24".into()]),
+            (1, vec![]),
+            (1, vec!["10.9.0.0/24".into()]),
+            (1, vec!["bad-cidr".into()]),
+        ] {
+            assert!(
+                connect_with_input(
+                    state.clone(),
+                    id.clone(),
+                    Some(WireGuardConnectInput {
+                        expected_revision: revision,
+                        allow_bootstrap_dns: false,
+                        destinations: Some(destinations)
+                    }),
+                    &client
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| *call == "status")
+        );
+        let selected = vec!["10.8.0.0/24".into(), "fd00::/64".into()];
+        let input = WireGuardConnectInput {
+            expected_revision: 1,
+            allow_bootstrap_dns: false,
+            destinations: Some(selected.clone()),
+        };
+        connect_with_input(state.clone(), id.clone(), Some(input), &client)
+            .await
+            .unwrap();
+        assert_eq!(*client.destinations.lock().unwrap(), Some(selected.clone()));
+        // A repeated Connect cannot replace a live session's reviewed choices.
+        connect_with_input(
+            state.clone(),
+            id.clone(),
+            Some(WireGuardConnectInput {
+                expected_revision: 1,
+                allow_bootstrap_dns: false,
+                destinations: None,
+            }),
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*client.destinations.lock().unwrap(), Some(selected));
+        assert_eq!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| **call == "connect")
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .profiles
+                .load(&id)
+                .unwrap()
+                .profile
+                .source()
+                .as_str(),
+            source.as_str()
+        );
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn openvpn_never_reaches_the_wireguard_controller() {
+    tauri::async_runtime::block_on(async {
+        let (state, _) = profile();
+        let parsed = mastervpn_core::import::parse_import(
+            include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+                .to_owned()
+                .into(),
+        )
+        .unwrap();
+        let record = state
+            .lock()
+            .unwrap()
+            .profiles
+            .save("OpenVPN", &parsed, false)
+            .unwrap();
+        let client = Fake::new(true);
+        let error = connect_using(state, record.id, &client).await.unwrap_err();
+        assert!(error.contains("OpenVPN"));
+        assert_eq!(*client.calls.lock().unwrap(), ["status"]);
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn connects_the_saved_revision_and_keeps_an_active_revision_pinned_after_edits() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let update = || {
+            let mut guard = state.lock().unwrap();
+            let loaded = guard.profiles.load(&id).unwrap();
+            let mut settings = loaded.profile.wireguard().unwrap().wireguard.settings();
+            settings.mtu = Some(1380);
+            let updated = loaded
+                .profile
+                .wireguard()
+                .unwrap()
+                .wireguard
+                .with_settings(&settings)
+                .unwrap();
+            guard
+                .profiles
+                .update(&id, loaded.record.revision, &updated)
+                .unwrap();
+        };
+        update();
+        let client = Fake::new(true);
+        let first = connect_using(state.clone(), id.clone(), &client)
+            .await
+            .unwrap()
+            .connection
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(first.profile_revision, 2);
+        update();
+        let same = connect_using(state.clone(), id.clone(), &client)
+            .await
+            .unwrap()
+            .connection
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(same, first);
+        assert_eq!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| **c == "connect")
+                .count(),
+            1
+        );
+        disconnect_using(first.id, &client).await.unwrap();
+        let next = connect_using(state, id, &client)
+            .await
+            .unwrap()
+            .connection
+            .unwrap()
+            .session
+            .unwrap();
+        assert_eq!(next.profile_revision, 3);
+    });
+}
+
+#[cfg(not(all(target_os = "linux", feature = "linux-lab")))]
+#[test]
+fn default_build_never_loads_or_sends_connection_input() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let client = Fake::new(true);
+        assert!(
+            connect_using(state, id, &client)
+                .await
+                .unwrap_err()
+                .contains("disabled")
+        );
+        assert!(
+            disconnect_using(Uuid::new_v4().to_string(), &client)
+                .await
+                .unwrap_err()
+                .contains("disabled")
+        );
+        assert!(client.calls.lock().unwrap().is_empty());
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn unsupported_lab_settings_have_actionable_errors_before_sending_credentials() {
+    tauri::async_runtime::block_on(async {
+        let original = include_str!("../../../../../tests/fixtures/wireguard-test.conf");
+        for (source, expected) in [
+            (original.to_string(), "allow system DNS lookup"),
+            (
+                original
+                    .replace("vpn.example.com", "192.0.2.2")
+                    .replace("DNS = 10.8.0.1\n", ""),
+                "DNS servers",
+            ),
+        ] {
+            let (state, _) = profile();
+            let parsed = parse_profile(zeroize::Zeroizing::new(source)).unwrap();
+            let id = state
+                .lock()
+                .unwrap()
+                .profiles
+                .save("Unsupported", &parsed, false)
+                .unwrap()
+                .id;
+            let client = Fake::new(true);
+            assert!(
+                connect_using(state, id, &client)
+                    .await
+                    .unwrap_err()
+                    .contains(expected)
+            );
+            assert_eq!(*client.calls.lock().unwrap(), ["status"]);
+        }
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
+    tauri::async_runtime::block_on(async {
+        let (state, _) = profile();
+        let parsed = parse_profile(
+            include_str!("../../../../../tests/fixtures/wireguard-test.conf")
+                .to_owned()
+                .into(),
+        )
+        .unwrap();
+        let record = state
+            .lock()
+            .unwrap()
+            .profiles
+            .save("Named endpoint", &parsed, false)
+            .unwrap();
+        let client = Fake::new(true);
+        let options = options_using(state.clone(), record.id.clone(), record.revision, &client)
+            .await
+            .unwrap();
+        assert!(options.requires_bootstrap_dns);
+        assert_eq!(*client.calls.lock().unwrap(), ["status"]);
+        for (revision, allow) in [(record.revision, false), (record.revision + 1, true)] {
+            assert!(
+                connect_with_input(
+                    state.clone(),
+                    record.id.clone(),
+                    Some(WireGuardConnectInput {
+                        expected_revision: revision,
+                        allow_bootstrap_dns: allow,
+                        destinations: None,
+                    }),
+                    &client
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| *call == "status")
+        );
+        let status = connect_with_input(
+            state,
+            record.id,
+            Some(WireGuardConnectInput {
+                expected_revision: record.revision,
+                allow_bootstrap_dns: true,
+                destinations: None,
+            }),
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status.connection.unwrap().phase, ConnectionPhase::Preparing);
+        assert_eq!(
+            client.calls.lock().unwrap().last(),
+            Some(&"connect-bootstrap")
+        );
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn lab_connect_loads_secret_natively_and_recovery_needs_only_the_saved_session() {
+    use mastervpn_core::connection::model::{FailureCode, ProtectionState};
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let client = Fake::new(true);
+        let runtime = connect_using(state.clone(), id.clone(), &client)
+            .await
+            .unwrap();
+        assert!(runtime.controller_available);
+        assert_eq!(
+            runtime.connection.as_ref().unwrap().phase,
+            ConnectionPhase::Preparing
+        );
+        let serialized = serde_json::to_string(&runtime).unwrap();
+        assert!(!serialized.contains("PrivateKey") && !serialized.contains("AQEBA"));
+        let session = runtime.connection.unwrap().session.unwrap();
+        state.lock().unwrap().profiles.delete(&id).unwrap();
+        // Repeating an accepted request never needs another keychain unlock.
+        assert_eq!(
+            connect_using(state.clone(), id.clone(), &client)
+                .await
+                .unwrap()
+                .connection
+                .unwrap()
+                .session
+                .unwrap()
+                .id,
+            session.id
+        );
+        assert!(
+            connect_using(state.clone(), Uuid::new_v4().to_string(), &client)
+                .await
+                .is_err()
+        );
+        {
+            let mut snapshot = client.snapshot.lock().unwrap();
+            snapshot.phase = ConnectionPhase::Failed;
+            snapshot.protection = ProtectionState::Degraded;
+            snapshot.cleanup_required = true;
+            snapshot.failure = Some(FailureCode::CleanupIncomplete);
+        }
+        assert!(connect_using(state, id, &client).await.is_err());
+        assert!(
+            disconnect_using(Uuid::new_v4().to_string(), &client)
+                .await
+                .unwrap_err()
+                .contains("changed")
+        );
+        let disconnected = disconnect_using(session.id.clone(), &client).await.unwrap();
+        assert!(disconnected.connection.unwrap().session.is_none());
+        assert!(disconnect_using(session.id, &client).await.is_ok());
+        let calls = client.calls.lock().unwrap();
+        assert_eq!(calls.iter().filter(|call| **call == "connect").count(), 1);
+        assert_eq!(
+            calls.iter().filter(|call| **call == "disconnect").count(),
+            1
+        );
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn lab_build_still_refuses_readonly_controllers_and_unknown_profiles() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let readonly = Fake::new(false);
+        assert!(
+            connect_using(state.clone(), id, &readonly)
+                .await
+                .unwrap_err()
+                .contains("diagnostics only")
+        );
+        let client = Fake::new(true);
+        assert!(
+            connect_using(state.clone(), "not-a-profile".into(), &client)
+                .await
+                .is_err()
+        );
+        assert!(
+            connect_using(state, Uuid::new_v4().to_string(), &client)
+                .await
+                .is_err()
+        );
+        assert!(
+            disconnect_using(Uuid::nil().to_string(), &client)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| *call == "status")
+        );
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[test]
+fn mismatched_controller_protocol_refuses_connect_before_loading_profile() {
+    tauri::async_runtime::block_on(async {
+        let (state, _) = profile();
+        let mut client = Fake::new(true);
+        client.protocols = vec![mastervpn_core::model::Protocol::OpenVPN];
+        // A missing ID would fail profile loading if the capability gate were late.
+        let error = connect_using(state, Uuid::new_v4().to_string(), &client)
+            .await
+            .unwrap_err();
+        assert!(error.contains("requires a WireGuard controller"));
+        assert_eq!(*client.calls.lock().unwrap(), ["status"]);
+        // Cleanup remains protocol independent and does not load a local profile.
+        let id = Uuid::new_v4().to_string();
+        client.snapshot.lock().unwrap().session = Some(SessionIdentity {
+            id: id.clone(),
+            profile_id: Uuid::new_v4().to_string(),
+            profile_revision: 1,
+        });
+        disconnect_using(id, &client).await.unwrap();
+        assert_eq!(
+            *client.calls.lock().unwrap(),
+            ["status", "status", "disconnect"]
+        );
+    });
+}

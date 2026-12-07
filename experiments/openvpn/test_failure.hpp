@@ -1,0 +1,88 @@
+#pragma once
+
+static void check_failure_projection() {
+    using namespace openvpn::ClientEvent;
+    auto send = [](mvp_ovpn &client, Type type) {
+        Base native(type);
+        api::Event event; event.name = native.name();
+        event.error = native.is_error(); event.fatal = native.is_fatal();
+        event.info = "synthetic-sensitive-text: TRANSPORT_ERROR AUTH_FAILED";
+        client.event(event);
+    };
+    auto read = [](mvp_ovpn &client) {
+        mvp_snapshot snapshot{};
+        CHECK(mvp_ovpn_snapshot(&client, &snapshot) == MVP_OK);
+        CHECK(!snapshot.reserved);
+        return snapshot;
+    };
+    // Use pinned Core's event types, names and severity flags, not fabricated
+    // handshakes or packet traffic. Each test starts with a fresh native owner.
+    const std::pair<Type, uint32_t> cases[] = {
+        {AUTH_FAILED, MVP_FAILURE_AUTHENTICATION}, {NEED_CREDS, MVP_FAILURE_AUTHENTICATION},
+        {SESSION_EXPIRED, MVP_FAILURE_AUTHENTICATION}, {CERT_VERIFY_FAIL, MVP_FAILURE_CERTIFICATE},
+        {SSL_CA_MD_TOO_WEAK, MVP_FAILURE_CERTIFICATE}, {SSL_CA_KEY_TOO_SMALL, MVP_FAILURE_CERTIFICATE},
+        {TLS_ALERT_UNKNOWN_CA, MVP_FAILURE_CERTIFICATE}, {TLS_ALERT_CERTIFICATE_EXPIRED, MVP_FAILURE_CERTIFICATE},
+        {TLS_ALERT_CERTIFICATE_REVOKED, MVP_FAILURE_CERTIFICATE}, {TLS_ALERT_BAD_CERTIFICATE, MVP_FAILURE_CERTIFICATE},
+        {TLS_ALERT_UNSUPPORTED_CERTIFICATE, MVP_FAILURE_CERTIFICATE}, {EPKI_ERROR, MVP_FAILURE_CERTIFICATE},
+        {UNSUPPORTED_FEATURE, MVP_FAILURE_UNSUPPORTED}, {TLS_VERSION_MIN, MVP_FAILURE_UNSUPPORTED},
+        {TLS_ALERT_PROTOCOL_VERSION, MVP_FAILURE_UNSUPPORTED}, {COMPRESS_ERROR, MVP_FAILURE_UNSUPPORTED},
+        {TUN_ERROR, MVP_FAILURE_POLICY}, {TUN_SETUP_FAILED, MVP_FAILURE_POLICY}, {CLIENT_HALT, MVP_FAILURE_POLICY},
+        {CONNECTION_TIMEOUT, MVP_FAILURE_PEER_UNREACHABLE}, {TRANSPORT_ERROR, MVP_FAILURE_TRANSPORT},
+        {CLIENT_RESTART, MVP_FAILURE_TRANSPORT}, {CLIENT_SETUP, MVP_FAILURE_ENGINE},
+        {TLS_ALERT_HANDSHAKE_FAILURE, MVP_FAILURE_ENGINE}, {TLS_ALERT_MISC, MVP_FAILURE_ENGINE},
+    };
+    for (const auto &[type, expected] : cases) {
+        mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
+        send(client, CONNECTED);
+        CHECK(read(client).connected);
+        send(client, type);
+        CHECK(read(client).failure == expected && !read(client).connected);
+        send(client, INFO); send(client, DISCONNECTED); send(client, CONNECTED);
+        CHECK(read(client).failure == expected && !read(client).connected);
+        CHECK(read(client).connection_generation == 1);
+        client.cancel();
+        CHECK(read(client).failure == expected && !read(client).connected);
+    }
+    mvp_ovpn promoted; promoted.snapshot.phase = MVP_RUNNING;
+    send(promoted, TRANSPORT_ERROR);
+    send(promoted, AUTH_FAILED);
+    send(promoted, CLIENT_SETUP);
+    send(promoted, CONNECTION_TIMEOUT);
+    send(promoted, CERT_VERIFY_FAIL);
+    CHECK(read(promoted).failure == MVP_FAILURE_AUTHENTICATION);
+    // Returning an unclassified generic error must not obscure an earlier cause.
+    api::Status status; status.error = true; status.message = "AUTH_FAILED: synthetic-secret";
+    promoted.finish_status(status);
+    CHECK(read(promoted).failure == MVP_FAILURE_AUTHENTICATION);
+    mvp_ovpn unknown; unknown.snapshot.phase = MVP_RUNNING;
+    unknown.finish_status(status);
+    CHECK(read(unknown).failure == MVP_FAILURE_ENGINE);
+    send(unknown, TRANSPORT_ERROR);
+    CHECK(read(unknown).failure == MVP_FAILURE_ENGINE);
+    for (const auto &[label, expected] : {
+        std::pair{"TLS_ALERT_CERTIFICATE_REQUIRED", MVP_FAILURE_CERTIFICATE},
+        std::pair{"NETWORK_EOF_ERROR", MVP_FAILURE_TRANSPORT},
+        std::pair{"HANDSHAKE_TIMEOUT", MVP_FAILURE_PEER_UNREACHABLE},
+        std::pair{"UNUSED_OPTIONS", MVP_FAILURE_UNSUPPORTED},
+        std::pair{"AUTH_FAILED extra", MVP_FAILURE_ENGINE},
+        std::pair{"", MVP_FAILURE_ENGINE}}) {
+        mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
+        status.status = label; client.finish_status(status);
+        CHECK(read(client).failure == expected);
+    }
+    mvp_ovpn informational; informational.snapshot.phase = MVP_RUNNING;
+    send(informational, INFO);
+    CHECK(!read(informational).failure); // Error-looking info is never parsed.
+    mvp_ovpn pending; pending.snapshot.phase = MVP_RUNNING;
+    send(pending, AUTH_PENDING);
+    status.status.clear(); pending.finish_status(status);
+    CHECK(read(pending).failure == MVP_FAILURE_UNSUPPORTED);
+    // Cancellation wins before late callback errors can invent another cause.
+    for (unsigned n = 0; n < 20; ++n) {
+        mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
+        client.cancel();
+        std::thread callback([&] { send(client, AUTH_FAILED); send(client, TRANSPORT_ERROR); });
+        callback.join();
+        CHECK(!read(client).failure && !read(client).connected);
+    }
+}

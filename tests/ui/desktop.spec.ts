@@ -1,0 +1,783 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { EditableSettings } from "../../apps/desktop/src/bindings/models";
+import { quitFixture } from "./quit-fixture";
+
+// This exercises presentation and IPC arguments. Native parser/storage tests run in Rust.
+async function desktopFixture(
+  page: Page,
+  lockedCleanup = false,
+  failProfiles = false,
+) {
+  await quitFixture(page);
+  await page.addInitScript(
+    ({ lockedCleanup, failProfiles }) => {
+      Object.defineProperty(window, "isTauri", { value: true });
+      const summary = {
+        protocol: "WireGuard",
+        addresses: ["10.8.0.2/32", "fd00::2/128"],
+        endpoints: ["vpn.example.com:51820"],
+        dnsServers: ["10.8.0.1"],
+        routes: ["0.0.0.0/0", "::/0"],
+        peerCount: 1,
+        routing: "full",
+        warnings: [],
+      };
+      let records: Array<{
+        id: string;
+        name: string;
+        summary: typeof summary;
+        storage: string;
+        revision: number;
+      }> = [];
+      let cleanupRequired = false;
+      const settings = new Map<string, EditableSettings>();
+      let edit: {
+        id: string;
+        revision: number;
+        settings: EditableSettings;
+        summary: typeof summary;
+        token: string;
+      } | null = null;
+      let supportToken: string | null = null;
+      const supportCalls: Array<{
+        command: string;
+        args: Record<string, unknown>;
+      }> = [];
+      Object.defineProperty(window, "__SUPPORT_CALLS__", {
+        value: supportCalls,
+      });
+      const importCalls: Array<{
+        command: string;
+        args: Record<string, unknown>;
+      }> = [];
+      let materialToken: string | null = null;
+      Object.defineProperty(window, "__IMPORT_CALLS__", { value: importCalls });
+      Object.defineProperty(window, "__ALLOW_PROFILES__", {
+        value: () => {
+          failProfiles = false;
+        },
+      });
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        value: {
+          transformCallback: (
+            callback: Parameters<typeof window.__QUIT__.register>[0],
+          ) => window.__QUIT__.register(callback),
+          invoke: async (command: string, args: Record<string, unknown>) => {
+            if (window.__QUIT__.handles(command))
+              return window.__QUIT__.invoke(command, args);
+            if (
+              [
+                "preview_import",
+                "complete_import",
+                "complete_import_files",
+                "save_import",
+                "discard_import",
+                "preview_profile_edit",
+                "save_profile_edit",
+              ].includes(command)
+            )
+              importCalls.push({ command, args });
+            switch (command) {
+              case "profile_storage_status":
+                return cleanupRequired;
+              case "cleanup_profile_credentials":
+                cleanupRequired = false;
+                return;
+              case "profile_settings": {
+                const profile = records.find((record) => record.id === args.id);
+                if (!profile) throw "Missing profile";
+                return { profile, settings: settings.get(profile.id) };
+              }
+              case "preview_profile_edit": {
+                const profile = records.find((record) => record.id === args.id);
+                if (!profile || profile.revision !== args.expectedRevision)
+                  throw "Stale revision";
+                const updated = structuredClone(
+                  args.settings as EditableSettings,
+                );
+                edit = {
+                  id: profile.id,
+                  revision: profile.revision,
+                  token: "edit-token",
+                  settings: updated,
+                  summary: {
+                    ...profile.summary,
+                    ...(updated.protocol === "WireGuard"
+                      ? {
+                          addresses: updated.addresses,
+                          dnsServers: updated.dnsServers,
+                          endpoints: updated.peers.map((peer) => peer.endpoint),
+                          routes: updated.peers.flatMap(
+                            (peer) => peer.allowedIps,
+                          ),
+                        }
+                      : {
+                          endpoints: updated.remotes.map(
+                            (remote) =>
+                              `${remote.endpoint} (${remote.transport})`,
+                          ),
+                        }),
+                  },
+                };
+                return {
+                  token: edit.token,
+                  settings: updated,
+                  summary: edit.summary,
+                };
+              }
+              case "save_profile_edit": {
+                if (
+                  !edit ||
+                  args.token !== edit.token ||
+                  Object.keys(args).join() !== "token"
+                )
+                  throw "Invalid edit token";
+                const pending = edit;
+                const profile = records.find(
+                  (record) => record.id === pending.id,
+                );
+                if (!profile || profile.revision !== pending.revision)
+                  throw "Stale revision";
+                const updated = {
+                  ...profile,
+                  revision: profile.revision + 1,
+                  summary: pending.summary,
+                };
+                records = records.map((record) =>
+                  record.id === updated.id ? updated : record,
+                );
+                settings.set(updated.id, pending.settings);
+                edit = null;
+                return updated;
+              }
+              case "preview_diagnostics":
+                supportCalls.push({ command, args });
+                supportToken = "support-preview";
+                return {
+                  token: supportToken,
+                  content:
+                    '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}',
+                };
+              case "discard_diagnostics":
+                supportCalls.push({ command, args });
+                if (args.token === supportToken) supportToken = null;
+                return;
+              case "export_diagnostics":
+                supportCalls.push({ command, args });
+                if (
+                  Object.keys(args).join() !== "token" ||
+                  args.token !== supportToken
+                )
+                  throw "Expected the current preview token only.";
+                supportToken = null;
+                return "mastervpn-support-test.json";
+              case "runtime_status":
+                return {
+                  platform: "linux",
+                  version: "0.1.0",
+                  controllerAvailable: false,
+                  supportedProtocols: [],
+                  controllerReachable: false,
+                  connection: null,
+                  checks: [
+                    {
+                      id: "controller",
+                      label: "VPN controller",
+                      state: "missing",
+                      detail: "The VPN controller is not running.",
+                    },
+                    {
+                      id: "wireguard-tools",
+                      label: "WireGuard tools",
+                      state: "missing",
+                      detail:
+                        "Install the wireguard-tools package on the test machine.",
+                    },
+                  ],
+                  message:
+                    "VPN connections are not available in this development build. You can securely prepare your profiles.",
+                };
+              case "list_profiles":
+                // Keep failing until the test allows it: StrictMode repeats the
+                // mount effect, so failing only the first call is not enough.
+                if (failProfiles) throw "The profile list could not be read.";
+                return records;
+              case "preview_import":
+                materialToken = null;
+                if (String(args.content).includes("PostUp"))
+                  throw "Executable hooks are not allowed.";
+                if (String(args.content).includes("ca external.pem")) {
+                  materialToken = "material-token";
+                  return {
+                    kind: "needsMaterial",
+                    token: materialToken,
+                    required: ["ca"],
+                  };
+                }
+                return {
+                  kind: "ready",
+                  preview: { token: "test-token", summary },
+                };
+              case "complete_import": {
+                if (!materialToken || args.token !== materialToken)
+                  throw "Expired material request";
+                const files = args.materials as Array<{
+                  kind: string;
+                  content: string;
+                }>;
+                if (
+                  files.length !== 1 ||
+                  files[0].kind !== "ca" ||
+                  files[0].content !== "PUBLIC TEST CA"
+                )
+                  throw "Wrong CA material";
+                materialToken = null;
+                summary.protocol = "OpenVPN";
+                summary.addresses = [];
+                summary.routes = [];
+                summary.dnsServers = [];
+                summary.routing = "serverAssigned";
+                return { token: "test-token", summary };
+              }
+              case "complete_import_files": {
+                if (!materialToken || args.token !== materialToken)
+                  throw "Expired material request";
+                const contents = args.contents as string[];
+                if (!contents.includes("-----BEGIN CERTIFICATE-----\nCA\n"))
+                  throw "Also select the server CA certificate.";
+                materialToken = null;
+                summary.protocol = "OpenVPN";
+                summary.addresses = [];
+                summary.routes = [];
+                summary.dnsServers = [];
+                summary.routing = "serverAssigned";
+                return { token: "test-token", summary };
+              }
+              case "discard_import":
+                if (materialToken === args.token) materialToken = null;
+                if (edit?.token === args.token) edit = null;
+                return;
+              case "save_import": {
+                if (args.token !== "test-token") throw "Invalid token";
+                const record = {
+                  id: "test-id",
+                  name: String(args.name),
+                  summary,
+                  storage: args.remember ? "keychain" : "session",
+                  revision: 1,
+                };
+                records = [...records, record];
+                settings.set(
+                  record.id,
+                  summary.protocol === "OpenVPN"
+                    ? {
+                        protocol: "OpenVPN",
+                        remotes: [
+                          { endpoint: "192.0.2.1:1194", transport: "udp" },
+                        ],
+                      }
+                    : {
+                        protocol: "WireGuard",
+                        addresses: summary.addresses,
+                        dnsServers: summary.dnsServers,
+                        mtu: 1420,
+                        listenPort: null,
+                        peers: [
+                          {
+                            endpoint: summary.endpoints[0],
+                            allowedIps: summary.routes,
+                            persistentKeepalive: 25,
+                          },
+                        ],
+                      },
+                );
+                return record;
+              }
+              case "rename_profile":
+                records = records.map((r) =>
+                  r.id === args.id ? { ...r, name: String(args.name) } : r,
+                );
+                return;
+              case "delete_profile":
+                records = records.filter((r) => r.id !== args.id);
+                if (lockedCleanup) {
+                  cleanupRequired = true;
+                  throw "The local profile was removed, but unused keychain entries remain. Unlock your keychain and retry credential cleanup.";
+                }
+                return;
+              default:
+                throw `Unexpected command: ${command}`;
+            }
+          },
+        },
+      });
+    },
+    { lockedCleanup, failProfiles },
+  );
+}
+
+async function importOffice(page: Page) {
+  await page
+    .getByRole("button", { name: "Import profile", exact: true })
+    .click();
+  await page.getByLabel("Choose VPN configuration").setInputFiles({
+    name: "Office.conf",
+    mimeType: "text/plain",
+    buffer: Buffer.from("fixture"),
+  });
+  await page
+    .getByRole("button", { name: "Save connection", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Connections", exact: false })
+    .first()
+    .click();
+}
+
+test("first-run guidance exposes setup checks and opens the existing import flow", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  const guide = page.getByRole("region", { name: "Getting started" });
+  await expect(guide).toBeVisible();
+  await expect(guide).toContainText("no MasterVPN account is required");
+  await expect(guide).toContainText("An earlier session may still be active");
+  await guide
+    .getByText("Installation and permission checks", { exact: true })
+    .click();
+  await expect(
+    guide.getByText("WireGuard tools", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    guide.getByText("Detected prerequisites do not confirm", { exact: false }),
+  ).toBeVisible();
+  await guide.getByRole("button", { name: "View setup checks" }).click();
+  await expect(
+    page.getByRole("heading", { name: "App readiness" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await guide
+    .getByRole("button", { name: "Add a connection", exact: true })
+    .click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await importOffice(page);
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Office", exact: true }),
+  ).toBeVisible();
+  await expect(guide).toHaveCount(0);
+});
+
+test("failed profile loading offers retry before showing first-run guidance", async ({
+  page,
+}) => {
+  await desktopFixture(page, false, true);
+  await page.goto("/");
+  await expect(
+    page.getByRole("region", { name: "Getting started" }),
+  ).toHaveCount(0);
+  await page.evaluate(() =>
+    (Reflect.get(window, "__ALLOW_PROFILES__") as () => void)(),
+  );
+  await page.getByRole("button", { name: "Retry profile loading" }).click();
+  await expect(
+    page.getByRole("region", { name: "Getting started" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__IMPORT_CALLS__")),
+  ).toEqual([]);
+});
+
+test("profile settings are reviewed before replacing a saved revision", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await importOffice(page);
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", { name: "Edit Office" });
+  // getByLabel's exact text includes a wrapped textarea's value; match by role.
+  await dialog
+    .getByRole("textbox", { name: "DNS servers", exact: true })
+    .fill("10.8.0.53");
+  await dialog.getByLabel("MTU", { exact: true }).fill("1380");
+  await expect(
+    dialog.getByRole("button", { name: "Save settings", exact: true }),
+  ).not.toBeVisible();
+  await dialog.getByRole("button", { name: "Review changes" }).click();
+  await expect(dialog).toContainText("10.8.0.53");
+  await expect(dialog).toContainText("1380");
+  await expect(dialog).toContainText("Saving creates revision 2");
+  await dialog
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  await expect(page.getByText("10.8.0.53", { exact: true })).toBeVisible();
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  await expect(dialog.getByLabel("MTU", { exact: true })).toHaveValue("1380");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+});
+
+test("partial deletion refreshes the profile list and offers credential cleanup", async ({
+  page,
+}) => {
+  await desktopFixture(page, true);
+  await page.goto("/");
+  await importOffice(page);
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Delete connection", exact: true })
+    .click();
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "No connections yet" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Retry credential cleanup" }).click();
+  await expect(
+    page.getByRole("button", { name: "Retry credential cleanup" }),
+  ).not.toBeVisible();
+});
+
+test("browser preview is honest, responsive, and supports theme preference", async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Add your first connection" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Traffic protection is unverified"),
+  ).toBeVisible();
+  await page.screenshot({ path: "test-results/overview.png", fullPage: true });
+  await page
+    .getByRole("button", { name: "Import profile", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Choose files", exact: true }),
+  ).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).not.toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("button", { name: "Dark", exact: true }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.screenshot({ path: "test-results/dark.png", fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    page.getByRole("heading", { name: "Add your first connection" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBeTruthy();
+  await page.screenshot({ path: "test-results/narrow.png", fullPage: true });
+  expect(errors).toEqual([]);
+});
+
+test("support export requires a preview, sends only its token, and can be cancelled", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Preview support report", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", { name: "Preview support report" });
+  await expect(dialog.getByLabel("Support report JSON")).toContainText(
+    '"controllerAccess": "notRunning"',
+  );
+  await expect(dialog).toContainText("It does not upload the report");
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        (
+          window as unknown as { __SUPPORT_CALLS__: Array<{ command: string }> }
+        ).__SUPPORT_CALLS__.map((call) => call.command),
+      ),
+    )
+    .toEqual(["preview_diagnostics", "discard_diagnostics"]);
+  await page
+    .getByRole("button", { name: "Preview support report", exact: true })
+    .click();
+  await dialog.getByRole("button", { name: "Export to Downloads" }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "Saved mastervpn-support-test.json" }),
+  ).toBeVisible();
+  const calls = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __SUPPORT_CALLS__: Array<{
+            command: string;
+            args: Record<string, unknown>;
+          }>;
+        }
+      ).__SUPPORT_CALLS__,
+  );
+  expect(calls.filter((call) => call.command === "export_diagnostics")).toEqual(
+    [{ command: "export_diagnostics", args: { token: "support-preview" } }],
+  );
+});
+
+test("import, inspect, rename and delete a session profile through typed commands", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Import profile", exact: true })
+    .click();
+  await page
+    .getByLabel("Choose VPN configuration")
+    .setInputFiles("tests/fixtures/wireguard-test.conf");
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("vpn.example.com:51820", { exact: true }),
+  ).toBeVisible();
+  await expect(page.locator("dialog")).not.toContainText("AQEBAQE");
+  await page.getByLabel("Connection name", { exact: true }).fill("Office");
+  await page.getByRole("checkbox").uncheck();
+  await page.screenshot({ path: "test-results/import.png", fullPage: true });
+  await page
+    .getByRole("button", { name: "Save connection", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Office", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeDisabled();
+  await expect(page.getByText("Session only", { exact: true })).toBeVisible();
+  await page
+    .getByRole("button", { name: "Connections", exact: false })
+    .first()
+    .click();
+  await page.getByRole("button", { name: "Rename", exact: true }).click();
+  await page
+    .getByLabel("Connection name", { exact: true })
+    .fill("Work network");
+  await page.getByRole("button", { name: "Save name" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Work network" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Delete connection", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "No connections yet" }),
+  ).toBeVisible();
+});
+
+test("a profile and its files can be selected together", async ({ page }) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Import profile", exact: true })
+    .click();
+  const pem = (text: string) => ({
+    mimeType: "text/plain",
+    buffer: Buffer.from(text),
+  });
+  await page.getByLabel("Choose VPN configuration").setInputFiles([
+    { name: "Office.ovpn", ...pem("client\nca external.pem\n") },
+    { name: "private-client.key", ...pem("-----BEGIN PRIVATE KEY-----\nK\n") },
+    { name: "notes.txt", ...pem("private-notes") },
+  ]);
+  // The CA is missing: the picker opens with the reason, keeping the request.
+  await expect(page.getByRole("alert")).toContainText(
+    "Also select the server CA certificate.",
+  );
+  await page.getByLabel("Certificate and key files").setInputFiles([
+    { name: "private-ca.pem", ...pem("-----BEGIN CERTIFICATE-----\nCA\n") },
+    { name: "private-client.key", ...pem("-----BEGIN PRIVATE KEY-----\nK\n") },
+  ]);
+  await page.getByRole("button", { name: "Review combined profile" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  const calls = await page.evaluate(() =>
+    JSON.stringify(
+      (window as unknown as { __IMPORT_CALLS__: unknown[] }).__IMPORT_CALLS__,
+    ),
+  );
+  expect(calls).not.toContain("private-");
+  expect(calls).toContain("complete_import_files");
+});
+
+test("separate files are selected explicitly and reviewed before saving", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Import profile", exact: true })
+    .click();
+  await page.getByLabel("Choose VPN configuration").setInputFiles({
+    name: "Office.ovpn",
+    mimeType: "text/plain",
+    buffer: Buffer.from("client\nca external.pem\n"),
+  });
+  await expect(
+    page.getByRole("heading", { name: "Select certificate files" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Save connection", exact: true }),
+  ).toHaveCount(0);
+  const review = page.getByRole("button", { name: "Review combined profile" });
+  await expect(review).toBeDisabled();
+  await page
+    .getByRole("button", { name: "Choose each file separately" })
+    .click();
+  await page.getByLabel("Server CA certificate").setInputFiles({
+    name: "wrong.pem",
+    mimeType: "text/plain",
+    buffer: Buffer.from("wrong"),
+  });
+  await review.click();
+  await expect(page.getByRole("alert")).toContainText("Wrong CA material");
+  await page.getByLabel("Server CA certificate").setInputFiles({
+    name: "private-filename.pem",
+    mimeType: "text/plain",
+    buffer: Buffer.from("PUBLIC TEST CA"),
+  });
+  await review.click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  await expect(page.locator("dialog")).not.toContainText("PUBLIC TEST CA");
+  await page.getByRole("checkbox").uncheck();
+  await page
+    .getByRole("button", { name: "Save connection", exact: true })
+    .click();
+  const calls = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __IMPORT_CALLS__: Array<{
+            command: string;
+            args: Record<string, unknown>;
+          }>;
+        }
+      ).__IMPORT_CALLS__,
+  );
+  expect(
+    calls.filter((call) => call.command === "complete_import").at(-1)?.args,
+  ).toEqual({
+    token: "material-token",
+    materials: [{ kind: "ca", content: "PUBLIC TEST CA" }],
+  });
+  expect(calls.at(-1)?.args).toEqual({
+    token: "test-token",
+    name: "Office",
+    remember: false,
+  });
+  expect(JSON.stringify(calls)).not.toContain("private-filename");
+  await page
+    .getByRole("button", { name: "Connections", exact: false })
+    .first()
+    .click();
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  const editor = page.getByRole("dialog", { name: "Edit Office" });
+  await editor.getByLabel("Server endpoint").fill("[2001:db8::4]:443");
+  // getByLabel's exact text includes a wrapped select's options; match by role.
+  await editor
+    .getByRole("combobox", { name: "Transport", exact: true })
+    .selectOption("tcp6-client");
+  await editor.getByRole("button", { name: "Add server" }).click();
+  await editor
+    .getByRole("group", { name: "Server 2" })
+    .getByLabel("Server endpoint")
+    .fill("192.0.2.12:1194");
+  await editor.getByRole("button", { name: "Review changes" }).click();
+  await expect(editor).toContainText("[2001:db8::4]:443 (tcp6-client)");
+  await expect(editor).toContainText("192.0.2.12:1194 (udp)");
+  await editor.getByRole("button", { name: "Back to settings" }).click();
+  await expect(
+    editor.getByRole("group", { name: "Server 1" }).getByLabel("Transport"),
+  ).toHaveValue("tcp6-client");
+  await editor.getByRole("button", { name: "Review changes" }).click();
+  await editor
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(editor).not.toBeVisible();
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  await expect(
+    editor
+      .getByRole("group", { name: "Server 1" })
+      .getByLabel("Server endpoint"),
+  ).toHaveValue("[2001:db8::4]:443");
+  await expect(
+    editor
+      .getByRole("group", { name: "Server 2" })
+      .getByLabel("Server endpoint"),
+  ).toHaveValue("192.0.2.12:1194");
+  await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+});
+
+test("invalid import reports the backend error without creating a profile", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Import profile", exact: true })
+    .click();
+  await page.getByLabel("Choose VPN configuration").setInputFiles({
+    name: "unsafe.conf",
+    mimeType: "text/plain",
+    buffer: Buffer.from("[Interface]\nPostUp = command"),
+  });
+  await expect(page.getByRole("alert")).toContainText(
+    "Executable hooks are not allowed.",
+  );
+  await expect(
+    page.getByRole("button", { name: "Save connection", exact: true }),
+  ).not.toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByRole("heading", { name: "Add your first connection" }),
+  ).toBeVisible();
+});
+
+test("diagnostics displays native prerequisite failures without implying protection", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
+  await expect(
+    page.getByText("The VPN controller is not running.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Install the wireguard-tools package on the test machine.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.getByText("Missing", { exact: true })).toHaveCount(2);
+  await expect(
+    page.getByText("Traffic protection is unverified"),
+  ).toBeVisible();
+});

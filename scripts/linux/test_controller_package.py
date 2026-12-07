@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Rootless archive and maintainer-policy checks; no installation or system bus."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+import build_controller_package as package
+
+
+def archive(path, flag):
+    data = subprocess.run(['dpkg-deb', flag, str(path)], check=True, capture_output=True, timeout=30).stdout
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as source:
+        return {member.name.removeprefix('./'): (member, source.extractfile(member).read() if member.isfile() else None)
+                for member in source}
+
+
+class Archive(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory(prefix='mastervpn-package-tests-')
+        cls.directory = Path(cls.temporary.name)
+        cls.binary = Path(os.environ['MASTERVPN_CONTROLLER_BINARY']).resolve(strict=True)
+        cls.output = cls.directory / 'first.deb'
+        cls.info = package.build(cls.binary, cls.output, 1795046400)
+        cls.control = archive(cls.output, '--ctrl-tarfile')
+        cls.files = archive(cls.output, '--fsys-tarfile')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def test_archive_contents_ownership_permissions_and_library_dependencies(self):
+        files = {name for name, (entry, _) in self.files.items() if entry.isfile()}
+        self.assertEqual(files, {'usr/lib/mastervpn/mastervpn-service', 'usr/lib/systemd/system/mastervpn.service',
+                                'etc/mastervpn/controller.env', 'usr/share/doc/mastervpn-controller-dev/README',
+                                'usr/share/doc/mastervpn-controller-dev/build-info.json'})
+        for entry, _ in self.files.values():
+            self.assertEqual((entry.uid, entry.gid), (0, 0))
+            self.assertFalse(entry.issym() or entry.islnk())
+            self.assertEqual(entry.mtime, 1795046400)
+        self.assertEqual(self.files['etc/mastervpn/controller.env'][0].mode, 0o600)
+        self.assertEqual(self.files['usr/lib/mastervpn/mastervpn-service'][0].mode, 0o755)
+        for name in package.SCRIPTS:
+            entry, script = self.control[name]
+            self.assertEqual(entry.mode, 0o755)
+            self.assertTrue(script.startswith(b'#!/bin/sh\nset -eu\n'))
+            subprocess.run(['sh', '-n'], input=script, check=True, timeout=3)
+        control = self.control['control'][1].decode()
+        self.assertIn('Package: mastervpn-controller-dev\n', control)
+        self.assertIn('Version: ' + self.info['version'] + '~' + package.REVISION + '\n', control)
+        self.assertRegex(control, r'Depends: .*libc6 \(>= [0-9.]+\)')
+        self.assertIn('systemd, init-system-helpers (>= 1.54)', control)
+        self.assertIn('Pre-Depends: util-linux\n', control)
+        self.assertEqual(self.control['conffiles'][1], b'/etc/mastervpn/controller.env\n')
+        unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
+        self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve --allow-uid ${MASTERVPN_ALLOWED_UID}\n', unit)
+        self.assertIn('CapabilityBoundingSet=\n', unit)
+        self.assertIn('PrivateDevices=yes\n', unit)
+        self.assertIn('RuntimeDirectoryPreserve=yes\n', unit)
+        self.assertNotIn('serve-lab', unit)
+        self.assertTrue(self.files['etc/mastervpn/controller.env'][1].endswith(b'MASTERVPN_ALLOWED_UID=\n'))
+
+    def test_payload_identity_checksums_and_build_info_match_input(self):
+        payload = self.files['usr/lib/mastervpn/mastervpn-service'][1]
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), self.info['binarySha256'])
+        self.assertEqual(payload, self.binary.read_bytes())
+        info = json.loads(self.files['usr/share/doc/mastervpn-controller-dev/build-info.json'][1])
+        actual = json.loads(package.run(str(self.binary), '--build-info'))
+        for key, value in actual.items():
+            self.assertEqual(info[key], value)
+        self.assertEqual(info['serveMode'], 'readOnly')
+        for line in self.control['md5sums'][1].decode().splitlines():
+            checksum, name = line.split('  ')
+            self.assertEqual(hashlib.md5(self.files[name][1]).hexdigest(), checksum)
+
+    def test_identical_inputs_produce_identical_archive(self):
+        second = self.directory / 'second.deb'
+        package.build(self.binary, second, 1795046400)
+        self.assertEqual(self.output.read_bytes(), second.read_bytes())
+
+    def test_existing_output_and_symlink_are_never_replaced(self):
+        existing = self.directory / 'existing.deb'
+        existing.write_bytes(b'keep existing artifact')
+        dangling = self.directory / 'dangling.deb'
+        dangling.symlink_to('absent')
+        for path in (existing, dangling):
+            with self.assertRaisesRegex(ValueError, 'replace'):
+                package.build(self.binary, path, 0)
+        self.assertEqual(existing.read_bytes(), b'keep existing artifact')
+        self.assertTrue(dangling.is_symlink())
+        self.assertFalse((self.directory / 'absent').exists())
+
+    def test_invalid_timestamp_and_non_native_input_leave_no_artifact(self):
+        output = self.directory / 'invalid.deb'
+        for epoch in (-1, 2**32):
+            with self.assertRaisesRegex(ValueError, 'timestamp'):
+                package.build(self.binary, output, epoch)
+        invalid = self.directory / 'invalid-executable'
+        invalid.write_bytes(b'not an ELF executable')
+        with self.assertRaisesRegex(ValueError, 'native Linux'):
+            package.build(invalid, output, 0)
+        self.assertFalse(output.exists())
+
+    def test_mismatched_build_metadata_is_rejected_before_staging(self):
+        architecture = package.run('dpkg', '--print-architecture')
+        valid = json.loads(package.run(str(self.binary), '--build-info'))
+        output = self.directory / 'mismatched.deb'
+        for info in ([], {**valid, 'version': '0.0.0'}, {**valid, 'serveMode': 'networking'},
+                     {**valid, 'protocolVersion': True}, {**valid, 'unknown': 'field'},
+                     {**valid, 'maintenanceProtocol': 0}, {**valid, 'maintenanceProtocol': True},
+                     {key: value for key, value in valid.items() if key != 'maintenanceProtocol'}):
+            with self.subTest(info=info), mock.patch.object(package, 'run', side_effect=[architecture, json.dumps(info)]), \
+                 self.assertRaisesRegex(ValueError, 'identity'):
+                package.build(self.binary, output, 0)
+        self.assertFalse(output.exists())
+
+    def test_chrootless_execution_refuses_before_accessing_host_state(self):
+        for name in package.SCRIPTS:
+            script = self.directory / name
+            script.write_bytes(self.control[name][1])
+            result = subprocess.run(['sh', str(script), 'invalid-mode'], capture_output=True, text=True,
+                                    timeout=3, env={**os.environ, 'DPKG_ROOT': str(self.directory / 'image')})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stderr, 'Chrootless controller installation is unsupported.\n')
+        self.assertFalse((self.directory / 'image').exists())
+
+
+class Maintenance(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='mastervpn-maintenance-tests-')
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.root = self.directory / 'root'
+        self.root.mkdir()
+        self.log = self.directory / 'calls'
+        self.commands = self.directory / 'commands'
+        self.commands.mkdir()
+        for name in ('systemctl', 'deb-systemd-helper'):
+            command = self.commands / name
+            command.write_text('#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$TEST_LOG"\n'
+                               'if [ "$1" = show ]; then printf "%s\\n" "$TEST_STATE"; exit "$TEST_RESULT"; fi\n')
+            command.chmod(0o755)
+        self.env = {**os.environ, 'PATH': str(self.commands) + ':' + os.environ['PATH'],
+                    'TEST_LOG': str(self.log), 'TEST_STATE': 'inactive', 'TEST_RESULT': '0'}
+        self.source = (package.ROOT / 'packaging/linux/maintenance.sh').read_text()
+
+    def shell(self, source, *args):
+        return subprocess.run(['sh', '-eu', '-c', self.source + '\n' + source, 'policy', *map(str, args)],
+                              capture_output=True, text=True, timeout=15, env=self.env)
+
+    def test_stopped_policy_refuses_runtime_state_even_dangling_links(self):
+        self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+        for name in ('mastervpn', 'mastervpn-wireguard-lab', 'mastervpn-openvpn-transport-lab'):
+            path = self.root / name
+            for symlink in (False, True):
+                with self.subTest(name=name, symlink=symlink):
+                    if symlink:
+                        path.symlink_to('missing-runtime')
+                    else:
+                        path.mkdir()
+                        (path / 'device.json').write_text('preserve recovery evidence')
+                    result = self.shell('require_stopped "$1"', self.root)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('runtime state remains', result.stderr)
+                    if symlink:
+                        self.assertTrue(path.is_symlink())
+                        path.unlink()
+                    else:
+                        self.assertEqual((path / 'device.json').read_text(), 'preserve recovery evidence')
+                        (path / 'device.json').unlink()
+                        path.rmdir()
+        self.assertFalse(self.log.exists())
+
+    def test_live_manager_must_confirm_stopped_including_failed_queries(self):
+        (self.root / 'systemd/system').mkdir(parents=True)
+        for state in ('inactive', 'failed', 'active', 'activating', 'deactivating', '', 'inactive\nactive'):
+            with self.subTest(state=state):
+                self.env['TEST_STATE'] = state
+                result = self.shell('require_stopped "$1"', self.root)
+                self.assertEqual(result.returncode == 0, state in ('inactive', 'failed'))
+        self.env.update(TEST_STATE='inactive', TEST_RESULT='1')
+        self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+        self.assertTrue(all(line == 'systemctl show --property=ActiveState --value mastervpn.service'
+                            for line in self.log.read_text().splitlines()))
+
+    def test_first_install_refuses_manual_files_without_removing_them(self):
+        self.assertEqual(self.shell('require_no_manual_install "$1"', self.root).returncode, 0)
+        for name in ('usr/lib/mastervpn/mastervpn-service', 'etc/systemd/system/mastervpn.service',
+                     'etc/systemd/system/mastervpn.service.d'):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to('missing-manual-install')
+            self.assertNotEqual(self.shell('require_no_manual_install "$1"', self.root).returncode, 0)
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+
+    def test_lifecycle_dispatch_cannot_bypass_guard_on_upgrade_fallback(self):
+        # Test script dispatch separately; real filesystem/manager checks above
+        # exercise the same functions with harmless private paths.
+        mock_functions = '''
+begin_maintenance() { printf 'guard %s\n' "$*" >> "$TEST_LOG"; return "$TEST_RESULT"; }
+finish_maintenance() { printf 'finish %s\n' "$*" >> "$TEST_LOG"; }
+require_no_manual_install() { printf 'manual %s\n' "$*" >> "$TEST_LOG"; }
+require_upgrade_coordination() { :; }
+reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
+'''
+        for name, modes in {'preinst': ('install', 'upgrade'),
+                            'prerm': ('remove', 'upgrade', 'deconfigure', 'failed-upgrade')}.items():
+            source = mock_functions + (package.ROOT / 'packaging/linux' / name).read_text()
+            for mode in modes:
+                self.log.write_text('')
+                self.env['TEST_RESULT'] = '1'
+                result = self.shell(source, mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.log.read_text(), ('manual /\n' if mode == 'install' else '') + 'guard /run\n')
+        self.env['TEST_RESULT'] = '0'
+        cases = [('postinst', 'configure', ['deb-systemd-helper unmask mastervpn.service',
+                                          'deb-systemd-helper update-state mastervpn.service', 'reload', 'finish /run']),
+                 ('postrm', 'remove', ['deb-systemd-helper mask mastervpn.service', 'reload', 'finish /run']),
+                 ('postrm', 'purge', ['deb-systemd-helper purge mastervpn.service',
+                                     'deb-systemd-helper unmask mastervpn.service', 'reload', 'finish /run'])]
+        for name, mode, expected in cases:
+            self.log.write_text('')
+            result = self.shell(mock_functions + (package.ROOT / 'packaging/linux' / name).read_text(), mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.log.read_text().splitlines(), expected)
+        for name, modes in {'preinst': ('abort-upgrade',),
+                            'postinst': ('abort-upgrade', 'abort-remove', 'abort-deconfigure'),
+                            'postrm': ('upgrade', 'failed-upgrade', 'abort-install', 'abort-upgrade', 'disappear')}.items():
+            for mode in modes:
+                self.log.write_text('')
+                result = self.shell(mock_functions + (package.ROOT / 'packaging/linux' / name).read_text(), mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.log.read_text(), '')
+
+    def test_marker_is_idempotent_and_never_replaces_the_lock_inode(self):
+        def invoke(action):
+            result = self.shell(action + ' "$1" "$2"', self.root, os.getuid())
+            self.assertEqual(result.returncode, 0, result.stderr)
+        invoke('begin_maintenance')
+        lock = self.root / 'mastervpn/startup.lock'
+        marker = self.root / 'mastervpn/package-maintenance'
+        inode = lock.stat().st_ino
+        self.assertEqual(lock.stat().st_mode & 0o7777, 0o600)
+        self.assertEqual(marker.stat().st_mode & 0o7777, 0o700)
+        invoke('begin_maintenance')
+        self.assertTrue(marker.is_dir())
+        invoke('finish_maintenance')
+        self.assertFalse(marker.exists())
+        self.assertEqual(lock.stat().st_ino, inode)
+        invoke('finish_maintenance')
+        self.assertEqual(lock.stat().st_ino, inode)
+
+    def test_unsafe_coordination_paths_are_refused_without_changing_them(self):
+        runtime = self.root / 'mastervpn'
+        unrelated = self.directory / 'unrelated'
+        unrelated.mkdir()
+        runtime.symlink_to(unrelated, target_is_directory=True)
+        result = self.shell('begin_maintenance "$1" "$2"', self.root, os.getuid())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(unrelated.iterdir()), [])
+        runtime.unlink()
+        runtime.mkdir(mode=0o755)
+        runtime.chmod(0o755)
+        target = unrelated / 'preserved'
+        target.write_text('preserve this file')
+        lock = runtime / 'startup.lock'
+        lock.symlink_to(target)
+        result = self.shell('begin_maintenance "$1" "$2"', self.root, os.getuid())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(target.read_text(), 'preserve this file')
+        self.assertFalse((runtime / 'package-maintenance').exists())
+        lock.unlink()
+        lock.write_text('')
+        lock.chmod(0o644)
+        self.assertNotEqual(self.shell('begin_maintenance "$1" "$2"', self.root, os.getuid()).returncode, 0)
+        lock.chmod(0o600)
+        extra = unrelated / 'hard-link'
+        os.link(lock, extra)
+        self.assertNotEqual(self.shell('begin_maintenance "$1" "$2"', self.root, os.getuid()).returncode, 0)
+        self.assertEqual(lock.stat().st_ino, extra.stat().st_ino)
+
+    def test_unknown_marker_contents_or_failed_service_query_keep_startup_closed(self):
+        begin = self.shell('begin_maintenance "$1" "$2"', self.root, os.getuid())
+        self.assertEqual(begin.returncode, 0, begin.stderr)
+        marker = self.root / 'mastervpn/package-maintenance'
+        evidence = marker / 'unexpected-state'
+        evidence.write_text('do not discard')
+        for action in ('begin_maintenance', 'finish_maintenance'):
+            result = self.shell(action + ' "$1" "$2"', self.root, os.getuid())
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(evidence.read_text(), 'do not discard')
+        evidence.unlink()
+        (self.root / 'systemd/system').mkdir(parents=True)
+        self.env.update(TEST_STATE='inactive', TEST_RESULT='1')
+        result = self.shell('finish_maintenance "$1" "$2"', self.root, os.getuid())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(marker.is_dir())
+
+    def test_legacy_upgrade_requires_masked_or_absent_unit_before_changing_files(self):
+        (self.root / 'systemd/system').mkdir(parents=True)
+        for state in ('masked', 'not-found', 'loaded', '', 'masked\nloaded'):
+            self.env['TEST_STATE'] = state
+            result = self.shell('require_upgrade_coordination "$1" "$2"', self.root, '0.1.0~dev1')
+            self.assertEqual(result.returncode == 0, state in ('masked', 'not-found'))
+        self.env.update(TEST_STATE='masked', TEST_RESULT='1')
+        self.assertNotEqual(self.shell('require_upgrade_coordination "$1" "$2"', self.root, '0.1.0~dev1').returncode, 0)
+        self.log.write_text('')
+        for version in ('', '0.1.0~dev2', '0.1.0~dev3', '0.2.0'):
+            self.assertEqual(self.shell('require_upgrade_coordination "$1" "$2"', self.root, version).returncode, 0)
+        self.assertEqual(self.log.read_text(), '')
+
+    def test_actual_debian_helper_preserves_enablement_and_manual_masks(self):
+        unit = self.root / 'usr/lib/systemd/system/mastervpn.service'
+        unit.parent.mkdir(parents=True)
+        contents = (package.ROOT / 'packaging/linux/mastervpn.service').read_text()
+        unit.write_text(contents)
+        env = {**os.environ, 'DPKG_ROOT': str(self.root), 'DPKG_MAINTSCRIPT_PACKAGE': package.PACKAGE}
+        def helper(action):
+            subprocess.run(['/usr/bin/deb-systemd-helper', action, 'mastervpn.service'],
+                           env=env, check=True, capture_output=True, timeout=5)
+        helper('unmask')
+        helper('update-state')
+        enabled = self.root / 'etc/systemd/system/multi-user.target.wants/mastervpn.service'
+        self.assertFalse(enabled.is_symlink())
+        enabled.parent.mkdir(parents=True, exist_ok=True)
+        enabled.symlink_to('/usr/lib/systemd/system/mastervpn.service')
+        unit.unlink()
+        helper('mask')
+        mask = self.root / 'etc/systemd/system/mastervpn.service'
+        self.assertEqual(os.readlink(mask), '/dev/null')
+        unit.write_text(contents)
+        helper('unmask')
+        helper('update-state')
+        self.assertFalse(mask.is_symlink())
+        self.assertTrue(enabled.is_symlink())
+        unit.unlink()
+        helper('purge')
+        helper('unmask')
+        self.assertFalse(enabled.is_symlink())
+        mask.parent.mkdir(parents=True, exist_ok=True)
+        mask.symlink_to('/dev/null')
+        unit.write_text(contents)
+        helper('unmask')
+        self.assertEqual(os.readlink(mask), '/dev/null')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        raise SystemExit('Usage: test_controller_package.py <locally built mastervpn-service>')
+    os.environ['MASTERVPN_CONTROLLER_BINARY'] = str(Path(sys.argv.pop()).resolve(strict=True))
+    unittest.main()

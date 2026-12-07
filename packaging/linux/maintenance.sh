@@ -1,0 +1,130 @@
+# Included in each generated maintainer script; no package files are sourced by root.
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+
+require_stopped() {
+    # The argument is an internal test seam. Installed scripts always pass /run.
+    for name in mastervpn-wireguard-lab mastervpn-openvpn-transport-lab; do
+        if present "$1/$name"; then
+            printf '%s\n' 'MasterVPN runtime state remains. Disconnect, finish owned recovery, and stop the controller before changing this package.' >&2
+            return 1
+        fi
+    done
+    if present "$1/mastervpn"; then
+        if [ ! -d "$1/mastervpn" ] || [ -L "$1/mastervpn" ]; then
+            printf '%s\n' 'MasterVPN runtime state remains in an unsafe path.' >&2
+            return 1
+        fi
+        for entry in "$1/mastervpn"/* "$1/mastervpn"/.[!.]* "$1/mastervpn"/..?*; do
+            present "$entry" || continue
+            case "${entry##*/}" in
+                startup.lock|package-maintenance) ;;
+                *) printf '%s\n' 'MasterVPN runtime state remains. Stop the controller and finish recovery first.' >&2; return 1 ;;
+            esac
+        done
+    fi
+    if [ -d "$1/systemd/system" ]; then
+        state=$(timeout 10 systemctl show --property=ActiveState --value mastervpn.service) || {
+            printf '%s\n' 'Cannot establish that the MasterVPN service is stopped.' >&2
+            return 1
+        }
+        case "$state" in
+            inactive|failed) ;;
+            *) printf '%s\n' 'Stop mastervpn.service before changing this package.' >&2; return 1 ;;
+        esac
+    fi
+}
+
+maintenance_lock() {
+    # The optional UID is an internal rootless-test seam; installed callers use 0.
+    directory=$1/mastervpn
+    owner=${2:-0}
+    if ! present "$directory"; then
+        mkdir -m 0755 -- "$directory" 2>/dev/null || :
+    fi
+    if [ ! -d "$directory" ] || [ -L "$directory" ] || [ "$(stat -c '%u:%a' -- "$directory")" != "$owner:755" ]; then
+        printf '%s\n' 'Unsafe controller runtime directory; no package maintenance started.' >&2
+        return 1
+    fi
+    lock=$directory/startup.lock
+    if ! present "$lock"; then
+        (umask 077; set -C; : > "$lock") 2>/dev/null || :
+    fi
+    if [ ! -f "$lock" ] || [ -L "$lock" ] || [ "$(stat -c '%u:%a:%h:%s' -- "$lock")" != "$owner:600:1:0" ]; then
+        printf '%s\n' 'Unsafe controller startup lock; no package maintenance started.' >&2
+        return 1
+    fi
+    exec 9<> "$lock"
+    flock -xn 9 || {
+        printf '%s\n' 'A controller or maintenance operation holds the startup lock. Stop it before changing this package.' >&2
+        return 1
+    }
+    if [ "$(stat -c '%d:%i' -- "$lock")" != "$(stat -Lc '%d:%i' -- /proc/self/fd/9)" ]; then
+        printf '%s\n' 'The controller startup lock changed.' >&2
+        return 1
+    fi
+}
+
+validate_marker() {
+    if [ ! -d "$1" ] || [ -L "$1" ] || [ "$(stat -c '%u:%a' -- "$1")" != "${2:-0}:700" ]; then
+        printf '%s\n' 'Unsafe package maintenance marker; manual investigation is required.' >&2
+        return 1
+    fi
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if present "$entry"; then
+            printf '%s\n' 'Unexpected package maintenance contents; nothing was removed.' >&2
+            return 1
+        fi
+    done
+}
+
+begin_maintenance() {
+    maintenance_lock "$1" "${2:-0}" || return
+    require_stopped "$1" || return
+    marker=$1/mastervpn/package-maintenance
+    if ! present "$marker"; then
+        mkdir -m 0700 -- "$marker" || return
+    fi
+    validate_marker "$marker" "${2:-0}" || return
+    # fd 9 protects this script. The marker protects the gaps between dpkg scripts.
+}
+
+finish_maintenance() {
+    marker=$1/mastervpn/package-maintenance
+    present "$marker" || return 0
+    maintenance_lock "$1" "${2:-0}" || return
+    require_stopped "$1" || return
+    validate_marker "$marker" "${2:-0}" || return
+    rmdir -- "$marker"
+    # Keep startup.lock forever within this boot: unlinking it would split ownership.
+}
+
+require_no_manual_install() {
+    for name in usr/lib/mastervpn/mastervpn-service etc/systemd/system/mastervpn.service etc/systemd/system/mastervpn.service.d; do
+        if present "$1/$name"; then
+            printf '%s\n' 'An unmanaged MasterVPN installation exists. Migrate it explicitly before installing this package.' >&2
+            return 1
+        fi
+    done
+}
+
+require_upgrade_coordination() {
+    [ -n "$2" ] || return 0
+    if dpkg --compare-versions "$2" ge '0.1.0~dev2'; then
+        return 0
+    fi
+    # Older units delete their runtime directory on exit and older binaries do
+    # not participate in the lock. Their systemd startup must first be masked.
+    if [ -d "$1/systemd/system" ]; then
+        state=$(timeout 10 systemctl show --property=LoadState --value mastervpn.service) || return 1
+        case "$state" in
+            masked|not-found) ;;
+            *) printf '%s\n' 'The old controller lacks startup coordination. Stop and runtime-mask mastervpn.service before upgrading; unmask it explicitly after successful configuration.' >&2; return 1 ;;
+        esac
+    fi
+}
+
+reload_manager() {
+    if [ -d /run/systemd/system ]; then
+        timeout 10 systemctl daemon-reload
+    fi
+}

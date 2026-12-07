@@ -1,0 +1,125 @@
+import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { OpenVpnConnect } from "./OpenVpnConnect";
+import type { OpenVpnConnectionOptions } from "./bindings/models";
+
+const options: OpenVpnConnectionOptions = {
+  profile: {
+    id: "profile",
+    name: "Office",
+    revision: 2,
+    storage: "session",
+    summary: {
+      protocol: "OpenVPN",
+      addresses: [],
+      endpoints: ["192.0.2.1:1194 (udp)"],
+      dnsServers: [],
+      routes: [],
+      routing: "serverAssigned",
+      peerCount: 0,
+      warnings: [],
+    },
+  },
+  remotes: [
+    {
+      endpoint: "vpn.example.com:1194",
+      transport: "udp",
+      requiresBootstrapDns: true,
+    },
+    {
+      endpoint: "192.0.2.1:1194",
+      transport: "udp",
+      requiresBootstrapDns: false,
+    },
+  ],
+  requiresPassword: true,
+  staticChallenge: null,
+};
+
+describe("OpenVPN connection review", () => {
+  it("labels and escapes the profile prompt, obeys echo, and explains single-attempt cleanup", () => {
+    for (const echo of [true, false]) {
+      const html = renderToStaticMarkup(
+        <OpenVpnConnect
+          options={{
+            ...options,
+            requiresPassword: false,
+            staticChallenge: {
+              prompt: '<a href="https://invalid">Code</a>',
+              echo,
+            },
+          }}
+          unavailable=""
+          onClose={() => {}}
+          onConnect={async () => null}
+        />,
+      );
+      expect(html).toContain("Profile challenge");
+      expect(html).toContain("prompt comes from the imported profile");
+      expect(html).toContain("&lt;a href=");
+      expect(html).not.toContain('<a href="https://invalid">');
+      expect(html).toContain(`type="${echo ? "text" : "password"}"`);
+      expect(html).toContain("Automatic retry is disabled");
+      expect(html).toContain("fresh response");
+    }
+  });
+  it("requires unchecked hostname approval and explains DNS before protection", () => {
+    const html = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={options}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    for (const text of [
+      "saved revision 2",
+      "Traffic to protect",
+      "All IPv4 and IPv6 traffic",
+      "Selected destinations",
+      "Session credentials",
+      "Username",
+      "Password",
+      "not saved to the profile",
+      "Restore networking",
+    ])
+      expect(html).toContain(text);
+    expect(html).toContain('value="0" selected=""');
+    expect(html).toContain('type="checkbox"');
+    expect(html).not.toContain('checked=""');
+    expect(html).toContain("Allow system DNS lookup for this connection");
+    expect(html).toContain("traffic protection is off");
+    expect(html).toContain("retries and authentication replies");
+    expect(html).toContain('class="button primary" disabled=""');
+    expect(html).toContain('type="password"');
+    expect(html).not.toContain("BEGIN");
+    expect(html).not.toContain('value="synthetic');
+  });
+  it("numeric server selection needs no DNS approval", () => {
+    const html = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={{ ...options, remotes: options.remotes.slice(1) }}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).not.toContain('class="button primary" disabled=""');
+  });
+  it("omits unused credential entry and disables submit when controller availability changes", () => {
+    const html = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={{ ...options, requiresPassword: false }}
+        unavailable="Controller unavailable"
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).toContain("stored client certificate and private key");
+    expect(html).not.toContain('type="password"');
+    expect(html).not.toContain("Session credentials");
+    expect(html).toContain('class="button primary" disabled=""');
+    expect(html).toContain('role="alert">Controller unavailable');
+  });
+});

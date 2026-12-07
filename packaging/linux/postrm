@@ -1,0 +1,17 @@
+case "${1:-}" in
+    remove|purge)
+        # postrm can run after dependencies have been removed.
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            if [ "$1" = purge ]; then
+                deb-systemd-helper purge mastervpn.service
+                deb-systemd-helper unmask mastervpn.service
+            else
+                deb-systemd-helper mask mastervpn.service
+            fi
+        fi
+        reload_manager
+        finish_maintenance /run
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear) ;;
+    *) exit 1 ;;
+esac

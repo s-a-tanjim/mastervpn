@@ -1,0 +1,335 @@
+use super::*;
+use abi::{Address, Dns, Route};
+
+fn raw(value: &str) -> Ip {
+    let mut result = Ip::default();
+    match value.parse::<IpAddr>().unwrap() {
+        IpAddr::V4(address) => {
+            result.family = 4;
+            result.bytes[..4].copy_from_slice(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            result.family = 6;
+            result.bytes = address.octets();
+        }
+    }
+    result
+}
+
+fn fixture() -> TunOffer {
+    let mut offer = TunOffer {
+        generation: 7,
+        state: 2,
+        mtu: 1400,
+        route_metric: -1,
+        allow_ipv4: 1,
+        allow_ipv6: 1,
+        remote: raw("198.51.100.1"),
+        address_count: 2,
+        route_count: 2,
+        dns_count: 2,
+        ..TunOffer::default()
+    };
+    offer.addresses[0] = Address {
+        local: raw("10.8.0.2"),
+        prefix: 24,
+        gateway: raw("10.8.0.1"),
+        net30: 0,
+    };
+    offer.addresses[1] = Address {
+        local: raw("fd00::2"),
+        prefix: 64,
+        gateway: raw("fd00::1"),
+        net30: 0,
+    };
+    offer.routes[0] = Route {
+        network: raw("10.0.0.0"),
+        prefix: 8,
+        metric: -1,
+        exclude: 0,
+    };
+    offer.routes[1] = Route {
+        network: raw("fd00::"),
+        prefix: 8,
+        metric: 30,
+        exclude: 0,
+    };
+    offer.dns[0] = Dns {
+        address: raw("10.8.0.1"),
+        priority: 10,
+    };
+    offer.dns[1] = Dns {
+        address: raw("fd00::1"),
+        priority: -1,
+    };
+    offer
+}
+
+fn compile(offer: &TunOffer, routes: &[&str]) -> Result<TunPlan, TunPolicyError> {
+    TunPlan::compile(
+        offer,
+        &routes
+            .iter()
+            .map(|route| route.parse().unwrap())
+            .collect::<Vec<_>>(),
+        "198.51.100.1".parse().unwrap(),
+    )
+}
+fn split(offer: &TunOffer) -> Result<TunPlan, TunPolicyError> {
+    compile(offer, &["10.0.0.0/8", "fd00::/8"])
+}
+
+#[test]
+fn owned_split_plan_keeps_generation_addresses_and_priority_ordered_dns() {
+    let mut offer = fixture();
+    let plan = split(&offer).unwrap();
+    offer.addresses[0].local = raw("192.0.2.5");
+    offer.generation = 8;
+    assert_ne!(plan.generation(), offer.generation);
+    assert_ne!(
+        plan.addresses()[0].address.addr(),
+        ip(offer.addresses[0].local).unwrap()
+    );
+    assert_eq!(plan.generation(), 7);
+    assert_eq!(plan.mtu(), 1400);
+    assert_eq!(plan.remote(), "198.51.100.1".parse::<IpAddr>().unwrap());
+    assert_eq!(plan.addresses()[0].address.to_string(), "10.8.0.2/24");
+    assert_eq!(
+        plan.addresses()[0].gateway,
+        Some("10.8.0.1".parse().unwrap())
+    );
+    assert_eq!(
+        plan.dns().servers(),
+        &[
+            "fd00::1".parse::<IpAddr>().unwrap(),
+            "10.8.0.1".parse().unwrap()
+        ]
+    );
+    assert_eq!(plan.destinations().len(), 2);
+}
+
+#[test]
+fn full_tunnel_requires_explicit_dual_stack_selection_and_addresses() {
+    let mut offer = fixture();
+    offer.redirect_ipv4 = 1;
+    offer.redirect_ipv6 = 1;
+    offer.redirect_flags = 1 | 2 | 16 | 256 | 512;
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Routes));
+    let plan = compile(&offer, &["0.0.0.0/0", "::/0"]).unwrap();
+    assert!(
+        plan.destinations()
+            .iter()
+            .all(|route| route.prefix_len() == 0)
+    );
+    offer.address_count = 1;
+    offer.redirect_ipv6 = 0;
+    assert_eq!(
+        compile(&offer, &["0.0.0.0/0", "::/0"]).err(),
+        Some(PolicyError::AddressFamily.into())
+    );
+}
+
+#[test]
+fn route_coverage_cannot_expand_or_shrink_user_selection() {
+    let mut offer = fixture();
+    assert_eq!(
+        compile(&offer, &["10.8.0.0/16", "fd00::/8"]).err(),
+        Some(TunPolicyError::Routes)
+    );
+    offer.routes[0].prefix = 9;
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Routes));
+    offer.route_count = 3;
+    offer.routes[2] = Route {
+        network: raw("10.128.0.0"),
+        prefix: 9,
+        metric: 20,
+        exclude: 0,
+    };
+    assert!(split(&offer).is_ok()); // The two /9s cover exactly the user's /8.
+    offer.routes[2].exclude = 1;
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
+    offer.routes[2].exclude = 0;
+    offer.routes[2].network = raw("10.128.0.1");
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Malformed));
+}
+
+#[test]
+fn only_complete_pending_offers_are_reviewable() {
+    for state in [0, 1, 3, 4, 5, 6, 7, 8, 9, u32::MAX] {
+        let offer = TunOffer { state, ..fixture() };
+        assert_eq!(split(&offer).err(), Some(TunPolicyError::NotPending));
+    }
+    for offer in [
+        TunOffer {
+            generation: 0,
+            ..fixture()
+        },
+        TunOffer {
+            error: 1,
+            ..fixture()
+        },
+    ] {
+        assert_eq!(split(&offer).err(), Some(TunPolicyError::NotPending));
+    }
+}
+
+#[test]
+fn ffi_bounds_flags_addresses_and_metrics_are_revalidated() {
+    let changes: &[fn(&mut TunOffer)] = &[
+        |o| o.address_count = 0,
+        |o| o.address_count = u32::MAX,
+        |o| o.route_count = u32::MAX,
+        |o| o.dns_count = u32::MAX,
+        |o| o.mtu = 575,
+        |o| o.mtu = 9001,
+        |o| o.mtu = 1279,
+        |o| o.route_metric = -2,
+        |o| o.routes[0].metric = 1_000_001,
+        |o| o.allow_ipv4 = 2,
+        |o| o.allow_ipv6 = u32::MAX,
+        |o| o.allow_local_dns = 2,
+        |o| o.redirect_ipv4 = 2,
+        |o| o.redirect_ipv6 = 2,
+        |o| o.routes[0].exclude = 2,
+        |o| o.addresses[0].net30 = 2,
+        |o| o.addresses[0].prefix = 256,
+        |o| o.addresses[1].prefix = 129,
+        |o| o.routes[0].prefix = 33,
+        |o| o.remote.bytes[4] = 1,
+        |o| o.remote.family = 5,
+        |o| o.dns[0].priority = 128,
+        |o| o.dns[0].address.family = 0,
+        |o| o.addresses[0].gateway.family = 0,
+        |o| o.redirect_ipv4 = 1,
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        let mut offer = fixture();
+        change(&mut offer);
+        assert_eq!(
+            split(&offer).err(),
+            Some(TunPolicyError::Malformed),
+            "mutation {index}"
+        );
+    }
+}
+
+#[test]
+fn bypass_flags_topology_and_missing_family_blocks_are_rejected() {
+    for bits in [4, 8, 32, 64, 128, 1024, 1 << 16, 1 << 31, 1, 2] {
+        let offer = TunOffer {
+            redirect_flags: bits,
+            ..fixture()
+        };
+        assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
+    }
+    let mut offer = fixture();
+    offer.allow_local_dns = 1;
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
+    offer.allow_local_dns = 0;
+    offer.addresses[0].net30 = 1;
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
+    offer = fixture();
+    offer.address_count = 1;
+    offer.route_count = 1;
+    offer.dns_count = 1;
+    assert!(compile(&offer, &["10.0.0.0/8"]).is_ok());
+    offer.allow_ipv6 = 0;
+    assert_eq!(
+        compile(&offer, &["10.0.0.0/8"]).err(),
+        Some(TunPolicyError::Unsupported)
+    );
+}
+
+#[test]
+fn endpoint_gateway_and_tunnel_addresses_cannot_be_substituted() {
+    let offer = fixture();
+    assert_eq!(
+        TunPlan::compile(
+            &offer,
+            &["10.0.0.0/8".parse().unwrap()],
+            "198.51.100.2".parse().unwrap()
+        )
+        .err(),
+        Some(TunPolicyError::Endpoint)
+    );
+    for address in [
+        "127.0.0.2",
+        "0.0.0.0",
+        "224.0.0.1",
+        "169.254.1.1",
+        "10.8.0.0",
+        "10.8.0.255",
+    ] {
+        let mut offer = fixture();
+        offer.addresses[0].local = raw(address);
+        assert_eq!(
+            split(&offer).err(),
+            Some(PolicyError::InvalidAddress.into())
+        );
+    }
+    for gateway in ["10.8.0.2", "10.9.0.1", "10.8.0.0", "10.8.0.255", "fd00::1"] {
+        let mut offer = fixture();
+        offer.addresses[0].gateway = raw(gateway);
+        assert_eq!(
+            split(&offer).err(),
+            Some(PolicyError::InvalidAddress.into())
+        );
+    }
+    let mut offer = fixture();
+    offer.addresses[1] = offer.addresses[0];
+    assert_eq!(
+        split(&offer).err(),
+        Some(PolicyError::InvalidAddress.into())
+    );
+    offer = fixture();
+    offer.addresses[0].local = raw("198.51.100.1");
+    offer.addresses[0].gateway = raw("198.51.100.2");
+    assert_eq!(
+        split(&offer).err(),
+        Some(PolicyError::InvalidAddress.into())
+    );
+    let address = &mut offer.addresses[0];
+    std::mem::swap(&mut address.local, &mut address.gateway);
+    assert_eq!(
+        split(&offer).err(),
+        Some(PolicyError::InvalidAddress.into())
+    );
+}
+
+#[test]
+fn dns_never_adds_routes_or_local_fallback_and_duplicates_keep_priority_order() {
+    let mut offer = fixture();
+    for dns in ["192.0.2.53", "127.0.0.53", "fe80::1", "::ffff:10.8.0.1"] {
+        offer.dns[0].address = raw(dns);
+        assert_eq!(
+            split(&offer).err(),
+            Some(PolicyError::DnsUnreachable.into())
+        );
+    }
+    offer.dns_count = 0;
+    assert_eq!(split(&offer).err(), Some(PolicyError::DnsRequired.into()));
+    offer = fixture();
+    offer.dns[2] = offer.dns[0];
+    offer.dns[2].priority = -2;
+    offer.dns_count = 3;
+    assert_eq!(
+        split(&offer).unwrap().dns().servers(),
+        &[
+            "10.8.0.1".parse::<IpAddr>().unwrap(),
+            "fd00::1".parse().unwrap()
+        ]
+    );
+}
+
+#[test]
+fn user_policy_has_independent_size_limits() {
+    assert_eq!(
+        compile(&fixture(), &[]).err(),
+        Some(PolicyError::DestinationLimit.into())
+    );
+    let selected = vec!["10.0.0.0/8"; MAX_DESTINATIONS + 1];
+    assert_eq!(
+        compile(&fixture(), &selected).err(),
+        Some(PolicyError::DestinationLimit.into())
+    );
+}

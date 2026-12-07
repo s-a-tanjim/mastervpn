@@ -1,0 +1,77 @@
+import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { WireGuardConnect } from "./WireGuardConnect";
+import type { WireGuardConnectionOptions } from "./bindings/models";
+
+const options: WireGuardConnectionOptions = {
+  requiresBootstrapDns: true,
+  profile: {
+    id: "profile",
+    name: "Office",
+    revision: 3,
+    storage: "session",
+    summary: {
+      protocol: "WireGuard",
+      routing: "full",
+      peerCount: 1,
+      endpoints: ["<script>endpoint</script>"],
+      addresses: [],
+      routes: [],
+      dnsServers: [],
+      warnings: [],
+    },
+  },
+};
+
+describe("WireGuard bootstrap DNS review", () => {
+  it("reviews numeric profiles without DNS consent and explains independent routing and global DNS", () => {
+    const html = renderToStaticMarkup(
+      <WireGuardConnect
+        options={{ ...options, requiresBootstrapDns: false }}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).toContain('class="button primary">Connect');
+    expect(html).toContain('value="profile" selected=""');
+    expect(html).toContain("Selected destinations");
+    expect(html).toContain("AllowedIPs");
+    expect(html).toContain(
+      "Every DNS server must be inside the selected routes",
+    );
+    expect(html).toContain("System DNS goes through the VPN globally");
+    expect(html).not.toContain("Traffic protection is off during this step");
+  });
+  it("starts without approval and explains the unprotected lookup and pinned retry addresses", () => {
+    const html = renderToStaticMarkup(
+      <WireGuardConnect
+        options={options}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).toContain('type="checkbox"');
+    expect(html).not.toContain('checked=""');
+    expect(html).toContain('class="button primary" disabled=""');
+    expect(html).toContain("Traffic protection is off during this step");
+    expect(html).toContain("stay fixed for this session and its retries");
+    expect(html).toContain("&lt;script&gt;endpoint&lt;/script&gt;");
+    expect(html).not.toContain("<script>");
+  });
+  it("keeps cancellation available when controller capability disappears", () => {
+    const html = renderToStaticMarkup(
+      <WireGuardConnect
+        options={options}
+        unavailable="Controller unavailable"
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).toContain('type="checkbox" disabled=""');
+    expect(html).toContain('role="alert">Controller unavailable');
+    expect(html).toContain('class="button secondary">Cancel');
+  });
+});

@@ -1,0 +1,472 @@
+use super::*;
+use std::cell::{Cell, RefCell};
+
+fn policy() -> GuardPolicy {
+    GuardPolicy {
+        destinations: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+        endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
+        dns: None,
+        transport: None,
+    }
+}
+
+#[tokio::test]
+async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
+    use mastervpn_core::openvpn::profile::OpenVpnProfile;
+    for (host, protocol) in [("198.51.100.1", "udp"), ("2001:db8::1", "tcp6-client")] {
+        let profile = OpenVpnProfile::parse(
+            include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+                .replace("198.51.100.1", host)
+                .replace("proto udp", &format!("proto {protocol}"))
+                .into(),
+        )
+        .unwrap();
+        let target = profile.remotes()[0].numeric_target().unwrap();
+        let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
+        let policy = GuardPolicy::openvpn(&routes, &target).unwrap();
+        let id = Uuid::new_v4();
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+        };
+        firewall.arm(id, &policy).await.unwrap();
+        firewall.verify(id, &policy, None).await.unwrap();
+        let objects = firewall.nft.objects.borrow().clone();
+        let rules: Vec<_> = objects.iter().filter_map(|o| o.get("rule")).collect();
+        let transports: Vec<_> = rules
+            .iter()
+            .filter(|r| r["comment"].as_str().unwrap().ends_with(":transport"))
+            .collect();
+        assert_eq!(transports.len(), 1);
+        assert_eq!(
+            transports[0]["expr"],
+            json!([
+                equal(meta("mark"), json!(routing::table_id(id).get())),
+                equal(payload(if target.address().is_ipv4() { "ip" } else { "ip6" }, "daddr"), json!(host)),
+                equal(payload(if protocol == "udp" { "udp" } else { "tcp" }, "dport"), json!(1194)), {"accept": null}
+            ])
+        );
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|r| r["comment"].as_str().unwrap().ends_with(":dns"))
+                .count(),
+            8
+        );
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r["comment"].as_str().unwrap().ends_with(":tunnel"))
+        );
+        drop(objects);
+        let dns = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
+        let negotiated = policy.clone().with_dns(dns).unwrap();
+        assert_eq!(policy.objects(id, None), negotiated.objects(id, None));
+        firewall.permit(id, &negotiated, 42).await.unwrap();
+        let objects = negotiated.objects(id, Some(42));
+        let tunnel = objects
+            .iter()
+            .find(|object| {
+                object["rule"]["comment"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with(":tunnel"))
+            })
+            .unwrap();
+        assert_eq!(
+            tunnel["rule"]["expr"],
+            json!([
+                equal(meta("oif"), json!(42)),
+                equal(meta("oifname"), json!(super::super::openvpn::tun_name(id))),
+                {"accept": null}
+            ])
+        );
+        firewall.block(id, &negotiated, Some(42)).await.unwrap();
+        let mut changed = policy.clone();
+        changed.transport = Some(if protocol == "udp" {
+            TransportProtocol::Tcp
+        } else {
+            TransportProtocol::Udp
+        });
+        assert_eq!(
+            firewall.verify(id, &changed, None).await,
+            Err(EngineError::FirewallVerification)
+        );
+        firewall.release(id, &policy).await.unwrap();
+    }
+    assert!(
+        serde_json::to_value(policy())
+            .unwrap()
+            .get("transport")
+            .is_none()
+    );
+}
+
+#[derive(Default)]
+struct FakeNft {
+    objects: RefCell<Vec<Value>>,
+    next_handle: Cell<u64>,
+    lose_ack: Cell<bool>,
+    reject: Cell<bool>,
+}
+
+impl Nft for FakeNft {
+    async fn run(&self, commands: Option<Value>, _: bool) -> Result<Vec<u8>, EngineError> {
+        if let Some(commands) = commands {
+            if self.reject.replace(false) {
+                return Err(EngineError::FirewallVerification);
+            }
+            let mut objects = self.objects.borrow().clone();
+            for command in commands["nftables"].as_array().unwrap() {
+                if let Some(delete) = command.get("delete") {
+                    let handle = delete["table"]["handle"].as_u64().unwrap();
+                    let table = objects
+                        .iter()
+                        .find(|value| value["table"]["handle"] == handle)
+                        .ok_or(EngineError::FirewallVerification)?["table"]["name"]
+                        .clone();
+                    objects.retain(|value| {
+                        !value
+                            .as_object()
+                            .unwrap()
+                            .values()
+                            .any(|value| value["table"] == table || value["name"] == table)
+                    });
+                } else {
+                    let exclusive = command.get("create");
+                    let mut object = exclusive.or_else(|| command.get("add")).unwrap().clone();
+                    if exclusive.is_some()
+                        && objects.iter().any(|value| {
+                            value["table"]["name"].is_string()
+                                && value["table"]["name"] == object["table"]["name"]
+                        })
+                    {
+                        return Err(EngineError::FirewallConflict);
+                    }
+                    let handle = self.next_handle.get() + 1;
+                    self.next_handle.set(handle);
+                    object.as_object_mut().unwrap().values_mut().next().unwrap()["handle"] =
+                        json!(handle);
+                    objects.push(object);
+                }
+            }
+            *self.objects.borrow_mut() = objects;
+            if self.lose_ack.replace(false) {
+                return Err(EngineError::Timeout);
+            }
+        }
+        Ok(serde_json::to_vec(&json!({"nftables": *self.objects.borrow()})).unwrap())
+    }
+}
+
+#[tokio::test]
+async fn guard_survives_interface_lifetime_and_releases_only_explicitly() {
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+    };
+    let id = Uuid::new_v4();
+    let policy = policy();
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    assert!(firewall.verify(id, &policy, Some(42)).await.is_err());
+    firewall.permit(id, &policy, 42).await.unwrap();
+    firewall.verify(id, &policy, Some(42)).await.unwrap();
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    assert!(!firewall.nft.objects.borrow().is_empty());
+    firewall.release(id, &policy).await.unwrap();
+    firewall.release(id, &policy).await.unwrap();
+    assert!(firewall.nft.objects.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn failed_or_uncertain_transactions_preserve_protection_and_foreign_state() {
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+    };
+    let id = Uuid::new_v4();
+    let policy = policy();
+    let foreign = json!({"table": {"family": "inet", "name": "unrelated", "handle": 1234}});
+    firewall.nft.objects.borrow_mut().push(foreign.clone());
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.nft.reject.set(true);
+    assert!(firewall.permit(id, &policy, 42).await.is_err());
+    firewall.verify(id, &policy, None).await.unwrap();
+    firewall.nft.lose_ack.set(true);
+    assert_eq!(
+        firewall.permit(id, &policy, 42).await,
+        Err(EngineError::Timeout)
+    );
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.nft.lose_ack.set(true);
+    firewall.release(id, &policy).await.unwrap();
+    assert_eq!(*firewall.nft.objects.borrow(), vec![foreign]);
+}
+
+#[tokio::test]
+async fn refuses_changed_rules_dormant_tables_and_flow_offload() {
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+    };
+    let id = Uuid::new_v4();
+    let policy = policy();
+    firewall.arm(id, &policy).await.unwrap();
+    let clean = firewall.nft.objects.borrow().clone();
+    for mutation in 0..3 {
+        let mut objects = clean.clone();
+        match mutation {
+            0 => objects[0]["table"]["flags"] = json!(["dormant"]),
+            1 => objects.last_mut().unwrap()["rule"]["expr"] = json!([{"accept": null}]),
+            _ => objects
+                .push(json!({"flowtable": {"family": "inet", "table": "foreign", "name": "fast"}})),
+        }
+        *firewall.nft.objects.borrow_mut() = objects.clone();
+        assert!(firewall.verify(id, &policy, None).await.is_err());
+        assert!(firewall.permit(id, &policy, 42).await.is_err());
+        assert_eq!(*firewall.nft.objects.borrow(), objects);
+    }
+}
+
+struct Packet {
+    destination: std::net::IpAddr,
+    interface: u32,
+    mark: u32,
+    udp_port: u16,
+    tcp_port: u16,
+}
+
+// A small evaluator of the emitted match/drop/accept subset checks packet-policy
+// examples independently of kernel availability. Native qualification is separate.
+fn allowed(policy: &GuardPolicy, id: Uuid, index: Option<u32>, packet: Packet) -> bool {
+    for object in policy.objects(id, index) {
+        let Some(rule) = object.get("rule") else {
+            continue;
+        };
+        let mut matched = true;
+        for statement in rule["expr"].as_array().unwrap() {
+            if let Some(condition) = statement.get("match") {
+                let left = &condition["left"];
+                let right = &condition["right"];
+                let matches = if let Some(meta) = left.get("meta") {
+                    match meta["key"].as_str().unwrap() {
+                        "oifname" => packet.interface == 1,
+                        "oif" => right == packet.interface,
+                        "mark" => right == packet.mark,
+                        "nfproto" => right == if packet.destination.is_ipv4() { 2 } else { 10 },
+                        _ => panic!("Unexpected meta match"),
+                    }
+                } else {
+                    let payload = &left["payload"];
+                    match (
+                        payload["protocol"].as_str().unwrap(),
+                        payload["field"].as_str().unwrap(),
+                    ) {
+                        ("ip" | "ip6", "daddr") => {
+                            let family = payload["protocol"]
+                                == if packet.destination.is_ipv4() {
+                                    "ip"
+                                } else {
+                                    "ip6"
+                                };
+                            family
+                                && if let Some(prefix) = right.get("prefix") {
+                                    format!(
+                                        "{}/{}",
+                                        prefix["addr"].as_str().unwrap(),
+                                        prefix["len"]
+                                    )
+                                    .parse::<IpNet>()
+                                    .unwrap()
+                                    .contains(&packet.destination)
+                                } else {
+                                    right.as_str() == Some(packet.destination.to_string().as_str())
+                                }
+                        }
+                        ("udp", "dport") => packet.udp_port != 0 && right == packet.udp_port,
+                        ("tcp", "dport") => packet.tcp_port != 0 && right == packet.tcp_port,
+                        ("ip6", "hoplimit") | ("icmpv6", "type") => false,
+                        _ => panic!("Unexpected payload match"),
+                    }
+                };
+                matched &= matches;
+            } else if matched && statement.get("accept").is_some() {
+                return true;
+            } else if matched && statement.get("drop").is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn protects_both_families_and_requires_the_exact_transport_exception() {
+    let id = Uuid::new_v4();
+    for destination in ["203.0.113.7", "2001:db8::7"] {
+        for (index, output, expected) in [
+            (None, 2, false),
+            (Some(42), 2, false),
+            (Some(42), 42, true),
+            (None, 42, false),
+        ] {
+            assert_eq!(
+                allowed(
+                    &policy(),
+                    id,
+                    index,
+                    Packet {
+                        destination: destination.parse().unwrap(),
+                        interface: output,
+                        mark: 0,
+                        udp_port: 0,
+                        tcp_port: 0
+                    }
+                ),
+                expected
+            );
+        }
+    }
+    for (destination, mark, port, expected) in [
+        ("192.0.2.2", routing::table_id(id).get(), 51820, true),
+        ("192.0.2.2", 0, 51820, false),
+        ("192.0.2.2", routing::table_id(id).get(), 53, false),
+        ("192.0.2.3", routing::table_id(id).get(), 51820, false),
+    ] {
+        assert_eq!(
+            allowed(
+                &policy(),
+                id,
+                None,
+                Packet {
+                    destination: destination.parse().unwrap(),
+                    interface: 2,
+                    mark,
+                    udp_port: port,
+                    tcp_port: 0
+                }
+            ),
+            expected
+        );
+    }
+    let mut split = policy();
+    split.destinations = vec!["10.0.0.0/8".parse().unwrap(), "fd00::/8".parse().unwrap()];
+    for (destination, expected) in [
+        ("10.2.0.1", false),
+        ("fd00::1", false),
+        ("203.0.113.7", true),
+        ("2001:db8::1", true),
+    ] {
+        assert_eq!(
+            allowed(
+                &split,
+                id,
+                None,
+                Packet {
+                    destination: destination.parse().unwrap(),
+                    interface: 2,
+                    mark: 0,
+                    udp_port: 0,
+                    tcp_port: 0
+                }
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn journal_policy_and_firewall_output_are_bounded_and_validated() {
+    for input in [
+        b"{}".as_slice(),
+        b"{\"nftables\":{}}",
+        b"{\"nftables\":[{}]}",
+        b"{\"nftables\":[{\"error\":{}}]}",
+        b"{\"nftables\":[{\"table\":null}]}",
+        b"{\"nftables\":[{\"metainfo\":{\"json_schema_version\":2}}]}",
+        b"{\"nftables\":[],\"extra\":true}",
+    ] {
+        assert!(Snapshot::read(input).is_err());
+    }
+    assert!(Snapshot::read(&vec![b' '; MAX_DOCUMENT + 1]).is_err());
+    let mut invalid = policy();
+    invalid.destinations = vec!["10.1.2.3/8".parse().unwrap()];
+    assert!(invalid.validate().is_err());
+    invalid = policy();
+    invalid.endpoints[0] = "0.0.0.0:51820".parse().unwrap();
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn resolves_nft_interface_names_to_kernel_indices_without_confusing_numeric_names() {
+    for (name, resolved, expected) in [
+        ("mvpn-test", Some(42), 42),
+        ("42", Some(77), 77),
+        ("42", None, 42),
+    ] {
+        let mut expression = equal(meta("oif"), json!(name));
+        normalize_interface_index(&mut expression, |_| resolved).unwrap();
+        assert_eq!(expression, equal(meta("oif"), json!(expected)));
+    }
+    let mut missing = equal(meta("oif"), json!("missing-interface"));
+    assert_eq!(
+        normalize_interface_index(&mut missing, |_| None),
+        Err(EngineError::FirewallVerification)
+    );
+}
+
+#[test]
+fn global_dns_blocks_bypassed_dns_transports_in_split_mode() {
+    use mastervpn_core::{
+        config::parse_profile,
+        policy::{DnsPlan, RoutePlan, RouteSelection},
+    };
+    let profile = parse_profile(zeroize::Zeroizing::new(
+        include_str!("../../../../../tests/fixtures/wireguard-test.conf").into(),
+    ))
+    .unwrap();
+    let routes = RoutePlan::compile(
+        &profile.wireguard,
+        RouteSelection::Include(vec!["10.8.0.0/24".parse().unwrap()]),
+    )
+    .unwrap();
+    let dns = DnsPlan::compile(&profile.wireguard, &routes).unwrap();
+    let guard = GuardPolicy::compile(&routes, &["192.0.2.2:51820".parse().unwrap()])
+        .unwrap()
+        .with_dns(dns)
+        .unwrap();
+    let id = Uuid::new_v4();
+    for destination in ["192.0.2.53", "2001:db8::53"] {
+        for port in [53, 853, 5353, 5355] {
+            for tcp in [false, true] {
+                for (output, expected) in [(2, false), (42, true)] {
+                    assert_eq!(
+                        allowed(
+                            &guard,
+                            id,
+                            Some(42),
+                            Packet {
+                                destination: destination.parse().unwrap(),
+                                interface: output,
+                                mark: 0,
+                                udp_port: if tcp { 0 } else { port },
+                                tcp_port: if tcp { port } else { 0 },
+                            }
+                        ),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+    assert!(allowed(
+        &guard,
+        id,
+        None,
+        Packet {
+            destination: "192.0.2.80".parse().unwrap(),
+            interface: 2,
+            mark: 0,
+            udp_port: 0,
+            tcp_port: 443
+        }
+    ));
+}

@@ -1,0 +1,612 @@
+//! Isolated OpenVPN transport and negotiated TUN protection.
+//! The normal IPC controller does not expose this experiment yet.
+use super::{
+    Backend, EngineError,
+    backend::LinuxBackend,
+    firewall::GuardPolicy,
+    journal::{Journal, SessionOwner},
+    lab, routing,
+};
+use mastervpn_core::{
+    connection::ProfileRef,
+    openvpn::{
+        TunPlan,
+        abi::{AuthOffer, Snapshot, TransportOffer, TunOffer},
+        observation::{EngineObservation, EnginePhase},
+        remote::TransportTarget,
+        transport::TransportReview,
+    },
+    policy::RoutePlan,
+};
+use std::{
+    os::fd::{AsFd, BorrowedFd},
+    path::Path,
+};
+
+mod configuration;
+mod controller;
+mod session;
+pub(super) mod tun;
+pub use configuration::Configuration;
+pub use controller::serve_lab;
+pub use session::run_session_lab;
+use tokio::sync::watch;
+pub(super) use tun::name as tun_name;
+use tun::{TunBackend, TunDevice};
+use uuid::Uuid;
+
+const JOURNAL: &str = "/run/mastervpn-openvpn-transport-lab";
+
+pub fn require_isolation() -> Result<(), EngineError> {
+    lab::require_isolation().map_err(|_| EngineError::IsolationRequired)
+}
+
+/// A serialized native handle owned by this host. Implementations must never
+/// approve sockets or TUN autonomously. `stop_join` must finish all engine activity before returning;
+/// if native ownership cannot be joined, terminate the process instead of
+/// returning and permitting guard recovery while an engine is still alive.
+pub trait TransportEngine {
+    fn start(&mut self) -> Result<(), EngineError>;
+    fn transport_offer(&mut self) -> Result<TransportOffer, EngineError>;
+    /// Persistent authentication metadata, including after socket/TUN offers close.
+    fn auth_offer(&mut self) -> Result<AuthOffer, EngineError>;
+    fn approve_transport(&mut self, generation: u64, mark: u32) -> Result<(), EngineError>;
+    /// Read the persistent cause on this same owner, including after an offer closes.
+    fn failure(
+        &mut self,
+    ) -> Result<Option<mastervpn_core::connection::model::FailureCode>, EngineError>;
+    fn stop_join(&mut self);
+}
+
+/// TUN offers and descriptor approval on the same owned native handle.
+/// Approval borrows the descriptor; Core must duplicate it before returning.
+pub trait TunnelEngine: TransportEngine {
+    fn tun_offer(&mut self) -> Result<TunOffer, EngineError>;
+    fn approve_tun(&mut self, generation: u64, fd: BorrowedFd<'_>) -> Result<(), EngineError>;
+}
+
+/// Statistics and connection events from the same owned native handle.
+pub trait ObservedEngine: TunnelEngine {
+    fn snapshot(&mut self) -> Result<Snapshot, EngineError>;
+    /// Join a terminal native owner without cancelling its pending challenge.
+    /// On error the host must stop/join normally before reconciling any resources.
+    fn join_authentication(&mut self, _generation: u64) -> Result<(), EngineError> {
+        Err(EngineError::InvalidConfiguration)
+    }
+    /// Transfer the joined owner's challenge to a fresh, independently parsed
+    /// and endpoint-pinned handle. Never resubmit the configuration's credentials.
+    /// This consumes the native generation, but does not start or approve traffic.
+    fn continue_authentication(
+        &mut self,
+        _configuration: &Configuration,
+        _generation: u64,
+        _response: &str,
+    ) -> Result<Self, EngineError>
+    where
+        Self: Sized,
+    {
+        Err(EngineError::InvalidConfiguration)
+    }
+}
+
+struct Tunnel {
+    device: TunDevice,
+    plan: TunPlan,
+}
+
+/// Owns engine shutdown and a locked recovery journal. Dropping joins the
+/// engine and leaves the guard for explicit recovery; only `finish` releases it.
+pub struct GuardedTransport<S: TransportEngine> {
+    inner: Protected<S, LinuxBackend>,
+}
+
+struct Protected<S: TransportEngine, B: TunBackend> {
+    engine: Option<S>,
+    backend: B,
+    journal: Journal,
+    id: Uuid,
+    target: TransportTarget,
+    routes: RoutePlan,
+    policy: GuardPolicy,
+    cancellation: watch::Receiver<bool>,
+    tunnel: Option<Tunnel>,
+    retry_ready: bool,
+    dns_uncertain: bool,
+    guard_armed: bool,
+}
+
+impl<S: TransportEngine, B: TunBackend> Drop for Protected<S, B> {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(tunnel) = self.tunnel.take() {
+            self.backend.close_tun(tunnel.device);
+        }
+    }
+}
+
+impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
+    fn stop(&mut self) {
+        if let Some(mut engine) = self.engine.take() {
+            engine.stop_join();
+        }
+    }
+    fn current(&self) -> Result<(), EngineError> {
+        self.journal.verify_scope()?;
+        if *self.cancellation.borrow() {
+            return Err(EngineError::Cancelled);
+        }
+        Ok(())
+    }
+    async fn begin(mut self, owner: u32, profile: &ProfileRef) -> Result<Self, EngineError> {
+        self.prepare(owner, self.id, profile).await?;
+        self.arm().await?;
+        self.start().await?;
+        Ok(self)
+    }
+    async fn prepare(
+        &mut self,
+        owner: u32,
+        session: Uuid,
+        profile: &ProfileRef,
+    ) -> Result<(), EngineError> {
+        self.current()?;
+        if self.journal.record().is_some() && !self.retry_ready {
+            return Err(EngineError::ProtectionRetained);
+        }
+        self.journal
+            .session(SessionOwner::new(owner, session, profile)?)?;
+        self.backend
+            .routes_available(routing::table_id(self.id).get(), &self.routes)
+            .await?;
+        if self.retry_ready {
+            if self.engine.is_some() || self.tunnel.is_some() || self.dns_uncertain {
+                return Err(EngineError::CleanupIncomplete);
+            }
+            self.backend
+                .verify_guard(self.id, &self.policy, None)
+                .await?;
+            // Recheck after the retry delay, before discarding old recovery metadata.
+            cleanup(
+                &mut self.backend,
+                &mut self.journal,
+                &mut self.tunnel,
+                false,
+            )
+            .await?;
+        } else {
+            self.backend.guard_available(self.id).await?;
+        }
+        self.current()?;
+        if self.retry_ready {
+            self.retry_ready = false;
+            self.policy = self.journal.prepare_transport_retry()?;
+        } else {
+            self.journal
+                .prepare_transport(self.id, self.policy.clone())?;
+        }
+        Ok(())
+    }
+    async fn arm(&mut self) -> Result<(), EngineError> {
+        self.current()?;
+        if self.journal.record().is_none() {
+            return Err(EngineError::JournalInvalid);
+        }
+        if self.guard_armed {
+            self.backend
+                .verify_guard(self.id, &self.policy, None)
+                .await?;
+        } else {
+            self.backend.arm_guard(self.id, &self.policy).await?;
+            self.guard_armed = true;
+        }
+        self.current()
+    }
+    async fn start(&mut self) -> Result<(), EngineError> {
+        self.verify().await?;
+        self.engine
+            .as_mut()
+            .ok_or(EngineError::NotRunning)?
+            .start()?;
+        Ok(())
+    }
+    async fn verify(&mut self) -> Result<(), EngineError> {
+        self.current()?;
+        if let Some(tunnel) = &self.tunnel {
+            let index = tunnel.device.index;
+            if self
+                .backend
+                .inspect_tun(self.id, Some(index), Some(tunnel.plan.mtu()))
+                .await?
+                != Some(index)
+            {
+                return Err(EngineError::NotRunning);
+            }
+            let addresses: Vec<_> = tunnel.plan.addresses().iter().map(|a| a.address).collect();
+            self.backend.verify_addresses(index, &addresses).await?;
+            self.backend
+                .verify_routes(index, routing::table_id(self.id).get(), &self.routes)
+                .await?;
+            self.backend.verify_dns(index, tunnel.plan.dns()).await?;
+        } else {
+            self.backend
+                .routes_available(routing::table_id(self.id).get(), &self.routes)
+                .await?;
+        }
+        self.backend
+            .verify_guard(
+                self.id,
+                &self.policy,
+                self.tunnel.as_ref().map(|t| t.device.index),
+            )
+            .await?;
+        self.current()
+    }
+    async fn failed(&mut self) -> Result<(), EngineError> {
+        self.stop();
+        self.journal.verify_scope()?;
+        self.backend
+            .block_guard(
+                self.id,
+                &self.policy,
+                self.tunnel.as_ref().map(|t| t.device.index),
+            )
+            .await
+            .map_err(|_| EngineError::FirewallVerification)
+    }
+    fn engine_failure(&mut self) -> Result<(), EngineError> {
+        match self
+            .engine
+            .as_mut()
+            .ok_or(EngineError::NotRunning)?
+            .failure()?
+        {
+            Some(cause) => Err(EngineError::OpenVpnFailure(cause)),
+            None => {
+                use mastervpn_core::openvpn::auth::{AuthState, AuthStatus};
+                let auth = self.engine.as_mut().unwrap().auth_offer()?;
+                let auth = AuthStatus::read(&auth).map_err(|_| EngineError::OpenVpn)?;
+                if auth.state() == AuthState::Dynamic {
+                    Err(EngineError::OpenVpnAuthenticationPending)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+    async fn approve(&mut self) -> Result<bool, EngineError> {
+        let result = self.approve_inner().await;
+        if result.is_err() {
+            self.failed().await?;
+        }
+        result
+    }
+    async fn approve_inner(&mut self) -> Result<bool, EngineError> {
+        self.current()?;
+        let offer = self
+            .engine
+            .as_mut()
+            .ok_or(EngineError::NotRunning)?
+            .transport_offer()?;
+        // Even while Core waits or uses an approved socket, observe guard loss.
+        self.verify().await?;
+        // The worker can fail during awaited policy inspection and close the
+        // copied offer. Preserve its typed cause before treating that as bad metadata.
+        self.engine_failure()?;
+        if matches!(offer.state, 0 | 2 | 3) {
+            return Ok(false);
+        }
+        let review = TransportReview::compile(
+            &offer,
+            &self.target,
+            self.journal.namespace(),
+            routing::table_id(self.id),
+        )
+        .map_err(|_| EngineError::OpenVpn)?;
+        self.current()?;
+        let result = self
+            .engine
+            .as_mut()
+            .ok_or(EngineError::NotRunning)?
+            .approve_transport(review.generation(), review.mark().get());
+        if result.is_err() {
+            self.engine_failure()?;
+        }
+        result?;
+        Ok(true)
+    }
+    async fn finish(&mut self) -> Result<(), EngineError> {
+        self.reconcile(true).await
+    }
+    async fn reconcile(&mut self, release: bool) -> Result<(), EngineError> {
+        self.stop();
+        self.retry_ready = false;
+        if self.dns_uncertain && !release {
+            return Err(EngineError::DnsUncertain);
+        }
+        let result = cleanup(
+            &mut self.backend,
+            &mut self.journal,
+            &mut self.tunnel,
+            release,
+        )
+        .await;
+        self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
+        result?;
+        self.retry_ready = !release && self.journal.record().is_some();
+        self.guard_armed = self.retry_ready;
+        if release {
+            self.policy = self.policy.clone().transport_only()?;
+            self.dns_uncertain = false;
+        }
+        Ok(())
+    }
+}
+
+impl<S: TransportEngine> GuardedTransport<S> {
+    /// The caller supplies a validated profile's numeric target and explicit user
+    /// destinations. Hostnames and implicit server-assigned destinations are unsupported.
+    /// This entry point is root-only and requires isolated network/mount namespaces.
+    pub async fn begin_lab(
+        engine: S,
+        owner: u32,
+        profile: &ProfileRef,
+        target: TransportTarget,
+        routes: RoutePlan,
+        cancellation: watch::Receiver<bool>,
+    ) -> Result<Self, EngineError> {
+        require_isolation()?;
+        let journal = Journal::open_transport(Path::new(JOURNAL))?;
+        let policy = GuardPolicy::openvpn(&routes, &target)?;
+        let backend = LinuxBackend::for_recovery(cancellation.clone())?;
+        let inner = Protected {
+            engine: Some(engine),
+            backend,
+            journal,
+            id: Uuid::new_v4(),
+            target,
+            routes,
+            policy,
+            cancellation,
+            tunnel: None,
+            retry_ready: false,
+            dns_uncertain: false,
+            guard_armed: false,
+        };
+        Ok(Self {
+            inner: inner.begin(owner, profile).await?,
+        })
+    }
+    /// Reinspect owned firewall policy and routing before releasing a pending socket.
+    /// Errors join the engine and retain the guard/journal for explicit cleanup.
+    pub async fn approve_pending(&mut self) -> Result<bool, EngineError> {
+        self.inner.approve().await
+    }
+    pub async fn finish(mut self) -> Result<(), EngineError> {
+        self.inner.finish().await
+    }
+}
+
+impl<S: ObservedEngine> GuardedTransport<S> {
+    /// Connected is returned only with a matching handed-off TUN and freshly
+    /// verified host policy. This lab refuses an internal reconnect on this handle.
+    pub async fn observe(&mut self) -> Result<EngineObservation, EngineError> {
+        self.inner.observe().await
+    }
+}
+
+impl<S: ObservedEngine, B: TunBackend> Protected<S, B> {
+    async fn observe(&mut self) -> Result<EngineObservation, EngineError> {
+        let result = self.observe_inner().await;
+        if result.is_err() {
+            self.failed().await?;
+        }
+        result
+    }
+    async fn observe_inner(&mut self) -> Result<EngineObservation, EngineError> {
+        self.verify().await?;
+        self.engine_failure()?;
+        let engine = self.engine.as_mut().ok_or(EngineError::NotRunning)?;
+        let value =
+            EngineObservation::compile(&engine.snapshot()?).map_err(|_| EngineError::OpenVpn)?;
+        if let Some(cause) = value.failure() {
+            return Err(EngineError::OpenVpnFailure(cause));
+        }
+        if value.phase() != EnginePhase::Running || value.generation() > 1 {
+            return Err(EngineError::OpenVpn);
+        }
+        if value.connected() {
+            let offer = engine.tun_offer()?;
+            self.engine_failure()?;
+            let tunnel = self.tunnel.as_ref().ok_or(EngineError::OpenVpn)?;
+            if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.plan.generation()
+            {
+                return Err(EngineError::OpenVpn);
+            }
+        }
+        self.current()?;
+        Ok(value)
+    }
+}
+
+impl<S: TunnelEngine> GuardedTransport<S> {
+    /// Validate and apply the first negotiated proposal, then lend its owned TUN
+    /// to Core. Further renegotiations require a new guarded session.
+    pub async fn approve_tunnel(&mut self) -> Result<bool, EngineError> {
+        self.inner.negotiate().await
+    }
+}
+
+impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
+    async fn negotiate(&mut self) -> Result<bool, EngineError> {
+        let result = self.negotiate_inner().await;
+        self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
+        if result.is_err() {
+            self.failed().await?;
+        }
+        result
+    }
+    async fn owned_tun(&mut self, index: u32) -> Result<(), EngineError> {
+        self.current()?;
+        if self.backend.inspect_tun(self.id, Some(index), None).await? != Some(index) {
+            return Err(EngineError::OwnershipChanged);
+        }
+        self.current()
+    }
+    async fn negotiate_inner(&mut self) -> Result<bool, EngineError> {
+        self.current()?;
+        let offer = self
+            .engine
+            .as_mut()
+            .ok_or(EngineError::NotRunning)?
+            .tun_offer()?;
+        self.verify().await?;
+        self.engine_failure()?;
+        if let Some(tunnel) = &self.tunnel {
+            if !matches!(offer.state, 8 | 9) || offer.generation != tunnel.plan.generation() {
+                return Err(EngineError::OpenVpn);
+            }
+            return Ok(false);
+        }
+        if matches!(offer.state, 0 | 1) {
+            return Ok(false);
+        }
+        let plan = TunPlan::compile(
+            &offer,
+            self.routes.destinations(),
+            self.target.address().ip(),
+        )
+        .map_err(|_| EngineError::OpenVpn)?;
+        self.backend.dns_available().await?;
+        self.current()?;
+        self.policy = self.journal.prepare_tun(plan.dns().clone())?;
+        let device = self.backend.create_tun(self.id, plan.mtu()).await?;
+        let index = device.index;
+        self.tunnel = Some(Tunnel { device, plan });
+        self.journal.record_index(index)?;
+        let addresses: Vec<_> = self
+            .tunnel
+            .as_ref()
+            .unwrap()
+            .plan
+            .addresses()
+            .iter()
+            .map(|a| a.address)
+            .collect();
+        for address in &addresses {
+            self.owned_tun(index).await?;
+            self.backend
+                .address(index, address.addr(), address.prefix_len())
+                .await?;
+        }
+        self.owned_tun(index).await?;
+        self.backend.activate(index).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            self.owned_tun(index).await?;
+            match self.backend.verify_addresses(index, &addresses).await {
+                Err(EngineError::AddressNotReady) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                }
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+        self.owned_tun(index).await?;
+        self.backend
+            .apply_dns(index, self.policy.dns().ok_or(EngineError::JournalInvalid)?)
+            .await?;
+        self.owned_tun(index).await?;
+        self.backend
+            .apply_routes(index, routing::table_id(self.id).get(), &self.routes)
+            .await?;
+        self.owned_tun(index).await?;
+        self.backend
+            .permit_guard(self.id, &self.policy, index)
+            .await?;
+        self.verify().await?;
+        self.engine_failure()?;
+        let tunnel = self.tunnel.as_ref().unwrap();
+        let result = self
+            .engine
+            .as_mut()
+            .ok_or(EngineError::NotRunning)?
+            .approve_tun(tunnel.plan.generation(), tunnel.device.fd.as_fd());
+        if result.is_err() {
+            self.engine_failure()?;
+        }
+        result?;
+        Ok(true)
+    }
+}
+
+async fn cleanup<B: TunBackend>(
+    backend: &mut B,
+    journal: &mut Journal,
+    tunnel: &mut Option<Tunnel>,
+    release: bool,
+) -> Result<(), EngineError> {
+    journal.verify_scope()?;
+    let Some(record) = journal.record().cloned() else {
+        return if tunnel.is_none() {
+            Ok(())
+        } else {
+            Err(EngineError::JournalInvalid)
+        };
+    };
+    let id = record.device_id;
+    let policy = record.guard.ok_or(EngineError::JournalInvalid)?;
+    let index = record.interface_index.map(|index| index.get());
+    if policy.dns().is_some() || !release {
+        backend.block_guard(id, &policy, index).await?;
+    }
+    if let Some(dns) = policy.dns() {
+        let found = backend.inspect_tun(id, index, None).await?;
+        if let Some(found) = found {
+            if tunnel.as_ref().map(|t| t.device.index) != Some(found) {
+                return Err(EngineError::ProtectionRetained);
+            }
+            backend.clear_dns(found, dns).await?;
+        }
+        backend.remove_rules(routing::table_id(id).get()).await?;
+        if let Some(tunnel) = tunnel.take() {
+            backend.close_tun(tunnel.device);
+        }
+        if backend.inspect_tun(id, index, None).await?.is_some() {
+            return Err(EngineError::CleanupIncomplete);
+        }
+        if let Some(index) = index {
+            backend.dns_removed(index).await?;
+        }
+    }
+    backend
+        .verify_routes_removed(routing::table_id(id).get())
+        .await?;
+    journal.verify_scope()?;
+    if !release {
+        backend.verify_guard(id, &policy, None).await?;
+        return journal.verify_scope();
+    }
+    backend.release_guard(id, &policy).await?;
+    journal.clear()
+}
+
+/// Explicit cleanup after a joined owner or process exit. The exclusive journal
+/// lock prevents recovery while a live guarded engine owns this session.
+pub async fn recover_lab(owner: u32) -> Result<(), EngineError> {
+    require_isolation()?;
+    let mut journal = Journal::open_transport(Path::new(JOURNAL))?;
+    let Some(record) = journal.record() else {
+        return Ok(());
+    };
+    if record.session.as_ref().map(|session| session.uid) != Some(owner) {
+        return Err(EngineError::SessionOwnership);
+    }
+    let (_cancel, cancellation) = watch::channel(false);
+    let mut backend = LinuxBackend::for_recovery(cancellation)?;
+    cleanup(&mut backend, &mut journal, &mut None, true).await
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,232 @@
+use super::{SharedState, access, controller_status};
+use mastervpn_core::{
+    connection::{ProfileRef, model::ConnectionPhase},
+    model::{RuntimeStatus, WireGuardConnectInput, WireGuardConnectionOptions},
+    policy::{DnsPlan, RoutePlan, RouteSelection},
+};
+use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
+use std::future::Future;
+use uuid::Uuid;
+pub(super) mod authentication;
+pub(super) mod openvpn;
+
+pub(super) const ENABLED: bool = cfg!(all(target_os = "linux", feature = "linux-lab"));
+
+trait ControllerClient: Sync {
+    fn request(
+        &self,
+        command: Command,
+    ) -> impl Future<Output = Result<ControllerStatus, ClientError>> + Send;
+    fn authentication(
+        &self,
+        _: String,
+    ) -> impl Future<Output = Result<mastervpn_core::model::AuthenticationPrompt, ClientError>> + Send
+    {
+        async { Err(ClientError::NetworkingUnavailable) }
+    }
+}
+
+struct SystemController;
+impl ControllerClient for SystemController {
+    async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        mastervpn_ipc::client::request(command).await
+    }
+    async fn authentication(
+        &self,
+        session: String,
+    ) -> Result<mastervpn_core::model::AuthenticationPrompt, ClientError> {
+        mastervpn_ipc::client::authentication(session).await
+    }
+}
+
+async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
+    if !ENABLED {
+        return Err(
+            "VPN controls are disabled in this build. Use a Linux lab build for isolated testing."
+                .into(),
+        );
+    }
+    let status = client
+        .request(Command::Status {})
+        .await
+        .map_err(|error| error.to_string())?;
+    if !status.tunnel_available {
+        return Err(
+            "This controller supports diagnostics only. Connection commands are unavailable."
+                .into(),
+        );
+    }
+    Ok(status)
+}
+
+pub(super) async fn connect(state: SharedState, id: String) -> Result<RuntimeStatus, String> {
+    connect_using(state, id, &SystemController).await
+}
+
+pub(super) async fn wireguard_options(
+    state: SharedState,
+    id: String,
+    revision: u32,
+) -> Result<WireGuardConnectionOptions, String> {
+    options_using(state, id, revision, &SystemController).await
+}
+
+async fn options_using(
+    state: SharedState,
+    id: String,
+    revision: u32,
+    client: &impl ControllerClient,
+) -> Result<WireGuardConnectionOptions, String> {
+    let status = available(client).await?;
+    if status.connection.session.is_some()
+        || !status
+            .supported_protocols
+            .contains(&mastervpn_core::model::Protocol::WireGuard)
+    {
+        return Err(
+            "Use an available WireGuard controller and finish the current session first.".into(),
+        );
+    }
+    let loaded = access(state, move |state| state.profiles.load(&id)).await?;
+    if loaded.record.revision != revision {
+        return Err("This profile changed. Reopen its connection options.".into());
+    }
+    let requires_bootstrap_dns = loaded
+        .profile
+        .wireguard()?
+        .wireguard
+        .peers()
+        .iter()
+        .any(|peer| peer.endpoint().socket_addr().is_none());
+    Ok(WireGuardConnectionOptions {
+        profile: loaded.record,
+        requires_bootstrap_dns,
+    })
+}
+
+pub(super) async fn connect_reviewed(
+    state: SharedState,
+    id: String,
+    input: WireGuardConnectInput,
+) -> Result<RuntimeStatus, String> {
+    connect_with_input(state, id, Some(input), &SystemController).await
+}
+
+async fn connect_using(
+    state: SharedState,
+    id: String,
+    client: &impl ControllerClient,
+) -> Result<RuntimeStatus, String> {
+    connect_with_input(state, id, None, client).await
+}
+
+async fn connect_with_input(
+    state: SharedState,
+    id: String,
+    input: Option<WireGuardConnectInput>,
+    client: &impl ControllerClient,
+) -> Result<RuntimeStatus, String> {
+    let status = available(client).await?;
+    if !status
+        .supported_protocols
+        .contains(&mastervpn_core::model::Protocol::WireGuard)
+    {
+        return Err("This connection requires a WireGuard controller. The active controller supports another protocol.".into());
+    }
+    let id = Uuid::parse_str(&id)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or("Select a saved profile before connecting.")?
+        .to_string();
+    if same_session(&status, &id)? {
+        return Ok(controller_status(Ok(status)));
+    }
+    let loaded = access(state, move |state| state.profiles.load(&id)).await?;
+    if input
+        .as_ref()
+        .is_some_and(|input| input.expected_revision != loaded.record.revision)
+    {
+        return Err("This profile changed. Reopen its connection options.".into());
+    }
+    let allow_bootstrap_dns = input
+        .as_ref()
+        .is_some_and(|input| input.allow_bootstrap_dns);
+    let destinations = input.and_then(|input| input.destinations);
+    let profile =
+        ProfileRef::new(&loaded.record.id, loaded.record.revision).map_err(|e| e.to_string())?;
+    let loaded = loaded.profile;
+    let loaded = loaded.wireguard()?;
+    if !allow_bootstrap_dns
+        && loaded
+            .wireguard
+            .peers()
+            .iter()
+            .any(|peer| peer.endpoint().socket_addr().is_none())
+    {
+        return Err(
+            "Review and allow system DNS lookup before connecting to a hostname endpoint.".into(),
+        );
+    }
+    let selection =
+        RouteSelection::from_strings(destinations.as_deref()).map_err(|error| error.to_string())?;
+    let routes =
+        RoutePlan::compile(&loaded.wireguard, selection).map_err(|error| error.to_string())?;
+    DnsPlan::compile(&loaded.wireguard, &routes).map_err(|error| error.to_string())?;
+    let result = client
+        .request(Command::Connect {
+            profile_id: profile.id(),
+            profile_revision: profile.revision(),
+            source: loaded.source.clone(),
+            allow_bootstrap_dns,
+            destinations,
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(controller_status(Ok(result)))
+}
+
+fn same_session(status: &ControllerStatus, id: &str) -> Result<bool, String> {
+    if let Some(session) = &status.connection.session {
+        if session.profile_id == id
+            && !matches!(
+                status.connection.phase,
+                ConnectionPhase::Failed | ConnectionPhase::Disconnecting
+            )
+        {
+            return Ok(true);
+        }
+        return Err("Disconnect or restore the current session before connecting again.".into());
+    }
+    Ok(false)
+}
+
+pub(super) async fn disconnect(session_id: String) -> Result<RuntimeStatus, String> {
+    disconnect_using(session_id, &SystemController).await
+}
+
+async fn disconnect_using(
+    session_id: String,
+    client: &impl ControllerClient,
+) -> Result<RuntimeStatus, String> {
+    let status = available(client).await?;
+    let id = Uuid::parse_str(&session_id)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or("The session identity is invalid. Refresh controller status.")?
+        .to_string();
+    let Some(session) = &status.connection.session else {
+        return Ok(controller_status(Ok(status)));
+    };
+    if session.id != id {
+        return Err(ClientError::StaleSession.to_string());
+    }
+    // Recovery needs only the controller-owned identity, even if a local profile was deleted.
+    let result = client
+        .request(Command::Disconnect { session_id: id })
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(controller_status(Ok(result)))
+}
+
+#[cfg(test)]
+mod tests;

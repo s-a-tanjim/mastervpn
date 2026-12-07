@@ -1,0 +1,40 @@
+[package]
+name = "mastervpn-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mastervpn_desktop"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Development-only controls; the controller independently requires isolated namespaces.
+linux-lab = []
+
+[build-dependencies]
+tauri-build = { version = "2.7.4", features = [] }
+
+[dependencies]
+tauri = { version = "2.12.5", features = ["tray-icon"] }
+tokio.workspace = true
+mastervpn-core = { path = "../../../crates/core" }
+mastervpn-ipc = { path = "../../../crates/ipc" }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tauri = { version = "2.12.5", features = ["test"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }

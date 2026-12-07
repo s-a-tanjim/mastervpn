@@ -1,0 +1,4 @@
+case "${1:-}" in
+    remove|upgrade|deconfigure|failed-upgrade) begin_maintenance /run ;;
+    *) exit 1 ;;
+esac

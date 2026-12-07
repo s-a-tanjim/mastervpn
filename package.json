@@ -1,0 +1,24 @@
+{
+  "name": "mastervpn",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": ["apps/desktop"],
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "dev": "npm run dev --workspace @mastervpn/desktop",
+    "desktop": "npm run tauri --workspace @mastervpn/desktop -- dev",
+    "desktop:build": "npm run tauri --workspace @mastervpn/desktop -- build",
+    "build": "npm run build --workspace @mastervpn/desktop",
+    "check": "npm run check --workspace @mastervpn/desktop",
+    "types": "node scripts/types.mjs",
+    "types:check": "node scripts/types.mjs --check",
+    "test": "npm run test --workspace @mastervpn/desktop",
+    "test:e2e": "playwright test",
+    "format": "prettier --write apps/desktop/src apps/desktop/*.ts apps/desktop/*.json scripts/*.mjs tests/ui/*.ts playwright.config.ts",
+    "format:check": "prettier --check apps/desktop/src apps/desktop/*.ts apps/desktop/*.json scripts/*.mjs tests/ui/*.ts playwright.config.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "prettier": "^3.6.2"
+  }
+}

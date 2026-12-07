@@ -1,0 +1,11 @@
+case "${1:-}" in
+    install|upgrade)
+        if [ "$1" = install ] && [ -z "${2:-}" ]; then
+            require_no_manual_install /
+        fi
+        require_upgrade_coordination /run "${2:-}"
+        begin_maintenance /run
+        ;;
+    abort-upgrade) ;;
+    *) exit 1 ;;
+esac

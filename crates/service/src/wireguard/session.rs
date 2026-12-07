@@ -1,0 +1,427 @@
+use super::{
+    Backend, Device, EngineError,
+    backend::LinuxBackend,
+    journal::{Journal, SessionOwner},
+    lab,
+};
+use crate::executor::{Executor, Platform};
+use mastervpn_core::{
+    config::{MAX_PROFILE_BYTES, parse_profile},
+    connection::{
+        Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, Verification,
+        model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
+    },
+    policy::{DnsPlan, RoutePlan, RouteSelection},
+    wireguard::WireGuardConfig,
+};
+use std::{error::Error, io::Read, net::SocketAddr, path::Path, sync::OnceLock, time::Duration};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+};
+use zeroize::Zeroizing;
+
+pub(crate) struct Configuration {
+    wireguard: WireGuardConfig,
+    routes: RoutePlan,
+    endpoints: OnceLock<Vec<SocketAddr>>,
+}
+
+impl Configuration {
+    pub(crate) fn parse(
+        source: Zeroizing<String>,
+        allow_bootstrap_dns: bool,
+        destinations: Option<Vec<String>>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let profile = parse_profile(source)?;
+        let selection = RouteSelection::from_strings(destinations.as_deref())?;
+        let routes = RoutePlan::compile(&profile.wireguard, selection)?;
+        DnsPlan::compile(&profile.wireguard, &routes)?;
+        let endpoints = profile
+            .wireguard
+            .peers()
+            .iter()
+            .map(|peer| {
+                peer.endpoint()
+                    .socket_addr()
+                    .ok_or(EngineError::InvalidConfiguration)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let pinned = OnceLock::new();
+        match endpoints {
+            Ok(endpoints) => {
+                let _ = pinned.set(endpoints);
+            }
+            Err(error) if !allow_bootstrap_dns => return Err(error.into()),
+            Err(_) => {}
+        }
+        Ok(Self {
+            wireguard: profile.wireguard,
+            routes,
+            endpoints: pinned,
+        })
+    }
+
+    async fn endpoints(
+        &self,
+        clean: bool,
+        cancelled: &watch::Receiver<bool>,
+    ) -> Result<&[SocketAddr], EngineError> {
+        if self.endpoints.get().is_none() {
+            // Never resolve through or weaken a retained policy. A new session
+            // needs explicit cleanup and fresh approval before another lookup.
+            if !clean {
+                return Err(EngineError::ProtectionRetained);
+            }
+            let resolver = super::dns::Resolved::connect()
+                .await
+                .map_err(|_| EngineError::EndpointResolution)?;
+            let resolved = super::bootstrap::resolve(&self.wireguard, &resolver, cancelled)
+                .await
+                .map_err(|error| {
+                    if error == EngineError::Cancelled {
+                        error
+                    } else {
+                        EngineError::EndpointResolution
+                    }
+                })?;
+            self.endpoints
+                .set(resolved)
+                .map_err(|_| EngineError::InvalidConfiguration)?;
+        }
+        Ok(self.endpoints.get().unwrap())
+    }
+}
+
+struct LinuxPlatform {
+    device: Device<LinuxBackend>,
+    owner: u32,
+    emit_ready: bool,
+}
+
+impl Platform for LinuxPlatform {
+    type Configuration = Configuration;
+
+    fn routing(
+        config: &Configuration,
+    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
+        Some(config.routes.summary())
+    }
+
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        config: Option<&Configuration>,
+        cancel: watch::Receiver<bool>,
+    ) -> Event {
+        self.device.backend.set_cancellation(cancel.clone());
+        let action = &effect.action;
+        let result = async {
+            if let Action::CancelAndReconcile { release_protection } = action {
+                self.device.reconcile(*release_protection).await?;
+                return Ok(Event::Reconciled { resources_removed: true,
+                    protection: if self.device.retry_ready { ProtectionState::Blocking } else { ProtectionState::Off } });
+            }
+            let config = config.ok_or(EngineError::InvalidConfiguration)?;
+            match action {
+                Action::Prepare { profile } => {
+                    self.device.backend.enable_configuration()?;
+                    let endpoints = config.endpoints(self.device.journal.record().is_none() && !self.device.retry_ready && self.device.guard.is_none(), &cancel).await?;
+                    self.device.journal.session(SessionOwner::new(self.owner, effect.attempt.session_id(), profile)?)?;
+                    self.device.prepare(&config.wireguard, endpoints, Some(&config.routes), self.device.retry_ready).await?;
+                    Ok(Event::Prepared)
+                }
+                Action::ArmProtection => { self.device.arm().await?; Ok(Event::ProtectionArmed) }
+                Action::StartTunnel => {
+                    self.device.start_prepared().await?;
+                    if self.emit_ready { lab::emit_ready(&self.device, &config.routes)?; }
+                    Ok(Event::TunnelStarted)
+                }
+                Action::VerifyPolicy => {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                    loop {
+                        let statistics = match self.device.verify(&config.wireguard, &config.routes).await {
+                            Ok(stats) => stats.established().then(|| stats.sample()),
+                            Err(EngineError::AddressNotReady) => None,
+                            Err(error) => return Err(error),
+                        };
+                        if let Some(statistics) = statistics {
+                            return Ok(Event::Verified(Verification {
+                                tunnel_established: true, routes_verified: true, dns_verified: true,
+                                ipv6_verified: true, protection: ProtectionState::Enforcing,
+                                statistics: Some(statistics),
+                            }));
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok(Event::Failed(FailureCode::PeerUnreachable));
+                        }
+                        tokio::select! {
+                            _ = super::backend::cancelled(cancel.clone()) => return Err(EngineError::Cancelled),
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    }
+                }
+                Action::CancelAndReconcile { .. } => unreachable!(),
+                Action::WaitRetry { .. } | Action::WaitAuthentication { .. } | Action::AnswerAuthentication { .. } => unreachable!("the executor owns timers and response dispatch"),
+            }
+        }.await;
+        result.unwrap_or_else(|error| {
+            Event::Failed(if matches!(action, Action::CancelAndReconcile { .. }) {
+                FailureCode::CleanupIncomplete
+            } else {
+                failure(error)
+            })
+        })
+    }
+
+    async fn inspect(
+        &mut self,
+        connected: bool,
+        config: Option<&Configuration>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Option<CounterSample>, FailureCode> {
+        self.device.backend.set_cancellation(cancel);
+        if connected {
+            let config = config.ok_or(FailureCode::CleanupIncomplete)?;
+            self.device
+                .verify(&config.wireguard, &config.routes)
+                .await
+                .map_err(failure)
+                .and_then(|stats| {
+                    if stats.established() {
+                        Ok(Some(stats.sample()))
+                    } else {
+                        Err(FailureCode::PeerUnreachable)
+                    }
+                })
+        } else {
+            let guard = self
+                .device
+                .guard
+                .as_ref()
+                .ok_or(FailureCode::ProtectionLost)?;
+            self.device
+                .backend
+                .verify_guard(self.device.id, guard, None)
+                .await
+                .map(|()| None)
+                .map_err(|_| FailureCode::ProtectionLost)
+        }
+    }
+}
+
+pub(crate) fn controller(
+    owner: u32,
+) -> Result<
+    (
+        crate::executor::Handle<Configuration>,
+        tokio::task::JoinHandle<mastervpn_core::connection::model::ConnectionSnapshot>,
+    ),
+    EngineError,
+> {
+    lab::require_isolation().map_err(|_| EngineError::IsolationRequired)?;
+    let journal = Journal::open(Path::new(lab::JOURNAL))?;
+    let manager = if let Some(record) = journal.record() {
+        let session = record
+            .session
+            .as_ref()
+            .ok_or(EngineError::SessionOwnership)?;
+        if session.uid != owner {
+            return Err(EngineError::SessionOwnership);
+        }
+        session.manager()?
+    } else {
+        ConnectionManager::default()
+    };
+    let (_sender, cancelled) = watch::channel(false);
+    let platform = LinuxPlatform {
+        device: Device::new(LinuxBackend::for_recovery(cancelled)?, journal),
+        owner,
+        emit_ready: false,
+    };
+    let (handle, executor) = Executor::with_manager(owner, platform, manager)
+        .map_err(|_| EngineError::SessionOwnership)?;
+    Ok((handle, tokio::spawn(executor.run_with_network_changes())))
+}
+
+pub(super) fn failure(error: EngineError) -> FailureCode {
+    match error {
+        EngineError::EndpointResolution => FailureCode::EndpointResolutionFailed,
+        EngineError::OpenVpnFailure(cause) => cause,
+        EngineError::Netlink
+        | EngineError::NotRunning
+        | EngineError::HelperFailed
+        | EngineError::Timeout
+        | EngineError::Cancelled => FailureCode::Transport,
+        EngineError::FirewallHelperUnavailable
+        | EngineError::FirewallConflict
+        | EngineError::FirewallVerification => FailureCode::ProtectionLost,
+        EngineError::HelperUnavailable | EngineError::InvalidConfiguration => {
+            FailureCode::UnsupportedConfiguration
+        }
+        EngineError::CleanupIncomplete
+        | EngineError::JournalIo
+        | EngineError::JournalInvalid
+        | EngineError::JournalInUse
+        | EngineError::JournalScopeMismatch
+        | EngineError::DnsUncertain
+        | EngineError::ProtectionRetained => FailureCode::CleanupIncomplete,
+        EngineError::SessionOwnership | EngineError::IsolationRequired => {
+            FailureCode::CleanupIncomplete
+        }
+        _ => FailureCode::PolicyVerificationFailed,
+    }
+}
+
+/// Runs the actual lifecycle executor, still restricted to the disposable VM lab.
+pub async fn run_session_lab(owner: u32) -> Result<(), Box<dyn Error>> {
+    lab::require_isolation()?;
+    if owner == 0 || owner == u32::MAX {
+        return Err("Choose an ordinary test UID.".into());
+    }
+    let journal = Journal::open(Path::new(lab::JOURNAL))?;
+    if journal.record().is_some() {
+        return Err(EngineError::ProtectionRetained.into());
+    }
+    let mut source = Zeroizing::new(String::with_capacity(MAX_PROFILE_BYTES + 1));
+    std::io::stdin()
+        .lock()
+        .take((MAX_PROFILE_BYTES + 1) as u64)
+        .read_to_string(&mut source)?;
+    let config = Configuration::parse(source, false, None)?;
+    let (_cancel, cancelled) = watch::channel(false);
+    let platform = LinuxPlatform {
+        device: Device::new(LinuxBackend::new(cancelled)?, journal),
+        owner,
+        emit_ready: true,
+    };
+    let (handle, executor) = Executor::new(owner, platform)?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let worker = tokio::spawn(executor.run_with_network_changes());
+    let result = async {
+        let profile = ProfileRef::new(&uuid::Uuid::new_v4().to_string(), 1)?;
+        handle.connect(owner, profile, ProtectionMode::WhileActive, config).await?;
+        let mut snapshots = handle.snapshots.clone();
+        let deadline = tokio::time::sleep(Duration::from_secs(60));
+        tokio::pin!(deadline);
+        let mut stopping = false;
+        loop {
+            let snapshot = snapshots.borrow_and_update().clone();
+            lab::emit(serde_json::json!({ "event": "connection", "snapshot": snapshot }))?;
+            if stopping && snapshot.phase == ConnectionPhase::Disconnected { break; }
+            if snapshot.phase == ConnectionPhase::Failed {
+                return Err(if snapshot.cleanup_required || snapshot.protection != ProtectionState::Off {
+                    "The session failed. Inspect its snapshot and use explicit lab recovery."
+                } else {
+                    "The session failed with no owned network resources remaining. Inspect its snapshot and correct the prerequisites or profile before retrying."
+                }.into());
+            }
+            tokio::select! {
+                result = snapshots.changed() => { result.map_err(|_| "The session executor stopped unexpectedly.")?; }
+                _ = async { tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {}, _ = &mut deadline => {} } }, if !stopping => {
+                    let session = snapshot.session.ok_or("The session identity is missing.")?;
+                    handle.disconnect(owner, session.id).await?;
+                    stopping = true;
+                }
+            }
+        }
+        lab::emit(serde_json::json!({ "event": "stopped" }))?;
+        Ok::<(), Box<dyn Error>>(())
+    }.await;
+    drop(handle);
+    worker
+        .await
+        .map_err(|_| "The session executor failed; journaled recovery is required.")?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_selection_preserves_peers_and_requires_dns_and_authorized_families() {
+        let source = include_str!("../../../../tests/fixtures/wireguard-test.conf")
+            .replace("vpn.example.com", "192.0.2.2");
+        let selected = vec!["10.8.0.0/24".into(), "fd00::/64".into()];
+        let config =
+            Configuration::parse(source.clone().into(), false, Some(selected.clone())).unwrap();
+        assert_eq!(
+            config.wireguard.peers()[0]
+                .allowed_ips()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["0.0.0.0/0", "::/0"]
+        );
+        assert_eq!(
+            config
+                .routes
+                .destinations()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            selected
+        );
+        assert_eq!(
+            LinuxPlatform::routing(&config).unwrap().mode,
+            mastervpn_core::model::RoutingMode::Split
+        );
+        for values in [
+            vec![],
+            vec!["10.9.0.0/24".into()],
+            vec!["bad-cidr".into()],
+            vec!["10.8.0.0/24".into(); 257],
+        ] {
+            assert!(Configuration::parse(source.clone().into(), false, Some(values)).is_err());
+        }
+        let limited = source.replace("0.0.0.0/0, ::/0", "10.8.0.0/24, fd00::/64");
+        assert!(
+            Configuration::parse(limited.into(), false, Some(vec!["0.0.0.0/0".into()])).is_err()
+        );
+        let ipv4 = source.replace(", fd00::2/128", "");
+        assert!(
+            Configuration::parse(
+                ipv4.into(),
+                false,
+                Some(vec!["10.8.0.0/24".into(), "fd00::/64".into()])
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn hostname_lookup_requires_approval_and_a_clean_session() {
+        let source = include_str!("../../../../tests/fixtures/wireguard-test.conf");
+        assert!(Configuration::parse(source.to_owned().into(), false, None).is_err());
+        let config = Configuration::parse(source.to_owned().into(), true, None).unwrap();
+        let (_sender, cancel) = watch::channel(false);
+        assert!(matches!(
+            config.endpoints(false, &cancel).await,
+            Err(EngineError::ProtectionRetained)
+        ));
+        assert!(config.endpoints.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn retries_use_pinned_addresses_without_requiring_new_lookup_permission() {
+        let source = include_str!("../../../../tests/fixtures/wireguard-test.conf");
+        let (_sender, cancel) = watch::channel(false);
+        let numeric = Configuration::parse(
+            source.replace("vpn.example.com", "192.0.2.2").into(),
+            false,
+            None,
+        )
+        .unwrap();
+        let expected = numeric.endpoints(false, &cancel).await.unwrap().to_vec();
+        let resolved = Configuration::parse(source.to_owned().into(), true, None).unwrap();
+        // The resolver has completed once; retained protection prevents any subsequent lookup.
+        resolved.endpoints.set(expected.clone()).unwrap();
+        assert_eq!(resolved.endpoints(false, &cancel).await.unwrap(), expected);
+        assert_eq!(
+            resolved.wireguard.peers()[0].endpoint().host(),
+            "vpn.example.com"
+        );
+    }
+}

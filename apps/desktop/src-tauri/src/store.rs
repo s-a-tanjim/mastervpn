@@ -1,0 +1,390 @@
+use mastervpn_core::{
+    import::{ImportedProfile, ProfileSource, parse_import},
+    model::{ProfileRecord, ProfileSummary, Protocol, StorageMode},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    collections::BTreeMap,
+    fs::{File, OpenOptions},
+    path::Path,
+};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+pub trait CredentialStore: Send {
+    fn save(&self, id: &str, secret: &str) -> Result<(), String>;
+    fn load(&self, id: &str) -> Result<Zeroizing<String>, String>;
+    fn delete(&self, id: &str) -> Result<(), String>;
+}
+pub struct SystemKeychain;
+impl CredentialStore for SystemKeychain {
+    fn load(&self, id: &str) -> Result<Zeroizing<String>, String> {
+        keyring::Entry::new("app.mastervpn.profiles", id).and_then(|e| e.get_password()).map(Zeroizing::new)
+            .map_err(|_| "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.".into())
+    }
+    fn save(&self, id: &str, secret: &str) -> Result<(), String> {
+        keyring::Entry::new("app.mastervpn.profiles", id).and_then(|e| e.set_password(secret))
+            .map_err(|_| "Could not save to your system keychain. Unlock it and retry, or choose session-only storage.".into())
+    }
+    fn delete(&self, id: &str) -> Result<(), String> {
+        match keyring::Entry::new("app.mastervpn.profiles", id).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err("Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.".into()),
+        }
+    }
+}
+
+pub struct LoadedProfile {
+    pub record: ProfileRecord,
+    pub profile: ImportedProfile,
+}
+
+pub struct ProfileStore<V: CredentialStore> {
+    db: Connection,
+    vault: V,
+    session: BTreeMap<String, (ProfileRecord, Zeroizing<String>)>,
+    // Held until the database closes: no second app may collect an in-flight credential slot.
+    _lock: Option<ProfileLock>,
+}
+
+struct ProfileLock(File);
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork may retain a descriptor until exec. Closing ours alone
+        // would leave its shared lock held after this store has finished using it.
+        let _ = self.0.unlock();
+    }
+}
+const STALE: &str = "This profile changed while you were editing. Reopen its settings and review the latest revision.";
+fn database_error(_: rusqlite::Error) -> String {
+    "Profile database could not be read or updated. Check the app's data directory and refresh the profile list before retrying.".into()
+}
+fn valid_id(id: &str) -> Result<String, String> {
+    Uuid::parse_str(id)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .map(|id| id.to_string())
+        .ok_or_else(|| "Select a saved profile before continuing.".into())
+}
+fn valid_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return Err("Use a profile name of 1–80 characters, without control characters.".into());
+    }
+    Ok(name.into())
+}
+
+fn credential_id(id: &str) -> Result<String, String> {
+    let canonical = valid_id(id)?;
+    if canonical != id {
+        return Err(
+            "Stored credential references are damaged. Restore the profile metadata backup.".into(),
+        );
+    }
+    Ok(canonical)
+}
+
+impl<V: CredentialStore> ProfileStore<V> {
+    pub fn open(directory: &Path, vault: V) -> Result<Self, String> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(directory.join("profiles.lock"))
+            .map_err(|_| "Could not open the profile-store lock.")?;
+        if !lock
+            .metadata()
+            .map_err(|_| "Could not inspect the profile-store lock.")?
+            .is_file()
+        {
+            return Err("The profile-store lock must be a regular file.".into());
+        }
+        lock.try_lock().map_err(|_| "Another MasterVPN instance may be using these profiles, or file locking is unavailable. Close the other instance and retry.")?;
+        let lock = ProfileLock(lock);
+        let db = Connection::open(directory.join("profiles.db")).map_err(database_error)?;
+        let version: u32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(database_error)?;
+        if matches!(version, 1 | 2) {
+            let backup =
+                directory.join(format!("profiles-v{version}-backup-{}.db", Uuid::new_v4()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = options.open(&backup).map_err(
+                |_| "Could not create a profile metadata backup. Migration was not started.",
+            )?;
+            db.backup("main", &backup, None)
+                .map_err(|_| "Could not back up profile metadata. Migration was not started.")?;
+            file.sync_all().map_err(
+                |_| "Could not synchronize the profile backup. Migration was not started.",
+            )?;
+        }
+        let mut store = Self::initialize(db, vault)?;
+        store._lock = Some(lock);
+        Ok(store)
+    }
+
+    #[cfg(test)]
+    pub fn new(db: Connection, vault: V) -> Result<Self, String> {
+        Self::initialize(db, vault)
+    }
+
+    fn initialize(mut db: Connection, vault: V) -> Result<Self, String> {
+        db.busy_timeout(std::time::Duration::from_secs(3))
+            .map_err(database_error)?;
+        db.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
+            .map_err(database_error)?;
+        let version: u32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(database_error)?;
+        match version {
+            0 | 1 => {
+                let tx = db.transaction().map_err(database_error)?;
+                tx.execute_batch("CREATE TABLE profiles_v2 (id TEXT PRIMARY KEY, name TEXT NOT NULL, summary TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision BETWEEN 1 AND 4294967295), credential_id TEXT NOT NULL UNIQUE REFERENCES credential_slots(id)); CREATE TABLE credential_slots (id TEXT PRIMARY KEY);").map_err(database_error)?;
+                if version == 1 {
+                    tx.execute_batch("INSERT INTO credential_slots SELECT id FROM profiles; INSERT INTO profiles_v2 SELECT id, name, summary, 1, id FROM profiles; DROP TABLE profiles;").map_err(database_error)?;
+                }
+                tx.execute_batch("ALTER TABLE profiles_v2 RENAME TO profiles; PRAGMA user_version = 3;").map_err(database_error)?;
+                tx.commit().map_err(database_error)?;
+            }
+            2 => db.pragma_update(None, "user_version", 3).map_err(database_error)?,
+            3 => {},
+            _ => return Err("This profile database belongs to a newer version of MasterVPN. Update the app to open it.".into()),
+        }
+        Ok(Self {
+            db,
+            vault,
+            session: BTreeMap::new(),
+            _lock: None,
+        })
+    }
+
+    fn metadata(&self, id: &str) -> Result<(ProfileRecord, String), String> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT name, summary, revision, credential_id FROM profiles WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(database_error)?
+            .ok_or("This profile no longer exists. Refresh the profile list.")?;
+        let mut summary: ProfileSummary = serde_json::from_str(&row.1).map_err(|_| "Stored profile metadata is damaged. Restore a backup or remove the affected profile.")?;
+        // Older schema-3 summaries persisted a build capability as a profile warning.
+        // Remove only that known obsolete message; settings integrity stays strict.
+        if summary.protocol == Protocol::OpenVPN {
+            summary.warnings.retain(|warning| warning != "OpenVPN connections and settings editing are not available yet. This profile can be saved for later use.");
+        }
+        if row.2 == 0 {
+            return Err("Stored profile revision is invalid.".into());
+        }
+        Ok((
+            ProfileRecord {
+                id: id.into(),
+                name: row.0,
+                summary,
+                storage: StorageMode::Keychain,
+                revision: row.2,
+            },
+            credential_id(&row.3)?,
+        ))
+    }
+
+    pub fn record(&self, id: &str) -> Result<ProfileRecord, String> {
+        let id = valid_id(id)?;
+        if let Some((record, _)) = self.session.get(&id) {
+            return Ok(record.clone());
+        }
+        self.metadata(&id).map(|(record, _)| record)
+    }
+
+    pub fn list(&self) -> Result<Vec<ProfileRecord>, String> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id FROM profiles")
+            .map_err(database_error)?;
+        let ids = statement
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(database_error)?;
+        let mut records = Vec::new();
+        for id in ids {
+            records.push(self.record(&id.map_err(database_error)?)?);
+        }
+        records.extend(self.session.values().map(|(record, _)| record.clone()));
+        records.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
+        Ok(records)
+    }
+
+    pub fn cleanup_required(&self) -> Result<bool, String> {
+        self.db.query_row("SELECT EXISTS(SELECT 1 FROM credential_slots s WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.credential_id = s.id))", [], |r| r.get(0)).map_err(database_error)
+    }
+
+    pub fn cleanup(&mut self) -> Result<(), String> {
+        let ids = self.db.prepare("SELECT id FROM credential_slots s WHERE NOT EXISTS (SELECT 1 FROM profiles p WHERE p.credential_id = s.id)").map_err(database_error)?
+            .query_map([], |r| r.get::<_, String>(0)).map_err(database_error)?.collect::<Result<Vec<_>, _>>().map_err(database_error)?;
+        for id in ids {
+            let id = credential_id(&id)?;
+            self.vault.delete(&id)?;
+            self.db
+                .execute("DELETE FROM credential_slots WHERE id = ?1", [id])
+                .map_err(database_error)?;
+        }
+        Ok(())
+    }
+
+    fn stage_credential(&mut self, id: &str, source: &str) -> Result<(), String> {
+        self.cleanup()?;
+        // Commit ownership before entering the nontransactional keychain. A crash
+        // leaves a tracked unreferenced slot, never an untracked replacement key.
+        self.db
+            .execute("INSERT INTO credential_slots (id) VALUES (?1)", [id])
+            .map_err(database_error)?;
+        self.vault.save(id, source)
+    }
+
+    pub fn save(
+        &mut self,
+        name: &str,
+        profile: &impl ProfileSource,
+        remember: bool,
+    ) -> Result<ProfileRecord, String> {
+        let record = ProfileRecord {
+            id: Uuid::new_v4().to_string(),
+            name: valid_name(name)?,
+            summary: profile.summary().clone(),
+            revision: 1,
+            storage: if remember {
+                StorageMode::Keychain
+            } else {
+                StorageMode::Session
+            },
+        };
+        if remember {
+            let summary = serde_json::to_string(&record.summary)
+                .map_err(|_| "Could not encode profile metadata.")?;
+            self.stage_credential(&record.id, profile.source())?;
+            self.db.execute("INSERT INTO profiles (id, name, summary, revision, credential_id) VALUES (?1, ?2, ?3, 1, ?1)", params![record.id, record.name, summary]).map_err(database_error)?;
+        } else {
+            self.session.insert(
+                record.id.clone(),
+                (record.clone(), profile.source().clone()),
+            );
+        }
+        Ok(record)
+    }
+
+    pub fn update(
+        &mut self,
+        id: &str,
+        expected_revision: u32,
+        profile: &impl ProfileSource,
+    ) -> Result<ProfileRecord, String> {
+        let mut record = self.record(id)?;
+        if record.revision != expected_revision {
+            return Err(STALE.into());
+        }
+        if record.summary.protocol != profile.summary().protocol {
+            return Err("Import a new profile to change its VPN protocol.".into());
+        }
+        record.revision = record
+            .revision
+            .checked_add(1)
+            .ok_or("This profile reached its revision limit. Import a new profile.")?;
+        record.summary = profile.summary().clone();
+        if record.storage == StorageMode::Session {
+            self.session.insert(
+                record.id.clone(),
+                (record.clone(), profile.source().clone()),
+            );
+        } else {
+            let credential = Uuid::new_v4().to_string();
+            let summary = serde_json::to_string(&record.summary)
+                .map_err(|_| "Could not encode profile metadata.")?;
+            self.stage_credential(&credential, profile.source())?;
+            let count = self.db.execute("UPDATE profiles SET summary = ?1, revision = ?2, credential_id = ?3 WHERE id = ?4 AND revision = ?5", params![summary, record.revision, credential, record.id, expected_revision]).map_err(database_error)?;
+            if count != 1 {
+                return Err(STALE.into());
+            }
+            // The edit is committed. Cleanup failures remain visible through storage status.
+            let _ = self.cleanup();
+        }
+        Ok(record)
+    }
+
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<(), String> {
+        let id = valid_id(id)?;
+        let name = valid_name(name)?;
+        if let Some((record, _)) = self.session.get_mut(&id) {
+            record.name = name;
+            return Ok(());
+        }
+        if self
+            .db
+            .execute(
+                "UPDATE profiles SET name = ?1 WHERE id = ?2",
+                params![name, id],
+            )
+            .map_err(database_error)?
+            == 0
+        {
+            return Err("This profile no longer exists. Refresh the profile list.".into());
+        }
+        Ok(())
+    }
+
+    pub fn load(&self, id: &str) -> Result<LoadedProfile, String> {
+        let id = valid_id(id)?;
+        let (record, source) = if let Some((record, source)) = self.session.get(&id) {
+            (record.clone(), source.clone())
+        } else {
+            let (record, credential) = self.metadata(&id)?;
+            (record, self.vault.load(&credential)?)
+        };
+        let profile = parse_import(source)
+            .map_err(|_| "Stored profile settings are invalid. Import the profile again.")?;
+        if *profile.summary() != record.summary {
+            return Err(
+                "Stored profile settings have changed. Import the profile again to review them."
+                    .into(),
+            );
+        }
+        Ok(LoadedProfile { record, profile })
+    }
+
+    pub fn delete(&mut self, id: &str) -> Result<(), String> {
+        let id = valid_id(id)?;
+        if self.session.remove(&id).is_some() {
+            return Ok(());
+        }
+        // Removing the pointer first makes interrupted deletion recoverable from the registry.
+        self.db
+            .execute("DELETE FROM profiles WHERE id = ?1", [&id])
+            .map_err(database_error)?;
+        self.cleanup().map_err(|_| "The local profile was removed, but unused keychain entries remain. Unlock your keychain and retry credential cleanup.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests;

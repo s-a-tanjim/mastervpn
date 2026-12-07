@@ -1,0 +1,20 @@
+[workspace]
+members = ["crates/core", "crates/ipc", "crates/service", "apps/desktop/src-tauri"]
+default-members = ["crates/core", "crates/ipc", "crates/service"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["derive", "serde"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "signal", "macros", "process"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

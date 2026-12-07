@@ -1,0 +1,555 @@
+use super::*;
+use mastervpn_core::config::{ValidatedProfile, parse_profile};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default, Clone)]
+struct Vault {
+    secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    fail: bool,
+    fail_delete: bool,
+    fail_after_save: bool,
+}
+impl CredentialStore for Vault {
+    fn load(&self, id: &str) -> Result<Zeroizing<String>, String> {
+        if self.fail {
+            return Err("locked".into());
+        }
+        self.secrets
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .map(Zeroizing::new)
+            .ok_or("missing".into())
+    }
+    fn save(&self, id: &str, secret: &str) -> Result<(), String> {
+        if self.fail {
+            return Err("locked".into());
+        }
+        self.secrets
+            .lock()
+            .unwrap()
+            .insert(id.into(), secret.into());
+        if self.fail_after_save {
+            return Err("write acknowledgement lost".into());
+        }
+        Ok(())
+    }
+    fn delete(&self, id: &str) -> Result<(), String> {
+        if self.fail || self.fail_delete {
+            return Err("locked".into());
+        }
+        self.secrets.lock().unwrap().remove(id);
+        Ok(())
+    }
+}
+fn fixture() -> ValidatedProfile {
+    parse_profile(Zeroizing::new(
+        include_str!("../../../../../tests/fixtures/wireguard-test.conf").into(),
+    ))
+    .unwrap()
+}
+
+fn edited() -> ValidatedProfile {
+    parse_profile(Zeroizing::new(
+        fixture().source.replace("10.8.0.1", "10.8.0.53"),
+    ))
+    .unwrap()
+}
+
+struct Directory(std::path::PathBuf);
+impl Directory {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("mastervpn-profile-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Directory {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn migration_backs_up_metadata_preserves_legacy_credentials_and_locks_the_store() {
+    let directory = Directory::new();
+    let id = Uuid::new_v4().to_string();
+    let vault = Vault::default();
+    vault
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(id.clone(), fixture().source.to_string());
+    let db = Connection::open(directory.0.join("profiles.db")).unwrap();
+    db.execute_batch("CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL, summary TEXT NOT NULL); PRAGMA user_version = 1;").unwrap();
+    db.execute(
+        "INSERT INTO profiles VALUES (?1, 'Office', ?2)",
+        params![id, serde_json::to_string(&fixture().summary).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+    let mut store = ProfileStore::open(
+        &directory.0,
+        Vault {
+            fail: true,
+            ..vault.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(store.list().unwrap()[0].revision, 1); // Migration does not unlock the vault.
+    store.vault.fail = false;
+    assert_eq!(
+        store.load(&id).unwrap().profile.source().as_str(),
+        fixture().source.as_str()
+    );
+    assert!(!store.cleanup_required().unwrap());
+    assert!(
+        ProfileStore::open(&directory.0, vault.clone())
+            .err()
+            .unwrap()
+            .contains("Another MasterVPN")
+    );
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "store::tests::profile_store_lock_child"])
+        .env("MASTERVPN_PROFILE_LOCK_TEST", &directory.0)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    let backups = std::fs::read_dir(&directory.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("profiles-v1-backup-")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(backups.len(), 1);
+    let backup = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        backup
+            .pragma_query_value::<u32, _>(None, "user_version", |r| r.get(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        backup
+            .query_row::<String, _, _>("SELECT id FROM profiles", [], |r| r.get(0))
+            .unwrap(),
+        id
+    );
+    drop(backup);
+    assert!(
+        !std::fs::read(&backups[0])
+            .unwrap()
+            .windows(5)
+            .any(|w| w == b"AQEBA")
+    );
+    drop(store);
+    let reopened = ProfileStore::open(&directory.0, vault).unwrap();
+    assert_eq!(reopened.record(&id).unwrap().revision, 1);
+}
+
+#[test]
+fn profile_store_lock_child() {
+    let Some(directory) = std::env::var_os("MASTERVPN_PROFILE_LOCK_TEST") else {
+        return;
+    };
+    assert!(ProfileStore::open(std::path::Path::new(&directory), Vault::default()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_store_releases_lock_even_while_a_forked_descriptor_survives() {
+    let directory = Directory::new();
+    let store = ProfileStore::open(&directory.0, Vault::default()).unwrap();
+    // A concurrent fork can retain this open-file description until the child execs.
+    let inherited = store._lock.as_ref().unwrap().0.try_clone().unwrap();
+    assert!(ProfileStore::open(&directory.0, Vault::default()).is_err());
+    drop(store);
+    let reopened = ProfileStore::open(&directory.0, Vault::default()).unwrap();
+    assert!(ProfileStore::open(&directory.0, Vault::default()).is_err());
+    drop(inherited);
+    assert!(ProfileStore::open(&directory.0, Vault::default()).is_err());
+    drop(reopened);
+    assert!(ProfileStore::open(&directory.0, Vault::default()).is_ok());
+}
+
+#[test]
+fn edits_use_new_credentials_preserve_active_values_and_reject_stale_revisions() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    for remember in [false, true] {
+        let initial = store.save("Office", &fixture(), remember).unwrap();
+        let pinned = store.load(&initial.id).unwrap();
+        store.rename(&initial.id, "Renamed").unwrap();
+        let updated = store.update(&initial.id, 1, &edited()).unwrap();
+        assert_eq!(updated.id, initial.id);
+        assert_eq!(updated.revision, 2);
+        assert_eq!(updated.name, "Renamed");
+        assert_eq!(pinned.record.revision, 1);
+        assert_eq!(pinned.profile.source().as_str(), fixture().source.as_str());
+        assert_eq!(
+            store.load(&initial.id).unwrap().profile.source().as_str(),
+            edited().source.as_str()
+        );
+        assert!(
+            store
+                .update(&initial.id, 1, &fixture())
+                .unwrap_err()
+                .contains("changed")
+        );
+        assert_eq!(store.record(&initial.id).unwrap().revision, 2);
+        if remember {
+            assert_eq!(store.vault.secrets.lock().unwrap().len(), 1);
+        }
+        store.delete(&initial.id).unwrap();
+    }
+}
+
+#[test]
+fn failed_or_interrupted_writes_leave_recoverable_slots_and_do_not_replace_current_credentials() {
+    let directory = Directory::new();
+    let vault = Vault::default();
+    let mut store = ProfileStore::open(&directory.0, vault.clone()).unwrap();
+    let initial = store.save("Office", &fixture(), true).unwrap();
+    store.db.execute_batch("CREATE TRIGGER reject_edit BEFORE UPDATE ON profiles BEGIN SELECT RAISE(FAIL, 'simulated'); END;").unwrap();
+    assert!(store.update(&initial.id, 1, &edited()).is_err());
+    assert_eq!(store.record(&initial.id).unwrap().revision, 1);
+    assert_eq!(
+        store.load(&initial.id).unwrap().profile.source().as_str(),
+        fixture().source.as_str()
+    );
+    assert!(store.cleanup_required().unwrap());
+    assert_eq!(vault.secrets.lock().unwrap().len(), 2);
+    store.db.execute_batch("DROP TRIGGER reject_edit;").unwrap();
+    drop(store); // Reopen at the durable boundary between keychain write and metadata commit.
+    let mut store = ProfileStore::open(&directory.0, vault.clone()).unwrap();
+    store.cleanup().unwrap();
+    assert_eq!(vault.secrets.lock().unwrap().len(), 1);
+    assert_eq!(
+        store.load(&initial.id).unwrap().profile.source().as_str(),
+        fixture().source.as_str()
+    );
+    store.vault.fail_after_save = true;
+    assert!(store.update(&initial.id, 1, &edited()).is_err());
+    store.vault.fail_after_save = false;
+    assert_eq!(store.record(&initial.id).unwrap().revision, 1);
+    assert!(store.cleanup_required().unwrap());
+    store.cleanup().unwrap();
+    assert_eq!(vault.secrets.lock().unwrap().len(), 1);
+    let absent = Uuid::new_v4().to_string();
+    store
+        .db
+        .execute("INSERT INTO credential_slots VALUES (?1)", [absent])
+        .unwrap();
+    store.cleanup().unwrap(); // Intent committed before a keychain write is also recoverable.
+    assert!(!store.cleanup_required().unwrap());
+}
+
+#[test]
+fn committed_edits_and_deletions_expose_failed_cleanup_without_losing_current_keys() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    let initial = store.save("Office", &fixture(), true).unwrap();
+    store.vault.fail_delete = true;
+    assert_eq!(store.update(&initial.id, 1, &edited()).unwrap().revision, 2);
+    assert!(store.cleanup_required().unwrap());
+    assert_eq!(
+        store.load(&initial.id).unwrap().profile.source().as_str(),
+        edited().source.as_str()
+    );
+    assert!(store.update(&initial.id, 2, &fixture()).is_err()); // No unbounded accumulation while locked.
+    assert_eq!(store.vault.secrets.lock().unwrap().len(), 2);
+    store.vault.fail_delete = false;
+    store.cleanup().unwrap();
+    assert_eq!(store.vault.secrets.lock().unwrap().len(), 1);
+    store.vault.fail_delete = true;
+    assert!(
+        store
+            .delete(&initial.id)
+            .unwrap_err()
+            .contains("local profile was removed")
+    );
+    assert!(store.list().unwrap().is_empty());
+    assert!(store.cleanup_required().unwrap());
+    store.vault.fail_delete = false;
+    store.cleanup().unwrap();
+    assert!(store.vault.secrets.lock().unwrap().is_empty());
+    assert!(!store.cleanup_required().unwrap());
+}
+
+#[test]
+fn persists_metadata_separately_from_secret_and_deletes_both() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    let record = store.save("Office", &fixture(), true).unwrap();
+    let summary: String = store
+        .db
+        .query_row("SELECT summary FROM profiles", [], |r| r.get(0))
+        .unwrap();
+    assert!(!summary.contains("AQEBA"));
+    assert_eq!(store.vault.secrets.lock().unwrap().len(), 1);
+    store.rename(&record.id, "New office").unwrap();
+    assert_eq!(store.list().unwrap()[0].name, "New office");
+    store.delete(&record.id).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    assert!(store.vault.secrets.lock().unwrap().is_empty());
+}
+
+#[test]
+fn keychain_failure_does_not_create_metadata_or_fall_back_to_plaintext() {
+    let mut store = ProfileStore::new(
+        Connection::open_in_memory().unwrap(),
+        Vault {
+            fail: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(store.save("Office", &fixture(), true).is_err());
+    assert!(store.list().unwrap().is_empty());
+    let record = store.save("Temporary", &fixture(), false).unwrap();
+    assert_eq!(record.storage, StorageMode::Session);
+    let count: u32 = store
+        .db
+        .query_row("SELECT count(*) FROM profiles", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    store.delete(&record.id).unwrap();
+    assert!(store.list().unwrap().is_empty());
+}
+
+#[test]
+fn connection_input_is_owned_validated_and_available_from_both_storage_modes() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    for remember in [false, true] {
+        let record = store.save("Office", &fixture(), remember).unwrap();
+        store.rename(&record.id, "Renamed").unwrap();
+        assert_eq!(
+            store.load(&record.id).unwrap().profile.source().as_str(),
+            fixture().source.as_str()
+        );
+        if remember {
+            store.vault.secrets.lock().unwrap().insert(
+                record.id.clone(),
+                fixture().source.replace("10.8.0.1", "10.8.0.99"),
+            );
+            assert!(store.load(&record.id).err().unwrap().contains("changed"));
+            store
+                .vault
+                .secrets
+                .lock()
+                .unwrap()
+                .insert(record.id.clone(), "private-key-sentinel".into());
+            assert!(!store.load(&record.id).err().unwrap().contains("sentinel"));
+        }
+        store.delete(&record.id).unwrap();
+        assert!(store.load(&record.id).is_err());
+    }
+    assert!(store.load("not-an-id").is_err());
+    assert!(store.load(&Uuid::nil().to_string()).is_err());
+    // A keychain entry alone never authorizes loading an untracked profile.
+    let orphan = Uuid::new_v4().to_string();
+    store
+        .vault
+        .secrets
+        .lock()
+        .unwrap()
+        .insert(orphan.clone(), fixture().source.to_string());
+    assert!(store.load(&orphan).is_err());
+    let remembered = store.save("Remembered", &fixture(), true).unwrap();
+    let temporary = store.save("Temporary", &fixture(), false).unwrap();
+    store.vault.fail = true;
+    assert!(store.load(&remembered.id).is_err());
+    assert!(store.load(&temporary.id).is_ok());
+}
+
+#[test]
+fn refuses_newer_database_versions_and_invalid_names() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("PRAGMA user_version = 99;").unwrap();
+    assert!(ProfileStore::new(db, Vault::default()).is_err());
+    for name in ["", " \n", "name\0value"] {
+        assert!(valid_name(name).is_err());
+    }
+}
+
+#[test]
+fn migrates_v2_metadata_with_a_backup_before_accepting_multiple_protocols() {
+    let directory = Directory::new();
+    let vault = Vault::default();
+    let mut store = ProfileStore::open(&directory.0, vault.clone()).unwrap();
+    let record = store.save("Existing", &fixture(), true).unwrap();
+    store.db.pragma_update(None, "user_version", 2).unwrap();
+    drop(store);
+    let store = ProfileStore::open(&directory.0, vault).unwrap();
+    assert_eq!(
+        store
+            .db
+            .pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(store.load(&record.id).unwrap().record.revision, 1);
+    let backups: Vec<_> = std::fs::read_dir(&directory.0)
+        .unwrap()
+        .map(|v| v.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("profiles-v2-backup-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup = Connection::open(&backups[0]).unwrap();
+    assert_eq!(
+        backup
+            .pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        backup
+            .query_row::<String, _, _>("SELECT id FROM profiles", [], |row| row.get(0))
+            .unwrap(),
+        record.id
+    );
+}
+
+#[test]
+fn openvpn_round_trips_through_both_storage_modes_without_public_material_or_protocol_changes() {
+    use mastervpn_core::{import::parse_import, model::Protocol};
+    let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
+    for remember in [false, true] {
+        let vault = Vault::default();
+        let mut store =
+            ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
+        let parsed = parse_import(source.to_owned().into()).unwrap();
+        let saved = store.save("OpenVPN", &parsed, remember).unwrap();
+        assert_eq!(saved.summary.protocol, Protocol::OpenVPN);
+        let public = serde_json::to_string(&saved).unwrap();
+        assert!(!public.contains("MIIBZT") && !public.contains("BEGIN CERTIFICATE"));
+        let loaded = store.load(&saved.id).unwrap();
+        assert!(loaded.profile.wireguard().is_err());
+        assert_eq!(loaded.profile.source(), parsed.source());
+        assert!(
+            store
+                .update(&saved.id, 1, &fixture())
+                .unwrap_err()
+                .contains("protocol")
+        );
+        if remember {
+            assert!(
+                vault
+                    .secrets
+                    .lock()
+                    .unwrap()
+                    .get(&saved.id)
+                    .unwrap()
+                    .contains("BEGIN CERTIFICATE")
+            );
+            let summary: String = store
+                .db
+                .query_row(
+                    "SELECT summary FROM profiles WHERE id = ?1",
+                    [&saved.id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!summary.contains("MIIBZT"));
+        } else {
+            assert!(vault.secrets.lock().unwrap().is_empty());
+        }
+        store.rename(&saved.id, "Renamed").unwrap();
+        assert_eq!(store.load(&saved.id).unwrap().record.name, "Renamed");
+        store.delete(&saved.id).unwrap();
+        assert!(store.load(&saved.id).is_err());
+        assert!(vault.secrets.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn openvpn_edits_upgrade_legacy_capability_warnings_and_replace_owned_credentials() {
+    use mastervpn_core::model::EditableSettings;
+    let vault = Vault::default();
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
+    let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
+    let original = parse_import(source.to_owned().into()).unwrap();
+    let saved = store.save("Legacy", &original, true).unwrap();
+    let mut legacy = saved.summary.clone();
+    legacy.warnings.insert(0, "OpenVPN connections and settings editing are not available yet. This profile can be saved for later use.".into());
+    store
+        .db
+        .execute(
+            "UPDATE profiles SET summary = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&legacy).unwrap(), saved.id],
+        )
+        .unwrap();
+    assert_eq!(store.load(&saved.id).unwrap().record.summary, saved.summary);
+    assert_eq!(store.list().unwrap()[0].summary, saved.summary);
+    let mut settings = original.settings();
+    let EditableSettings::OpenVPN(ref mut edit) = settings else {
+        panic!("OpenVPN settings");
+    };
+    edit.remotes[0].endpoint = "192.0.2.12:443".into();
+    edit.remotes[0].transport = "tcp-client".into();
+    let updated = original.with_settings(&settings).unwrap();
+    let record = store.update(&saved.id, 1, &updated).unwrap();
+    assert_eq!(record.revision, 2);
+    assert_eq!(store.load(&saved.id).unwrap().profile.settings(), settings);
+    assert_eq!(vault.secrets.lock().unwrap().len(), 1);
+    assert!(!vault.secrets.lock().unwrap().contains_key(&saved.id));
+    assert!(!store.cleanup_required().unwrap());
+    // Only the obsolete capability warning is tolerated, not other metadata changes.
+    legacy = record.summary;
+    legacy.endpoints[0] = "changed.example:1194 (udp)".into();
+    store
+        .db
+        .execute(
+            "UPDATE profiles SET summary = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&legacy).unwrap(), saved.id],
+        )
+        .unwrap();
+    assert!(store.load(&saved.id).is_err());
+}
+
+#[test]
+fn expired_openvpn_profiles_can_still_be_loaded_renamed_and_deleted() {
+    let source = format!(
+        "{}<cert>\n{}</cert>\n<key>\n{}</key>\n",
+        include_str!("../../../../../experiments/openvpn/fixture.ovpn"),
+        include_str!("../../../../../tests/fixtures/openvpn/expired.crt"),
+        include_str!("../../../../../tests/fixtures/openvpn/ed25519.key")
+    );
+    for remember in [false, true] {
+        let vault = Vault::default();
+        let mut store =
+            ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
+        let profile = mastervpn_core::import::parse_import(source.clone().into()).unwrap();
+        // Seed an existing record independently of today's import-date gate.
+        let record = store.save("Previously valid", &profile, remember).unwrap();
+        let loaded = store.load(&record.id).unwrap();
+        assert!(
+            loaded
+                .profile
+                .validate_at(std::time::SystemTime::now())
+                .is_err()
+        );
+        store.rename(&record.id, "Renewal needed").unwrap();
+        assert_eq!(store.list().unwrap()[0].name, "Renewal needed");
+        store.delete(&record.id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(vault.secrets.lock().unwrap().is_empty());
+    }
+}

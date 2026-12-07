@@ -1,0 +1,123 @@
+//! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 10.
+//! Check the native ABI version before reading. Counts and flags require validation.
+pub const ABI_VERSION: u32 = 10;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Snapshot {
+    pub phase: u32,
+    pub event: u32,
+    pub event_count: u64,
+    pub tun_bytes_in: u64,
+    pub tun_bytes_out: u64,
+    pub transport_bytes_in: u64,
+    pub transport_bytes_out: u64,
+    pub stats_available: u32,
+    pub connected: u32,
+    pub connection_generation: u64,
+    pub failure: u32,
+    pub reserved: u32,
+}
+
+/// Prompt metadata only. Native cookies and usernames never enter this record.
+/// Display text can still contain identifying information; do not log it.
+#[repr(C)]
+#[derive(zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+pub struct AuthOffer {
+    pub generation: u64,
+    pub state: u32,
+    pub echo: u32,
+    pub response_required: u32,
+    pub prompt_length: u32,
+    pub prompt: [u8; 1024],
+}
+
+impl Default for AuthOffer {
+    fn default() -> Self {
+        // Integer-only C record. Zero means no challenge, never a valid prompt.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Ip {
+    pub family: u32,
+    pub bytes: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TransportTarget {
+    pub remote: Ip,
+    pub port: u32,
+    pub protocol: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TransportOffer {
+    pub generation: u64,
+    pub state: u32,
+    pub error: u32,
+    pub target: TransportTarget,
+    pub mark: u32,
+    pub socket_cookie: u64,
+    pub namespace_device: u64,
+    pub namespace_inode: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Address {
+    pub local: Ip,
+    pub prefix: u32,
+    pub gateway: Ip,
+    pub net30: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Route {
+    pub network: Ip,
+    pub prefix: u32,
+    pub metric: i32,
+    pub exclude: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Dns {
+    pub address: Ip,
+    pub priority: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TunOffer {
+    pub generation: u64,
+    pub state: u32,
+    pub error: u32,
+    pub mtu: u32,
+    pub route_metric: i32,
+    pub redirect_ipv4: u32,
+    pub redirect_ipv6: u32,
+    pub redirect_flags: u32,
+    pub allow_ipv4: u32,
+    pub allow_ipv6: u32,
+    pub allow_local_dns: u32,
+    pub remote: Ip,
+    pub address_count: u32,
+    pub route_count: u32,
+    pub dns_count: u32,
+    pub addresses: [Address; 2],
+    pub routes: [Route; 256],
+    pub dns: [Dns; 16],
+}
+
+impl Default for TunOffer {
+    fn default() -> Self {
+        // All members are integers; zero is a valid representation, not a valid offer.
+        unsafe { std::mem::zeroed() }
+    }
+}

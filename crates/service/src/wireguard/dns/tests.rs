@@ -1,0 +1,261 @@
+use super::*;
+
+#[test]
+fn hostname_answers_require_bounded_dns_results_and_well_formed_addresses() {
+    let answer = (2, libc::AF_INET, vec![192, 0, 2, 42]);
+    let v6: std::net::Ipv6Addr = "2001:db8::42".parse().unwrap();
+    assert_eq!(
+        decode_lookup(
+            vec![answer.clone(), (2, libc::AF_INET6, v6.octets().to_vec())],
+            "vpn.example.test",
+            1 | (1 << 9)
+        )
+        .unwrap(),
+        ["192.0.2.42".parse::<IpAddr>().unwrap(), v6.into()]
+    );
+    for (answers, canonical, flags) in [
+        (vec![], "vpn.example.test".to_owned(), 1),
+        (vec![answer.clone(); 65], "vpn.example.test".into(), 1),
+        (vec![answer.clone()], "x".repeat(255), 1),
+        (vec![answer.clone()], "vpn.example.test".into(), 0),
+        (vec![answer.clone()], "vpn.example.test".into(), 3),
+        (
+            vec![(-1, libc::AF_INET, vec![192, 0, 2, 42])],
+            "vpn.example.test".into(),
+            1,
+        ),
+        (
+            vec![(2, libc::AF_INET, vec![192, 0, 2])],
+            "vpn.example.test".into(),
+            1,
+        ),
+        (
+            vec![(2, libc::AF_UNSPEC, vec![192, 0, 2, 42])],
+            "vpn.example.test".into(),
+            1,
+        ),
+    ] {
+        assert!(decode_lookup(answers, &canonical, flags).is_err());
+    }
+}
+use mastervpn_core::{
+    config::parse_profile,
+    policy::{RoutePlan, RouteSelection},
+};
+use std::cell::{Cell, RefCell};
+
+#[test]
+fn namespace_checks_require_a_live_visible_process() {
+    same_namespace(std::process::id(), "net").unwrap();
+    same_namespace(std::process::id(), "pid").unwrap();
+    assert_eq!(
+        same_namespace(u32::MAX, "net"),
+        Err(EngineError::DnsUnavailable)
+    );
+    assert_ne!(
+        namespace_identity(&fs::metadata("/proc/self/ns/net").unwrap()),
+        namespace_identity(&fs::metadata("/proc/self/ns/pid").unwrap())
+    );
+}
+
+fn plan() -> DnsPlan {
+    let profile = parse_profile(zeroize::Zeroizing::new(
+        include_str!("../../../../../tests/fixtures/wireguard-test.conf").into(),
+    ))
+    .unwrap();
+    let routes = RoutePlan::compile(&profile.wireguard, RouteSelection::Full).unwrap();
+    DnsPlan::compile(&profile.wireguard, &routes).unwrap()
+}
+
+fn empty() -> LinkDns {
+    LinkDns {
+        servers: vec![],
+        domains: vec![],
+        default_route: false,
+        llmnr: "yes".into(),
+        mdns: "no".into(),
+        tls: "no".into(),
+    }
+}
+
+struct FakeResolver {
+    state: RefCell<Option<LinkDns>>,
+    changes: RefCell<Vec<Change>>,
+    fail_after: Cell<Option<usize>>,
+    cancel_after: Option<watch::Sender<bool>>,
+}
+
+impl Default for FakeResolver {
+    fn default() -> Self {
+        Self {
+            state: RefCell::new(Some(empty())),
+            changes: RefCell::new(vec![]),
+            fail_after: Cell::new(None),
+            cancel_after: None,
+        }
+    }
+}
+
+impl Resolver for FakeResolver {
+    async fn context(&self, index: u32) -> Result<(), EngineError> {
+        assert_eq!(index, 42);
+        Ok(())
+    }
+    async fn read(&self, index: u32) -> Result<Option<LinkDns>, EngineError> {
+        assert_eq!(index, 42);
+        Ok(self.state.borrow().clone())
+    }
+    async fn change(&self, index: u32, change: Change) -> Result<(), EngineError> {
+        assert_eq!(index, 42);
+        if self.fail_after.get() == Some(self.changes.borrow().len()) {
+            return Err(EngineError::DnsConflict);
+        }
+        self.changes.borrow_mut().push(change.clone());
+        let mut guard = self.state.borrow_mut();
+        let state = guard.as_mut().ok_or(EngineError::DnsUnavailable)?;
+        match change {
+            Change::Servers(servers) => state.servers = servers,
+            Change::Domains => state.domains = vec![(".".into(), true)],
+            Change::DefaultRoute => state.default_route = true,
+            Change::Llmnr => state.llmnr = "no".into(),
+            Change::Mdns => state.mdns = "no".into(),
+            Change::Revert => *state = empty(),
+        }
+        if let Some(cancel) = &self.cancel_after {
+            let _ = cancel.send(true);
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn configures_verified_global_tunnel_dns_and_reverts_only_the_owned_link() {
+    let resolver = FakeResolver::default();
+    let (_sender, cancellation) = watch::channel(false);
+    apply(&resolver, 42, &plan(), &cancellation).await.unwrap();
+    assert_eq!(resolver.changes.borrow().len(), 5);
+    verify(&resolver, 42, &plan()).await.unwrap();
+    clear(&resolver, 42, &plan()).await.unwrap();
+    assert!(resolver.state.borrow().as_ref().unwrap().pristine());
+    *resolver.state.borrow_mut() = None;
+    removed(&resolver, 42).await.unwrap();
+    clear(&resolver, 42, &plan()).await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_dns_setup_can_be_reconciled_without_silencing_failures() {
+    for count in 0..5 {
+        let resolver = FakeResolver::default();
+        resolver.fail_after.set(Some(count));
+        let (_sender, cancellation) = watch::channel(false);
+        assert_eq!(
+            apply(&resolver, 42, &plan(), &cancellation).await,
+            Err(EngineError::DnsConflict)
+        );
+        resolver.fail_after.set(None);
+        clear(&resolver, 42, &plan()).await.unwrap();
+        assert!(resolver.state.borrow().as_ref().unwrap().pristine());
+    }
+}
+
+#[tokio::test]
+async fn refuses_foreign_dns_and_preserves_changes_during_cleanup() {
+    let resolver = FakeResolver::default();
+    resolver.state.borrow_mut().as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
+    let (_sender, cancellation) = watch::channel(false);
+    assert_eq!(
+        apply(&resolver, 42, &plan(), &cancellation).await,
+        Err(EngineError::DnsConflict)
+    );
+    assert_eq!(
+        clear(&resolver, 42, &plan()).await,
+        Err(EngineError::DnsConflict)
+    );
+    assert!(resolver.changes.borrow().is_empty());
+    *resolver.state.borrow_mut() = Some(empty());
+    apply(&resolver, 42, &plan(), &cancellation).await.unwrap();
+    resolver.state.borrow_mut().as_mut().unwrap().domains = vec![("corp.example".into(), true)];
+    assert_eq!(
+        verify(&resolver, 42, &plan()).await,
+        Err(EngineError::DnsVerification)
+    );
+    assert_eq!(
+        clear(&resolver, 42, &plan()).await,
+        Err(EngineError::DnsConflict)
+    );
+}
+
+#[tokio::test]
+async fn cancellation_stops_between_acknowledged_mutations() {
+    let (sender, cancellation) = watch::channel(false);
+    let resolver = FakeResolver {
+        cancel_after: Some(sender),
+        ..Default::default()
+    };
+    assert_eq!(
+        apply(&resolver, 42, &plan(), &cancellation).await,
+        Err(EngineError::Cancelled)
+    );
+    assert_eq!(resolver.changes.borrow().len(), 1);
+    clear(&resolver, 42, &plan()).await.unwrap();
+}
+
+#[test]
+fn rejects_malformed_dbus_dns_records_and_nonstandard_transports() {
+    assert_eq!(
+        decode_servers(vec![(libc::AF_INET, vec![10, 8, 0, 1], 0, String::new())]).unwrap(),
+        plan().servers()
+    );
+    for record in [
+        (libc::AF_INET, vec![10, 0, 1], 53, String::new()),
+        (libc::AF_INET6, vec![0; 4], 53, String::new()),
+        (libc::AF_UNSPEC, vec![0; 4], 53, String::new()),
+        (libc::AF_INET, vec![10, 8, 0, 1], 853, String::new()),
+        (libc::AF_INET, vec![10, 8, 0, 1], 53, "dns.example".into()),
+    ] {
+        assert!(decode_servers(vec![record]).is_err());
+    }
+    assert!(checked_index(0).is_err());
+    assert!(checked_index(u32::MAX).is_err());
+}
+
+#[test]
+fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_domains() {
+    for mode in ["stub", "static"] {
+        check_context(mode, "yes", "no", &[], 0).unwrap();
+    }
+    assert!(check_context("foreign", "yes", "no", &[], 0).is_err());
+    assert!(check_context("uplink", "yes", "no", &[], 0).is_err());
+    assert!(check_context("stub", "no", "no", &[], 0).is_err());
+    assert!(check_context("stub", "yes", "yes", &[], 0).is_err());
+    assert!(check_context("stub", "yes", "opportunistic", &[], 0).is_err());
+    for domains in [
+        vec![(7, "corp.example".into(), false)],
+        vec![(7, ".".into(), true)],
+        vec![(0, ".".into(), true)],
+        vec![(42, ".".into(), false)],
+    ] {
+        assert!(check_context("stub", "yes", "no", &domains, 42).is_err());
+    }
+    check_context("stub", "yes", "no", &[(42, ".".into(), true)], 42).unwrap();
+}
+
+#[test]
+fn broker_errors_cannot_be_mistaken_for_a_rejected_mutation() {
+    for name in [
+        "org.freedesktop.DBus.Error.NoReply",
+        "org.freedesktop.DBus.Error.Timeout",
+        "org.freedesktop.DBus.Error.Disconnected",
+        "org.freedesktop.DBus.Error.Failed",
+        "org.freedesktop.DBus.Error.NoMemory",
+    ] {
+        assert_eq!(mutation_error(name), EngineError::DnsUncertain);
+    }
+    for name in [
+        "org.freedesktop.DBus.Error.AccessDenied",
+        "org.freedesktop.DBus.Error.InvalidArgs",
+        "org.freedesktop.resolve1.LinkBusy",
+    ] {
+        assert_eq!(mutation_error(name), EngineError::DnsConflict);
+    }
+}

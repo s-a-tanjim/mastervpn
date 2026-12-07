@@ -1,0 +1,143 @@
+//! Protocol selection for profile storage. Each engine keeps its own typed input.
+use crate::{
+    config::{ImportError, ValidatedProfile, parse_profile},
+    model::{EditableSettings, MaterialKind, ProfileSummary},
+    openvpn::profile::{OpenVpnDraft, OpenVpnProfile},
+};
+use serde::Deserialize;
+use ts_rs::TS;
+use zeroize::Zeroizing;
+
+pub enum ImportedProfile {
+    WireGuard(ValidatedProfile),
+    OpenVpn(OpenVpnProfile),
+}
+
+/// Explicitly selected file content. Never contains a filesystem capability.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportMaterial {
+    pub kind: MaterialKind,
+    #[ts(type = "string")]
+    pub content: Zeroizing<String>,
+}
+
+pub enum ImportDraft {
+    Ready(ImportedProfile),
+    NeedsMaterial(OpenVpnDraft),
+}
+
+pub fn start_import(source: Zeroizing<String>) -> Result<ImportDraft, ImportError> {
+    if is_wireguard(&source) {
+        return parse_profile(source).map(|p| ImportDraft::Ready(p.into()));
+    }
+    let draft = OpenVpnDraft::prepare(source)?;
+    if draft.required().is_empty() {
+        draft
+            .complete(vec![])
+            .map(|p| ImportDraft::Ready(ImportedProfile::OpenVpn(p)))
+    } else {
+        Ok(ImportDraft::NeedsMaterial(draft))
+    }
+}
+
+/// Storage needs only metadata and protected source, never engine internals.
+pub trait ProfileSource {
+    fn summary(&self) -> &ProfileSummary;
+    fn source(&self) -> &Zeroizing<String>;
+}
+
+impl ProfileSource for ValidatedProfile {
+    fn summary(&self) -> &ProfileSummary {
+        &self.summary
+    }
+    fn source(&self) -> &Zeroizing<String> {
+        &self.source
+    }
+}
+impl ProfileSource for ImportedProfile {
+    fn summary(&self) -> &ProfileSummary {
+        match self {
+            Self::WireGuard(profile) => &profile.summary,
+            Self::OpenVpn(profile) => profile.summary(),
+        }
+    }
+    fn source(&self) -> &Zeroizing<String> {
+        match self {
+            Self::WireGuard(profile) => &profile.source,
+            Self::OpenVpn(profile) => profile.source(),
+        }
+    }
+}
+impl ImportedProfile {
+    pub fn settings(&self) -> EditableSettings {
+        match self {
+            Self::WireGuard(profile) => EditableSettings::WireGuard(profile.wireguard.settings()),
+            Self::OpenVpn(profile) => EditableSettings::OpenVPN(profile.settings()),
+        }
+    }
+
+    pub fn with_settings(&self, settings: &EditableSettings) -> Result<Self, ImportError> {
+        match (self, settings) {
+            (Self::WireGuard(profile), EditableSettings::WireGuard(settings)) => profile
+                .wireguard
+                .with_settings(settings)
+                .map(Self::WireGuard),
+            (Self::OpenVpn(profile), EditableSettings::OpenVPN(settings)) => {
+                profile.with_settings(settings).map(Self::OpenVpn)
+            }
+            _ => Err(ImportError {
+                message: "Import a new profile to change its VPN protocol.".into(),
+            }),
+        }
+    }
+    /// Call at preview/save and before a future connection; stored-profile
+    /// parsing deliberately does not invalidate records as the clock advances.
+    pub fn validate_at(&self, now: std::time::SystemTime) -> Result<(), ImportError> {
+        match self {
+            Self::WireGuard(_) => Ok(()),
+            Self::OpenVpn(profile) => profile.validate_at(now),
+        }
+    }
+
+    /// Notes shown only while reviewing a fresh import, never stored.
+    pub fn import_notes(&self) -> Vec<String> {
+        match self {
+            Self::WireGuard(_) => vec![],
+            Self::OpenVpn(profile) => profile.import_notes(),
+        }
+    }
+
+    pub fn wireguard(&self) -> Result<&ValidatedProfile, &'static str> {
+        match self {
+            Self::WireGuard(profile) => Ok(profile),
+            Self::OpenVpn(_) => Err(
+                "These controls require WireGuard. Use the OpenVPN connection options for this profile.",
+            ),
+        }
+    }
+}
+impl From<ValidatedProfile> for ImportedProfile {
+    fn from(profile: ValidatedProfile) -> Self {
+        Self::WireGuard(profile)
+    }
+}
+
+/// Parse and check static properties. Call `validate_at` before admitting a new
+/// import or starting a connection; successful parsing does not establish trust.
+pub fn parse_import(source: Zeroizing<String>) -> Result<ImportedProfile, ImportError> {
+    if is_wireguard(&source) {
+        parse_profile(source).map(ImportedProfile::WireGuard)
+    } else {
+        OpenVpnProfile::parse(source).map(ImportedProfile::OpenVpn)
+    }
+}
+
+fn is_wireguard(source: &str) -> bool {
+    let first = source
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with(['#', ';']));
+    first.is_some_and(|line| line.starts_with('['))
+}

@@ -1,0 +1,786 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { ConnectionSnapshot } from "../../apps/desktop/src/bindings/models";
+import { quitFixture } from "./quit-fixture";
+
+// Native credential access and lifecycle decisions are tested separately in Rust.
+async function networkFixture(
+  page: Page,
+  recover = false,
+  openvpn = false,
+  hostname = false,
+) {
+  await quitFixture(page);
+  await page.addInitScript(
+    ({ recover, openvpn, hostname }) => {
+      Object.defineProperty(window, "isTauri", { value: true });
+      const id = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+      const session = {
+        id: "22222222-2222-4222-8222-222222222222",
+        profileId: id,
+        profileRevision: 1,
+      };
+      const idle: ConnectionSnapshot = {
+        session: null,
+        phase: "disconnected",
+        protection: "off",
+        sequence: "0",
+        cleanupRequired: false,
+        routing: null,
+        history: { events: [], truncated: false },
+        retryCount: 0,
+        failure: null,
+        statistics: null,
+      };
+      let snapshot: ConnectionSnapshot = recover
+        ? {
+            ...idle,
+            session,
+            phase: "failed",
+            protection: "degraded",
+            cleanupRequired: true,
+            routing: null,
+            history: { events: [], truncated: false },
+            failure: "cleanupIncomplete",
+            sequence: "1",
+          }
+        : idle;
+      let records = recover
+        ? []
+        : [
+            {
+              id,
+              name: "Office",
+              storage: "session",
+              revision: 1,
+              summary: {
+                protocol: openvpn ? "OpenVPN" : "WireGuard",
+                addresses: ["10.8.0.2/32", "fd00::2/128"],
+                endpoints: [
+                  hostname ? "vpn.example.com:51820" : "192.0.2.2:51820",
+                ],
+                dnsServers: ["10.8.0.1"],
+                routes: ["0.0.0.0/0", "::/0"],
+                peerCount: 1,
+                routing: "full",
+                warnings: [],
+              },
+            },
+          ];
+      const calls: Array<{ command: string; args: Record<string, unknown> }> =
+        [];
+      Object.defineProperty(window, "__CONNECTION_CALLS__", { value: calls });
+      const status = () => ({
+        platform: "linux",
+        version: "test",
+        controllerAvailable: true,
+        supportedProtocols: [openvpn ? "OpenVPN" : "WireGuard"],
+        controllerReachable: true,
+        checks: [],
+        connection: structuredClone(snapshot),
+        message: "Experimental Linux lab mode.",
+      });
+      Object.defineProperty(window, "__TAURI_INTERNALS__", {
+        value: {
+          transformCallback: (
+            callback: Parameters<typeof window.__QUIT__.register>[0],
+          ) => window.__QUIT__.register(callback),
+          invoke: async (
+            command: string,
+            args: Record<string, unknown> = {},
+          ) => {
+            if (window.__QUIT__.handles(command))
+              return window.__QUIT__.invoke(command, args);
+            switch (command) {
+              case "profile_storage_status":
+                return false;
+              case "cleanup_profile_credentials":
+                return;
+              case "runtime_status":
+                return status();
+              case "list_profiles":
+                return structuredClone(records);
+              case "wireguard_connection_options":
+                if (
+                  openvpn ||
+                  args.id !== id ||
+                  args.expectedRevision !== records[0]?.revision
+                )
+                  throw "The profile changed. Reopen connection options.";
+                return {
+                  profile: structuredClone(records[0]),
+                  requiresBootstrapDns: hostname,
+                };
+              case "openvpn_connection_options":
+                if (!openvpn || args.id !== id || args.expectedRevision !== 1)
+                  throw "The profile changed. Reopen connection options.";
+                return {
+                  profile: structuredClone(records[0]),
+                  requiresPassword: true,
+                  staticChallenge: { prompt: "Provider code", echo: false },
+                  remotes: [
+                    {
+                      endpoint: "192.0.2.1:1194",
+                      transport: "udp",
+                      requiresBootstrapDns: false,
+                    },
+                    {
+                      endpoint: "[2001:db8::4]:443",
+                      transport: "tcp6-client",
+                      requiresBootstrapDns: false,
+                    },
+                    {
+                      endpoint: "vpn.example.com:1194",
+                      transport: "udp",
+                      requiresBootstrapDns: true,
+                    },
+                  ],
+                };
+              case "connect_openvpn_profile":
+              case "connect_profile":
+                if (command === "connect_openvpn_profile") {
+                  if (
+                    !openvpn ||
+                    Object.keys(args).sort().join() !== "id,input" ||
+                    args.id !== id
+                  )
+                    throw "Expected a saved profile and explicit connection input.";
+                  const input = args.input as {
+                    expectedRevision: number;
+                    remote: number;
+                    allowBootstrapDns: boolean;
+                    destinations: string[];
+                    username: string;
+                    password: string;
+                    response: string;
+                  };
+                  if (
+                    Object.keys(input).sort().join() !==
+                      "allowBootstrapDns,destinations,expectedRevision,password,remote,response,username" ||
+                    input.expectedRevision !== 1 ||
+                    ![0, 1, 2].includes(input.remote) ||
+                    typeof input.allowBootstrapDns !== "boolean" ||
+                    (input.remote === 2 && !input.allowBootstrapDns) ||
+                    !input.username ||
+                    !input.password ||
+                    !input.response
+                  )
+                    throw "Invalid connection input.";
+                  // Test-only capture of synthetic values, never used by the application.
+                  calls.push({ command, args: structuredClone(args) });
+                  if (input.destinations.includes("invalid"))
+                    throw "Use valid protected CIDRs.";
+                } else {
+                  const input = args.input as {
+                    expectedRevision: number;
+                    allowBootstrapDns: boolean;
+                    destinations: string[] | null;
+                  };
+                  if (
+                    Object.keys(args).sort().join() !== "id,input" ||
+                    args.id !== id ||
+                    input?.expectedRevision !== records[0]?.revision ||
+                    Object.keys(input).sort().join() !==
+                      "allowBootstrapDns,destinations,expectedRevision" ||
+                    typeof input.allowBootstrapDns !== "boolean" ||
+                    (input.destinations !== null &&
+                      !Array.isArray(input.destinations)) ||
+                    (hostname && !input.allowBootstrapDns)
+                  )
+                    throw "Review the current profile and its DNS lookup first.";
+                  calls.push({ command, args: structuredClone(args) });
+                  if (input.destinations?.includes("invalid"))
+                    throw "Use valid protected CIDRs.";
+                }
+                snapshot = {
+                  ...idle,
+                  session,
+                  phase: "preparing",
+                  cleanupRequired: true,
+                  routing: {
+                    mode: (
+                      (args.input as { destinations: string[] | null })
+                        .destinations ?? records[0].summary.routes
+                    ).includes("0.0.0.0/0")
+                      ? "full"
+                      : "split",
+                    destinationCount: (
+                      (args.input as { destinations: string[] | null })
+                        .destinations ?? records[0].summary.routes
+                    ).length,
+                  },
+                  history: { events: [], truncated: false },
+                  sequence: "1",
+                };
+                setTimeout(() => {
+                  if (snapshot.phase === "preparing")
+                    snapshot = {
+                      ...snapshot,
+                      phase: "connected",
+                      protection: "enforcing",
+                      cleanupRequired: false,
+                      history: { events: [], truncated: false },
+                      sequence: "2",
+                    };
+                }, 200);
+                return status();
+              case "disconnect_session":
+                if (
+                  Object.keys(args).join() !== "sessionId" ||
+                  args.sessionId !== session.id
+                )
+                  throw "Expected only the current session ID.";
+                calls.push({ command, args });
+                snapshot = {
+                  ...snapshot,
+                  phase: "disconnecting",
+                  sequence: "3",
+                };
+                setTimeout(() => {
+                  snapshot = { ...idle, sequence: "4" };
+                }, 200);
+                return status();
+              case "delete_profile":
+                records = records.filter((record) => record.id !== args.id);
+                return;
+              default:
+                throw `Unexpected command: ${command}`;
+            }
+          },
+        },
+      });
+    },
+    { recover, openvpn, hostname },
+  );
+}
+
+test("WireGuard selected destinations are reviewed, reset on cancel, and shown as the session scope", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("profile");
+  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+  await dialog.getByLabel("Traffic to protect").selectOption("selected");
+  await dialog
+    .getByLabel("Protected destinations")
+    .fill("10.8.0.0/24, fd00::/64");
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([]);
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("profile");
+  await dialog.getByLabel("Traffic to protect").selectOption("selected");
+  await expect(dialog.getByLabel("Protected destinations")).toHaveValue("");
+  await dialog.getByLabel("Protected destinations").fill("invalid");
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Use valid protected CIDRs",
+  );
+  await dialog
+    .getByLabel("Protected destinations")
+    .fill("10.8.0.0/24\nfd00::/64");
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByLabel("Connection status")).toContainText(
+    "Selected destinations, 2 protected routes",
+  );
+  await expect(page.getByLabel("Connection status")).not.toContainText(
+    "Full tunnel",
+  );
+  const calls = await page.evaluate(() =>
+    Reflect.get(window, "__CONNECTION_CALLS__"),
+  );
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual({
+    command: "connect_profile",
+    args: {
+      id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+      input: {
+        expectedRevision: 1,
+        allowBootstrapDns: false,
+        destinations: ["10.8.0.0/24", "fd00::/64"],
+      },
+    },
+  });
+});
+
+test("hostname lookup requires fresh approval before a WireGuard connect request", async ({
+  page,
+}) => {
+  await networkFixture(page, false, false, true);
+  await page.goto("/");
+  const connect = page.getByRole("button", { name: "Connect", exact: true });
+  await connect.click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  const approval = dialog.getByLabel(
+    "Allow system DNS lookup for this connection",
+  );
+  await expect(approval).not.toBeChecked();
+  await expect(
+    dialog.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeDisabled();
+  await expect(dialog).toContainText(
+    "Traffic protection is off during this step",
+  );
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([]);
+  await approval.check();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await connect.click();
+  await expect(approval).not.toBeChecked();
+  await approval.check();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Disconnect", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([
+    {
+      command: "connect_profile",
+      args: {
+        id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+        input: {
+          expectedRevision: 1,
+          allowBootstrapDns: true,
+          destinations: null,
+        },
+      },
+    },
+  ]);
+});
+
+test("tray profile review rejects stale revisions and never reuses unsubmitted credentials", async ({
+  page,
+}) => {
+  await networkFixture(page, false, true);
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await page.evaluate(() =>
+    window.__QUIT__.tray({
+      type: "connect",
+      profileId: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+      profileRevision: 2,
+    }),
+  );
+  await expect(page.getByRole("alert")).toContainText("profile changed");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const choose = () =>
+    page.evaluate(() =>
+      window.__QUIT__.tray({
+        type: "connect",
+        profileId: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+        profileRevision: 1,
+      }),
+    );
+  await choose();
+  const form = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(form).toBeVisible();
+  await expect(form.getByLabel("Password", { exact: true })).toHaveValue("");
+  await form
+    .getByLabel("Password", { exact: true })
+    .fill("unsubmitted-test-password");
+  await choose();
+  await expect(page.getByRole("alert")).toContainText("Finish or close");
+  await expect(form.getByLabel("Password", { exact: true })).toHaveValue(
+    "unsubmitted-test-password",
+  );
+  await form.getByRole("button", { name: "Cancel", exact: true }).click();
+  await choose();
+  await expect(form.getByLabel("Password", { exact: true })).toHaveValue("");
+  await expect(form.getByLabel("Provider code", { exact: true })).toHaveValue(
+    "",
+  );
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([]);
+});
+
+test("tray WireGuard actions connect once and refuse cleanup of a replacement session", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await page.evaluate(() => {
+    const action = {
+      type: "connect" as const,
+      profileId: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+      profileRevision: 1,
+    };
+    window.__QUIT__.tray(action);
+    window.__QUIT__.tray(action);
+  });
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog).toBeVisible();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([]);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(
+    page.getByText("Traffic protection is active", { exact: true }),
+  ).toBeVisible();
+  await page.evaluate(() =>
+    window.__QUIT__.tray({
+      type: "disconnect",
+      sessionId: "33333333-3333-4333-8333-333333333333",
+    }),
+  );
+  await expect(page.getByRole("alert")).toContainText("session changed");
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([
+    {
+      command: "connect_profile",
+      args: {
+        id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+        input: {
+          expectedRevision: 1,
+          allowBootstrapDns: false,
+          destinations: null,
+        },
+      },
+    },
+  ]);
+  await page.evaluate(() =>
+    window.__QUIT__.tray({
+      type: "disconnect",
+      sessionId: "22222222-2222-4222-8222-222222222222",
+    }),
+  );
+  await expect(
+    page.getByText("Traffic protection is off", { exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toHaveLength(2);
+});
+
+test("tray restore networking uses the controller session without a local profile", async ({
+  page,
+}) => {
+  await networkFixture(page, true);
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Restore networking", exact: true }),
+  ).toBeEnabled();
+  await page.evaluate(() =>
+    window.__QUIT__.tray({
+      type: "disconnect",
+      sessionId: "22222222-2222-4222-8222-222222222222",
+    }),
+  );
+  await expect(
+    page.getByText("Traffic protection is off", { exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([
+    {
+      command: "disconnect_session",
+      args: { sessionId: "22222222-2222-4222-8222-222222222222" },
+    },
+  ]);
+});
+
+test("quitting explains retained protection and requires explicit confirmation without disconnecting", async ({
+  page,
+}) => {
+  await networkFixture(page, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("button", { name: "Quit MasterVPN…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Quit MasterVPN?" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("Traffic may remain blocked");
+  await expect(
+    dialog.getByRole("button", { name: "Stay", exact: true }),
+  ).toBeFocused();
+  await page.evaluate(() => window.__QUIT__.request());
+  await expect(
+    page.getByRole("dialog", { name: "Quit MasterVPN?" }),
+  ).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => window.__QUIT__.cancelled))
+    .toBe(1);
+  await page.evaluate(() => {
+    window.__QUIT__.failConfirm = true;
+    window.__QUIT__.request();
+  });
+  await dialog
+    .getByRole("button", { name: "Quit desktop", exact: true })
+    .click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "profile operation is still running",
+  );
+  await page.evaluate(() => {
+    window.__QUIT__.failConfirm = false;
+  });
+  await dialog
+    .getByRole("button", { name: "Quit desktop", exact: true })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => window.__QUIT__.confirmed))
+    .toBe(1);
+  const calls = await page.evaluate(
+    () =>
+      Reflect.get(window, "__CONNECTION_CALLS__") as Array<{ command: string }>,
+  );
+  expect(calls.some(({ command }) => command === "disconnect_session")).toBe(
+    false,
+  );
+});
+
+test("Stay after a native close preserves the unsubmitted credential form", async ({
+  page,
+}) => {
+  await networkFixture(page, false, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const form = page.getByRole("dialog", { name: "Connect Office" });
+  await form
+    .getByLabel("Password", { exact: true })
+    .fill("unsubmitted-test-password");
+  await page.evaluate(() => window.__QUIT__.request());
+  const quit = page.getByRole("dialog", { name: "Quit MasterVPN?" });
+  await expect(
+    quit.getByRole("button", { name: "Quit desktop", exact: true }),
+  ).toBeEnabled();
+  await expect(quit).not.toContainText("unsubmitted-test-password");
+  await quit.getByRole("button", { name: "Stay", exact: true }).click();
+  await expect(form).toBeVisible();
+  await expect(form.getByLabel("Password", { exact: true })).toHaveValue(
+    "unsubmitted-test-password",
+  );
+  await form.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.evaluate(() => window.__QUIT__.request());
+  await expect(
+    quit.getByRole("button", { name: "Quit desktop", exact: true }),
+  ).toBeEnabled();
+  await quit.getByRole("button", { name: "Stay", exact: true }).click();
+});
+
+test("OpenVPN hostname approval resets on server changes and reopening", async ({
+  page,
+}) => {
+  await networkFixture(page, false, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await dialog.getByLabel("VPN server").selectOption("2");
+  const approval = dialog.getByLabel(
+    "Allow system DNS lookup for this connection",
+  );
+  const connect = dialog.getByRole("button", { name: "Connect", exact: true });
+  await expect(approval).not.toBeChecked();
+  await expect(connect).toBeDisabled();
+  await approval.check();
+  await dialog.getByLabel("VPN server").selectOption("1");
+  await expect(approval).not.toBeVisible();
+  await dialog.getByLabel("VPN server").selectOption("2");
+  await expect(approval).not.toBeChecked();
+  await approval.check();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await dialog.getByLabel("VPN server").selectOption("2");
+  await expect(approval).not.toBeChecked();
+  await dialog.getByLabel("Username", { exact: true }).fill("synthetic-user");
+  await dialog
+    .getByLabel("Password", { exact: true })
+    .fill("synthetic-password");
+  await dialog
+    .getByLabel("Provider code", { exact: true })
+    .fill("synthetic-code");
+  await approval.check();
+  await connect.click();
+  await expect(dialog).not.toBeVisible();
+  const calls = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __CONNECTION_CALLS__: Array<{
+            command: string;
+            args: { input?: { remote: number; allowBootstrapDns: boolean } };
+          }>;
+        }
+      ).__CONNECTION_CALLS__,
+  );
+  expect(calls).toHaveLength(1);
+  expect(calls[0].command).toBe("connect_openvpn_profile");
+  expect(calls[0].args.input).toMatchObject({
+    remote: 2,
+    allowBootstrapDns: true,
+  });
+});
+
+test("OpenVPN reviews routes, retains choices after rejection, and clears credentials and challenge responses", async ({
+  page,
+}) => {
+  await networkFixture(page, false, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await dialog.getByLabel("VPN server").selectOption("1");
+  await dialog.getByLabel("Traffic to protect").selectOption("split");
+  await dialog.getByLabel("Protected destinations").fill("invalid");
+  await dialog.getByLabel("Username", { exact: true }).fill("synthetic-user");
+  await dialog
+    .getByLabel("Password", { exact: true })
+    .fill("synthetic-password");
+  await dialog
+    .getByLabel("Provider code", { exact: true })
+    .fill("synthetic-code");
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Use valid protected CIDRs",
+  );
+  await expect(dialog.getByLabel("VPN server")).toHaveValue("1");
+  await expect(dialog.getByLabel("Protected destinations")).toHaveValue(
+    "invalid",
+  );
+  await expect(dialog.getByLabel("Password", { exact: true })).toHaveValue("");
+  await expect(dialog.getByLabel("Provider code", { exact: true })).toHaveValue(
+    "",
+  );
+  await dialog
+    .getByLabel("Protected destinations")
+    .fill("10.20.0.0/16,\n2001:db8:20::/48");
+  await dialog.getByLabel("Username", { exact: true }).fill("synthetic-user");
+  await dialog
+    .getByLabel("Password", { exact: true })
+    .fill("synthetic-password");
+  await dialog
+    .getByLabel("Provider code", { exact: true })
+    .fill("fresh-synthetic-code");
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Disconnect", exact: true }),
+  ).toBeEnabled();
+  const calls = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __CONNECTION_CALLS__: Array<{ command: string; args: unknown }>;
+        }
+      ).__CONNECTION_CALLS__,
+  );
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual({
+    command: "connect_openvpn_profile",
+    args: {
+      id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+      input: {
+        expectedRevision: 1,
+        remote: 1,
+        allowBootstrapDns: false,
+        destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
+        username: "synthetic-user",
+        password: "synthetic-password",
+        response: "fresh-synthetic-code",
+      },
+    },
+  });
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog.getByLabel("Password", { exact: true })).toHaveValue("");
+  await expect(dialog.getByLabel("Provider code", { exact: true })).toHaveValue(
+    "",
+  );
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+});
+
+test("connects by profile ID, polls verified state, and can disconnect after deleting the local profile", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Connect Office" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  await expect(
+    page.getByRole("button", { name: "Disconnect", exact: true }),
+  ).toBeEnabled();
+  await expect(
+    page.getByText("Traffic protection is active", { exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Manage connection", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(page.getByRole("dialog")).toContainText(
+    "The active VPN session will continue.",
+  );
+  await page
+    .getByRole("button", { name: "Delete connection", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "VPN session", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(
+    page.getByText("Traffic protection is off", { exact: true }),
+  ).toBeVisible();
+  const calls = await page.evaluate(
+    () =>
+      (window as unknown as { __CONNECTION_CALLS__: unknown })
+        .__CONNECTION_CALLS__,
+  );
+  expect(calls).toEqual([
+    {
+      command: "connect_profile",
+      args: {
+        id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+        input: {
+          expectedRevision: 1,
+          allowBootstrapDns: false,
+          destinations: null,
+        },
+      },
+    },
+    {
+      command: "disconnect_session",
+      args: { sessionId: "22222222-2222-4222-8222-222222222222" },
+    },
+  ]);
+});
+
+test("restores a controller-owned session without importing its missing profile", async ({
+  page,
+}) => {
+  await networkFixture(page, true);
+  await page.goto("/");
+  await expect(
+    page.getByText("Traffic protection needs attention", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("alert")).toContainText(
+    "Networking cleanup is incomplete.",
+  );
+  await page
+    .getByRole("button", { name: "Restore networking", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Add your first connection" }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Traffic protection is off", { exact: true }),
+  ).toBeVisible();
+});

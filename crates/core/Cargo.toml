@@ -1,0 +1,18 @@
+[package]
+name = "mastervpn-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+base64 = "0.22"
+ipnet = "2"
+thiserror = "2"
+ts-rs = { version = "11", features = ["serde-compat"] }
+uuid = { version = "1", features = ["v4"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
+

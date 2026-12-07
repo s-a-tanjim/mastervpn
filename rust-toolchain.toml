@@ -1,0 +1,4 @@
+[toolchain]
+# Freeze the release toolchain after M0 qualification on all target systems.
+channel = "stable"
+components = ["rustfmt", "clippy"]
