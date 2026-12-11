@@ -431,6 +431,7 @@ describe("domain rules", () => {
         message:
           "“https://video.test/watch?v=1” is read as video.test. Domain rules match hostnames, so the path is ignored.",
         blocking: false,
+        field: "networks",
       },
     ]);
     expect(compiled.domains).toEqual({

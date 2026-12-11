@@ -231,7 +231,9 @@ impl Platform for LinuxPlatform {
                 .map_err(failure)
                 .and_then(|stats| {
                     if stats.established() {
-                        Ok(Some(stats.sample()))
+                        let mut sample = stats.sample();
+                        sample.latency = self.device.backend.latency();
+                        Ok(Some(sample))
                     } else {
                         Err(FailureCode::PeerUnreachable)
                     }

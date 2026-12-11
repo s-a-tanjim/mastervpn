@@ -300,9 +300,15 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         self.cancellation(cancel);
         match self.progress().await {
             Ok(Progress::Authentication(event)) => event,
-            Ok(Progress::Observation(value)) if value.connected() => value
-                .statistics()
-                .map_or(Event::StatisticsUnavailable, Event::Observed),
+            Ok(Progress::Observation(value)) if value.connected() => {
+                let latency = self.host.backend.latency();
+                value
+                    .statistics()
+                    .map_or(Event::StatisticsUnavailable, |mut sample| {
+                        sample.latency = latency;
+                        Event::Observed(sample)
+                    })
+            }
             Ok(_) => self.failed_event(FailureCode::PeerUnreachable),
             Err(code) => self.failed_event(code),
         }

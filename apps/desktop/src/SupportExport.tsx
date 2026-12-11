@@ -90,9 +90,8 @@ export function SupportExport() {
         </CardTitle>
         <CardDescription className="grid gap-1">
           <p>
-            Preview app versions, capability checks, connection state, and
-            recent transitions. Profiles, addresses, names, credentials, and
-            traffic counters are excluded.
+            App versions, setup checks, and connection state. Profiles,
+            addresses, and credentials are excluded.
           </p>
           {!isDesktop() && <p>Open the desktop app to prepare a report.</p>}
         </CardDescription>
@@ -109,7 +108,7 @@ export function SupportExport() {
         </Button>
         {saved && (
           <p className="text-xs text-success-foreground" role="status">
-            Saved {saved} in Downloads. Nothing was uploaded.
+            Saved {saved} in Downloads.
           </p>
         )}
         {error && !preview && <FormError>{error}</FormError>}
@@ -122,9 +121,7 @@ export function SupportExport() {
           className="max-w-2xl"
         >
           <ModalDescription>
-            This is the exact JSON that will be saved. It reflects the
-            controller when this preview was created and may now be out of date.
-            Review it before sharing.
+            This is the exact JSON that will be saved to your Downloads folder.
           </ModalDescription>
           <pre
             className="network-value max-h-80 overflow-auto rounded-lg border bg-well p-4 text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
@@ -133,10 +130,6 @@ export function SupportExport() {
           >
             {preview.content}
           </pre>
-          <ModalDescription>
-            Export creates a new file in your Downloads folder. It does not
-            upload the report. This preview expires after 10 minutes.
-          </ModalDescription>
           {error && <FormError>{error}</FormError>}
           <ModalFooter>
             <Button variant="outline" onClick={close} disabled={busy}>

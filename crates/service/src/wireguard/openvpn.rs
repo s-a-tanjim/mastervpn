@@ -244,6 +244,7 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
     async fn failed(&mut self) -> Result<(), EngineError> {
         self.stop();
         self.backend.stop_forwarder();
+        self.backend.stop_latency();
         self.journal.verify_scope()?;
         self.backend
             .block_guard(
@@ -544,6 +545,7 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         self.backend
             .permit_guard(self.id, &self.policy, index)
             .await?;
+        self.backend.start_latency(&self.policy, index);
         self.backend.prime_domains();
         self.verify().await?;
         self.engine_failure()?;
@@ -569,6 +571,7 @@ async fn cleanup<B: TunBackend>(
 ) -> Result<(), EngineError> {
     journal.verify_scope()?;
     backend.stop_forwarder();
+    backend.stop_latency();
     let Some(record) = journal.record().cloned() else {
         return if tunnel.is_none() {
             Ok(())

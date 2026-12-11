@@ -408,6 +408,11 @@ button.routing-node-face:hover {
   line-height: 1.45;
 }
 
+.routing-issue[data-inline] {
+  padding: 0;
+  border-top: 0;
+}
+
 .routing-issue[data-blocking] {
   color: var(--danger);
 }

@@ -1,4 +1,5 @@
 mod diagnostics;
+mod direct;
 #[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
@@ -16,8 +17,8 @@ use mastervpn_core::{
         start_import_with,
     },
     model::{
-        CheckState, EditableSettings, ImportPreview, ImportStep, ProfileEditPreview, ProfileRecord,
-        ProfileSettings, RuntimeStatus,
+        CheckState, DirectNetwork, EditableSettings, ImportPreview, ImportStep, ProfileEditPreview,
+        ProfileRecord, ProfileSettings, RuntimeStatus,
     },
     readiness::{check, host_checks},
 };
@@ -328,6 +329,11 @@ async fn rename_profile(
 }
 
 #[tauri::command]
+fn direct_network() -> Option<DirectNetwork> {
+    direct::read()
+}
+
+#[tauri::command]
 async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
     let result = mastervpn_ipc::client::status().await;
     let mut status = controller_status(result);
@@ -497,6 +503,7 @@ pub fn run() {
             delete_profile,
             rename_profile,
             runtime_status,
+            direct_network,
             connect_profile,
             wireguard_connection_options,
             openvpn_connection_options,

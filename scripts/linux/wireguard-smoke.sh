@@ -807,6 +807,12 @@ for snapshot in measured:
         assert not stats['current'] and stats['downloadBytesPerSecond'] is None and stats['uploadBytesPerSecond'] is None
     if snapshot['phase'] == 'connected' and snapshot['retryCount'] >= 1:
         assert not stats['totalsComplete']
+    if snapshot['phase'] != 'connected':
+        assert 'latency' not in stats
+# The probe goes to the profile's DNS server through the tunnel; the fixture answers it.
+latencies = [snapshot['statistics']['latency']['roundTripMicros'] for snapshot in measured
+             if 'latency' in snapshot['statistics']]
+assert any(type(value) is int and 0 < value < 2_000_000 for value in latencies), 'No tunnel latency was measured.'
 assert snapshots[-1]['statistics'] is None
 PY_SESSION_CLEANUP
 check_removed_routes "$routing_table"

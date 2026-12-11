@@ -23,6 +23,7 @@ impl DeviceStats {
                 peer_count: self.peer_count,
                 latest_unix_seconds: self.latest_handshake,
             }),
+            latency: None,
         }
     }
 

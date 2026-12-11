@@ -68,6 +68,14 @@ pub struct HandshakeStatistics {
     pub latest_unix_seconds: Option<String>,
 }
 
+/// Round trip of a probe sent through the tunnel to the session's DNS server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LatencyStatistics {
+    /// Absent when the latest probe got no reply.
+    pub round_trip_micros: Option<u32>,
+}
+
 /// Counters and times are decimal strings so the desktop never rounds u64 values.
 /// These are observations, not a claim that a peer is currently reachable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -83,6 +91,10 @@ pub struct TrafficStatistics {
     pub totals_complete: bool,
     pub current: bool,
     pub handshake: Option<HandshakeStatistics>,
+    /// Present when the session has a tunnel DNS server and a probe finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latency: Option<LatencyStatistics>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

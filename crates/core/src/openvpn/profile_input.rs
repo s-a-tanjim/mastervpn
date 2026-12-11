@@ -317,10 +317,7 @@ pub(super) fn parse(
     } else {
         "This profile uses an inline client certificate and private key."
     };
-    let mut warnings = vec![
-        "Saving this profile does not verify its certificates or the VPN server.".into(),
-        auth.into(),
-    ];
+    let mut warnings = vec![auth.into()];
     if !legacy.is_empty() {
         warnings.push(format!(
             "Legacy encryption allowed for this profile: {}. It protects traffic less well than AES-GCM or ChaCha20-Poly1305. Use it only for servers that offer nothing newer.",

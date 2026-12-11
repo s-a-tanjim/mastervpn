@@ -98,6 +98,17 @@ export function formatDuration(value: string | null): string {
   return `${seconds / 3600n}h ${(seconds / 60n) % 60n}m`;
 }
 
+/** A probe's round trip; `null` is a probe that got no reply. */
+export function formatLatency(micros: number | null): string {
+  if (micros === null) return "No reply";
+  if (!Number.isFinite(micros) || micros < 0) return "—";
+  if (micros < 1000) return "<1 ms";
+  const millis = micros / 1000;
+  if (millis < 10) return `${millis.toFixed(1)} ms`;
+  if (millis < 1000) return `${Math.round(millis)} ms`;
+  return `${(millis / 1000).toFixed(1)} s`;
+}
+
 export function handshakeTime(value: string | null): string {
   const seconds = decimal(value);
   // JavaScript Date's documented range, without rounding a potentially large u64.

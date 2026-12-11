@@ -15,6 +15,7 @@ import type {
   WireGuardConnectionOptions,
   AuthenticationPrompt,
   AuthenticationResponse,
+  DirectNetwork,
 } from "./bindings/models";
 
 export const isDesktop = () => isTauri();
@@ -60,6 +61,9 @@ export const backend = {
           message:
             "This is a preview. Open the desktop app to import and securely store profiles.",
         }),
+  /** The ordinary connection, read from this computer; null when unknown. */
+  directNetwork: (): Promise<DirectNetwork | null> =>
+    isDesktop() ? invoke("direct_network") : Promise.resolve(null),
   profiles: (): Promise<ProfileRecord[]> =>
     isDesktop() ? invoke("list_profiles") : Promise.resolve([]),
   openVpnOptions: (

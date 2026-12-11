@@ -9,6 +9,7 @@ mod firewall;
 mod forwarder;
 mod journal;
 mod lab;
+mod latency;
 pub mod openvpn;
 mod process;
 mod routing;
@@ -211,6 +212,13 @@ trait Backend {
     fn stop_forwarder(&mut self) {}
     /// After the link's DNS points at the forwarder: refresh cached answers.
     fn prime_domains(&mut self) {}
+    /// Measures latency through the tunnel at `index` until stopped.
+    fn start_latency(&mut self, _policy: &GuardPolicy, _index: u32) {}
+    fn stop_latency(&mut self) {}
+    /// The latest probe result, once there is one.
+    fn latency(&self) -> Option<mastervpn_core::connection::LatencySample> {
+        None
+    }
     /// OpenVPN: the negotiated tunnel addresses decide what can be carried.
     fn tunnel_addresses(&mut self, _addresses: &[ipnet::IpNet]) {}
 }
@@ -476,6 +484,7 @@ impl<B: Backend> Device<B> {
                 self.backend
                     .permit_guard(self.id, guard, identity.index)
                     .await?;
+                self.backend.start_latency(guard, identity.index);
             }
             self.backend.prime_domains();
             Ok(())
@@ -513,6 +522,7 @@ impl<B: Backend> Device<B> {
         }
         // No more answers are placed once cleanup starts.
         self.backend.stop_forwarder();
+        self.backend.stop_latency();
         if !self.creation_attempted {
             return Ok(());
         }

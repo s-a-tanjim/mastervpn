@@ -123,8 +123,8 @@ export function ProfileEditor({
           ? "The active session keeps its current settings. Disconnect and reconnect to apply saved changes."
           : "Changes apply the next time this profile connects."}{" "}
         {settings.protocol === "WireGuard"
-          ? "Authentication keys stay in native storage. Import a new profile to change keys or add/remove peers."
-          : "Certificates and keys stay in native storage. Import a new profile to change authentication or TLS settings."}
+          ? "Import a new profile to change keys or add/remove peers."
+          : "Import a new profile to change authentication or TLS settings."}
       </ModalDescription>
       <form
         className="grid gap-4"

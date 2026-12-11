@@ -39,6 +39,7 @@ pub(super) struct LinuxBackend {
     domains: Option<Arc<DomainState>>,
     forwarder: Option<super::forwarder::Forwarder>,
     priming: Option<JoinHandle<()>>,
+    latency: Option<super::latency::Probe>,
 }
 
 impl Drop for LinuxBackend {
@@ -85,6 +86,7 @@ impl LinuxBackend {
             domains: None,
             forwarder: None,
             priming: None,
+            latency: None,
         })
     }
 
@@ -299,6 +301,17 @@ impl Backend for LinuxBackend {
         if let Some(task) = self.priming.take() {
             task.abort();
         }
+    }
+    fn start_latency(&mut self, policy: &GuardPolicy, index: u32) {
+        self.latency = policy
+            .dns()
+            .and_then(|dns| super::latency::Probe::start(index, dns.servers()));
+    }
+    fn stop_latency(&mut self) {
+        self.latency = None;
+    }
+    fn latency(&self) -> Option<mastervpn_core::connection::LatencySample> {
+        self.latency.as_ref().and_then(|probe| probe.latest())
     }
     fn tunnel_addresses(&mut self, addresses: &[ipnet::IpNet]) {
         if let Some(state) = &self.domains {

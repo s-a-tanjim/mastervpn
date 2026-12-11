@@ -297,6 +297,16 @@ pub enum CheckState {
     Blocked,
 }
 
+/// The computer's ordinary connection, outside any VPN session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectNetwork {
+    pub interface: String,
+    /// This computer's IPv4 address on that interface.
+    pub address: Option<String>,
+    pub gateway: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadinessCheck {

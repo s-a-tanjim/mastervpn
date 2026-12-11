@@ -152,7 +152,7 @@ fn normalizes_supported_input_without_claiming_negotiated_networks_or_crypto_val
     assert_eq!(profile.summary(), again.summary());
     let public = serde_json::to_string(profile.summary()).unwrap();
     assert!(!public.contains("MIIBZT") && !public.contains("BEGIN CERTIFICATE"));
-    assert!(public.contains("does not verify") && public.contains("username and password"));
+    assert!(public.contains("username and password"));
 }
 
 #[test]

@@ -152,9 +152,8 @@ export function QuitContents({
         {quitMessage(status)}
       </p>
       <ModalDescription>
-        Session-only profiles and unsaved changes will be removed from this app.
-        Saved profiles remain on this device. Reopen MasterVPN to manage a
-        session left with the controller.
+        Session-only profiles and unsaved changes will be removed. Reopen
+        MasterVPN to manage a session left with the controller.
       </ModalDescription>
       {blocked && (
         <FormWarning role="status">

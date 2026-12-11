@@ -15,7 +15,8 @@ import {
   Trash2,
   Waypoints,
 } from "lucide-react";
-import type { ProfileRecord } from "../bindings/models";
+import type { DirectNetwork, ProfileRecord } from "../bindings/models";
+import { backend } from "../bridge";
 import {
   FALLBACK,
   MAX_NAME,
@@ -782,6 +783,7 @@ function RoutingGraph({
                     <small>Your ordinary connection, outside the VPN</small>
                   </span>
                 </div>
+                <DirectFacts />
               </div>
             </div>
           </div>
@@ -793,6 +795,35 @@ function RoutingGraph({
         the longest matching name wins among names.
       </p>
     </div>
+  );
+}
+
+/** This computer's address and gateway on the ordinary connection. */
+function DirectFacts() {
+  const [network, setNetwork] = useState<DirectNetwork | null>(null);
+  useEffect(() => {
+    let current = true;
+    backend
+      .directNetwork()
+      .then((value) => {
+        if (current) setNetwork(value);
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, []);
+  if (!network?.address && !network?.gateway) return null;
+  return (
+    <dl className="routing-facts">
+      {network.address && (
+        <Fact
+          label="Address"
+          values={[`${network.address} (${network.interface})`]}
+        />
+      )}
+      {network.gateway && <Fact label="Gateway" values={[network.gateway]} />}
+    </dl>
   );
 }
 
@@ -811,13 +842,17 @@ function Fact({ label, values }: { label: string; values: string[] }) {
 function Issues({
   issues,
   onFix,
+  inline = false,
 }: {
   issues: RoutingIssue[];
   onFix?: (fix: RoutingFix) => void;
+  /** Under the field it is about, rather than at the foot of the card. */
+  inline?: boolean;
 }) {
   return issues.map((issue) => (
     <div
       className="routing-issue"
+      data-inline={inline ? "" : undefined}
       data-blocking={issue.blocking ? "" : undefined}
       key={issue.message}
     >
@@ -923,6 +958,12 @@ function RuleNode({
   const names = entries.flatMap((entry) =>
     entry.kind === "name" ? [entry.value] : [],
   );
+  // While the field is visible its problems sit under it; a closed card
+  // still shows them at its foot.
+  const fieldIssues = open
+    ? issues.filter((issue) => issue.field === "networks")
+    : [];
+  const cardIssues = issues.filter((issue) => !fieldIssues.includes(issue));
   return (
     <li
       className="routing-node routing-rule"
@@ -964,20 +1005,39 @@ function RuleNode({
           </FormField>
           <FormField
             label="Networks and names"
-            description="CIDRs such as 10.20.0.0/16, hostnames such as example.com, or *.example.com for subdomains only. Separate them with commas or lines."
+            description={
+              fieldIssues.length > 0
+                ? undefined
+                : "CIDRs such as 10.20.0.0/16, hostnames such as example.com, or *.example.com for subdomains only. Separate them with commas or lines."
+            }
           >
             {(id) => (
-              <Textarea
-                id={id}
-                className="font-mono text-[13px]"
-                autoFocus={rule.networks === ""}
-                value={rule.networks}
-                rows={3}
-                maxLength={MAX_NETWORKS_TEXT}
-                spellCheck={false}
-                placeholder="10.20.0.0/16, example.com"
-                onChange={(event) => onUpdate({ networks: event.target.value })}
-              />
+              <>
+                <Textarea
+                  id={id}
+                  className="font-mono text-[13px]"
+                  autoFocus={rule.networks === ""}
+                  value={rule.networks}
+                  rows={3}
+                  maxLength={MAX_NETWORKS_TEXT}
+                  spellCheck={false}
+                  placeholder="10.20.0.0/16, example.com"
+                  aria-invalid={
+                    fieldIssues.some((issue) => issue.blocking) || undefined
+                  }
+                  aria-describedby={
+                    fieldIssues.length > 0 ? `${id}-issues` : undefined
+                  }
+                  onChange={(event) =>
+                    onUpdate({ networks: event.target.value })
+                  }
+                />
+                {fieldIssues.length > 0 && (
+                  <div id={`${id}-issues`} className="grid gap-1.5">
+                    <Issues issues={fieldIssues} inline />
+                  </div>
+                )}
+              </>
             )}
           </FormField>
           {(networks.length > 0 || names.length > 0) && (
@@ -1003,7 +1063,7 @@ function RuleNode({
           </Button>
         </div>
       )}
-      <Issues issues={issues} />
+      <Issues issues={cardIssues} />
       <span
         className="routing-port routing-port-out"
         data-port={`out:${rule.id}`}

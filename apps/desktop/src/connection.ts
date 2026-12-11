@@ -36,18 +36,16 @@ const sessionControls: Record<ConnectionPhase, string> = {
   failed: "Restore networking",
 };
 
+/** Guidance for phases where the user has something to wait for or do. */
 const sessionDescriptions: Record<ConnectionPhase, string> = {
   disconnected: "Restore networking to remove the saved session.",
   preparing: "Preparing the tunnel and its traffic protection.",
   authenticating: "Establishing the tunnel and checking its network policy.",
   awaitingAuthentication:
     "Answer the VPN server's challenge to continue, or cancel the connection.",
-  connected:
-    "The controller manages this VPN session independently of the desktop.",
-  reconnecting:
-    "The controller is retrying the connection. Check traffic protection below.",
-  disconnecting:
-    "Cleaning up the session's network settings. Check traffic protection below.",
+  connected: "",
+  reconnecting: "The controller is retrying the connection.",
+  disconnecting: "Cleaning up the session's network settings.",
   failed: "Restore networking to finish cleanup and clear the saved session.",
 };
 
@@ -126,23 +124,14 @@ function cleanFailedAttempt(snapshot?: ConnectionSnapshot | null): boolean {
   );
 }
 
-export function connectionDescription(
-  status: RuntimeStatus | null,
-  hasProfile: boolean,
-  protocol: Protocol = "WireGuard",
-): string {
+/** Empty while idle or connected: the status line already says it. */
+export function connectionDescription(status: RuntimeStatus | null): string {
   if (cleanFailedAttempt(status?.connection)) {
     return "The controller confirmed that no tunnel or traffic guard remains. Clear this attempt before trying again.";
   }
-  if (status?.connection?.session)
-    return sessionDescriptions[status.connection.phase];
-  if (!hasProfile) return "Import a VPN profile to get your workspace ready.";
-  return status?.controllerAvailable &&
-    status.supportedProtocols.includes(protocol)
-    ? protocol === "OpenVPN"
-      ? "Choose a server, protected destinations, and any required credentials before connecting."
-      : "Connect using this profile. The controller verifies network policy before reporting Connected."
-    : "Your profile is saved. Connection controls are unavailable.";
+  return status?.connection?.session
+    ? sessionDescriptions[status.connection.phase]
+    : "";
 }
 
 export function connectionControl(
@@ -159,7 +148,7 @@ export function connectionControl(
       ? sessionControls[snapshot.phase]
       : "Connect";
   const reason = !snapshot
-    ? "Refresh controller status before connecting or restoring networking."
+    ? "Controller status is unavailable."
     : !status?.controllerAvailable
       ? "Connection controls are unavailable in this build or controller."
       : !active && hasProfile && !status.supportedProtocols.includes(protocol)

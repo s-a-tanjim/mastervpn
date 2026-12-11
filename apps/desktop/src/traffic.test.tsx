@@ -6,6 +6,7 @@ import {
   chartPaths,
   formatBytes,
   formatDuration,
+  formatLatency,
   formatRate,
   handshakeTime,
 } from "./traffic";
@@ -55,6 +56,13 @@ describe("measured traffic presentation", () => {
     expect(formatDuration("3723000")).toBe("1h 2m");
     expect(formatDuration("0")).toBe("0s");
     expect(formatDuration(null)).toBe("—");
+    expect(formatLatency(null)).toBe("No reply");
+    expect(formatLatency(0)).toBe("<1 ms");
+    expect(formatLatency(999)).toBe("<1 ms");
+    expect(formatLatency(4240)).toBe("4.2 ms");
+    expect(formatLatency(42_600)).toBe("43 ms");
+    expect(formatLatency(1_250_000)).toBe("1.3 s");
+    expect(formatLatency(-1)).toBe("—");
     expect(handshakeTime("1700000000")).toBe("2023-11-14T22:13:20.000Z");
     expect(handshakeTime("18446744073709551615")).toBe("Unavailable");
   });
@@ -128,20 +136,32 @@ describe("measured traffic presentation", () => {
     expect(chartPaths({ points: [], now: 0 }).peak).toBe(0n);
   });
 
-  it("renders actual zero, historical totals, and missing measurements without claiming live reachability", () => {
+  it("renders actual zero and historical totals, and nothing when unmeasured", () => {
     const history = { points: [], now: 0 };
     const unknown = renderToStaticMarkup(
       <Traffic statistics={null} history={history} />,
     );
-    expect(unknown).toContain("Not measured");
-    expect(unknown).not.toContain("0 B/s");
+    expect(unknown).toBe("");
     const live = renderToStaticMarkup(
       <Traffic statistics={statistics} history={history} />,
     );
     expect(live).toContain("1.0 KiB/s");
     expect(live).toContain("0 B/s");
     expect(live).toContain("8.0 PiB received");
-    expect(live).toContain("does not establish current reachability");
+    expect(live).toContain("Last handshake");
+    expect(live).toContain("1 of 1 peer");
+    expect(live).not.toContain("Measurements are paused");
+    // Latency appears only for sessions the controller can probe.
+    expect(live).not.toContain("Latency");
+    const probed = (roundTripMicros: number | null) =>
+      renderToStaticMarkup(
+        <Traffic
+          statistics={{ ...statistics, latency: { roundTripMicros } }}
+          history={history}
+        />,
+      );
+    expect(probed(18_400)).toContain("18 ms");
+    expect(probed(null)).toContain("No reply");
     const paused = renderToStaticMarkup(
       <Traffic
         statistics={{ ...statistics, current: false, totalsComplete: false }}

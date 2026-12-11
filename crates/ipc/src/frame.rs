@@ -133,7 +133,8 @@ mod tests {
     async fn statistics_preserve_u64_precision_within_the_status_frame_limit() {
         use mastervpn_core::connection::model::{
             ConnectionHistory, ConnectionPhase, ConnectionSnapshot, ConnectionTransition,
-            FailureCode, HandshakeStatistics, ProtectionState, TrafficStatistics,
+            FailureCode, HandshakeStatistics, LatencyStatistics, ProtectionState,
+            TrafficStatistics,
         };
         let statistics = TrafficStatistics {
             sequence: u64::MAX.to_string(),
@@ -149,6 +150,9 @@ mod tests {
                 handshaken_peers: 64,
                 peer_count: 64,
                 latest_unix_seconds: Some(u64::MAX.to_string()),
+            }),
+            latency: Some(LatencyStatistics {
+                round_trip_micros: Some(u32::MAX),
             }),
         };
         let history = ConnectionHistory {

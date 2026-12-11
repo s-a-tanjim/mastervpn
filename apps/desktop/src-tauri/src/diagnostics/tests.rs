@@ -74,6 +74,7 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
         current: true,
         totals_complete: true,
         handshake: None,
+        latency: None,
     });
     let event = ConnectionTransition {
         sequence: "1".into(),

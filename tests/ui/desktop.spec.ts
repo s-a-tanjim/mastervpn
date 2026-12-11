@@ -359,17 +359,8 @@ test("first-run guidance exposes setup checks and opens the existing import flow
   await page.goto("/");
   const guide = page.getByRole("region", { name: "Getting started" });
   await expect(guide).toBeVisible();
-  await expect(guide).toContainText("no MasterVPN account is required");
-  await expect(guide).toContainText("An earlier session may still be active");
-  await guide
-    .getByText("Installation and permission checks", { exact: true })
-    .click();
-  await expect(
-    guide.getByText("WireGuard tools", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    guide.getByText("Detected prerequisites do not confirm", { exact: false }),
-  ).toBeVisible();
+  await expect(guide).toContainText("WireGuard .conf or OpenVPN .ovpn");
+  await expect(guide).toContainText("The VPN controller is not running.");
   await guide.getByRole("button", { name: "View setup checks" }).click();
   await expect(
     page.getByRole("heading", { name: "App readiness" }),
@@ -471,9 +462,7 @@ test("browser preview is honest, responsive, and supports theme preference", asy
   await expect(
     page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
-  await expect(
-    page.getByText("Traffic protection is unverified"),
-  ).toBeVisible();
+  await expect(page.getByText("This is a browser preview.")).toBeVisible();
   await page.screenshot({ path: "test-results/overview.png", fullPage: true });
   await page
     .getByRole("button", { name: "Import profile", exact: true })
@@ -515,7 +504,6 @@ test("support export requires a preview, sends only its token, and can be cancel
   await expect(dialog.getByLabel("Support report JSON")).toContainText(
     '"controllerAccess": "notRunning"',
   );
-  await expect(dialog).toContainText("It does not upload the report");
   await page.keyboard.press("Escape");
   await expect(dialog).not.toBeVisible();
   await expect

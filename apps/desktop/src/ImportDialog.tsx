@@ -5,7 +5,6 @@ import {
   KeyRound,
   ArrowLeft,
   ShieldAlert,
-  ShieldCheck,
 } from "lucide-react";
 import { backend, errorMessage, isDesktop } from "./bridge";
 import type {
@@ -314,9 +313,6 @@ export function ImportDialog({
               <strong className="text-sm font-semibold">
                 {preview.summary.protocol} configuration
               </strong>
-              <span className="text-xs text-muted-foreground">
-                Checked locally. Private keys are hidden.
-              </span>
             </div>
             <Badge variant="outline">
               <span
@@ -370,7 +366,7 @@ export function ImportDialog({
             title="Keep this profile in my system keychain"
             description={
               remember
-                ? "Keys stay in your operating system’s credential store."
+                ? undefined
                 : "Session only. The profile is removed when you quit the app."
             }
           />
@@ -392,10 +388,6 @@ export function ImportDialog({
         </form>
       ) : (
         <>
-          <ModalDescription>
-            Bring a configuration from your VPN provider or network
-            administrator.
-          </ModalDescription>
           <input
             ref={input}
             className="sr-only"
@@ -444,26 +436,16 @@ export function ImportDialog({
           </div>
           {!isDesktop() && (
             <p className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground">
-              File import is available in the desktop app. This browser preview
-              does not store VPN credentials.
+              File import is available in the desktop app.
             </p>
           )}
           {error && <FormError>{error}</FormError>}
-          <p className="flex items-center gap-2 text-xs text-muted-foreground">
-            <ShieldCheck className="size-4 text-success" />
-            Your configuration stays on this device.
-          </p>
-          <div className="grid gap-0.5 rounded-lg border bg-muted/50 px-3.5 py-3">
-            <strong className="text-sm font-medium">
-              Have an OpenVPN profile?
-            </strong>
+          {!openVpnAvailable && (
             <p className="text-xs leading-relaxed text-muted-foreground">
-              Select the .ovpn file together with its certificate and key files.
-              {openVpnAvailable
-                ? ""
-                : " This controller cannot start OpenVPN connections; you can still save the profile."}
+              This controller cannot start OpenVPN connections; you can still
+              save an OpenVPN profile.
             </p>
-          </div>
+          )}
         </>
       )}
     </Modal>

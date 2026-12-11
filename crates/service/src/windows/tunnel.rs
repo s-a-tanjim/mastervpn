@@ -387,6 +387,7 @@ impl WindowsTunnel {
                 peer_count: config.wireguard.peers().len() as u32,
                 latest_unix_seconds: peers.iter().filter_map(|p| p.last_handshake).max(),
             }),
+            latency: None,
         })
     }
 

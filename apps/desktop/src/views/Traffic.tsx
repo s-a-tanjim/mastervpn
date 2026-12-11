@@ -1,83 +1,28 @@
+import type { ReactNode } from "react";
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import type { TrafficStatistics } from "../bindings/models";
 import {
   formatBytes,
   formatDuration,
+  formatLatency,
   formatRate,
   handshakeTime,
   HISTORY_MILLIS,
   type TrafficHistory,
 } from "../traffic";
-import { StatCard } from "@/components/app/stat-card";
-import { Badge } from "@/components/ui/badge";
 import {
   Card,
-  CardAction,
   CardContent,
-  CardDescription,
   CardFooter,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import {
   ChartContainer,
-  ChartLegend,
-  ChartLegendContent,
   ChartTooltip,
   ChartTooltipContent,
   type ChartConfig,
 } from "@/components/ui/chart";
-
-/** Stat cards and chart together; Overview places them separately. */
-export function Traffic({
-  statistics,
-  history,
-}: {
-  statistics: TrafficStatistics | null;
-  history: TrafficHistory;
-}) {
-  return (
-    <>
-      <TrafficCards statistics={statistics} />
-      <TrafficChart statistics={statistics} history={history} />
-    </>
-  );
-}
-
-export function TrafficCards({
-  statistics,
-}: {
-  statistics: TrafficStatistics | null;
-}) {
-  const current = statistics?.current;
-  return (
-    <>
-      <StatCard
-        label="Download"
-        value={formatRate(current ? statistics.downloadBytesPerSecond : null)}
-        badge={
-          statistics && `${formatBytes(statistics.receivedBytes)} received`
-        }
-        footer={
-          statistics ? (
-            <span>
-              Upload{" "}
-              {formatRate(current ? statistics.uploadBytesPerSecond : null)},{" "}
-              {formatBytes(statistics.sentBytes)} sent
-            </span>
-          ) : (
-            "Not measured"
-          )
-        }
-      />
-      <StatCard
-        label="Connected time"
-        value={formatDuration(statistics?.connectedMillis ?? null)}
-        footer={statistics ? "Excludes reconnection time" : "Not measured"}
-      />
-    </>
-  );
-}
 
 const chartConfig = {
   download: { label: "Download", color: "var(--chart-2)" },
@@ -143,7 +88,8 @@ function sampleLabel(payload: unknown) {
   return ago < 1 ? "Now" : `${Math.round(ago)} s ago`;
 }
 
-export function TrafficChart({
+/** One card for a session's measurements; absent when nothing is measured. */
+export function Traffic({
   statistics,
   history,
 }: {
@@ -152,6 +98,7 @@ export function TrafficChart({
 }) {
   if (!statistics) return null;
   const current = statistics.current;
+  const handshake = statistics.handshake;
   const hasRates = history.points.some(
     (point) => point.download !== null || point.upload !== null,
   );
@@ -159,16 +106,44 @@ export function TrafficChart({
     <Card aria-label="Traffic history" role="region">
       <CardHeader>
         <CardTitle>
-          <h2>Transfer activity</h2>
+          <h2>Traffic</h2>
         </CardTitle>
-        <CardDescription>
-          Download and upload rates for this session
-        </CardDescription>
-        <CardAction>
-          <Badge variant="outline">Last 5 minutes</Badge>
-        </CardAction>
       </CardHeader>
-      <CardContent>
+      <CardContent className="grid gap-5">
+        <dl className="grid grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))] gap-x-8 gap-y-4">
+          <Metric
+            label="Connected for"
+            value={formatDuration(statistics.connectedMillis)}
+          />
+          <Metric
+            label="Download"
+            swatch="var(--chart-2)"
+            value={formatRate(
+              current ? statistics.downloadBytesPerSecond : null,
+            )}
+            detail={`${formatBytes(statistics.receivedBytes)} received`}
+          />
+          <Metric
+            label="Upload"
+            swatch="var(--chart-1)"
+            value={formatRate(current ? statistics.uploadBytesPerSecond : null)}
+            detail={`${formatBytes(statistics.sentBytes)} sent`}
+          />
+          {statistics.latency && (
+            <Metric
+              label="Latency"
+              value={formatLatency(statistics.latency.roundTripMicros)}
+              detail="to tunnel DNS"
+            />
+          )}
+          {handshake && (
+            <Metric
+              label="Last handshake"
+              value={<HandshakeTime seconds={handshake.latestUnixSeconds} />}
+              detail={`${handshake.handshakenPeers} of ${handshake.peerCount} ${handshake.peerCount === 1 ? "peer" : "peers"}`}
+            />
+          )}
+        </dl>
         {hasRates ? (
           <ChartContainer
             config={chartConfig}
@@ -245,54 +220,75 @@ export function TrafficChart({
                   isAnimationActive={false}
                 />
               ))}
-              <ChartLegend
-                verticalAlign="top"
-                align="left"
-                content={
-                  <ChartLegendContent className="justify-start pt-0 pb-4" />
-                }
-              />
             </AreaChart>
           </ChartContainer>
         ) : (
-          <p className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
+          <p className="rounded-lg border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
             {current
               ? "Collecting samples for the chart…"
               : "No recent rate samples."}
           </p>
         )}
       </CardContent>
-      <CardFooter className="flex-col items-start gap-1 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-        <p>
-          {current
-            ? "Measured by the VPN engine. Chart history is kept only in this window."
-            : "Measurements are paused or unavailable. Totals show the last observation."}
-        </p>
-        {!statistics.totalsComplete && (
-          <p>
-            Observed totals may omit traffic during an interruption or counter
-            reset.
-          </p>
-        )}
-        {statistics.handshake && (
-          <p>
-            Peers with a recorded handshake:{" "}
-            {statistics.handshake.handshakenPeers} of{" "}
-            {statistics.handshake.peerCount}.
-            {statistics.handshake.latestUnixSeconds && (
-              <>
-                {" "}
-                Latest:{" "}
-                <time>
-                  {handshakeTime(statistics.handshake.latestUnixSeconds)}
-                </time>
-                .
-              </>
-            )}{" "}
-            A past handshake does not establish current reachability.
-          </p>
-        )}
-      </CardFooter>
+      {(!current || !statistics.totalsComplete) && (
+        <CardFooter className="flex-col items-start gap-1 text-xs leading-relaxed text-muted-foreground">
+          {!current && (
+            <p>
+              Measurements are paused or unavailable. Totals show the last
+              observation.
+            </p>
+          )}
+          {!statistics.totalsComplete && (
+            <p>
+              Totals may omit traffic during an interruption or counter reset.
+            </p>
+          )}
+        </CardFooter>
+      )}
     </Card>
+  );
+}
+
+function Metric({
+  label,
+  value,
+  detail,
+  swatch,
+}: {
+  label: string;
+  value: ReactNode;
+  detail?: string;
+  swatch?: string;
+}) {
+  return (
+    <div className="grid content-start gap-1">
+      <dt className="flex items-center gap-1.5 text-sm text-muted-foreground">
+        {swatch && (
+          <span
+            aria-hidden="true"
+            className="size-2 rounded-[2px]"
+            style={{ background: swatch }}
+          />
+        )}
+        {label}
+      </dt>
+      <dd className="text-xl leading-tight font-semibold tabular-nums">
+        {value}
+      </dd>
+      {detail && (
+        <dd className="text-xs text-muted-foreground tabular-nums">{detail}</dd>
+      )}
+    </div>
+  );
+}
+
+function HandshakeTime({ seconds }: { seconds: string | null }) {
+  const iso = seconds === null ? "Unavailable" : handshakeTime(seconds);
+  if (iso === "Unavailable") return "None yet";
+  const date = new Date(iso);
+  return (
+    <time dateTime={iso} title={date.toLocaleString()}>
+      {date.toLocaleTimeString()}
+    </time>
   );
 }

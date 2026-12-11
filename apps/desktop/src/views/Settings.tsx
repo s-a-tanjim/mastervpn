@@ -1,6 +1,7 @@
 import { LogOut, Monitor, Moon, Sun } from "lucide-react";
 import { useId } from "react";
 import { isDesktop } from "../bridge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -38,18 +39,10 @@ export function Settings({
           <CardTitle>
             <h2>Appearance</h2>
           </CardTitle>
-          <CardDescription>
-            Choose a theme, or follow your system preference.
-          </CardDescription>
         </CardHeader>
         <CardContent>
           <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="grid min-w-0 gap-1">
-              <p className="text-sm font-medium">Theme</p>
-              <p className="text-sm text-muted-foreground">
-                System follows your desktop's light or dark setting.
-              </p>
-            </div>
+            <p className="text-sm font-medium">Theme</p>
             <div
               role="group"
               aria-label="Theme"
@@ -83,9 +76,7 @@ export function Settings({
             <h2>Connection preferences</h2>
           </CardTitle>
           <CardDescription>
-            Auto-connect and kill switch controls will become available with
-            verified VPN-engine support. Split tunneling is set per profile on
-            the Routing page.
+            Split tunneling is set per profile on the Routing page.
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4">
@@ -95,28 +86,12 @@ export function Settings({
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            <h2>Credentials belong on your device</h2>
-          </CardTitle>
-          <CardDescription>
-            Choose system-keychain or session-only storage when you import a
-            profile. Session-only profiles are removed when you quit MasterVPN.
-          </CardDescription>
-        </CardHeader>
-      </Card>
-
       {isDesktop() && onQuit && (
         <Card>
           <CardHeader>
             <CardTitle>
-              <h2>Quit the desktop</h2>
+              <h2>Quit</h2>
             </CardTitle>
-            <CardDescription>
-              The controller manages VPN sessions independently. Review the
-              connection state before closing MasterVPN.
-            </CardDescription>
             <CardAction>
               <Button variant="outline" size="sm" onClick={onQuit}>
                 <LogOut />
@@ -135,14 +110,10 @@ function SwitchRow({ title }: { title: string }) {
   const id = useId();
   return (
     <div className="flex items-center justify-between gap-4">
-      <div className="grid min-w-0 gap-1">
-        <Label htmlFor={id} className="text-muted-foreground">
-          {title}
-        </Label>
-        <p className="text-sm text-muted-foreground">
-          Coming in a later build.
-        </p>
-      </div>
+      <Label htmlFor={id} className="text-muted-foreground">
+        {title}
+        <Badge variant="secondary">Soon</Badge>
+      </Label>
       <Switch id={id} checked={false} disabled />
     </div>
   );

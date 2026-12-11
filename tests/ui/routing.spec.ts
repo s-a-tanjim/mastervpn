@@ -78,6 +78,12 @@ async function routingFixture(page: Page) {
               return false;
             case "runtime_status":
               return status();
+            case "direct_network":
+              return {
+                interface: "eth0",
+                address: "192.168.7.20",
+                gateway: "192.168.7.1",
+              };
             case "list_profiles":
               return [structuredClone(record)];
             case "wireguard_connection_options":
@@ -160,6 +166,9 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
     map.getByText("This is the profile's own routing."),
   ).toBeVisible();
   await expect(map.locator(".routing-wire")).toHaveCount(1);
+  await expect(map.locator('.routing-exit[data-exit="direct"]')).toContainText(
+    "192.168.7.20 (eth0)",
+  );
   const save = map.getByRole("button", { name: "Save routing" });
   await expect(save).toBeDisabled();
 
@@ -250,7 +259,14 @@ test("a dot dropped away from an exit unplugs, and the keyboard choice rewires i
   await expect(fallback.locator(".routing-via")).toHaveText("Tunnel");
 
   await map.getByLabel("Networks and names").fill("www.*.example.com");
-  await expect(rule).toContainText("A wildcard must be a whole first label");
+  // The problem is reported under the field it is about.
+  await expect(rule.locator(".routing-editor")).toContainText(
+    "A wildcard must be a whole first label",
+  );
+  await expect(map.getByLabel("Networks and names")).toHaveAttribute(
+    "aria-invalid",
+    "true",
+  );
   await expect(
     map.getByRole("button", { name: "Save routing" }),
   ).toBeDisabled();

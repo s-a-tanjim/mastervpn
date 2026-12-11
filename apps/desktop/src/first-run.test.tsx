@@ -64,37 +64,48 @@ function overview(
 beforeEach(() => native.isTauri.mockReturnValue(true));
 
 describe("first-run guidance", () => {
-  it("explains the import sequence and storage choices without claiming connectivity", () => {
-    const html = guide(status());
+  it("asks for a configuration file and nothing else when setup is healthy", () => {
+    const value = status();
+    value.controllerAvailable = true;
+    value.checks = [
+      {
+        id: "controller",
+        label: "VPN controller",
+        state: "detected",
+        detail: "Running.",
+      },
+      {
+        id: "tool",
+        label: "Required tool",
+        state: "missing",
+        detail: "Listed on Diagnostics only.",
+      },
+    ];
+    const html = guide(value);
     expect(html).toContain("WireGuard .conf or OpenVPN .ovpn");
-    expect(html).toContain("no MasterVPN account is required");
-    expect(html).toContain("system keychain");
-    expect(html).toContain("session-only storage");
-    expect(html).toContain("Importing does not connect or change your network");
-    expect(html).toContain("connection controls are unavailable");
-    expect(html).toContain("Traffic protection is off");
-    expect(html).toContain("Installation and permission checks");
-    expect(html).toContain("System access has not been verified");
+    expect(html).not.toContain("VPN controller");
+    expect(html).not.toContain("View setup checks");
+    expect(html).not.toContain("Listed on Diagnostics only");
+    // An idle controller needs no status readout beside the import prompt.
+    expect(html).not.toContain("Disconnected");
     expect(html).not.toContain('disabled=""');
-    expect(guide(status(), true)).toMatch(
+    expect(guide(value, true)).toMatch(
       /<button[^>]*disabled=""[^>]*>.*?Add a connection<\/button>/s,
     );
   });
 
-  it("keeps browser import disabled and labels native checks unavailable", () => {
+  it("keeps browser import disabled without listing native checks", () => {
     native.isTauri.mockReturnValue(false);
     const html = guide(null);
     expect(html).toContain("browser preview");
-    expect(html).toContain("Installation and permissions cannot be checked");
-    expect(html).toContain("Traffic protection is unverified");
-    expect(html).toContain("Status unavailable");
     expect(html).toMatch(
       /<button[^>]*disabled=""[^>]*>.*?Add a connection<\/button>/s,
     );
-    expect(html).not.toContain("<summary>");
+    expect(html).not.toContain("VPN controller");
+    expect(html).not.toContain("View setup checks");
   });
 
-  it("shows denied, missing and unverified checks as text and escapes their detail", () => {
+  it("shows a controller problem as text, escapes its detail, and links to the checks", () => {
     const value = status();
     value.controllerReachable = false;
     value.connection = null;
@@ -103,19 +114,7 @@ describe("first-run guidance", () => {
         id: "controller",
         label: "VPN controller",
         state: "denied",
-        detail: "Ask an administrator to authorize this user.",
-      },
-      {
-        id: "tool",
-        label: "Required tool",
-        state: "missing",
-        detail: "Missing <script>alert(1)</script>",
-      },
-      {
-        id: "permissions",
-        label: "Networking permissions",
-        state: "unverified",
-        detail: "Not exercised.",
+        detail: "Ask an administrator <script>alert(1)</script>",
       },
       {
         id: "desktop-tray",
@@ -125,19 +124,17 @@ describe("first-run guidance", () => {
       },
     ];
     const html = guide(value);
-    expect(html).toContain("An earlier session may still be active");
     expect(html).toContain("Access denied");
-    expect(html).toContain("Missing");
-    expect(html).toContain("Unverified");
     expect(html).toContain("Ask an administrator");
     expect(html).toContain("&lt;script&gt;");
     expect(html).not.toContain("<script>");
     expect(html).not.toContain("Not a networking check");
-    value.controllerReachable = true;
-    value.controllerAvailable = true;
-    expect(guide(value)).toContain("Connection controls are available");
-    expect(guide(value)).not.toContain("Experimental");
-    expect(guide(value)).toContain("do not confirm networking permissions");
+    expect(html).toContain("View setup checks");
+    value.checks[0].state = "missing";
+    expect(guide(value)).toContain("Missing");
+    // No controller report at all is unverified, never assumed healthy.
+    expect(guide(null)).toContain("Unverified");
+    expect(guide(null)).toContain("Controller access has not been verified");
   });
 
   it("keeps blocked maintenance visible without claiming a disconnected session", () => {
@@ -145,6 +142,12 @@ describe("first-run guidance", () => {
     value.controllerReachable = false;
     value.connection = null;
     value.checks = [
+      {
+        id: "controller",
+        label: "VPN controller",
+        state: "detected",
+        detail: "Running.",
+      },
       {
         id: "controller-startup",
         label: "Controller startup",
@@ -156,18 +159,13 @@ describe("first-run guidance", () => {
     const html = guide(value);
     expect(html).toContain(">Blocked</span>");
     expect(html).toContain("ask an administrator to repair");
-    expect(html.indexOf("Controller startup")).toBeLessThan(
-      html.indexOf("<details"),
-    );
     expect(html.split("Controller startup")).toHaveLength(2);
-    expect(html).toContain("An earlier session may still be active");
+    expect(html).toContain("View setup checks");
     expect(html).not.toContain(">Disconnected<");
     expect(html).not.toContain("Traffic protection is off");
-    value.checks[0].state = "detected";
+    value.checks[1].state = "detected";
     const cleared = guide(value);
-    expect(cleared.indexOf("Controller startup")).toBeGreaterThan(
-      cleared.indexOf("<details"),
-    );
+    expect(cleared).not.toContain("Controller startup");
     expect(cleared).not.toContain(">Blocked</span>");
   });
 

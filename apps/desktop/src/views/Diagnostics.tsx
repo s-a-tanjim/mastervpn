@@ -1,4 +1,4 @@
-import { RefreshCw, LockKeyhole } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
 import { connectionLabel, failureLabel, protectionLabel } from "../connection";
@@ -11,7 +11,6 @@ import {
   CardAction,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -79,13 +78,6 @@ export function Diagnostics({
             }
           />
         </CardContent>
-        <CardFooter className="gap-2.5 border-t pt-4 text-xs text-muted-foreground [.border-t]:pt-4">
-          <LockKeyhole className="size-4 shrink-0" />
-          <p>
-            Diagnostics stay on this device. MasterVPN does not send your
-            configuration or connection history to a server.
-          </p>
-        </CardFooter>
       </Card>
 
       <div className="grid gap-4">
@@ -95,8 +87,7 @@ export function Diagnostics({
               <h3>Controller timeline</h3>
             </CardTitle>
             <CardDescription>
-              Up to 32 state changes since this controller started. Times are
-              relative to its start; history clears on restart.
+              Times are relative to controller start.
             </CardDescription>
           </CardHeader>
           <CardContent className="grid gap-3">

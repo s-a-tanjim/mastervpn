@@ -469,15 +469,16 @@ export function App() {
 
         <main className="@container/main flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 lg:p-6">
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Info className="size-3.5 shrink-0" />
-              <p>
-                {status?.message ??
-                  (profileLoadState === "loading" || statusLoading
+            {!status && (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Info className="size-3.5 shrink-0" />
+                <p>
+                  {profileLoadState === "loading" || statusLoading
                     ? "Checking app status…"
-                    : "App status is unavailable. Open Diagnostics to retry.")}
-              </p>
-            </div>
+                    : "App status is unavailable. Open Diagnostics to retry."}
+                </p>
+              </div>
+            )}
             {(error || connectionError) && !editing && (
               <Alert
                 variant="destructive"

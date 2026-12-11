@@ -1,5 +1,5 @@
 //! Session accounting from trusted adapter counters and a monotonic clock.
-use super::model::{HandshakeStatistics, TrafficStatistics};
+use super::model::{HandshakeStatistics, LatencyStatistics, TrafficStatistics};
 use std::time::{Duration, Instant};
 
 const RATE_WINDOW: Duration = Duration::from_secs(5);
@@ -11,11 +11,18 @@ pub struct HandshakeSample {
     pub latest_unix_seconds: Option<u64>,
 }
 
+/// The latest tunnel probe; `round_trip` is absent when it got no reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatencySample {
+    pub round_trip: Option<Duration>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CounterSample {
     pub received_bytes: u64,
     pub sent_bytes: u64,
     pub handshake: Option<HandshakeSample>,
+    pub latency: Option<LatencySample>,
 }
 
 #[derive(Default)]
@@ -80,6 +87,11 @@ impl Meter {
                 peer_count: h.peer_count,
                 latest_unix_seconds: h.latest_unix_seconds.map(|n| n.to_string()),
             }),
+            latency: sample.latency.map(|latency| LatencyStatistics {
+                round_trip_micros: latency
+                    .round_trip
+                    .map(|time| u32::try_from(time.as_micros()).unwrap_or(u32::MAX)),
+            }),
         });
         self.stamp(now);
     }
@@ -89,6 +101,7 @@ impl Meter {
             stats.current = false;
             stats.download_bytes_per_second = None;
             stats.upload_bytes_per_second = None;
+            stats.latency = None;
         }
         self.stamp(now);
     }
@@ -156,7 +169,48 @@ mod tests {
             received_bytes,
             sent_bytes,
             handshake: None,
+            latency: None,
         }
+    }
+    #[test]
+    fn reports_probe_results_and_drops_them_with_the_other_live_values() {
+        let now = Instant::now();
+        let mut meter = Meter::default();
+        meter.start(now);
+        let probed = |round_trip| CounterSample {
+            latency: Some(LatencySample { round_trip }),
+            ..sample(0, 0)
+        };
+        meter.observe(sample(0, 0), now);
+        assert!(meter.snapshot().unwrap().latency.is_none());
+        meter.observe(
+            probed(Some(Duration::from_micros(12_345))),
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(
+            meter.snapshot().unwrap().latency,
+            Some(LatencyStatistics {
+                round_trip_micros: Some(12_345)
+            })
+        );
+        // No reply is reported as such, not as an unmeasured session.
+        meter.observe(probed(None), now + Duration::from_secs(2));
+        assert_eq!(
+            meter.snapshot().unwrap().latency,
+            Some(LatencyStatistics {
+                round_trip_micros: None
+            })
+        );
+        meter.observe(
+            probed(Some(Duration::from_secs(10_000))),
+            now + Duration::from_secs(3),
+        );
+        assert_eq!(
+            meter.snapshot().unwrap().latency.unwrap().round_trip_micros,
+            Some(u32::MAX)
+        );
+        meter.unavailable(now + Duration::from_secs(4));
+        assert!(meter.snapshot().unwrap().latency.is_none());
     }
     #[test]
     fn measures_real_zero_and_fractional_intervals_without_rounding_counters() {

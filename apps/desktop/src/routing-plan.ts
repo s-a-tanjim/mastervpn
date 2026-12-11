@@ -35,6 +35,8 @@ export type RoutingIssue = {
   message: string;
   /** Blocking issues keep the map from being saved or offered on connect. */
   blocking: boolean;
+  /** Set when the issue is about what a destination's text field holds. */
+  field?: "networks";
   fix?: RoutingFix;
 };
 
@@ -352,6 +354,7 @@ export function compileRouting(
         message:
           "Add a network or a name, such as 10.20.0.0/16 or example.com.",
         blocking: false,
+        field: "networks",
       });
     let reported = false;
     let noted = false;
@@ -364,6 +367,7 @@ export function compileRouting(
             target: rule.id,
             message: entryProblem(token, read.error),
             blocking: true,
+            field: "networks",
           });
         reported = true;
         continue;
@@ -374,6 +378,7 @@ export function compileRouting(
             target: rule.id,
             message: `“${read.from}” is read as ${read.value}. Domain rules match hostnames, so the path is ignored.`,
             blocking: false,
+            field: "networks",
           });
         noted ||= Boolean(read.from);
         if (!rule.exit) continue;
@@ -386,6 +391,7 @@ export function compileRouting(
               target: rule.id,
               message: `${read.value} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”${existing.text === read.value ? "" : ` as ${existing.text}`}. Keep it in one destination.`,
               blocking: true,
+              field: "networks",
             });
           reported = true;
           continue;
@@ -408,6 +414,7 @@ export function compileRouting(
             target: rule.id,
             message: `${formatPrefix(prefix)} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”. Keep it in one destination.`,
             blocking: true,
+            field: "networks",
           });
         reported = true;
       } else if (!existing)

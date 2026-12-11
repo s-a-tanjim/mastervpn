@@ -183,6 +183,19 @@ def stop(process, sig=signal.SIGTERM):
         raise RuntimeError('A lab process failed to stop within its deadline.')
 
 
+def latency_measured(path):
+    """A connected snapshot reported a probe through the tunnel to its DNS server."""
+    for line in path.read_bytes().splitlines():
+        try:
+            statistics = json.loads(line).get('snapshot', {}).get('statistics') or {}
+        except ValueError:
+            continue
+        value = statistics.get('latency', {}).get('roundTripMicros')
+        if type(value) is int and 0 < value < 2_000_000:
+            return True
+    return False
+
+
 def wait_for(process, predicate, seconds=30):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -732,6 +745,7 @@ def domain_case(binary, service, directory, crash):
         client = start(CLIENT + [binary, '--session', '--owner', '1000', '--profile-id', str(uuid.uuid4()), '--revision', '1'],
                        log, request)
         wait_for(client, lambda: 'connected' in events(log, True), seconds=45)
+        wait_for(client, lambda: latency_measured(log), seconds=20)
         record = json.loads(JOURNAL.read_text())
         require(record['guard']['domains']['rules']['tunnel'] == [ruled], 'Journal lacks the domain rules.')
         index = record['interfaceIndex']

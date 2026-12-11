@@ -6,7 +6,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 16;
+pub const PROTOCOL_VERSION: u16 = 17;
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 
 #[derive(Serialize, Deserialize)]

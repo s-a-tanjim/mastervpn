@@ -500,7 +500,7 @@ test("tray restore networking uses the controller session without a local profil
     }),
   );
   await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
+    page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
@@ -759,7 +759,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
   ).toBeVisible();
   await page.getByRole("button", { name: "Disconnect", exact: true }).click();
   await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
+    page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
   const calls = await page.evaluate(
     () =>
@@ -803,9 +803,6 @@ test("restores a controller-owned session without importing its missing profile"
     .click();
   await expect(
     page.getByRole("heading", { name: "Add your first connection" }),
-  ).toBeVisible();
-  await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
   ).toBeVisible();
 });
 

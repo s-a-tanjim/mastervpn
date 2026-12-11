@@ -111,17 +111,17 @@ export function Sidebar({
           </SidebarGroupContent>
         </SidebarGroup>
 
-        <SidebarGroup className="group-data-[collapsible=icon]:hidden">
-          <SidebarGroupLabel>Your connections</SidebarGroupLabel>
-          <SidebarGroupAction
-            aria-label="Add connection"
-            title="Add connection"
-            onClick={() => onImport()}
-          >
-            <Plus />
-          </SidebarGroupAction>
-          <SidebarGroupContent>
-            {profiles.length ? (
+        {profiles.length > 0 && (
+          <SidebarGroup className="group-data-[collapsible=icon]:hidden">
+            <SidebarGroupLabel>Your connections</SidebarGroupLabel>
+            <SidebarGroupAction
+              aria-label="Add connection"
+              title="Add connection"
+              onClick={() => onImport()}
+            >
+              <Plus />
+            </SidebarGroupAction>
+            <SidebarGroupContent>
               <SidebarMenu>
                 {profiles.map((profile) => {
                   const phase =
@@ -155,13 +155,9 @@ export function Sidebar({
                   );
                 })}
               </SidebarMenu>
-            ) : (
-              <p className="px-2 py-1 text-xs leading-relaxed text-muted-foreground">
-                Imported profiles appear here for quick switching.
-              </p>
-            )}
-          </SidebarGroupContent>
-        </SidebarGroup>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        )}
       </SidebarContent>
 
       <SidebarFooter className="group-data-[collapsible=icon]:hidden">

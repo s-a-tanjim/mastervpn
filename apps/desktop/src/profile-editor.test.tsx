@@ -67,7 +67,7 @@ describe("profile editing presentation", () => {
       "TCP · IPv6",
       "Add server",
       "Review changes",
-      "Certificates and keys stay in native storage",
+      "Import a new profile to change authentication or TLS settings",
     ])
       expect(html).toContain(text);
     expect(html).toContain('disabled="" aria-label="Remove server 1"');

@@ -15,6 +15,5 @@ describe("import dialog", () => {
     const refusal = "This controller cannot start OpenVPN connections";
     expect(render(false)).toContain(refusal);
     expect(render(true)).not.toContain(refusal);
-    expect(render(true)).toContain("Have an OpenVPN profile?");
   });
 });

@@ -2,7 +2,6 @@ import { Power, RefreshCw, Settings2 } from "lucide-react";
 import type {
   DomainActivity,
   ProfileRecord,
-  ProtectionState,
   RuntimeStatus,
   SessionRouting,
 } from "../bindings/models";
@@ -17,26 +16,12 @@ import { routingLabel } from "../profile";
 import type { TrafficHistory } from "../traffic";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
 import { ProfileDetails } from "./ProfileDetails";
-import { TrafficCards, TrafficChart } from "./Traffic";
-import { StatCard } from "@/components/app/stat-card";
+import { Traffic } from "./Traffic";
 import { ProtectionDot, StatusDot } from "@/components/app/status-dot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { FormWarning, HelpText } from "@/components/app/form-field";
-
-const protectionShort: Record<ProtectionState, string> = {
-  off: "Off",
-  enforcing: "Active",
-  blocking: "Blocking",
-  degraded: "Needs attention",
-};
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { FormWarning } from "@/components/app/form-field";
 
 export function Overview({
   selected,
@@ -120,152 +105,114 @@ export function Overview({
     pending,
     selected?.summary.protocol,
   );
-  const description =
-    !selected && !active
-      ? "Review controller state and traffic protection before adding a connection."
-      : connectionDescription(
-          status,
-          Boolean(selected),
-          selected?.summary.protocol,
-        );
+  const controllable = Boolean(selected || active);
+  // One line under the status: why the button is disabled, else what to do.
+  const note = controllable
+    ? control.reason || connectionDescription(status)
+    : "The controller has not confirmed an idle connection.";
   const failure = connectionFailure(connection);
-  const endpoint = displayed?.summary.endpoints[0];
-  const routing = active
-    ? connection?.routing
-      ? `${sessionScope(connection.routing)}, ${routeCount(connection.routing.destinationCount, "protected ")}`
-      : "Session routing is unverified"
-    : displayed && connection
-      ? routingLabel[displayed.summary.routing]
-      : "Routing is unverified";
   const domains = active ? connection?.routing?.domains : undefined;
   return (
     <div className="flex flex-col gap-4">
       <section
-        className="flex flex-col gap-4"
         aria-label="Connection status"
         data-phase={connection?.phase ?? "unknown"}
         data-protection={connection?.protection ?? "unknown"}
       >
-        <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
-          <div className="grid min-w-0 gap-1">
-            <div className="flex min-w-0 items-center gap-2">
-              <h2 className="truncate text-2xl font-semibold tracking-tight">
-                {displayed
-                  ? displayed.name
-                  : active
-                    ? "VPN session"
-                    : "Review connection status"}
-              </h2>
-              <Badge variant="outline">
-                {displayed
-                  ? displayed.summary.protocol
-                  : active
-                    ? "Controller session"
-                    : "No profile selected"}
-              </Badge>
+        <Card className="gap-4 px-6">
+          <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
+            <div className="grid min-w-0 gap-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <h2 className="truncate text-xl font-semibold tracking-tight">
+                  {displayed
+                    ? displayed.name
+                    : active
+                      ? "VPN session"
+                      : "Review connection status"}
+                </h2>
+                {displayed && (
+                  <Badge variant="outline">{displayed.summary.protocol}</Badge>
+                )}
+                {displayed?.storage === "session" && (
+                  <Badge variant="secondary">Session only</Badge>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+                <span className="flex items-center gap-2 font-medium">
+                  <StatusDot
+                    phase={connection?.phase ?? "unknown"}
+                    className="size-2.5"
+                  />
+                  <span role="status" aria-live="polite">
+                    {connectionLabel(connection)}
+                  </span>
+                </span>
+                <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <ProtectionDot protection={connection?.protection} />
+                  <span>{protectionLabel(connection)}</span>
+                </span>
+              </div>
             </div>
-            <p className="max-w-prose text-sm text-muted-foreground">
-              {description}
-            </p>
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {displayed && (
+                <Button
+                  variant="outline"
+                  onClick={() => onManage(displayed.id)}
+                >
+                  <Settings2 />
+                  Manage connection
+                </Button>
+              )}
+              {controllable ? (
+                <Button
+                  variant={
+                    control.disabled || control.action !== "connect"
+                      ? "outline"
+                      : "default"
+                  }
+                  disabled={control.disabled}
+                  aria-busy={pending}
+                  aria-describedby={
+                    control.reason ? "connection-note" : undefined
+                  }
+                  onClick={
+                    control.action === "connect" ? onConnect : onDisconnect
+                  }
+                >
+                  <Power />
+                  {control.label}
+                </Button>
+              ) : (
+                <Button variant="outline" onClick={onDiagnostics}>
+                  View setup checks
+                </Button>
+              )}
+            </div>
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {displayed && (
-              <Button variant="outline" onClick={() => onManage(displayed.id)}>
-                <Settings2 />
-                Manage connection
-              </Button>
-            )}
-            {selected || active ? (
-              <Button
-                variant={
-                  control.disabled || control.action !== "connect"
-                    ? "outline"
-                    : "default"
-                }
-                disabled={control.disabled}
-                aria-busy={pending}
-                aria-describedby={
-                  control.reason ? "connection-unavailable" : undefined
-                }
-                onClick={
-                  control.action === "connect" ? onConnect : onDisconnect
-                }
-              >
-                <Power />
-                {control.label}
-              </Button>
-            ) : (
-              <Button variant="outline" onClick={onDiagnostics}>
-                View setup checks
-              </Button>
-            )}
-          </div>
-          {(selected || active) && control.reason && (
-            <p
-              id="connection-unavailable"
-              className="basis-full text-sm text-muted-foreground"
-            >
-              {control.reason}
+          {active && (
+            <p className="flex flex-wrap gap-x-5 gap-y-1 text-sm text-muted-foreground">
+              <span>
+                {connection?.routing
+                  ? `${sessionScope(connection.routing)}, ${routeCount(connection.routing.destinationCount)}`
+                  : "Session routing is unverified"}
+              </span>
+              {domains && <span>{domainActivity(domains)}</span>}
             </p>
           )}
-        </div>
-        <div className="grid grid-cols-1 gap-4 @xl/main:grid-cols-2 @4xl/main:grid-cols-4">
-          <StatCard
-            label="Tunnel"
-            badge={displayed?.summary.protocol}
-            value={
-              <>
-                <StatusDot
-                  phase={connection?.phase ?? "unknown"}
-                  className="size-2.5"
-                />
-                <span role="status" aria-live="polite">
-                  {connectionLabel(connection)}
-                </span>
-              </>
-            }
-            footer={
-              <span className="font-mono text-xs">
-                {endpoint ?? "No server selected"}
-              </span>
-            }
-          />
-          <StatCard
-            label="Traffic protection"
-            badge={
-              active && connection?.routing
-                ? routeCount(connection.routing.destinationCount)
-                : undefined
-            }
-            value={
-              <>
-                <ProtectionDot
-                  protection={connection?.protection}
-                  className="size-2.5"
-                />
-                <span>
-                  {connection
-                    ? protectionShort[connection.protection]
-                    : "Unverified"}
-                </span>
-              </>
-            }
-            footer={
-              <>
-                <span>{protectionLabel(connection)}</span>
-                <span>{routing}</span>
-                {domains && <span>{domainActivity(domains)}</span>}
-              </>
-            }
-          />
-          <TrafficCards statistics={connection?.statistics ?? null} />
-        </div>
+          {note && (
+            <p id="connection-note" className="text-sm text-muted-foreground">
+              {note}
+            </p>
+          )}
+          {active && !displayed && (
+            <p className="text-sm text-muted-foreground">
+              The active profile is not stored in this app.
+            </p>
+          )}
+        </Card>
       </section>
       {failure && <FormWarning role="alert">{failure}</FormWarning>}
-      <TrafficChart
-        statistics={connection?.statistics ?? null}
-        history={history}
-      />
+      <Traffic statistics={connection?.statistics ?? null} history={history} />
       {newerSettings && (
         <FormWarning>
           The active session uses revision{" "}
@@ -274,46 +221,26 @@ export function Overview({
           them.
         </FormWarning>
       )}
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            <h2>
-              {active
-                ? "Saved profile settings"
-                : displayed || active
-                  ? "Connection details"
-                  : "Controller status"}
-            </h2>
-          </CardTitle>
-          {active && displayed && (
-            <CardDescription>
-              These are saved profile settings. Session routing can differ; use
-              the controller-reported scope above.
-            </CardDescription>
-          )}
-        </CardHeader>
-        <CardContent className="grid gap-3">
-          {displayed ? (
-            <ProfileDetails profile={displayed} />
-          ) : active ? (
-            <HelpText>
-              The active profile is not stored in this app. You can still
-              disconnect or restore networking using the controller session.
-            </HelpText>
-          ) : (
-            <HelpText>
-              The controller has not confirmed an idle connection. Open
-              Diagnostics to inspect its current state.
-            </HelpText>
-          )}
-        </CardContent>
-      </Card>
+      {displayed && (
+        <Card>
+          <CardHeader>
+            <CardTitle>
+              <h2>
+                {active ? "Saved profile settings" : "Connection details"}
+              </h2>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="grid gap-4">
+            <ProfileDetails profile={displayed} compact />
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }
 
-function routeCount(count: number, kind = ""): string {
-  return `${count} ${kind}${count === 1 ? "route" : "routes"}`;
+function routeCount(count: number): string {
+  return `${count} protected ${count === 1 ? "route" : "routes"}`;
 }
 
 function sessionScope(routing: SessionRouting): string {

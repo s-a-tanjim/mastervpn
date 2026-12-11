@@ -161,6 +161,15 @@ export type DiagnosticPreview = { token: string; content: string };
 export type CheckState =
   "detected" | "missing" | "unverified" | "denied" | "blocked";
 
+export type DirectNetwork = {
+  interface: string;
+  /**
+   * This computer's IPv4 address on that interface.
+   */
+  address: string | null;
+  gateway: string | null;
+};
+
 export type ReadinessCheck = {
   id: string;
   label: string;
@@ -206,6 +215,13 @@ export type HandshakeStatistics = {
   latestUnixSeconds: string | null;
 };
 
+export type LatencyStatistics = {
+  /**
+   * Absent when the latest probe got no reply.
+   */
+  roundTripMicros: number | null;
+};
+
 export type TrafficStatistics = {
   sequence: string;
   elapsedMillis: string;
@@ -217,6 +233,10 @@ export type TrafficStatistics = {
   totalsComplete: boolean;
   current: boolean;
   handshake: HandshakeStatistics | null;
+  /**
+   * Present when the session has a tunnel DNS server and a probe finished.
+   */
+  latency?: LatencyStatistics;
 };
 
 export type ConnectionTransition = {

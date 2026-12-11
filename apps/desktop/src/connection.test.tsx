@@ -61,25 +61,26 @@ function render(
   );
 }
 
+const profile: ProfileRecord = {
+  id: "profile",
+  name: "Office",
+  revision: 1,
+  storage: "session",
+  summary: {
+    protocol: "WireGuard",
+    routing: "full",
+    peerCount: 1,
+    routes: ["0.0.0.0/0", "::/0"],
+    addresses: [],
+    endpoints: [],
+    dnsServers: [],
+    legacyCrypto: false,
+    warnings: [],
+  },
+};
+
 describe("controller snapshot presentation", () => {
   it("uses the controller's session routing instead of the saved profile's full-tunnel label", () => {
-    const profile: ProfileRecord = {
-      id: "profile",
-      name: "Office",
-      revision: 1,
-      storage: "session",
-      summary: {
-        protocol: "WireGuard",
-        routing: "full",
-        peerCount: 1,
-        routes: ["0.0.0.0/0", "::/0"],
-        addresses: [],
-        endpoints: [],
-        dnsServers: [],
-        legacyCrypto: false,
-        warnings: [],
-      },
-    };
     const session: ConnectionSnapshot = {
       ...snapshot,
       session: { id: "session", profileId: profile.id, profileRevision: 1 },
@@ -98,7 +99,6 @@ describe("controller snapshot presentation", () => {
     );
     expect(connectionPanel).not.toContain("Full tunnel");
     expect(html).toContain("Saved profile settings");
-    expect(html).toContain("These are saved profile settings");
     expect(html).toContain("Full tunnel");
     // Local network access keeps the chosen mode and says what was left out.
     const lan = render(
@@ -169,10 +169,11 @@ describe("controller snapshot presentation", () => {
     expect(unknown.slice(0, unknown.indexOf("</section>"))).toContain(
       "Session routing is unverified",
     );
+    // Idle and unreachable states leave routing to the saved settings below.
     const unreachable = render(null, true, profile);
-    expect(unreachable.slice(0, unreachable.indexOf("</section>"))).toContain(
-      "Routing is unverified",
-    );
+    expect(
+      unreachable.slice(0, unreachable.indexOf("</section>")),
+    ).not.toContain("outing is unverified");
   });
   it("keeps cancellation available while waiting and explains prompt expiry without claiming server rejection", () => {
     const waiting: ConnectionSnapshot = {
@@ -319,12 +320,13 @@ describe("controller snapshot presentation", () => {
     expect(connectionControl(null, true, false).disabled).toBe(true);
   });
   it("does not infer disconnected or protection-off when the controller is unreachable", () => {
-    const unknown = render(null);
+    const unknown = render(null, false, profile);
     expect(unknown).toContain("Status unavailable");
+    expect(unknown).toContain("Controller status is unavailable.");
     expect(unknown).toContain("Traffic protection is unverified");
     expect(unknown).not.toContain("Disconnected");
     expect(unknown).not.toContain("Traffic protection is off");
-    const idle = render(snapshot);
+    const idle = render(snapshot, false, profile);
     expect(idle).toContain("Disconnected");
     expect(idle).toContain("Traffic protection is off");
   });

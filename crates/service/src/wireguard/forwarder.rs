@@ -365,7 +365,7 @@ async fn relay_tcp(context: &Context, target: SocketAddr, message: &[u8]) -> io:
     Ok(reply)
 }
 
-fn unspecified(address: IpAddr) -> IpAddr {
+pub(super) fn unspecified(address: IpAddr) -> IpAddr {
     if address.is_ipv4() {
         IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
     } else {
@@ -374,7 +374,7 @@ fn unspecified(address: IpAddr) -> IpAddr {
 }
 
 /// Upstream sockets leave through the tunnel even if routes change.
-fn bind_to_index(fd: i32, index: u32) -> io::Result<()> {
+pub(super) fn bind_to_index(fd: i32, index: u32) -> io::Result<()> {
     let value = index as libc::c_int;
     // SAFETY: a valid descriptor and a live c_int of the given size.
     let result = unsafe {

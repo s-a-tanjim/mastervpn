@@ -15,6 +15,7 @@ fn main() {
             "delete_profile",
             "rename_profile",
             "runtime_status",
+            "direct_network",
             "connect_profile",
             "wireguard_connection_options",
             "openvpn_connection_options",

@@ -19,9 +19,7 @@ const profile: ProfileRecord = {
     peerCount: 0,
     routing: "serverAssigned",
     legacyCrypto: false,
-    warnings: [
-      "Saving this profile does not verify its certificates or the VPN server.",
-    ],
+    warnings: ["This profile requires a username and password."],
   },
 };
 const status: RuntimeStatus = {
@@ -86,8 +84,12 @@ describe("saved OpenVPN profile", () => {
         onManage={noop}
       />,
     );
-    expect(html).toContain("Connection controls are unavailable");
-    expect(html).not.toContain("Connect using this profile");
+    expect(html).toContain(
+      "The connected controller does not support OpenVPN.",
+    );
+    // Values decided at connection time stay on the manage view.
+    expect(html).not.toContain("Negotiated on connection");
+    expect(html).toContain("1 profile note");
   });
   it("uses protocol capabilities while retaining the build gate", () => {
     const openvpn: RuntimeStatus = {

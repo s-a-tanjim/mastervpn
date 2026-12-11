@@ -48,7 +48,7 @@ export function MaterialPicker({
       }}
     >
       <ModalDescription>
-        This profile needs its {listRoles(required)}. Files stay on this device.
+        This profile needs its {listRoles(required)}.
       </ModalDescription>
       {separate ? (
         required.map((kind, index) => (
