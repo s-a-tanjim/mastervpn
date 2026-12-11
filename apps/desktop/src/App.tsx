@@ -45,9 +45,10 @@ import { Settings, type Theme } from "./views/Settings";
 import { Routing } from "./views/Routing";
 import {
   connectRouting,
-  loadPlans,
-  storePlans,
-  type RoutingPlan,
+  loadMap,
+  storeMap,
+  withoutProfile,
+  type RoutingMap,
 } from "./routing-plan";
 
 function initialTheme(): Theme {
@@ -96,10 +97,8 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [quitToken, setQuitToken] = useState<string | null>(null);
-  const [routingPlans, setRoutingPlans] = useState(loadPlans);
-  const [routingDrafts, setRoutingDrafts] = useState<
-    Record<string, RoutingPlan>
-  >({});
+  const [routingMap, setRoutingMap] = useState(loadMap);
+  const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
   const waitingSession = authenticationSession(status);
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
@@ -272,23 +271,18 @@ export function App() {
     void refreshStorage();
   }
 
-  function draftRouting(id: string, plan: RoutingPlan | null) {
-    setRoutingDrafts((current) => {
-      const { [id]: _, ...rest } = current;
-      return plan ? { ...rest, [id]: plan } : rest;
-    });
-  }
-
-  /** Saved maps live beside the theme preference; they hold no profile secrets. */
-  function saveRouting(id: string, plan: RoutingPlan | null) {
-    const { [id]: _, ...rest } = routingPlans;
-    const next = plan ? { ...rest, [id]: plan } : rest;
-    setRoutingPlans(next);
-    draftRouting(id, null);
-    if (!storePlans(next))
+  /** The saved map lives beside the theme preference; it holds no profile secrets. */
+  function storeRouting(map: RoutingMap | null) {
+    setRoutingMap(map);
+    if (!storeMap(map))
       setError(
         "The routing map could not be stored on this device. It applies until you quit MasterVPN.",
       );
+  }
+
+  function saveRouting(map: RoutingMap | null) {
+    storeRouting(map);
+    setRoutingDraft(null);
   }
 
   async function refreshStorage() {
@@ -347,8 +341,10 @@ export function App() {
         await backend.delete(selected.id);
         setProfiles((current) => current.filter((p) => p.id !== selected.id));
         setSelectedId(null);
-        if (routingPlans[selected.id]) saveRouting(selected.id, null);
-        else draftRouting(selected.id, null);
+        const id = selected.id;
+        setRoutingDraft((draft) => draft && withoutProfile(draft, id));
+        if (routingMap && withoutProfile(routingMap, id) !== routingMap)
+          storeRouting(withoutProfile(routingMap, id));
         setMessage("Local profile and stored credentials removed.");
       } else {
         await backend.rename(selected.id, name.trim());
@@ -600,16 +596,13 @@ export function App() {
               <Routing
                 profiles={profiles}
                 selected={selected}
-                saved={selected && routingPlans[selected.id]}
-                draft={selected && routingDrafts[selected.id]}
-                connected={
-                  Boolean(selected) &&
-                  status?.connection?.session?.profileId === selected?.id
-                }
+                saved={routingMap ?? undefined}
+                draft={routingDraft ?? undefined}
+                connectedId={status?.connection?.session?.profileId}
                 onSelect={setSelectedId}
                 onImport={() => setImporting(true)}
-                onDraft={(plan) => selected && draftRouting(selected.id, plan)}
-                onSave={(plan) => selected && saveRouting(selected.id, plan)}
+                onDraft={setRoutingDraft}
+                onSave={saveRouting}
               />
             )}
 
@@ -674,7 +667,7 @@ export function App() {
       {wireguard && (
         <WireGuardConnect
           options={wireguard}
-          routing={connectRouting(routingPlans, wireguard.profile)}
+          routing={connectRouting(routingMap, wireguard.profile)}
           unavailable={
             connectionControl(status, true, false, "WireGuard").reason
           }
@@ -693,7 +686,7 @@ export function App() {
       {openVpn && (
         <OpenVpnConnect
           options={openVpn}
-          routing={connectRouting(routingPlans, openVpn.profile)}
+          routing={connectRouting(routingMap, openVpn.profile)}
           unavailable={connectionControl(status, true, false, "OpenVPN").reason}
           onClose={() => setOpenVpn(null)}
           onConnect={async (input) => {

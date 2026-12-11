@@ -16,9 +16,9 @@ declare global {
 
 // This exercises the map's wiring and the connection input it produces.
 // Route authorization and DNS coverage are enforced and tested natively in Rust.
-async function routingFixture(page: Page) {
+async function routingFixture(page: Page, others: string[] = []) {
   await quitFixture(page);
-  await page.addInitScript(() => {
+  await page.addInitScript((others) => {
     Object.defineProperty(window, "isTauri", { value: true });
     const id = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
     const idle: ConnectionSnapshot = {
@@ -50,6 +50,18 @@ async function routingFixture(page: Page) {
         warnings: [],
       },
     };
+    // Further full-tunnel profiles, each with its own DNS server.
+    const records = [
+      record,
+      ...others.map((name, index) => ({
+        ...record,
+        id: `00000000-0000-4000-8000-00000000000${index + 1}`,
+        name,
+        summary: { ...record.summary, dnsServers: [`10.9.${index}.1`] },
+      })),
+    ];
+    const byId = (value: unknown) =>
+      records.find((profile) => profile.id === value);
     const calls: Array<{
       destinations: string[] | null;
       domains: DomainRulesInput | null;
@@ -85,10 +97,10 @@ async function routingFixture(page: Page) {
                 gateway: "192.168.7.1",
               };
             case "list_profiles":
-              return [structuredClone(record)];
+              return structuredClone(records);
             case "wireguard_connection_options":
               return {
-                profile: structuredClone(record),
+                profile: structuredClone(byId(args.id)),
                 requiresBootstrapDns: false,
               };
             case "connect_profile": {
@@ -97,7 +109,7 @@ async function routingFixture(page: Page) {
                 destinations: string[] | null;
                 domains: DomainRulesInput | null;
               };
-              if (args.id !== id || input.expectedRevision !== 1)
+              if (!byId(args.id) || input.expectedRevision !== 1)
                 throw "Review the current profile first.";
               calls.push({
                 destinations: input.destinations,
@@ -107,7 +119,7 @@ async function routingFixture(page: Page) {
                 ...idle,
                 session: {
                   id: "22222222-2222-4222-8222-222222222222",
-                  profileId: id,
+                  profileId: args.id as string,
                   profileRevision: 1,
                 },
                 phase: "connected",
@@ -139,7 +151,7 @@ async function routingFixture(page: Page) {
         },
       },
     });
-  });
+  }, others);
 }
 
 /** Drag a destination's dot the way a person does: press, travel, release. */
@@ -161,9 +173,9 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   await routingFixture(page);
   await page.goto("/");
   await page.getByRole("button", { name: "Routing", exact: true }).click();
-  const map = page.getByRole("region", { name: "Routing for Office" });
+  const map = page.getByRole("region", { name: "Routing map" });
   await expect(
-    map.getByText("This is the profile's own routing."),
+    map.getByText("No saved map. Each VPN uses its profile's own routing."),
   ).toBeVisible();
   await expect(map.locator(".routing-wire")).toHaveCount(1);
   await expect(map.locator('.routing-exit[data-exit="direct"]')).toContainText(
@@ -201,7 +213,7 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
     map.getByText("Saved. Offered each time you connect."),
   ).toBeVisible();
   expect(
-    await page.evaluate(() => localStorage.getItem("mastervpn-routing")),
+    await page.evaluate(() => localStorage.getItem("mastervpn-routing-map")),
   ).toContain("192.168.7.9/16");
 
   await page.getByRole("button", { name: "Overview", exact: true }).click();
@@ -230,7 +242,7 @@ test("a dot dropped away from an exit unplugs, and the keyboard choice rewires i
   await routingFixture(page);
   await page.goto("/");
   await page.getByRole("button", { name: "Routing", exact: true }).click();
-  const map = page.getByRole("region", { name: "Routing for Office" });
+  const map = page.getByRole("region", { name: "Routing map" });
   await map.getByRole("button", { name: "Add destination" }).click();
   await map.getByLabel("Networks and names").fill("10.20.0.0/16");
   const rule = map.getByRole("listitem").filter({ hasText: "Destination 1" });
@@ -282,7 +294,7 @@ test("names in a destination become domain rules and are offered on connect", as
   await routingFixture(page);
   await page.goto("/");
   await page.getByRole("button", { name: "Routing", exact: true }).click();
-  const map = page.getByRole("region", { name: "Routing for Office" });
+  const map = page.getByRole("region", { name: "Routing map" });
   await expect(map.getByText("Limits of domain rules")).toBeVisible();
   await map.getByRole("button", { name: "Add destination" }).click();
   await map.getByLabel("Name", { exact: true }).fill("Streaming");
@@ -330,4 +342,83 @@ test("names in a destination become domain rules and are offered on connect", as
   await expect(
     page.getByText("All except selected destinations, 25 protected routes"),
   ).toBeVisible();
+});
+
+test("one map serves several profiles: a profile's own wires, else Tunnel's", async ({
+  page,
+}) => {
+  await routingFixture(page, ["Japan"]);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const office = map.locator(
+    '.routing-exit[data-exit="c3222a71-d5b3-4bee-960e-3c4e2a1c6c17"]',
+  );
+  const japan = map.locator(
+    '.routing-exit[data-exit="00000000-0000-4000-8000-000000000001"]',
+  );
+  await expect(office).toContainText("Follows Tunnel");
+  await expect(japan).toContainText("Follows Tunnel");
+  await expect(map.locator('.routing-exit[data-exit="tunnel"]')).toContainText(
+    "Used by Office, Japan",
+  );
+
+  // Wire a destination to Office by dragging its dot onto Office's exit.
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Lab");
+  await map.getByLabel("Networks and names").fill("10.20.0.0/16, 10.8.0.1");
+  const lab = map.getByRole("listitem").filter({ hasText: "Lab" });
+  const target = (await office.boundingBox())!;
+  await dragDot(page, lab, {
+    x: target.x + target.width / 2,
+    y: target.y + 20,
+  });
+  await expect(office).toHaveAttribute("data-over", "");
+  await page.mouse.up();
+  await expect(lab.locator(".routing-via")).toHaveText("Office");
+  await expect(office).toContainText("Only what is wired here");
+  await expect(map.locator(".routing-wire[data-path='vpn']")).toHaveCount(2);
+
+  // A Direct destination applies to both; the select does what a drag does.
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Home");
+  await map.getByLabel("Networks and names").fill("192.168.0.0/16");
+  await map.getByLabel("Send through").selectOption({ label: "Direct" });
+  const home = map.getByRole("listitem").filter({ hasText: "Home" });
+  await expect(home.locator(".routing-via")).toHaveText("Direct");
+  await map.getByRole("button", { name: "Save routing" }).click();
+  await expect(
+    map.getByText("Saved. Offered each time you connect."),
+  ).toBeVisible();
+
+  const outcome = page.getByRole("region", { name: "When you connect" });
+  await expect(outcome).toContainText(
+    "2 networks use the tunnel; everything else goes direct.",
+  );
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  let dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+  await expect(dialog.getByText("From your routing map")).toBeVisible();
+  await expect(dialog.getByText("10.8.0.1/32")).toBeVisible();
+  await expect(dialog.getByText("10.20.0.0/16")).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await outcome.getByLabel("Profile").selectOption({ label: "Japan" });
+  await expect(outcome).toContainText(
+    "All traffic uses the tunnel except 1 network.",
+  );
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  dialog = page.getByRole("dialog", { name: "Connect Japan" });
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  // Tunnel's part: everything, minus the Direct network; not Office's Lab.
+  expect(call.destinations).toHaveLength(17);
+  expect(call.destinations).toContain("::/0");
+  expect(call.destinations).not.toContain("192.168.0.0/16");
+  expect(call.destinations).not.toContain("10.20.0.0/16");
 });

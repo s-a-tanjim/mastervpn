@@ -5,7 +5,7 @@ import { Routing } from "./views/Routing";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { OpenVpnConnect } from "./OpenVpnConnect";
 import type { ProfileRecord } from "./bindings/models";
-import type { RoutingPlan } from "./routing-plan";
+import { DIRECT, TUNNEL, type RoutingPlan } from "./routing-plan";
 
 const profile: ProfileRecord = {
   id: "profile",
@@ -58,7 +58,15 @@ describe("routing map", () => {
 
   it("shows the profile's own routing before anything is saved", () => {
     const html = render();
-    expect(html).toContain("This is the profile&#x27;s own routing.");
+    expect(html).toContain("Routing map");
+    expect(html).toContain(
+      "No saved map. Each VPN uses its profile&#x27;s own routing.",
+    );
+    // One profile without wires of its own: Tunnel is that profile.
+    expect(html).toMatch(/<strong>Tunnel<\/strong><small>Office<\/small>/);
+    expect(html).toContain("Peers allow");
+    expect(html).not.toContain("Whichever VPN is connected");
+    expect(html).not.toContain('aria-label="Profile"');
     expect(html).toContain("Everything else");
     expect(html).toContain("All traffic uses the tunnel.");
     expect(buttonTag(html, "Save routing")).toContain('disabled=""');
@@ -187,11 +195,155 @@ describe("routing map", () => {
   it("marks a saved map and notes when the profile is connected", () => {
     const html = render({
       saved: { fallback: "direct", rules: [split.rules[0]] },
-      connected: true,
+      connectedId: "profile",
     });
     expect(html).toContain("Saved. Offered each time you connect.");
     expect(html).toContain("Remove saved map");
     expect(html).toContain("Office is connected now");
+  });
+});
+
+describe("one routing map for several profiles", () => {
+  const work: ProfileRecord = {
+    ...profile,
+    id: "work",
+    name: "Work",
+    summary: { ...profile.summary, routes: ["10.0.0.0/8"] },
+  };
+  const japan: ProfileRecord = { ...profile, id: "japan", name: "Japan" };
+  const far: ProfileRecord = {
+    ...profile,
+    id: "far",
+    name: "Far",
+    summary: { ...profile.summary, routes: ["192.168.0.0/16"] },
+  };
+  const several = (props: Partial<Parameters<typeof Routing>[0]> = {}) =>
+    render({ profiles: [work, japan, far], selected: work, ...props });
+  const card = (html: string, exit: string) =>
+    html.match(
+      new RegExp(
+        `class="routing-node routing-exit" data-exit="${exit}"[^]*?class="routing-exit-line">([^<]*)`,
+      ),
+    )?.[1];
+
+  it("gives every profile an exit and says what each takes", () => {
+    const html = several({
+      draft: {
+        fallback: TUNNEL,
+        rules: [
+          {
+            id: "office",
+            name: "Office",
+            networks: "10.20.0.0/16, 10.8.0.1",
+            exit: "work",
+          },
+          {
+            id: "home",
+            name: "Home",
+            networks: "192.168.0.0/16",
+            exit: DIRECT,
+          },
+        ],
+      },
+    });
+    expect(html).toContain("<small>Whichever VPN is connected</small>");
+    expect(card(html, TUNNEL)).toBe("Used by Japan");
+    expect(card(html, "work")).toBe("Only what is wired here");
+    expect(card(html, "japan")).toBe("Follows Tunnel");
+    expect(card(html, "far")).toBe(
+      "The map does not fit. Uses its own routing.",
+    );
+    // Facts only for a profile with wires of its own.
+    expect(html.match(/<dt>Peers allow<\/dt>/g)).toHaveLength(1);
+    // Far's misfit is named and does not block: Japan takes Tunnel.
+    expect(html).toContain(
+      "Far: This profile&#x27;s peers only allow 192.168.0.0/16",
+    );
+    expect(html).toContain("Unsaved changes");
+    expect(buttonTag(html, "Save routing")).not.toContain('disabled=""');
+    expect(html).toMatch(/<span class="routing-via">Work<\/span>/);
+    expect(html).toContain('aria-label="Profile"');
+    expect(html).toContain(
+      "2 networks use the tunnel; everything else goes direct.",
+    );
+  });
+
+  it("shows only the wired and selected exits when there are many profiles", () => {
+    const many = Array.from({ length: 8 }, (_, index) => ({
+      ...profile,
+      id: `server-${index}`,
+      name: `Server ${index}`,
+    }));
+    const html = render({
+      profiles: many,
+      selected: many[0],
+      draft: {
+        fallback: TUNNEL,
+        rules: [
+          {
+            id: "lab",
+            name: "Lab",
+            networks: "10.20.0.0/16",
+            exit: "server-5",
+          },
+        ],
+      },
+    });
+    expect(html).toContain("Show all VPNs");
+    for (const [exit, shown] of [
+      ["server-0", true],
+      ["server-5", true],
+      ["server-3", false],
+    ] as const)
+      expect(
+        html.includes(`class="routing-node routing-exit" data-exit="${exit}"`),
+      ).toBe(shown);
+  });
+
+  it("names the profiles a shared problem concerns", () => {
+    const html = several({
+      profiles: [far, { ...far, id: "far2", name: "Far 2" }],
+      selected: far,
+      draft: { fallback: TUNNEL, rules: [] },
+    });
+    expect(html).toContain(
+      "Far, Far 2: This profile&#x27;s peers only allow 192.168.0.0/16",
+    );
+    expect(html).toContain("1 problem to fix before saving");
+    expect(buttonTag(html, "Save routing")).toContain('disabled=""');
+  });
+
+  it("shows a profile that is not on the map and one the map does not fit", () => {
+    const map = {
+      fallback: DIRECT,
+      rules: [
+        {
+          id: "office",
+          name: "Office",
+          networks: "10.20.0.0/16, 10.8.0.1",
+          exit: "work",
+        },
+        { id: "lab", name: "Lab", networks: "10.8.0.0/24", exit: TUNNEL },
+      ],
+    };
+    const own = several({
+      saved: { ...map, rules: [map.rules[0]] },
+      selected: japan,
+    });
+    expect(card(own, "japan")).toBe("Not on the map. Uses its own routing.");
+    expect(own).toContain(
+      "Japan is not on the map. It connects with the profile&#x27;s own routing.",
+    );
+    expect(own).toContain("Saved. Offered each time you connect.");
+
+    const misfit = several({ saved: map, selected: far });
+    expect(misfit).toContain(
+      "The map does not fit Far, so it connects with the profile&#x27;s own routing.",
+    );
+    expect(misfit).toMatch(
+      /routing-misfit[^]*10\.8\.0\.0\/24 is outside the networks/,
+    );
+    expect(misfit).not.toContain("Through the tunnel");
   });
 });
 
@@ -208,7 +360,7 @@ describe("saved routing map in the connection review", () => {
     );
     expect(html).toContain('value="map" selected=""');
     expect(html).toContain("10.8.0.0/24");
-    expect(html).toContain("saved routing map");
+    expect(html).toContain("From your routing map");
     expect(html).not.toContain("Domain rules:");
   });
 
@@ -234,7 +386,7 @@ describe("saved routing map in the connection review", () => {
     );
   });
 
-  it("withholds a map that no longer fits and keeps profile routing selected", () => {
+  it("withholds a map that does not fit and keeps profile routing selected", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={{ profile, requiresBootstrapDns: false }}
@@ -246,7 +398,7 @@ describe("saved routing map in the connection review", () => {
     );
     expect(html).not.toContain('value="map"');
     expect(html).toContain('value="profile" selected=""');
-    expect(html).toContain("no longer fits this profile");
+    expect(html).toContain("Your routing map does not fit this profile");
   });
 
   it("preselects a valid OpenVPN map instead of the manual destination field", () => {

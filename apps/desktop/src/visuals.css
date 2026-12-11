@@ -62,8 +62,8 @@ dialog.modal[open] {
 /* Routing board ----------------------------------------------------------- */
 /*
  * A schematic read left to right: this device, a destination, an exit.
- * Wires are circuit traces that share a lane per exit. A solid trace is the
- * tunnel; a hollow trace is the open, ordinary connection.
+ * Wires are circuit traces that share a lane per exit. A solid trace is a
+ * VPN tunnel; a hollow trace is the open, ordinary connection.
  */
 .routing-canvas {
   border: 1px solid var(--line);
@@ -107,12 +107,12 @@ dialog.modal[open] {
   animation: routing-plug 0.3s ease-out;
 }
 
-.routing-wire[data-exit="tunnel"] {
+.routing-wire[data-path="vpn"] {
   stroke: var(--brand);
   stroke-width: 3;
 }
 
-.routing-wire[data-exit="direct"] {
+.routing-wire[data-path="direct"] {
   stroke: var(--ink-muted);
   stroke-width: 4.5;
 }
@@ -170,6 +170,14 @@ dialog.modal[open] {
   margin-top: 22px;
 }
 
+.routing-column-exits .routing-more {
+  margin-top: 8px;
+}
+
+.routing-column-exits .routing-more + .routing-exit {
+  margin-top: 8px;
+}
+
 .routing-column-title {
   margin-bottom: 10px;
   color: var(--ink-muted);
@@ -215,7 +223,7 @@ button.routing-node-face:hover {
   color: var(--ink-muted);
 }
 
-.routing-exit[data-exit="tunnel"] .routing-node-face > svg {
+.routing-exit[data-path="vpn"] .routing-node-face > svg {
   color: var(--brand);
 }
 
@@ -257,13 +265,13 @@ button.routing-node-face:hover {
   white-space: nowrap;
 }
 
-.routing-rule[data-exit="tunnel"] .routing-via {
+.routing-rule[data-path="vpn"] .routing-via {
   border-color: transparent;
   background: var(--brand-soft);
   color: var(--brand-ink);
 }
 
-.routing-rule[data-exit="none"] {
+.routing-rule[data-path="none"] {
   border-style: dashed;
 }
 
@@ -330,14 +338,14 @@ button.routing-node-face:hover {
   background: var(--surface);
 }
 
-.routing-rule[data-exit="tunnel"] .routing-port-out,
-.routing-exit[data-exit="tunnel"] .routing-port-in {
+.routing-rule[data-path="vpn"] .routing-port-out,
+.routing-exit[data-path="vpn"] .routing-port-in {
   border-color: var(--brand);
   background: var(--brand);
 }
 
-.routing-rule[data-exit="direct"] .routing-port-out,
-.routing-exit[data-exit="direct"] .routing-port-in {
+.routing-rule[data-path="direct"] .routing-port-out,
+.routing-exit[data-path="direct"] .routing-port-in {
   border-color: var(--ink-muted);
 }
 
@@ -433,6 +441,17 @@ button.routing-node-face:hover {
 .routing-facts dt {
   color: var(--faint);
   font-size: 11.5px;
+}
+
+.routing-exit-line {
+  padding: 8px 16px 10px;
+  border-top: 1px solid var(--line-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.routing-misfit .routing-issue:first-child {
+  border-top: 0;
 }
 
 .routing-facts dd {

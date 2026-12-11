@@ -11,6 +11,7 @@ import {
   Globe,
   Laptop,
   Plus,
+  Shield,
   ShieldCheck,
   Trash2,
   Waypoints,
@@ -18,29 +19,31 @@ import {
 import type { DirectNetwork, ProfileRecord } from "../bindings/models";
 import { backend } from "../bridge";
 import {
+  DIRECT,
   FALLBACK,
   MAX_NAME,
   MAX_NETWORKS_TEXT,
   MAX_RULES,
+  TUNNEL,
   applyFix,
-  compileRouting,
-  defaultPlan,
+  checkMap,
+  defaultMap,
   networkList,
   newRule,
   readEntry,
   routingSentence,
-  samePlan,
+  sameMap,
   type CompiledRouting,
-  type Exit,
-  type RoutingFix,
-  type RoutingIssue,
-  type RoutingPlan,
-  type RoutingRule,
+  type ExitId,
+  type MapCheck,
+  type MapIssue,
+  type MapRule,
+  type RoutingMap,
 } from "../routing-plan";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
+  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -65,15 +68,16 @@ import { Chips } from "@/components/app/chips";
 import { FormError, FormField, HelpText } from "@/components/app/form-field";
 import { cn } from "@/lib/utils";
 
-const exitLabel: Record<Exit, string> = { tunnel: "Tunnel", direct: "Direct" };
 const SHOWN_DESTINATIONS = 14;
+/** Beyond this many VPN exits, only the wired ones and the selected one show. */
+const SHOWN_PROFILES = 6;
 
 export function Routing({
   profiles,
   selected,
   saved,
   draft,
-  connected = false,
+  connectedId,
   onSelect,
   onImport,
   onDraft,
@@ -81,17 +85,17 @@ export function Routing({
 }: {
   profiles: ProfileRecord[];
   selected?: ProfileRecord;
-  /** The map stored for the selected profile, if any. */
-  saved?: RoutingPlan;
-  /** Unsaved edits for the selected profile, kept while moving between pages. */
-  draft?: RoutingPlan;
-  /** The selected profile has a session right now. */
-  connected?: boolean;
+  /** The one map every profile shares, if one is saved. */
+  saved?: RoutingMap;
+  /** Unsaved edits, kept while moving between pages. */
+  draft?: RoutingMap;
+  /** The profile with a session right now, if any. */
+  connectedId?: string;
   onSelect: (id: string) => void;
   onImport: () => void;
-  onDraft: (plan: RoutingPlan | null) => void;
-  /** Null removes the saved map so connections use the profile's own routing. */
-  onSave: (plan: RoutingPlan | null) => void;
+  onDraft: (map: RoutingMap | null) => void;
+  /** Null removes the saved map so connections use each profile's own routing. */
+  onSave: (map: RoutingMap | null) => void;
 }) {
   const [message, setMessage] = useState("");
   if (!selected)
@@ -118,46 +122,21 @@ export function Routing({
       </Empty>
     );
 
-  const base = saved ?? defaultPlan(selected.summary);
-  const plan = draft ?? base;
-  const dirty = !samePlan(plan, base);
-  const compiled = compileRouting(plan, selected.summary);
-  const problems = compiled.issues.filter((issue) => issue.blocking).length;
-  const change = (next: RoutingPlan) => {
+  const base = saved ?? defaultMap(profiles);
+  const map = draft ?? base;
+  const dirty = !sameMap(map, base);
+  const check = checkMap(map, profiles);
+  const issues = shownIssues(check.issues, profiles);
+  const problems = issues.filter((issue) => issue.blocking).length;
+  const change = (next: RoutingMap) => {
     setMessage("");
     onDraft(next);
   };
 
   return (
-    <section
-      className="routing grid gap-4"
-      aria-label={`Routing for ${selected.name}`}
-    >
+    <section className="routing grid gap-4" aria-label="Routing map">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          {profiles.length > 1 ? (
-            <NativeSelect
-              aria-label="Profile"
-              className="max-w-64 font-medium"
-              value={selected.id}
-              onChange={(event) => {
-                setMessage("");
-                onSelect(event.target.value);
-              }}
-            >
-              {profiles.map((profile) => (
-                <NativeSelectOption key={profile.id} value={profile.id}>
-                  {profile.name}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          ) : (
-            <h2 className="truncate text-base font-semibold">
-              {selected.name}
-            </h2>
-          )}
-          <Badge variant="secondary">{selected.summary.protocol}</Badge>
-        </div>
+        <h2 className="truncate text-base font-semibold">Routing map</h2>
         <p
           className={cn(
             "routing-state text-xs text-muted-foreground max-md:basis-full md:ml-auto",
@@ -165,15 +144,13 @@ export function Routing({
           )}
           data-dirty={dirty || undefined}
         >
-          {dirty
-            ? problems > 0
-              ? `${problems} ${problems === 1 ? "problem" : "problems"} to fix before saving`
-              : "Unsaved changes"
-            : saved
-              ? compiled.valid
+          {(dirty || saved) && problems > 0
+            ? `${problems} ${problems === 1 ? "problem" : "problems"} to fix before saving`
+            : dirty
+              ? "Unsaved changes"
+              : saved
                 ? "Saved. Offered each time you connect."
-                : "The saved map no longer fits this profile."
-              : "This is the profile's own routing."}
+                : "No saved map. Each VPN uses its profile's own routing."}
         </p>
         <div className="flex flex-wrap items-center gap-2">
           {saved && (
@@ -184,7 +161,7 @@ export function Routing({
               onClick={() => {
                 onSave(null);
                 setMessage(
-                  "Saved map removed. Connections use the profile's own routing.",
+                  "Saved map removed. Each VPN uses its profile's own routing.",
                 );
               }}
             >
@@ -201,9 +178,9 @@ export function Routing({
           </Button>
           <Button
             size="sm"
-            disabled={!dirty || !compiled.valid}
+            disabled={!dirty || !check.valid}
             onClick={() => {
-              onSave(plan);
+              onSave(map);
               setMessage("Routing map saved.");
             }}
           >
@@ -216,42 +193,88 @@ export function Routing({
       </p>
 
       <RoutingGraph
-        key={selected.id}
-        profile={selected}
-        plan={plan}
-        compiled={compiled}
+        profiles={profiles}
+        selected={selected}
+        map={map}
+        check={check}
+        issues={issues}
         onChange={change}
       />
 
       <Outcome
-        profile={selected}
-        compiled={compiled}
+        profiles={profiles}
+        selected={selected}
+        check={check}
         saved={Boolean(saved)}
-        connected={connected}
+        connectedId={connectedId}
+        onSelect={(id) => {
+          setMessage("");
+          onSelect(id);
+        }}
       />
     </section>
   );
 }
 
+/**
+ * Issues as shown on the board. With several profiles, a problem about how a
+ * profile fits names it, and profiles with the same problem share one line.
+ */
+function shownIssues(
+  issues: MapIssue[],
+  profiles: ProfileRecord[],
+): MapIssue[] {
+  if (profiles.length < 2) return issues;
+  const shown: MapIssue[] = [];
+  const groups = new Map<string, { index: number; names: string[] }>();
+  for (const issue of issues) {
+    const name = profiles.find((profile) => profile.id === issue.profile)?.name;
+    if (!issue.fit || !name) {
+      shown.push(issue);
+      continue;
+    }
+    const key = `${issue.target}\n${issue.message}`;
+    const group = groups.get(key);
+    if (group) {
+      group.names.push(name);
+      const first = shown[group.index];
+      shown[group.index] = {
+        ...first,
+        message: `${group.names.join(", ")}: ${issue.message}`,
+        blocking: first.blocking || issue.blocking,
+      };
+    } else {
+      groups.set(key, { index: shown.length, names: [name] });
+      shown.push({ ...issue, message: `${name}: ${issue.message}` });
+    }
+  }
+  return shown;
+}
+
 function Outcome({
-  profile,
-  compiled,
+  profiles,
+  selected,
+  check,
   saved,
-  connected,
+  connectedId,
+  onSelect,
 }: {
-  profile: ProfileRecord;
-  compiled: CompiledRouting;
+  profiles: ProfileRecord[];
+  selected: ProfileRecord;
+  check: MapCheck;
   saved: boolean;
-  connected: boolean;
+  connectedId?: string;
+  onSelect: (id: string) => void;
 }) {
-  const general = compiled.issues.filter((issue) => issue.target === "plan");
-  const shown = compiled.destinations.slice(0, SHOWN_DESTINATIONS);
-  const { ipv4, ipv6 } = compiled.defaults;
-  // Exclude mode: everything uses the tunnel apart from what is sent direct.
-  const except = ipv4 === "tunnel" && ipv6 === "tunnel";
-  const carved = ipv4 === "tunnel" || ipv6 === "tunnel" ? compiled.direct : [];
-  const tunnelNames = compiled.domains?.tunnel ?? [];
-  const directNames = compiled.domains?.direct ?? [];
+  const several = profiles.length > 1;
+  const use = check.uses[selected.id];
+  const compiled = use?.kind === "map" ? use.compiled : null;
+  const marked =
+    check.issues.some((issue) => issue.blocking && !issue.fit) ||
+    (!several && !compiled?.valid);
+  const result = !marked && compiled?.valid ? compiled : null;
+  const general = check.issues.filter((issue) => issue.target === "plan");
+  const connected = profiles.find((profile) => profile.id === connectedId);
   return (
     <Card
       className="routing-outcome gap-4"
@@ -262,84 +285,122 @@ function Outcome({
         <CardTitle>
           <h2 className="text-base">When you connect</h2>
         </CardTitle>
+        {several && (
+          <CardAction>
+            <NativeSelect
+              aria-label="Profile"
+              size="sm"
+              className="max-w-56 font-medium"
+              value={selected.id}
+              onChange={(event) => onSelect(event.target.value)}
+            >
+              {profiles.map((profile) => (
+                <NativeSelectOption key={profile.id} value={profile.id}>
+                  {profile.name}
+                </NativeSelectOption>
+              ))}
+            </NativeSelect>
+          </CardAction>
+        )}
         <CardDescription>
-          {compiled.valid
-            ? `${routingSentence(compiled)}.`
-            : "Fix the marked parts of the map to see what it sends."}
+          {marked
+            ? "Fix the marked parts of the map to see what it sends."
+            : !compiled
+              ? `${selected.name} is not on the map. It connects with the profile's own routing.`
+              : !compiled.valid
+                ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
+                : `${routingSentence(compiled)}.`}
         </CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">
         {general.map((issue) => (
           <FormError key={issue.message}>{issue.message}</FormError>
         ))}
-        {compiled.valid && (
-          <div className="grid gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-            <div className="grid content-start gap-2 bg-card p-4">
-              <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <ShieldCheck className="size-3.5 text-primary" />
-                Through the tunnel
-              </h3>
-              {compiled.full ? (
-                <p className="text-sm">All IPv4 and IPv6 traffic.</p>
-              ) : except ? (
-                <p className="text-sm">
-                  All IPv4 and IPv6 traffic, except what goes direct.
-                </p>
-              ) : (
-                <>
-                  <Chips className="routing-destinations" values={shown} />
-                  {compiled.destinations.length > shown.length && (
-                    <p className="text-xs text-muted-foreground">
-                      and {compiled.destinations.length - shown.length} more
-                      networks.
-                    </p>
-                  )}
-                </>
-              )}
-              <Names values={tunnelNames} />
-            </div>
-            <div className="grid content-start gap-2 bg-card p-4">
-              <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                <Globe className="size-3.5" />
-                Direct
-              </h3>
-              {carved.length > 0 && (
-                <Chips
-                  className="routing-direct"
-                  values={carved.slice(0, SHOWN_DESTINATIONS)}
-                  more={
-                    carved.length > SHOWN_DESTINATIONS &&
-                    `and ${carved.length - SHOWN_DESTINATIONS} more`
-                  }
-                />
-              )}
-              <Names values={directNames} />
-              <p className="text-sm">
-                {compiled.full
-                  ? directNames.length > 0
-                    ? "Only the addresses these names resolve to."
-                    : "Nothing. No destination bypasses the tunnel."
-                  : except
-                    ? "Only these destinations use your ordinary connection."
-                    : compiled.ipv6Blocked
-                      ? "Other IPv4 destinations, including your local network, use your ordinary connection. Other IPv6 is blocked while connected, so it cannot bypass the tunnel."
-                      : "Every other destination, including your local network, uses your ordinary connection."}
-              </p>
-            </div>
+        {!marked && compiled && !compiled.valid && (
+          <div className="routing-misfit overflow-hidden rounded-lg border">
+            <Issues
+              issues={compiled.issues.filter((issue) => issue.blocking)}
+            />
           </div>
         )}
+        {result && <Breakdown compiled={result} />}
         <HelpText className="text-xs">
           Tunnel destinations stay blocked if the tunnel fails. System DNS goes
           through the VPN for all traffic; this is not split DNS.
-          {profile.summary.protocol === "OpenVPN" &&
-            !compiled.full &&
+          {selected.summary.protocol === "OpenVPN" &&
+            !result?.full &&
             " The server's tunnel network and DNS servers must fall inside the tunnel destinations, which is checked when you connect."}
           {connected &&
-            ` ${profile.name} is connected now; ${saved ? "a changed map" : "a saved map"} applies the next time you connect.`}
+            ` ${connected.name} is connected now; ${saved ? "a changed map" : "a saved map"} applies the next time you connect.`}
         </HelpText>
-        <DomainLimits wireguard={profile.summary.protocol === "WireGuard"} />
+        <DomainLimits wireguard={selected.summary.protocol === "WireGuard"} />
       </CardContent>
     </Card>
+  );
+}
+
+function Breakdown({ compiled }: { compiled: CompiledRouting }) {
+  const shown = compiled.destinations.slice(0, SHOWN_DESTINATIONS);
+  const { ipv4, ipv6 } = compiled.defaults;
+  // Exclude mode: everything uses the tunnel apart from what is sent direct.
+  const except = ipv4 === "tunnel" && ipv6 === "tunnel";
+  const carved = ipv4 === "tunnel" || ipv6 === "tunnel" ? compiled.direct : [];
+  const tunnelNames = compiled.domains?.tunnel ?? [];
+  const directNames = compiled.domains?.direct ?? [];
+  return (
+    <div className="grid gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+      <div className="grid content-start gap-2 bg-card p-4">
+        <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <ShieldCheck className="size-3.5 text-primary" />
+          Through the tunnel
+        </h3>
+        {compiled.full ? (
+          <p className="text-sm">All IPv4 and IPv6 traffic.</p>
+        ) : except ? (
+          <p className="text-sm">
+            All IPv4 and IPv6 traffic, except what goes direct.
+          </p>
+        ) : (
+          <>
+            <Chips className="routing-destinations" values={shown} />
+            {compiled.destinations.length > shown.length && (
+              <p className="text-xs text-muted-foreground">
+                and {compiled.destinations.length - shown.length} more networks.
+              </p>
+            )}
+          </>
+        )}
+        <Names values={tunnelNames} />
+      </div>
+      <div className="grid content-start gap-2 bg-card p-4">
+        <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+          <Globe className="size-3.5" />
+          Direct
+        </h3>
+        {carved.length > 0 && (
+          <Chips
+            className="routing-direct"
+            values={carved.slice(0, SHOWN_DESTINATIONS)}
+            more={
+              carved.length > SHOWN_DESTINATIONS &&
+              `and ${carved.length - SHOWN_DESTINATIONS} more`
+            }
+          />
+        )}
+        <Names values={directNames} />
+        <p className="text-sm">
+          {compiled.full
+            ? directNames.length > 0
+              ? "Only the addresses these names resolve to."
+              : "Nothing. No destination bypasses the tunnel."
+            : except
+              ? "Only these destinations use your ordinary connection."
+              : compiled.ipv6Blocked
+                ? "Other IPv4 destinations, including your local network, use your ordinary connection. Other IPv6 is blocked while connected, so it cannot bypass the tunnel."
+                : "Every other destination, including your local network, uses your ordinary connection."}
+        </p>
+      </div>
+    </div>
   );
 }
 
@@ -402,7 +463,10 @@ function DomainLimits({ wireguard }: { wireguard: boolean }) {
 
 type Point = { x: number; y: number };
 type Geometry = { width: number; height: number; ports: Record<string, Point> };
-type Drag = { id: string; point: Point; over: Exit | null; moved: boolean };
+type Drag = { id: string; point: Point; over: ExitId | null; moved: boolean };
+/** How a wire is drawn: any VPN exit is the tunnel, Direct is hollow. */
+type Path = "vpn" | "direct" | "none";
+type ExitOption = { exit: ExitId; label: string };
 
 const round = (value: number) => Math.round(value * 2) / 2;
 
@@ -417,22 +481,28 @@ function trace(from: Point, to: Point, lane: number): string {
 }
 
 function RoutingGraph({
-  profile,
-  plan,
-  compiled,
+  profiles,
+  selected,
+  map,
+  check,
+  issues,
   onChange,
 }: {
-  profile: ProfileRecord;
-  plan: RoutingPlan;
-  compiled: CompiledRouting;
-  onChange: (plan: RoutingPlan) => void;
+  profiles: ProfileRecord[];
+  selected: ProfileRecord;
+  map: RoutingMap;
+  check: MapCheck;
+  /** The map's issues as shown, see `shownIssues`. */
+  issues: MapIssue[];
+  onChange: (map: RoutingMap) => void;
 }) {
   const board = useRef<HTMLDivElement>(null);
-  const exits = useRef<Partial<Record<Exit, HTMLElement | null>>>({});
+  const exits = useRef<Record<ExitId, HTMLElement | null>>({});
   const held = useRef<(Drag & { origin: Point }) | null>(null);
   const [geometry, setGeometry] = useState<Geometry | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
+  const [everyProfile, setEveryProfile] = useState(false);
 
   const measure = useCallback(() => {
     const element = board.current;
@@ -469,32 +539,83 @@ function RoutingGraph({
     return () => observer.disconnect();
   }, [measure]);
 
+  // A profile gets its own exit once there is a choice to make, or once it is wired.
+  const wired = new Set([map.fallback, ...map.rules.map((rule) => rule.exit)]);
+  const profileExits =
+    profiles.length > 1
+      ? profiles
+      : profiles.filter((profile) => wired.has(profile.id));
+  const limited = !everyProfile && profileExits.length > SHOWN_PROFILES;
+  const shownProfiles = limited
+    ? profileExits.filter(
+        (profile) => wired.has(profile.id) || profile.id === selected.id,
+      )
+    : profileExits;
+  const profileNamed = (exit: ExitId | null) =>
+    profiles.find((profile) => profile.id === exit);
+  /** An exit that is gone reads as unwired. */
+  const live = (exit: ExitId | null) =>
+    exit === TUNNEL || exit === DIRECT || profileNamed(exit) ? exit : null;
+  const pathOf = (exit: ExitId | null): Path =>
+    live(exit) === null ? "none" : exit === DIRECT ? "direct" : "vpn";
+  const labelOf = (exit: ExitId | null) =>
+    exit === TUNNEL
+      ? "Tunnel"
+      : exit === DIRECT
+        ? "Direct"
+        : (profileNamed(exit)?.name ?? "Not connected");
+  const options: ExitOption[] | null =
+    shownProfiles.length > 0
+      ? [TUNNEL, ...shownProfiles.map((profile) => profile.id), DIRECT].map(
+          (exit) => ({ exit, label: labelOf(exit) }),
+        )
+      : null;
+  const order = [TUNNEL, ...shownProfiles.map((profile) => profile.id), DIRECT];
+  // Who takes Tunnel when connected; a profile it does not fit uses its own routing.
+  const followers = profiles.filter((profile) => {
+    const use = check.uses[profile.id];
+    return use?.kind === "map" && use.via === "tunnel" && use.compiled.valid;
+  });
+  // One profile without wires of its own: Tunnel is simply that profile.
+  const single = profiles.length === 1 && profileExits.length === 0;
+
   const issuesFor = (target: string) =>
-    compiled.issues.filter((issue) => issue.target === target);
+    issues.filter((issue) => issue.target === target);
   const exitOf = (id: string) =>
     id === FALLBACK
-      ? plan.fallback
-      : (plan.rules.find((rule) => rule.id === id)?.exit ?? null);
-  const wire = (id: string, exit: Exit | null) =>
+      ? map.fallback
+      : (map.rules.find((rule) => rule.id === id)?.exit ?? null);
+  const wire = (id: string, exit: ExitId | null) =>
     onChange(
       id === FALLBACK
-        ? { ...plan, fallback: exit ?? plan.fallback }
+        ? { ...map, fallback: exit ?? map.fallback }
         : {
-            ...plan,
-            rules: plan.rules.map((rule) =>
+            ...map,
+            rules: map.rules.map((rule) =>
               rule.id === id ? { ...rule, exit } : rule,
             ),
           },
     );
-  const update = (id: string, patch: Partial<RoutingRule>) =>
+  const update = (id: string, patch: Partial<MapRule>) =>
     onChange({
-      ...plan,
-      rules: plan.rules.map((rule) =>
+      ...map,
+      rules: map.rules.map((rule) =>
         rule.id === id ? { ...rule, ...patch } : rule,
       ),
     });
-  const fix = (target: RoutingFix) =>
-    onChange(applyFix(plan, target, profile.summary));
+  const fix = (issue: MapIssue) => {
+    const profile = profileNamed(issue.profile ?? null) ?? selected;
+    const use = check.uses[profile.id];
+    if (issue.fix)
+      onChange(
+        applyFix(
+          map,
+          issue.fix,
+          profile,
+          use?.kind === "map" ? use.via : "tunnel",
+        ),
+      );
+  };
 
   const boardPoint = (event: ReactPointerEvent): Point => {
     const origin = board.current!.getBoundingClientRect();
@@ -503,8 +624,8 @@ function RoutingGraph({
       y: round(event.clientY - origin.top),
     };
   };
-  const exitAt = (event: ReactPointerEvent): Exit | null => {
-    for (const exit of ["tunnel", "direct"] as const) {
+  const exitAt = (event: ReactPointerEvent): ExitId | null => {
+    for (const exit of order) {
       const box = exits.current[exit]?.getBoundingClientRect();
       if (
         box &&
@@ -550,28 +671,50 @@ function RoutingGraph({
       setDrag(null);
     },
   });
+  const exitNode = (exit: ExitId) => ({
+    "data-exit": exit,
+    "data-path": pathOf(exit),
+    "data-over": drag?.over === exit ? "" : undefined,
+    "data-issue": issuesFor(exit).some((issue) => issue.blocking)
+      ? ""
+      : undefined,
+    ref: (element: HTMLElement | null) => {
+      exits.current[exit] = element;
+    },
+  });
 
   const ports = geometry?.ports ?? {};
   const source = ports.source;
-  const lanes = (from: Point, to: Point) => ({
-    // The tunnel lane runs nearer the exits, so a direct wire leaving the top
-    // row turns away before it could overlap the tunnel's final stretch.
-    tunnel: from.x + (to.x - from.x) * 0.66,
-    direct: from.x + (to.x - from.x) * 0.36,
-  });
-  const nodes = [...plan.rules.map((rule) => rule.id), FALLBACK];
-  const tunnelIssues = issuesFor("tunnel");
+  // Each exit has its own lane. Lanes for higher exits run nearer the exits,
+  // so a wire leaving a high row turns away before it could overlap the final
+  // stretch into an exit above its own.
+  const spacing = 0.3 / (order.length - 1);
+  const lanes = order.map((_, index) => 0.66 - spacing * index);
+  const lane = (from: Point, to: Point, exit: ExitId) => {
+    let share = lanes[order.indexOf(exit)];
+    // A row level with another exit's port would run along that exit's final
+    // stretch, so it turns off just before that exit's lane instead.
+    const level = order.findIndex(
+      (other) =>
+        other !== exit &&
+        Math.abs((ports[`exit:${other}`]?.y ?? -99) - from.y) < 8,
+    );
+    if (level >= 0 && lanes[level] < share) share = lanes[level] - spacing / 2;
+    return from.x + (to.x - from.x) * share;
+  };
+  const nodes = [...map.rules.map((rule) => rule.id), FALLBACK];
   const wires = nodes.flatMap((id) => {
-    const exit = exitOf(id);
+    const exit = live(exitOf(id));
     const from = ports[`out:${id}`];
     const to = exit && ports[`exit:${exit}`];
-    return !from || !to || drag?.id === id
+    return !exit || !from || !to || drag?.id === id
       ? []
       : [
           {
             key: `${id}:${exit}`,
             exit,
-            d: trace(from, to, lanes(from, to)[exit]),
+            path: pathOf(exit),
+            d: trace(from, to, lane(from, to, exit)),
           },
         ];
   });
@@ -608,11 +751,12 @@ function RoutingGraph({
                   cores, so wires sharing a lane merge instead of braiding. */}
               {wires.map(
                 (wire) =>
-                  wire.exit === "direct" && (
+                  wire.path === "direct" && (
                     <path
                       key={wire.key}
                       className="routing-wire"
-                      data-exit="direct"
+                      data-exit={wire.exit}
+                      data-path={wire.path}
                       d={wire.d}
                       pathLength={1}
                     />
@@ -622,11 +766,12 @@ function RoutingGraph({
                 <path
                   key={`${wire.key}:core`}
                   className={
-                    wire.exit === "direct"
+                    wire.path === "direct"
                       ? "routing-wire-core"
                       : "routing-wire"
                   }
                   data-exit={wire.exit}
+                  data-path={wire.path}
                   d={wire.d}
                   pathLength={1}
                 />
@@ -665,10 +810,14 @@ function RoutingGraph({
             <div className="routing-column routing-column-rules">
               <p className="routing-column-title">To</p>
               <ul className="routing-rules" aria-label="Destinations">
-                {plan.rules.map((rule) => (
+                {map.rules.map((rule) => (
                   <RuleNode
                     key={rule.id}
                     rule={rule}
+                    exit={live(rule.exit)}
+                    path={pathOf(rule.exit)}
+                    label={labelOf(live(rule.exit))}
+                    options={options}
                     open={open === rule.id}
                     held={drag?.id === rule.id}
                     issues={issuesFor(rule.id)}
@@ -678,8 +827,8 @@ function RoutingGraph({
                     onRemove={() => {
                       setOpen(null);
                       onChange({
-                        ...plan,
-                        rules: plan.rules.filter((item) => item.id !== rule.id),
+                        ...map,
+                        rules: map.rules.filter((item) => item.id !== rule.id),
                       });
                     }}
                   />
@@ -687,19 +836,19 @@ function RoutingGraph({
                 <li className="routing-add">
                   <button
                     className="routing-add-button"
-                    disabled={plan.rules.length >= MAX_RULES}
+                    disabled={map.rules.length >= MAX_RULES}
                     onClick={() => {
                       const rule = newRule(
-                        `Destination ${plan.rules.length + 1}`,
+                        `Destination ${map.rules.length + 1}`,
                       );
-                      onChange({ ...plan, rules: [...plan.rules, rule] });
+                      onChange({ ...map, rules: [...map.rules, rule] });
                       setOpen(rule.id);
                     }}
                   >
                     <Plus size={15} />
                     <span>
                       <strong>Add destination</strong>
-                      {plan.rules.length === 0 && (
+                      {map.rules.length === 0 && (
                         <small>
                           Send chosen networks or sites a different way from
                           everything else.
@@ -709,7 +858,10 @@ function RoutingGraph({
                   </button>
                 </li>
                 <FallbackNode
-                  exit={plan.fallback}
+                  exit={live(map.fallback)}
+                  path={pathOf(map.fallback)}
+                  label={labelOf(live(map.fallback))}
+                  options={options}
                   open={open === FALLBACK}
                   held={drag?.id === FALLBACK}
                   issues={issuesFor(FALLBACK)}
@@ -723,58 +875,80 @@ function RoutingGraph({
 
             <div className="routing-column routing-column-exits">
               <p className="routing-column-title">Through</p>
-              <div
-                className="routing-node routing-exit"
-                data-exit="tunnel"
-                data-over={drag?.over === "tunnel" ? "" : undefined}
-                data-issue={tunnelIssues.length > 0 ? "" : undefined}
-                ref={(element) => {
-                  exits.current.tunnel = element;
-                }}
-              >
+              <div className="routing-node routing-exit" {...exitNode(TUNNEL)}>
                 <span
                   className="routing-port routing-port-in"
-                  data-port="exit:tunnel"
+                  data-port={`exit:${TUNNEL}`}
                 />
                 <div className="routing-node-face">
                   <ShieldCheck size={16} />
                   <span className="routing-node-text">
                     <strong>Tunnel</strong>
-                    <small>{profile.name}</small>
+                    <small>
+                      {single ? selected.name : "Whichever VPN is connected"}
+                    </small>
                   </span>
                 </div>
-                <dl className="routing-facts">
-                  {profile.summary.endpoints.length > 0 && (
-                    <Fact label="Server" values={profile.summary.endpoints} />
-                  )}
-                  {profile.summary.protocol === "WireGuard" ? (
-                    <>
-                      <Fact
-                        label="Peers allow"
-                        values={profile.summary.routes}
-                      />
-                      <Fact label="DNS" values={profile.summary.dnsServers} />
-                    </>
-                  ) : (
-                    <div>
-                      <dt>Routes and DNS</dt>
-                      <dd>Assigned by the server, checked when you connect</dd>
-                    </div>
-                  )}
-                </dl>
-                <Issues issues={tunnelIssues} onFix={fix} />
+                {single ? (
+                  <ProfileFacts profile={selected} />
+                ) : (
+                  followers.length > 0 && (
+                    <p className="routing-exit-line">
+                      {`Used by ${followers.map((profile) => profile.name).join(", ")}`}
+                    </p>
+                  )
+                )}
+                <Issues issues={issuesFor(TUNNEL)} onFix={fix} />
               </div>
-              <div
-                className="routing-node routing-exit"
-                data-exit="direct"
-                data-over={drag?.over === "direct" ? "" : undefined}
-                ref={(element) => {
-                  exits.current.direct = element;
-                }}
-              >
+              {shownProfiles.map((profile) => {
+                const use = check.uses[profile.id];
+                return (
+                  <div
+                    key={profile.id}
+                    className="routing-node routing-exit"
+                    {...exitNode(profile.id)}
+                  >
+                    <span
+                      className="routing-port routing-port-in"
+                      data-port={`exit:${profile.id}`}
+                    />
+                    <div className="routing-node-face">
+                      <Shield size={16} />
+                      <span className="routing-node-text">
+                        <strong>{profile.name}</strong>
+                        <small>{profile.summary.protocol}</small>
+                      </span>
+                    </div>
+                    <p className="routing-exit-line">
+                      {use?.kind !== "map"
+                        ? "Not on the map. Uses its own routing."
+                        : !use.compiled.valid
+                          ? "The map does not fit. Uses its own routing."
+                          : use.via === "profile"
+                            ? "Only what is wired here"
+                            : "Follows Tunnel"}
+                    </p>
+                    {use?.kind === "map" && use.via === "profile" && (
+                      <ProfileFacts profile={profile} />
+                    )}
+                    <Issues issues={issuesFor(profile.id)} onFix={fix} />
+                  </div>
+                );
+              })}
+              {limited && shownProfiles.length < profileExits.length && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="routing-more justify-self-start text-muted-foreground"
+                  onClick={() => setEveryProfile(true)}
+                >
+                  Show all VPNs
+                </Button>
+              )}
+              <div className="routing-node routing-exit" {...exitNode(DIRECT)}>
                 <span
                   className="routing-port routing-port-in"
-                  data-port="exit:direct"
+                  data-port={`exit:${DIRECT}`}
                 />
                 <div className="routing-node-face">
                   <Globe size={16} />
@@ -795,6 +969,28 @@ function RoutingGraph({
         the longest matching name wins among names.
       </p>
     </div>
+  );
+}
+
+/** What a profile's tunnel can carry, as far as the profile says. */
+function ProfileFacts({ profile }: { profile: ProfileRecord }) {
+  return (
+    <dl className="routing-facts">
+      {profile.summary.endpoints.length > 0 && (
+        <Fact label="Server" values={profile.summary.endpoints} />
+      )}
+      {profile.summary.protocol === "WireGuard" ? (
+        <>
+          <Fact label="Peers allow" values={profile.summary.routes} />
+          <Fact label="DNS" values={profile.summary.dnsServers} />
+        </>
+      ) : (
+        <div>
+          <dt>Routes and DNS</dt>
+          <dd>Assigned by the server, checked when you connect</dd>
+        </div>
+      )}
+    </dl>
   );
 }
 
@@ -844,8 +1040,8 @@ function Issues({
   onFix,
   inline = false,
 }: {
-  issues: RoutingIssue[];
-  onFix?: (fix: RoutingFix) => void;
+  issues: MapIssue[];
+  onFix?: (issue: MapIssue) => void;
   /** Under the field it is about, rather than at the foot of the card. */
   inline?: boolean;
 }) {
@@ -864,7 +1060,7 @@ function Issues({
             {" "}
             <button
               className="font-medium underline underline-offset-3 hover:no-underline"
-              onClick={() => onFix(issue.fix!)}
+              onClick={() => onFix(issue)}
             >
               {issue.fix.label}
             </button>
@@ -885,17 +1081,47 @@ type PortHandlers = {
 function ExitChoice({
   name,
   value,
+  options,
   optional,
   onChange,
 }: {
   name: string;
-  value: Exit | null;
+  value: ExitId | null;
+  /** Every exit on the board when it shows profile exits; else Tunnel and Direct. */
+  options: ExitOption[] | null;
   optional: boolean;
-  onChange: (exit: Exit | null) => void;
+  onChange: (exit: ExitId | null) => void;
 }) {
-  const options: Array<{ exit: Exit | null; label: string }> = [
-    { exit: "tunnel", label: "Tunnel" },
-    { exit: "direct", label: "Direct" },
+  if (options)
+    return (
+      <FormField label="Send through">
+        {(id) => (
+          <NativeSelect
+            id={id}
+            value={value ?? "none"}
+            onChange={(event) =>
+              onChange(
+                event.target.value === "none" ? null : event.target.value,
+              )
+            }
+          >
+            {options.map(({ exit, label }) => (
+              <NativeSelectOption key={exit} value={exit}>
+                {label}
+              </NativeSelectOption>
+            ))}
+            {optional && (
+              <NativeSelectOption value="none">
+                Not connected
+              </NativeSelectOption>
+            )}
+          </NativeSelect>
+        )}
+      </FormField>
+    );
+  const choices: Array<{ exit: ExitId | null; label: string }> = [
+    { exit: TUNNEL, label: "Tunnel" },
+    { exit: DIRECT, label: "Direct" },
     ...(optional ? [{ exit: null, label: "Not connected" }] : []),
   ];
   const label = `${name}-label`;
@@ -914,10 +1140,10 @@ function ExitChoice({
         // A single toggle group reports "" when its pressed item is clicked
         // again; one exit is always chosen, so that is ignored.
         onValueChange={(next) => {
-          if (next) onChange(next === "none" ? null : (next as Exit));
+          if (next) onChange(next === "none" ? null : next);
         }}
       >
-        {options.map(({ exit, label }) => (
+        {choices.map(({ exit, label }) => (
           <ToggleGroupItem
             key={label}
             value={exit ?? "none"}
@@ -933,6 +1159,10 @@ function ExitChoice({
 
 function RuleNode({
   rule,
+  exit,
+  path,
+  label,
+  options,
   open,
   held,
   issues,
@@ -941,13 +1171,18 @@ function RuleNode({
   onUpdate,
   onRemove,
 }: {
-  rule: RoutingRule;
+  rule: MapRule;
+  /** The rule's exit, or null when it is unwired or its exit is gone. */
+  exit: ExitId | null;
+  path: Path;
+  label: string;
+  options: ExitOption[] | null;
   open: boolean;
   held: boolean;
-  issues: RoutingIssue[];
+  issues: MapIssue[];
   port: PortHandlers;
   onToggle: () => void;
-  onUpdate: (patch: Partial<RoutingRule>) => void;
+  onUpdate: (patch: Partial<MapRule>) => void;
   onRemove: () => void;
 }) {
   const entries = networkList(rule.networks).map(readEntry);
@@ -967,7 +1202,8 @@ function RuleNode({
   return (
     <li
       className="routing-node routing-rule"
-      data-exit={rule.exit ?? "none"}
+      data-exit={exit ?? "none"}
+      data-path={path}
       data-open={open ? "" : undefined}
       data-issue={issues.some((issue) => issue.blocking) ? "" : undefined}
     >
@@ -987,9 +1223,7 @@ function RuleNode({
             {shown.length > 2 && ` +${shown.length - 2}`}
           </small>
         </span>
-        <span className="routing-via">
-          {rule.exit ? exitLabel[rule.exit] : "Not connected"}
-        </span>
+        <span className="routing-via">{label}</span>
       </button>
       {open && (
         <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
@@ -1048,9 +1282,10 @@ function RuleNode({
           )}
           <ExitChoice
             name={`exit-${rule.id}`}
-            value={rule.exit}
+            value={exit}
+            options={options}
             optional
-            onChange={(exit) => onUpdate({ exit })}
+            onChange={(next) => onUpdate({ exit: next })}
           />
           <Button
             variant="ghost"
@@ -1077,6 +1312,9 @@ function RuleNode({
 
 function FallbackNode({
   exit,
+  path,
+  label,
+  options,
   open,
   held,
   issues,
@@ -1085,19 +1323,24 @@ function FallbackNode({
   onWire,
   onFix,
 }: {
-  exit: Exit;
+  /** Null only when its exit is gone. */
+  exit: ExitId | null;
+  path: Path;
+  label: string;
+  options: ExitOption[] | null;
   open: boolean;
   held: boolean;
-  issues: RoutingIssue[];
+  issues: MapIssue[];
   port: PortHandlers;
   onToggle: () => void;
-  onWire: (exit: Exit) => void;
-  onFix: (fix: RoutingFix) => void;
+  onWire: (exit: ExitId) => void;
+  onFix: (issue: MapIssue) => void;
 }) {
   return (
     <li
       className="routing-node routing-rule routing-fallback"
-      data-exit={exit}
+      data-exit={exit ?? "none"}
+      data-path={path}
       data-open={open ? "" : undefined}
       data-issue={issues.some((issue) => issue.blocking) ? "" : undefined}
     >
@@ -1114,13 +1357,14 @@ function FallbackNode({
           <strong>Everything else</strong>
           <small>Any destination not listed here</small>
         </span>
-        <span className="routing-via">{exitLabel[exit]}</span>
+        <span className="routing-via">{label}</span>
       </button>
       {open && (
         <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
           <ExitChoice
             name="exit-fallback"
             value={exit}
+            options={options}
             optional={false}
             onChange={(next) => next && onWire(next)}
           />

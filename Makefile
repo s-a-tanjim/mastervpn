@@ -66,6 +66,7 @@ package-linux:
 	$(call require_host,linux)
 	rm -rf target/package/linux
 	python3 scripts/linux/build_release.py target/package/linux $(if $(MASTERVPN_SIGNING_KEY),,--unsigned)
+	@printf '\nPackage: %s\n' $(CURDIR)/target/package/linux/*/mastervpn_*.deb
 
 # target/release/bundle/msi/*.msi. Needs the signing and WireGuardNT variables
 # that the script's header lists.

@@ -14,6 +14,24 @@ import type {
  */
 export type Exit = "tunnel" | "direct";
 
+/**
+ * One map serves every profile. Its exits are the generic Tunnel (whichever
+ * VPN is connected), one exit per profile, and Direct. Each profile gets a
+ * per-profile `RoutingPlan` projected from it; see `projectMap`.
+ */
+export const TUNNEL = "tunnel";
+export const DIRECT = "direct";
+/** TUNNEL, DIRECT, or a profile id (a UUID, so it never equals the other two). */
+export type ExitId = string;
+
+export type MapRule = {
+  id: string;
+  name: string;
+  networks: string;
+  exit: ExitId | null;
+};
+export type RoutingMap = { fallback: ExitId; rules: MapRule[] };
+
 export type RoutingRule = {
   id: string;
   name: string;
@@ -38,6 +56,8 @@ export type RoutingIssue = {
   /** Set when the issue is about what a destination's text field holds. */
   field?: "networks";
   fix?: RoutingFix;
+  /** About whether the profile can carry the map, rather than the map itself. */
+  fit?: true;
 };
 
 export type CompiledRouting = {
@@ -63,7 +83,8 @@ export type ConnectRouting = {
 
 export const FALLBACK = "fallback";
 export const MAX_DESTINATIONS = 256;
-export const MAX_RULES = 24;
+/** A UI limit; the controller limits are MAX_DESTINATIONS and MAX_PATTERNS. */
+export const MAX_RULES = 48;
 export const MAX_NAME = 40;
 export const MAX_NETWORKS_TEXT = 4096;
 /** Domain patterns across both exits, as in crates/core/src/domain.rs. */
@@ -327,6 +348,70 @@ const familyName = (family: Family) => (family === 4 ? "IPv4" : "IPv6");
 const exitPhrase = (exit: Exit) =>
   exit === "tunnel" ? "through the tunnel" : "direct";
 
+/**
+ * The pass over one destination that does not depend on its exit: empty text,
+ * unreadable entries, URL paths, and being unwired. `use` takes each readable
+ * entry and may return a conflict to report; a destination reports only its
+ * first conflict or unreadable entry.
+ */
+function readRule(
+  rule: MapRule,
+  issues: RoutingIssue[],
+  use: (
+    read: Exclude<DestinationEntry, { kind: "invalid" }>,
+  ) => string | null = () => null,
+) {
+  const tokens = networkList(rule.networks);
+  if (tokens.length === 0)
+    issues.push({
+      target: rule.id,
+      message: "Add a network or a name, such as 10.20.0.0/16 or example.com.",
+      blocking: false,
+      field: "networks",
+    });
+  let reported = false;
+  let noted = false;
+  for (const token of tokens) {
+    const read = readEntry(token);
+    if (read.kind === "invalid") {
+      if (!reported)
+        issues.push({
+          target: rule.id,
+          message: entryProblem(token, read.error),
+          blocking: true,
+          field: "networks",
+        });
+      reported = true;
+      continue;
+    }
+    if (read.kind === "name" && read.from && !noted) {
+      issues.push({
+        target: rule.id,
+        message: `“${read.from}” is read as ${read.value}. Domain rules match hostnames, so the path is ignored.`,
+        blocking: false,
+        field: "networks",
+      });
+      noted = true;
+    }
+    const conflict = use(read);
+    if (conflict === null) continue;
+    if (!reported)
+      issues.push({
+        target: rule.id,
+        message: conflict,
+        blocking: true,
+        field: "networks",
+      });
+    reported = true;
+  }
+  if (!rule.exit && tokens.length > 0 && !reported)
+    issues.push({
+      target: rule.id,
+      message: "Not connected, so it has no effect. Drag its dot to an exit.",
+      blocking: false,
+    });
+}
+
 type Entry = { prefix: Prefix; exit: Exit; source: string };
 type NameEntry = { exit: Exit; source: string; text: string };
 type Piece = { prefix: Prefix; source: string; origin: Prefix };
@@ -347,85 +432,29 @@ export function compileRouting(
   const namedRules: RoutingRule[] = [];
 
   for (const rule of plan.rules) {
-    const tokens = networkList(rule.networks);
-    if (tokens.length === 0)
-      issues.push({
-        target: rule.id,
-        message:
-          "Add a network or a name, such as 10.20.0.0/16 or example.com.",
-        blocking: false,
-        field: "networks",
-      });
-    let reported = false;
-    let noted = false;
+    const exit = rule.exit;
     let hasNames = false;
-    for (const token of tokens) {
-      const read = readEntry(token);
-      if (read.kind === "invalid") {
-        if (!reported)
-          issues.push({
-            target: rule.id,
-            message: entryProblem(token, read.error),
-            blocking: true,
-            field: "networks",
-          });
-        reported = true;
-        continue;
-      }
+    readRule(rule, issues, (read) => {
+      if (!exit) return null;
       if (read.kind === "name") {
-        if (read.from && !noted)
-          issues.push({
-            target: rule.id,
-            message: `“${read.from}” is read as ${read.value}. Domain rules match hostnames, so the path is ignored.`,
-            blocking: false,
-            field: "networks",
-          });
-        noted ||= Boolean(read.from);
-        if (!rule.exit) continue;
         hasNames = true;
         const name = read.value.replace(/^\*\./, "");
         const existing = named.get(name);
-        if (existing && existing.exit !== rule.exit) {
-          if (!reported)
-            issues.push({
-              target: rule.id,
-              message: `${read.value} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”${existing.text === read.value ? "" : ` as ${existing.text}`}. Keep it in one destination.`,
-              blocking: true,
-              field: "networks",
-            });
-          reported = true;
-          continue;
-        }
+        if (existing && existing.exit !== exit)
+          return `${read.value} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”${existing.text === read.value ? "" : ` as ${existing.text}`}. Keep it in one destination.`;
         if (!existing)
-          named.set(name, {
-            exit: rule.exit,
-            source: rule.id,
-            text: read.value,
-          });
-        patterns[rule.exit].add(read.value);
-        continue;
+          named.set(name, { exit, source: rule.id, text: read.value });
+        patterns[exit].add(read.value);
+        return null;
       }
-      const prefix = parsePrefix(token)!;
-      if (!rule.exit) continue;
+      const prefix = parsePrefix(read.value)!;
       const existing = entries.get(key(prefix));
-      if (existing && existing.exit !== rule.exit) {
-        if (!reported)
-          issues.push({
-            target: rule.id,
-            message: `${formatPrefix(prefix)} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”. Keep it in one destination.`,
-            blocking: true,
-            field: "networks",
-          });
-        reported = true;
-      } else if (!existing)
-        entries.set(key(prefix), { prefix, exit: rule.exit, source: rule.id });
-    }
-    if (!rule.exit && tokens.length > 0 && !reported)
-      issues.push({
-        target: rule.id,
-        message: "Not connected, so it has no effect. Drag its dot to an exit.",
-        blocking: false,
-      });
+      if (existing && existing.exit !== exit)
+        return `${formatPrefix(prefix)} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”. Keep it in one destination.`;
+      if (!existing)
+        entries.set(key(prefix), { prefix, exit, source: rule.id });
+      return null;
+    });
     if (hasNames) namedRules.push(rule);
   }
   const patternCount = patterns.tunnel.size + patterns.direct.size;
@@ -523,6 +552,7 @@ export function compileRouting(
           target: piece.source,
           message: `This profile has no ${familyName(family)} tunnel address, so ${familyName(family)} destinations cannot use the tunnel.`,
           blocking: true,
+          fit: true,
           fix:
             piece.source === FALLBACK
               ? {
@@ -547,6 +577,7 @@ export function compileRouting(
               ? `This profile's peers only allow ${authorized.map(formatPrefix).join(", ") || "no networks"}, so the tunnel cannot carry everything else. Wire it to Direct and add those networks as a tunnel destination.`
               : `${formatPrefix(piece.origin)} is outside the networks this profile's peers allow (AllowedIPs). Wire it to Direct, or widen AllowedIPs in the profile's settings.`,
           blocking: true,
+          fit: true,
         });
       flagged.add(`${piece.source}/allowed`);
       continue;
@@ -563,6 +594,7 @@ export function compileRouting(
             message:
               "Names are looked up through the tunnel, so it needs at least one network, such as the profile's DNS servers.",
             blocking: true,
+            fit: true,
             fix:
               wireguard && summary.dnsServers.length > 0
                 ? {
@@ -576,6 +608,7 @@ export function compileRouting(
             message:
               "Nothing is wired to the tunnel. Connect at least one destination to it.",
             blocking: true,
+            fit: true,
           },
     );
   if (destinations.length > MAX_DESTINATIONS)
@@ -594,6 +627,7 @@ export function compileRouting(
         target: "tunnel",
         message: `The profile's DNS ${missing.length === 1 ? "server" : "servers"} ${missing.join(", ")} must be reached through the tunnel.`,
         blocking: true,
+        fit: true,
         fix: { kind: "tunnelDns", label: "Add DNS as a tunnel destination" },
       });
   }
@@ -671,8 +705,8 @@ let nextRule = 0;
 export function newRule(
   name: string,
   networks = "",
-  exit: Exit | null = null,
-): RoutingRule {
+  exit: ExitId | null = null,
+): MapRule {
   nextRule += 1;
   return {
     id: `rule-${Date.now().toString(36)}-${nextRule}`,
@@ -706,30 +740,216 @@ export function defaultPlan(summary: ProfileSummary): RoutingPlan {
   };
 }
 
+/** The map that reproduces every profile's own routing, shown while none is saved. */
+export function defaultMap(profiles: ProfileRecord[]): RoutingMap {
+  if (profiles.length === 1) return defaultPlan(profiles[0].summary);
+  const plans = profiles.map((profile) => ({
+    profile,
+    plan: defaultPlan(profile.summary),
+  }));
+  return {
+    fallback: plans.some(({ plan }) => plan.fallback === "tunnel")
+      ? TUNNEL
+      : DIRECT,
+    rules: plans.flatMap(({ profile, plan }) =>
+      plan.rules.map((rule) => ({
+        ...rule,
+        id: `${rule.id}-${profile.id}`,
+        name: `${profile.name} networks`.slice(0, MAX_NAME),
+        exit: profile.id,
+      })),
+    ),
+  };
+}
+
+/**
+ * What one profile gets from the map when it is the one connected, or null
+ * when the map does not mention it. A profile with wires of its own uses only
+ * those; otherwise it takes Tunnel's wires. Direct wires apply to both.
+ */
+export function projectMap(
+  map: RoutingMap,
+  profileId: string,
+): { via: "profile" | "tunnel"; plan: RoutingPlan } | null {
+  const wired = (exit: ExitId) =>
+    map.fallback === exit || map.rules.some((rule) => rule.exit === exit);
+  const own = wired(profileId);
+  if (!own && !wired(TUNNEL)) return null;
+  const tunnel = own ? profileId : TUNNEL;
+  const exitFor = (exit: ExitId | null): Exit | null | undefined =>
+    exit === null
+      ? null
+      : exit === tunnel
+        ? "tunnel"
+        : exit === DIRECT
+          ? "direct"
+          : undefined;
+  const rules: RoutingRule[] = [];
+  for (const rule of map.rules) {
+    const exit = exitFor(rule.exit);
+    if (exit !== undefined) rules.push({ ...rule, exit });
+  }
+  return {
+    via: own ? "profile" : "tunnel",
+    plan: {
+      fallback: map.fallback === tunnel ? "tunnel" : "direct",
+      rules,
+    },
+  };
+}
+
+export type ProfileUse =
+  /** Not on the map: the profile's own routing. */
+  | { kind: "own" }
+  | {
+      kind: "map";
+      via: "profile" | "tunnel";
+      plan: RoutingPlan;
+      compiled: CompiledRouting;
+    };
+/** `profile` is the profile id a fit problem concerns. */
+export type MapIssue = RoutingIssue & { profile?: string };
+export type MapCheck = {
+  issues: MapIssue[];
+  uses: Record<string, ProfileUse>;
+  valid: boolean;
+};
+
+const fits = (compiled: CompiledRouting) =>
+  !compiled.issues.some((issue) => issue.fit && issue.blocking);
+
+/**
+ * Checks the whole map against every profile. A profile wired on purpose must
+ * fit; Tunnel must fit at least one of the profiles that take it, and the
+ * others connect with their own routing.
+ */
+export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
+  const uses: Record<string, ProfileUse> = {};
+  for (const profile of profiles) {
+    const projected = projectMap(map, profile.id);
+    uses[profile.id] = projected
+      ? {
+          kind: "map",
+          ...projected,
+          compiled: compileRouting(projected.plan, profile.summary),
+        }
+      : { kind: "own" };
+  }
+  const followers = profiles.flatMap((profile) => {
+    const use = uses[profile.id];
+    return use.kind === "map" && use.via === "tunnel" ? [use] : [];
+  });
+  const tunnelFits = followers.some((use) => fits(use.compiled));
+
+  const issues: MapIssue[] = [];
+  const seen = new Set<string>();
+  const add = (issue: MapIssue) => {
+    const key = `${issue.target}\n${issue.message}`;
+    if (issue.fit) issues.push(issue);
+    else if (!seen.has(key)) {
+      seen.add(key);
+      issues.push(issue);
+    }
+  };
+  for (const profile of profiles) {
+    const use = uses[profile.id];
+    if (use.kind !== "map") continue;
+    for (const issue of use.compiled.issues)
+      add(
+        issue.fit
+          ? {
+              ...issue,
+              target:
+                use.via === "profile" && issue.target === "tunnel"
+                  ? profile.id
+                  : issue.target,
+              blocking:
+                issue.blocking && (use.via === "profile" || !tunnelFits),
+              profile: profile.id,
+            }
+          : issue,
+      );
+  }
+  const entries: RoutingIssue[] = [];
+  for (const rule of map.rules) readRule(rule, entries);
+  entries.forEach(add);
+
+  const known = new Set<ExitId>([
+    TUNNEL,
+    DIRECT,
+    ...profiles.map((profile) => profile.id),
+  ]);
+  for (const [target, exit] of [
+    ...map.rules.map((rule) => [rule.id, rule.exit] as const),
+    [FALLBACK, map.fallback] as const,
+  ])
+    if (exit !== null && !known.has(exit))
+      add({
+        target,
+        message: "Its VPN profile was removed. Wire it to another exit.",
+        blocking: false,
+      });
+  const onMap = profiles.filter((profile) => uses[profile.id].kind === "map");
+  if (
+    profiles.length > 0 &&
+    onMap.length === profiles.length &&
+    followers.length === 0 &&
+    (map.fallback === TUNNEL || map.rules.some((rule) => rule.exit === TUNNEL))
+  )
+    add({
+      target: "tunnel",
+      message: "No VPN uses this. Each one has its own wires.",
+      blocking: false,
+    });
+  // A map no VPN takes would only stand in for every profile's own routing.
+  if (profiles.length > 0 && onMap.length === 0)
+    add({
+      target: "tunnel",
+      message:
+        "Nothing is wired to the tunnel. Connect at least one destination to it.",
+      blocking: true,
+    });
+  return { issues, uses, valid: !issues.some((issue) => issue.blocking) };
+}
+
+/** `via` is how the profile the fix is for takes the map. */
 export function applyFix(
-  plan: RoutingPlan,
+  map: RoutingMap,
   fix: RoutingFix,
-  summary: ProfileSummary,
-): RoutingPlan {
-  if (plan.rules.length >= MAX_RULES) return plan;
+  profile: ProfileRecord,
+  via: "profile" | "tunnel",
+): RoutingMap {
+  if (map.rules.length >= MAX_RULES) return map;
   const rule =
     fix.kind === "directFamily"
       ? newRule(
           `All ${familyName(fix.family)}`,
           fix.family === 4 ? "0.0.0.0/0" : "::/0",
-          "direct",
+          DIRECT,
         )
       : newRule(
           "Profile DNS",
-          summary.dnsServers
+          profile.summary.dnsServers
             .flatMap((server) => normalizeNetwork(server) ?? [])
             .join("\n"),
-          "tunnel",
+          via === "profile" ? profile.id : TUNNEL,
         );
-  return { ...plan, rules: [...plan.rules, rule] };
+  return { ...map, rules: [...map.rules, rule] };
 }
 
-export function samePlan(a: RoutingPlan, b: RoutingPlan): boolean {
+/** The map without a deleted profile's wires; the same object when it had none. */
+export function withoutProfile(map: RoutingMap, id: string): RoutingMap {
+  if (map.fallback !== id && !map.rules.some((rule) => rule.exit === id))
+    return map;
+  return {
+    fallback: map.fallback === id ? DIRECT : map.fallback,
+    rules: map.rules.map((rule) =>
+      rule.exit === id ? { ...rule, exit: null } : rule,
+    ),
+  };
+}
+
+export function sameMap(a: RoutingMap, b: RoutingMap): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
@@ -789,28 +1009,36 @@ export function domainSentence(
   return `Domain rules: ${parts.join(", ")}.`;
 }
 
+/** What the saved map offers a profile on connect; null when it is not on the map. */
 export function connectRouting(
-  plans: Record<string, RoutingPlan>,
+  map: RoutingMap | null,
   profile: ProfileRecord,
 ): ConnectRouting | null {
-  const plan = plans[profile.id];
-  if (!plan) return null;
-  const compiled = compileRouting(plan, profile.summary);
+  const projected = map && projectMap(map, profile.id);
+  if (!projected) return null;
+  const compiled = compileRouting(projected.plan, profile.summary);
   return compiled.valid
     ? { destinations: compiled.destinations, domains: compiled.domains }
     : { destinations: null, domains: null };
 }
 
-const STORAGE_KEY = "mastervpn-routing";
+const STORAGE_KEY = "mastervpn-routing-map";
+/** Before one map served every profile: a map per profile id. */
+const PLANS_KEY = "mastervpn-routing";
 const isExit = (value: unknown): value is Exit =>
   value === "tunnel" || value === "direct";
+const isExitId = (value: unknown): value is ExitId =>
+  typeof value === "string" && value.length <= 64;
 
-function readPlan(value: unknown): RoutingPlan | null {
+function readMap<T extends ExitId>(
+  value: unknown,
+  exitOk: (exit: unknown) => exit is T,
+): { fallback: T; rules: Array<MapRule & { exit: T | null }> } | null {
   if (typeof value !== "object" || value === null) return null;
   const { fallback, rules } = value as Record<string, unknown>;
-  if (!isExit(fallback) || !Array.isArray(rules) || rules.length > MAX_RULES)
+  if (!exitOk(fallback) || !Array.isArray(rules) || rules.length > MAX_RULES)
     return null;
-  const read: RoutingRule[] = [];
+  const read: Array<MapRule & { exit: T | null }> = [];
   for (const rule of rules as Array<Record<string, unknown> | null>) {
     if (
       typeof rule?.id !== "string" ||
@@ -819,7 +1047,7 @@ function readPlan(value: unknown): RoutingPlan | null {
       rule.id.length > 64 ||
       rule.name.length > MAX_NAME ||
       rule.networks.length > MAX_NETWORKS_TEXT ||
-      !(rule.exit === null || isExit(rule.exit))
+      !(rule.exit === null || exitOk(rule.exit))
     )
       return null;
     read.push({
@@ -834,27 +1062,61 @@ function readPlan(value: unknown): RoutingPlan | null {
     : null;
 }
 
-/** Saved maps hold no secrets; anything unreadable is ignored, never repaired. */
-export function loadPlans(): Record<string, RoutingPlan> {
-  const plans: Record<string, RoutingPlan> = {};
-  try {
-    const stored: unknown = JSON.parse(
-      localStorage.getItem(STORAGE_KEY) ?? "{}",
-    );
-    if (typeof stored !== "object" || stored === null) return plans;
-    for (const [id, value] of Object.entries(stored)) {
-      const plan = readPlan(value);
-      if (plan && id.length <= 64) plans[id] = plan;
-    }
-  } catch {
-    /* No saved maps: connections use each profile's own routing. */
+/**
+ * One old map serves every profile it fits, as before for its own profile.
+ * Several become one map whose rules keep their profiles; their Direct rules
+ * now apply to every profile on the map.
+ */
+function migratePlans(): RoutingMap | null {
+  const plans: Array<[string, RoutingPlan]> = [];
+  const stored: unknown = JSON.parse(localStorage.getItem(PLANS_KEY) ?? "{}");
+  if (typeof stored !== "object" || stored === null) return null;
+  for (const [id, value] of Object.entries(stored)) {
+    const plan = readMap(value, isExit);
+    if (plan && id.length <= 64) plans.push([id, plan]);
   }
-  return plans;
+  if (plans.length === 0) return null;
+  if (plans.length === 1) return plans[0][1];
+  const rules: MapRule[] = [];
+  const ids = new Set<string>();
+  const direct = new Set<string>();
+  const keep = (rule: MapRule) => {
+    if (rule.exit === DIRECT) {
+      if (direct.has(rule.networks)) return;
+      direct.add(rule.networks);
+    }
+    const id = ids.has(rule.id) ? newRule("").id : rule.id;
+    ids.add(id);
+    rules.push({ ...rule, id });
+  };
+  for (const [profile, plan] of plans) {
+    for (const rule of plan.rules)
+      keep({ ...rule, exit: rule.exit === "tunnel" ? profile : rule.exit });
+    if (plan.fallback === "tunnel")
+      keep(newRule("All traffic", "0.0.0.0/0\n::/0", profile));
+  }
+  return rules.length > MAX_RULES ? null : { fallback: DIRECT, rules };
 }
 
-export function storePlans(plans: Record<string, RoutingPlan>): boolean {
+/** Saved maps hold no secrets; anything unreadable is ignored, never repaired. */
+export function loadMap(): RoutingMap | null {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(plans));
+    const stored = localStorage.getItem(STORAGE_KEY);
+    return stored === null
+      ? migratePlans()
+      : readMap(JSON.parse(stored), isExitId);
+  } catch {
+    /* No saved map: connections use each profile's own routing. */
+    return null;
+  }
+}
+
+/** Null removes the map. The old per-profile maps go too, so they never return. */
+export function storeMap(map: RoutingMap | null): boolean {
+  try {
+    if (map) localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+    else localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(PLANS_KEY);
     return true;
   } catch {
     return false;

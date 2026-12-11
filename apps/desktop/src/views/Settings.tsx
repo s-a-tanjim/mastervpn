@@ -76,7 +76,7 @@ export function Settings({
             <h2>Connection preferences</h2>
           </CardTitle>
           <CardDescription>
-            Split tunneling is set per profile on the Routing page.
+            Split tunneling is set on the Routing page.
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4">

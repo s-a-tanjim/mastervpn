@@ -1,15 +1,25 @@
-import { describe, expect, it } from "vitest";
-import type { ProfileSummary } from "./bindings/models";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ProfileRecord, ProfileSummary } from "./bindings/models";
 import {
+  DIRECT,
   FALLBACK,
+  MAX_RULES,
+  TUNNEL,
   applyFix,
+  checkMap,
   compileRouting,
   connectRouting,
+  defaultMap,
   defaultPlan,
   domainSentence,
+  loadMap,
   normalizeNetwork,
+  projectMap,
   readEntry,
   routingSentence,
+  storeMap,
+  withoutProfile,
+  type RoutingMap,
   type RoutingPlan,
 } from "./routing-plan";
 
@@ -33,6 +43,19 @@ const blocking = (plan: RoutingPlan, profile = summary) =>
   compileRouting(plan, profile)
     .issues.filter((issue) => issue.blocking)
     .map((issue) => issue.target);
+const record = (
+  id: string,
+  name: string,
+  changes: Partial<ProfileSummary> = {},
+): ProfileRecord => ({
+  id,
+  name,
+  storage: "session",
+  revision: 1,
+  summary: { ...summary, ...changes },
+});
+/** What a map fixed for one profile gives that profile. */
+const planFor = (map: RoutingMap, id = "p") => projectMap(map, id)!.plan;
 
 describe("routing map networks", () => {
   it("normalizes addresses the way the controller does", () => {
@@ -225,10 +248,14 @@ describe("routing map compilation", () => {
     const compiled = compileRouting(plan, v4);
     expect(compiled.valid).toBe(false);
     const [issue] = compiled.issues;
-    expect(issue).toMatchObject({ target: FALLBACK, blocking: true });
+    expect(issue).toMatchObject({
+      target: FALLBACK,
+      blocking: true,
+      fit: true,
+    });
     expect(issue.fix?.label).toBe("Send all IPv6 direct");
-    const fixed = applyFix(plan, issue.fix!, v4);
-    expect(compileRouting(fixed, v4)).toMatchObject({
+    const fixed = applyFix(plan, issue.fix!, record("p", "P", v4), "tunnel");
+    expect(compileRouting(planFor(fixed), v4)).toMatchObject({
       destinations: ["0.0.0.0/0"],
       valid: true,
     });
@@ -241,8 +268,14 @@ describe("routing map compilation", () => {
     };
     const compiled = compileRouting(plan, summary);
     expect(blocking(plan)).toEqual(["tunnel"]);
-    const fixed = applyFix(plan, compiled.issues[0].fix!, summary);
-    expect(compileRouting(fixed, summary)).toMatchObject({
+    expect(compiled.issues[0].fit).toBe(true);
+    const fixed = applyFix(
+      plan,
+      compiled.issues[0].fix!,
+      record("p", "P"),
+      "tunnel",
+    );
+    expect(compileRouting(planFor(fixed), summary)).toMatchObject({
       destinations: ["10.8.0.1/32", "10.20.0.0/16"],
       valid: true,
     });
@@ -265,33 +298,29 @@ describe("routing map compilation", () => {
 describe("saved routing maps on connect", () => {
   const profile = { id: "p", name: "Office", storage: "session", revision: 1 };
   it("offers a valid map and withholds one that no longer fits the profile", () => {
-    const plans = {
-      p: {
-        fallback: "direct" as const,
-        rules: [rule("office", "10.8.0.0/24", "tunnel")],
-      },
+    const map = {
+      fallback: DIRECT,
+      rules: [rule("office", "10.8.0.0/24", "tunnel")],
     };
     expect(
-      connectRouting(plans, { ...profile, storage: "session", summary }),
+      connectRouting(map, { ...profile, storage: "session", summary }),
     ).toEqual({ destinations: ["10.8.0.0/24"], domains: null });
     expect(
-      connectRouting(plans, {
+      connectRouting(map, {
         ...profile,
         storage: "session",
         summary: { ...summary, routes: ["192.168.0.0/16"] },
       }),
     ).toEqual({ destinations: null, domains: null });
     expect(
-      connectRouting({}, { ...profile, storage: "session", summary }),
+      connectRouting(null, { ...profile, storage: "session", summary }),
     ).toBeNull();
     const named = {
-      p: {
-        fallback: "direct" as const,
-        rules: [
-          rule("office", "10.8.0.0/24", "tunnel"),
-          rule("sites", "https://Example.com/a, *.stream.test", "tunnel"),
-        ],
-      },
+      fallback: DIRECT,
+      rules: [
+        rule("office", "10.8.0.0/24", "tunnel"),
+        rule("sites", "https://Example.com/a, *.stream.test", "tunnel"),
+      ],
     };
     expect(
       connectRouting(named, { ...profile, storage: "session", summary }),
@@ -303,6 +332,361 @@ describe("saved routing maps on connect", () => {
         fixed: ["10.8.0.0/24"],
       },
     });
+  });
+
+  it("offers each profile its own wires, else Tunnel's, else nothing", () => {
+    const map: RoutingMap = {
+      fallback: TUNNEL,
+      rules: [
+        { ...rule("work", "10.20.0.0/16, 10.8.0.1", null), exit: "work" },
+        rule("home", "192.168.0.0/16", "direct"),
+      ],
+    };
+    expect(connectRouting(map, record("work", "Work"))).toEqual({
+      destinations: ["10.8.0.1/32", "10.20.0.0/16"],
+      domains: null,
+    });
+    expect(
+      connectRouting(map, record("japan", "Japan"))?.destinations,
+    ).toHaveLength(17);
+    const own = { ...map, fallback: DIRECT };
+    expect(connectRouting(own, record("japan", "Japan"))).toBeNull();
+  });
+});
+
+describe("one map for every profile", () => {
+  const work = record("work", "Work", { routes: ["10.0.0.0/8"] });
+  const japan = record("japan", "Japan");
+  const us = record("us", "US");
+  const wiredTo = (id: string, networks: string, exit: string | null) => ({
+    id,
+    name: id,
+    networks,
+    exit,
+  });
+
+  it("projects a profile's own wires, else Tunnel's, else nothing", () => {
+    const map: RoutingMap = {
+      fallback: TUNNEL,
+      rules: [
+        wiredTo("office", "10.20.0.0/16", "work"),
+        wiredTo("stream", "video.test", "japan"),
+        wiredTo("shared", "10.30.0.0/16", TUNNEL),
+        wiredTo("home", "192.168.0.0/16", DIRECT),
+        wiredTo("idle", "10.40.0.0/16", null),
+        wiredTo("gone", "10.50.0.0/16", "removed"),
+      ],
+    };
+    expect(projectMap(map, "work")).toEqual({
+      via: "profile",
+      plan: {
+        fallback: "direct",
+        rules: [
+          wiredTo("office", "10.20.0.0/16", "tunnel"),
+          wiredTo("home", "192.168.0.0/16", "direct"),
+          wiredTo("idle", "10.40.0.0/16", null),
+        ],
+      },
+    });
+    expect(projectMap(map, "us")).toEqual({
+      via: "tunnel",
+      plan: {
+        fallback: "tunnel",
+        rules: [
+          wiredTo("shared", "10.30.0.0/16", "tunnel"),
+          wiredTo("home", "192.168.0.0/16", "direct"),
+          wiredTo("idle", "10.40.0.0/16", null),
+        ],
+      },
+    });
+    // A fallback wired to a profile is everything else for that profile only.
+    const japanAll = { ...map, fallback: "japan" };
+    expect(projectMap(japanAll, "japan")?.plan.fallback).toBe("tunnel");
+    expect(projectMap(japanAll, "us")?.plan.fallback).toBe("direct");
+    expect(
+      projectMap(
+        { fallback: DIRECT, rules: [wiredTo("office", "10.0.0.0/8", "work")] },
+        "us",
+      ),
+    ).toBeNull();
+  });
+
+  it("requires every profile wired on purpose to fit", () => {
+    const map: RoutingMap = {
+      fallback: TUNNEL,
+      rules: [
+        wiredTo("office", "10.20.0.0/16", "work"),
+        wiredTo("far", "172.16.0.0/12", "work"),
+      ],
+    };
+    const check = checkMap(map, [work, japan]);
+    expect(check.valid).toBe(false);
+    expect(check.uses.work).toMatchObject({ kind: "map", via: "profile" });
+    expect(check.uses.japan).toMatchObject({ kind: "map", via: "tunnel" });
+    expect(
+      check.issues.filter((issue) => issue.blocking).map((issue) => issue),
+    ).toEqual([
+      expect.objectContaining({
+        target: "far",
+        profile: "work",
+        fit: true,
+        message: expect.stringContaining("outside the networks"),
+      }),
+      // Retargeted from the generic tunnel to Work's own exit.
+      expect.objectContaining({
+        target: "work",
+        profile: "work",
+        message: expect.stringContaining("DNS server 10.8.0.1"),
+      }),
+    ]);
+  });
+
+  it("lets Tunnel misfit some profiles as long as one fits", () => {
+    const map: RoutingMap = {
+      fallback: DIRECT,
+      rules: [wiredTo("lab", "10.20.0.0/16, 10.8.0.1", TUNNEL)],
+    };
+    const far = record("far", "Far", { routes: ["192.168.0.0/16"] });
+    const fine = checkMap(map, [japan, far]);
+    expect(fine.valid).toBe(true);
+    expect(fine.issues).toEqual([
+      expect.objectContaining({
+        target: "lab",
+        profile: "far",
+        fit: true,
+        blocking: false,
+      }),
+    ]);
+    const lost = checkMap(map, [far, record("far2", "Far 2", far.summary)]);
+    expect(lost.valid).toBe(false);
+    // The same problem for two profiles stays two issues, one per profile.
+    expect(lost.issues.map((issue) => [issue.profile, issue.blocking])).toEqual(
+      [
+        ["far", true],
+        ["far2", true],
+      ],
+    );
+  });
+
+  it("reports text problems once, removed profiles, and an unused Tunnel", () => {
+    const map: RoutingMap = {
+      fallback: DIRECT,
+      rules: [
+        wiredTo("bad", "10.0.0.0/33", "work"),
+        wiredTo("unused", "10.30.0.0/16", TUNNEL),
+        wiredTo("gone", "10.50.0.0/16", "removed"),
+        wiredTo("own", "10.8.0.1, 10.9.0.0/16", "japan"),
+        wiredTo("us", "10.8.0.1", "us"),
+      ],
+    };
+    const check = checkMap(map, [work, japan, us]);
+    const about = (target: string) =>
+      check.issues
+        .filter((issue) => issue.target === target)
+        .map((issue) => issue.message);
+    expect(about("bad")).toEqual([
+      expect.stringContaining("is not a network."),
+    ]);
+    expect(about("gone")).toEqual([
+      "Its VPN profile was removed. Wire it to another exit.",
+    ]);
+    expect(about("tunnel")).toEqual([
+      "No VPN uses this. Each one has its own wires.",
+    ]);
+    expect(check.valid).toBe(false);
+  });
+
+  it("refuses a map no profile takes", () => {
+    const map: RoutingMap = {
+      fallback: DIRECT,
+      rules: [wiredTo("home", "192.168.0.0/16", DIRECT)],
+    };
+    const check = checkMap(map, [japan]);
+    expect(check.uses.japan).toEqual({ kind: "own" });
+    expect(check.valid).toBe(false);
+    expect(check.issues).toEqual([
+      expect.objectContaining({
+        target: "tunnel",
+        message: expect.stringContaining("Nothing is wired to the tunnel"),
+        blocking: true,
+      }),
+    ]);
+  });
+
+  it("starts from every profile's own routing", () => {
+    expect(defaultMap([japan])).toEqual(defaultPlan(japan.summary));
+    const long = record("long", "L".repeat(40), { routes: ["10.1.0.0/16"] });
+    const map = defaultMap([work, japan, long]);
+    expect(map).toEqual({
+      fallback: TUNNEL,
+      rules: [
+        {
+          id: "profile-networks-work",
+          name: "Work networks",
+          networks: "10.0.0.0/8",
+          exit: "work",
+        },
+        {
+          id: "profile-networks-long",
+          name: "L".repeat(40),
+          networks: "10.1.0.0/16",
+          exit: "long",
+        },
+      ],
+    });
+    expect(defaultMap([work]).rules[0].exit).toBe("tunnel");
+    expect(defaultMap([work, long]).fallback).toBe(DIRECT);
+    const check = checkMap(map, [work, japan, long]);
+    expect(check.uses.japan).toMatchObject({ via: "tunnel" });
+    expect(
+      connectRouting(map, work)?.destinations?.includes("10.0.0.0/8"),
+    ).toBe(true);
+  });
+
+  it("fixes for the profile that needs it", () => {
+    const fix = { kind: "tunnelDns" as const, label: "Add DNS" };
+    const map: RoutingMap = { fallback: DIRECT, rules: [] };
+    expect(applyFix(map, fix, work, "profile").rules[0]).toMatchObject({
+      networks: "10.8.0.1/32",
+      exit: "work",
+    });
+    expect(applyFix(map, fix, work, "tunnel").rules[0].exit).toBe(TUNNEL);
+    expect(
+      applyFix(
+        map,
+        { kind: "directFamily", family: 6, label: "" },
+        work,
+        "profile",
+      ).rules[0],
+    ).toMatchObject({ networks: "::/0", exit: DIRECT });
+  });
+
+  it("unwires a deleted profile", () => {
+    const map: RoutingMap = {
+      fallback: "work",
+      rules: [
+        wiredTo("office", "10.0.0.0/8", "work"),
+        wiredTo("home", "192.168.0.0/16", DIRECT),
+      ],
+    };
+    expect(withoutProfile(map, "work")).toEqual({
+      fallback: DIRECT,
+      rules: [
+        wiredTo("office", "10.0.0.0/8", null),
+        wiredTo("home", "192.168.0.0/16", DIRECT),
+      ],
+    });
+    expect(withoutProfile(map, "japan")).toBe(map);
+  });
+});
+
+describe("stored routing map", () => {
+  const items = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => void items.set(key, value),
+    removeItem: (key: string) => void items.delete(key),
+  };
+  beforeEach(() => {
+    items.clear();
+    vi.stubGlobal("localStorage", storage);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+  const plans = (value: unknown) =>
+    items.set("mastervpn-routing", JSON.stringify(value));
+
+  it("stores one map and removes the old per-profile maps", () => {
+    expect(loadMap()).toBeNull();
+    plans({ a: { fallback: "tunnel", rules: [] } });
+    const map: RoutingMap = {
+      fallback: "a",
+      rules: [{ id: "r", name: "R", networks: "10.0.0.0/8", exit: TUNNEL }],
+    };
+    expect(storeMap(map)).toBe(true);
+    expect(items.has("mastervpn-routing")).toBe(false);
+    expect(loadMap()).toEqual(map);
+    plans({ a: { fallback: "tunnel", rules: [] } });
+    expect(storeMap(null)).toBe(true);
+    expect(items.size).toBe(0);
+    expect(loadMap()).toBeNull();
+  });
+
+  it("ignores unreadable maps", () => {
+    for (const value of [
+      "{",
+      "null",
+      JSON.stringify({ fallback: "x".repeat(65), rules: [] }),
+      JSON.stringify({
+        fallback: TUNNEL,
+        rules: [rule("a", "", null), rule("a", "", null)],
+      }),
+      JSON.stringify({
+        fallback: TUNNEL,
+        rules: [{ ...rule("a", "", null), exit: 3 }],
+      }),
+    ]) {
+      items.set("mastervpn-routing-map", value);
+      plans({ a: { fallback: "tunnel", rules: [] } });
+      expect(loadMap(), value).toBeNull();
+    }
+  });
+
+  it("migrates the old per-profile maps", () => {
+    plans({});
+    expect(loadMap()).toBeNull();
+    const one = {
+      fallback: "direct",
+      rules: [rule("office", "10.0.0.0/8", "tunnel")],
+    };
+    plans({ work: one, bad: { fallback: "nowhere", rules: [] } });
+    expect(loadMap()).toEqual(one);
+
+    plans({
+      work: {
+        fallback: "direct",
+        rules: [
+          rule("office", "10.0.0.0/8", "tunnel"),
+          rule("home", "192.168.0.0/16", "direct"),
+          rule("idle", "10.1.0.0/16", null),
+        ],
+      },
+      japan: {
+        fallback: "tunnel",
+        rules: [
+          rule("office", "10.2.0.0/16", "direct"),
+          rule("home", "192.168.0.0/16", "direct"),
+        ],
+      },
+    });
+    const map = loadMap()!;
+    expect(map.fallback).toBe(DIRECT);
+    expect(
+      map.rules.map(({ name, networks, exit }) => [name, networks, exit]),
+    ).toEqual([
+      ["office", "10.0.0.0/8", "work"],
+      ["home", "192.168.0.0/16", DIRECT],
+      ["idle", "10.1.0.0/16", null],
+      ["office", "10.2.0.0/16", DIRECT],
+      ["All traffic", "0.0.0.0/0\n::/0", "japan"],
+    ]);
+    expect(new Set(map.rules.map((rule) => rule.id)).size).toBe(5);
+    // Japan keeps all traffic; its Direct rule now applies to Work too.
+    const japan = projectMap(map, "japan")!;
+    expect(japan.via).toBe("profile");
+    expect(compileRouting(japan.plan, summary).defaults).toEqual({
+      ipv4: "tunnel",
+      ipv6: "tunnel",
+    });
+
+    const many = (prefix: number) =>
+      Array.from({ length: MAX_RULES / 2 + 1 }, (_, index) =>
+        rule(`r${index}`, `10.${prefix}.${index}.0/24`, "tunnel"),
+      );
+    plans({
+      work: { fallback: "direct", rules: many(1) },
+      japan: { fallback: "direct", rules: many(2) },
+    });
+    expect(loadMap()).toBeNull();
   });
 });
 
@@ -532,8 +916,14 @@ describe("domain rules", () => {
     expect(compiled.issues[0].message).toContain(
       "Names are looked up through the tunnel",
     );
-    const fixed = applyFix(plan, compiled.issues[0].fix!, summary);
-    expect(compileRouting(fixed, summary)).toMatchObject({
+    expect(compiled.issues[0].fit).toBe(true);
+    const fixed = applyFix(
+      plan,
+      compiled.issues[0].fix!,
+      record("p", "P"),
+      "tunnel",
+    );
+    expect(compileRouting(planFor(fixed), summary)).toMatchObject({
       destinations: ["10.8.0.1/32"],
       domains: { tunnel: ["example.com"], fixed: ["10.8.0.1/32"] },
       valid: true,

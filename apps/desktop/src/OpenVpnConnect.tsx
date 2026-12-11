@@ -40,7 +40,7 @@ export function OpenVpnConnect({
   onConnect,
 }: {
   options: OpenVpnConnectionOptions;
-  /** The profile's saved routing map, when one exists. */
+  /** What the saved routing map offers this profile, when it is on the map. */
   routing?: ConnectRouting | null;
   unavailable: string;
   onClose: () => void;
