@@ -13,7 +13,20 @@ NAME = "probe.mastervpn.test"
 ADDRESSES = {1: "10.200.0.2", 28: "fdc0:200::2"}
 ENDPOINT_NAME = "endpoint.mastervpn.test"
 ENDPOINT_ADDRESSES = {1: "192.0.2.2", 28: "2001:db8:0::2"}
-RECORDS = {NAME: ADDRESSES, ENDPOINT_NAME: ENDPOINT_ADDRESSES}
+# Domain-rule probes: a server-side address reachable both directly and
+# through the tunnel, and an unruled name whose address must stay untouched.
+RULED_NAME = "ruled.mastervpn.test"
+RULED_ADDRESSES = {1: "203.0.113.9", 28: "2001:db8:200::9"}
+OTHER_NAME = "other.mastervpn.test"
+OTHER_ADDRESSES = {1: "198.51.100.9"}
+# Under the ruled name, so only a lookup (not connect-time priming) learns it.
+DEEP_NAME = "deep.ruled.mastervpn.test"
+DEEP_ADDRESSES = {1: "203.0.113.10", 28: "2001:db8:200::10"}
+# A hostile answer for a direct-ruled name: the tunnel's own resolver.
+HOSTILE_NAME = "hostile.mastervpn.test"
+RECORDS = {NAME: ADDRESSES, ENDPOINT_NAME: ENDPOINT_ADDRESSES,
+           RULED_NAME: RULED_ADDRESSES, OTHER_NAME: OTHER_ADDRESSES, HOSTILE_NAME: ADDRESSES,
+           DEEP_NAME: DEEP_ADDRESSES}
 PORTS = (53, 853, 5353, 5355)
 
 

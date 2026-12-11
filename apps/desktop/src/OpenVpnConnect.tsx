@@ -91,6 +91,7 @@ export function OpenVpnConnect({
             : mode === "ipv4"
               ? ["0.0.0.0/0"]
               : ["0.0.0.0/0", "::/0"],
+      domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
       username: username.current?.value ?? "",
       password: password.current?.value ?? "",
       response: response.current?.value ?? "",

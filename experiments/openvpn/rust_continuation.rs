@@ -37,6 +37,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
         } else {
             Default::default()
         },
+        domains: None,
     })
     .unwrap()
 }
@@ -74,6 +75,7 @@ pub(super) fn check() {
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: "synthetic-code".to_owned().into(),
+        domains: None,
     })
     .unwrap();
     assert!(Native::configured(&unresolved).is_err());

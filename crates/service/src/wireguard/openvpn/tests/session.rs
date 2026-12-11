@@ -208,6 +208,7 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
         let (handle, executor) = Executor::new(1000, platform).unwrap();
         let profile = profile_ref();
         let config = Configuration::parse(mastervpn_ipc::OpenVpnInput {
+            domains: None,
             source: format!(
                 "{}\nstatic-challenge 'Code' 0\n",
                 configuration().profile().source().as_str()

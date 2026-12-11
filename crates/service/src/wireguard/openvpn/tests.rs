@@ -225,6 +225,7 @@ fn profile_ref() -> ProfileRef {
 
 fn configuration() -> Configuration {
     Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        domains: None,
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .replace("proto udp", "proto tcp-client")
             .into(),
@@ -755,6 +756,7 @@ fn ipv4_only_openvpn_guards_carry_the_ipv6_block() {
 #[test]
 fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
     let input = |allow_lan| mastervpn_ipc::OpenVpnInput {
+        domains: None,
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .to_owned()
             .into(),

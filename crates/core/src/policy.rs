@@ -105,6 +105,15 @@ impl DnsPlan {
     pub fn servers(&self) -> &[IpAddr] {
         &self.servers
     }
+
+    /// Link configuration that points the system resolver at the controller's
+    /// own domain-rule forwarder on the tunnel address. Never a guard or
+    /// journal plan: the forwarder relays to the validated profile servers.
+    pub fn local_forwarder(address: IpAddr) -> Self {
+        Self {
+            servers: vec![address],
+        }
+    }
 }
 
 /// `prefix` without `hole`, as whole prefixes.
@@ -385,7 +394,11 @@ impl RoutePlan {
                 .iter()
                 .any(|prefix| prefix.prefix_len() == 0 && prefix.addr().is_ipv4() == ipv4)
         };
+        // "Most" is a family's Internet minus networks sent direct by hand.
+        let most_ipv4 = !default(true) && Self::carries_ipv4_internet(&self.destinations);
+        let most_ipv6 = !default(false) && Self::carries_ipv6_internet(&self.destinations);
         match (default(true), default(false)) {
+            _ if most_ipv4 || most_ipv6 => RoutingMode::ExceptSelected,
             (true, true) => RoutingMode::Full,
             (true, false) => RoutingMode::Ipv4Only,
             (false, true) => RoutingMode::Ipv6Only,
@@ -398,6 +411,7 @@ impl RoutePlan {
             mode: self.before_local.clone().unwrap_or_else(|| self.mode()),
             destination_count: self.destinations.len() as u32,
             local_networks_excluded: self.before_local.is_some(),
+            domains: None,
         }
     }
 
@@ -525,6 +539,43 @@ mod tests {
             plan(&["0.0.0.0/0"]).excluding(&[]).unwrap().destinations(),
             plan(&["0.0.0.0/0"]).destinations()
         );
+    }
+
+    #[test]
+    fn maps_that_send_a_few_networks_direct_report_except_selected() {
+        use crate::model::RoutingMode;
+        for (destinations, mode) in [
+            (&["0.0.0.0/0", "::/0"][..], RoutingMode::Full),
+            (&["0.0.0.0/0"], RoutingMode::Ipv4Only),
+            (&["::/0"], RoutingMode::Ipv6Only),
+            (&["10.0.0.0/8", "fd00::/8"], RoutingMode::Split),
+            // All IPv4 except 128.0.0.0/2, all IPv6.
+            (
+                &["0.0.0.0/1", "192.0.0.0/2", "::/0"],
+                RoutingMode::ExceptSelected,
+            ),
+            // All IPv4, all IPv6 except 3000::/4.
+            (
+                &["0.0.0.0/0", "::/3", "2000::/4", "4000::/2", "8000::/1"],
+                RoutingMode::ExceptSelected,
+            ),
+            // IPv4 except a /8 with IPv6 left out (and therefore blocked).
+            (
+                &[
+                    "0.0.0.0/5",
+                    "8.0.0.0/7",
+                    "11.0.0.0/8",
+                    "12.0.0.0/6",
+                    "16.0.0.0/4",
+                    "32.0.0.0/3",
+                    "64.0.0.0/2",
+                    "128.0.0.0/1",
+                ],
+                RoutingMode::ExceptSelected,
+            ),
+        ] {
+            assert_eq!(plan(destinations).summary().mode, mode, "{destinations:?}");
+        }
     }
 
     #[test]

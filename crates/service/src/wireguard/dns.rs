@@ -179,6 +179,14 @@ impl Resolved {
         decode_lookup(answers, &canonical, flags)
     }
 
+    /// Drops cached answers, so names looked up before a session started are
+    /// resolved again under its domain rules.
+    pub(super) async fn flush_caches(&self) -> Result<(), EngineError> {
+        self.stable_owner().await?;
+        let manager = self.proxy(PATH, MANAGER).await?;
+        read_call(manager.call::<_, _, ()>("FlushCaches", &())).await
+    }
+
     pub async fn connect() -> Result<Self, EngineError> {
         tokio::time::timeout(DEADLINE, async {
             let connection = system_bus().await?;

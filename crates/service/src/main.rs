@@ -60,6 +60,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     allow_bootstrap_dns: false,
                     destinations: None,
                     allow_lan: false,
+                    domains: None,
                 },
             ))?;
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -185,6 +186,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 return Err("The isolated controller experiment requires Linux.".into());
             }
         }
+        // UNVERIFIED Windows entry point; see docs/windows.md. Started by the
+        // Service Control Manager, never interactively.
+        #[cfg(windows)]
+        ["windows-service"] => mastervpn_service::windows::service::run_dispatcher()?,
         ["--help"] | ["-h"] => println!(
             "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service connect --profile-id <uuid> --revision <number> < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
         ),

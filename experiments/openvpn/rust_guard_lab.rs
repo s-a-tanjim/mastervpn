@@ -25,6 +25,9 @@ struct Input {
     password: Zeroizing<String>,
     #[serde(default)]
     response: Zeroizing<String>,
+    /// Domain rules; honoured only by `--session`.
+    #[serde(default)]
+    domains: Option<mastervpn_ipc::DomainSelection>,
 }
 use mastervpn_service::openvpn::native;
 use native::Native;
@@ -78,6 +81,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             username: input.username,
             password: input.password,
             response: input.response,
+            domains: input.domains,
         })?;
         return openvpn::run_session_lab(owner, profile_ref, config, Native::configured).await;
     }

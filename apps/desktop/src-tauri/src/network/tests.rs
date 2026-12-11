@@ -17,6 +17,7 @@ struct Fake {
     available: bool,
     protocols: Vec<mastervpn_core::model::Protocol>,
     destinations: Mutex<Option<Vec<String>>>,
+    domains: Mutex<Option<mastervpn_ipc::DomainSelection>>,
 }
 
 impl Fake {
@@ -26,6 +27,7 @@ impl Fake {
             calls: Mutex::new(vec![]),
             available,
             destinations: Mutex::new(None),
+            domains: Mutex::new(None),
             protocols: if available {
                 vec![mastervpn_core::model::Protocol::WireGuard]
             } else {
@@ -53,9 +55,11 @@ impl ControllerClient for Fake {
                 allow_bootstrap_dns,
                 destinations,
                 allow_lan: _,
+                domains,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
+                *self.domains.lock().unwrap() = domains;
                 assert!(source.contains("PrivateKey = AQEBA"));
                 snapshot.session = Some(SessionIdentity {
                     id: Uuid::new_v4().to_string(),
@@ -136,6 +140,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                         allow_bootstrap_dns: false,
                         destinations: Some(destinations),
                         allow_lan: false,
+                        domains: None,
                     }),
                     &client
                 )
@@ -157,6 +162,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             allow_bootstrap_dns: false,
             destinations: Some(selected.clone()),
             allow_lan: false,
+            domains: None,
         };
         connect_with_input(state.clone(), id.clone(), Some(input), &client)
             .await
@@ -171,6 +177,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                domains: None,
             }),
             &client,
         )
@@ -198,6 +205,114 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                 .source()
                 .as_str(),
             source.as_str()
+        );
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "network"))]
+#[test]
+fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let client = Fake::new(true);
+        let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect();
+        let rules = |tunnel: &[&str], direct: &[&str], fixed: &[&str]| DomainRulesInput {
+            tunnel: strings(tunnel),
+            direct: strings(direct),
+            fixed: strings(fixed),
+        };
+        let input = |destinations: Option<Vec<String>>, domains| WireGuardConnectInput {
+            expected_revision: 1,
+            allow_bootstrap_dns: false,
+            destinations,
+            allow_lan: false,
+            domains: Some(domains),
+        };
+        let map = || Some(strings(&["10.8.0.0/24"]));
+        for (destinations, domains, expected) in [
+            (
+                map(),
+                rules(&["a*.example.com"], &[], &[]),
+                "whole first label",
+            ),
+            (map(), rules(&["com"], &[], &[]), "top-level domain"),
+            (
+                map(),
+                rules(&["https://example.com/a"], &[], &[]),
+                "hostname",
+            ),
+            (
+                map(),
+                rules(&["example.com"], &["*.example.com"], &[]),
+                "both the tunnel and Direct",
+            ),
+            (map(), rules(&[], &[], &[]), "between one and 256"),
+            (
+                map(),
+                rules(&["example.com"], &[], &["example.org"]),
+                "CIDR",
+            ),
+            (None, rules(&["example.com"], &[], &[]), "same routing map"),
+        ] {
+            let error = connect_with_input(
+                state.clone(),
+                id.clone(),
+                Some(input(destinations, domains)),
+                &client,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        let many: Vec<String> = (0..257)
+            .map(|index| format!("host{index}.example.com"))
+            .collect();
+        let error = connect_with_input(
+            state.clone(),
+            id.clone(),
+            Some(input(
+                map(),
+                DomainRulesInput {
+                    tunnel: many,
+                    ..Default::default()
+                },
+            )),
+            &client,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("256"), "{error}");
+        assert!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| *call == "status")
+        );
+
+        connect_with_input(
+            state,
+            id,
+            Some(input(
+                map(),
+                rules(
+                    &["Bücher.Example.", "*.stream.test", "a.test", "A.test"],
+                    &["cdn.a.test"],
+                    &["10.8.0.9/24", "192.0.2.0/24"],
+                ),
+            )),
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *client.domains.lock().unwrap(),
+            Some(mastervpn_ipc::DomainSelection {
+                tunnel: strings(&["a.test", "*.stream.test", "xn--bcher-kva.example"]),
+                direct: strings(&["cdn.a.test"]),
+                fixed: strings(&["10.8.0.0/24", "192.0.2.0/24"]),
+            })
         );
     });
 }
@@ -379,6 +494,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                         allow_bootstrap_dns: allow,
                         destinations: None,
                         allow_lan: false,
+                        domains: None,
                     }),
                     &client
                 )
@@ -402,6 +518,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                 allow_bootstrap_dns: true,
                 destinations: None,
                 allow_lan: false,
+                domains: None,
             }),
             &client,
         )

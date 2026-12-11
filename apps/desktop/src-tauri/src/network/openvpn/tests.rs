@@ -100,6 +100,7 @@ fn input() -> OpenVpnConnectInput {
         allow_bootstrap_dns: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        domains: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -335,6 +336,47 @@ mod lab {
                 assert!(!error.contains("private-sentinel"));
             }
             assert!(client.received.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn domain_rules_are_validated_before_submission_and_sent_normalized() {
+        tauri::async_runtime::block_on(async {
+            let (state, id) = profile(FIXTURE);
+            let client = Fake::new();
+            let rules = |tunnel: &str, direct: &str| {
+                Some(mastervpn_core::model::DomainRulesInput {
+                    tunnel: vec![tunnel.into()],
+                    direct: vec![direct.into()],
+                    fixed: vec!["192.0.2.7/24".into()],
+                })
+            };
+            for (domains, expected) in [
+                (rules("www.*.example.com", "a.test"), "whole first label"),
+                (
+                    rules("example.com", "example.com"),
+                    "both the tunnel and Direct",
+                ),
+            ] {
+                let mut value = input();
+                value.domains = domains;
+                let error = connect_using(state.clone(), id.clone(), value, &client)
+                    .await
+                    .unwrap_err();
+                assert!(error.contains(expected), "{error}");
+            }
+            assert!(client.received.lock().unwrap().is_empty());
+            let mut value = input();
+            value.domains = rules("*.Example.COM", "video.test.");
+            connect_using(state, id, value, &client).await.unwrap();
+            assert_eq!(
+                client.received.lock().unwrap()[0].domains,
+                Some(mastervpn_ipc::DomainSelection {
+                    tunnel: vec!["*.example.com".into()],
+                    direct: vec!["video.test".into()],
+                    fixed: vec!["192.0.2.0/24".into()],
+                })
+            );
         });
     }
 

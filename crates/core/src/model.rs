@@ -33,6 +33,8 @@ pub enum RoutingMode {
     Ipv6Only,
     Split,
     ServerAssigned,
+    /// Most of the Internet uses the tunnel; selected destinations go direct.
+    ExceptSelected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -140,6 +142,17 @@ pub struct WireGuardConnectionOptions {
     pub requires_bootstrap_dns: bool,
 }
 
+/// Domain rules from a saved routing map: hostname patterns per exit and
+/// every network the map wires by hand. Checked with
+/// `domain::DomainRules::compile` before a connection request is sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainRulesInput {
+    pub tunnel: Vec<String>,
+    pub direct: Vec<String>,
+    pub fixed: Vec<String>,
+}
+
 #[derive(Clone, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireGuardConnectInput {
@@ -149,6 +162,9 @@ pub struct WireGuardConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Only with `destinations` from the same routing map.
+    #[serde(default)]
+    pub domains: Option<DomainRulesInput>,
 }
 
 /// Profile-provided text. Display as untrusted plain text; never log or persist.
@@ -204,6 +220,8 @@ pub struct OpenVpnConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    #[serde(default)]
+    pub domains: Option<DomainRulesInput>,
     #[serde(default)]
     #[ts(type = "string")]
     pub username: zeroize::Zeroizing<String>,

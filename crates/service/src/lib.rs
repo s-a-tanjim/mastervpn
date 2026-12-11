@@ -16,6 +16,9 @@ mod network_changes;
 pub mod wireguard;
 #[cfg(target_os = "linux")]
 pub use wireguard::openvpn;
+/// Windows service. UNVERIFIED: never compiled or run; see docs/windows.md.
+#[cfg(windows)]
+pub mod windows;
 
 /// Identity from the transport's peer credentials, never from a request field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +261,7 @@ impl Controller {
                     allow_bootstrap_dns,
                     destinations,
                     allow_lan,
+                    domains,
                 } => {
                     let Some(handle) = &networks.wireguard else {
                         return Err(ErrorCode::NetworkingUnavailable);
@@ -275,6 +279,7 @@ impl Controller {
                         allow_bootstrap_dns,
                         destinations,
                         &local,
+                        domains,
                     )
                     .map_err(|_| ErrorCode::InvalidProfile)?;
                     let _exclusive = networks.begin_connect(Protocol::WireGuard).await?;
@@ -472,6 +477,7 @@ mod tests {
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                domains: None,
             },
             Command::Disconnect {
                 session_id: "any".into(),

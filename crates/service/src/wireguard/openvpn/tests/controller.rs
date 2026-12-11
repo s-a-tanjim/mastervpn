@@ -6,6 +6,7 @@ use mastervpn_ipc::{Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Request}
 
 fn input(address: &str) -> OpenVpnInput {
     OpenVpnInput {
+        domains: None,
         source: include_str!("../../../../../../experiments/openvpn/fixture.ovpn")
             .replace("198.51.100.1", address)
             .into(),
@@ -194,6 +195,7 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
         assert!(controller.last_connect.lock().unwrap().is_none());
         assert!(engines.borrow().is_empty());
         let wrong = request(Command::Connect {
+            domains: None,
             profile_id: profile.id(),
             profile_revision: 1,
             source: "secret".to_owned().into(),

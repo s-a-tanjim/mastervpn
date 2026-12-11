@@ -1,4 +1,5 @@
 import type {
+  DomainRulesInput,
   RuntimeStatus,
   OpenVpnConnectInput,
   WireGuardConnectInput,
@@ -8,6 +9,13 @@ import type {
 import { errorMessage } from "./bridge";
 import { authenticationSession } from "./connection";
 import { TrafficRecorder, type TrafficHistory } from "./traffic";
+
+const copyDomains = (domains: DomainRulesInput | null) =>
+  domains && {
+    tunnel: [...domains.tunnel],
+    direct: [...domains.direct],
+    fixed: [...domains.fixed],
+  };
 
 type Transport = {
   status: () => Promise<RuntimeStatus>;
@@ -104,10 +112,15 @@ export class ControllerState {
   ) => {
     const request = input
       ? "remote" in input
-        ? { ...input, destinations: [...input.destinations] }
+        ? {
+            ...input,
+            destinations: [...input.destinations],
+            domains: copyDomains(input.domains),
+          }
         : {
             ...input,
             destinations: input.destinations ? [...input.destinations] : null,
+            domains: copyDomains(input.domains),
           }
       : undefined;
     if (input && "remote" in input) {

@@ -225,7 +225,8 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             self.backend
                 .verify_routes(index, routing::table_id(self.id).get(), &self.routes)
                 .await?;
-            self.backend.verify_dns(index, tunnel.plan.dns()).await?;
+            let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
+            self.backend.verify_dns(index, &dns).await?;
         } else {
             self.backend
                 .routes_available(routing::table_id(self.id).get(), &self.routes)
@@ -242,6 +243,7 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
     }
     async fn failed(&mut self) -> Result<(), EngineError> {
         self.stop();
+        self.backend.stop_forwarder();
         self.journal.verify_scope()?;
         self.backend
             .block_guard(
@@ -525,10 +527,15 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
                 }
             }
         }
+        self.backend.tunnel_addresses(&addresses);
         self.owned_tun(index).await?;
-        self.backend
-            .apply_dns(index, self.policy.dns().ok_or(EngineError::JournalInvalid)?)
-            .await?;
+        if self.policy.domains().is_some() {
+            self.backend
+                .start_forwarder(self.id, &self.policy, index)
+                .await?;
+        }
+        let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
+        self.backend.apply_dns(index, &dns).await?;
         self.owned_tun(index).await?;
         self.backend
             .apply_routes(index, routing::table_id(self.id).get(), &self.routes)
@@ -537,6 +544,7 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         self.backend
             .permit_guard(self.id, &self.policy, index)
             .await?;
+        self.backend.prime_domains();
         self.verify().await?;
         self.engine_failure()?;
         let tunnel = self.tunnel.as_ref().unwrap();
@@ -560,6 +568,7 @@ async fn cleanup<B: TunBackend>(
     release: bool,
 ) -> Result<(), EngineError> {
     journal.verify_scope()?;
+    backend.stop_forwarder();
     let Some(record) = journal.record().cloned() else {
         return if tunnel.is_none() {
             Ok(())
@@ -573,13 +582,13 @@ async fn cleanup<B: TunBackend>(
     if policy.dns().is_some() || !release {
         backend.block_guard(id, &policy, index).await?;
     }
-    if let Some(dns) = policy.dns() {
+    if let Some(dns) = policy.link_dns() {
         let found = backend.inspect_tun(id, index, None).await?;
         if let Some(found) = found {
             if tunnel.as_ref().map(|t| t.device.index) != Some(found) {
                 return Err(EngineError::ProtectionRetained);
             }
-            backend.clear_dns(found, dns).await?;
+            backend.clear_dns(found, &dns).await?;
         }
         backend.remove_rules(routing::table_id(id).get()).await?;
         if let Some(tunnel) = tunnel.take() {

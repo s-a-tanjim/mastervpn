@@ -25,7 +25,17 @@ async fn connection_verification_rejects_link_route_address_dns_and_guard_change
         device.backend.fail_at = Some(stage);
         assert!(device.verify(&config, &routes).await.is_err());
     }
+    // The link vanishing mid-check is tunnel loss, not a policy fault.
     device.backend.fail_at = None;
+    for stage in ["verify_routes", "verify_dns", "verify_guard"] {
+        let link = device.backend.link.clone();
+        device.backend.lose_link_at = Some(stage);
+        assert_eq!(
+            device.verify(&config, &routes).await,
+            Err(EngineError::NotRunning)
+        );
+        device.backend.link = link;
+    }
     device.backend.link.as_mut().unwrap().up = false;
     assert_eq!(
         device.verify(&config, &routes).await,
@@ -49,11 +59,19 @@ pub(super) struct FakeBackend {
     dns: Option<DnsPlan>,
     uncertain_dns: bool,
     pub(super) guard_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Delete the link when this step runs, then fail it, as a concurrent
+    /// `ip link del` would.
+    lose_link_at: Option<&'static str>,
 }
 
 impl FakeBackend {
     fn step(&mut self, name: &'static str) -> Result<(), EngineError> {
         self.history.push(name);
+        if self.lose_link_at == Some(name) {
+            self.lose_link_at = None;
+            self.link = None;
+            return Err(EngineError::RoutingVerification);
+        }
         if self.fail_at == Some(name) {
             Err(EngineError::Netlink)
         } else {

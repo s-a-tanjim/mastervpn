@@ -40,7 +40,10 @@ class CounterFiles(unittest.TestCase):
                 query = packet(name.upper(), kind)
                 reply = dns.response(query, counts)
                 dns.validate_reply(reply, query, kind, addresses)
-        self.assertEqual(controller.dns_counts(self.path), {"probe": 2, "endpoint": 2, "other": 0})
+        # Domain-rule probe names count as "other": only probe/endpoint are named.
+        other = sum(len(addresses) for name, addresses in dns.RECORDS.items()
+                    if name not in (dns.NAME, dns.ENDPOINT_NAME))
+        self.assertEqual(controller.dns_counts(self.path), {"probe": 2, "endpoint": 2, "other": other})
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
         with self.assertRaises(FileExistsError):
             dns.Counts(self.path)
@@ -153,7 +156,7 @@ class StreamFixture(unittest.IsolatedAsyncioTestCase):
 class ControllerAssertions(unittest.TestCase):
     def test_selected_scope_requires_matching_summary_journal_and_guard(self):
         destinations = ["10.200.0.2/32", "fdc0:200::2/128"]
-        snapshot = {"routing": {"mode": "split", "destinationCount": 2}}
+        snapshot = {"routing": {"mode": "split", "destinationCount": 2, "localNetworksExcluded": False}}
         record = {"routing": True, "guard": {"destinations": destinations}}
         controller.check_selected_policy(snapshot, record, destinations)
         for summary in [None, {"mode": "full", "destinationCount": 2}, {"mode": "split", "destinationCount": 1}]:

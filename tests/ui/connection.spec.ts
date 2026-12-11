@@ -150,15 +150,17 @@ async function networkFixture(
                     allowBootstrapDns: boolean;
                     allowLan: boolean;
                     destinations: string[];
+                    domains: null;
                     username: string;
                     password: string;
                     response: string;
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,expectedRevision,password,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,destinations,domains,expectedRevision,password,remote,response,username" ||
                     typeof input.allowLan !== "boolean" ||
                     input.expectedRevision !== 1 ||
+                    input.domains !== null ||
                     ![0, 1, 2].includes(input.remote) ||
                     typeof input.allowBootstrapDns !== "boolean" ||
                     (input.remote === 2 && !input.allowBootstrapDns) ||
@@ -177,17 +179,19 @@ async function networkFixture(
                     allowBootstrapDns: boolean;
                     allowLan: boolean;
                     destinations: string[] | null;
+                    domains: null;
                   };
                   if (
                     Object.keys(args).sort().join() !== "id,input" ||
                     args.id !== id ||
                     input?.expectedRevision !== records[0]?.revision ||
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,expectedRevision" ||
+                      "allowBootstrapDns,allowLan,destinations,domains,expectedRevision" ||
                     typeof input.allowBootstrapDns !== "boolean" ||
                     typeof input.allowLan !== "boolean" ||
                     (input.destinations !== null &&
                       !Array.isArray(input.destinations)) ||
+                    input.domains !== null ||
                     (hostname && !input.allowBootstrapDns)
                   )
                     throw "Review the current profile and its DNS lookup first.";
@@ -312,6 +316,7 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
         allowBootstrapDns: false,
         allowLan: false,
         destinations: ["10.8.0.0/24", "fd00::/64"],
+        domains: null,
       },
     },
   });
@@ -361,6 +366,7 @@ test("hostname lookup requires fresh approval before a WireGuard connect request
           allowBootstrapDns: true,
           allowLan: false,
           destinations: null,
+          domains: null,
         },
       },
     },
@@ -460,6 +466,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
           allowBootstrapDns: false,
           allowLan: false,
           destinations: null,
+          domains: null,
         },
       },
     },
@@ -701,6 +708,7 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         allowBootstrapDns: false,
         allowLan: false,
         destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
+        domains: null,
         username: "synthetic-user",
         password: "synthetic-password",
         response: "fresh-synthetic-code",
@@ -768,6 +776,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
           allowBootstrapDns: false,
           allowLan: false,
           destinations: null,
+          domains: null,
         },
       },
     },

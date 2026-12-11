@@ -1,4 +1,5 @@
 //! Owned policy routing only. DNS and traffic filtering are separate requirements.
+use super::domains::LearnedRoutes;
 use super::{EngineError, backend::cancelled};
 use futures_util::{Stream, StreamExt};
 use mastervpn_core::policy::RoutePlan;
@@ -145,21 +146,41 @@ impl LinuxRoutes {
     }
 
     pub async fn apply(&self, index: u32, table: u32, plan: &RoutePlan) -> Result<(), EngineError> {
+        self.apply_with(index, table, plan, None).await
+    }
+
+    async fn add_route(&self, message: RouteMessage, cancellable: bool) -> Result<(), EngineError> {
+        self.bounded(
+            async {
+                self.handle
+                    .route()
+                    .add(message)
+                    .execute()
+                    .await
+                    .map_err(|_| EngineError::Netlink)
+            },
+            cancellable,
+        )
+        .await
+    }
+
+    /// `learned` is present while domain rules are active: their host routes
+    /// join the table, and both families' policy rules exist so an answer of
+    /// either family can be routed.
+    pub async fn apply_with(
+        &self,
+        index: u32,
+        table: u32,
+        plan: &RoutePlan,
+        learned: Option<&LearnedRoutes>,
+    ) -> Result<(), EngineError> {
         // Populate the table before making it reachable from policy rules.
         for prefix in plan.destinations() {
             let message = route_message(index, table, prefix.addr(), prefix.prefix_len())?;
-            self.bounded(
-                async {
-                    self.handle
-                        .route()
-                        .add(message)
-                        .execute()
-                        .await
-                        .map_err(|_| EngineError::Netlink)
-                },
-                true,
-            )
-            .await?;
+            self.add_route(message, true).await?;
+        }
+        if let Some(learned) = learned {
+            self.add_learned(index, table, learned, true).await?;
         }
         for prefix in plan.blocked() {
             let message = blocked_route_message(table, prefix.addr(), prefix.prefix_len())?;
@@ -177,12 +198,7 @@ impl LinuxRoutes {
             .await?;
         }
         for (_, family) in families() {
-            if plan
-                .destinations()
-                .iter()
-                .chain(plan.blocked())
-                .any(|prefix| address_family(prefix.addr()) == family)
-            {
+            if needs_rule(plan, learned.is_some(), family) {
                 let mut request = self.handle.rule().add();
                 *request.message_mut() = rule_message(family, table);
                 self.bounded(
@@ -192,7 +208,27 @@ impl LinuxRoutes {
                 .await?;
             }
         }
-        self.verify(index, table, plan).await
+        self.verify_with(index, table, plan, learned).await
+    }
+
+    /// Host routes for addresses the forwarder learned: through the tunnel,
+    /// or `throw` so the lookup continues in the main table.
+    pub async fn add_learned(
+        &self,
+        index: u32,
+        table: u32,
+        learned: &LearnedRoutes,
+        cancellable: bool,
+    ) -> Result<(), EngineError> {
+        for address in &learned.tunnel {
+            let message = route_message(index, table, *address, host_length(*address))?;
+            self.add_route(message, cancellable).await?;
+        }
+        for address in &learned.direct {
+            let message = throw_route_message(table, *address)?;
+            self.add_route(message, cancellable).await?;
+        }
+        Ok(())
     }
 
     pub async fn verify(
@@ -200,6 +236,16 @@ impl LinuxRoutes {
         index: u32,
         table: u32,
         plan: &RoutePlan,
+    ) -> Result<(), EngineError> {
+        self.verify_with(index, table, plan, None).await
+    }
+
+    pub async fn verify_with(
+        &self,
+        index: u32,
+        table: u32,
+        plan: &RoutePlan,
+        learned: Option<&LearnedRoutes>,
     ) -> Result<(), EngineError> {
         if plan
             .destinations()
@@ -219,6 +265,18 @@ impl LinuxRoutes {
                 .iter()
                 .filter(|prefix| address_family(prefix.addr()) == family)
                 .collect();
+            let empty = LearnedRoutes::default();
+            let learned_routes = learned.unwrap_or(&empty);
+            let tunnel: Vec<_> = learned_routes
+                .tunnel
+                .iter()
+                .filter(|address| address_family(**address) == family)
+                .collect();
+            let direct: Vec<_> = learned_routes
+                .direct
+                .iter()
+                .filter(|address| address_family(**address) == family)
+                .collect();
             let rules = self.rules(version, true).await?;
             if !standard_rules(rules.iter().filter(|rule| !owns_rule(rule, table))) {
                 return Err(EngineError::RoutingVerification);
@@ -227,7 +285,7 @@ impl LinuxRoutes {
                 .iter()
                 .filter(|rule| rule_table(rule) == table)
                 .collect();
-            if relevant.len() != usize::from(!expected.is_empty() || !blocked.is_empty())
+            if relevant.len() != usize::from(needs_rule(plan, learned.is_some(), family))
                 || relevant.iter().any(|rule| !owns_rule(rule, table))
             {
                 return Err(EngineError::RoutingVerification);
@@ -238,7 +296,17 @@ impl LinuxRoutes {
                 .into_iter()
                 .filter(|route| route_table(route) == table)
                 .collect();
-            if routes.len() != expected.len() + blocked.len()
+            if routes.len() != expected.len() + blocked.len() + tunnel.len() + direct.len()
+                || tunnel.iter().any(|address| {
+                    !routes.iter().any(|route| {
+                        matches_route(route, index, table, **address, host_length(**address))
+                    })
+                })
+                || direct.iter().any(|address| {
+                    !routes
+                        .iter()
+                        .any(|route| matches_throw_route(route, table, **address))
+                })
                 || expected.iter().any(|prefix| {
                     !routes.iter().any(|route| {
                         matches_route(route, index, table, prefix.addr(), prefix.prefix_len())
@@ -277,8 +345,9 @@ impl LinuxRoutes {
         check_addresses(&addresses, index, expected)
     }
 
-    /// Removes the owned policy rules, then the owned unreachable routes that
-    /// block a family. Tunnel routes disappear with their link instead.
+    /// Removes the owned policy rules, then the owned unreachable and throw
+    /// routes, which are not tied to a link. Tunnel routes disappear with
+    /// their link instead.
     pub async fn remove_rules(&self, table: u32) -> Result<(), EngineError> {
         self.remove_policy_rules(table).await?;
         for (_, family) in families() {
@@ -482,14 +551,50 @@ fn blocked_route_message(
         .build())
 }
 
-/// Any unreachable route this adapter's protocol placed in the session table.
+/// Any unreachable or throw route this adapter's protocol placed in the
+/// session table: the routes that outlive the tunnel link.
 fn owns_blocked_route(route: &RouteMessage, table: u32) -> bool {
     route_table(route) == table
-        && route.header.kind == RouteType::Unreachable
+        && matches!(route.header.kind, RouteType::Unreachable | RouteType::Throw)
         && route.header.protocol == PROTOCOL
 }
 
+fn needs_rule(plan: &RoutePlan, domains: bool, family: AddressFamily) -> bool {
+    domains
+        || plan
+            .destinations()
+            .iter()
+            .chain(plan.blocked())
+            .any(|prefix| address_family(prefix.addr()) == family)
+}
+
+fn host_length(address: IpAddr) -> u8 {
+    if address.is_ipv4() { 32 } else { 128 }
+}
+
+fn throw_route_message(table: u32, address: IpAddr) -> Result<RouteMessage, EngineError> {
+    Ok(RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(address, host_length(address))
+        .map_err(|_| EngineError::InvalidConfiguration)?
+        .table_id(table)
+        .kind(RouteType::Throw)
+        .protocol(PROTOCOL)
+        .priority(METRIC)
+        .scope(RouteScope::Universe)
+        .build())
+}
+
+fn matches_throw_route(route: &RouteMessage, table: u32, address: IpAddr) -> bool {
+    route.header.kind == RouteType::Throw
+        && matches_detached_route(route, table, address, host_length(address))
+}
+
 fn matches_blocked_route(route: &RouteMessage, table: u32, address: IpAddr, prefix: u8) -> bool {
+    route.header.kind == RouteType::Unreachable
+        && matches_detached_route(route, table, address, prefix)
+}
+
+fn matches_detached_route(route: &RouteMessage, table: u32, address: IpAddr, prefix: u8) -> bool {
     if !owns_blocked_route(route, table)
         || route.header.address_family != address_family(address)
         || route.header.destination_prefix_length != prefix

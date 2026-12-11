@@ -3,7 +3,12 @@
 export type Protocol = "WireGuard" | "OpenVPN";
 
 export type RoutingMode =
-  "full" | "ipv4Only" | "ipv6Only" | "split" | "serverAssigned";
+  | "full"
+  | "ipv4Only"
+  | "ipv6Only"
+  | "split"
+  | "serverAssigned"
+  | "exceptSelected";
 
 export type StorageMode = "keychain" | "session";
 
@@ -80,6 +85,12 @@ export type WireGuardConnectionOptions = {
   requiresBootstrapDns: boolean;
 };
 
+export type DomainRulesInput = {
+  tunnel: Array<string>;
+  direct: Array<string>;
+  fixed: Array<string>;
+};
+
 export type WireGuardConnectInput = {
   expectedRevision: number;
   allowBootstrapDns: boolean;
@@ -88,6 +99,10 @@ export type WireGuardConnectInput = {
    * Leave the networks this computer is attached to off the tunnel.
    */
   allowLan: boolean;
+  /**
+   * Only with `destinations` from the same routing map.
+   */
+  domains: DomainRulesInput | null;
 };
 
 export type OpenVpnConnectionOptions = {
@@ -123,6 +138,7 @@ export type OpenVpnConnectInput = {
    * Leave the networks this computer is attached to off the tunnel.
    */
   allowLan: boolean;
+  domains: DomainRulesInput | null;
   username: string;
   password: string;
   response: string;
@@ -218,6 +234,23 @@ export type ConnectionHistory = {
   events: Array<ConnectionTransition>;
 };
 
+export type DomainActivity = {
+  patterns: number;
+  /**
+   * Addresses learned from answers and routed through the tunnel.
+   */
+  tunnelAddresses: number;
+  /**
+   * Addresses learned from answers and sent direct.
+   */
+  directAddresses: number;
+  /**
+   * Answer records withheld because their address could not take the
+   * ruled exit (for example IPv6 when the tunnel has none).
+   */
+  withheld: number;
+};
+
 export type SessionRouting = {
   /**
    * The routing the user chose; with `local_networks_excluded`, minus the
@@ -226,6 +259,10 @@ export type SessionRouting = {
   mode: RoutingMode;
   destinationCount: number;
   localNetworksExcluded: boolean;
+  /**
+   * Present when the session enforces domain rules.
+   */
+  domains?: DomainActivity;
 };
 
 export type ConnectionSnapshot = {

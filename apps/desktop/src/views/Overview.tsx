@@ -1,8 +1,10 @@
 import { Power, RefreshCw, Settings2 } from "lucide-react";
 import type {
+  DomainActivity,
   ProfileRecord,
   ProtectionState,
   RuntimeStatus,
+  SessionRouting,
 } from "../bindings/models";
 import {
   connectionControl,
@@ -130,11 +132,12 @@ export function Overview({
   const endpoint = displayed?.summary.endpoints[0];
   const routing = active
     ? connection?.routing
-      ? `${routingLabel[connection.routing.mode]}${connection.routing.localNetworksExcluded ? " except local networks" : ""}, ${routeCount(connection.routing.destinationCount, "protected ")}`
+      ? `${sessionScope(connection.routing)}, ${routeCount(connection.routing.destinationCount, "protected ")}`
       : "Session routing is unverified"
     : displayed && connection
       ? routingLabel[displayed.summary.routing]
       : "Routing is unverified";
+  const domains = active ? connection?.routing?.domains : undefined;
   return (
     <div className="flex flex-col gap-4">
       <section
@@ -251,6 +254,7 @@ export function Overview({
               <>
                 <span>{protectionLabel(connection)}</span>
                 <span>{routing}</span>
+                {domains && <span>{domainActivity(domains)}</span>}
               </>
             }
           />
@@ -310,4 +314,17 @@ export function Overview({
 
 function routeCount(count: number, kind = ""): string {
   return `${count} ${kind}${count === 1 ? "route" : "routes"}`;
+}
+
+function sessionScope(routing: SessionRouting): string {
+  if (!routing.localNetworksExcluded) return routingLabel[routing.mode];
+  return routing.mode === "exceptSelected"
+    ? "All except selected destinations and local networks"
+    : `${routingLabel[routing.mode]} except local networks`;
+}
+
+/** Live counts from the controller's DNS forwarder for this session. */
+export function domainActivity(domains: DomainActivity): string {
+  const withheld = domains.withheld > 0 ? `, ${domains.withheld} withheld` : "";
+  return `Domain rules: ${domains.tunnelAddresses} ${domains.tunnelAddresses === 1 ? "address" : "addresses"} via tunnel, ${domains.directAddresses} direct${withheld}`;
 }

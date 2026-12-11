@@ -159,7 +159,8 @@ def check_retry_policy(before, after):
 
 
 def check_selected_policy(snapshot, record, destinations):
-    require(snapshot.get("routing") == {"mode": "split", "destinationCount": len(destinations)},
+    require(snapshot.get("routing") == {"mode": "split", "destinationCount": len(destinations),
+                                       "localNetworksExcluded": False},
             "Controller did not report the selected session scope.")
     require(record["routing"] is True and record["guard"]["destinations"] == destinations,
             "Selected destinations did not reach the owned routing and guard policy.")
@@ -298,7 +299,8 @@ def isolated_test(binary, profile_path, counts_path):
                         require(len(route) == 1 and route[0]["dev"] == device, "Unexpected selected/bypassed route.")
                 check_dns_blocked()
             else:
-                require(connected.get("routing") == {"mode": "full", "destinationCount": 2},
+                require(connected.get("routing") == {"mode": "full", "destinationCount": 2,
+                                                     "localNetworksExcluded": False},
                         "Controller omitted the full-session routing summary.")
             require(record["version"] == 6, "Missing session ownership journal.")
             require(record["session"] == {"uid": OWNER, "sessionId": session,

@@ -113,6 +113,24 @@ pub struct SessionRouting {
     pub destination_count: u32,
     #[serde(default)]
     pub local_networks_excluded: bool,
+    /// Present when the session enforces domain rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub domains: Option<DomainActivity>,
+}
+
+/// What the controller's domain-rule forwarder has done this session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainActivity {
+    pub patterns: u32,
+    /// Addresses learned from answers and routed through the tunnel.
+    pub tunnel_addresses: u32,
+    /// Addresses learned from answers and sent direct.
+    pub direct_addresses: u32,
+    /// Answer records withheld because their address could not take the
+    /// ruled exit (for example IPv6 when the tunnel has none).
+    pub withheld: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

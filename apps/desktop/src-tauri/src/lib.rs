@@ -539,6 +539,7 @@ mod tests {
                 mode: mastervpn_core::model::RoutingMode::Split,
                 destination_count: 2,
                 local_networks_excluded: false,
+                domains: None,
             }),
             history: Default::default(),
             statistics: None,

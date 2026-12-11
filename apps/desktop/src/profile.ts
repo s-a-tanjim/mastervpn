@@ -61,6 +61,7 @@ export const routingLabel: Record<RoutingMode, string> = {
   ipv6Only: "IPv6 default route",
   split: "Selected destinations",
   serverAssigned: "Negotiated on connection",
+  exceptSelected: "All except selected destinations",
 };
 
 export function nameFromFile(filename: string): string {

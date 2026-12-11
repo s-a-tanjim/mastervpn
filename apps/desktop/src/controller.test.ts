@@ -60,10 +60,12 @@ describe("controller snapshot ownership", () => {
       allowBootstrapDns: true,
       allowLan: false,
       destinations: ["10.8.0.0/24"],
+      domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
     };
     const command = controller.connect("profile", input);
     input.allowBootstrapDns = false;
     input.destinations[0] = "0.0.0.0/0";
+    input.domains.tunnel[0] = "example.org";
     await controller.connect("profile", input);
     expect(transport.connect).toHaveBeenCalledTimes(1);
     expect(transport.connect).toHaveBeenCalledWith("profile", {
@@ -71,6 +73,7 @@ describe("controller snapshot ownership", () => {
       allowBootstrapDns: true,
       allowLan: false,
       destinations: ["10.8.0.0/24"],
+      domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
     });
     reply.reject(new Error("Lost acknowledgement"));
     await command;
@@ -111,6 +114,7 @@ describe("controller snapshot ownership", () => {
       allowBootstrapDns: true,
       allowLan: false,
       destinations: ["0.0.0.0/0", "::/0"],
+      domains: null,
       username: "synthetic-user",
       password: "synthetic-password",
       response: "synthetic-code",

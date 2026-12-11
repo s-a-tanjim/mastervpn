@@ -6,7 +6,10 @@ import {
   compileRouting,
   connectRouting,
   defaultPlan,
+  domainSentence,
   normalizeNetwork,
+  readEntry,
+  routingSentence,
   type RoutingPlan,
 } from "./routing-plan";
 
@@ -170,16 +173,16 @@ describe("routing map compilation", () => {
       rules: [
         rule("idle", "10.9.0.0/16", null),
         rule("empty", "", "direct"),
-        rule("named", "intranet.example", "direct"),
+        rule("named", "intra_net.example", "direct"),
         rule("bad", "10.0.0.0/33", "direct"),
       ],
     };
     const compiled = compileRouting(plan, summary);
     expect(compiled.destinations).toEqual(["0.0.0.0/0", "::/0"]);
     expect(blocking(plan)).toEqual(["named", "bad"]);
-    expect(compiled.issues.map((issue) => issue.message).join(" ")).toContain(
-      "domain rules are not available yet",
-    );
+    const messages = compiled.issues.map((issue) => issue.message);
+    expect(messages[2]).toContain("is not a network or a hostname");
+    expect(messages[3]).toContain("is not a network. Use CIDR notation");
     expect(
       compiled.issues.filter((issue) => !issue.blocking).map((i) => i.target),
     ).toEqual(["idle", "empty"]);
@@ -270,16 +273,316 @@ describe("saved routing maps on connect", () => {
     };
     expect(
       connectRouting(plans, { ...profile, storage: "session", summary }),
-    ).toEqual({ destinations: ["10.8.0.0/24"] });
+    ).toEqual({ destinations: ["10.8.0.0/24"], domains: null });
     expect(
       connectRouting(plans, {
         ...profile,
         storage: "session",
         summary: { ...summary, routes: ["192.168.0.0/16"] },
       }),
-    ).toEqual({ destinations: null });
+    ).toEqual({ destinations: null, domains: null });
     expect(
       connectRouting({}, { ...profile, storage: "session", summary }),
     ).toBeNull();
+    const named = {
+      p: {
+        fallback: "direct" as const,
+        rules: [
+          rule("office", "10.8.0.0/24", "tunnel"),
+          rule("sites", "https://Example.com/a, *.stream.test", "tunnel"),
+        ],
+      },
+    };
+    expect(
+      connectRouting(named, { ...profile, storage: "session", summary }),
+    ).toEqual({
+      destinations: ["10.8.0.0/24"],
+      domains: {
+        tunnel: ["*.stream.test", "example.com"],
+        direct: [],
+        fixed: ["10.8.0.0/24"],
+      },
+    });
+  });
+});
+
+describe("domain rules", () => {
+  it("reads hostnames, wildcards and URLs the way the controller does", () => {
+    expect(readEntry("10.2.3.4/8")).toEqual({
+      kind: "network",
+      value: "10.0.0.0/8",
+    });
+    for (const [text, value] of [
+      ["Example.COM.", "example.com"],
+      ["*.Example.com", "*.example.com"],
+      ["bücher.example", "xn--bcher-kva.example"],
+      ["*.BÜCHER.example", "*.xn--bcher-kva.example"],
+      ["a-b.c1.test", "a-b.c1.test"],
+      [`${"a".repeat(63)}.test`, `${"a".repeat(63)}.test`],
+    ])
+      expect(readEntry(text), text).toEqual({ kind: "name", value });
+    for (const [text, value] of [
+      ["https://Example.com/videos?x=1", "example.com"],
+      ["http://user@example.com:8443/", "example.com"],
+      ["example.com/path", "example.com"],
+      ["example.com:443", "example.com"],
+      ["https://*.example.com/", "*.example.com"],
+    ])
+      expect(readEntry(text), text).toEqual({
+        kind: "name",
+        value,
+        from: text,
+      });
+    for (const [text, error] of [
+      ["com", "bare"],
+      ["*.com", "bare"],
+      ["intranet.", "bare"],
+      ["a*.example.com", "wildcard"],
+      ["www.*.example.com", "wildcard"],
+      ["**.example.com", "wildcard"],
+      ["*", "wildcard"],
+      ["10.0.0.0/33", "network"],
+      ["fd00::/129", "network"],
+      ["10.0.0", "network"],
+      ["*.10.0.0.1", "invalid"],
+      ["https://10.0.0.1/", "invalid"],
+      ["https:///path", "invalid"],
+      ["exa mple.com", "invalid"],
+      ["-bad.example.com", "invalid"],
+      ["bad-.example.com", "invalid"],
+      ["under_score.example.com", "invalid"],
+      ["a..example.com", "invalid"],
+      [`${"a".repeat(64)}.test`, "invalid"],
+      [`${"abcdefghi.".repeat(26)}com`, "invalid"],
+    ])
+      expect(readEntry(text), text).toMatchObject({ kind: "invalid", error });
+  });
+
+  it("compiles names per exit beside every network wired by hand", () => {
+    const compiled = compileRouting(
+      {
+        fallback: "direct",
+        rules: [
+          rule("office", "10.8.0.9/24, fd00::/64", "tunnel"),
+          rule("stream", "*.Stream.test\nvideo.test, video.test.", "tunnel"),
+          rule("bank", "bank.test, 192.0.2.0/24", "direct"),
+          rule("idle", "idle.test, 198.51.100.0/24", null),
+        ],
+      },
+      summary,
+    );
+    expect(compiled.valid).toBe(true);
+    expect(compiled.destinations).toEqual(["10.8.0.0/24", "fd00::/64"]);
+    expect(compiled.domains).toEqual({
+      tunnel: ["*.stream.test", "video.test"],
+      direct: ["bank.test"],
+      fixed: ["10.8.0.0/24", "192.0.2.0/24", "fd00::/64"],
+    });
+    // Names sent direct change nothing when everything else goes direct.
+    expect(compiled.issues).toEqual([
+      expect.objectContaining({ target: "idle", blocking: false }),
+      {
+        target: "bank",
+        message:
+          "Its names change nothing: everything else already goes direct.",
+        blocking: false,
+      },
+    ]);
+    // With IPv6 sent direct by hand, tunnel names still move IPv6.
+    const sites = rule("sites", "video.test", "tunnel");
+    expect(
+      compileRouting({ fallback: "tunnel", rules: [sites] }, summary).issues,
+    ).toEqual([expect.objectContaining({ target: "sites", blocking: false })]);
+    expect(
+      compileRouting(
+        { fallback: "tunnel", rules: [sites, rule("v6", "::/0", "direct")] },
+        summary,
+      ).issues,
+    ).toEqual([]);
+    expect(routingSentence(compiled)).toBe(
+      "2 networks and 2 domains use the tunnel; everything else goes direct",
+    );
+    expect(domainSentence(compiled.domains)).toBe(
+      "Domain rules: 2 patterns through the tunnel, 1 pattern direct.",
+    );
+    expect(
+      compileRouting(
+        {
+          fallback: "direct",
+          rules: [rule("office", "10.8.0.0/24", "tunnel")],
+        },
+        summary,
+      ).domains,
+    ).toBeNull();
+  });
+
+  it("notes that a URL's path is ignored without blocking", () => {
+    const compiled = compileRouting(
+      {
+        fallback: "tunnel",
+        rules: [rule("video", "https://video.test/watch?v=1", "direct")],
+      },
+      summary,
+    );
+    expect(compiled.valid).toBe(true);
+    expect(compiled.issues).toEqual([
+      {
+        target: "video",
+        message:
+          "“https://video.test/watch?v=1” is read as video.test. Domain rules match hostnames, so the path is ignored.",
+        blocking: false,
+      },
+    ]);
+    expect(compiled.domains).toEqual({
+      tunnel: [],
+      direct: ["video.test"],
+      fixed: [],
+    });
+  });
+
+  it("never sends an everything-else entry as a fixed network", () => {
+    const compiled = compileRouting(
+      {
+        fallback: "direct",
+        rules: [
+          rule("all", "0.0.0.0/0, ::/0, 10.9.0.0/16", "tunnel"),
+          rule("video", "video.test", "direct"),
+        ],
+      },
+      summary,
+    );
+    expect(compiled.domains?.fixed).toEqual(["10.9.0.0/16"]);
+  });
+
+  it("refuses one name on both exits in any wildcard combination", () => {
+    for (const [first, second] of [
+      ["example.com", "Example.com."],
+      ["*.example.com", "example.com"],
+      ["example.com", "*.example.com"],
+    ]) {
+      const plan: RoutingPlan = {
+        fallback: "direct",
+        rules: [
+          rule("first", `10.8.0.0/24, ${first}`, "tunnel"),
+          rule("second", second, "direct"),
+        ],
+      };
+      expect(blocking(plan), first).toEqual(["second"]);
+    }
+    const compiled = compileRouting(
+      {
+        fallback: "direct",
+        rules: [
+          rule("first", "10.8.0.0/24, *.example.com", "tunnel"),
+          rule("second", "example.com", "direct"),
+        ],
+      },
+      summary,
+    );
+    expect(compiled.issues[0].message).toBe(
+      "example.com is also sent through the tunnel by “first” as *.example.com. Keep it in one destination.",
+    );
+    // Duplicates on one exit collapse; a longer name may take the other exit.
+    expect(
+      compileRouting(
+        {
+          fallback: "direct",
+          rules: [
+            rule("a", "10.8.0.0/24, a.test, A.test", "tunnel"),
+            rule("b", "a.test, *.a.test", "tunnel"),
+            rule("c", "cdn.a.test", "direct"),
+          ],
+        },
+        summary,
+      ).domains,
+    ).toEqual({
+      tunnel: ["*.a.test", "a.test"],
+      direct: ["cdn.a.test"],
+      fixed: ["10.8.0.0/24"],
+    });
+  });
+
+  it("allows at most 256 patterns across both exits", () => {
+    const names = (count: number, offset = 0) =>
+      Array.from({ length: count }, (_, i) => `h${i + offset}.test`).join(",");
+    const plan = (count: number): RoutingPlan => ({
+      fallback: "direct",
+      rules: [
+        rule("office", `10.8.0.0/24, ${names(count - 6)}`, "tunnel"),
+        rule("direct", names(6, 1000), "direct"),
+      ],
+    });
+    expect(compileRouting(plan(256), summary).valid).toBe(true);
+    expect(blocking(plan(257))).toEqual(["plan"]);
+    expect(
+      compileRouting(plan(257), summary).issues.find(
+        (issue) => issue.target === "plan",
+      )?.message,
+    ).toBe("This map lists 257 domain patterns. Keep it to 256 or fewer.");
+  });
+
+  it("needs a tunnel network for lookups when only names use the tunnel", () => {
+    const plan: RoutingPlan = {
+      fallback: "direct",
+      rules: [rule("sites", "example.com", "tunnel")],
+    };
+    const compiled = compileRouting(plan, summary);
+    expect(blocking(plan)).toEqual(["tunnel"]);
+    expect(compiled.issues[0].message).toContain(
+      "Names are looked up through the tunnel",
+    );
+    const fixed = applyFix(plan, compiled.issues[0].fix!, summary);
+    expect(compileRouting(fixed, summary)).toMatchObject({
+      destinations: ["10.8.0.1/32"],
+      domains: { tunnel: ["example.com"], fixed: ["10.8.0.1/32"] },
+      valid: true,
+    });
+  });
+
+  it("presents exclude mode as the tunnel minus its exceptions", () => {
+    const sentence = (rules: RoutingPlan["rules"], profile = summary) =>
+      routingSentence(compileRouting({ fallback: "tunnel", rules }, profile));
+    const home = rule("home", "192.168.0.0/16, fc00::/7", "direct");
+    const compiled = compileRouting(
+      { fallback: "tunnel", rules: [home] },
+      summary,
+    );
+    expect(compiled.direct).toEqual(["192.168.0.0/16", "fc00::/7"]);
+    expect(compiled.defaults).toEqual({ ipv4: "tunnel", ipv6: "tunnel" });
+    expect(sentence([home])).toBe(
+      "All traffic uses the tunnel except 2 networks",
+    );
+    expect(
+      sentence([home, rule("sites", "video.test, *.bank.test", "direct")]),
+    ).toBe("All traffic uses the tunnel except 2 networks and 2 domains");
+    expect(sentence([rule("sites", "video.test", "direct")])).toBe(
+      "All traffic uses the tunnel except 1 domain",
+    );
+    expect(sentence([])).toBe("All traffic uses the tunnel");
+    expect(
+      sentence([
+        rule("home", "192.168.0.0/16", "direct"),
+        rule("v6", "::/0", "direct"),
+      ]),
+    ).toBe("All IPv4 uses the tunnel except 1 network; other IPv6 is blocked");
+    expect(
+      sentence([rule("v4", "0.0.0.0/0", "direct")], {
+        ...summary,
+        dnsServers: [],
+      }),
+    ).toBe("All IPv6 uses the tunnel; IPv4 goes direct");
+    // Nested inside a tunnel network, a direct network is still an exception.
+    expect(
+      compileRouting(
+        {
+          fallback: "direct",
+          rules: [
+            rule("office", "10.0.0.0/8", "tunnel"),
+            rule("guest", "10.9.0.0/16", "direct"),
+          ],
+        },
+        { ...summary, dnsServers: [] },
+      ).direct,
+    ).toEqual(["10.9.0.0/16"]);
   });
 });

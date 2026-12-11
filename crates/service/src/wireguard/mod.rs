@@ -4,7 +4,9 @@ mod backend;
 mod bootstrap;
 mod deployment;
 pub(crate) mod dns;
+pub(crate) mod domains;
 mod firewall;
+mod forwarder;
 mod journal;
 mod lab;
 pub mod openvpn;
@@ -194,6 +196,23 @@ trait Backend {
     async fn verify_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError>;
+    /// Domain rules: the session state the Linux backend's route and guard
+    /// operations include. Test backends ignore it.
+    fn set_domains(&mut self, _state: Option<std::sync::Arc<domains::DomainState>>) {}
+    /// Serves the domain-rule forwarder on the tunnel at `index`.
+    async fn start_forwarder(
+        &mut self,
+        _id: Uuid,
+        _policy: &GuardPolicy,
+        _index: u32,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn stop_forwarder(&mut self) {}
+    /// After the link's DNS points at the forwarder: refresh cached answers.
+    fn prime_domains(&mut self) {}
+    /// OpenVPN: the negotiated tunnel addresses decide what can be carried.
+    fn tunnel_addresses(&mut self, _addresses: &[ipnet::IpNet]) {}
 }
 
 #[must_use = "Explicitly stop the device and verify cleanup before dropping it."]
@@ -213,6 +232,7 @@ struct Device<B: Backend> {
     dns_uncertain: bool,
     prepared: Option<Prepared>,
     peers: Vec<String>,
+    domains: Option<std::sync::Arc<domains::DomainState>>,
 }
 
 struct Prepared {
@@ -248,7 +268,14 @@ impl<B: Backend> Device<B> {
             dns_uncertain: false,
             prepared: None,
             peers: vec![],
+            domains: None,
         }
+    }
+
+    /// Domain rules for the next connection; `None` for none.
+    fn set_domains(&mut self, state: Option<std::sync::Arc<domains::DomainState>>) {
+        self.backend.set_domains(state.clone());
+        self.domains = state;
     }
 
     async fn start(
@@ -306,11 +333,22 @@ impl<B: Backend> Device<B> {
             return Err(EngineError::InvalidConfiguration);
         }
         let table = routing::table_id(self.id);
+        // A guarded retry keeps the session's forwarder address: the retained
+        // guard and the journal name it.
+        let listen = retry
+            .then(|| self.guard.as_ref().and_then(GuardPolicy::domains))
+            .flatten()
+            .map(|domains| domains.listen())
+            .unwrap_or_else(domains::forwarder_address);
         let guard = routes
             .map(|plan| {
                 let dns = DnsPlan::compile(config, plan)
                     .map_err(|_| EngineError::InvalidConfiguration)?;
-                GuardPolicy::compile(plan, endpoints)?.with_dns(dns)
+                let guard = GuardPolicy::compile(plan, endpoints)?.with_dns(dns)?;
+                match &self.domains {
+                    Some(state) => guard.with_domains(state.rules().clone(), listen),
+                    None => Ok(guard),
+                }
             })
             .transpose()?;
         let payload = config
@@ -412,8 +450,18 @@ impl<B: Backend> Device<B> {
                     .await?;
             }
             self.owned().await?.ok_or(EngineError::NotRunning)?;
-            if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::dns) {
-                self.backend.apply_dns(identity.index, dns).await?;
+            // The forwarder must be listening before resolved is pointed at it.
+            if let Some(guard) = self
+                .guard
+                .as_ref()
+                .filter(|guard| guard.domains().is_some())
+            {
+                self.backend
+                    .start_forwarder(self.id, guard, identity.index)
+                    .await?;
+            }
+            if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns) {
+                self.backend.apply_dns(identity.index, &dns).await?;
                 self.owned().await?.ok_or(EngineError::NotRunning)?;
             }
             self.backend.activate(identity.index).await?;
@@ -429,6 +477,7 @@ impl<B: Backend> Device<B> {
                     .permit_guard(self.id, guard, identity.index)
                     .await?;
             }
+            self.backend.prime_domains();
             Ok(())
         }
         .await;
@@ -462,6 +511,8 @@ impl<B: Backend> Device<B> {
         if self.dns_uncertain && !release_protection {
             return Err(EngineError::DnsUncertain);
         }
+        // No more answers are placed once cleanup starts.
+        self.backend.stop_forwarder();
         if !self.creation_attempted {
             return Ok(());
         }
@@ -472,9 +523,9 @@ impl<B: Backend> Device<B> {
         }
         let identity = self.owned().await?;
         if let Some(identity) = &identity
-            && let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::dns)
+            && let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns)
         {
-            let result = self.backend.clear_dns(identity.index, dns).await;
+            let result = self.backend.clear_dns(identity.index, &dns).await;
             self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
             result?;
         }
@@ -536,15 +587,32 @@ impl<B: Backend> Device<B> {
                 .verify_guard(self.id, guard, self.index)
                 .await?;
         }
-        if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::dns)
+        if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns)
             && let Some(index) = self.index
         {
-            self.backend.verify_dns(index, dns).await?;
+            self.backend.verify_dns(index, &dns).await?;
         }
         self.backend.stats(&self.name, &self.peers).await
     }
 
+    /// A link deleted while it is being checked takes its routes and DNS with
+    /// it; report that as tunnel loss, which the guarded retry handles, rather
+    /// than as a policy fault that ends the session.
     async fn verify(
+        &mut self,
+        config: &WireGuardConfig,
+        routes: &RoutePlan,
+    ) -> Result<DeviceStats, EngineError> {
+        let result = self.verify_policy(config, routes).await;
+        if matches!(&result, Err(error) if !matches!(error, EngineError::NotRunning | EngineError::Cancelled))
+            && !matches!(self.owned().await, Ok(Some(identity)) if identity.up)
+        {
+            return Err(EngineError::NotRunning);
+        }
+        result
+    }
+
+    async fn verify_policy(
         &mut self,
         config: &WireGuardConfig,
         routes: &RoutePlan,

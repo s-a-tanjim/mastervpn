@@ -26,7 +26,7 @@ import {
   defaultPlan,
   networkList,
   newRule,
-  normalizeNetwork,
+  readEntry,
   routingSentence,
   samePlan,
   type CompiledRouting,
@@ -245,6 +245,12 @@ function Outcome({
 }) {
   const general = compiled.issues.filter((issue) => issue.target === "plan");
   const shown = compiled.destinations.slice(0, SHOWN_DESTINATIONS);
+  const { ipv4, ipv6 } = compiled.defaults;
+  // Exclude mode: everything uses the tunnel apart from what is sent direct.
+  const except = ipv4 === "tunnel" && ipv6 === "tunnel";
+  const carved = ipv4 === "tunnel" || ipv6 === "tunnel" ? compiled.direct : [];
+  const tunnelNames = compiled.domains?.tunnel ?? [];
+  const directNames = compiled.domains?.direct ?? [];
   return (
     <Card
       className="routing-outcome gap-4"
@@ -274,6 +280,10 @@ function Outcome({
               </h3>
               {compiled.full ? (
                 <p className="text-sm">All IPv4 and IPv6 traffic.</p>
+              ) : except ? (
+                <p className="text-sm">
+                  All IPv4 and IPv6 traffic, except what goes direct.
+                </p>
               ) : (
                 <>
                   <Chips className="routing-destinations" values={shown} />
@@ -285,18 +295,34 @@ function Outcome({
                   )}
                 </>
               )}
+              <Names values={tunnelNames} />
             </div>
             <div className="grid content-start gap-2 bg-card p-4">
               <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
                 <Globe className="size-3.5" />
                 Direct
               </h3>
+              {carved.length > 0 && (
+                <Chips
+                  className="routing-direct"
+                  values={carved.slice(0, SHOWN_DESTINATIONS)}
+                  more={
+                    carved.length > SHOWN_DESTINATIONS &&
+                    `and ${carved.length - SHOWN_DESTINATIONS} more`
+                  }
+                />
+              )}
+              <Names values={directNames} />
               <p className="text-sm">
                 {compiled.full
-                  ? "Nothing. No destination bypasses the tunnel."
-                  : compiled.ipv6Blocked
-                    ? "Other IPv4 destinations, including your local network, use your ordinary connection. Other IPv6 is blocked while connected, so it cannot bypass the tunnel."
-                    : "Every other destination, including your local network, uses your ordinary connection."}
+                  ? directNames.length > 0
+                    ? "Only the addresses these names resolve to."
+                    : "Nothing. No destination bypasses the tunnel."
+                  : except
+                    ? "Only these destinations use your ordinary connection."
+                    : compiled.ipv6Blocked
+                      ? "Other IPv4 destinations, including your local network, use your ordinary connection. Other IPv6 is blocked while connected, so it cannot bypass the tunnel."
+                      : "Every other destination, including your local network, uses your ordinary connection."}
               </p>
             </div>
           </div>
@@ -310,8 +336,66 @@ function Outcome({
           {connected &&
             ` ${profile.name} is connected now; ${saved ? "a changed map" : "a saved map"} applies the next time you connect.`}
         </HelpText>
+        <DomainLimits wireguard={profile.summary.protocol === "WireGuard"} />
       </CardContent>
     </Card>
+  );
+}
+
+function Names({ values }: { values: string[] }) {
+  if (values.length === 0) return null;
+  return (
+    <Chips
+      kind="name"
+      className="routing-names"
+      values={values.slice(0, SHOWN_DESTINATIONS)}
+      more={
+        values.length > SHOWN_DESTINATIONS &&
+        `and ${values.length - SHOWN_DESTINATIONS} more names`
+      }
+    />
+  );
+}
+
+/** What hostname rules cannot do, stated wherever they can be added. */
+function DomainLimits({ wireguard }: { wireguard: boolean }) {
+  return (
+    <section
+      className="grid gap-1.5 rounded-lg border bg-muted/50 px-3.5 py-3 text-xs text-muted-foreground"
+      aria-labelledby="domain-limits"
+    >
+      <h3 id="domain-limits" className="font-medium text-foreground">
+        Limits of domain rules
+      </h3>
+      <ul className="grid list-disc gap-1 pl-4">
+        <li>Only hostnames are matched. URL paths are ignored.</li>
+        <li>
+          Apps that do their own DNS, for example browsers using DNS-over-HTTPS,
+          bypass the rules. MasterVPN answers Firefox's canary domain so its
+          default DNS-over-HTTPS turns off.
+        </li>
+        <li>
+          Sites that share a CDN address with a ruled site follow that site's
+          exit.
+        </li>
+        <li>
+          Names resolved before you connect follow the new rules after their
+          next lookup. MasterVPN flushes the system DNS cache and looks up exact
+          names when you connect.
+        </li>
+        <li>Names sent direct are still resolved through the tunnel's DNS.</li>
+        <li>
+          Whoever answers DNS for a name you send direct decides which addresses
+          leave outside the tunnel. Networks you wire by hand never move.
+        </li>
+        {wireguard && (
+          <li>
+            A tunnel-ruled address outside the peers' AllowedIPs is blocked,
+            never sent direct.
+          </li>
+        )}
+      </ul>
+    </section>
   );
 }
 
@@ -616,8 +700,8 @@ function RoutingGraph({
                       <strong>Add destination</strong>
                       {plan.rules.length === 0 && (
                         <small>
-                          Send chosen networks a different way from everything
-                          else.
+                          Send chosen networks or sites a different way from
+                          everything else.
                         </small>
                       )}
                     </span>
@@ -705,7 +789,8 @@ function RoutingGraph({
       </div>
       <p className="routing-legend text-xs">
         Drag a destination's dot to an exit to wire it. When destinations
-        overlap, the most specific network wins.
+        overlap, the most specific network wins. Networks win over names, and
+        the longest matching name wins among names.
       </p>
     </div>
   );
@@ -830,8 +915,13 @@ function RuleNode({
   onUpdate: (patch: Partial<RoutingRule>) => void;
   onRemove: () => void;
 }) {
-  const networks = networkList(rule.networks).map(
-    (network) => normalizeNetwork(network) ?? network,
+  const entries = networkList(rule.networks).map(readEntry);
+  const shown = entries.map((entry) => entry.value);
+  const networks = entries.flatMap((entry) =>
+    entry.kind === "network" ? [entry.value] : [],
+  );
+  const names = entries.flatMap((entry) =>
+    entry.kind === "name" ? [entry.value] : [],
   );
   return (
     <li
@@ -852,8 +942,8 @@ function RuleNode({
         <span className="routing-node-text">
           <strong>{rule.name.trim() || "Unnamed destination"}</strong>
           <small className="network-value">
-            {networks.slice(0, 2).join(", ") || "No networks yet"}
-            {networks.length > 2 && ` +${networks.length - 2}`}
+            {shown.slice(0, 2).join(", ") || "Nothing added yet"}
+            {shown.length > 2 && ` +${shown.length - 2}`}
           </small>
         </span>
         <span className="routing-via">
@@ -873,8 +963,8 @@ function RuleNode({
             )}
           </FormField>
           <FormField
-            label="Networks"
-            description="IPv4 or IPv6 in CIDR notation, separated by commas or lines."
+            label="Networks and names"
+            description="CIDRs such as 10.20.0.0/16, hostnames such as example.com, or *.example.com for subdomains only. Separate them with commas or lines."
           >
             {(id) => (
               <Textarea
@@ -885,11 +975,17 @@ function RuleNode({
                 rows={3}
                 maxLength={MAX_NETWORKS_TEXT}
                 spellCheck={false}
-                placeholder="10.20.0.0/16, fd00:20::/48"
+                placeholder="10.20.0.0/16, example.com"
                 onChange={(event) => onUpdate({ networks: event.target.value })}
               />
             )}
           </FormField>
+          {(networks.length > 0 || names.length > 0) && (
+            <div className="grid gap-1.5">
+              {networks.length > 0 && <Chips values={networks} />}
+              {names.length > 0 && <Chips kind="name" values={names} />}
+            </div>
+          )}
           <ExitChoice
             name={`exit-${rule.id}`}
             value={rule.exit}

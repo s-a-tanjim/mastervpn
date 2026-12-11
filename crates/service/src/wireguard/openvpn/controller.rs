@@ -63,9 +63,10 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 return Err(EngineError::ProtectionRetained);
             }
             let target = config.prepare_target(true, &cancel).await?;
-            let policy = GuardPolicy::openvpn(&config.routes, &target)?;
+            let policy = config.guard_policy(&target)?;
             let engine = create(config)?;
-            let (backend, journal, create) = *context.take().unwrap();
+            let (mut backend, journal, create) = *context.take().unwrap();
+            backend.set_domains(config.domains.clone());
             self.state = State::Active(Box::new(Session::new(
                 Protected {
                     engine: Some(engine),
@@ -96,7 +97,9 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(config.routes.summary())
+        let mut summary = config.routes.summary();
+        summary.domains = config.domains.as_ref().map(|state| state.activity());
+        Some(summary)
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()

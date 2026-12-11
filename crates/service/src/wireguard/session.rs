@@ -1,6 +1,7 @@
 use super::{
     Backend, Device, EngineError,
     backend::LinuxBackend,
+    domains::DomainState,
     journal::{Journal, SessionOwner},
     lab,
 };
@@ -11,10 +12,19 @@ use mastervpn_core::{
         Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, Verification,
         model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
     },
+    domain::{Carriable, DomainRules},
     policy::{DnsPlan, RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
-use std::{error::Error, io::Read, net::SocketAddr, path::Path, sync::OnceLock, time::Duration};
+use mastervpn_ipc::DomainSelection;
+use std::{
+    error::Error,
+    io::Read,
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::watch,
@@ -25,6 +35,7 @@ pub(crate) struct Configuration {
     wireguard: WireGuardConfig,
     routes: RoutePlan,
     endpoints: OnceLock<Vec<SocketAddr>>,
+    domains: Option<Arc<DomainState>>,
 }
 
 impl Configuration {
@@ -33,7 +44,7 @@ impl Configuration {
         allow_bootstrap_dns: bool,
         destinations: Option<Vec<String>>,
     ) -> Result<Self, Box<dyn Error>> {
-        Self::parse_excluding(source, allow_bootstrap_dns, destinations, &[])
+        Self::parse_excluding(source, allow_bootstrap_dns, destinations, &[], None)
     }
 
     /// `local` lists networks to leave off the tunnel (local network access).
@@ -42,11 +53,28 @@ impl Configuration {
         allow_bootstrap_dns: bool,
         destinations: Option<Vec<String>>,
         local: &[ipnet::IpNet],
+        domains: Option<DomainSelection>,
     ) -> Result<Self, Box<dyn Error>> {
         let profile = parse_profile(source)?;
         let selection = RouteSelection::from_strings(destinations.as_deref())?;
         let routes = RoutePlan::compile(&profile.wireguard, selection)?.excluding(local)?;
         DnsPlan::compile(&profile.wireguard, &routes)?;
+        let domains = domains
+            .map(|selection| -> Result<_, Box<dyn Error>> {
+                let rules =
+                    DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)?
+                        .with_fixed(local);
+                // Peers authorize what the tunnel can carry, separately from routes.
+                let authorized = profile
+                    .wireguard
+                    .peers()
+                    .iter()
+                    .flat_map(|peer| peer.allowed_ips().iter().copied())
+                    .collect();
+                let carriable = Carriable::new(profile.wireguard.addresses(), Some(authorized));
+                Ok(DomainState::new(rules, routes.clone(), Some(carriable)))
+            })
+            .transpose()?;
         let endpoints = profile
             .wireguard
             .peers()
@@ -69,6 +97,7 @@ impl Configuration {
             wireguard: profile.wireguard,
             routes,
             endpoints: pinned,
+            domains,
         })
     }
 
@@ -115,7 +144,9 @@ impl Platform for LinuxPlatform {
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(config.routes.summary())
+        let mut summary = config.routes.summary();
+        summary.domains = config.domains.as_ref().map(|state| state.activity());
+        Some(summary)
     }
 
     async fn execute(
@@ -138,6 +169,7 @@ impl Platform for LinuxPlatform {
                     self.device.backend.enable_configuration()?;
                     let endpoints = config.endpoints(self.device.journal.record().is_none() && !self.device.retry_ready && self.device.guard.is_none(), &cancel).await?;
                     self.device.journal.session(SessionOwner::new(self.owner, effect.attempt.session_id(), profile)?)?;
+                    self.device.set_domains(config.domains.clone());
                     self.device.prepare(&config.wireguard, endpoints, Some(&config.routes), self.device.retry_ready).await?;
                     Ok(Event::Prepared)
                 }

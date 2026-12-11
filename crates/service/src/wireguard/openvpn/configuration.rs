@@ -1,9 +1,11 @@
+use super::super::domains::DomainState;
 use super::{EngineError, RoutePlan, TransportTarget};
 use mastervpn_core::connection::RetryPolicy;
+use mastervpn_core::domain::DomainRules;
 use mastervpn_core::{openvpn::profile::OpenVpnProfile, policy::MAX_DESTINATIONS};
 use mastervpn_ipc::OpenVpnInput;
 use std::{
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 use tokio::sync::watch;
@@ -16,6 +18,7 @@ pub struct Configuration {
     remote: u32,
     target: OnceLock<TransportTarget>,
     pub(super) routes: RoutePlan,
+    pub(super) domains: Option<Arc<DomainState>>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     response: Mutex<Option<Zeroizing<String>>>,
@@ -70,18 +73,44 @@ impl Configuration {
             .map(|value| value.parse())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| EngineError::InvalidConfiguration)?;
+        let local = if input.allow_lan { local } else { &[] };
         let routes = RoutePlan::from_destinations(&destinations)
-            .and_then(|routes| routes.excluding(if input.allow_lan { local } else { &[] }))
+            .and_then(|routes| routes.excluding(local))
             .map_err(|_| EngineError::InvalidConfiguration)?;
+        // What the tunnel can carry is known once the server assigns addresses.
+        let domains = input
+            .domains
+            .map(|selection| {
+                DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
+                    .map(|rules| DomainState::new(rules.with_fixed(local), routes.clone(), None))
+                    .map_err(|_| EngineError::InvalidConfiguration)
+            })
+            .transpose()?;
         Ok(Self {
             profile,
             remote: input.remote,
             target,
             routes,
+            domains,
             username: input.username,
             password: input.password,
             response: Mutex::new((!input.response.is_empty()).then_some(input.response)),
         })
+    }
+    /// The transport-phase guard; domain-rule sets exist from the start so
+    /// negotiation never changes the guard's shape.
+    pub(super) fn guard_policy(
+        &self,
+        target: &TransportTarget,
+    ) -> Result<super::GuardPolicy, EngineError> {
+        let policy = super::GuardPolicy::openvpn(&self.routes, target)?;
+        match &self.domains {
+            Some(state) => policy.with_domains(
+                state.rules().clone(),
+                super::super::domains::forwarder_address(),
+            ),
+            None => Ok(policy),
+        }
     }
     pub fn profile(&self) -> &OpenVpnProfile {
         &self.profile
@@ -176,6 +205,7 @@ mod tests {
     use super::*;
     fn input() -> OpenVpnInput {
         OpenVpnInput {
+            domains: None,
             source: format!(
                 "{}remote vpn.example.com 443 tcp6-client\n",
                 include_str!("../../../../../experiments/openvpn/fixture.ovpn")

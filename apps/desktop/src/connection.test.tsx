@@ -116,6 +116,55 @@ describe("controller snapshot presentation", () => {
     expect(lan.slice(0, lan.indexOf("</section>"))).toContain(
       "Full tunnel except local networks, 46 protected routes",
     );
+    // Exclude mode with domain rules shows the forwarder's live counts.
+    const except = render(
+      {
+        ...session,
+        routing: {
+          mode: "exceptSelected",
+          destinationCount: 17,
+          localNetworksExcluded: false,
+          domains: {
+            patterns: 4,
+            tunnelAddresses: 12,
+            directAddresses: 3,
+            withheld: 1,
+          },
+        },
+      },
+      true,
+      profile,
+    );
+    const exceptPanel = except.slice(0, except.indexOf("</section>"));
+    expect(exceptPanel).toContain(
+      "All except selected destinations, 17 protected routes",
+    );
+    expect(exceptPanel).toContain(
+      "Domain rules: 12 addresses via tunnel, 3 direct, 1 withheld",
+    );
+    expect(
+      render(
+        {
+          ...session,
+          routing: {
+            mode: "exceptSelected",
+            destinationCount: 20,
+            localNetworksExcluded: true,
+            domains: {
+              patterns: 1,
+              tunnelAddresses: 1,
+              directAddresses: 0,
+              withheld: 0,
+            },
+          },
+        },
+        true,
+        profile,
+      ),
+    ).toContain(
+      "All except selected destinations and local networks, 20 protected routes</span><span>Domain rules: 1 address via tunnel, 0 direct</span>",
+    );
+    expect(connectionPanel).not.toContain("Domain rules");
     const unknown = render({ ...session, routing: null }, true, profile);
     expect(unknown.slice(0, unknown.indexOf("</section>"))).toContain(
       "Session routing is unverified",

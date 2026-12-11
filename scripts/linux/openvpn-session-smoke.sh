@@ -66,12 +66,15 @@ done
 ip netns exec mvovpn-client sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.lan0.rp_filter=0
 ip -n mvovpn-server address add 203.0.113.9/32 dev lo
 ip -n mvovpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
+# Learned only by looking up deep.ruled.mastervpn.test (domain-rule cases).
+ip -n mvovpn-server address add 203.0.113.10/32 dev lo
+ip -n mvovpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
 # Plaintext fallback routes make the retained-guard checks distinguish blocking
 # from mere lack of a route after the nonpersistent TUN disappears.
-for address in 10.200.0.1 203.0.113.9; do
+for address in 10.200.0.1 203.0.113.9 203.0.113.10; do
   ip -n mvovpn-client route add "$address/32" via 192.0.2.2 dev lan0
 done
-for address in fdc0:200::1 2001:db8:200::9; do
+for address in fdc0:200::1 2001:db8:200::9 2001:db8:200::10; do
   ip -n mvovpn-client -6 route add "$address/128" via 2001:db8:0::2 dev lan0
 done
 # A private bus and resolver prevent this test from contacting host services.

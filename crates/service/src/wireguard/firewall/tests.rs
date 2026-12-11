@@ -9,6 +9,7 @@ fn policy() -> GuardPolicy {
         endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
         dns: None,
         transport: None,
+        domains: None,
     }
 }
 
@@ -29,6 +30,7 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
         let id = Uuid::new_v4();
         let firewall = Firewall {
             nft: FakeNft::default(),
+            elements: None,
         };
         firewall.arm(id, &policy).await.unwrap();
         firewall.verify(id, &policy, None).await.unwrap();
@@ -132,6 +134,17 @@ impl Nft for FakeNft {
                             .values()
                             .any(|value| value["table"] == table || value["name"] == table)
                     });
+                } else if let Some(element) = command["add"].get("element") {
+                    let set = objects
+                        .iter_mut()
+                        .find(|value| {
+                            value["set"]["table"] == element["table"]
+                                && value["set"]["name"] == element["name"]
+                        })
+                        .ok_or(EngineError::FirewallVerification)?;
+                    let mut listed = set["set"]["elem"].as_array().cloned().unwrap_or_default();
+                    listed.extend(element["elem"].as_array().unwrap().iter().cloned());
+                    set["set"]["elem"] = json!(listed);
                 } else {
                     let exclusive = command.get("create");
                     let mut object = exclusive.or_else(|| command.get("add")).unwrap().clone();
@@ -163,6 +176,7 @@ impl Nft for FakeNft {
 async fn guard_survives_interface_lifetime_and_releases_only_explicitly() {
     let firewall = Firewall {
         nft: FakeNft::default(),
+        elements: None,
     };
     let id = Uuid::new_v4();
     let policy = policy();
@@ -184,6 +198,7 @@ async fn guard_survives_interface_lifetime_and_releases_only_explicitly() {
 async fn failed_or_uncertain_transactions_preserve_protection_and_foreign_state() {
     let firewall = Firewall {
         nft: FakeNft::default(),
+        elements: None,
     };
     let id = Uuid::new_v4();
     let policy = policy();
@@ -208,6 +223,7 @@ async fn failed_or_uncertain_transactions_preserve_protection_and_foreign_state(
 async fn refuses_changed_rules_dormant_tables_and_flow_offload() {
     let firewall = Firewall {
         nft: FakeNft::default(),
+        elements: None,
     };
     let id = Uuid::new_v4();
     let policy = policy();
@@ -239,6 +255,16 @@ struct Packet {
 // A small evaluator of the emitted match/drop/accept subset checks packet-policy
 // examples independently of kernel availability. Native qualification is separate.
 fn allowed(policy: &GuardPolicy, id: Uuid, index: Option<u32>, packet: Packet) -> bool {
+    allowed_with(policy, id, index, packet, &DomainElements::default())
+}
+
+fn allowed_with(
+    policy: &GuardPolicy,
+    id: Uuid,
+    index: Option<u32>,
+    packet: Packet,
+    sets: &DomainElements,
+) -> bool {
     for object in policy.objects(id, index) {
         let Some(rule) = object.get("rule") else {
             continue;
@@ -279,6 +305,14 @@ fn allowed(policy: &GuardPolicy, id: Uuid, index: Option<u32>, packet: Packet) -
                                     .parse::<IpNet>()
                                     .unwrap()
                                     .contains(&packet.destination)
+                                } else if let Some(name) =
+                                    right.as_str().and_then(|text| text.strip_prefix('@'))
+                                {
+                                    if name.starts_with("domain_direct") {
+                                        sets.direct.contains(&packet.destination)
+                                    } else {
+                                        sets.tunnel.contains(&packet.destination)
+                                    }
                                 } else {
                                     right.as_str() == Some(packet.destination.to_string().as_str())
                                 }
@@ -524,5 +558,222 @@ fn ipv4_only_plans_block_ipv6_except_the_link_the_tunnel_and_the_transport() {
         !serde_json::to_string(&policy())
             .unwrap()
             .contains("blocked")
+    );
+}
+
+fn domain_policy(destinations: &[&str]) -> GuardPolicy {
+    let routes = RoutePlan::from_destinations(
+        &destinations
+            .iter()
+            .map(|prefix| prefix.parse().unwrap())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let rules = mastervpn_core::domain::DomainRules::compile(
+        &["example.com".into()],
+        &["video.test".into()],
+        &[],
+    )
+    .unwrap();
+    let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
+    GuardPolicy::compile(&routes, &["192.0.2.2:51820".parse().unwrap()])
+        .unwrap()
+        .with_dns(dns)
+        .unwrap()
+        .with_domains(rules, "127.77.4.9".parse().unwrap())
+        .unwrap()
+}
+
+fn packet(destination: &str, interface: u32, udp_port: u16) -> Packet {
+    Packet {
+        destination: destination.parse().unwrap(),
+        interface,
+        mark: 0,
+        udp_port,
+        tcp_port: 0,
+    }
+}
+
+#[test]
+fn domain_sets_protect_tunnel_answers_and_release_direct_ones_but_never_dns() {
+    let id = Uuid::new_v4();
+    let sets = DomainElements {
+        tunnel: vec![
+            "203.0.113.5".parse().unwrap(),
+            "2001:db8::5".parse().unwrap(),
+        ],
+        direct: vec!["10.20.0.7".parse().unwrap()],
+    };
+    // Everything else direct: a learned tunnel address is dropped off-tunnel.
+    let split = domain_policy(&["10.8.0.0/24"]);
+    assert!(!allowed_with(
+        &split,
+        id,
+        Some(42),
+        packet("203.0.113.5", 2, 0),
+        &sets
+    ));
+    assert!(!allowed_with(
+        &split,
+        id,
+        Some(42),
+        packet("2001:db8::5", 2, 0),
+        &sets
+    ));
+    assert!(allowed_with(
+        &split,
+        id,
+        Some(42),
+        packet("203.0.113.5", 42, 0),
+        &sets
+    ));
+    assert!(allowed_with(
+        &split,
+        id,
+        Some(42),
+        packet("203.0.113.6", 2, 0),
+        &sets
+    ));
+    // Everything else tunneled: a learned direct address may leave directly,
+    // but DNS to it stays blocked and its neighbours stay protected.
+    let full = domain_policy(&["0.0.0.0/0", "::/0"]);
+    assert!(allowed_with(
+        &full,
+        id,
+        Some(42),
+        packet("10.20.0.7", 2, 0),
+        &sets
+    ));
+    assert!(!allowed_with(
+        &full,
+        id,
+        Some(42),
+        packet("10.20.0.7", 2, 53),
+        &sets
+    ));
+    assert!(!allowed_with(
+        &full,
+        id,
+        Some(42),
+        packet("10.20.0.8", 2, 0),
+        &sets
+    ));
+    // resolved reaches the forwarder through the loopback device.
+    assert!(allowed_with(
+        &full,
+        id,
+        Some(42),
+        packet("127.77.4.9", 1, 53),
+        &sets
+    ));
+    // The link's resolver points only at the forwarder; the guard keeps the
+    // profile servers it relays to.
+    assert_eq!(
+        full.link_dns().unwrap().servers(),
+        ["127.77.4.9".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        full.dns().unwrap().servers(),
+        ["10.8.0.1".parse::<std::net::IpAddr>().unwrap()]
+    );
+    // Only per-session forwarder loopback addresses are accepted.
+    let rules = full.domains().unwrap().rules().clone();
+    for listen in ["127.0.0.53", "127.77.4.0", "10.8.0.2", "::1"] {
+        assert!(
+            full.clone()
+                .with_domains(rules.clone(), listen.parse().unwrap())
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn domain_sets_keep_learned_addresses_through_reinstalls_and_recovery() {
+    let id = Uuid::new_v4();
+    let policy = domain_policy(&["0.0.0.0/0", "::/0"]);
+    let live = |elements: DomainElements| Firewall {
+        nft: FakeNft::default(),
+        elements: Some(elements),
+    };
+    let mut firewall = live(DomainElements::default());
+    firewall.arm(id, &policy).await.unwrap();
+    let sets: Vec<_> = firewall
+        .nft
+        .objects
+        .borrow()
+        .iter()
+        .filter_map(|object| object.get("set").map(|set| set["name"].clone()))
+        .collect();
+    assert_eq!(sets.len(), 4);
+    let comments: Vec<String> = policy
+        .objects(id, Some(42))
+        .iter()
+        .filter_map(|object| object.get("rule"))
+        .map(|rule| {
+            rule["comment"]
+                .as_str()
+                .unwrap()
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let position = |tag: &str| comments.iter().position(|comment| comment == tag).unwrap();
+    assert!(position("dns") < position("domain-direct"));
+    assert!(position("domain-direct") < position("protected"));
+    assert!(position("protected") < position("domain-protected"));
+
+    let learned = DomainElements {
+        tunnel: vec!["2001:db8::5".parse().unwrap()],
+        direct: vec![
+            "198.51.100.7".parse().unwrap(),
+            "198.51.100.8".parse().unwrap(),
+        ],
+    };
+    firewall.add_elements(id, &policy, &learned).await.unwrap();
+    // The live session must match exactly; recovery accepts what is there.
+    assert!(firewall.verify(id, &policy, None).await.is_err());
+    firewall.elements = Some(learned.clone());
+    firewall.verify(id, &policy, None).await.unwrap();
+    firewall.permit(id, &policy, 42).await.unwrap();
+    firewall.verify(id, &policy, Some(42)).await.unwrap();
+    // A reinstall after tunnel loss keeps every learned address.
+    firewall.nft.objects.borrow_mut().retain(|object| {
+        object
+            .get("rule")
+            .is_none_or(|rule| !rule["comment"].as_str().unwrap().ends_with(":tunnel"))
+    });
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    let recovery = Firewall {
+        nft: FakeNft {
+            objects: firewall.nft.objects.clone(),
+            ..FakeNft::default()
+        },
+        elements: None,
+    };
+    recovery.verify(id, &policy, None).await.unwrap();
+    recovery.release(id, &policy).await.unwrap();
+    assert!(recovery.nft.objects.borrow().is_empty());
+
+    // Policies without domain rules refuse element changes.
+    assert!(
+        firewall
+            .add_elements(id, &super::tests::policy(), &learned)
+            .await
+            .is_err()
+    );
+    // Journals record the rules and listen address, never learned addresses.
+    let text = serde_json::to_string(&policy).unwrap();
+    assert!(text.contains("example.com") && !text.contains("198.51.100.7"));
+    assert_eq!(serde_json::from_str::<GuardPolicy>(&text).unwrap(), policy);
+    assert_eq!(
+        serde_json::from_str::<GuardPolicy>(
+            &serde_json::to_string(&super::tests::policy()).unwrap()
+        )
+        .unwrap()
+        .domains(),
+        None
     );
 }

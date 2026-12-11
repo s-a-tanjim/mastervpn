@@ -1,4 +1,4 @@
-import type { ConnectRouting } from "./routing-plan";
+import { domainSentence, type ConnectRouting } from "./routing-plan";
 import { Chips } from "@/components/app/chips";
 import { FormWarning, HelpText } from "@/components/app/form-field";
 
@@ -22,6 +22,7 @@ export function RoutingMapReview({
       </FormWarning>
     );
   if (!active) return null;
+  const domains = domainSentence(routing.domains);
   return (
     <div className="grid gap-2 rounded-lg border bg-muted/50 p-3">
       <Chips
@@ -31,6 +32,7 @@ export function RoutingMapReview({
           `and ${destinations.length - SHOWN} more`
         }
       />
+      {domains && <p className="text-sm">{domains}</p>}
       <HelpText className="text-xs">
         From this profile's saved routing map: these destinations use the tunnel
         and everything else goes direct. Change the map on the Routing page.

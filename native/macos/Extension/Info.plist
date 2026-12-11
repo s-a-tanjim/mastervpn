@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UNVERIFIED: never built or signed. See docs/macos.md. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>MasterVPN Tunnel</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<!-- Must be the containing app's identifier plus a suffix. -->
+	<key>CFBundleIdentifier</key>
+	<string>app.mastervpn.desktop.tunnel</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>SYSX</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>PLACEHOLDER copyright</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>MasterVPN installs a network extension so it can create the VPN tunnel and keep traffic blocked when the tunnel fails.</string>
+	<key>NetworkExtension</key>
+	<dict>
+		<!-- Must start with the team ID or an app group the extension belongs to. -->
+		<key>NEMachServiceName</key>
+		<string>$(TeamIdentifierPrefix)app.mastervpn.desktop.tunnel</string>
+		<key>NEProviderClasses</key>
+		<dict>
+			<key>com.apple.networkextension.packet-tunnel</key>
+			<string>$(PRODUCT_MODULE_NAME).PacketTunnelProvider</string>
+		</dict>
+	</dict>
+</dict>
+</plist>

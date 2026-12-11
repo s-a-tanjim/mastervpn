@@ -709,6 +709,142 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
                         run(*CLIENT, 'resolvectl', 'revert', 'lan0')
 
 
+def domain_case(binary, service, directory, crash):
+    """Only the resolver's network and one name use the tunnel; all else direct."""
+    label = f'udp4-domains-crash-{crash}'
+    config = directory / 'server.conf'
+    config.write_text(server_config(directory, PROTOCOLS[0], False))
+    server = client = None
+    initial = base_state()
+    table = index = None
+    ruled = 'ruled.mastervpn.test'
+    deep = ('203.0.113.10', '2001:db8:200::10')
+    resolver_networks = ['10.200.0.0/24', 'fdc0:200::/64']
+    try:
+        server = start(SERVER + ['openvpn', '--config', str(config)], directory / f'{label}-server.log')
+        wait_for(server, lambda: any(link['ifname'] == 'tun0' for link in capture(*SERVER, 'ip', '-j', 'link', 'show')))
+        for address in DNS:
+            wait_for(server, lambda: run(*CLIENT, 'ping', '-c', '1', '-W', '1', address, check=False, timeout=3).returncode == 0, seconds=10)
+        request = profile(directory, PROTOCOLS[0], False)
+        request['destinations'] = resolver_networks
+        request['domains'] = {'tunnel': [ruled], 'direct': [], 'fixed': resolver_networks}
+        log = directory / f'{label}-client.log'
+        client = start(CLIENT + [binary, '--session', '--owner', '1000', '--profile-id', str(uuid.uuid4()), '--revision', '1'],
+                       log, request)
+        wait_for(client, lambda: 'connected' in events(log, True), seconds=45)
+        record = json.loads(JOURNAL.read_text())
+        require(record['guard']['domains']['rules']['tunnel'] == [ruled], 'Journal lacks the domain rules.')
+        index = record['interfaceIndex']
+        table = 0x6D000000 | (uuid.UUID(record['deviceId']).int & 0xFFFFFF)
+        interface = next(link['ifname'] for link in capture(*CLIENT, 'ip', '-j', 'link', 'show') if link['ifindex'] == index)
+        route = lambda address: capture(*CLIENT, 'ip', '-j', '-6' if ':' in address else '-4', 'route', 'get', address)[0]['dev']
+        resolve = lambda name: run(*CLIENT, 'python3', '-c', f"import socket; print(sorted({{v[4][0] for v in socket.getaddrinfo('{name}', None)}}))").stdout
+        # Connect-time priming learns the exact name; a subdomain only by lookup.
+        wait_for(client, lambda: route(PROTECTED[0]) == interface, seconds=10)
+        require(route(deep[0]) == 'lan0', 'An unlooked-up subdomain was tunneled.')
+        found = resolve(f'deep.{ruled}')
+        require(all(address in found for address in deep), f'The ruled subdomain did not resolve: {found}')
+        found = resolve(ruled)
+        require(all(address in found for address in PROTECTED), f'The ruled name did not resolve: {found}')
+        for address in (*PROTECTED, *deep):
+            require(route(address) == interface, f'{address} was not routed through the TUN.')
+            ping(address)
+            ping(address, blocked=True, interface='lan0')
+        guard = 'mvpn_' + uuid.UUID(record['deviceId']).hex
+        sets = {v['set']['name']: v['set'].get('elem', []) for v in capture(*CLIENT, 'nft', '-j', 'list', 'table', 'inet', guard)['nftables'] if 'set' in v}
+        require(sorted(sets['domain_tunnel4']) == sorted([PROTECTED[0], deep[0]])
+                and sorted(sets['domain_tunnel6']) == sorted([PROTECTED[1], deep[1]]),
+                f'Guard sets: {sets}')
+        query('127.0.0.53', record='A')
+        stop(client, signal.SIGKILL if crash else signal.SIGINT)
+        if crash:
+            require(JOURNAL.exists(), 'Crash discarded its recovery record.')
+            # The TUN is gone; learned addresses stay blocked by the guard sets.
+            for address in (*PROTECTED, *deep):
+                ping(address, blocked=True)
+        else:
+            require(events(log, True)[-1] == 'stopped' and not JOURNAL.exists(), 'Graceful shutdown retained owned state.')
+        recovered(service, initial, table, index)
+        for address in (*PROTECTED, *deep):
+            require(route(address) == 'lan0', 'A learned route survived cleanup.')
+        print(f'PASS: {label}', flush=True)
+    finally:
+        try:
+            stop(client)
+        finally:
+            try:
+                if JOURNAL.exists():
+                    run(*CLIENT, service, 'openvpn-transport-lab', '--recover', '--owner', '1000', check=False)
+            finally:
+                stop(server)
+
+
+def domain_direct_case(binary, service, directory):
+    """Everything through the tunnel except one name, including hostile answers."""
+    label = 'udp4-domains-direct'
+    config = directory / 'server.conf'
+    config.write_text(server_config(directory, PROTOCOLS[0], True))
+    server = client = None
+    initial = base_state()
+    table = index = None
+    ruled, hostile = 'ruled.mastervpn.test', 'hostile.mastervpn.test'
+    deep = ('203.0.113.10', '2001:db8:200::10')
+    try:
+        server = start(SERVER + ['openvpn', '--config', str(config)], directory / f'{label}-server.log')
+        wait_for(server, lambda: any(link['ifname'] == 'tun0' for link in capture(*SERVER, 'ip', '-j', 'link', 'show')))
+        for address in DNS:
+            wait_for(server, lambda: run(*CLIENT, 'ping', '-c', '1', '-W', '1', address, check=False, timeout=3).returncode == 0, seconds=10)
+        request = profile(directory, PROTOCOLS[0], True)
+        # The hand-wired resolver networks are what a hostile answer names.
+        request['domains'] = {'tunnel': [], 'direct': [ruled, hostile],
+                              'fixed': ['0.0.0.0/0', '::/0', '10.200.0.0/24', 'fdc0:200::/64']}
+        log = directory / f'{label}-client.log'
+        client = start(CLIENT + [binary, '--session', '--owner', '1000', '--profile-id', str(uuid.uuid4()), '--revision', '1'],
+                       log, request)
+        wait_for(client, lambda: 'connected' in events(log, True), seconds=45)
+        record = json.loads(JOURNAL.read_text())
+        index = record['interfaceIndex']
+        table = 0x6D000000 | (uuid.UUID(record['deviceId']).int & 0xFFFFFF)
+        interface = next(link['ifname'] for link in capture(*CLIENT, 'ip', '-j', 'link', 'show') if link['ifindex'] == index)
+        route = lambda address: capture(*CLIENT, 'ip', '-j', '-6' if ':' in address else '-4', 'route', 'get', address)[0]['dev']
+        resolve = lambda name: run(*CLIENT, 'python3', '-c', f"import socket; print(sorted({{v[4][0] for v in socket.getaddrinfo('{name}', None)}}))").stdout
+        wait_for(client, lambda: route(PROTECTED[0]) == 'lan0', seconds=10)
+        require(route(deep[0]) == interface, 'An unlooked-up subdomain left the TUN.')
+        ping(deep[0], blocked=True, interface='lan0')
+        require(all(address in resolve(f'deep.{ruled}') for address in deep), 'The direct subdomain did not resolve.')
+        for address in (*PROTECTED, *deep):
+            require(route(address) == 'lan0', f'{address} was not sent direct.')
+            ping(address)
+        require(all(address in resolve(hostile) for address in ('10.200.0.2', 'fdc0:200::2')), 'The hostile name did not resolve.')
+        # Here the fixture's answer is this client's own tunnel address; it and
+        # the resolver must stay off the uplink and out of the direct sets.
+        for address in ('10.200.0.2', 'fdc0:200::2', *DNS):
+            require(route(address) != 'lan0', f'A hostile answer moved {address} onto the uplink.')
+        guard = 'mvpn_' + uuid.UUID(record['deviceId']).hex
+        sets = {v['set']['name']: v['set'].get('elem', []) for v in capture(*CLIENT, 'nft', '-j', 'list', 'table', 'inet', guard)['nftables'] if 'set' in v}
+        require(not {'10.200.0.2', 'fdc0:200::2'} & set(sets['domain_direct4'] + sets['domain_direct6']),
+                'A hostile answer reached the direct sets.')
+        require(sorted(sets['domain_direct4']) == sorted([PROTECTED[0], deep[0]])
+                and sorted(sets['domain_direct6']) == sorted([PROTECTED[1], deep[1]]), f'Guard sets: {sets}')
+        dns_before = counter('dns')
+        for tcp in (False, True):
+            query(PROTECTED[0], blocked=True, tcp=tcp, check=False)
+        require(counter('dns') == dns_before, 'DNS to a direct-ruled address left on the uplink.')
+        stop(client, signal.SIGINT)
+        require(events(log, True)[-1] == 'stopped' and not JOURNAL.exists(), 'Graceful shutdown retained owned state.')
+        recovered(service, initial, table, index)
+        print(f'PASS: {label}', flush=True)
+    finally:
+        try:
+            stop(client)
+        finally:
+            try:
+                if JOURNAL.exists():
+                    run(*CLIENT, service, 'openvpn-transport-lab', '--recover', '--owner', '1000', check=False)
+            finally:
+                stop(server)
+
+
 def main():
     if sys.argv[1:] == ['--help']:
         print('Use openvpn-session-smoke.sh; this runner requires its private namespaces and resolver.')
@@ -726,6 +862,12 @@ def main():
     certificates(directory)
     observe_plaintext()
     print(run('openvpn', '--version').stdout.splitlines()[0], flush=True)
+    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'domains':
+        # Development shortcut; qualification runs every case.
+        for crash in (False, True):
+            domain_case(binary, service, directory, crash)
+        domain_direct_case(binary, service, directory)
+        return
     for protocol in PROTOCOLS:
         for full in (False, True):
             case(binary, service, directory, protocol, full)
@@ -738,6 +880,9 @@ def main():
         case(binary, service, directory, PROTOCOLS[0], full, lifecycle=True)
     case(binary, service, directory, PROTOCOLS[0], True, outcome='cancel', lifecycle=True)
     case(binary, service, directory, PROTOCOLS[0], False, outcome='crash', lifecycle=True)
+    for crash in (False, True):
+        domain_case(binary, service, directory, crash)
+    domain_direct_case(binary, service, directory)
     for full in (False, True):
         for crash in (False, True):
             controller_case(binary, service, directory, full, crash)
@@ -751,7 +896,7 @@ def main():
         controller_case(binary, service, directory, number % 2 == 0, False,
                         protocol=protocol, hostname=True, outcome='retry' if number == 0 else 'graceful')
     controller_case(binary, service, directory, False, False, authentication='rounds', hostname=True)
-    print('PASS: live OpenVPN traffic, resolver enforcement, retained failure protection and credential-free recovery.', flush=True)
+    print('PASS: live OpenVPN traffic, domain rules, resolver enforcement, retained failure protection and credential-free recovery.', flush=True)
 
 
 if __name__ == '__main__':

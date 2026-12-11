@@ -33,6 +33,7 @@ impl Platform for Fake {
     type Configuration = u32;
     fn routing(config: &u32) -> Option<mastervpn_core::connection::model::SessionRouting> {
         Some(mastervpn_core::connection::model::SessionRouting {
+            domains: None,
             mode: mastervpn_core::model::RoutingMode::Split,
             destination_count: *config,
             local_networks_excluded: false,

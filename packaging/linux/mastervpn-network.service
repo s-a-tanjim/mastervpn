@@ -27,7 +27,9 @@ NoNewPrivileges=yes
 # NET_ADMIN: links, addresses, routes, rules, nftables, TUN and socket marks.
 # SYS_PTRACE: read the resolver's and bus daemon's namespace links in /proc,
 # which belong to other users, to prove they serve this network namespace.
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE
+# NET_BIND_SERVICE: domain rules' DNS forwarder listens on port 53 of a
+# per-session loopback address (127.77.x.y), the tunnel link's only resolver.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE
 AmbientCapabilities=
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw

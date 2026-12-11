@@ -75,6 +75,7 @@ fn request(command: Command) -> Request {
 
 fn connect() -> Request {
     request(Command::Connect {
+        domains: None,
         profile_id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17".into(),
         profile_revision: 1,
         allow_bootstrap_dns: false,
@@ -299,6 +300,7 @@ fn connect_openvpn() -> Request {
         profile_id: "5b0f3c1e-9a43-4f7e-8f5e-2d7f0c6a9e11".into(),
         profile_revision: 1,
         configuration: mastervpn_ipc::OpenVpnInput {
+            domains: None,
             source: include_str!("../../../experiments/openvpn/fixture.ovpn")
                 .to_owned()
                 .into(),

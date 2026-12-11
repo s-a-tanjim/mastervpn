@@ -57,8 +57,8 @@ def exact(stream, size):
 
 def malformed_messages():
     bodies = [
-        b'{"protocolVersion":14,"requestId":1,"command":{"type":"shell"}}',
-        b'{"protocolVersion":14,"requestId":1,"command":{"type":"status","uid":0}}',
+        b'{"protocolVersion":16,"requestId":1,"command":{"type":"shell"}}',
+        b'{"protocolVersion":16,"requestId":1,"command":{"type":"status","uid":0}}',
     ]
     messages = [struct.pack(">I", len(body)) + body for body in bodies]
     messages += [struct.pack(">I", 0), struct.pack(">I", 16385), struct.pack(">I", 0xFFFFFFFF)]
@@ -88,7 +88,7 @@ def malformed_messages():
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(3)
             stream.connect(str(SOCKET))
-            body = json.dumps({"protocolVersion": 14, "requestId": 43, "command": command}).encode()
+            body = json.dumps({"protocolVersion": 16, "requestId": 43, "command": command}).encode()
             stream.sendall(struct.pack(">I", len(body)) + body)
             length = struct.unpack(">I", exact(stream, 4))[0]
             require(0 < length <= 16384, "Response exceeds the protocol bound.")

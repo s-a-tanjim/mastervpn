@@ -174,7 +174,9 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(config.routes.summary())
+        let mut summary = config.routes.summary();
+        summary.domains = config.domains.as_ref().map(|state| state.activity());
+        Some(summary)
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
@@ -204,7 +206,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         // A completed session cannot retain an old policy or identity.
                         self.host.target = target;
                         self.host.routes = config.routes.clone();
-                        self.host.policy = GuardPolicy::openvpn(&config.routes, &target).map_err(failure)?;
+                        self.host.policy = config.guard_policy(&target).map_err(failure)?;
+                        self.host.backend.set_domains(config.domains.clone());
                         self.host.id = Uuid::new_v4();
                         if self.host.engine.is_none() {
                             self.host.engine = Some((self.create)(config).map_err(failure)?);
@@ -348,11 +351,13 @@ pub async fn run_session_lab<
     }
     // This standalone entry point remains numeric-only; the controller owns DNS preparation.
     let target = config.target()?;
-    let policy = GuardPolicy::openvpn(&config.routes, &target)?;
+    let policy = config.guard_policy(&target)?;
     let (_cancel, cancellation) = watch::channel(false);
+    let mut backend = LinuxBackend::for_recovery(cancellation.clone())?;
+    backend.set_domains(config.domains.clone());
     let host = Protected {
         engine: Some(create(&config)?),
-        backend: LinuxBackend::for_recovery(cancellation.clone())?,
+        backend,
         journal,
         id: Uuid::new_v4(),
         target,

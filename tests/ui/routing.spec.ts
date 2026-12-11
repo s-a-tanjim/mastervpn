@@ -1,10 +1,16 @@
 import { expect, test, type Page } from "@playwright/test";
-import type { ConnectionSnapshot } from "../../apps/desktop/src/bindings/models";
+import type {
+  ConnectionSnapshot,
+  DomainRulesInput,
+} from "../../apps/desktop/src/bindings/models";
 import { quitFixture } from "./quit-fixture";
 
 declare global {
   interface Window {
-    __ROUTING_CALLS__: Array<{ destinations: string[] | null }>;
+    __ROUTING_CALLS__: Array<{
+      destinations: string[] | null;
+      domains: DomainRulesInput | null;
+    }>;
   }
 }
 
@@ -44,7 +50,10 @@ async function routingFixture(page: Page) {
         warnings: [],
       },
     };
-    const calls: Array<{ destinations: string[] | null }> = [];
+    const calls: Array<{
+      destinations: string[] | null;
+      domains: DomainRulesInput | null;
+    }> = [];
     Object.defineProperty(window, "__ROUTING_CALLS__", { value: calls });
     const status = () => ({
       platform: "linux",
@@ -80,10 +89,14 @@ async function routingFixture(page: Page) {
               const input = args.input as {
                 expectedRevision: number;
                 destinations: string[] | null;
+                domains: DomainRulesInput | null;
               };
               if (args.id !== id || input.expectedRevision !== 1)
                 throw "Review the current profile first.";
-              calls.push({ destinations: input.destinations });
+              calls.push({
+                destinations: input.destinations,
+                domains: input.domains,
+              });
               snapshot = {
                 ...idle,
                 session: {
@@ -94,9 +107,21 @@ async function routingFixture(page: Page) {
                 phase: "connected",
                 protection: "enforcing",
                 routing: {
-                  mode: "split",
+                  mode: input.destinations?.includes("::/0")
+                    ? "exceptSelected"
+                    : "split",
                   destinationCount: input.destinations?.length ?? 2,
                   localNetworksExcluded: false,
+                  ...(input.domains && {
+                    domains: {
+                      patterns:
+                        input.domains.tunnel.length +
+                        input.domains.direct.length,
+                      tunnelAddresses: 0,
+                      directAddresses: 2,
+                      withheld: 0,
+                    },
+                  }),
                 },
                 sequence: "1",
               };
@@ -139,8 +164,8 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   await expect(save).toBeDisabled();
 
   await map.getByRole("button", { name: "Add destination" }).click();
-  await map.getByLabel("Name").fill("Home network");
-  await map.getByLabel("Networks").fill("192.168.7.9/16");
+  await map.getByLabel("Name", { exact: true }).fill("Home network");
+  await map.getByLabel("Networks and names").fill("192.168.7.9/16");
   const rule = map.getByRole("listitem").filter({ hasText: "Home network" });
   await expect(rule).toContainText("Not connected");
   await expect(rule).toContainText("192.168.0.0/16");
@@ -159,7 +184,7 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   await expect(map.locator('.routing-wire[data-exit="direct"]')).toHaveCount(1);
   await expect(map.getByText("Unsaved changes")).toBeVisible();
   await expect(
-    map.getByText("17 networks use the tunnel; everything else goes direct."),
+    map.getByText("All traffic uses the tunnel except 1 network."),
   ).toBeVisible();
 
   await save.click();
@@ -184,6 +209,7 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   expect(call.destinations).toContain("192.169.0.0/16");
   expect(call.destinations).not.toContain("192.168.0.0/16");
   expect(call.destinations).not.toContain("0.0.0.0/0");
+  expect(call.domains).toBeNull();
 
   await page.getByRole("button", { name: "Routing", exact: true }).click();
   await expect(map.getByText("Office is connected now")).toBeVisible();
@@ -197,7 +223,7 @@ test("a dot dropped away from an exit unplugs, and the keyboard choice rewires i
   await page.getByRole("button", { name: "Routing", exact: true }).click();
   const map = page.getByRole("region", { name: "Routing for Office" });
   await map.getByRole("button", { name: "Add destination" }).click();
-  await map.getByLabel("Networks").fill("10.20.0.0/16");
+  await map.getByLabel("Networks and names").fill("10.20.0.0/16");
   const rule = map.getByRole("listitem").filter({ hasText: "Destination 1" });
   await map.getByRole("radio", { name: "Direct" }).check();
   await expect(rule.locator(".routing-via")).toHaveText("Direct");
@@ -223,11 +249,69 @@ test("a dot dropped away from an exit unplugs, and the keyboard choice rewires i
   await page.mouse.up();
   await expect(fallback.locator(".routing-via")).toHaveText("Tunnel");
 
-  await map.getByLabel("Networks").fill("intranet.example");
-  await expect(rule).toContainText("is a name, not a network");
+  await map.getByLabel("Networks and names").fill("www.*.example.com");
+  await expect(rule).toContainText("A wildcard must be a whole first label");
   await expect(
     map.getByRole("button", { name: "Save routing" }),
   ).toBeDisabled();
   await map.getByRole("button", { name: "Discard changes" }).click();
-  await expect(map.getByRole("listitem")).toHaveCount(2);
+  await expect(
+    map.getByRole("list", { name: "Destinations" }).getByRole("listitem"),
+  ).toHaveCount(2);
+});
+
+test("names in a destination become domain rules and are offered on connect", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing for Office" });
+  await expect(map.getByText("Limits of domain rules")).toBeVisible();
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Streaming");
+  await map
+    .getByLabel("Networks and names")
+    .fill("https://Video.test/watch?v=1\n*.cdn.test, 192.0.2.0/24");
+  const rule = map.getByRole("listitem").filter({ hasText: "Streaming" });
+  await expect(rule).toContainText("is read as video.test");
+  await expect(rule.locator('[data-kind="name"]')).toHaveText([
+    "video.test",
+    "*.cdn.test",
+  ]);
+  await expect(rule.locator('[data-kind="network"]')).toHaveText([
+    "192.0.2.0/24",
+  ]);
+  await map.getByRole("radio", { name: "Direct" }).check();
+  await expect(
+    map.getByText(
+      "All traffic uses the tunnel except 1 network and 2 domains.",
+    ),
+  ).toBeVisible();
+  await map.getByRole("button", { name: "Save routing" }).click();
+  await expect(
+    map.getByText("Saved. Offered each time you connect."),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(
+    dialog.getByText("Domain rules: 2 patterns direct."),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  expect(call.domains).toEqual({
+    tunnel: [],
+    direct: ["*.cdn.test", "video.test"],
+    fixed: ["192.0.2.0/24"],
+  });
+  expect(call.destinations).not.toContain("192.0.2.0/24");
+  await expect(
+    page.getByText("Domain rules: 0 addresses via tunnel, 2 direct"),
+  ).toBeVisible();
+  await expect(
+    page.getByText("All except selected destinations, 25 protected routes"),
+  ).toBeVisible();
 });

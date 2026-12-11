@@ -128,6 +128,7 @@ async fn connect_using(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "Use valid IPv4 or IPv6 CIDRs for protected destinations.")?;
     let routes = RoutePlan::from_destinations(&destinations).map_err(|e| e.to_string())?;
+    let domains = domain_selection(input.domains)?;
     if [&input.username, &input.password, &input.response]
         .iter()
         .any(|v| v.len() > 4096 || v.contains('\0'))
@@ -163,6 +164,7 @@ async fn connect_using(
                     .iter()
                     .map(ToString::to_string)
                     .collect(),
+                domains,
                 username: input.username,
                 password: input.password,
                 response: input.response,

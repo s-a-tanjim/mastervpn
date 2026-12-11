@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UNVERIFIED. Keys to merge into the Tauri-generated MasterVPN.app
+     Info.plist (Tauri: bundle > macOS > infoPlist). The rest of the app
+     Info.plist comes from tauri.conf.json. -->
+<plist version="1.0">
+<dict>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSSystemExtensionUsageDescription</key>
+	<string>MasterVPN installs a network extension so it can create the VPN tunnel and keep traffic blocked when the tunnel fails.</string>
+</dict>
+</plist>

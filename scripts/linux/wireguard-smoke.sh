@@ -121,12 +121,17 @@ ip -n mvpn-server -6 address add fdc0:200::2/64 dev wg0 nodad
 ip -n mvpn-server link set wg0 up
 ip -n mvpn-server address add 203.0.113.9/32 dev lo
 ip -n mvpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
+# A subdomain only a lookup can reveal, for the domain-rule first-packet check.
+ip -n mvpn-server address add 203.0.113.10/32 dev lo
+ip -n mvpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
 # These ordinary routes make protected destinations reachable without WireGuard,
 # so failure checks can distinguish a working guard from mere lack of a route.
 ip -n mvpn-client route add 203.0.113.9/32 via 192.0.2.2 dev lan0
 ip -n mvpn-client route add 10.200.0.2/32 via 192.0.2.2 dev lan0
 ip -n mvpn-client -6 route add 2001:db8:200::9/128 via 2001:db8:0::2 dev lan0
 ip -n mvpn-client -6 route add fdc0:200::2/128 via 2001:db8:0::2 dev lan0
+ip -n mvpn-client route add 203.0.113.10/32 via 192.0.2.2 dev lan0
+ip -n mvpn-client -6 route add 2001:db8:200::10/128 via 2001:db8:0::2 dev lan0
 ip netns exec mvpn-client nft add table inet unrelated_mastervpn_test
 # Later than the guard (priority 300): DNS that escapes onto the underlay is counted here.
 ip netns exec mvpn-client nft -f - <<'NFT_OBSERVER'
@@ -245,6 +250,13 @@ if [[ -n ${MASTERVPN_DESKTOP:-} ]]; then
   desktop_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/desktop-smoke.py")
   ip netns exec mvpn-client python3 "$desktop_fixture" "$binary" "$MASTERVPN_DESKTOP" \
     "$MASTERVPN_TAURI_DRIVER" "$workdir/client.conf"
+  exit 0
+fi
+# Development shortcut: MASTERVPN_SMOKE_ONLY=domains runs only the domain-rule
+# and exclude-mode checks on this topology. Qualification runs the whole file.
+if [[ ${MASTERVPN_SMOKE_ONLY:-} == domains ]]; then
+  sed -i 's|AllowedIPs = 10.200.0.2/32, fdc0:200::2/128|AllowedIPs = 0.0.0.0/0, ::/0|' "$workdir/client.conf"
+  ip netns exec mvpn-client python3 "$(dirname -- "${BASH_SOURCE[0]}")/domain-rules-smoke.py" "$binary" "$workdir/client.conf"
   exit 0
 fi
 start_client() {
@@ -804,7 +816,10 @@ check_main_routes
 network_controller_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/network-controller-smoke.py")
 ip netns exec mvpn-client python3 "$network_controller_fixture" "$binary" "$workdir/client.conf" "$workdir/dns.counts"
 check_main_routes
+domain_rules_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/domain-rules-smoke.py")
+ip netns exec mvpn-client python3 "$domain_rules_fixture" "$binary" "$workdir/client.conf"
+check_main_routes
 ip -n mvpn-server link del wg0
 
-printf '%s\n' 'PASS: isolated WireGuard full/split/IPv4-only (IPv6 blocked) traffic, system DNS, retained protection, lifecycle verification/retry, explicit release, and journaled SIGKILL recovery.' \
+printf '%s\n' 'PASS: isolated WireGuard full/split/IPv4-only (IPv6 blocked) traffic, system DNS, domain rules, exclude mode, retained protection, lifecycle verification/retry, explicit release, and journaled SIGKILL recovery.' \
   'This does not qualify sleep/wake, DHCP, strict reverse-path filtering, or production connection orchestration.'

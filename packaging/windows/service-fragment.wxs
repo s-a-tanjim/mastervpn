@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  UNVERIFIED: never built, signed or installed. See docs/windows.md.
+
+  WiX v3 fragment (Tauri 2's MSI bundler uses WiX v3) that adds the MasterVPN
+  networking service and WireGuardNT to the Tauri-built MSI. Wire it in through
+  tauri.conf.json:
+
+    "bundle": { "windows": { "wix": {
+      "fragmentPaths": ["../../../packaging/windows/service-fragment.wxs"],
+      "componentGroupRefs": ["MasterVPNServiceComponents"]
+    } } }
+
+  Inputs staged by packaging/windows/build-installer.ps1 into the directory named by the
+  MASTERVPN_STAGE_DIR environment variable:
+    mastervpn-service.exe  - built with cargo, Authenticode-signed by us
+    wireguard.dll          - from the official WireGuardNT release, signed by
+                             WireGuard LLC; never re-signed. It carries the
+                             signed kernel driver and installs it the first
+                             time the service creates an adapter.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
+     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+  <Fragment>
+    <!-- Tauri defines INSTALLDIR for the app; the service lives beside it so
+         that wireguard.dll is loaded from an administrator-only directory. -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Directory Id="MasterVPNServiceDir" Name="service" />
+    </DirectoryRef>
+
+    <ComponentGroup Id="MasterVPNServiceComponents" Directory="MasterVPNServiceDir">
+      <!-- PLACEHOLDER GUIDs: generate once and keep stable across releases. -->
+      <Component Id="MasterVPNServiceExe" Guid="PLACEHOLDER-GUID-SERVICE-EXE" Win64="yes">
+        <File Id="MasterVPNServiceExeFile" Source="$(env.MASTERVPN_STAGE_DIR)\mastervpn-service.exe" KeyPath="yes" />
+        <ServiceInstall Id="MasterVPNServiceInstall"
+                        Name="MasterVPN"
+                        DisplayName="MasterVPN networking controller"
+                        Description="Creates MasterVPN tunnels and applies their routes, DNS and traffic protection for signed-in users."
+                        Type="ownProcess"
+                        Start="auto"
+                        ErrorControl="normal"
+                        Account="LocalSystem"
+                        Arguments="windows-service"
+                        Vital="yes">
+          <!-- Restart after a crash. Retained WFP filters keep traffic blocked
+               meanwhile (see crates/service/src/windows/wfp.rs). -->
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="none"
+                              RestartServiceDelayInSeconds="5"
+                              ResetPeriodInDays="1" />
+          <ServiceDependency Id="BFE" />
+          <ServiceDependency Id="nsi" />
+        </ServiceInstall>
+        <!-- Stop on upgrade/uninstall. PLAN.md section 14: an active connection
+             must be disconnected first; the custom action that checks this
+             (querying Status over the pipe) is NOT written yet. -->
+        <ServiceControl Id="MasterVPNServiceControl" Name="MasterVPN"
+                        Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+      <Component Id="WireGuardNtDll" Guid="PLACEHOLDER-GUID-WIREGUARD-DLL" Win64="yes">
+        <File Id="WireGuardNtDllFile" Source="$(env.MASTERVPN_STAGE_DIR)\wireguard.dll" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

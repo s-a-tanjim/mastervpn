@@ -6,7 +6,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +47,9 @@ pub enum Command {
         /// Leave the networks this computer is attached to off the tunnel.
         #[serde(default)]
         allow_lan: bool,
+        /// Hostname rules, bound to this request's profile revision.
+        #[serde(default)]
+        domains: Option<DomainSelection>,
     },
     ConnectOpenVpn {
         profile_id: String,
@@ -66,6 +69,20 @@ pub enum Command {
     },
 }
 
+/// Domain rules for one connection. The controller validates them again
+/// (`mastervpn_core::domain::DomainRules::compile`) and enforces them with its
+/// DNS forwarder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainSelection {
+    /// Patterns such as `example.com` or `*.example.com` sent through the tunnel.
+    pub tunnel: Vec<String>,
+    /// Patterns sent direct.
+    pub direct: Vec<String>,
+    /// Networks wired by hand on either exit: DNS answers never move them.
+    pub fixed: Vec<String>,
+}
+
 /// Secret input only; never derive Debug or echo this in a response or log.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -81,6 +98,9 @@ pub struct OpenVpnInput {
     #[serde(default)]
     pub allow_lan: bool,
     pub destinations: Vec<String>,
+    /// Hostname rules, bound to this request's profile revision.
+    #[serde(default)]
+    pub domains: Option<DomainSelection>,
     #[serde(default)]
     pub username: Zeroizing<String>,
     #[serde(default)]

@@ -50,7 +50,7 @@ class NetworkArchive(unittest.TestCase):
         unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
         self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
         self.assertNotIn('EnvironmentFile', unit)
-        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE', unit)
+        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE', unit)
         self.assertIn('DeviceAllow=/dev/net/tun rw', unit)
         control = self.control['control'][1].decode()
         self.assertIn('Package: mastervpn-controller\n', control)

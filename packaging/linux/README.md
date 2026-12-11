@@ -112,7 +112,9 @@ refused and the controller is started again.
 
 The unit keeps `CAP_NET_ADMIN` (links, routes, rules, nftables, TUN, socket
 marks) and `CAP_SYS_PTRACE` (reading the resolver's and bus daemon's namespace
-links in `/proc` to prove they serve this namespace), allows only
+links in `/proc` to prove they serve this namespace), plus
+`CAP_NET_BIND_SERVICE` for the domain-rule DNS forwarder on port 53 of a
+per-session loopback address, allows only
 `/dev/net/tun`, and otherwise keeps the read-only unit's sandboxing. Recovery
 journals live in `/run/mastervpn/{wireguard,openvpn}`, so they last exactly as
 long as the kernel objects they describe. `Restart=on-failure` brings a crashed

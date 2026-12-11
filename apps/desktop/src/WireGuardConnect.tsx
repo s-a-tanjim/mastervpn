@@ -100,6 +100,7 @@ export function WireGuardConnect({
                 : mode === "selected"
                   ? settingsList(destinations)
                   : null,
+            domains: mode === "map" ? (routing?.domains ?? null) : null,
           })
             .then((message) => {
               if (!mounted.current) return;

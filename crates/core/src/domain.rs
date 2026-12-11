@@ -1,0 +1,778 @@
+//! Domain rules: hostnames and wildcards wired to the tunnel or direct.
+//!
+//! A VPN routes IP packets, so a rule names hosts, never URL paths. The
+//! controller's DNS forwarder matches each queried name against these rules
+//! and places the answer's addresses before relaying the answer, so the first
+//! packet already takes the intended exit (PLAN.md, "Domain rules").
+//!
+//! Precedence, from strongest:
+//! 1. Networks the user wired by hand (`fixed`) and the attached local
+//!    networks: a DNS answer never moves them.
+//! 2. The longest matching domain suffix.
+//! 3. The map's "everything else" exit.
+//!
+//! So a domain rule only redirects addresses that "everything else" governs.
+pub mod message;
+
+use crate::policy::{MAX_DESTINATIONS, RoutePlan, usable_unicast};
+use ipnet::IpNet;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::BTreeSet;
+use std::fmt;
+use std::net::IpAddr;
+use thiserror::Error;
+
+/// Patterns across both exits in one map.
+pub const MAX_PATTERNS: usize = 256;
+/// Addresses one session may learn from DNS answers, across both exits.
+pub const MAX_LEARNED: usize = 4096;
+/// Longest pattern text accepted before normalization (a name is at most 253).
+const MAX_PATTERN_TEXT: usize = 260;
+
+/// Firefox disables its default DNS-over-HTTPS when this name does not
+/// resolve, which keeps its lookups on the rules' resolver.
+pub const FIREFOX_CANARY: &str = "use-application-dns.net";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DomainExit {
+    Tunnel,
+    Direct,
+}
+
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum DomainError {
+    #[error("Use between one and 256 domain patterns in total.")]
+    PatternLimit,
+    #[error(
+        "Use a hostname such as example.com or *.example.com. Wildcards must be a whole first label."
+    )]
+    InvalidPattern,
+    #[error("A domain rule needs a name under a top-level domain, such as example.com.")]
+    BareTopLevel,
+    #[error("The same domain is wired to both the tunnel and Direct. Keep it in one destination.")]
+    Conflict,
+    #[error("Use at most 256 fixed networks in CIDR notation.")]
+    InvalidFixed,
+}
+
+/// `example.com` matches the name and its subdomains; `*.example.com` only
+/// its subdomains. Names are stored as lowercase ASCII (punycode).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DomainPattern {
+    name: String,
+    subdomains_only: bool,
+}
+
+impl DomainPattern {
+    pub fn parse(text: &str) -> Result<Self, DomainError> {
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_PATTERN_TEXT {
+            return Err(DomainError::InvalidPattern);
+        }
+        let (subdomains_only, rest) = match text.strip_prefix("*.") {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        if rest.contains('*') {
+            return Err(DomainError::InvalidPattern);
+        }
+        let rest = rest.strip_suffix('.').unwrap_or(rest);
+        if rest.parse::<IpAddr>().is_ok() {
+            return Err(DomainError::InvalidPattern);
+        }
+        let name = idna::domain_to_ascii_strict(rest).map_err(|_| DomainError::InvalidPattern)?;
+        if !valid_ascii_name(&name) {
+            return Err(DomainError::InvalidPattern);
+        }
+        if !name.contains('.') {
+            return Err(DomainError::BareTopLevel);
+        }
+        Ok(Self {
+            name,
+            subdomains_only,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn subdomains_only(&self) -> bool {
+        self.subdomains_only
+    }
+
+    /// `name` must already be normalized (see [`normalize_query_name`]).
+    pub fn matches(&self, name: &str) -> bool {
+        if name == self.name {
+            return !self.subdomains_only;
+        }
+        name.len() > self.name.len()
+            && name.ends_with(&self.name)
+            && name.as_bytes()[name.len() - self.name.len() - 1] == b'.'
+    }
+}
+
+impl fmt::Display for DomainPattern {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.subdomains_only {
+            formatter.write_str("*.")?;
+        }
+        formatter.write_str(&self.name)
+    }
+}
+
+impl Serialize for DomainPattern {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for DomainPattern {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+/// LDH labels of 1–63 bytes, at most 253 bytes, lowercase. Punycode output
+/// from IDNA already satisfies this; the check also guards wire names.
+fn valid_ascii_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+}
+
+/// A wire query name as rules see it: lowercase, without the root dot.
+/// Names that are not plain hostnames (underscores, binary labels) never
+/// match a rule, so they return `None` and are relayed untouched.
+pub fn normalize_query_name(name: &str) -> Option<String> {
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    valid_ascii_name(&name).then_some(name)
+}
+
+/// Rules as the controller enforces them. Validated on every construction,
+/// including when read back from a journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainRules {
+    tunnel: Vec<DomainPattern>,
+    direct: Vec<DomainPattern>,
+    /// Networks wired by hand on either exit, plus local networks left off
+    /// the tunnel. Answers inside them never change their routing.
+    fixed: Vec<IpNet>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredRules {
+    tunnel: Vec<DomainPattern>,
+    direct: Vec<DomainPattern>,
+    fixed: Vec<IpNet>,
+}
+
+impl<'de> Deserialize<'de> for DomainRules {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = StoredRules::deserialize(deserializer)?;
+        Self::new(stored.tunnel, stored.direct, stored.fixed).map_err(serde::de::Error::custom)
+    }
+}
+
+impl DomainRules {
+    /// Compiles the request strings. Duplicates collapse; a name wired to
+    /// both exits, in any wildcard combination, is a conflict.
+    pub fn compile(
+        tunnel: &[String],
+        direct: &[String],
+        fixed: &[String],
+    ) -> Result<Self, DomainError> {
+        if tunnel.len() + direct.len() > MAX_PATTERNS {
+            return Err(DomainError::PatternLimit);
+        }
+        if fixed.len() > MAX_DESTINATIONS {
+            return Err(DomainError::InvalidFixed);
+        }
+        let parse = |values: &[String]| {
+            values
+                .iter()
+                .map(|value| DomainPattern::parse(value))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let fixed = fixed
+            .iter()
+            .map(|value| {
+                if value.len() > 49 {
+                    return Err(DomainError::InvalidFixed);
+                }
+                value
+                    .parse::<IpNet>()
+                    .map(|prefix| prefix.trunc())
+                    .map_err(|_| DomainError::InvalidFixed)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::new(parse(tunnel)?, parse(direct)?, fixed)
+    }
+
+    fn new(
+        tunnel: Vec<DomainPattern>,
+        direct: Vec<DomainPattern>,
+        fixed: Vec<IpNet>,
+    ) -> Result<Self, DomainError> {
+        let tunnel: Vec<_> = tunnel
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let direct: Vec<_> = direct
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if tunnel.is_empty() && direct.is_empty() || tunnel.len() + direct.len() > MAX_PATTERNS {
+            return Err(DomainError::PatternLimit);
+        }
+        if tunnel
+            .iter()
+            .any(|pattern| direct.iter().any(|other| other.name == pattern.name))
+        {
+            return Err(DomainError::Conflict);
+        }
+        // Local networks are added to the request's fixed list, so allow both.
+        if fixed.len() > 2 * MAX_DESTINATIONS {
+            return Err(DomainError::InvalidFixed);
+        }
+        Ok(Self {
+            tunnel,
+            direct,
+            fixed: Self::fixed_only(&fixed),
+        })
+    }
+
+    /// A whole-family `/0` is the map's "everything else": the default that
+    /// domain rules exist to override, never a network wired by hand.
+    fn fixed_only(networks: &[IpNet]) -> Vec<IpNet> {
+        let networks: Vec<_> = networks
+            .iter()
+            .copied()
+            .filter(|network| network.prefix_len() != 0)
+            .collect();
+        IpNet::aggregate(&networks)
+    }
+
+    /// Also hold `networks` fixed, for local networks left off the tunnel.
+    pub fn with_fixed(mut self, networks: &[IpNet]) -> Self {
+        let mut fixed = self.fixed;
+        fixed.extend_from_slice(networks);
+        self.fixed = Self::fixed_only(&fixed);
+        self
+    }
+
+    /// The exit of the longest matching pattern, if any. `name` must be
+    /// normalized. Equal names cannot carry different exits (see `compile`).
+    pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
+        let best = |patterns: &[DomainPattern]| {
+            patterns
+                .iter()
+                .filter(|pattern| pattern.matches(name))
+                .map(|pattern| pattern.name.len())
+                .max()
+        };
+        match (best(&self.tunnel), best(&self.direct)) {
+            (Some(tunnel), Some(direct)) if direct > tunnel => Some(DomainExit::Direct),
+            (Some(_), _) => Some(DomainExit::Tunnel),
+            (None, Some(_)) => Some(DomainExit::Direct),
+            (None, None) => None,
+        }
+    }
+
+    pub fn tunnel(&self) -> &[DomainPattern] {
+        &self.tunnel
+    }
+
+    pub fn direct(&self) -> &[DomainPattern] {
+        &self.direct
+    }
+
+    pub fn fixed(&self) -> &[IpNet] {
+        &self.fixed
+    }
+
+    /// Names to resolve at connect so applications that cached an answer
+    /// before the session see the ruled routes on their next lookup.
+    pub fn exact_names(&self) -> impl Iterator<Item = &str> {
+        self.tunnel
+            .iter()
+            .chain(&self.direct)
+            .filter(|pattern| !pattern.subdomains_only)
+            .map(|pattern| pattern.name.as_str())
+    }
+
+    /// The decision for one answered address of a name ruled to `exit`.
+    pub fn place(
+        &self,
+        exit: DomainExit,
+        address: IpAddr,
+        routes: &RoutePlan,
+        carriable: &Carriable,
+    ) -> Placement {
+        if !usable_unicast(address) || self.fixed.iter().any(|prefix| prefix.contains(&address)) {
+            return Placement::Unchanged;
+        }
+        let routed = routes
+            .destinations()
+            .iter()
+            .any(|prefix| prefix.contains(&address));
+        match exit {
+            DomainExit::Tunnel if routed => Placement::Unchanged,
+            DomainExit::Tunnel if carriable.carries(address) => Placement::Tunnel,
+            DomainExit::Tunnel => Placement::Held,
+            DomainExit::Direct if routed => Placement::Direct,
+            DomainExit::Direct
+                if routes
+                    .blocked()
+                    .iter()
+                    .any(|prefix| prefix.contains(&address)) =>
+            {
+                Placement::Blocked
+            }
+            DomainExit::Direct => Placement::Unchanged,
+        }
+    }
+}
+
+/// What the tunnel can carry beyond its routes: address families with a
+/// tunnel address and, for WireGuard, the peers' AllowedIPs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Carriable {
+    ipv4: bool,
+    ipv6: bool,
+    authorized: Option<Vec<IpNet>>,
+}
+
+impl Carriable {
+    pub fn new(tunnel_addresses: &[IpNet], authorized: Option<Vec<IpNet>>) -> Self {
+        Self {
+            ipv4: tunnel_addresses
+                .iter()
+                .any(|address| address.addr().is_ipv4()),
+            ipv6: tunnel_addresses
+                .iter()
+                .any(|address| address.addr().is_ipv6()),
+            authorized: authorized.map(|prefixes| IpNet::aggregate(&prefixes)),
+        }
+    }
+
+    pub fn carries(&self, address: IpAddr) -> bool {
+        (if address.is_ipv4() {
+            self.ipv4
+        } else {
+            self.ipv6
+        }) && self
+            .authorized
+            .as_ref()
+            .is_none_or(|prefixes| prefixes.iter().any(|prefix| prefix.contains(&address)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Already where the rules want it, or fixed by hand: change nothing.
+    Unchanged,
+    /// Route it through the tunnel and protect it if the tunnel fails.
+    Tunnel,
+    /// Let it bypass the tunnel.
+    Direct,
+    /// A tunnel-ruled address the tunnel cannot carry: protected (blocked)
+    /// without a route, never sent direct, and removed from the answer so
+    /// applications try another address.
+    Held,
+    /// A direct-ruled address inside blocked IPv6: it stays blocked and is
+    /// removed from the answer. Nothing is installed.
+    Blocked,
+}
+
+/// Addresses learned this session. They stay until the session ends so a live
+/// connection never changes exit mid-stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Learned {
+    tunnel: BTreeSet<IpAddr>,
+    /// Refused tunnel addresses: protected (blocked) with no route.
+    held: BTreeSet<IpAddr>,
+    direct: BTreeSet<IpAddr>,
+    refused: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Install it before relaying the answer.
+    New,
+    /// Already installed.
+    Known,
+    /// The session holds `MAX_LEARNED` addresses.
+    Full,
+}
+
+impl Learned {
+    pub fn len(&self) -> usize {
+        self.tunnel.len() + self.held.len() + self.direct.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Checks without recording; call `record` once the address is installed.
+    /// An address keeps its first placement for the whole session.
+    pub fn admit(&self, placement: Placement, address: IpAddr) -> Admission {
+        if self.tunnel.contains(&address)
+            || self.held.contains(&address)
+            || self.direct.contains(&address)
+        {
+            return Admission::Known;
+        }
+        if matches!(placement, Placement::Unchanged | Placement::Blocked) {
+            return Admission::Known;
+        }
+        if self.len() >= MAX_LEARNED {
+            Admission::Full
+        } else {
+            Admission::New
+        }
+    }
+
+    /// The placement an address already has, if learned.
+    pub fn placement_of(&self, address: IpAddr) -> Option<Placement> {
+        if self.tunnel.contains(&address) {
+            Some(Placement::Tunnel)
+        } else if self.held.contains(&address) {
+            Some(Placement::Held)
+        } else if self.direct.contains(&address) {
+            Some(Placement::Direct)
+        } else {
+            None
+        }
+    }
+
+    pub fn record(&mut self, placement: Placement, address: IpAddr) {
+        match placement {
+            Placement::Tunnel => {
+                self.tunnel.insert(address);
+            }
+            Placement::Held => {
+                self.held.insert(address);
+            }
+            Placement::Direct => {
+                self.direct.insert(address);
+            }
+            Placement::Unchanged | Placement::Blocked => {}
+        }
+    }
+
+    pub fn note_refused(&mut self) {
+        self.refused = self.refused.saturating_add(1);
+    }
+
+    pub fn tunnel(&self) -> &BTreeSet<IpAddr> {
+        &self.tunnel
+    }
+
+    pub fn held(&self) -> &BTreeSet<IpAddr> {
+        &self.held
+    }
+
+    pub fn direct(&self) -> &BTreeSet<IpAddr> {
+        &self.direct
+    }
+
+    /// Answer records withheld because the rules could not place them.
+    pub fn refused(&self) -> u64 {
+        self.refused
+    }
+
+    /// Addresses the guard treats as protected: routed or held.
+    pub fn protected(&self) -> impl Iterator<Item = &IpAddr> {
+        self.tunnel.iter().chain(&self.held)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(tunnel: &[&str], direct: &[&str], fixed: &[&str]) -> DomainRules {
+        let strings = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        DomainRules::compile(&strings(tunnel), &strings(direct), &strings(fixed)).unwrap()
+    }
+
+    #[test]
+    fn patterns_normalize_and_reject_what_cannot_be_a_host_rule() {
+        let pattern = DomainPattern::parse("  Example.COM. ").unwrap();
+        assert_eq!(pattern.to_string(), "example.com");
+        assert!(!pattern.subdomains_only());
+        assert_eq!(
+            DomainPattern::parse("*.example.com").unwrap().to_string(),
+            "*.example.com"
+        );
+        assert_eq!(
+            DomainPattern::parse("bücher.example").unwrap().name(),
+            "xn--bcher-kva.example"
+        );
+        for (text, error) in [
+            ("com", DomainError::BareTopLevel),
+            ("*.com", DomainError::BareTopLevel),
+            ("", DomainError::InvalidPattern),
+            ("*", DomainError::InvalidPattern),
+            ("a*.example.com", DomainError::InvalidPattern),
+            ("www.*.example.com", DomainError::InvalidPattern),
+            ("**.example.com", DomainError::InvalidPattern),
+            ("10.0.0.1", DomainError::InvalidPattern),
+            ("::1", DomainError::InvalidPattern),
+            ("https://example.com/path", DomainError::InvalidPattern),
+            ("exa mple.com", DomainError::InvalidPattern),
+            ("-bad.example.com", DomainError::InvalidPattern),
+            ("under_score.example.com", DomainError::InvalidPattern),
+        ] {
+            assert_eq!(DomainPattern::parse(text), Err(error), "{text}");
+        }
+        let long = format!("{}.com", "a".repeat(64));
+        assert_eq!(
+            DomainPattern::parse(&long),
+            Err(DomainError::InvalidPattern)
+        );
+        let too_long = format!("{}com", "abcdefghi.".repeat(26));
+        assert_eq!(
+            DomainPattern::parse(&too_long),
+            Err(DomainError::InvalidPattern)
+        );
+    }
+
+    #[test]
+    fn plain_names_match_themselves_and_subdomains_wildcards_only_subdomains() {
+        let plain = DomainPattern::parse("example.com").unwrap();
+        let wildcard = DomainPattern::parse("*.example.com").unwrap();
+        for (name, plain_match, wildcard_match) in [
+            ("example.com", true, false),
+            ("www.example.com", true, true),
+            ("a.b.example.com", true, true),
+            ("badexample.com", false, false),
+            ("example.com.evil", false, false),
+            ("com", false, false),
+        ] {
+            assert_eq!(plain.matches(name), plain_match, "{name}");
+            assert_eq!(wildcard.matches(name), wildcard_match, "{name}");
+        }
+        assert_eq!(
+            normalize_query_name("WWW.Example.COM.").as_deref(),
+            Some("www.example.com")
+        );
+        assert_eq!(normalize_query_name("_dmarc.example.com"), None);
+        assert_eq!(normalize_query_name(""), None);
+    }
+
+    #[test]
+    fn longest_suffix_wins_and_both_exits_for_one_name_conflict() {
+        let map = rules(&["example.com", "*.stream.test"], &["cdn.example.com"], &[]);
+        assert_eq!(map.exit_for("example.com"), Some(DomainExit::Tunnel));
+        assert_eq!(map.exit_for("www.example.com"), Some(DomainExit::Tunnel));
+        assert_eq!(map.exit_for("cdn.example.com"), Some(DomainExit::Direct));
+        assert_eq!(map.exit_for("a.cdn.example.com"), Some(DomainExit::Direct));
+        assert_eq!(map.exit_for("stream.test"), None);
+        assert_eq!(map.exit_for("live.stream.test"), Some(DomainExit::Tunnel));
+        assert_eq!(map.exit_for("other.test"), None);
+        assert_eq!(
+            map.exact_names().collect::<Vec<_>>(),
+            ["example.com", "cdn.example.com"]
+        );
+
+        let strings = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        for (tunnel, direct) in [
+            (&["example.com"][..], &["example.com"][..]),
+            (&["*.example.com"], &["example.com"]),
+            (&["example.com"], &["*.example.com"]),
+        ] {
+            assert_eq!(
+                DomainRules::compile(&strings(tunnel), &strings(direct), &[]),
+                Err(DomainError::Conflict)
+            );
+        }
+        // Duplicates on one exit collapse.
+        assert_eq!(rules(&["a.test", "A.test."], &[], &[]).tunnel().len(), 1);
+        assert_eq!(
+            DomainRules::compile(&[], &[], &[]),
+            Err(DomainError::PatternLimit)
+        );
+        let many = vec!["x.test".to_string(); MAX_PATTERNS + 1];
+        assert_eq!(
+            DomainRules::compile(&many, &[], &[]),
+            Err(DomainError::PatternLimit)
+        );
+        assert_eq!(
+            DomainRules::compile(&["a.test".into()], &[], &["example.com".into()]),
+            Err(DomainError::InvalidFixed)
+        );
+    }
+
+    #[test]
+    fn journal_round_trip_revalidates() {
+        let map = rules(&["*.example.com"], &["direct.test"], &["10.20.0.0/16"]);
+        let text = serde_json::to_string(&map).unwrap();
+        assert_eq!(serde_json::from_str::<DomainRules>(&text).unwrap(), map);
+        let tampered = text.replace("direct.test", "example.com");
+        assert!(serde_json::from_str::<DomainRules>(&tampered).is_err());
+        let bad = text.replace("*.example.com", "a*.example.com");
+        assert!(serde_json::from_str::<DomainRules>(&bad).is_err());
+    }
+
+    fn plan(destinations: &[&str]) -> RoutePlan {
+        RoutePlan::from_destinations(
+            &destinations
+                .iter()
+                .map(|prefix| prefix.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn placement_follows_cidr_rules_then_domains_then_everything_else() {
+        let dual = Carriable::new(
+            &[
+                "10.8.0.2/32".parse().unwrap(),
+                "fd00::2/128".parse().unwrap(),
+            ],
+            None,
+        );
+        // Everything else direct; 10.20/16 tunneled by hand; 192.0.2/24 direct by hand.
+        let split = plan(&["10.20.0.0/16", "10.8.0.0/24"]);
+        let map = rules(
+            &["example.com"],
+            &[],
+            &["10.20.0.0/16", "10.8.0.0/24", "192.0.2.0/24"],
+        );
+        assert_eq!(
+            map.place(DomainExit::Tunnel, ip("203.0.113.5"), &split, &dual),
+            Placement::Tunnel
+        );
+        assert_eq!(
+            map.place(DomainExit::Tunnel, ip("2001:db8::5"), &split, &dual),
+            Placement::Tunnel
+        );
+        assert_eq!(
+            map.place(DomainExit::Tunnel, ip("10.20.3.4"), &split, &dual),
+            Placement::Unchanged
+        );
+        assert_eq!(
+            map.place(DomainExit::Tunnel, ip("192.0.2.9"), &split, &dual),
+            Placement::Unchanged
+        );
+        for address in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "fe80::1",
+            "224.0.0.1",
+            "::ffff:1.2.3.4",
+        ] {
+            assert_eq!(
+                map.place(DomainExit::Tunnel, ip(address), &split, &dual),
+                Placement::Unchanged,
+                "{address}"
+            );
+        }
+        // No IPv6 tunnel address, or outside AllowedIPs: blocked, never direct.
+        let v4 = Carriable::new(&["10.8.0.2/32".parse().unwrap()], None);
+        assert_eq!(
+            map.place(DomainExit::Tunnel, ip("2001:db8::5"), &split, &v4),
+            Placement::Held
+        );
+        let narrow = Carriable::new(
+            &["10.8.0.2/32".parse().unwrap()],
+            Some(vec!["10.0.0.0/8".parse().unwrap()]),
+        );
+        assert_eq!(
+            map.place(DomainExit::Tunnel, ip("203.0.113.5"), &split, &narrow),
+            Placement::Held
+        );
+        assert_eq!(
+            map.place(DomainExit::Tunnel, ip("10.99.0.1"), &split, &narrow),
+            Placement::Tunnel
+        );
+
+        // Everything else through the tunnel, IPv4 only so IPv6 is blocked.
+        let tunneled = plan(&["0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/3", "224.0.0.0/3"]);
+        assert!(!tunneled.blocked().is_empty());
+        let map = rules(&[], &["video.test"], &["198.51.100.0/24"]);
+        assert_eq!(
+            map.place(DomainExit::Direct, ip("203.0.113.5"), &tunneled, &v4),
+            Placement::Direct
+        );
+        assert_eq!(
+            map.place(DomainExit::Direct, ip("198.51.100.5"), &tunneled, &v4),
+            Placement::Unchanged
+        );
+        assert_eq!(
+            map.place(DomainExit::Direct, ip("2001:db8::5"), &tunneled, &v4),
+            Placement::Blocked
+        );
+        // Local networks left off the tunnel are fixed too.
+        let local = map.with_fixed(&["192.168.1.0/24".parse().unwrap()]);
+        assert_eq!(
+            local.place(DomainExit::Direct, ip("192.168.1.9"), &tunneled, &v4),
+            Placement::Unchanged
+        );
+        // "Everything else" (a /0 entry of the map) never fixes an address.
+        let defaults = rules(&[], &["example.com"], &["0.0.0.0/0", "::/0"]);
+        assert!(defaults.fixed().is_empty());
+        assert_eq!(
+            defaults.place(DomainExit::Direct, ip("198.51.100.5"), &tunneled, &v4),
+            Placement::Direct
+        );
+    }
+
+    #[test]
+    fn learned_addresses_keep_their_first_placement_and_are_bounded() {
+        let mut learned = Learned::default();
+        let address = ip("203.0.113.5");
+        assert_eq!(learned.admit(Placement::Tunnel, address), Admission::New);
+        learned.record(Placement::Tunnel, address);
+        assert_eq!(learned.admit(Placement::Direct, address), Admission::Known);
+        assert_eq!(learned.placement_of(address), Some(Placement::Tunnel));
+        assert_eq!(
+            learned.admit(Placement::Unchanged, ip("203.0.113.6")),
+            Admission::Known
+        );
+        learned.record(Placement::Held, ip("2001:db8::1"));
+        assert_eq!(learned.protected().count(), 2);
+        for index in 0..(MAX_LEARNED - 2) as u32 {
+            learned.record(Placement::Direct, IpAddr::V4((0x0b00_0000 + index).into()));
+        }
+        assert_eq!(learned.len(), MAX_LEARNED);
+        assert_eq!(
+            learned.admit(Placement::Tunnel, ip("198.51.100.1")),
+            Admission::Full
+        );
+        assert_eq!(learned.admit(Placement::Direct, address), Admission::Known);
+    }
+}

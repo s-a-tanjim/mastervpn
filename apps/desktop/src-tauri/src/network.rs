@@ -1,10 +1,11 @@
 use super::{SharedState, access, controller_status};
 use mastervpn_core::{
     connection::{ProfileRef, model::ConnectionPhase},
-    model::{RuntimeStatus, WireGuardConnectInput, WireGuardConnectionOptions},
+    domain::{DomainPattern, DomainRules},
+    model::{DomainRulesInput, RuntimeStatus, WireGuardConnectInput, WireGuardConnectionOptions},
     policy::{DnsPlan, RoutePlan, RouteSelection},
 };
-use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
+use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientError};
 use std::future::Future;
 use uuid::Uuid;
 pub(super) mod authentication;
@@ -149,7 +150,13 @@ async fn connect_with_input(
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
     let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
-    let destinations = input.and_then(|input| input.destinations);
+    let (destinations, domains) = input
+        .map(|input| (input.destinations, input.domains))
+        .unwrap_or_default();
+    if domains.is_some() && destinations.is_none() {
+        return Err("Domain rules need the destinations of the same routing map.".into());
+    }
+    let domains = domain_selection(domains)?;
     let profile =
         ProfileRef::new(&loaded.record.id, loaded.record.revision).map_err(|e| e.to_string())?;
     let loaded = loaded.profile;
@@ -178,10 +185,24 @@ async fn connect_with_input(
             allow_bootstrap_dns,
             destinations,
             allow_lan,
+            domains,
         })
         .await
         .map_err(|error| error.to_string())?;
     Ok(controller_status(Ok(result)))
+}
+
+/// Normalized rules for the controller, which validates them again.
+fn domain_selection(input: Option<DomainRulesInput>) -> Result<Option<DomainSelection>, String> {
+    let Some(input) = input else { return Ok(None) };
+    let rules = DomainRules::compile(&input.tunnel, &input.direct, &input.fixed)
+        .map_err(|error| error.to_string())?;
+    let text = |values: &[DomainPattern]| values.iter().map(ToString::to_string).collect();
+    Ok(Some(DomainSelection {
+        tunnel: text(rules.tunnel()),
+        direct: text(rules.direct()),
+        fixed: rules.fixed().iter().map(ToString::to_string).collect(),
+    }))
 }
 
 fn same_session(status: &ControllerStatus, id: &str) -> Result<bool, String> {
