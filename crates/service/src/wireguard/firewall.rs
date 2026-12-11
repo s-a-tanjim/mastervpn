@@ -17,6 +17,9 @@ const CHAIN: &str = "egress";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct GuardPolicy {
     destinations: Vec<IpNet>,
+    // Never routed through the tunnel, so always dropped (see RoutePlan::blocked).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    blocked: Vec<IpNet>,
     endpoints: Vec<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dns: Option<DnsPlan>,
@@ -32,6 +35,7 @@ impl GuardPolicy {
         endpoints.dedup();
         let policy = Self {
             destinations: plan.destinations().to_vec(),
+            blocked: plan.blocked().to_vec(),
             endpoints,
             dns: None,
             transport: None,
@@ -43,6 +47,7 @@ impl GuardPolicy {
     pub fn openvpn(plan: &RoutePlan, target: &TransportTarget) -> Result<Self, EngineError> {
         let policy = Self {
             destinations: plan.destinations().to_vec(),
+            blocked: plan.blocked().to_vec(),
             endpoints: vec![target.address()],
             dns: None,
             transport: Some(target.protocol()),
@@ -81,6 +86,8 @@ impl GuardPolicy {
             || self.destinations.is_empty()
             || self.destinations.len() > MAX_DESTINATIONS
             || self.destinations != IpNet::aggregate(&self.destinations)
+            || self.blocked.len() > 16
+            || self.blocked != IpNet::aggregate(&self.blocked)
             || self.endpoints.is_empty()
             || self.endpoints.len() > 64
             || self.endpoints.iter().any(|endpoint| {
@@ -188,6 +195,21 @@ impl GuardPolicy {
                 )
             };
             rule("protected", vec![destination, json!({"drop": null})]);
+        }
+        for prefix in &self.blocked {
+            let family = if prefix.addr().is_ipv4() { "ip" } else { "ip6" };
+            rule(
+                "blocked",
+                vec![
+                    equal(
+                        payload(family, "daddr"),
+                        json!({"prefix": {
+                            "addr": prefix.addr().to_string(), "len": prefix.prefix_len()
+                        }}),
+                    ),
+                    json!({"drop": null}),
+                ],
+            );
         }
         objects
     }

@@ -1,14 +1,26 @@
-import {
-  Check,
-  KeyRound,
-  LogOut,
-  Monitor,
-  Moon,
-  SlidersHorizontal,
-  Sun,
-} from "lucide-react";
+import { LogOut, Monitor, Moon, Sun } from "lucide-react";
+import { useId } from "react";
 import { isDesktop } from "../bridge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { cn } from "@/lib/utils";
 export type Theme = "light" | "dark" | "system";
+
+const themes = [
+  { id: "light", label: "Light", icon: Sun },
+  { id: "dark", label: "Dark", icon: Moon },
+  { id: "system", label: "System", icon: Monitor },
+] as const;
 
 export function Settings({
   theme,
@@ -20,110 +32,118 @@ export function Settings({
   onQuit?: () => void;
 }) {
   return (
-    <div className="settings-stack">
-      <section className="details-panel settings-panel">
-        <div className="section-heading">
-          <div>
+    <div className="grid gap-4">
+      <Card>
+        <CardHeader>
+          <CardTitle>
             <h2>Appearance</h2>
-            <p className="section-description">
-              Choose a theme, or follow your system preference.
-            </p>
-          </div>
-        </div>
-        <div className="theme-options">
-          {(
-            [
-              { id: "light", label: "Light", icon: Sun },
-              { id: "dark", label: "Dark", icon: Moon },
-              { id: "system", label: "System", icon: Monitor },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              className={`theme-option ${theme === id ? "selected" : ""}`}
-              aria-pressed={theme === id}
-              onClick={() => setTheme(id)}
+          </CardTitle>
+          <CardDescription>
+            Choose a theme, or follow your system preference.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="grid min-w-0 gap-1">
+              <p className="text-sm font-medium">Theme</p>
+              <p className="text-sm text-muted-foreground">
+                System follows your desktop's light or dark setting.
+              </p>
+            </div>
+            <div
+              role="group"
+              aria-label="Theme"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
             >
-              {id === "system" ? (
-                <span
-                  className="theme-preview theme-preview-system"
-                  aria-hidden="true"
+              {themes.map(({ id, label, icon: Icon }) => (
+                <Button
+                  key={id}
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={theme === id}
+                  onClick={() => setTheme(id)}
+                  className={cn(
+                    "h-7 px-2.5 text-muted-foreground hover:bg-transparent",
+                    theme === id &&
+                      "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input/30",
+                  )}
                 >
-                  <span className="preview-half preview-half-light">
-                    <span className="preview-rail" />
-                    <span className="preview-body">
-                      <span className="preview-bar" />
-                      <span className="preview-card" />
-                    </span>
-                  </span>
-                  <span className="preview-half preview-half-dark">
-                    <span className="preview-body">
-                      <span className="preview-bar" />
-                      <span className="preview-card" />
-                    </span>
-                  </span>
-                </span>
-              ) : (
-                <span
-                  className={`theme-preview theme-preview-${id}`}
-                  aria-hidden="true"
-                >
-                  <span className="preview-rail" />
-                  <span className="preview-body">
-                    <span className="preview-bar" />
-                    <span className="preview-card" />
-                  </span>
-                </span>
-              )}
-              <span className="theme-option-footer">
-                <Icon size={15} />
-                <span>{label}</span>
-                {theme === id && <Check size={15} className="theme-check" />}
-              </span>
-            </button>
-          ))}
-        </div>
-      </section>
-
-      <div className="settings-info-grid">
-        <section className="details-panel settings-card">
-          <div className="settings-card-head">
-            <KeyRound size={16} />
-            <h3>Credentials belong on your device</h3>
+                  <Icon />
+                  {label}
+                </Button>
+              ))}
+            </div>
           </div>
-          <p>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2>Connection preferences</h2>
+          </CardTitle>
+          <CardDescription>
+            Auto-connect and kill switch controls will become available with
+            verified VPN-engine support. Split tunneling is set per profile on
+            the Routing page.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="grid gap-4">
+          <SwitchRow title="Auto-connect" />
+          <Separator />
+          <SwitchRow title="Kill switch when disconnected" />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2>Credentials belong on your device</h2>
+          </CardTitle>
+          <CardDescription>
             Choose system-keychain or session-only storage when you import a
             profile. Session-only profiles are removed when you quit MasterVPN.
-          </p>
-        </section>
-
-        <section className="details-panel settings-card">
-          <div className="settings-card-head">
-            <SlidersHorizontal size={16} />
-            <h3>Connection preferences</h3>
-          </div>
-          <p>
-            Auto-connect, kill switch, and split-tunneling controls will become
-            available with verified VPN-engine support.
-          </p>
-        </section>
-      </div>
+          </CardDescription>
+        </CardHeader>
+      </Card>
 
       {isDesktop() && onQuit && (
-        <section className="details-panel settings-quit">
-          <div>
-            <h3>Quit the desktop</h3>
-            <p>
+        <Card>
+          <CardHeader>
+            <CardTitle>
+              <h2>Quit the desktop</h2>
+            </CardTitle>
+            <CardDescription>
               The controller manages VPN sessions independently. Review the
               connection state before closing MasterVPN.
-            </p>
-          </div>
-          <button className="button secondary small" onClick={onQuit}>
-            <LogOut size={15} />
-            Quit MasterVPN…
-          </button>
-        </section>
+            </CardDescription>
+            <CardAction>
+              <Button variant="outline" size="sm" onClick={onQuit}>
+                <LogOut />
+                Quit MasterVPN…
+              </Button>
+            </CardAction>
+          </CardHeader>
+        </Card>
       )}
+    </div>
+  );
+}
+
+/** Not yet supported: shown off and disabled rather than hidden. */
+function SwitchRow({ title }: { title: string }) {
+  const id = useId();
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="grid min-w-0 gap-1">
+        <Label htmlFor={id} className="text-muted-foreground">
+          {title}
+        </Label>
+        <p className="text-sm text-muted-foreground">
+          Coming in a later build.
+        </p>
+      </div>
+      <Switch id={id} checked={false} disabled />
     </div>
   );
 }

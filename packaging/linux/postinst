@@ -4,7 +4,7 @@ case "${1:-}" in
         deb-systemd-helper update-state mastervpn.service
         reload_manager
         finish_maintenance /run
-        printf '%s\n' 'MasterVPN read-only controller installed. Review /etc/mastervpn/controller.env before explicitly starting mastervpn.service.'
+        printf '%s\n' 'MasterVPN controller installed. Set MASTERVPN_ALLOWED_UID in /etc/mastervpn/controller.env, then start mastervpn.service.'
         ;;
     abort-upgrade|abort-remove|abort-deconfigure) ;;
     *) exit 1 ;;

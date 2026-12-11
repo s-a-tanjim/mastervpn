@@ -73,6 +73,18 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     .await
                     .map(Progress::Authentication)
             }
+            Err(EngineError::OpenVpnTunnelClosed) => {
+                // Core closes its tunnel before publishing why. Prefer a cause
+                // published since; otherwise it ended like a transport loss.
+                let cause = self
+                    .host
+                    .engine
+                    .as_mut()
+                    .and_then(|engine| engine.snapshot().ok())
+                    .and_then(|raw| EngineObservation::compile(&raw).ok())
+                    .and_then(|value| value.failure());
+                Err(cause.unwrap_or(FailureCode::Transport))
+            }
             Err(error) => Err(failure(error)),
             Ok(value) => Ok(Progress::Observation(value)),
         }
@@ -330,7 +342,7 @@ pub async fn run_session_lab<
     if owner == 0 || owner == u32::MAX {
         return Err(EngineError::SessionOwnership.into());
     }
-    let journal = Journal::open_transport(Path::new(JOURNAL))?;
+    let journal = Journal::open_transport(crate::wireguard::Deployment::Lab.openvpn_journal())?;
     if journal.record().is_some() {
         return Err(EngineError::ProtectionRetained.into());
     }

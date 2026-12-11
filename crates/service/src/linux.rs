@@ -16,6 +16,7 @@ use tokio::{
 
 const RUN_DIRECTORY: &str = "/run/mastervpn";
 const MAX_CLIENTS: usize = 16;
+pub mod polkit;
 mod startup;
 pub const MAINTENANCE_PROTOCOL: u32 = startup::MAINTENANCE_PROTOCOL;
 
@@ -69,6 +70,8 @@ pub async fn serve(controller: Controller) -> io::Result<()> {
 /// The caller retains this lease until transport AND executor cleanup have joined.
 pub(crate) struct Runtime {
     _startup: fs::File,
+    // Declared second, so it is released before the startup lease.
+    _listener: fs::File,
 }
 
 impl Runtime {
@@ -81,8 +84,10 @@ impl Runtime {
             Err(error) => return Err(error),
         }
         validate_directory(Path::new(RUN_DIRECTORY))?;
+        let startup = startup::acquire(Path::new(RUN_DIRECTORY), 0)?;
         Ok(Self {
-            _startup: startup::acquire(Path::new(RUN_DIRECTORY), 0)?,
+            _listener: startup::acquire_listener(Path::new(RUN_DIRECTORY), 0)?,
+            _startup: startup,
         })
     }
 
@@ -92,7 +97,19 @@ impl Runtime {
 }
 
 async fn serve_locked(controller: Controller) -> io::Result<()> {
-    // Never unlink an existing path: it may belong to another running controller.
+    // The listener lock proves no live controller owns an existing socket: one
+    // left by a crashed or killed controller is replaced, anything else refused.
+    match fs::symlink_metadata(SOCKET_PATH) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(SOCKET_PATH)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "The controller socket path is occupied by something other than a socket.",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     let listener = UnixListener::bind(SOCKET_PATH)?;
     let metadata = fs::symlink_metadata(SOCKET_PATH)?;
     let _socket_file = SocketFile {
@@ -115,14 +132,17 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
             accepted = listener.accept() => {
                 let (mut stream, _) = accepted?;
                 let Ok(credentials) = stream.peer_cred() else { continue };
-                let uid = credentials.uid();
-                if !controller.permits(uid) || tasks.len() >= MAX_CLIENTS { continue; }
+                let peer = crate::Peer {
+                    uid: credentials.uid(),
+                    pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
+                };
+                if !controller.permits(peer.uid) || tasks.len() >= MAX_CLIENTS { continue; }
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     // One bounded request per connection. No request bodies enter logs.
                     let _ = tokio::time::timeout(Duration::from_secs(5), async {
                         let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;
-                        frame::write(&mut stream, &controller.handle(uid, request).await).await
+                        frame::write(&mut stream, &controller.handle_peer(peer, request).await).await
                     }).await;
                 });
             }
@@ -138,8 +158,8 @@ pub async fn serve_lab(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     crate::wireguard::require_isolation()?;
     let mut controller = Controller::new(uid)?;
     let runtime = Runtime::new()?;
-    let (handle, worker) = crate::wireguard::controller(uid)?;
-    controller.network = Some(crate::Network::WireGuard(handle));
+    let (handle, worker) = crate::wireguard::controller(uid, crate::wireguard::Deployment::Lab)?;
+    controller.networks.wireguard = Some(handle);
     let result = runtime.serve(controller).await;
     // All transport handles have dropped. Join cancellation/reconciliation even
     // after a listener failure; never abandon an in-flight network operation.
@@ -155,6 +175,47 @@ pub async fn serve_lab(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The networking controller: WireGuard, plus OpenVPN when linked with the
+/// native adapter. `Deployment::System` changes the host's own networking.
+/// Without `allowed_uid`, polkit authorizes each change and sessions are shared
+/// (see [`crate::SHARED_OWNER`]); with it, only that ordinary user may connect.
+pub async fn serve_network(
+    allowed_uid: Option<u32>,
+    deployment: crate::wireguard::Deployment,
+) -> Result<(), Box<dyn std::error::Error>> {
+    deployment.require()?;
+    let mut controller = match allowed_uid {
+        Some(uid) => Controller::new(uid)?,
+        None => Controller::shared(|peer| Box::pin(polkit::authorized(peer))),
+    };
+    let uid = controller.executor_owner();
+    let runtime = Runtime::new()?;
+    let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
+    controller.networks.wireguard = Some(handle);
+    // Native OpenVPN objects are not Send: that executor runs on this task.
+    #[cfg(feature = "openvpn-native")]
+    let (result, openvpn_retained) = {
+        let (handle, executor) =
+            crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)?;
+        controller.networks.openvpn = Some(handle);
+        let (result, stopped) = tokio::join!(runtime.serve(controller), executor);
+        (result, stopped.cleanup_required)
+    };
+    #[cfg(not(feature = "openvpn-native"))]
+    let (result, openvpn_retained) = (runtime.serve(controller).await, false);
+    // Join cancellation/reconciliation even after a listener failure.
+    let stopped = worker
+        .await
+        .map_err(|_| "The executor stopped unexpectedly; journaled recovery is required.")?;
+    result?;
+    if stopped.cleanup_required || openvpn_retained {
+        return Err(
+            "A saved session still requires explicit recovery; its journal was preserved.".into(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +224,71 @@ mod tests {
     fn refuses_a_writable_runtime_parent() {
         // /tmp is writable even in a root-run test; the controller must reject it.
         assert!(validate_directory(Path::new("/tmp")).is_err());
+    }
+}
+
+/// Addresses (with prefix lengths) on this computer's interfaces, other than
+/// MasterVPN's own tunnels, for "allow local network access". Read when a
+/// connection is requested; later network changes do not widen the exemption.
+pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    use std::{ffi::CStr, net::IpAddr};
+    let mut addresses = Vec::new();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs initializes `list` on success; it is freed below.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return addresses;
+    }
+    let mut cursor = list;
+    while !cursor.is_null() {
+        // SAFETY: cursor walks the list getifaddrs returned and has not freed.
+        let entry = unsafe { &*cursor };
+        cursor = entry.ifa_next;
+        if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() || entry.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: ifa_name is a NUL-terminated interface name.
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
+        // WireGuard devices are mvpn*, OpenVPN TUN devices mvpt*.
+        if name.starts_with("mvpn") || name.starts_with("mvpt") {
+            continue;
+        }
+        // SAFETY: the address and netmask share the family in sa_family.
+        let parsed = unsafe {
+            match i32::from((*entry.ifa_addr).sa_family) {
+                libc::AF_INET => {
+                    let address = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                    let mask = &*(entry.ifa_netmask as *const libc::sockaddr_in);
+                    Some((
+                        IpAddr::from(u32::from_be(address.sin_addr.s_addr).to_be_bytes()),
+                        u32::from_be(mask.sin_addr.s_addr).count_ones() as u8,
+                    ))
+                }
+                libc::AF_INET6 => {
+                    let address = &*(entry.ifa_addr as *const libc::sockaddr_in6);
+                    let mask = &*(entry.ifa_netmask as *const libc::sockaddr_in6);
+                    Some((
+                        IpAddr::from(address.sin6_addr.s6_addr),
+                        u128::from_be_bytes(mask.sin6_addr.s6_addr).count_ones() as u8,
+                    ))
+                }
+                _ => None,
+            }
+        };
+        addresses.extend(parsed);
+    }
+    // SAFETY: list came from a successful getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(list) };
+    addresses
+}
+
+#[cfg(test)]
+mod interface_tests {
+    #[test]
+    fn reads_loopback_with_its_prefix() {
+        let addresses = super::interface_addresses();
+        assert!(
+            addresses.contains(&("127.0.0.1".parse().unwrap(), 8)),
+            "{addresses:?}"
+        );
     }
 }

@@ -33,9 +33,19 @@ impl Configuration {
         allow_bootstrap_dns: bool,
         destinations: Option<Vec<String>>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::parse_excluding(source, allow_bootstrap_dns, destinations, &[])
+    }
+
+    /// `local` lists networks to leave off the tunnel (local network access).
+    pub(crate) fn parse_excluding(
+        source: Zeroizing<String>,
+        allow_bootstrap_dns: bool,
+        destinations: Option<Vec<String>>,
+        local: &[ipnet::IpNet],
+    ) -> Result<Self, Box<dyn Error>> {
         let profile = parse_profile(source)?;
         let selection = RouteSelection::from_strings(destinations.as_deref())?;
-        let routes = RoutePlan::compile(&profile.wireguard, selection)?;
+        let routes = RoutePlan::compile(&profile.wireguard, selection)?.excluding(local)?;
         DnsPlan::compile(&profile.wireguard, &routes)?;
         let endpoints = profile
             .wireguard
@@ -212,6 +222,7 @@ impl Platform for LinuxPlatform {
 
 pub(crate) fn controller(
     owner: u32,
+    deployment: super::Deployment,
 ) -> Result<
     (
         crate::executor::Handle<Configuration>,
@@ -219,8 +230,10 @@ pub(crate) fn controller(
     ),
     EngineError,
 > {
-    lab::require_isolation().map_err(|_| EngineError::IsolationRequired)?;
-    let journal = Journal::open(Path::new(lab::JOURNAL))?;
+    deployment
+        .require()
+        .map_err(|_| EngineError::IsolationRequired)?;
+    let journal = Journal::open(deployment.wireguard_journal())?;
     let manager = if let Some(record) = journal.record() {
         let session = record
             .session
@@ -248,6 +261,8 @@ pub(super) fn failure(error: EngineError) -> FailureCode {
     match error {
         EngineError::EndpointResolution => FailureCode::EndpointResolutionFailed,
         EngineError::OpenVpnFailure(cause) => cause,
+        // The connection ended; the executor's retry policy decides what next.
+        EngineError::OpenVpnTunnelClosed => FailureCode::Transport,
         EngineError::Netlink
         | EngineError::NotRunning
         | EngineError::HelperFailed

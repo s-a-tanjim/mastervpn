@@ -1,10 +1,7 @@
 use super::{invalid, pem};
 use crate::config::ImportError;
 use rustls::{
-    SignatureAlgorithm,
-    crypto::aws_lc_rs::sign::any_supported_type,
-    pki_types::{CertificateDer, PrivateKeyDer},
-    sign::CertifiedKey,
+    SignatureAlgorithm, crypto::aws_lc_rs::sign::any_supported_type, pki_types::PrivateKeyDer,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,7 +9,7 @@ use std::{
 };
 use x509_cert::{
     Certificate,
-    der::{Decode, asn1::ObjectIdentifier, oid::AssociatedOid},
+    der::{Decode, Encode, asn1::ObjectIdentifier, oid::AssociatedOid},
     ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage},
 };
 use zeroize::Zeroizing;
@@ -173,15 +170,22 @@ pub(super) fn validate(
         ) {
             return Err(invalid(*line, "Unsupported private-key algorithm."));
         }
-        let cert = CertifiedKey::new(
-            chain
-                .iter()
-                .map(|p| CertificateDer::from(p.der.to_vec()))
-                .collect(),
-            signer,
-        );
-        // from_der allows Unknown consistency; the explicit check must succeed.
-        cert.keys_match().map_err(|_| invalid(*line, "The private key does not match the first client certificate, or its public-key encoding is unsupported."))?;
+        // Compare encoded SubjectPublicKeyInfo exactly. rustls' keys_match()
+        // reparses with webpki, which refuses X.509 v1 certificates such as the
+        // client certificates older SoftEther/VPN Gate servers issue.
+        let mismatch = || {
+            invalid(
+                *line,
+                "The private key does not match the first client certificate, or its public-key encoding is unsupported.",
+            )
+        };
+        let expected = Certificate::from_der(&chain[0].der)
+            .and_then(|c| c.tbs_certificate().subject_public_key_info().to_der())
+            .map_err(|_| mismatch())?;
+        let derived = signer.public_key().ok_or_else(mismatch)?;
+        if derived.as_ref() != expected.as_slice() {
+            return Err(mismatch());
+        }
     }
     Ok(dates)
 }

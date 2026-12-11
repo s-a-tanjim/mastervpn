@@ -95,8 +95,10 @@ export const backend = {
     input: AuthenticationResponse,
   ): Promise<RuntimeStatus> =>
     isDesktop() ? invoke("answer_authentication", { input }) : desktopOnly(),
-  preview: (content: string): Promise<ImportStep> =>
-    isDesktop() ? invoke("preview_import", { content }) : desktopOnly(),
+  preview: (content: string, allowLegacyCrypto = false): Promise<ImportStep> =>
+    isDesktop()
+      ? invoke("preview_import", { content, allowLegacyCrypto })
+      : desktopOnly(),
   completeImport: (
     token: string,
     materials: ImportMaterial[],

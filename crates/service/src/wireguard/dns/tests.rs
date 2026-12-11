@@ -220,7 +220,7 @@ fn rejects_malformed_dbus_dns_records_and_nonstandard_transports() {
 }
 
 #[test]
-fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_domains() {
+fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains() {
     for mode in ["stub", "static"] {
         check_context(mode, "yes", "no", &[], 0).unwrap();
     }
@@ -230,14 +230,30 @@ fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_domains() {
     assert!(check_context("stub", "yes", "yes", &[], 0).is_err());
     assert!(check_context("stub", "yes", "opportunistic", &[], 0).is_err());
     for domains in [
-        vec![(7, "corp.example".into(), false)],
         vec![(7, ".".into(), true)],
+        vec![(7, ".".into(), false)],
         vec![(0, ".".into(), true)],
         vec![(42, ".".into(), false)],
+        vec![(-1, "corp.example".into(), false)],
     ] {
         assert!(check_context("stub", "yes", "no", &domains, 42).is_err());
     }
     check_context("stub", "yes", "no", &[(42, ".".into(), true)], 42).unwrap();
+    // Ordinary DHCP search and split-DNS routing domains on other links, or
+    // global ones, remain: the guard blocks their off-tunnel queries.
+    check_context(
+        "stub",
+        "yes",
+        "no",
+        &[
+            (7, "lan".into(), false),
+            (7, "corp.example".into(), true),
+            (0, "home.arpa".into(), false),
+            (42, ".".into(), true),
+        ],
+        42,
+    )
+    .unwrap();
 }
 
 #[test]

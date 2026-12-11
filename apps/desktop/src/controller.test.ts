@@ -58,6 +58,7 @@ describe("controller snapshot ownership", () => {
     const input = {
       expectedRevision: 3,
       allowBootstrapDns: true,
+      allowLan: false,
       destinations: ["10.8.0.0/24"],
     };
     const command = controller.connect("profile", input);
@@ -68,6 +69,7 @@ describe("controller snapshot ownership", () => {
     expect(transport.connect).toHaveBeenCalledWith("profile", {
       expectedRevision: 3,
       allowBootstrapDns: true,
+      allowLan: false,
       destinations: ["10.8.0.0/24"],
     });
     reply.reject(new Error("Lost acknowledgement"));
@@ -107,6 +109,7 @@ describe("controller snapshot ownership", () => {
       expectedRevision: 1,
       remote: 0,
       allowBootstrapDns: true,
+      allowLan: false,
       destinations: ["0.0.0.0/0", "::/0"],
       username: "synthetic-user",
       password: "synthetic-password",

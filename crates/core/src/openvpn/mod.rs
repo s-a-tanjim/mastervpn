@@ -48,8 +48,12 @@ pub struct TunPlan {
 impl TunPlan {
     /// `selected` and `expected_remote` must come from the user's pinned policy and
     /// independently authorized transport, never from this offer. Full means both /0s.
-    /// shortcut: require exact route coverage and subnet topology until the controller
-    /// can qualify selective route filtering, net30, and blocked address families.
+    /// Like WireGuard's AllowedIPs, the server's routes bound the selection: each
+    /// selected destination must lie inside them, and only the selection is routed
+    /// and guarded. Offered routes outside it stay on the ordinary path, so a user
+    /// can keep, for example, the local network off the tunnel. Net30 (Core's
+    /// default without `topology`) is an IPv4 /30 whose gateway is the server's
+    /// peer address.
     pub fn compile(
         offer: &TunOffer,
         selected: &[IpNet],
@@ -68,9 +72,10 @@ impl TunPlan {
         }
         let redirects = [flag(offer.redirect_ipv4)?, flag(offer.redirect_ipv6)?];
         let allowed = [flag(offer.allow_ipv4)?, flag(offer.allow_ipv6)?];
-        if flag(offer.allow_local_dns)? {
-            return Err(TunPolicyError::Unsupported);
-        }
+        // Core sets this whenever the server omits block-outside-dns, so most servers
+        // send it. It only permits local resolvers (Windows WFP uses it); the Linux
+        // guard still blocks all off-tunnel DNS, so it is validated and then ignored.
+        flag(offer.allow_local_dns)?;
         let remote = ip(offer.remote)?;
         if !usable_unicast(remote) || remote != expected_remote {
             return Err(TunPolicyError::Endpoint);
@@ -88,8 +93,14 @@ impl TunPlan {
             if families[family] || !usable_host(address) || local == remote {
                 return Err(PolicyError::InvalidAddress.into());
             }
-            if flag(entry.net30)? {
-                return Err(TunPolicyError::Unsupported);
+            // Pinned Core tunprop.hpp passes net30 as local/30 with the peer as
+            // gateway; the gateway checks below keep both hosts in that /30.
+            if flag(entry.net30)?
+                && (local.is_ipv6()
+                    || entry.prefix != 30
+                    || (entry.gateway.family == 0 && entry.gateway.bytes == [0; 16]))
+            {
+                return Err(TunPolicyError::Malformed);
             }
             let gateway = if entry.gateway.family == 0 && entry.gateway.bytes == [0; 16] {
                 None
@@ -142,8 +153,13 @@ impl TunPlan {
                 proposed.push(network.parse().expect("constant network"));
             }
         }
-        let destinations = IpNet::aggregate(&proposed);
-        if destinations != selected {
+        let offered = IpNet::aggregate(&proposed);
+        let destinations = IpNet::aggregate(&selected.to_vec());
+        if destinations.is_empty()
+            || !destinations
+                .iter()
+                .all(|wanted| offered.iter().any(|route| route.contains(wanted)))
+        {
             return Err(TunPolicyError::Routes);
         }
         let mut servers = offer.dns[..offer.dns_count as usize].to_vec();

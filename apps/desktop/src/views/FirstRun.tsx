@@ -1,15 +1,17 @@
-import {
-  FilePlus2,
-  Radio,
-  Shield,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldOff,
-} from "lucide-react";
+import { ChevronRight, FilePlus2 } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
 import { connectionLabel, protectionLabel } from "../connection";
 import { ReadinessRow } from "../ReadinessRow";
+import { ProtectionDot, StatusDot } from "@/components/app/status-dot";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 
 export type ProfileLoadState = "loading" | "ready" | "failed";
 
@@ -37,157 +39,120 @@ export function FirstRun({
         check !== startupBlock,
     ) ?? [];
   const protection = status?.connection?.protection;
-  const ProtectionIcon =
-    protection === "off"
-      ? ShieldOff
-      : protection === "degraded"
-        ? ShieldAlert
-        : status?.connection
-          ? ShieldCheck
-          : Shield;
   return (
-    <section className="first-run-grid" aria-label="Getting started">
-      <div className="details-panel first-run">
-        <div className="first-run-banner" aria-hidden="true">
-          <svg
-            className="first-run-schematic"
-            viewBox="0 0 360 56"
-            width="360"
-            height="56"
-          >
-            <rect
-              className="schematic-box"
-              x="2"
-              y="10"
-              width="76"
-              height="36"
-              rx="7"
-            />
-            <path className="schematic-line" d="M18 24h28M18 32h42" />
-            <path
-              className="schematic-track"
-              d="M84 28h50"
-              strokeDasharray="4 4"
-            />
-            <rect
-              className="schematic-box schematic-box-accent"
-              x="140"
-              y="10"
-              width="80"
-              height="36"
-              rx="7"
-            />
-            <circle className="schematic-node" cx="164" cy="28" r="4" />
-            <circle className="schematic-node" cx="196" cy="28" r="4" />
-            <path className="schematic-bridge" d="M168 28h24" />
-            <path
-              className="schematic-track"
-              d="M226 28h50"
-              strokeDasharray="4 4"
-            />
-            <rect
-              className="schematic-box"
-              x="282"
-              y="10"
-              width="76"
-              height="36"
-              rx="7"
-            />
-            <path className="schematic-guard" d="M298 28h44" />
-          </svg>
+    <section
+      className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]"
+      aria-label="Getting started"
+    >
+      <Card className="gap-6 px-6">
+        <div className="grid gap-2">
+          <h2 className="text-xl font-semibold tracking-tight">
+            Add your first connection
+          </h2>
+          <p className="max-w-prose text-sm leading-relaxed text-muted-foreground">
+            MasterVPN connects to your VPN provider or workplace. Bring a
+            configuration file; no MasterVPN account is required.
+          </p>
         </div>
-        <h2>Add your first connection</h2>
-        <p className="first-run-intro">
-          MasterVPN connects to your VPN provider or workplace. Bring a
-          configuration file; no MasterVPN account is required.
-        </p>
-        <ol className="setup-steps">
-          <li>
-            <h3>Get a configuration file</h3>
-            <p>
-              Ask your provider or network administrator for a WireGuard .conf
-              or OpenVPN .ovpn file and any separate certificates it needs.
-            </p>
-          </li>
-          <li>
-            <h3>Review and save your profile</h3>
-            <p>
-              Check the server and routing settings before saving. Keep
-              configuration secrets in your system keychain, or use session-only
-              storage to remove the profile when you quit.
-            </p>
-          </li>
-          <li>
-            <h3>Connect when controls are available</h3>
-            <p>
-              Importing does not connect or change your network. Check
-              connection and traffic protection separately after you connect.
-            </p>
-          </li>
+        <ol className="grid gap-4">
+          {[
+            {
+              title: "Get a configuration file",
+              body: "Ask your provider or network administrator for a WireGuard .conf or OpenVPN .ovpn file and any separate certificates it needs.",
+            },
+            {
+              title: "Review and save your profile",
+              body: "Check the server and routing settings before saving. Keep configuration secrets in your system keychain, or use session-only storage to remove the profile when you quit.",
+            },
+            {
+              title: "Connect when controls are available",
+              body: "Importing does not connect or change your network. Check connection and traffic protection separately after you connect.",
+            },
+          ].map((step, index) => (
+            <li key={step.title} className="flex gap-3.5">
+              <span
+                className="grid size-6 shrink-0 place-items-center rounded-full border text-xs font-medium tabular-nums text-muted-foreground"
+                aria-hidden="true"
+              >
+                {index + 1}
+              </span>
+              <div className="grid gap-0.5 pt-0.5">
+                <h3 className="text-sm font-semibold">{step.title}</h3>
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  {step.body}
+                </p>
+              </div>
+            </li>
+          ))}
         </ol>
-        <div className="first-run-actions">
-          <button
-            className="button primary"
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="lg"
             onClick={onImport}
             disabled={!desktop || pending}
             aria-describedby={!desktop ? "first-run-preview" : undefined}
           >
-            <FilePlus2 size={17} aria-hidden="true" />
+            <FilePlus2 aria-hidden="true" />
             Add a connection
-          </button>
-          <button className="button secondary" onClick={onDiagnostics}>
+          </Button>
+          <Button size="lg" variant="outline" onClick={onDiagnostics}>
             View setup checks
-          </button>
+          </Button>
         </div>
         {!desktop && (
-          <p id="first-run-preview" className="preview-hint">
+          <p
+            id="first-run-preview"
+            className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground"
+          >
             This is a browser preview. Open the desktop app to import profiles
             and check system access.
           </p>
         )}
-      </div>
+      </Card>
 
-      <div className="first-run-aside">
-        <div
-          className="details-panel setup-status"
+      <div className="grid gap-4">
+        <Card
+          className="gap-0 py-0"
           role="status"
           aria-label="Current connection status"
           data-phase={status?.connection?.phase ?? "unknown"}
           data-protection={protection ?? "unknown"}
         >
-          <div className="status-row">
-            <span className="status-row-icon" aria-hidden="true">
-              <Radio size={15} />
-            </span>
-            <div>
-              <span className="status-row-label">Connection</span>
-              <strong>{connectionLabel(status?.connection)}</strong>
+          <div className="grid grid-cols-2 divide-x">
+            <div className="grid gap-1.5 px-5 py-4">
+              <span className="text-sm text-muted-foreground">Connection</span>
+              <strong className="flex items-center gap-2 text-sm font-semibold">
+                <StatusDot phase={status?.connection?.phase ?? "unknown"} />
+                {connectionLabel(status?.connection)}
+              </strong>
+            </div>
+            <div className="grid gap-1.5 px-5 py-4">
+              <span className="text-sm text-muted-foreground">Protection</span>
+              <strong className="flex items-center gap-2 text-sm font-semibold">
+                <ProtectionDot protection={protection} />
+                {protectionLabel(status?.connection)}
+              </strong>
             </div>
           </div>
-          <div className="status-row">
-            <span className="status-row-icon" aria-hidden="true">
-              <ProtectionIcon size={15} />
-            </span>
-            <div>
-              <span className="status-row-label">Protection</span>
-              <strong>{protectionLabel(status?.connection)}</strong>
-            </div>
-          </div>
-        </div>
+        </Card>
 
-        <div className="details-panel setup-readiness">
-          <h3>Before you connect</h3>
-          <p className="section-description">
-            {!desktop
-              ? "Installation and permissions cannot be checked in this preview."
-              : !status || !status.controllerReachable
-                ? "Controller status is unavailable. An earlier session may still be active. Open setup checks to inspect access and retry."
-                : !status.controllerAvailable
-                  ? "You can prepare profiles, but connection controls are unavailable in this build or controller."
-                  : "Experimental connection controls are available. Live VPN and traffic protection testing is still required."}
-          </p>
+        <Card className="gap-4">
+          <CardHeader>
+            <CardTitle>
+              <h3>Before you connect</h3>
+            </CardTitle>
+            <CardDescription>
+              {!desktop
+                ? "Installation and permissions cannot be checked in this preview."
+                : !status || !status.controllerReachable
+                  ? "Controller status is unavailable. An earlier session may still be active. Open setup checks to inspect access and retry."
+                  : !status.controllerAvailable
+                    ? "You can prepare profiles, but connection controls are unavailable in this build or controller."
+                    : "Connection controls are available. MasterVPN verifies traffic protection after it connects and shows it beside the connection status."}
+            </CardDescription>
+          </CardHeader>
           {desktop && (
-            <div className="setup-readiness-list">
+            <CardContent className="grid gap-1">
               <ReadinessRow
                 title="VPN controller"
                 state={controller?.state ?? "unverified"}
@@ -203,9 +168,12 @@ export function FirstRun({
                   state={startupBlock.state}
                 />
               )}
-              <details className="setup-checks">
-                <summary>Installation and permission checks</summary>
-                <div className="setup-checks-body">
+              <details className="group mt-2 rounded-lg border">
+                <summary className="flex cursor-pointer list-none items-center gap-2 px-3.5 py-2.5 text-sm font-medium select-none [&::-webkit-details-marker]:hidden">
+                  <ChevronRight className="size-4 text-muted-foreground transition-transform group-open:rotate-90" />
+                  Installation and permission checks
+                </summary>
+                <div className="grid gap-1 border-t px-2 py-2">
                   {checks.length ? (
                     checks.map((check) => (
                       <ReadinessRow
@@ -216,21 +184,21 @@ export function FirstRun({
                       />
                     ))
                   ) : (
-                    <p className="section-description">
+                    <p className="px-2 py-1 text-xs text-muted-foreground">
                       System access has not been verified. View setup checks to
                       refresh the available information.
                     </p>
                   )}
-                  <p className="section-description">
+                  <p className="px-2 py-1 text-xs leading-relaxed text-muted-foreground">
                     Detected prerequisites do not confirm networking permissions
                     or working traffic protection. These checks do not install
                     software or request privileges.
                   </p>
                 </div>
               </details>
-            </div>
+            </CardContent>
           )}
-        </div>
+        </Card>
       </div>
     </section>
   );

@@ -76,6 +76,7 @@ describe("controller snapshot presentation", () => {
         addresses: [],
         endpoints: [],
         dnsServers: [],
+        legacyCrypto: false,
         warnings: [],
       },
     };
@@ -84,7 +85,11 @@ describe("controller snapshot presentation", () => {
       session: { id: "session", profileId: profile.id, profileRevision: 1 },
       phase: "connected",
       protection: "enforcing",
-      routing: { mode: "split", destinationCount: 2 },
+      routing: {
+        mode: "split",
+        destinationCount: 2,
+        localNetworksExcluded: false,
+      },
     };
     const html = render(session, true, profile);
     const connectionPanel = html.slice(0, html.indexOf("</section>"));
@@ -95,6 +100,22 @@ describe("controller snapshot presentation", () => {
     expect(html).toContain("Saved profile settings");
     expect(html).toContain("These are saved profile settings");
     expect(html).toContain("Full tunnel");
+    // Local network access keeps the chosen mode and says what was left out.
+    const lan = render(
+      {
+        ...session,
+        routing: {
+          mode: "full",
+          destinationCount: 46,
+          localNetworksExcluded: true,
+        },
+      },
+      true,
+      profile,
+    );
+    expect(lan.slice(0, lan.indexOf("</section>"))).toContain(
+      "Full tunnel except local networks, 46 protected routes",
+    );
     const unknown = render({ ...session, routing: null }, true, profile);
     expect(unknown.slice(0, unknown.indexOf("</section>"))).toContain(
       "Session routing is unverified",
@@ -201,6 +222,7 @@ describe("controller snapshot presentation", () => {
         routes: [],
         peerCount: 1,
         routing: "full",
+        legacyCrypto: false,
         warnings: [],
       },
     };

@@ -107,6 +107,49 @@ impl DnsPlan {
     }
 }
 
+/// `prefix` without `hole`, as whole prefixes.
+fn subtract(prefix: IpNet, hole: &IpNet) -> Vec<IpNet> {
+    if hole.contains(&prefix) {
+        return Vec::new();
+    }
+    if !prefix.contains(hole) {
+        return vec![prefix];
+    }
+    prefix
+        .subnets(prefix.prefix_len() + 1)
+        .expect("a prefix containing a longer one can be split")
+        .flat_map(|half| subtract(half, hole))
+        .collect()
+}
+
+/// The networks "local network access" leaves off the tunnel, from this
+/// computer's interface addresses (address, prefix length): private IPv4
+/// (RFC 1918) and link-local IPv4, and IPv6 unique-local networks. Public
+/// subnets are never exempted: a host's public /24 is not its LAN. Very short
+/// prefixes are refused so one odd interface cannot exempt a whole range.
+pub fn local_networks(addresses: &[(IpAddr, u8)]) -> Vec<IpNet> {
+    let private: [IpNet; 5] = [
+        "10.0.0.0/8".parse().unwrap(),
+        "172.16.0.0/12".parse().unwrap(),
+        "192.168.0.0/16".parse().unwrap(),
+        "169.254.0.0/16".parse().unwrap(),
+        "fc00::/7".parse().unwrap(),
+    ];
+    let networks: Vec<IpNet> = addresses
+        .iter()
+        .filter(|(address, prefix)| {
+            !address.is_loopback()
+                && match address {
+                    IpAddr::V4(_) => (16..=30).contains(prefix),
+                    IpAddr::V6(_) => (48..=127).contains(prefix),
+                }
+        })
+        .filter_map(|(address, prefix)| IpNet::new(*address, *prefix).ok().map(|net| net.trunc()))
+        .filter(|network| private.iter().any(|range| range.contains(network)))
+        .collect();
+    IpNet::aggregate(&networks)
+}
+
 pub(crate) fn usable_unicast(address: IpAddr) -> bool {
     !address.is_unspecified()
         && !address.is_multicast()
@@ -115,23 +158,79 @@ pub(crate) fn usable_unicast(address: IpAddr) -> bool {
         && !matches!(address, IpAddr::V6(address) if address.is_unicast_link_local() || address.to_ipv4_mapped().is_some())
 }
 
+/// IPv4 that is never Internet traffic: this host, private, shared (CGNAT),
+/// loopback, link-local, multicast and reserved.
+const LOCAL_IPV4: [&str; 9] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+
+/// All of IPv6 except link-local `fe80::/10` and multicast `ff00::/8`, which
+/// neighbor discovery, SLAAC and DHCPv6 need and which never leave the link.
+const BLOCKED_IPV6: [&str; 9] = [
+    "::/1",
+    "8000::/2",
+    "c000::/3",
+    "e000::/4",
+    "f000::/5",
+    "f800::/6",
+    "fc00::/7",
+    "fe00::/9",
+    "fec0::/10",
+];
+
 #[derive(Clone, Debug)]
 pub struct RoutePlan {
     destinations: Vec<IpNet>,
+    blocked: Vec<IpNet>,
+    /// The mode the user chose, kept when local networks were cut out of it.
+    before_local: Option<crate::model::RoutingMode>,
 }
 
 impl RoutePlan {
+    fn new(destinations: Vec<IpNet>) -> Self {
+        let blocked = Self::blocked_for(&destinations);
+        Self {
+            destinations,
+            blocked,
+            before_local: None,
+        }
+    }
+
+    /// A selection that carries the IPv4 Internet through the tunnel but not
+    /// the IPv6 Internet, typically for a server that assigns only IPv4, would
+    /// otherwise let IPv6 reach the Internet directly. Such plans block IPv6
+    /// instead: unreachable routes fail connections at once so apps fall back
+    /// to IPv4, and the guard drops anything else. Selected IPv6 destinations
+    /// stay routed: they are more specific. The desktop's routing map mirrors
+    /// this rule (`ipv6Blocked` in routing-plan.ts).
+    fn blocked_for(destinations: &[IpNet]) -> Vec<IpNet> {
+        if !Self::carries_ipv4_internet(destinations) || Self::carries_ipv6_internet(destinations) {
+            return Vec::new();
+        }
+        BLOCKED_IPV6
+            .iter()
+            .map(|prefix| prefix.parse::<IpNet>().expect("constant network"))
+            .filter(|blocked| !destinations.iter().any(|route| route.contains(blocked)))
+            .collect()
+    }
+
     /// Explicit user-selected OS destinations before OpenVPN negotiation. This
     /// grants no peer authorization; WireGuard callers must use `compile`.
     pub fn from_destinations(destinations: &[IpNet]) -> Result<Self, PolicyError> {
         if destinations.is_empty() || destinations.len() > MAX_DESTINATIONS {
             return Err(PolicyError::DestinationLimit);
         }
-        Ok(Self {
-            destinations: IpNet::aggregate(
-                &destinations.iter().map(|p| p.trunc()).collect::<Vec<_>>(),
-            ),
-        })
+        Ok(Self::new(IpNet::aggregate(
+            &destinations.iter().map(|p| p.trunc()).collect::<Vec<_>>(),
+        )))
     }
 
     pub fn compile(
@@ -186,31 +285,119 @@ impl RoutePlan {
                 return Err(PolicyError::AddressFamily);
             }
         }
-        Ok(Self { destinations })
+        Ok(Self::new(destinations))
+    }
+
+    /// At least half of public IPv4 goes through the tunnel: the whole IPv4
+    /// Internet, or all of it except the LAN or a few excluded hosts. A split
+    /// tunnel to corporate or provider networks stays far below this.
+    fn carries_ipv4_internet(destinations: &[IpNet]) -> bool {
+        let size = |prefix: &IpNet| 1u64 << (32 - u32::from(prefix.prefix_len()));
+        let local: Vec<IpNet> = LOCAL_IPV4
+            .iter()
+            .map(|prefix| prefix.parse().expect("constant network"))
+            .collect();
+        let public = (1u64 << 32) - local.iter().map(size).sum::<u64>();
+        // Both lists are aggregated, so CIDR overlaps are whole and never counted twice.
+        let covered: u64 = destinations
+            .iter()
+            .filter(|prefix| prefix.addr().is_ipv4())
+            .map(|prefix| {
+                size(prefix)
+                    - local
+                        .iter()
+                        .map(|other| {
+                            if prefix.contains(other) {
+                                size(other)
+                            } else if other.contains(prefix) {
+                                size(prefix)
+                            } else {
+                                0
+                            }
+                        })
+                        .sum::<u64>()
+            })
+            .sum();
+        covered * 2 >= public
+    }
+
+    /// At least half of global unicast IPv6 (2000::/3) goes through the
+    /// tunnel. A map that tunnels IPv6 but sends a local range direct keeps it.
+    fn carries_ipv6_internet(destinations: &[IpNet]) -> bool {
+        let global: IpNet = "2000::/3".parse().expect("constant network");
+        let size = |prefix: &IpNet| 1u128 << (128 - u32::from(prefix.prefix_len()));
+        let covered: u128 = destinations
+            .iter()
+            .filter(|prefix| prefix.addr().is_ipv6())
+            .map(|prefix| {
+                if prefix.contains(&global) {
+                    size(&global)
+                } else if global.contains(prefix) {
+                    size(prefix)
+                } else {
+                    0
+                }
+            })
+            .sum();
+        covered * 2 >= size(&global)
     }
 
     pub fn destinations(&self) -> &[IpNet] {
         &self.destinations
     }
 
-    pub fn summary(&self) -> crate::connection::model::SessionRouting {
+    /// Leaves the given local networks off the tunnel ("allow local network
+    /// access"). They are removed from the selection, so neither routes nor the
+    /// guard cover them; IPv6 blocking is decided again for what remains.
+    /// Callers check DNS and endpoints against the result, so a tunnel DNS
+    /// server inside a local network refuses the connection rather than leak.
+    pub fn excluding(self, local: &[IpNet]) -> Result<Self, PolicyError> {
+        let chosen = self.mode();
+        let mut remaining = self.destinations.clone();
+        for hole in local {
+            remaining = remaining
+                .into_iter()
+                .flat_map(|prefix| subtract(prefix, hole))
+                .collect();
+        }
+        let destinations = IpNet::aggregate(&remaining);
+        if destinations == self.destinations {
+            return Ok(self);
+        }
+        if destinations.is_empty() || destinations.len() > MAX_DESTINATIONS {
+            return Err(PolicyError::DestinationLimit);
+        }
+        Ok(Self {
+            before_local: Some(chosen),
+            ..Self::new(destinations)
+        })
+    }
+
+    /// Prefixes that are neither routed through the tunnel nor allowed around it.
+    pub fn blocked(&self) -> &[IpNet] {
+        &self.blocked
+    }
+
+    fn mode(&self) -> crate::model::RoutingMode {
         use crate::model::RoutingMode;
-        let v4 = self
-            .destinations
-            .iter()
-            .any(|prefix| prefix.prefix_len() == 0 && prefix.addr().is_ipv4());
-        let v6 = self
-            .destinations
-            .iter()
-            .any(|prefix| prefix.prefix_len() == 0 && prefix.addr().is_ipv6());
+        let default = |ipv4: bool| {
+            self.destinations
+                .iter()
+                .any(|prefix| prefix.prefix_len() == 0 && prefix.addr().is_ipv4() == ipv4)
+        };
+        match (default(true), default(false)) {
+            (true, true) => RoutingMode::Full,
+            (true, false) => RoutingMode::Ipv4Only,
+            (false, true) => RoutingMode::Ipv6Only,
+            (false, false) => RoutingMode::Split,
+        }
+    }
+
+    pub fn summary(&self) -> crate::connection::model::SessionRouting {
         crate::connection::model::SessionRouting {
-            mode: match (v4, v6) {
-                (true, true) => RoutingMode::Full,
-                (true, false) => RoutingMode::Ipv4Only,
-                (false, true) => RoutingMode::Ipv6Only,
-                (false, false) => RoutingMode::Split,
-            },
+            mode: self.before_local.clone().unwrap_or_else(|| self.mode()),
             destination_count: self.destinations.len() as u32,
+            local_networks_excluded: self.before_local.is_some(),
         }
     }
 
@@ -250,7 +437,186 @@ mod tests {
             ["10.0.0.0/8", "2001:db8::/32"]
         );
         assert!(!plan.is_full_tunnel());
+        assert!(plan.blocked().is_empty());
     }
+
+    fn plan(destinations: &[&str]) -> RoutePlan {
+        RoutePlan::from_destinations(
+            &destinations
+                .iter()
+                .map(|prefix| prefix.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn local_network_access_exempts_only_attached_private_networks() {
+        let address = |text: &str, prefix| (text.parse::<IpAddr>().unwrap(), prefix);
+        let local = local_networks(&[
+            address("192.168.1.23", 24),
+            address("10.97.0.142", 24),
+            address("fd12:3456:789a:1::5", 64),
+            // Never exempted: public, loopback, too broad, single host, link-local v6.
+            address("203.0.113.7", 24),
+            address("127.0.0.1", 8),
+            address("10.1.2.3", 8),
+            address("192.168.9.9", 32),
+            address("fe80::1", 64),
+            address("2001:db8::5", 64),
+        ]);
+        let shown: Vec<_> = local.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            ["10.97.0.0/24", "192.168.1.0/24", "fd12:3456:789a:1::/64"]
+        );
+
+        // All IPv4: the LAN leaves the tunnel, IPv6 stays blocked, the rest is untouched.
+        let ipv4 = plan(&["0.0.0.0/0"]).excluding(&local).unwrap();
+        assert!(
+            !ipv4
+                .destinations()
+                .iter()
+                .any(|prefix| prefix.contains(&"192.168.1.9".parse::<IpAddr>().unwrap()))
+        );
+        assert!(
+            ipv4.destinations()
+                .iter()
+                .any(|prefix| prefix.contains(&"192.168.2.9".parse::<IpAddr>().unwrap()))
+        );
+        assert!(
+            ipv4.destinations()
+                .iter()
+                .any(|prefix| prefix.contains(&"8.8.8.8".parse::<IpAddr>().unwrap()))
+        );
+        assert_eq!(ipv4.blocked().len(), 9);
+        // Full tunnel: the IPv6 LAN leaves too, and nothing is blocked.
+        let full = plan(&["0.0.0.0/0", "::/0"]).excluding(&local).unwrap();
+        assert!(full.blocked().is_empty());
+        // The summary still names the user's choice and says the LAN was left out.
+        let summary = full.summary();
+        assert_eq!(summary.mode, crate::model::RoutingMode::Full);
+        assert!(summary.local_networks_excluded);
+        assert!(summary.destination_count > 2);
+        assert_eq!(ipv4.summary().mode, crate::model::RoutingMode::Ipv4Only);
+        assert!(
+            !plan(&["10.200.0.0/24"])
+                .excluding(&local)
+                .unwrap()
+                .summary()
+                .local_networks_excluded
+        );
+        assert!(
+            !full
+                .destinations()
+                .iter()
+                .any(|prefix| prefix.contains(&"fd12:3456:789a:1::9".parse::<IpAddr>().unwrap()))
+        );
+        // A split tunnel elsewhere is unchanged; one covering only the LAN is refused.
+        assert_eq!(
+            plan(&["10.200.0.0/24"])
+                .excluding(&local)
+                .unwrap()
+                .destinations(),
+            plan(&["10.200.0.0/24"]).destinations()
+        );
+        assert!(plan(&["192.168.1.0/24"]).excluding(&local).is_err());
+        assert_eq!(
+            plan(&["0.0.0.0/0"]).excluding(&[]).unwrap().destinations(),
+            plan(&["0.0.0.0/0"]).destinations()
+        );
+    }
+
+    #[test]
+    fn all_ipv4_without_an_ipv6_default_blocks_ipv6_except_the_link() {
+        let blocked = plan(&["0.0.0.0/0"]).blocked().to_vec();
+        assert_eq!(blocked, IpNet::aggregate(&blocked));
+        // Exactly ::/0 minus link-local and multicast: disjoint and complete.
+        let covered = |address: &str| {
+            let address: IpAddr = address.parse().unwrap();
+            blocked
+                .iter()
+                .filter(|prefix| prefix.contains(&address))
+                .count()
+        };
+        for address in [
+            "::1",
+            "64:ff9b::1.2.3.4",
+            "2001:db8::1",
+            "2a00::1",
+            "fc00::1",
+            "fe00::1",
+            "fec0::1",
+            "feff::1",
+        ] {
+            assert_eq!(covered(address), 1, "{address}");
+        }
+        for address in ["fe80::1", "febf::1", "ff02::1:2", "ff0e::1"] {
+            assert_eq!(covered(address), 0, "{address}");
+        }
+        let size: u128 = blocked
+            .iter()
+            .map(|prefix| 1u128 << (128 - u32::from(prefix.prefix_len())))
+            .sum::<u128>();
+        assert_eq!(size, u128::MAX - (1u128 << 118) - (1u128 << 120) + 1);
+
+        // Two halves aggregate to the IPv4 default and block the same way.
+        assert_eq!(plan(&["0.0.0.0/1", "128.0.0.0/1"]).blocked(), blocked);
+
+        // A selected IPv6 destination stays routed; a blocked prefix inside it is dropped.
+        let mixed = plan(&["0.0.0.0/0", "fc00::/7"]);
+        assert!(!mixed.blocked().contains(&"fc00::/7".parse().unwrap()));
+        assert_eq!(mixed.blocked().len(), 8);
+        assert_eq!(plan(&["0.0.0.0/0", "fd00::/8"]).blocked().len(), 9);
+
+        // Most of the IPv4 Internet counts too: all but the LAN, or a few hosts.
+        for destinations in [
+            &[
+                "0.0.0.0/5",
+                "8.0.0.0/7",
+                "11.0.0.0/8",
+                "12.0.0.0/6",
+                "16.0.0.0/4",
+                "32.0.0.0/3",
+                "64.0.0.0/2",
+                "128.0.0.0/1",
+            ][..],
+            &["0.0.0.0/1", "128.0.0.0/2", "193.0.0.0/8"],
+            &["0.0.0.0/1"],
+        ] {
+            assert_eq!(plan(destinations).blocked(), blocked, "{destinations:?}");
+        }
+
+        // Dual stack, split, private-only and IPv6-only selections block nothing.
+        for destinations in [
+            &["0.0.0.0/0", "::/0"][..],
+            // IPv6 tunneled except a local range sent direct.
+            &[
+                "0.0.0.0/0",
+                "::/1",
+                "8000::/2",
+                "c000::/3",
+                "e000::/4",
+                "f000::/5",
+                "f800::/6",
+                "fe00::/7",
+            ],
+            &["0.0.0.0/0", "2000::/3"],
+            &["128.0.0.0/2"],
+            &[
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "100.64.0.0/10",
+            ],
+            &["203.0.113.0/24", "10.0.0.0/8"],
+            &["::/0"],
+            &["2001:db8::/32"],
+        ] {
+            assert!(plan(destinations).blocked().is_empty(), "{destinations:?}");
+        }
+    }
+
     const FIXTURE: &str = include_str!("../../../tests/fixtures/wireguard-test.conf");
 
     fn config(text: &str) -> WireGuardConfig {

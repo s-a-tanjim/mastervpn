@@ -1,14 +1,20 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, LoaderCircle } from "lucide-react";
+import { ArrowLeft, Check } from "lucide-react";
 import type {
   ProfileEditPreview,
   ProfileRecord,
   ProfileSettings,
 } from "./bindings/models";
 import { backend, errorMessage } from "./bridge";
-import { Modal } from "./Modal";
+import { Modal, ModalDescription, ModalFooter } from "./Modal";
+import { Button } from "@/components/ui/button";
+import { FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
+import { FormError, FormField, HelpText } from "@/components/app/form-field";
 import { OpenVpnFields } from "./OpenVpnFields";
-import { ProfileDetails } from "./views/ProfileDetails";
+import { Detail, ProfileDetails } from "./views/ProfileDetails";
 
 /** Commas or lines separate list values; native validation remains authoritative. */
 export function settingsList(value: string): string[] {
@@ -104,17 +110,24 @@ export function ProfileEditor({
     }
   }
 
+  const number = (value: string) => (value === "" ? null : Number(value));
   return (
-    <Modal title={`Edit ${initial.profile.name}`} busy={busy} onClose={onClose}>
-      <p className="modal-intro">
+    <Modal
+      title={`Edit ${initial.profile.name}`}
+      busy={busy}
+      onClose={onClose}
+      className="max-w-2xl"
+    >
+      <ModalDescription>
         {active
           ? "The active session keeps its current settings. Disconnect and reconnect to apply saved changes."
           : "Changes apply the next time this profile connects."}{" "}
         {settings.protocol === "WireGuard"
           ? "Authentication keys stay in native storage. Import a new profile to change keys or add/remove peers."
           : "Certificates and keys stay in native storage. Import a new profile to change authentication or TLS settings."}
-      </p>
+      </ModalDescription>
       <form
+        className="grid gap-4"
         onSubmit={(event) => {
           event.preventDefault();
           void submit();
@@ -122,7 +135,9 @@ export function ProfileEditor({
       >
         {preview ? (
           <>
-            <h3>Review the effective settings</h3>
+            <h3 className="text-sm font-semibold">
+              Review the effective settings
+            </h3>
             <ProfileDetails
               profile={{
                 ...initial.profile,
@@ -131,38 +146,33 @@ export function ProfileEditor({
               }}
             />
             {preview.settings.protocol === "WireGuard" ? (
-              <dl className="profile-details">
-                <div>
-                  <dt>MTU</dt>
-                  <dd>{preview.settings.mtu ?? "Automatic"}</dd>
-                </div>
-                <div>
-                  <dt>Listen port</dt>
-                  <dd>{preview.settings.listenPort ?? "Automatic"}</dd>
-                </div>
+              <dl className="grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-2">
+                <Detail label="MTU">
+                  {preview.settings.mtu ?? "Automatic"}
+                </Detail>
+                <Detail label="Listen port">
+                  {preview.settings.listenPort ?? "Automatic"}
+                </Detail>
                 {preview.settings.peers.map((peer, index) => (
-                  <div key={index}>
-                    <dt>Peer {index + 1}</dt>
-                    <dd>
-                      {peer.endpoint}
-                      <br />
-                      Routes: {peer.allowedIps.join(", ")}
-                      <br />
-                      Keepalive:{" "}
-                      {peer.persistentKeepalive === null
-                        ? "Not configured"
-                        : `${peer.persistentKeepalive} seconds`}
-                    </dd>
-                  </div>
+                  <Detail key={index} label={`Peer ${index + 1}`}>
+                    <span className="network-value">{peer.endpoint}</span>
+                    <br />
+                    Routes: {peer.allowedIps.join(", ")}
+                    <br />
+                    Keepalive:{" "}
+                    {peer.persistentKeepalive === null
+                      ? "Not configured"
+                      : `${peer.persistentKeepalive} seconds`}
+                  </Detail>
                 ))}
               </dl>
             ) : (
-              <p className="field-help">
+              <HelpText>
                 Tunnel addresses, routes, and DNS are proposed by the server and
                 must be checked against the selected connection policy.
-              </p>
+              </HelpText>
             )}
-            <p className="modal-intro">
+            <ModalDescription>
               Saving creates revision {initial.profile.revision + 1}. The
               profile text is normalized and comments are removed. Storage
               remains{" "}
@@ -170,15 +180,16 @@ export function ProfileEditor({
                 ? "session only"
                 : "in the system keychain"}
               .
-            </p>
-            <button
+            </ModalDescription>
+            <Button
               type="button"
-              className="text-button"
+              variant="link"
+              className="h-auto justify-self-start p-0"
               disabled={busy}
               onClick={back}
             >
-              <ArrowLeft size={15} /> Back to settings
-            </button>
+              <ArrowLeft /> Back to settings
+            </Button>
           </>
         ) : settings.protocol === "OpenVPN" ? (
           <OpenVpnFields
@@ -187,178 +198,189 @@ export function ProfileEditor({
             onChange={(next) => setSettings({ protocol: "OpenVPN", ...next })}
           />
         ) : (
-          <div className="profile-settings-fields">
-            <label className="field">
-              Tunnel addresses
-              <textarea
-                value={addresses}
-                onChange={(event) => setAddresses(event.target.value)}
-                maxLength={16384}
-                rows={2}
-                required
-                disabled={busy}
-                spellCheck={false}
-              />
-            </label>
-            <label className="field">
-              DNS servers
-              <textarea
-                value={dns}
-                onChange={(event) => setDns(event.target.value)}
-                maxLength={16384}
-                rows={2}
-                disabled={busy}
-                spellCheck={false}
-              />
-            </label>
-            <p className="field-help">
+          <div className="grid gap-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <FormField label="Tunnel addresses">
+                {(id) => (
+                  <Textarea
+                    id={id}
+                    className="min-h-16 font-mono text-[13px]"
+                    value={addresses}
+                    onChange={(event) => setAddresses(event.target.value)}
+                    maxLength={16384}
+                    rows={2}
+                    required
+                    disabled={busy}
+                    spellCheck={false}
+                  />
+                )}
+              </FormField>
+              <FormField label="DNS servers">
+                {(id) => (
+                  <Textarea
+                    id={id}
+                    className="min-h-16 font-mono text-[13px]"
+                    value={dns}
+                    onChange={(event) => setDns(event.target.value)}
+                    maxLength={16384}
+                    rows={2}
+                    disabled={busy}
+                    spellCheck={false}
+                  />
+                )}
+              </FormField>
+            </div>
+            <HelpText>
               Use IP addresses for DNS and CIDR notation for tunnel addresses
               and routes, separated by commas or lines. Leaving DNS empty does
               not choose another resolver; the Linux lab requires DNS servers
               within the tunnel routes.
-            </p>
-            <div className="settings-number-row">
-              <label className="field">
-                MTU
-                <input
-                  type="number"
-                  min={576}
-                  max={9000}
-                  step={1}
-                  value={settings.mtu ?? ""}
-                  placeholder="Automatic"
-                  disabled={busy}
-                  onChange={(event) =>
-                    setSettings({
-                      ...settings,
-                      mtu:
-                        event.target.value === ""
-                          ? null
-                          : Number(event.target.value),
-                    })
-                  }
-                />
-              </label>
-              <label className="field">
-                Listen port
-                <input
-                  type="number"
-                  min={0}
-                  max={65535}
-                  step={1}
-                  value={settings.listenPort ?? ""}
-                  placeholder="Automatic"
-                  disabled={busy}
-                  onChange={(event) =>
-                    setSettings({
-                      ...settings,
-                      listenPort:
-                        event.target.value === ""
-                          ? null
-                          : Number(event.target.value),
-                    })
-                  }
-                />
-              </label>
-            </div>
-            {settings.peers.map((peer, index) => (
-              <fieldset className="peer-settings" key={index} disabled={busy}>
-                <legend>Peer {index + 1}</legend>
-                <label className="field">
-                  Server endpoint
-                  <input
-                    value={peer.endpoint}
-                    maxLength={300}
-                    required
-                    spellCheck={false}
+            </HelpText>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <FormField label="MTU">
+                {(id) => (
+                  <Input
+                    id={id}
+                    type="number"
+                    min={576}
+                    max={9000}
+                    step={1}
+                    value={settings.mtu ?? ""}
+                    placeholder="Automatic"
+                    disabled={busy}
                     onChange={(event) =>
                       setSettings({
                         ...settings,
-                        peers: settings.peers.map((p, i) =>
-                          i === index
-                            ? { ...p, endpoint: event.target.value }
-                            : p,
-                        ),
+                        mtu: number(event.target.value),
                       })
                     }
                   />
-                </label>
-                <label className="field">
-                  Allowed tunnel routes
-                  <textarea
-                    value={routes[index]}
-                    maxLength={65536}
-                    required
-                    rows={3}
-                    spellCheck={false}
-                    onChange={(event) =>
-                      setRoutes(
-                        routes.map((r, i) =>
-                          i === index ? event.target.value : r,
-                        ),
-                      )
-                    }
-                  />
-                </label>
-                <label className="field">
-                  Keepalive interval (seconds)
-                  <input
+                )}
+              </FormField>
+              <FormField label="Listen port">
+                {(id) => (
+                  <Input
+                    id={id}
                     type="number"
                     min={0}
                     max={65535}
                     step={1}
-                    value={peer.persistentKeepalive ?? ""}
-                    placeholder="Not configured"
+                    value={settings.listenPort ?? ""}
+                    placeholder="Automatic"
+                    disabled={busy}
                     onChange={(event) =>
                       setSettings({
                         ...settings,
-                        peers: settings.peers.map((p, i) =>
-                          i === index
-                            ? {
-                                ...p,
-                                persistentKeepalive:
-                                  event.target.value === ""
-                                    ? null
-                                    : Number(event.target.value),
-                              }
-                            : p,
-                        ),
+                        listenPort: number(event.target.value),
                       })
                     }
                   />
-                </label>
-              </fieldset>
+                )}
+              </FormField>
+            </div>
+            {settings.peers.map((peer, index) => (
+              <FieldSet
+                className="peer-settings gap-4 rounded-lg border p-4"
+                key={index}
+                disabled={busy}
+              >
+                <FieldLegend className="mb-0 px-1 text-sm">
+                  Peer {index + 1}
+                </FieldLegend>
+                <FormField label="Server endpoint">
+                  {(id) => (
+                    <Input
+                      id={id}
+                      className="font-mono text-[13px]"
+                      value={peer.endpoint}
+                      maxLength={300}
+                      required
+                      spellCheck={false}
+                      onChange={(event) =>
+                        setSettings({
+                          ...settings,
+                          peers: settings.peers.map((p, i) =>
+                            i === index
+                              ? { ...p, endpoint: event.target.value }
+                              : p,
+                          ),
+                        })
+                      }
+                    />
+                  )}
+                </FormField>
+                <FormField label="Allowed tunnel routes">
+                  {(id) => (
+                    <Textarea
+                      id={id}
+                      className="font-mono text-[13px]"
+                      value={routes[index]}
+                      maxLength={65536}
+                      required
+                      rows={3}
+                      spellCheck={false}
+                      onChange={(event) =>
+                        setRoutes(
+                          routes.map((r, i) =>
+                            i === index ? event.target.value : r,
+                          ),
+                        )
+                      }
+                    />
+                  )}
+                </FormField>
+                <FormField label="Keepalive interval (seconds)">
+                  {(id) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={0}
+                      max={65535}
+                      step={1}
+                      value={peer.persistentKeepalive ?? ""}
+                      placeholder="Not configured"
+                      onChange={(event) =>
+                        setSettings({
+                          ...settings,
+                          peers: settings.peers.map((p, i) =>
+                            i === index
+                              ? {
+                                  ...p,
+                                  persistentKeepalive: number(
+                                    event.target.value,
+                                  ),
+                                }
+                              : p,
+                          ),
+                        })
+                      }
+                    />
+                  )}
+                </FormField>
+              </FieldSet>
             ))}
-            <p className="field-help">
+            <HelpText>
               The experimental Linux controller accepts numeric endpoints only.
               Route, DNS, MTU, and protection compatibility are checked again
               before connection.
-            </p>
+            </HelpText>
           </div>
         )}
-        {error && (
-          <p className="notice error" role="alert">
-            {error}
-          </p>
-        )}
-        <footer className="modal-footer">
-          <button
+        {error && <FormError>{error}</FormError>}
+        <ModalFooter>
+          <Button
             type="button"
-            className="button secondary"
+            variant="outline"
             onClick={onClose}
             disabled={busy}
           >
             Cancel
-          </button>
-          <button className="button primary" disabled={busy}>
-            {busy ? (
-              <LoaderCircle size={16} className="spin" />
-            ) : (
-              <Check size={16} />
-            )}
+          </Button>
+          <Button disabled={busy}>
+            {busy ? <Spinner /> : <Check />}
             {preview ? "Save settings" : "Review changes"}
-          </button>
-        </footer>
+          </Button>
+        </ModalFooter>
       </form>
     </Modal>
   );

@@ -3,6 +3,12 @@ name = "mastervpn-service"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+build = "build.rs"
+
+[features]
+# Links the native OpenVPN 3 Core adapter (libmastervpn_openvpn) into the system
+# controller. See build.rs and docs/linux-controller.md.
+openvpn-native = []
 
 [dependencies]
 mastervpn-core = { path = "../core" }

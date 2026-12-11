@@ -123,6 +123,11 @@ def probe(args):
         except TimeoutError:
             assert args.blocked, "DNS query timed out unexpectedly"
             return
+        except PermissionError:
+            # A local nftables drop in the output hook fails send/connect with
+            # EPERM before any packet leaves; the server counters still verify it.
+            assert args.blocked, "DNS query was refused locally"
+            return
     assert not args.blocked, "Off-tunnel DNS escaped the traffic guard"
     validate_reply(result, request, kind)
 

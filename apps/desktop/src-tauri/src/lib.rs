@@ -11,7 +11,10 @@ mod tray;
 #[cfg(test)]
 use mastervpn_core::import::parse_import;
 use mastervpn_core::{
-    import::{ImportDraft, ImportMaterial, ImportedProfile, ProfileSource, start_import},
+    import::{
+        ImportDraft, ImportMaterial, ImportedProfile, ProfileSource, legacy_requirement,
+        start_import_with,
+    },
     model::{
         CheckState, EditableSettings, ImportPreview, ImportStep, ProfileEditPreview, ProfileRecord,
         ProfileSettings, RuntimeStatus,
@@ -65,12 +68,26 @@ async fn access<T: Send + 'static>(
 #[tauri::command]
 async fn preview_import(
     content: String,
+    allow_legacy_crypto: Option<bool>,
     state: State<'_, SharedState>,
 ) -> Result<ImportStep, String> {
     let content = Zeroizing::new(content);
+    let allow_legacy = allow_legacy_crypto.unwrap_or(false);
     access(state.inner().clone(), move |s| {
         s.pending = None;
-        match start_import(content).map_err(|e| e.to_string())? {
+        let draft = match start_import_with(content.clone(), allow_legacy) {
+            Ok(draft) => draft,
+            // Offer consent only when it is the one remaining obstacle.
+            Err(refused) if !allow_legacy => {
+                let algorithms = legacy_requirement(content).map_err(|e| e.to_string())?;
+                if algorithms.is_empty() {
+                    return Err(refused.to_string());
+                }
+                return Ok(ImportStep::NeedsLegacyCrypto { algorithms });
+            }
+            Err(refused) => return Err(refused.to_string()),
+        };
+        match draft {
             ImportDraft::Ready(profile) => {
                 review_import(s, profile).map(|preview| ImportStep::Ready { preview })
             }
@@ -398,7 +415,7 @@ fn controller_status(
                     "Connected to system controller {}. {}",
                     status.version,
                     if available {
-                        "Experimental Linux lab controls are enabled."
+                        "Connection controls are enabled."
                     } else {
                         "Connection controls are unavailable."
                     }
@@ -430,8 +447,8 @@ fn controller_status(
         supported_protocols,
         connection,
         checks,
-        message: if available { "Experimental Linux lab mode. Use test profiles inside the isolated VM; live traffic protection is not yet qualified." }
-            else { "VPN connections are not available in this build or controller. You can securely prepare your profiles." }.into(),
+        message: if available { "MasterVPN can connect through the system controller." }
+            else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
     }
 }
 
@@ -500,10 +517,13 @@ mod tests {
         content: String,
         state: tauri::State<'_, super::SharedState>,
     ) -> Result<mastervpn_core::model::ImportPreview, String> {
-        match super::preview_import(content, state).await? {
+        match super::preview_import(content, None, state).await? {
             mastervpn_core::model::ImportStep::Ready { preview } => Ok(preview),
             mastervpn_core::model::ImportStep::NeedsMaterial { .. } => {
                 Err("Select missing certificate/key files.".into())
+            }
+            mastervpn_core::model::ImportStep::NeedsLegacyCrypto { .. } => {
+                Err("Allow legacy encryption for this profile.".into())
             }
         }
     }
@@ -518,6 +538,7 @@ mod tests {
             routing: Some(mastervpn_core::connection::model::SessionRouting {
                 mode: mastervpn_core::model::RoutingMode::Split,
                 destination_count: 2,
+                local_networks_excluded: false,
             }),
             history: Default::default(),
             statistics: None,

@@ -278,6 +278,59 @@ async fn reply_cannot_supersede_a_failed_in_flight_guard_inspection() {
 }
 
 #[tokio::test]
+async fn reply_during_an_intact_guard_inspection_resumes_instead_of_failing() {
+    let gate = Arc::new(Semaphore::new(0));
+    let log = Arc::new(Mutex::new(Log {
+        challenge: true,
+        inspection_gate: Some(gate.clone()),
+        cancelled_inspection_fails: true,
+        ..Log::default()
+    }));
+    let (handle, worker) = start(log.clone(), None);
+    handle
+        .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+        .await
+        .unwrap();
+    let id = phase(&handle, ConnectionPhase::AwaitingAuthentication)
+        .await
+        .session
+        .unwrap()
+        .id;
+    event(&log, "inspection-started").await;
+    let token = handle
+        .authentication(1000, id.clone())
+        .await
+        .unwrap()
+        .id
+        .to_string();
+    // The reply cancels the in-flight read, which the adapter reports as lost
+    // protection although the guard is intact.
+    handle
+        .answer_authentication(
+            1000,
+            id.clone(),
+            token,
+            "synthetic-response".to_owned().into(),
+        )
+        .await
+        .unwrap();
+    log.lock().unwrap().inspection_gate = None;
+    gate.add_permits(1);
+    phase(&handle, ConnectionPhase::Connected).await;
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.answers, 1);
+        assert!(log.events.contains(&"inspection-interrupted"));
+        // The interrupted read is unrecorded; the first recorded one is its re-read.
+        assert_eq!(log.inspections.first(), Some(&false));
+    }
+    handle.disconnect(1000, id).await.unwrap();
+    phase(&handle, ConnectionPhase::Disconnected).await;
+    drop(handle);
+    assert_eq!(worker.await.unwrap().protection, ProtectionState::Off);
+}
+
+#[tokio::test]
 async fn cancelling_an_answer_waits_for_native_completion_before_cleanup() {
     let gate = Arc::new(Semaphore::new(0));
     let log = Arc::new(Mutex::new(Log {

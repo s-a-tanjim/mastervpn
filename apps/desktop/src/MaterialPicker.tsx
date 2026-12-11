@@ -1,5 +1,10 @@
 import { useState } from "react";
-import { AlertCircle, ArrowLeft, LoaderCircle } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { FormError, FormField } from "@/components/app/form-field";
+import { ModalDescription, ModalFooter } from "./Modal";
 import type { MaterialKind } from "./bindings/models";
 import { materialLabel, type MaterialFiles } from "./profile";
 
@@ -35,86 +40,83 @@ export function MaterialPicker({
     : all.length > 0;
   return (
     <form
+      className="grid gap-4"
       onSubmit={(event) => {
         event.preventDefault();
         if (separate) onContinue(files);
         else onContinueAll(all);
       }}
     >
-      <p className="modal-intro">
+      <ModalDescription>
         This profile needs its {listRoles(required)}. Files stay on this device.
-      </p>
+      </ModalDescription>
       {separate ? (
         required.map((kind, index) => (
-          <label className="field" key={kind}>
-            {materialLabel[kind]}
-            <input
-              type="file"
-              accept={accept}
-              autoFocus={index === 0}
-              disabled={busy}
-              required
-              onChange={(event) =>
-                setFiles((current) => ({
-                  ...current,
-                  [kind]: event.target.files?.[0],
-                }))
-              }
-            />
-            <small>
-              {kind === "tlsAuth" || kind === "tlsCrypt"
+          <FormField
+            key={kind}
+            label={materialLabel[kind]}
+            description={
+              kind === "tlsAuth" || kind === "tlsCrypt"
                 ? "OpenVPN static key file."
-                : "Unencrypted PEM text. Select the file for this role."}
-            </small>
-          </label>
+                : "Unencrypted PEM text. Select the file for this role."
+            }
+          >
+            {(id) => (
+              <Input
+                id={id}
+                type="file"
+                accept={accept}
+                autoFocus={index === 0}
+                disabled={busy}
+                required
+                onChange={(event) =>
+                  setFiles((current) => ({
+                    ...current,
+                    [kind]: event.target.files?.[0],
+                  }))
+                }
+              />
+            )}
+          </FormField>
         ))
       ) : (
-        <label className="field">
-          Certificate and key files
-          <input
-            type="file"
-            accept={accept}
-            multiple
-            autoFocus
-            disabled={busy}
-            required
-            onChange={(event) => setAll([...(event.target.files ?? [])])}
-          />
-          <small>
-            Select them all at once. MasterVPN works out which file is which
-            from its contents.
-          </small>
-        </label>
+        <FormField
+          label="Certificate and key files"
+          description="Select them all at once. MasterVPN works out which file is which from its contents."
+        >
+          {(id) => (
+            <Input
+              id={id}
+              type="file"
+              accept={accept}
+              multiple
+              autoFocus
+              disabled={busy}
+              required
+              onChange={(event) => setAll([...(event.target.files ?? [])])}
+            />
+          )}
+        </FormField>
       )}
-      <button
+      <Button
         type="button"
-        className="button subtle"
+        variant="link"
+        className="h-auto justify-self-start p-0"
         disabled={busy}
         onClick={() => setSeparate((value) => !value)}
       >
         {separate ? "Select all files at once" : "Choose each file separately"}
-      </button>
-      {error && (
-        <p className="notice error" role="alert">
-          <AlertCircle size={18} />
-          {error}
-        </p>
-      )}
-      <footer className="modal-footer">
-        <button
-          type="button"
-          className="button subtle"
-          disabled={busy}
-          onClick={onBack}
-        >
-          <ArrowLeft size={16} />
+      </Button>
+      {error && <FormError>{error}</FormError>}
+      <ModalFooter className="sm:justify-between">
+        <Button type="button" variant="ghost" disabled={busy} onClick={onBack}>
+          <ArrowLeft />
           Choose another profile
-        </button>
-        <button className="button primary" disabled={busy || !ready}>
-          {busy && <LoaderCircle size={17} className="spin" />}Review combined
-          profile
-        </button>
-      </footer>
+        </Button>
+        <Button disabled={busy || !ready}>
+          {busy && <Spinner />}Review combined profile
+        </Button>
+      </ModalFooter>
     </form>
   );
 }

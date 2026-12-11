@@ -134,11 +134,13 @@ int main(int argc, char **argv) {
     CHECK(!client.tun_builder_set_dns_options(dns)); // Two resolvers were already captured.
     CHECK(client.read_offer().error == MVP_TUN_LIMIT);
 
-    // Core's legacy net30 interpretation must survive the POD copy.
-    configure_test_tun(client, "ifconfig 10.8.0.6 10.8.0.5\ndhcp-option DNS 10.8.0.1\n");
+    // Core's legacy net30 interpretation must survive the POD copy. Like many
+    // 2.x servers, this push has no topology or tun-mtu, so Core never sets one.
+    configure_test_tun(client, "ifconfig 10.8.0.6 10.8.0.5\ndhcp-option DNS 10.8.0.1\n", 0);
     engine = std::thread([&] { CHECK(client.tun_builder_establish() == -1); });
     const auto net30 = review(&client);
     CHECK(net30.address_count == 1 && net30.addresses[0].net30 && net30.addresses[0].prefix == 30 && net30.addresses[0].gateway.bytes[3] == 5);
+    CHECK(net30.mtu == 1500);
     CHECK(mvp_ovpn_tun_reject(&client, net30.generation) == MVP_OK);
     engine.join();
 

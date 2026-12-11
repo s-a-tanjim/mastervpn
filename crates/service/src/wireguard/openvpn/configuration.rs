@@ -23,6 +23,15 @@ pub struct Configuration {
 
 impl Configuration {
     pub fn parse(input: OpenVpnInput) -> Result<Self, EngineError> {
+        Self::parse_excluding(input, &[])
+    }
+
+    /// `local` lists the networks to leave off the tunnel when the input
+    /// allows local network access; it is ignored otherwise.
+    pub fn parse_excluding(
+        input: OpenVpnInput,
+        local: &[ipnet::IpNet],
+    ) -> Result<Self, EngineError> {
         let valid_credential = |value: &str| value.len() <= 4096 && !value.contains('\0');
         if input.destinations.is_empty()
             || input.destinations.len() > MAX_DESTINATIONS
@@ -32,8 +41,8 @@ impl Configuration {
         {
             return Err(EngineError::InvalidConfiguration);
         }
-        let profile =
-            OpenVpnProfile::parse(input.source).map_err(|_| EngineError::InvalidConfiguration)?;
+        let profile = OpenVpnProfile::parse_with(input.source, input.allow_legacy_crypto)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
         profile
             .validate_at(SystemTime::now())
             .map_err(|_| EngineError::InvalidConfiguration)?;
@@ -62,6 +71,7 @@ impl Configuration {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| EngineError::InvalidConfiguration)?;
         let routes = RoutePlan::from_destinations(&destinations)
+            .and_then(|routes| routes.excluding(if input.allow_lan { local } else { &[] }))
             .map_err(|_| EngineError::InvalidConfiguration)?;
         Ok(Self {
             profile,
@@ -173,7 +183,9 @@ mod tests {
             .into(),
             remote: 1,
             allow_bootstrap_dns: true,
+            allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            allow_lan: false,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
@@ -183,6 +195,20 @@ mod tests {
         config.profile.remotes()[1]
             .resolved_target("2001:db8::42".parse().unwrap())
             .unwrap()
+    }
+    #[test]
+    fn legacy_data_channel_requires_the_inputs_consent() {
+        let mut legacy = input();
+        legacy.source = format!("cipher AES-128-CBC\nauth SHA1\n{}", legacy.source.as_str()).into();
+        assert!(Configuration::parse(legacy).is_err());
+        let mut legacy = input();
+        legacy.source = format!("cipher AES-128-CBC\nauth SHA1\n{}", legacy.source.as_str()).into();
+        legacy.allow_legacy_crypto = true;
+        let config = Configuration::parse(legacy).unwrap();
+        assert_eq!(
+            config.profile().legacy_algorithms(),
+            ["AES-128-CBC", "SHA1"]
+        );
     }
     #[tokio::test]
     async fn missing_approval_retained_policy_and_cancellation_refuse_lookup() {

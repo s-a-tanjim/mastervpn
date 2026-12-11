@@ -19,6 +19,7 @@ fn profile(id: u128, protocol: Protocol) -> ProfileRecord {
             peer_count: 1,
             routing: RoutingMode::Full,
             warnings: vec![],
+            legacy_crypto: false,
         },
     }
 }

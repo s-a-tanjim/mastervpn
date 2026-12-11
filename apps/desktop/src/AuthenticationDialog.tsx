@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { LoaderCircle } from "lucide-react";
 import type {
   AuthenticationPrompt,
   AuthenticationResponse,
 } from "./bindings/models";
 import { errorMessage } from "./bridge";
 import type { ControllerState } from "./controller";
-import { Modal } from "./Modal";
+import { Modal, ModalDescription, ModalFooter } from "./Modal";
+import { Button } from "@/components/ui/button";
+import { FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
+import { FormError, FormField, HelpText } from "@/components/app/form-field";
 import {
   advancePromptTimer,
   authenticationTime,
@@ -123,21 +127,23 @@ export function AuthenticationDialog({
       busy={busy || submitting}
       onClose={onClose}
     >
-      <p className="modal-intro">
+      <ModalDescription>
         Your VPN server needs a response before this connection can continue.
         Selected traffic remains blocked while you wait.
-      </p>
+      </ModalDescription>
+      <HelpText className="text-xs">
+        Closing this dialog keeps the session waiting. Cancel connection to
+        release its traffic protection after cleanup.
+      </HelpText>
       {loading && (
-        <p className="authentication-loading" role="status">
-          <LoaderCircle size={16} className="spin" /> Loading the server's
-          prompt…
+        <p
+          className="flex items-center gap-2 text-sm text-muted-foreground"
+          role="status"
+        >
+          <Spinner /> Loading the server's prompt…
         </p>
       )}
-      {error && (
-        <p className="notice error" role="alert">
-          {error}
-        </p>
-      )}
+      {error && <FormError>{error}</FormError>}
       {pending ? (
         <AuthenticationForm
           key={pending.prompt.challengeId}
@@ -148,29 +154,25 @@ export function AuthenticationDialog({
           onCancel={() => void controller.disconnect(sessionId)}
         />
       ) : (
-        <div className="modal-footer authentication-actions">
+        <ModalFooter>
           {!loading && (
-            <button
-              className="button secondary"
+            <Button
+              variant="outline"
               disabled={busy}
               onClick={() => setAttempt((value) => value + 1)}
             >
               Retry prompt
-            </button>
+            </Button>
           )}
-          <button
-            className="button secondary"
+          <Button
+            variant="outline"
             disabled={busy}
             onClick={() => void controller.disconnect(sessionId)}
           >
             Cancel connection
-          </button>
-        </div>
+          </Button>
+        </ModalFooter>
       )}
-      <p className="field-help">
-        Closing this dialog keeps the session waiting. Cancel connection to
-        release its traffic protection after cleanup.
-      </p>
     </Modal>
   );
 }
@@ -201,6 +203,7 @@ export function AuthenticationForm({
   }, [expired]);
   return (
     <form
+      className="grid gap-4"
       onSubmit={(event) => {
         event.preventDefault();
         if (busy || expired) return;
@@ -215,38 +218,51 @@ export function AuthenticationForm({
         });
       }}
     >
-      <fieldset className="peer-settings" disabled={busy || expired}>
-        <legend>Message from your VPN server</legend>
-        <p className="field-help" id="authentication-source">
+      <FieldSet
+        className="gap-3 rounded-lg border p-4"
+        disabled={busy || expired}
+      >
+        <FieldLegend className="mb-0 px-1 text-sm">
+          Message from your VPN server
+        </FieldLegend>
+        <HelpText className="text-xs" id="authentication-source">
           Only enter the response expected by your VPN provider.
-        </p>
-        <p className="authentication-prompt" id="authentication-prompt">
+        </HelpText>
+        <p
+          className="rounded-md border bg-muted px-3 py-2.5 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]"
+          id="authentication-prompt"
+        >
           {prompt.prompt}
         </p>
         {prompt.responseRequired ? (
-          <label className="field">
-            Response
-            <input
-              ref={response}
-              type={prompt.echo ? "text" : "password"}
-              autoComplete="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              maxLength={4096}
-              required
-              aria-describedby="authentication-source authentication-prompt authentication-expiry"
-            />
-          </label>
+          <FormField label="Response">
+            {(id) => (
+              <Input
+                id={id}
+                ref={response}
+                type={prompt.echo ? "text" : "password"}
+                autoComplete="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={4096}
+                required
+                aria-describedby="authentication-source authentication-prompt authentication-expiry"
+              />
+            )}
+          </FormField>
         ) : (
-          <p className="field-help">
+          <HelpText>
             This prompt only needs your acknowledgement. Continue when you are
             ready.
-          </p>
+          </HelpText>
         )}
-      </fieldset>
-      <p className="field-help" id="authentication-expiry">
+      </FieldSet>
+      <p
+        className="tabular text-xs text-muted-foreground"
+        id="authentication-expiry"
+      >
         {expired ? (
-          <span role="alert">
+          <span role="alert" className="text-destructive">
             The response time has elapsed. Cancel this connection, then connect
             again for a new prompt.
           </span>
@@ -254,31 +270,27 @@ export function AuthenticationForm({
           `Time remaining: ${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, "0")}.`
         )}
       </p>
-      <div className="modal-footer authentication-actions">
-        <button
+      <ModalFooter>
+        <Button
           type="button"
-          className="button secondary"
+          variant="outline"
           disabled={busy}
           onClick={onCancel}
         >
           Cancel connection
-        </button>
-        <button
-          type="submit"
-          className="button primary"
-          disabled={busy || expired}
-        >
+        </Button>
+        <Button type="submit" disabled={busy || expired}>
           {busy ? (
             <>
-              <LoaderCircle size={16} className="spin" /> Sending…
+              <Spinner /> Sending…
             </>
           ) : prompt.responseRequired ? (
             "Send response"
           ) : (
             "Continue"
           )}
-        </button>
-      </div>
+        </Button>
+      </ModalFooter>
     </form>
   );
 }

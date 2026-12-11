@@ -1,0 +1,233 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { ConnectionSnapshot } from "../../apps/desktop/src/bindings/models";
+import { quitFixture } from "./quit-fixture";
+
+declare global {
+  interface Window {
+    __ROUTING_CALLS__: Array<{ destinations: string[] | null }>;
+  }
+}
+
+// This exercises the map's wiring and the connection input it produces.
+// Route authorization and DNS coverage are enforced and tested natively in Rust.
+async function routingFixture(page: Page) {
+  await quitFixture(page);
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "isTauri", { value: true });
+    const id = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+    const idle: ConnectionSnapshot = {
+      session: null,
+      phase: "disconnected",
+      protection: "off",
+      sequence: "0",
+      cleanupRequired: false,
+      routing: null,
+      history: { events: [], truncated: false },
+      retryCount: 0,
+      failure: null,
+      statistics: null,
+    };
+    let snapshot = idle;
+    const record = {
+      id,
+      name: "Office",
+      storage: "session",
+      revision: 1,
+      summary: {
+        protocol: "WireGuard",
+        addresses: ["10.8.0.2/32", "fd00::2/128"],
+        endpoints: ["192.0.2.2:51820"],
+        dnsServers: ["10.8.0.1"],
+        routes: ["0.0.0.0/0", "::/0"],
+        peerCount: 1,
+        routing: "full",
+        warnings: [],
+      },
+    };
+    const calls: Array<{ destinations: string[] | null }> = [];
+    Object.defineProperty(window, "__ROUTING_CALLS__", { value: calls });
+    const status = () => ({
+      platform: "linux",
+      version: "test",
+      controllerAvailable: true,
+      supportedProtocols: ["WireGuard"],
+      controllerReachable: true,
+      checks: [],
+      connection: structuredClone(snapshot),
+      message: "Experimental Linux lab mode.",
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback: (
+          callback: Parameters<typeof window.__QUIT__.register>[0],
+        ) => window.__QUIT__.register(callback),
+        invoke: async (command: string, args: Record<string, unknown> = {}) => {
+          if (window.__QUIT__.handles(command))
+            return window.__QUIT__.invoke(command, args);
+          switch (command) {
+            case "profile_storage_status":
+              return false;
+            case "runtime_status":
+              return status();
+            case "list_profiles":
+              return [structuredClone(record)];
+            case "wireguard_connection_options":
+              return {
+                profile: structuredClone(record),
+                requiresBootstrapDns: false,
+              };
+            case "connect_profile": {
+              const input = args.input as {
+                expectedRevision: number;
+                destinations: string[] | null;
+              };
+              if (args.id !== id || input.expectedRevision !== 1)
+                throw "Review the current profile first.";
+              calls.push({ destinations: input.destinations });
+              snapshot = {
+                ...idle,
+                session: {
+                  id: "22222222-2222-4222-8222-222222222222",
+                  profileId: id,
+                  profileRevision: 1,
+                },
+                phase: "connected",
+                protection: "enforcing",
+                routing: {
+                  mode: "split",
+                  destinationCount: input.destinations?.length ?? 2,
+                  localNetworksExcluded: false,
+                },
+                sequence: "1",
+              };
+              return status();
+            }
+            default:
+              throw `Unexpected command: ${command}`;
+          }
+        },
+      },
+    });
+  });
+}
+
+/** Drag a destination's dot the way a person does: press, travel, release. */
+async function dragDot(
+  page: Page,
+  rule: ReturnType<Page["locator"]>,
+  to: { x: number; y: number },
+) {
+  const dot = (await rule.locator(".routing-port-out").boundingBox())!;
+  await page.mouse.move(dot.x + dot.width / 2, dot.y + dot.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x - 40, to.y, { steps: 6 });
+  await page.mouse.move(to.x, to.y, { steps: 4 });
+}
+
+test("a destination wired to Direct is carved out of the tunnel and offered on connect", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing for Office" });
+  await expect(
+    map.getByText("This is the profile's own routing."),
+  ).toBeVisible();
+  await expect(map.locator(".routing-wire")).toHaveCount(1);
+  const save = map.getByRole("button", { name: "Save routing" });
+  await expect(save).toBeDisabled();
+
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name").fill("Home network");
+  await map.getByLabel("Networks").fill("192.168.7.9/16");
+  const rule = map.getByRole("listitem").filter({ hasText: "Home network" });
+  await expect(rule).toContainText("Not connected");
+  await expect(rule).toContainText("192.168.0.0/16");
+  await expect(map.locator(".routing-wire")).toHaveCount(1);
+
+  const direct = map.locator('.routing-exit[data-exit="direct"]');
+  const target = (await direct.boundingBox())!;
+  await dragDot(page, rule, {
+    x: target.x + target.width / 2,
+    y: target.y + target.height / 2,
+  });
+  await expect(direct).toHaveAttribute("data-over", "");
+  await expect(map.locator(".routing-wire-held")).toHaveCount(1);
+  await page.mouse.up();
+  await expect(rule.locator(".routing-via")).toHaveText("Direct");
+  await expect(map.locator('.routing-wire[data-exit="direct"]')).toHaveCount(1);
+  await expect(map.getByText("Unsaved changes")).toBeVisible();
+  await expect(
+    map.getByText("17 networks use the tunnel; everything else goes direct."),
+  ).toBeVisible();
+
+  await save.click();
+  await expect(
+    map.getByText("Saved. Offered each time you connect."),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => localStorage.getItem("mastervpn-routing")),
+  ).toContain("192.168.7.9/16");
+
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+  await expect(dialog.getByText("192.169.0.0/16")).toBeVisible();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  // 16 IPv4 networks around the carved-out /16, plus all of IPv6.
+  expect(call.destinations).toHaveLength(17);
+  expect(call.destinations).toContain("::/0");
+  expect(call.destinations).toContain("192.169.0.0/16");
+  expect(call.destinations).not.toContain("192.168.0.0/16");
+  expect(call.destinations).not.toContain("0.0.0.0/0");
+
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await expect(map.getByText("Office is connected now")).toBeVisible();
+});
+
+test("a dot dropped away from an exit unplugs, and the keyboard choice rewires it", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing for Office" });
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Networks").fill("10.20.0.0/16");
+  const rule = map.getByRole("listitem").filter({ hasText: "Destination 1" });
+  await map.getByRole("radio", { name: "Direct" }).check();
+  await expect(rule.locator(".routing-via")).toHaveText("Direct");
+  await expect(map.locator(".routing-wire")).toHaveCount(2);
+
+  const board = (await map.locator(".routing-board").boundingBox())!;
+  await dragDot(page, rule, {
+    x: board.x + board.width / 2 + 60,
+    y: board.y + board.height - 12,
+  });
+  await page.mouse.up();
+  await expect(rule.locator(".routing-via")).toHaveText("Not connected");
+  await expect(map.locator(".routing-wire")).toHaveCount(1);
+
+  // "Everything else" always has an exit: an empty drop leaves it wired.
+  const fallback = map
+    .getByRole("listitem")
+    .filter({ hasText: "Everything else" });
+  await dragDot(page, fallback, {
+    x: board.x + board.width / 2 + 60,
+    y: board.y + board.height - 12,
+  });
+  await page.mouse.up();
+  await expect(fallback.locator(".routing-via")).toHaveText("Tunnel");
+
+  await map.getByLabel("Networks").fill("intranet.example");
+  await expect(rule).toContainText("is a name, not a network");
+  await expect(
+    map.getByRole("button", { name: "Save routing" }),
+  ).toBeDisabled();
+  await map.getByRole("button", { name: "Discard changes" }).click();
+  await expect(map.getByRole("listitem")).toHaveCount(2);
+});

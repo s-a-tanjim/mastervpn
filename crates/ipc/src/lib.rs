@@ -6,7 +6,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 14;
+pub const PROTOCOL_VERSION: u16 = 15;
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +44,9 @@ pub enum Command {
         allow_bootstrap_dns: bool,
         #[serde(default)]
         destinations: Option<Vec<String>>,
+        /// Leave the networks this computer is attached to off the tunnel.
+        #[serde(default)]
+        allow_lan: bool,
     },
     ConnectOpenVpn {
         profile_id: String,
@@ -71,6 +74,12 @@ pub struct OpenVpnInput {
     pub remote: u32,
     #[serde(default)]
     pub allow_bootstrap_dns: bool,
+    /// The user's stored per-profile consent to AES-CBC/SHA1 data channels.
+    #[serde(default)]
+    pub allow_legacy_crypto: bool,
+    /// Leave the networks this computer is attached to off the tunnel.
+    #[serde(default)]
+    pub allow_lan: bool,
     pub destinations: Vec<String>,
     #[serde(default)]
     pub username: Zeroizing<String>,

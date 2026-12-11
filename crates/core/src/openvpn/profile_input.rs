@@ -4,7 +4,7 @@ use std::net::IpAddr;
 /// Directives that are accepted and dropped from the normalized profile. Each
 /// is logging, Windows-only, or local tuning whose engine default is safe;
 /// routing is chosen in the app. Arguments are never interpreted or stored.
-const IGNORED: [&str; 9] = [
+const IGNORED: [&str; 10] = [
     "verb",
     "mute",
     "float",
@@ -14,6 +14,7 @@ const IGNORED: [&str; 9] = [
     "mssfix",
     "reneg-sec",
     "redirect-gateway",
+    "resolv-retry",
 ];
 
 /// Server-authentication EKU names that OpenVPN Core compares exactly.
@@ -22,7 +23,9 @@ const SERVER_EKU: [&str; 2] = ["TLS Web Server Authentication", "1.3.6.1.5.5.7.3
 pub(super) fn parse(
     source: Zeroizing<String>,
     allow_files: bool,
+    allow_legacy: bool,
 ) -> Result<OpenVpnDraft, ImportError> {
+    let cipher = |value: &str| aead(value) || (allow_legacy && legacy_cipher(value).is_some());
     if source.is_empty() || source.len() > MAX_PROFILE_BYTES {
         return Err(invalid(1, "Choose a nonempty profile of at most 256 KiB."));
     }
@@ -138,15 +141,19 @@ pub(super) fn parse(
             "remote-cert-tls" => args.len() == 1 && *args[0] == "server",
             "remote-cert-eku" => args.len() == 1 && SERVER_EKU.contains(&args[0].as_str()),
             "key-direction" => args.len() == 1 && matches!(args[0].as_str(), "0" | "1"),
-            "cipher" => args.len() == 1 && aead(&args[0]),
-            "auth" => args.len() == 1 && matches!(args[0].as_str(), "SHA256" | "SHA384" | "SHA512"),
+            "cipher" => args.len() == 1 && cipher(&args[0]),
+            "auth" => {
+                args.len() == 1
+                    && (matches!(args[0].as_str(), "SHA256" | "SHA384" | "SHA512")
+                        || (allow_legacy && *args[0] == "SHA1"))
+            }
             "tls-version-min" => args.len() == 1 && matches!(args[0].as_str(), "1.2" | "1.3"),
             "data-ciphers" => {
                 args.len() == 1 && {
                     let values: Vec<_> = args[0].split(':').collect();
                     !values.is_empty()
-                        && values.len() <= 3
-                        && values.iter().all(|v| aead(v))
+                        && values.len() <= if allow_legacy { 6 } else { 3 }
+                        && values.iter().all(|v| cipher(v))
                         && values
                             .iter()
                             .enumerate()
@@ -220,6 +227,17 @@ pub(super) fn parse(
             1,
             "Choose one control-channel key type. Key direction requires tls-auth.",
         ));
+    }
+    let mut legacy: Vec<&'static str> = Vec::new();
+    for name in ["cipher", "data-ciphers"] {
+        for value in options.get(name).map_or("", |v| v[1].as_str()).split(':') {
+            if let Some(known) = legacy_cipher(value).filter(|k| !legacy.contains(k)) {
+                legacy.push(known);
+            }
+        }
+    }
+    if options.get("auth").is_some_and(|v| *v[1] == "SHA1") {
+        legacy.push("SHA1");
     }
     let default_protocol = options
         .get("proto")
@@ -299,6 +317,16 @@ pub(super) fn parse(
     } else {
         "This profile uses an inline client certificate and private key."
     };
+    let mut warnings = vec![
+        "Saving this profile does not verify its certificates or the VPN server.".into(),
+        auth.into(),
+    ];
+    if !legacy.is_empty() {
+        warnings.push(format!(
+            "Legacy encryption allowed for this profile: {}. It protects traffic less well than AES-GCM or ChaCha20-Poly1305. Use it only for servers that offer nothing newer.",
+            legacy.join(", ")
+        ));
+    }
     Ok(OpenVpnDraft {
         summary: ProfileSummary {
             protocol: Protocol::OpenVPN,
@@ -308,10 +336,8 @@ pub(super) fn parse(
             routes: vec![],
             peer_count: 0,
             routing: RoutingMode::ServerAssigned,
-            warnings: vec![
-                "Saving this profile does not verify its certificates or the VPN server.".into(),
-                auth.into(),
-            ],
+            warnings,
+            legacy_crypto: !legacy.is_empty(),
         },
         source: normalized,
         blocks,
@@ -319,6 +345,7 @@ pub(super) fn parse(
         remotes: selected_remotes,
         requires_password: password,
         ignored,
+        legacy,
         static_challenge: options.get("static-challenge").map(|option| {
             Challenge::from_profile(&option[1], *option[2] == "1")
                 .expect("validated static challenge")

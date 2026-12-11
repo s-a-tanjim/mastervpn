@@ -18,24 +18,23 @@ use mastervpn_core::{
     },
     policy::RoutePlan,
 };
-use std::{
-    os::fd::{AsFd, BorrowedFd},
-    path::Path,
-};
+use std::os::fd::{AsFd, BorrowedFd};
 
 mod configuration;
 mod controller;
+#[cfg(feature = "openvpn-native")]
+pub mod native;
 mod session;
 pub(super) mod tun;
 pub use configuration::Configuration;
+#[cfg(feature = "openvpn-native")]
+pub(crate) use controller::executor;
 pub use controller::serve_lab;
 pub use session::run_session_lab;
 use tokio::sync::watch;
 pub(super) use tun::name as tun_name;
 use tun::{TunBackend, TunDevice};
 use uuid::Uuid;
-
-const JOURNAL: &str = "/run/mastervpn-openvpn-transport-lab";
 
 pub fn require_isolation() -> Result<(), EngineError> {
     lab::require_isolation().map_err(|_| EngineError::IsolationRequired)
@@ -355,7 +354,7 @@ impl<S: TransportEngine> GuardedTransport<S> {
         cancellation: watch::Receiver<bool>,
     ) -> Result<Self, EngineError> {
         require_isolation()?;
-        let journal = Journal::open_transport(Path::new(JOURNAL))?;
+        let journal = Journal::open_transport(super::Deployment::Lab.openvpn_journal())?;
         let policy = GuardPolicy::openvpn(&routes, &target)?;
         let backend = LinuxBackend::for_recovery(cancellation.clone())?;
         let inner = Protected {
@@ -418,6 +417,9 @@ impl<S: ObservedEngine, B: TunBackend> Protected<S, B> {
             let offer = engine.tun_offer()?;
             self.engine_failure()?;
             let tunnel = self.tunnel.as_ref().ok_or(EngineError::OpenVpn)?;
+            if tunnel_closed(&offer, tunnel) {
+                return Err(EngineError::OpenVpnTunnelClosed);
+            }
             if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.plan.generation()
             {
                 return Err(EngineError::OpenVpn);
@@ -426,6 +428,13 @@ impl<S: ObservedEngine, B: TunBackend> Protected<S, B> {
         self.current()?;
         Ok(value)
     }
+}
+
+/// Core closes the TUN it was handed (state 7, same generation) when its
+/// connection ends, for example on a keepalive timeout, before it publishes
+/// why. That is the end of this connection, not a renegotiation attempt.
+fn tunnel_closed(offer: &TunOffer, tunnel: &Tunnel) -> bool {
+    offer.state == 7 && offer.error == 0 && offer.generation == tunnel.plan.generation()
 }
 
 impl<S: TunnelEngine> GuardedTransport<S> {
@@ -462,6 +471,9 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         self.verify().await?;
         self.engine_failure()?;
         if let Some(tunnel) = &self.tunnel {
+            if tunnel_closed(&offer, tunnel) {
+                return Err(EngineError::OpenVpnTunnelClosed);
+            }
             if !matches!(offer.state, 8 | 9) || offer.generation != tunnel.plan.generation() {
                 return Err(EngineError::OpenVpn);
             }
@@ -596,7 +608,7 @@ async fn cleanup<B: TunBackend>(
 /// lock prevents recovery while a live guarded engine owns this session.
 pub async fn recover_lab(owner: u32) -> Result<(), EngineError> {
     require_isolation()?;
-    let mut journal = Journal::open_transport(Path::new(JOURNAL))?;
+    let mut journal = Journal::open_transport(super::Deployment::Lab.openvpn_journal())?;
     let Some(record) = journal.record() else {
         return Ok(());
     };

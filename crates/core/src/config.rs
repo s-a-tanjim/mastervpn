@@ -242,7 +242,7 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
     }
     if routing == RoutingMode::Ipv4Only {
         warnings.push(
-            "Only IPv4 has a default route. IPv6 protection must be configured before connecting."
+            "Only IPv4 has a default route. MasterVPN blocks IPv6 while connected so it cannot bypass the tunnel."
                 .into(),
         );
     }
@@ -269,6 +269,7 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
             peer_count: peers.len() as u32,
             routing,
             warnings,
+            legacy_crypto: false,
         },
         source,
         wireguard: WireGuardConfig {

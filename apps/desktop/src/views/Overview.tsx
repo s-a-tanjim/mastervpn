@@ -1,16 +1,9 @@
-import {
-  ChevronRight,
-  Globe2,
-  Laptop,
-  Power,
-  RefreshCw,
-  Server,
-  Shield,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldOff,
-} from "lucide-react";
-import type { ProfileRecord, RuntimeStatus } from "../bindings/models";
+import { Power, RefreshCw, Settings2 } from "lucide-react";
+import type {
+  ProfileRecord,
+  ProtectionState,
+  RuntimeStatus,
+} from "../bindings/models";
 import {
   connectionControl,
   connectionDescription,
@@ -22,7 +15,26 @@ import { routingLabel } from "../profile";
 import type { TrafficHistory } from "../traffic";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
 import { ProfileDetails } from "./ProfileDetails";
-import { Traffic } from "./Traffic";
+import { TrafficCards, TrafficChart } from "./Traffic";
+import { StatCard } from "@/components/app/stat-card";
+import { ProtectionDot, StatusDot } from "@/components/app/status-dot";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { FormWarning, HelpText } from "@/components/app/form-field";
+
+const protectionShort: Record<ProtectionState, string> = {
+  off: "Off",
+  enforcing: "Active",
+  blocking: "Blocking",
+  degraded: "Needs attention",
+};
 
 export function Overview({
   selected,
@@ -62,26 +74,28 @@ export function Overview({
   );
   if (!selected && !needsAttention && profileLoadState !== "ready")
     return (
-      <section
-        className="details-panel profile-loading-panel"
+      <Card
+        className="items-start gap-4 px-6"
+        role="region"
         aria-label="Saved profiles"
       >
-        <p role="status">
+        <p role="status" className="text-sm text-muted-foreground">
           {profileLoadState === "loading"
             ? "Loading saved profiles…"
             : "Saved profiles could not be loaded. Retry before adding your first connection."}
         </p>
         {profileLoadState === "failed" && (
-          <button
-            className="button secondary small"
+          <Button
+            variant="outline"
+            size="sm"
             disabled={pending}
             onClick={onRetryProfiles}
           >
-            <RefreshCw size={15} />
+            <RefreshCw />
             Retry profile loading
-          </button>
+          </Button>
         )}
-      </section>
+      </Card>
     );
   if (!selected && !needsAttention)
     return (
@@ -112,54 +126,59 @@ export function Overview({
           Boolean(selected),
           selected?.summary.protocol,
         );
-  const ProtectionIcon =
-    connection?.protection === "off"
-      ? ShieldOff
-      : connection?.protection === "degraded"
-        ? ShieldAlert
-        : connection
-          ? ShieldCheck
-          : Shield;
   const failure = connectionFailure(connection);
   const endpoint = displayed?.summary.endpoints[0];
+  const routing = active
+    ? connection?.routing
+      ? `${routingLabel[connection.routing.mode]}${connection.routing.localNetworksExcluded ? " except local networks" : ""}, ${routeCount(connection.routing.destinationCount, "protected ")}`
+      : "Session routing is unverified"
+    : displayed && connection
+      ? routingLabel[displayed.summary.routing]
+      : "Routing is unverified";
   return (
-    <div className="overview-stack">
+    <div className="flex flex-col gap-4">
       <section
-        className="connection-panel"
+        className="flex flex-col gap-4"
         aria-label="Connection status"
         data-phase={connection?.phase ?? "unknown"}
         data-protection={connection?.protection ?? "unknown"}
       >
-        <div className="connection-stage">
-          <div className="connection-heading">
-            <div className="connection-title">
-              <h2>
+        <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+          <div className="grid min-w-0 gap-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <h2 className="truncate text-2xl font-semibold tracking-tight">
                 {displayed
                   ? displayed.name
                   : active
                     ? "VPN session"
                     : "Review connection status"}
               </h2>
-              <span className="protocol-pill">
+              <Badge variant="outline">
                 {displayed
                   ? displayed.summary.protocol
                   : active
                     ? "Controller session"
                     : "No profile selected"}
-              </span>
+              </Badge>
             </div>
-            <div className="status-readout">
-              <span className="status-beacon" aria-hidden="true" />
-              <span className="status-label" role="status" aria-live="polite">
-                {connectionLabel(connection)}
-              </span>
-            </div>
-            <p className="connection-description">{description}</p>
+            <p className="max-w-prose text-sm text-muted-foreground">
+              {description}
+            </p>
           </div>
-          <div className="connection-action">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {displayed && (
+              <Button variant="outline" onClick={() => onManage(displayed.id)}>
+                <Settings2 />
+                Manage connection
+              </Button>
+            )}
             {selected || active ? (
-              <button
-                className={`button connect-button ${control.disabled ? "" : "primary"}`}
+              <Button
+                variant={
+                  control.disabled || control.action !== "connect"
+                    ? "outline"
+                    : "default"
+                }
                 disabled={control.disabled}
                 aria-busy={pending}
                 aria-describedby={
@@ -169,128 +188,126 @@ export function Overview({
                   control.action === "connect" ? onConnect : onDisconnect
                 }
               >
-                <Power size={17} />
+                <Power />
                 {control.label}
-              </button>
+              </Button>
             ) : (
-              <button className="button secondary" onClick={onDiagnostics}>
+              <Button variant="outline" onClick={onDiagnostics}>
                 View setup checks
-              </button>
-            )}
-            {(selected || active) && control.reason && (
-              <span id="connection-unavailable" className="unavailable-note">
-                {control.reason}
-              </span>
+              </Button>
             )}
           </div>
+          {(selected || active) && control.reason && (
+            <p
+              id="connection-unavailable"
+              className="basis-full text-sm text-muted-foreground"
+            >
+              {control.reason}
+            </p>
+          )}
         </div>
-        {/* The text above and below carries this diagram's meaning. */}
-        <div className="route-viewport" aria-hidden="true">
-          <div className="route">
-            <div className="route-end route-host">
-              <span className="route-node-icon">
-                <Laptop size={16} />
-              </span>
-              <span className="route-node-copy">
-                <strong>This computer</strong>
-              </span>
-            </div>
-            <div className="route-lines">
-              <div className="route-track">
-                <span className="route-tunnel" />
-              </div>
-              <div className="route-guard-row">
-                <span className="route-guard" />
-              </div>
-            </div>
-            <div className="route-end route-server">
-              <span className="route-node-icon">
-                <Server size={16} />
-              </span>
-              <span className="route-node-copy">
-                <span className="route-endpoint">
-                  {endpoint ?? "VPN server"}
+        <div className="grid grid-cols-1 gap-4 @xl/main:grid-cols-2 @4xl/main:grid-cols-4">
+          <StatCard
+            label="Tunnel"
+            badge={displayed?.summary.protocol}
+            value={
+              <>
+                <StatusDot
+                  phase={connection?.phase ?? "unknown"}
+                  className="size-2.5"
+                />
+                <span role="status" aria-live="polite">
+                  {connectionLabel(connection)}
                 </span>
+              </>
+            }
+            footer={
+              <span className="font-mono text-xs">
+                {endpoint ?? "No server selected"}
               </span>
-            </div>
-          </div>
-        </div>
-        <div className="connection-bottom">
-          <div className="connection-fact fact-protection">
-            <span className="fact-icon" aria-hidden="true">
-              <ProtectionIcon size={16} />
-            </span>
-            <span>{protectionLabel(connection)}</span>
-          </div>
-          <div className="connection-fact fact-routing">
-            <span className="fact-icon" aria-hidden="true">
-              <Globe2 size={16} />
-            </span>
-            <span>
-              {active
-                ? connection?.routing
-                  ? `${routingLabel[connection.routing.mode]}, ${connection.routing.destinationCount} protected routes`
-                  : "Session routing is unverified"
-                : displayed && connection
-                  ? routingLabel[displayed.summary.routing]
-                  : "Routing is unverified"}
-            </span>
-          </div>
+            }
+          />
+          <StatCard
+            label="Traffic protection"
+            badge={
+              active && connection?.routing
+                ? routeCount(connection.routing.destinationCount)
+                : undefined
+            }
+            value={
+              <>
+                <ProtectionDot
+                  protection={connection?.protection}
+                  className="size-2.5"
+                />
+                <span>
+                  {connection
+                    ? protectionShort[connection.protection]
+                    : "Unverified"}
+                </span>
+              </>
+            }
+            footer={
+              <>
+                <span>{protectionLabel(connection)}</span>
+                <span>{routing}</span>
+              </>
+            }
+          />
+          <TrafficCards statistics={connection?.statistics ?? null} />
         </div>
       </section>
-      {failure && (
-        <div className="notice warning" role="alert">
-          {failure}
-        </div>
-      )}
-      <Traffic statistics={connection?.statistics ?? null} history={history} />
+      {failure && <FormWarning role="alert">{failure}</FormWarning>}
+      <TrafficChart
+        statistics={connection?.statistics ?? null}
+        history={history}
+      />
       {newerSettings && (
-        <p className="notice warning">
+        <FormWarning>
           The active session uses revision{" "}
           {connection?.session?.profileRevision}. The saved settings below are
           revision {displayed?.revision}; disconnect and reconnect to apply
           them.
-        </p>
+        </FormWarning>
       )}
-      <section className="details-panel">
-        <div className="section-heading">
-          <h2>
-            {active
-              ? "Saved profile settings"
-              : displayed || active
-                ? "Connection details"
-                : "Controller status"}
-          </h2>
-          {displayed && (
-            <button
-              className="text-button"
-              onClick={() => onManage(displayed.id)}
-            >
-              Manage connection
-              <ChevronRight size={15} />
-            </button>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h2>
+              {active
+                ? "Saved profile settings"
+                : displayed || active
+                  ? "Connection details"
+                  : "Controller status"}
+            </h2>
+          </CardTitle>
+          {active && displayed && (
+            <CardDescription>
+              These are saved profile settings. Session routing can differ; use
+              the controller-reported scope above.
+            </CardDescription>
           )}
-        </div>
-        {active && displayed && (
-          <p className="field-help">
-            These are saved profile settings. Session routing can differ; use
-            the controller-reported scope above.
-          </p>
-        )}
-        {displayed ? (
-          <ProfileDetails profile={displayed} />
-        ) : active ? (
-          <p className="modal-intro">
-            The active profile is not stored in this app. You can still
-            disconnect or restore networking using the controller session.
-          </p>
-        ) : (
-          <p className="modal-intro">
-            The controller has not confirmed an idle connection. Open
-            Diagnostics to inspect its current state.
-          </p>
-        )}
-      </section>
+        </CardHeader>
+        <CardContent className="grid gap-3">
+          {displayed ? (
+            <ProfileDetails profile={displayed} />
+          ) : active ? (
+            <HelpText>
+              The active profile is not stored in this app. You can still
+              disconnect or restore networking using the controller session.
+            </HelpText>
+          ) : (
+            <HelpText>
+              The controller has not confirmed an idle connection. Open
+              Diagnostics to inspect its current state.
+            </HelpText>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
+}
+
+function routeCount(count: number, kind = ""): string {
+  return `${count} ${kind}${count === 1 ? "route" : "routes"}`;
 }

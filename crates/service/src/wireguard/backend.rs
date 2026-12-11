@@ -349,7 +349,36 @@ impl Backend for LinuxBackend {
                 .execute(),
             true,
         )
-        .await
+        .await?;
+        // Some kernels (for example Ubuntu 24.04's 6.8) ignore IFLA_IFALIAS in an
+        // RTM_NEWLINK create, which would leave the device without its ownership
+        // mark. The exclusive create above makes this link ours, so set the alias
+        // on it by index; if that fails, remove it rather than leave it unowned.
+        let identity = self.find(name, None).await?.ok_or(EngineError::Netlink)?;
+        if !identity.wireguard || identity.name != name {
+            return Err(EngineError::OwnershipChanged);
+        }
+        if identity.alias == alias {
+            return Ok(());
+        }
+        let labelled = self
+            .netlink(
+                self.handle
+                    .link()
+                    .set(
+                        LinkUnspec::new_with_index(identity.index)
+                            .alias(alias)
+                            .build(),
+                    )
+                    .execute(),
+                false,
+            )
+            .await;
+        if let Err(error) = labelled {
+            let _ = self.delete(identity.index).await;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn configure(

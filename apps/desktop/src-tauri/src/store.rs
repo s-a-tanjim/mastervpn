@@ -1,5 +1,5 @@
 use mastervpn_core::{
-    import::{ImportedProfile, ProfileSource, parse_import},
+    import::{ImportedProfile, ProfileSource, parse_import_with},
     model::{ProfileRecord, ProfileSummary, Protocol, StorageMode},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -362,7 +362,9 @@ impl<V: CredentialStore> ProfileStore<V> {
             let (record, credential) = self.metadata(&id)?;
             (record, self.vault.load(&credential)?)
         };
-        let profile = parse_import(source)
+        // Consent comes from the record; the summary comparison below then
+        // refuses a stored source that names legacy algorithms without it.
+        let profile = parse_import_with(source, record.summary.legacy_crypto)
             .map_err(|_| "Stored profile settings are invalid. Import the profile again.")?;
         if *profile.summary() != record.summary {
             return Err(

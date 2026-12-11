@@ -161,10 +161,26 @@ impl LinuxRoutes {
             )
             .await?;
         }
+        for prefix in plan.blocked() {
+            let message = blocked_route_message(table, prefix.addr(), prefix.prefix_len())?;
+            self.bounded(
+                async {
+                    self.handle
+                        .route()
+                        .add(message)
+                        .execute()
+                        .await
+                        .map_err(|_| EngineError::Netlink)
+                },
+                true,
+            )
+            .await?;
+        }
         for (_, family) in families() {
             if plan
                 .destinations()
                 .iter()
+                .chain(plan.blocked())
                 .any(|prefix| address_family(prefix.addr()) == family)
             {
                 let mut request = self.handle.rule().add();
@@ -198,6 +214,11 @@ impl LinuxRoutes {
                 .iter()
                 .filter(|prefix| address_family(prefix.addr()) == family)
                 .collect();
+            let blocked: Vec<_> = plan
+                .blocked()
+                .iter()
+                .filter(|prefix| address_family(prefix.addr()) == family)
+                .collect();
             let rules = self.rules(version, true).await?;
             if !standard_rules(rules.iter().filter(|rule| !owns_rule(rule, table))) {
                 return Err(EngineError::RoutingVerification);
@@ -206,7 +227,7 @@ impl LinuxRoutes {
                 .iter()
                 .filter(|rule| rule_table(rule) == table)
                 .collect();
-            if relevant.len() != usize::from(!expected.is_empty())
+            if relevant.len() != usize::from(!expected.is_empty() || !blocked.is_empty())
                 || relevant.iter().any(|rule| !owns_rule(rule, table))
             {
                 return Err(EngineError::RoutingVerification);
@@ -217,10 +238,15 @@ impl LinuxRoutes {
                 .into_iter()
                 .filter(|route| route_table(route) == table)
                 .collect();
-            if routes.len() != expected.len()
+            if routes.len() != expected.len() + blocked.len()
                 || expected.iter().any(|prefix| {
                     !routes.iter().any(|route| {
                         matches_route(route, index, table, prefix.addr(), prefix.prefix_len())
+                    })
+                })
+                || blocked.iter().any(|prefix| {
+                    !routes.iter().any(|route| {
+                        matches_blocked_route(route, table, prefix.addr(), prefix.prefix_len())
                     })
                 })
             {
@@ -251,7 +277,48 @@ impl LinuxRoutes {
         check_addresses(&addresses, index, expected)
     }
 
+    /// Removes the owned policy rules, then the owned unreachable routes that
+    /// block a family. Tunnel routes disappear with their link instead.
     pub async fn remove_rules(&self, table: u32) -> Result<(), EngineError> {
+        self.remove_policy_rules(table).await?;
+        for (_, family) in families() {
+            let blocked: Vec<_> = self
+                .routes(family, false)
+                .await?
+                .into_iter()
+                .filter(|route| owns_blocked_route(route, table))
+                .collect();
+            for route in blocked {
+                let result = self
+                    .bounded(
+                        async {
+                            self.handle
+                                .route()
+                                .del(route)
+                                .execute()
+                                .await
+                                .map_err(|_| EngineError::Netlink)
+                        },
+                        false,
+                    )
+                    .await;
+                if result.is_err() {
+                    return Err(EngineError::CleanupIncomplete);
+                }
+            }
+            if self
+                .routes(family, false)
+                .await?
+                .iter()
+                .any(|route| owns_blocked_route(route, table))
+            {
+                return Err(EngineError::CleanupIncomplete);
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_policy_rules(&self, table: u32) -> Result<(), EngineError> {
         for (version, _) in families() {
             let rules = self.rules(version.clone(), false).await?;
             let relevant: Vec<_> = rules
@@ -397,6 +464,61 @@ fn route_message(
             RouteScope::Universe
         })
         .build())
+}
+
+fn blocked_route_message(
+    table: u32,
+    address: IpAddr,
+    prefix: u8,
+) -> Result<RouteMessage, EngineError> {
+    Ok(RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(address, prefix)
+        .map_err(|_| EngineError::InvalidConfiguration)?
+        .table_id(table)
+        .kind(RouteType::Unreachable)
+        .protocol(PROTOCOL)
+        .priority(METRIC)
+        .scope(RouteScope::Universe)
+        .build())
+}
+
+/// Any unreachable route this adapter's protocol placed in the session table.
+fn owns_blocked_route(route: &RouteMessage, table: u32) -> bool {
+    route_table(route) == table
+        && route.header.kind == RouteType::Unreachable
+        && route.header.protocol == PROTOCOL
+}
+
+fn matches_blocked_route(route: &RouteMessage, table: u32, address: IpAddr, prefix: u8) -> bool {
+    if !owns_blocked_route(route, table)
+        || route.header.address_family != address_family(address)
+        || route.header.destination_prefix_length != prefix
+        || route.header.source_prefix_length != 0
+        || route.header.tos != 0
+        || route.header.scope != RouteScope::Universe
+    {
+        return false;
+    }
+    let mut destination = None;
+    let mut metric = None;
+    let mut seen = HashSet::new();
+    for attribute in &route.attributes {
+        if !seen.insert(discriminant(attribute)) {
+            return false;
+        }
+        match attribute {
+            RouteAttribute::Destination(value) => destination = Some(value.clone()),
+            RouteAttribute::Priority(value) => metric = Some(*value),
+            // IPv6 reports unreachable routes on the loopback device.
+            RouteAttribute::Oif(1)
+            | RouteAttribute::Table(_)
+            | RouteAttribute::Preference(_)
+            | RouteAttribute::CacheInfo(_) => {}
+            _ => return false,
+        }
+    }
+    metric == Some(METRIC)
+        && (destination == Some(address.into()) || (prefix == 0 && destination.is_none()))
 }
 
 fn route_table(route: &RouteMessage) -> u32 {

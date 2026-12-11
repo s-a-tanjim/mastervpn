@@ -10,7 +10,7 @@ use uuid::Uuid;
 pub(super) mod authentication;
 pub(super) mod openvpn;
 
-pub(super) const ENABLED: bool = cfg!(all(target_os = "linux", feature = "linux-lab"));
+pub(super) const ENABLED: bool = cfg!(all(target_os = "linux", feature = "network"));
 
 trait ControllerClient: Sync {
     fn request(
@@ -41,10 +41,7 @@ impl ControllerClient for SystemController {
 
 async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
     if !ENABLED {
-        return Err(
-            "VPN controls are disabled in this build. Use a Linux lab build for isolated testing."
-                .into(),
-        );
+        return Err("VPN controls are disabled in this build.".into());
     }
     let status = client
         .request(Command::Status {})
@@ -151,6 +148,7 @@ async fn connect_with_input(
     let allow_bootstrap_dns = input
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
+    let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
     let destinations = input.and_then(|input| input.destinations);
     let profile =
         ProfileRef::new(&loaded.record.id, loaded.record.revision).map_err(|e| e.to_string())?;
@@ -179,6 +177,7 @@ async fn connect_with_input(
             source: loaded.source.clone(),
             allow_bootstrap_dns,
             destinations,
+            allow_lan,
         })
         .await
         .map_err(|error| error.to_string())?;

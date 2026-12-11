@@ -156,6 +156,8 @@ async fn connect_using(
                 source: profile.source().clone(),
                 remote: input.remote,
                 allow_bootstrap_dns: input.allow_bootstrap_dns,
+                allow_legacy_crypto: record.summary.legacy_crypto,
+                allow_lan: input.allow_lan,
                 destinations: routes
                     .destinations()
                     .iter()

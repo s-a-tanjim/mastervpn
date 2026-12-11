@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Controller, Network,
+    Controller,
     executor::{Executor, Platform},
 };
 use mastervpn_core::connection::{
@@ -93,6 +93,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     for ControllerPlatform<S, B, F>
 {
     type Configuration = Configuration;
+    fn routing(
+        config: &Configuration,
+    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
+        Some(config.routes.summary())
+    }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
     }
@@ -192,9 +197,32 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     }
 }
 
-/// Native-linked, isolated controller. IPC owns only Send configuration/handles;
-/// native objects remain in the executor future on this thread. Saved sessions
-/// restore ownership without parsing credentials or constructing a native engine.
+/// Native-linked controller parts. IPC owns only Send configuration/handles;
+/// native objects stay in the returned executor future, which must run on this
+/// thread and stops after every handle has been dropped.
+/// Saved sessions restore ownership without parsing credentials or constructing
+/// a native engine.
+pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, EngineError>>(
+    owner: u32,
+    deployment: crate::wireguard::Deployment,
+    create: F,
+) -> Result<
+    (
+        crate::executor::Handle<Configuration>,
+        impl std::future::Future<Output = mastervpn_core::connection::model::ConnectionSnapshot>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    deployment.require()?;
+    let journal = Journal::open_transport(deployment.openvpn_journal())?;
+    let (_cancel, cancel) = watch::channel(false);
+    let backend = LinuxBackend::for_recovery(cancel)?;
+    let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create)?;
+    let (handle, executor) = Executor::with_manager(owner, platform, manager)?;
+    Ok((handle, executor.run_with_network_changes()))
+}
+
+/// Isolated OpenVPN-only controller for the disposable-VM lab.
 pub async fn serve_lab<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, EngineError>>(
     owner: u32,
     create: F,
@@ -202,16 +230,9 @@ pub async fn serve_lab<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
     require_isolation()?;
     let mut controller = Controller::new(owner)?;
     let runtime = crate::linux::Runtime::new()?;
-    let journal = Journal::open_transport(Path::new(JOURNAL))?;
-    let (_cancel, cancel) = watch::channel(false);
-    let backend = LinuxBackend::for_recovery(cancel)?;
-    let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create)?;
-    let (handle, executor) = Executor::with_manager(owner, platform, manager)?;
-    controller.network = Some(Network::OpenVpn(handle));
-    let (result, stopped) = tokio::join!(
-        runtime.serve(controller),
-        executor.run_with_network_changes()
-    );
+    let (handle, executor) = executor(owner, crate::wireguard::Deployment::Lab, create)?;
+    controller.networks.openvpn = Some(handle);
+    let (result, stopped) = tokio::join!(runtime.serve(controller), executor);
     result?;
     if stopped.cleanup_required {
         return Err(

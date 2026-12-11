@@ -16,6 +16,8 @@ struct Log {
     lose_guard: bool,
     statistics: Option<CounterSample>,
     inspection_gate: Option<Arc<Semaphore>>,
+    // Like the Linux adapters, report a cancelled guard read as lost protection.
+    cancelled_inspection_fails: bool,
     challenge: bool,
     answers: usize,
     answer_failure: Option<FailureCode>,
@@ -33,6 +35,7 @@ impl Platform for Fake {
         Some(mastervpn_core::connection::model::SessionRouting {
             mode: mastervpn_core::model::RoutingMode::Split,
             destination_count: *config,
+            local_networks_excluded: false,
         })
     }
     async fn execute(
@@ -159,7 +162,7 @@ impl Platform for Fake {
         &mut self,
         connected: bool,
         _: Option<&u32>,
-        _: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
         let gate = self.log.lock().unwrap().inspection_gate.clone();
         if let Some(gate) = gate {
@@ -169,6 +172,10 @@ impl Platform for Fake {
             gate.acquire().await.unwrap().forget();
         }
         let mut log = self.log.lock().unwrap();
+        if log.cancelled_inspection_fails && *cancel.borrow() {
+            log.events.push("inspection-interrupted");
+            return Err(FailureCode::ProtectionLost);
+        }
         log.inspections.push(connected);
         if log.lose_guard || (!connected && !log.guard) {
             Err(FailureCode::ProtectionLost)

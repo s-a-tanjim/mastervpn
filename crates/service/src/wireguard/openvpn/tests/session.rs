@@ -26,88 +26,95 @@ pub(super) async fn phase(handle: &Handle<Configuration>, desired: ConnectionPha
 
 #[tokio::test]
 async fn shared_executor_reconnects_with_fresh_engine_under_retained_guard() {
-    let directory = Directory::new();
-    let (host, observed, _cancel) = fixture(&directory);
-    let proposal = tun_offer(&host.target);
-    observed.borrow_mut().tun_offer = proposal;
-    observed.borrow_mut().connect_on_tun = true;
-    let offer = observed.borrow().offer;
-    let engines = Rc::new(RefCell::new(vec![observed.clone()]));
-    let log = engines.clone();
-    let journal = directory.path.clone();
-    let platform = super::super::session::Session::new(host, 1000, move |_: &Configuration| {
-        // The old native engine was joined before forgetting its TUN/DNS record.
-        assert_eq!(log.borrow().last().unwrap().borrow().joins, 1);
-        let record: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(journal.join("device.json")).unwrap()).unwrap();
-        assert_eq!(record["version"], 7);
-        assert!(record["interfaceIndex"].is_null());
-        assert!(record["guard"]["dns"].is_null());
-        let observed = Rc::new(RefCell::new(Observed {
-            offer,
-            tun_offer: proposal,
-            connect_on_tun: true,
-            ..Default::default()
-        }));
-        log.borrow_mut().push(observed.clone());
-        Ok(Engine {
-            observed,
-            journal: journal.clone(),
-        })
-    });
-    let (handle, executor) = Executor::new(1000, platform).unwrap();
-    let profile = profile_ref();
-    let controls = async {
-        handle
-            .connect(
-                1000,
-                profile.clone(),
-                ProtectionMode::WhileActive,
-                configuration(),
-            )
-            .await
-            .unwrap();
-        phase(&handle, ConnectionPhase::Connected).await;
-        let original = handle.snapshots.borrow().clone();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
+    for reported_first in [true, false] {
+        let directory = Directory::new();
+        let (host, observed, _cancel) = fixture(&directory);
+        let proposal = tun_offer(&host.target);
+        observed.borrow_mut().tun_offer = proposal;
+        observed.borrow_mut().connect_on_tun = true;
+        let offer = observed.borrow().offer;
+        let engines = Rc::new(RefCell::new(vec![observed.clone()]));
+        let log = engines.clone();
+        let journal = directory.path.clone();
+        let platform = super::super::session::Session::new(host, 1000, move |_: &Configuration| {
+            // The old native engine was joined before forgetting its TUN/DNS record.
+            assert_eq!(log.borrow().last().unwrap().borrow().joins, 1);
+            let record: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(journal.join("device.json")).unwrap())
+                    .unwrap();
+            assert_eq!(record["version"], 7);
+            assert!(record["interfaceIndex"].is_null());
+            assert!(record["guard"]["dns"].is_null());
+            let observed = Rc::new(RefCell::new(Observed {
+                offer,
+                tun_offer: proposal,
+                connect_on_tun: true,
+                ..Default::default()
+            }));
+            log.borrow_mut().push(observed.clone());
+            Ok(Engine {
+                observed,
+                journal: journal.clone(),
+            })
+        });
+        let (handle, executor) = Executor::new(1000, platform).unwrap();
+        let profile = profile_ref();
+        let controls = async {
+            handle
+                .connect(
+                    1000,
+                    profile.clone(),
+                    ProtectionMode::WhileActive,
+                    configuration(),
+                )
+                .await
                 .unwrap();
-        assert_eq!(
-            saved["session"]["sessionId"],
-            original.session.as_ref().unwrap().id
-        );
-        // A native interruption must go through cleanup and a new handle.
-        observed.borrow_mut().snapshot.connected = 0;
-        observed.borrow_mut().snapshot.phase = 2;
-        observed.borrow_mut().snapshot.event = 1;
-        observed.borrow_mut().tun_offer.state = 7;
-        phase(&handle, ConnectionPhase::Reconnecting).await;
-        phase(&handle, ConnectionPhase::Connected).await;
-        let current = handle.snapshots.borrow().clone();
-        assert_eq!(current.session, original.session);
-        assert_eq!(current.retry_count, 1);
-        assert_eq!(engines.borrow().len(), 2);
-        assert!(current.statistics.is_some());
-        assert_eq!(observed.borrow().joins, 1);
-        handle
-            .disconnect(1000, current.session.unwrap().id)
-            .await
-            .unwrap();
-        phase(&handle, ConnectionPhase::Disconnected).await;
-        drop(handle);
-    };
-    let (_, final_state) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(controls, executor.run())
-    })
-    .await
-    .unwrap();
-    assert_eq!(final_state.protection, ProtectionState::Off);
-    assert!(!directory.path.join("device.json").exists());
-    for engine in engines.borrow().iter() {
-        let value = engine.borrow();
-        assert_eq!(value.starts, 1);
-        assert_eq!(value.joins, 1);
-        assert_eq!(value.tun_approvals, [7]);
+            phase(&handle, ConnectionPhase::Connected).await;
+            let original = handle.snapshots.borrow().clone();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                saved["session"]["sessionId"],
+                original.session.as_ref().unwrap().id
+            );
+            // A native interruption must go through cleanup and a new handle.
+            // Core may close its tunnel before it reports the connection ended,
+            // as on a keepalive timeout; neither order is a policy violation.
+            if reported_first {
+                observed.borrow_mut().snapshot.connected = 0;
+                observed.borrow_mut().snapshot.phase = 2;
+                observed.borrow_mut().snapshot.event = 1;
+            }
+            observed.borrow_mut().tun_offer.state = 7;
+            phase(&handle, ConnectionPhase::Reconnecting).await;
+            phase(&handle, ConnectionPhase::Connected).await;
+            let current = handle.snapshots.borrow().clone();
+            assert_eq!(current.session, original.session);
+            assert_eq!(current.retry_count, 1);
+            assert_eq!(engines.borrow().len(), 2);
+            assert!(current.statistics.is_some());
+            assert_eq!(observed.borrow().joins, 1);
+            handle
+                .disconnect(1000, current.session.unwrap().id)
+                .await
+                .unwrap();
+            phase(&handle, ConnectionPhase::Disconnected).await;
+            drop(handle);
+        };
+        let (_, final_state) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(controls, executor.run())
+        })
+        .await
+        .unwrap();
+        assert_eq!(final_state.protection, ProtectionState::Off);
+        assert!(!directory.path.join("device.json").exists());
+        for engine in engines.borrow().iter() {
+            let value = engine.borrow();
+            assert_eq!(value.starts, 1);
+            assert_eq!(value.joins, 1);
+            assert_eq!(value.tun_approvals, [7]);
+        }
     }
 }
 
@@ -208,7 +215,9 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
             .into(),
             remote: 0,
             allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            allow_lan: false,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: "synthetic-code".to_owned().into(),

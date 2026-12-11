@@ -1,0 +1,8 @@
+case "${1:-}" in
+    remove|upgrade|deconfigure|failed-upgrade)
+        # Upgrades stop an idle controller themselves; postinst starts it again.
+        stop_idle_service /run
+        begin_maintenance /run
+        ;;
+    *) exit 1 ;;
+esac

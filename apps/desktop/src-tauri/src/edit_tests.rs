@@ -26,7 +26,7 @@ fn openvpn_review_save_preserves_native_material_and_rejects_stale_or_replayed_e
         let original = source(include_str!(
             "../../../../tests/fixtures/openvpn/ed25519.crt"
         ));
-        let ImportStep::Ready { preview } = preview_import(original.to_string(), app.state())
+        let ImportStep::Ready { preview } = preview_import(original.to_string(), None, app.state())
             .await
             .unwrap()
         else {

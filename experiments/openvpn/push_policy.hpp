@@ -40,6 +40,7 @@ private:
     bool redirect4 = false, redirect6 = false;
     size_t bytes = 0, chunks = 0, count = 0;
     std::set<std::string> seen;
+    std::string topology, ifconfig_local, ifconfig_second;
 
     static bool number(const std::string &text, unsigned lo, unsigned hi) {
         if (text.empty() || text.size() > 10) return false;
@@ -78,12 +79,10 @@ private:
     static bool allowed(const Option &o) {
         const auto &name = o.ref(0);
         const auto n = o.size();
-        if (name == "topology") return n == 2 && o.ref(1) == "subnet";
-        if (name == "ifconfig") {
-            if (n != 3 || !ip(o.ref(1), IP::V4) || !ip(o.ref(2), IP::V4)) return false;
-            (void)IP::from_string(o.ref(2)).prefix_len();
-            return true;
-        }
+        if (name == "topology") return n == 2 && one_of(o.ref(1), {"subnet", "net30"});
+        // The second value's meaning depends on topology, which may arrive in a
+        // later chunk; ifconfig_valid() checks it once the reply is complete.
+        if (name == "ifconfig") return n == 3 && ip(o.ref(1), IP::V4) && ip(o.ref(2), IP::V4);
         if (name == "ifconfig-ipv6")
             return n == 3 && prefix(o.ref(1), IP::V6, false) && ip(o.ref(2), IP::V6);
         if (name == "route-gateway") return n == 2 && ip(o.ref(1), IP::V4);
@@ -129,6 +128,19 @@ private:
         }
         return false;
     }
+    // Core defaults to net30 without a topology option (tunprop.hpp). There the
+    // second value is the peer, which must share the local address's /30; both
+    // must be host addresses, which is stricter than Core. Subnet needs a netmask.
+    bool ifconfig_valid() const {
+        if (topology == "subnet") {
+            (void)IP::from_string(ifconfig_second).prefix_len(); // Throws unless contiguous.
+            return true;
+        }
+        const uint32_t local = IP::from_string(ifconfig_local).to_ipv4().to_uint32();
+        const uint32_t peer = IP::from_string(ifconfig_second).to_ipv4().to_uint32();
+        const auto host = [](uint32_t value) { return (value & 3u) != 0 && (value & 3u) != 3; };
+        return local != peer && (local & ~3u) == (peer & ~3u) && host(local) && host(peer);
+    }
     bool reply(const std::string &message) {
         if (message.size() > message_limit) return false;
         for (const unsigned char ch : message) if (ch < 32 || ch >= 127) return false;
@@ -165,6 +177,8 @@ private:
             if (!allowed(o)) return false;
             const bool multiple = name == "route" || name == "route-ipv6" || name == "dhcp-option" || name == "dns";
             if (!seen.insert(name).second && !multiple) return false;
+            if (name == "topology") topology = o.ref(1);
+            if (name == "ifconfig") { ifconfig_local = o.ref(1); ifconfig_second = o.ref(2); }
             if (name == "redirect-gateway") {
                 redirect4 = true;
                 for (size_t flag = 1; flag < o.size(); ++flag) {
@@ -181,7 +195,7 @@ private:
             if (seen.count("auth-token-user") && !seen.count("auth-token")) return false;
             if ((seen.count("route") || seen.count("route-gateway") || redirect4) && !seen.count("ifconfig")) return false;
             if ((seen.count("route-ipv6") || redirect6) && !seen.count("ifconfig-ipv6")) return false;
-            if (seen.count("ifconfig") && !seen.count("topology")) return false;
+            if (seen.count("ifconfig") && !ifconfig_valid()) return false;
         }
         complete = !continuation;
         return true;

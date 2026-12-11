@@ -149,6 +149,32 @@ fn verifies_exact_route_destinations_and_rejects_gateway_or_owner_changes() {
     }
 }
 
+#[test]
+fn blocked_routes_are_owned_unreachable_entries_that_never_match_a_tunnel_route() {
+    let table = table_id(Uuid::new_v4()).get();
+    let address: IpAddr = "8000::".parse().unwrap();
+    let route = blocked_route_message(table, address, 2).unwrap();
+    assert_eq!(route.header.kind, RouteType::Unreachable);
+    assert!(owns_blocked_route(&route, table));
+    assert!(!owns_blocked_route(&route, table + 1));
+    assert!(matches_blocked_route(&route, table, address, 2));
+    assert!(!matches_blocked_route(&route, table, address, 3));
+    assert!(!matches_route(&route, 1, table, address, 2));
+    // The kernel reports IPv6 unreachable routes on loopback; any other device is foreign.
+    let mut reported = route.clone();
+    reported.attributes.push(RouteAttribute::Oif(1));
+    assert!(matches_blocked_route(&reported, table, address, 2));
+    let mut moved = route.clone();
+    moved.attributes.push(RouteAttribute::Oif(42));
+    assert!(!matches_blocked_route(&moved, table, address, 2));
+    // A tunnel route in the same table is never taken for a blocked one, or removed as one.
+    let tunnel = route_message(42, table, address, 2).unwrap();
+    assert!(!owns_blocked_route(&tunnel, table));
+    let mut foreign = route;
+    foreign.header.protocol = RouteProtocol::Static;
+    assert!(!owns_blocked_route(&foreign, table));
+}
+
 #[tokio::test]
 async fn incomplete_or_excessive_inspection_never_counts_as_an_empty_table() {
     fn item() -> NetlinkMessage<RouteNetlinkMessage> {

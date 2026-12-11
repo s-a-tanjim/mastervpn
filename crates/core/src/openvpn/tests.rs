@@ -114,7 +114,8 @@ fn full_tunnel_requires_explicit_dual_stack_selection_and_addresses() {
     offer.redirect_ipv4 = 1;
     offer.redirect_ipv6 = 1;
     offer.redirect_flags = 1 | 2 | 16 | 256 | 512;
-    assert_eq!(split(&offer).err(), Some(TunPolicyError::Routes));
+    // A narrower selection inside the redirect stays split.
+    assert_eq!(split(&offer).unwrap().destinations().len(), 2);
     let plan = compile(&offer, &["0.0.0.0/0", "::/0"]).unwrap();
     assert!(
         plan.destinations()
@@ -130,12 +131,37 @@ fn full_tunnel_requires_explicit_dual_stack_selection_and_addresses() {
 }
 
 #[test]
-fn route_coverage_cannot_expand_or_shrink_user_selection() {
+fn server_routes_bound_but_never_expand_the_user_selection() {
     let mut offer = fixture();
+    // Narrowing keeps exactly the user's destinations.
+    let narrowed = compile(&offer, &["10.8.0.0/16", "fd00::/8"]).unwrap();
     assert_eq!(
-        compile(&offer, &["10.8.0.0/16", "fd00::/8"]).err(),
+        narrowed.destinations(),
+        &[
+            "10.8.0.0/16".parse::<IpNet>().unwrap(),
+            "fd00::/8".parse().unwrap()
+        ]
+    );
+    // Inside a redirect-gateway, a selection can leave a local network out.
+    offer.redirect_ipv4 = 1;
+    offer.redirect_flags = 1 | 2 | 256;
+    let without_lan = ["0.0.0.0/1", "128.0.0.0/2", "193.0.0.0/8", "fd00::/8"];
+    assert_eq!(
+        compile(&offer, &without_lan).unwrap().destinations().len(),
+        4
+    );
+    offer.redirect_ipv4 = 0;
+    offer.redirect_flags = 0;
+    // Wider than offered or empty selections are refused.
+    assert_eq!(
+        compile(&offer, &["10.0.0.0/7", "fd00::/8"]).err(),
         Some(TunPolicyError::Routes)
     );
+    assert_eq!(
+        compile(&offer, &["10.8.0.0/16", "fd00::/7"]).err(),
+        Some(TunPolicyError::Routes)
+    );
+    assert!(compile(&offer, &[]).is_err());
     offer.routes[0].prefix = 9;
     assert_eq!(split(&offer).err(), Some(TunPolicyError::Routes));
     offer.route_count = 3;
@@ -214,6 +240,17 @@ fn ffi_bounds_flags_addresses_and_metrics_are_revalidated() {
 }
 
 #[test]
+fn local_dns_permission_is_accepted_without_relaxing_the_plan() {
+    // Ordinary servers omit block-outside-dns, so Core offers allow_local_dns = 1.
+    let mut offer = fixture();
+    let strict = split(&offer).unwrap();
+    offer.allow_local_dns = 1;
+    let permissive = split(&offer).unwrap();
+    assert_eq!(permissive.dns(), strict.dns());
+    assert_eq!(permissive.addresses(), strict.addresses());
+}
+
+#[test]
 fn bypass_flags_topology_and_missing_family_blocks_are_rejected() {
     for bits in [4, 8, 32, 64, 128, 1024, 1 << 16, 1 << 31, 1, 2] {
         let offer = TunOffer {
@@ -223,12 +260,6 @@ fn bypass_flags_topology_and_missing_family_blocks_are_rejected() {
         assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
     }
     let mut offer = fixture();
-    offer.allow_local_dns = 1;
-    assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
-    offer.allow_local_dns = 0;
-    offer.addresses[0].net30 = 1;
-    assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
-    offer = fixture();
     offer.address_count = 1;
     offer.route_count = 1;
     offer.dns_count = 1;
@@ -332,4 +363,74 @@ fn user_policy_has_independent_size_limits() {
         compile(&fixture(), &selected).err(),
         Some(PolicyError::DestinationLimit.into())
     );
+}
+
+fn net30_offer() -> TunOffer {
+    // An OpenVPN 2.x reply without topology (VPN Gate): ifconfig 10.234.187.33
+    // 10.234.187.34, redirect-gateway def1 and two pushed DNS servers.
+    let mut offer = fixture();
+    offer.address_count = 1;
+    offer.addresses[0] = Address {
+        local: raw("10.234.187.33"),
+        prefix: 30,
+        gateway: raw("10.234.187.34"),
+        net30: 1,
+    };
+    offer.route_count = 0;
+    offer.redirect_ipv4 = 1;
+    offer.redirect_flags = 1 | 2 | 16 | 256;
+    offer.dns[0] = Dns {
+        address: raw("10.234.254.254"),
+        priority: 0,
+    };
+    offer.dns[1] = Dns {
+        address: raw("8.8.8.8"),
+        priority: 1,
+    };
+    offer
+}
+
+#[test]
+fn net30_is_an_ipv4_slash_30_with_its_peer_as_gateway() {
+    let plan = compile(&net30_offer(), &["0.0.0.0/0"]).unwrap();
+    assert_eq!(
+        plan.addresses(),
+        [TunnelAddress {
+            address: "10.234.187.33/30".parse().unwrap(),
+            gateway: Some("10.234.187.34".parse().unwrap()),
+        }]
+    );
+    assert_eq!(plan.destinations(), ["0.0.0.0/0".parse::<IpNet>().unwrap()]);
+    let shapes: [fn(&mut TunOffer); 3] = [
+        |o| o.addresses[0].prefix = 29,
+        |o| o.addresses[0].gateway = Ip::default(),
+        |o| {
+            o.addresses[0].local = raw("fd00::2");
+            o.addresses[0].prefix = 30;
+            o.addresses[0].gateway = raw("fd00::1");
+        },
+    ];
+    for (index, change) in shapes.iter().enumerate() {
+        let mut offer = net30_offer();
+        change(&mut offer);
+        assert_eq!(
+            compile(&offer, &["0.0.0.0/0"]).err(),
+            Some(TunPolicyError::Malformed),
+            "shape {index}"
+        );
+    }
+    // The peer must be the other host of the same /30.
+    for gateway in [
+        "10.234.187.38",
+        "10.234.187.35",
+        "10.234.187.32",
+        "10.234.187.33",
+    ] {
+        let mut offer = net30_offer();
+        offer.addresses[0].gateway = raw(gateway);
+        assert!(compile(&offer, &["0.0.0.0/0"]).is_err(), "{gateway}");
+    }
+    let mut offer = net30_offer();
+    offer.addresses[0].local = raw("10.234.187.35");
+    assert!(compile(&offer, &["0.0.0.0/0"]).is_err(), "broadcast local");
 }

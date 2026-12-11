@@ -82,6 +82,9 @@ touch /run/systemd/resolve/stub-resolv.conf /run/systemd/resolve/resolv.conf
 [[ -f /usr/lib/systemd/resolv.conf ]] || fail 'The VM needs the systemd static stub resolver configuration.'
 # All /etc writes go to the private tmpfs upper layer; failure stops before ln.
 mkdir "$workdir/etc-upper" "$workdir/etc-work"
+# The merged /etc takes its root mode from the upper layer; umask 077 would
+# otherwise hide /etc from systemd-resolved after it drops to its own user.
+chmod 0755 "$workdir/etc-upper"
 mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" mastervpn-etc /etc
 ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
 mkdir "$workdir/systemd" "$workdir/empty"

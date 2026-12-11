@@ -525,7 +525,7 @@ async fn perform<P: Platform>(
                             return Some(event);
                         }
                         if protection == ProtectionState::Blocking
-                            && let Err(code) = platform.inspect(false, config, cancel.clone()).await {
+                            && let Err(code) = inspect_guard(platform, config, &cancel).await {
                             return Some(Event::Failed(code));
                         }
                     }
@@ -542,7 +542,7 @@ async fn perform<P: Platform>(
                     _ = &mut deadline => return Some(Event::RetryDue),
                     _ = cancel.changed() => return None,
                     _ = check.tick(), if protection == ProtectionState::Blocking => {
-                        if let Err(code) = platform.inspect(false, config, cancel.clone()).await {
+                        if let Err(code) = inspect_guard(platform, config, &cancel).await {
                             return Some(Event::Failed(code));
                         }
                     }
@@ -558,10 +558,30 @@ async fn perform<P: Platform>(
         }),
         Some(_) => Some(platform.execute(effect.unwrap(), config, cancel).await),
         None if connected => Some(platform.observe(config, cancel).await),
-        None => match platform.inspect(false, config, cancel).await {
-            Ok(_) => None,
+        None => match inspect_guard(platform, config, &cancel).await {
+            Ok(()) => None,
             Err(code) => Some(Event::Failed(code)),
         },
+    }
+}
+
+/// A command that arrives during a guard read cancels it, and an adapter may
+/// report that interrupted read as lost protection. It is inconclusive, so read
+/// once more without cancellation: a reply still cannot supersede a real loss,
+/// and a real loss is still reported, but a race no longer fails the session.
+async fn inspect_guard<P: Platform>(
+    platform: &mut P,
+    config: Option<&P::Configuration>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), FailureCode> {
+    match platform.inspect(false, config, cancel.clone()).await {
+        Ok(_) => Ok(()),
+        Err(_) if *cancel.borrow() => {
+            // Keep the sender alive so this read cannot observe cancellation.
+            let (_uncancelled, receiver) = watch::channel(false);
+            platform.inspect(false, config, receiver).await.map(|_| ())
+        }
+        Err(code) => Err(code),
     }
 }
 

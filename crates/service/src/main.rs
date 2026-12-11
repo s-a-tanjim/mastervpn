@@ -26,6 +26,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocolVersion": mastervpn_ipc::PROTOCOL_VERSION,
                 "serveMode": "readOnly",
+                "networkProtocols": network_protocols(),
                 "maintenanceProtocol": maintenance_protocol(),
             })
         ),
@@ -58,6 +59,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     source,
                     allow_bootstrap_dns: false,
                     destinations: None,
+                    allow_lan: false,
                 },
             ))?;
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -145,6 +147,35 @@ fn run() -> Result<(), Box<dyn Error>> {
                 );
             }
         }
+        ["serve-network", options @ ..]
+            if matches!(
+                options,
+                [] | ["--lab"] | ["--allow-uid", _] | ["--lab", "--allow-uid", _]
+            ) =>
+        {
+            #[cfg(target_os = "linux")]
+            {
+                use mastervpn_service::wireguard::Deployment;
+                let deployment = if options.first() == Some(&"--lab") {
+                    Deployment::Lab
+                } else {
+                    Deployment::System
+                };
+                let allowed_uid = match options {
+                    [.., "--allow-uid", uid] => Some(uid.parse()?),
+                    _ => None,
+                };
+                runtime()?.block_on(mastervpn_service::linux::serve_network(
+                    allowed_uid,
+                    deployment,
+                ))?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = options;
+                return Err("The networking controller requires Linux.".into());
+            }
+        }
         ["serve-lab", "--allow-uid", uid] => {
             #[cfg(target_os = "linux")]
             runtime()?.block_on(mastervpn_service::linux::serve_lab(uid.parse()?))?;
@@ -155,7 +186,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         ["--help"] | ["-h"] => println!(
-            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service connect --profile-id <uuid> --revision <number> < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
+            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service connect --profile-id <uuid> --revision <number> < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
         ),
         _ => {
             return Err(
@@ -170,6 +201,17 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
+}
+
+fn network_protocols() -> Vec<&'static str> {
+    let mut protocols = Vec::new();
+    if cfg!(target_os = "linux") {
+        protocols.push("WireGuard");
+    }
+    if cfg!(all(target_os = "linux", feature = "openvpn-native")) {
+        protocols.push("OpenVPN");
+    }
+    protocols
 }
 
 fn maintenance_protocol() -> u32 {

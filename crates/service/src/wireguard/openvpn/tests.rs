@@ -230,7 +230,9 @@ fn configuration() -> Configuration {
             .into(),
         remote: 0,
         allow_bootstrap_dns: false,
+        allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan: false,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -726,4 +728,59 @@ async fn failed_setup_and_cleanup_preserve_recovery_evidence() {
         assert!(host.journal.record().is_some());
         assert_eq!(host.backend.guard_state, Some(None));
     }
+}
+
+#[test]
+fn ipv4_only_openvpn_guards_carry_the_ipv6_block() {
+    let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
+    let profile = OpenVpnProfile::parse(source.to_string().into()).unwrap();
+    let target = profile.remotes()[0].numeric_target().unwrap();
+    let all_but_lan = RoutePlan::from_destinations(&[
+        "0.0.0.0/1".parse().unwrap(),
+        "128.0.0.0/2".parse().unwrap(),
+        "193.0.0.0/8".parse().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(all_but_lan.blocked().len(), 9);
+    let guarded =
+        serde_json::to_value(GuardPolicy::openvpn(&all_but_lan, &target).unwrap()).unwrap();
+    assert_eq!(guarded["blocked"].as_array().unwrap().len(), 9);
+    let dual =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    let guarded = serde_json::to_value(GuardPolicy::openvpn(&dual, &target).unwrap()).unwrap();
+    assert!(guarded.get("blocked").is_none());
+}
+
+#[test]
+fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
+    let input = |allow_lan| mastervpn_ipc::OpenVpnInput {
+        source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+            .to_owned()
+            .into(),
+        remote: 0,
+        allow_bootstrap_dns: false,
+        allow_legacy_crypto: false,
+        destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan,
+        username: "synthetic-user".to_owned().into(),
+        password: "synthetic-password".to_owned().into(),
+        response: Default::default(),
+    };
+    let lan: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
+    let carried = |configuration: &Configuration, address: &str| {
+        let address: std::net::IpAddr = address.parse().unwrap();
+        configuration
+            .routes
+            .destinations()
+            .iter()
+            .any(|prefix| prefix.contains(&address))
+    };
+    let refused = Configuration::parse_excluding(input(false), &[lan]).unwrap();
+    assert!(carried(&refused, "192.168.1.20"));
+    let allowed = Configuration::parse_excluding(input(true), &[lan]).unwrap();
+    assert!(!carried(&allowed, "192.168.1.20"));
+    assert!(carried(&allowed, "192.168.2.20"));
+    assert!(carried(&allowed, "8.8.8.8"));
+    assert!(carried(&allowed, "2001:db8::1"));
 }

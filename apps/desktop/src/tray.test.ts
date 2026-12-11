@@ -30,6 +30,7 @@ const profile: ProfileRecord = {
     routes: [],
     peerCount: 1,
     routing: "full",
+    legacyCrypto: false,
     warnings: [],
   },
 };

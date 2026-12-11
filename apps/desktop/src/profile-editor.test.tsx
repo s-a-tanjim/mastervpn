@@ -18,6 +18,7 @@ const initial: ProfileSettings = {
       routes: ["10.8.0.0/16"],
       routing: "split",
       peerCount: 1,
+      legacyCrypto: false,
       warnings: [],
     },
   },

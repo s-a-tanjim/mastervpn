@@ -2,7 +2,8 @@
 //! isolated labs until native qualification and production IPC integration.
 mod backend;
 mod bootstrap;
-mod dns;
+mod deployment;
+pub(crate) mod dns;
 mod firewall;
 mod journal;
 mod lab;
@@ -11,6 +12,7 @@ mod process;
 mod routing;
 mod session;
 mod stats;
+pub use deployment::Deployment;
 pub(crate) use dns::changes::Monitor as ResolverMonitor;
 pub(crate) use lab::require_isolation;
 pub use lab::{recover_lab, run_lab};
@@ -42,6 +44,8 @@ pub enum EngineError {
     OpenVpnAuthenticationPending,
     #[error("The OpenVPN engine reported a connection failure.")]
     OpenVpnFailure(mastervpn_core::connection::model::FailureCode),
+    #[error("The OpenVPN engine closed its established tunnel; the connection ended.")]
+    OpenVpnTunnelClosed,
     #[error("The WireGuard helper is missing or fails ownership/permissions checks.")]
     HelperUnavailable,
     #[error("The Linux networking operation failed. Check kernel support and CAP_NET_ADMIN.")]

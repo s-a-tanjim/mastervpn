@@ -1,8 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, FileSearch, LoaderCircle } from "lucide-react";
+import { Download, FileSearch } from "lucide-react";
 import type { DiagnosticPreview } from "./bindings/models";
 import { backend, errorMessage, isDesktop } from "./bridge";
-import { Modal } from "./Modal";
+import { Modal, ModalDescription, ModalFooter } from "./Modal";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Spinner } from "@/components/ui/spinner";
+import { FormError } from "@/components/app/form-field";
 
 export function SupportExport() {
   const [preview, setPreview] = useState<DiagnosticPreview | null>(null);
@@ -73,87 +83,72 @@ export function SupportExport() {
   }
 
   return (
-    <section
-      className="details-panel support-export"
-      aria-label="Support report"
-    >
-      <div>
-        <h3>Share a support report</h3>
-        <p>
-          Preview app versions, capability checks, connection state, and recent
-          transitions. Profiles, addresses, names, credentials, and traffic
-          counters are excluded.
-        </p>
-        {!isDesktop() && <p>Open the desktop app to prepare a report.</p>}
-      </div>
-      <button
-        className="button secondary small"
-        disabled={!isDesktop() || busy}
-        onClick={() => void prepare()}
-      >
-        {busy ? (
-          <LoaderCircle size={16} className="spin" />
-        ) : (
-          <FileSearch size={16} />
-        )}{" "}
-        Preview support report
-      </button>
-      {saved && (
-        <p className="support-message" role="status">
-          Saved {saved} in Downloads. Nothing was uploaded.
-        </p>
-      )}
-      {error && !preview && (
-        <p className="form-error support-message" role="alert">
-          {error}
-        </p>
-      )}
+    <Card className="gap-4" role="region" aria-label="Support report">
+      <CardHeader>
+        <CardTitle>
+          <h3>Share a support report</h3>
+        </CardTitle>
+        <CardDescription className="grid gap-1">
+          <p>
+            Preview app versions, capability checks, connection state, and
+            recent transitions. Profiles, addresses, names, credentials, and
+            traffic counters are excluded.
+          </p>
+          {!isDesktop() && <p>Open the desktop app to prepare a report.</p>}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="grid justify-items-start gap-3">
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={!isDesktop() || busy}
+          onClick={() => void prepare()}
+        >
+          {busy ? <Spinner /> : <FileSearch />}
+          Preview support report
+        </Button>
+        {saved && (
+          <p className="text-xs text-success-foreground" role="status">
+            Saved {saved} in Downloads. Nothing was uploaded.
+          </p>
+        )}
+        {error && !preview && <FormError>{error}</FormError>}
+      </CardContent>
       {preview && (
-        <Modal title="Preview support report" onClose={close} busy={busy}>
-          <p className="modal-description">
+        <Modal
+          title="Preview support report"
+          onClose={close}
+          busy={busy}
+          className="max-w-2xl"
+        >
+          <ModalDescription>
             This is the exact JSON that will be saved. It reflects the
             controller when this preview was created and may now be out of date.
             Review it before sharing.
-          </p>
+          </ModalDescription>
           <pre
-            className="support-preview"
+            className="network-value max-h-80 overflow-auto rounded-lg border bg-well p-4 text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
             tabIndex={0}
             aria-label="Support report JSON"
           >
             {preview.content}
           </pre>
-          <p className="modal-description">
+          <ModalDescription>
             Export creates a new file in your Downloads folder. It does not
             upload the report. This preview expires after 10 minutes.
-          </p>
-          {error && (
-            <p className="form-error" role="alert">
-              {error}
-            </p>
-          )}
-          <div className="modal-actions">
-            <button
-              className="button secondary"
-              onClick={close}
-              disabled={busy}
-            >
+          </ModalDescription>
+          {error && <FormError>{error}</FormError>}
+          <ModalFooter>
+            <Button variant="outline" onClick={close} disabled={busy}>
               Cancel
-            </button>
-            <button
-              className="button primary"
-              onClick={() => void save()}
-              disabled={busy}
-            >
-              {busy ? (
-                <LoaderCircle size={16} className="spin" />
-              ) : (
-                <Download size={16} />
-              )}{" "}
+            </Button>
+            <Button onClick={() => void save()} disabled={busy}>
+              {busy ? <Spinner /> : <Download />}
               Export to Downloads
-            </button>
-          </div>
+            </Button>
+          </ModalFooter>
         </Modal>
       )}
-    </section>
+    </Card>
   );
 }

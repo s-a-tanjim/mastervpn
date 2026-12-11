@@ -1,8 +1,19 @@
 # Included in each generated maintainer script; no package files are sourced by root.
 present() { [ -e "$1" ] || [ -L "$1" ]; }
 
-require_stopped() {
-    # The argument is an internal test seam. Installed scripts always pass /run.
+idle_journal() {
+    # Verified cleanup keeps a system journal directory with only its lock file.
+    # A record (device.json) or an uncommitted replacement means owned networking.
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        present "$entry" || continue
+        [ "${entry##*/}" = device.lock ] && [ -f "$entry" ] && [ ! -L "$entry" ] || return 1
+    done
+}
+
+require_idle() {
+    # No session owns networking. The argument is an internal test seam;
+    # installed scripts always pass /run.
     for name in mastervpn-wireguard-lab mastervpn-openvpn-transport-lab; do
         if present "$1/$name"; then
             printf '%s\n' 'MasterVPN runtime state remains. Disconnect, finish owned recovery, and stop the controller before changing this package.' >&2
@@ -17,13 +28,33 @@ require_stopped() {
         for entry in "$1/mastervpn"/* "$1/mastervpn"/.[!.]* "$1/mastervpn"/..?*; do
             present "$entry" || continue
             case "${entry##*/}" in
-                startup.lock|package-maintenance) ;;
+                startup.lock|control.lock|control.sock|package-maintenance) ;;
+                wireguard|openvpn)
+                    idle_journal "$entry" || {
+                        printf '%s\n' 'A MasterVPN connection still owns networking. Disconnect it in MasterVPN, then retry.' >&2
+                        return 1
+                    } ;;
                 *) printf '%s\n' 'MasterVPN runtime state remains. Stop the controller and finish recovery first.' >&2; return 1 ;;
             esac
         done
     fi
+}
+
+service_state() {
+    timeout 10 systemctl show --property=ActiveState --value mastervpn.service
+}
+
+require_stopped() {
+    require_idle "$1" || return
+    if present "$1/mastervpn/control.sock"; then
+        # A live socket means a running controller; a stale one is replaced on start.
+        if [ ! -d "$1/systemd/system" ]; then
+            printf '%s\n' 'Stop the MasterVPN controller before changing this package.' >&2
+            return 1
+        fi
+    fi
     if [ -d "$1/systemd/system" ]; then
-        state=$(timeout 10 systemctl show --property=ActiveState --value mastervpn.service) || {
+        state=$(service_state) || {
             printf '%s\n' 'Cannot establish that the MasterVPN service is stopped.' >&2
             return 1
         }
@@ -31,6 +62,28 @@ require_stopped() {
             inactive|failed) ;;
             *) printf '%s\n' 'Stop mastervpn.service before changing this package.' >&2; return 1 ;;
         esac
+    fi
+}
+
+stop_idle_service() {
+    # Refuse before stopping: a controller stopped while connected keeps
+    # blocking the Internet until a user disconnects through a running one.
+    require_idle "$1" || return
+    [ -d "$1/systemd/system" ] || return 0
+    timeout 60 systemctl stop mastervpn.service || return
+    # A connection may have started between the check and the stop.
+    if ! require_idle "$1"; then
+        timeout 30 systemctl start mastervpn.service || :
+        return 1
+    fi
+}
+
+start_service() {
+    if [ -d /run/systemd/system ] && [ "$(timeout 10 systemctl is-enabled mastervpn.service 2>/dev/null || :)" = enabled ]; then
+        timeout 60 systemctl start mastervpn.service || {
+            printf '%s\n' 'mastervpn.service did not start. See: journalctl -u mastervpn.service' >&2
+            return 0
+        }
     fi
 }
 

@@ -22,6 +22,7 @@ PROTECTED = ('203.0.113.9', '2001:db8:200::9')
 UNDERLAY = ('192.0.2.2', '2001:db8:0::2')
 DNS = ('10.200.0.1', 'fdc0:200::1')
 SPLIT = ['10.200.0.0/24', 'fdc0:200::/64', '203.0.113.9/32', '2001:db8:200::9/128']
+UNSELECTED = '198.18.0.0'
 PROTOCOLS = [('udp4', 'udp4', UNDERLAY[0]), ('tcp4-client', 'tcp4-server', UNDERLAY[0]),
              ('udp6', 'udp6', UNDERLAY[1]), ('tcp6-client', 'tcp6-server', UNDERLAY[1])]
 ROOT = Path(__file__).resolve().parents[2]
@@ -99,12 +100,14 @@ def server_config(directory, protocol, full, negative=None, authentication=None)
     if full:
         options.append('push "redirect-gateway def1 ipv6"')
     else:
+        # The server also offers an unselected route; only the selection is used.
         options += ['push "route 10.200.0.0 255.255.255.0"', 'push "route-ipv6 fdc0:200::/64"',
-                    'push "route 203.0.113.9 255.255.255.255"', 'push "route-ipv6 2001:db8:200::9/128"']
+                    'push "route-ipv6 2001:db8:200::9/128"', f'push "route {UNSELECTED} 255.255.0.0"']
+        # Without a route covering a selected destination the offer is refused.
+        if negative != 'routes':
+            options.append('push "route 203.0.113.9 255.255.255.255"')
     if negative == 'directive':
         options.append('push "route-delay 1"')
-    if negative == 'routes':
-        options.append('push "route 198.18.0.0 255.255.0.0"')
     if authentication:
         require(authentication in auth_fixture.MODES, 'Invalid authentication fixture.')
         command = ' '.join(quoted(part) for part in (
@@ -132,7 +135,9 @@ def events(path, lifecycle=False):
                     ('disconnected', 'preparing', 'authenticating', 'awaitingAuthentication', 'connected', 'reconnecting', 'disconnecting', 'failed'), 'Invalid session phase.')
             require(snapshot.get('protection') in ('off', 'enforcing', 'blocking', 'degraded'), 'Invalid session protection.')
             if snapshot['phase'] == 'connected':
-                require(snapshot['protection'] == 'enforcing' and snapshot.get('cleanupRequired') is False,
+                # ConnectionManager keeps cleanupRequired true from Prepare until the adapter
+                # confirms reconciliation: a connected session owns its device and guard.
+                require(snapshot['protection'] == 'enforcing' and snapshot.get('cleanupRequired') is True,
                         'Connected was published without verified protection.')
             if snapshot['phase'] == 'awaitingAuthentication':
                 require(snapshot['protection'] == 'blocking' and snapshot.get('cleanupRequired') is False,
@@ -205,14 +210,14 @@ def ping(address, blocked=False, interface=None):
     require(result.returncode == (1 if blocked else 0), 'Unexpected protected-traffic reachability.')
 
 
-def query(server, *, blocked=False, tcp=False, port=53, record='A'):
+def query(server, *, blocked=False, tcp=False, port=53, record='A', check=True):
     args = CLIENT + ['python3', str(ROOT / 'scripts/linux/dns-fixture.py'), 'query', server,
                      '--port', str(port), '--record', record]
     if blocked:
         args.append('--blocked')
     if tcp:
         args.append('--tcp')
-    run(*args, timeout=5)
+    run(*args, timeout=5, check=check)
 
 
 def observe_plaintext():
@@ -220,11 +225,14 @@ def observe_plaintext():
     run(*CLIENT, 'nft', '-f', '-', input='''table inet mastervpn_observer {
  counter plaintext {}
  counter dns {}
+ counter underlay {}
  chain egress {
   type filter hook postrouting priority 400; policy accept;
   oifname "lan0" ip daddr { 10.200.0.0/24, 203.0.113.9 } counter name plaintext
   oifname "lan0" ip6 daddr { fdc0:200::/64, 2001:db8:200::9 } counter name plaintext
   oifname "lan0" meta l4proto { tcp, udp } th dport { 53, 853, 5353, 5355 } counter name dns
+  oifname "lan0" ip daddr 192.0.2.2 icmp type echo-request counter name underlay
+  oifname "lan0" ip6 daddr 2001:db8::2 icmpv6 type echo-request counter name underlay
  }
 }''')
 
@@ -240,12 +248,17 @@ def no_plaintext(dns_before=0):
     require(counter('plaintext') == 0 and counter('dns') == dns_before, 'Plaintext traffic escaped onto the underlay.')
 
 
-def check_dns_blocked(counts_path):
-    before = dns_counts(counts_path)['probe']
+def check_dns_blocked(counts_path, full=False):
+    record = json.loads(JOURNAL.read_text()) if JOURNAL.exists() else {}
+    # Under full routing an established TUN carries the underlay address, where the
+    # server may answer; the lan0 observer is then the evidence of an escape.
+    tunnelled = full and bool(record.get('interfaceIndex'))
+    before, observed = dns_counts(counts_path)['probe'], counter('dns')
     for address in UNDERLAY:
         for tcp in (False, True):
-            query(address, blocked=True, tcp=tcp)
-    require(dns_counts(counts_path)['probe'] == before, 'A blocked bootstrap-path DNS probe reached the server.')
+            query(address, blocked=True, tcp=tcp, check=not tunnelled)
+    require(counter('dns') == observed, 'Off-tunnel DNS escaped onto the underlay.')
+    require(tunnelled or dns_counts(counts_path)['probe'] == before, 'A blocked bootstrap-path DNS probe reached the server.')
 
 
 def recovered(service, initial, table=None, index=None):
@@ -284,11 +297,25 @@ def verify_live_tunnel(client, initial, full, dns_before=0):
         require(route[0]['dev'] == interface, 'A selected destination bypasses the TUN.')
     for family, route_before in zip(('-4', '-6'), (initial[0], initial[2])):
         require(capture(*CLIENT, 'ip', '-j', family, 'route', 'show', 'table', 'main') == route_before, 'Setup changed the main table.')
+    if not full:
+        installed = capture(*CLIENT, 'ip', '-j', '-4', 'route', 'show', 'table', 'all')
+        require(all(route.get('dst') != f'{UNSELECTED}/16' for route in installed),
+                'A server route outside the selection was installed.')
+    underlay_before = counter('underlay')
     for host in UNDERLAY:
-        ping(host, blocked=full)
+        if full:
+            # Full routing carries the server's underlay address through the TUN, where
+            # the server answers for it; only the marked transport may use lan0.
+            ping(host, interface=interface)
+            route = capture(*CLIENT, 'ip', '-j', '-6' if ':' in host else '-4', 'route', 'get', host)
+            require(route[0]['dev'] == interface, 'Full routing sent underlay traffic around the TUN.')
+        else:
+            ping(host)
         for port in (53, 853, 5353, 5355):
             for tcp in (False, True):
-                query(host, blocked=True, tcp=tcp, port=port)
+                # Through the TUN the server may answer; no_plaintext() checks lan0 below.
+                query(host, blocked=True, tcp=tcp, port=port, check=not full)
+    require(not full or counter('underlay') == underlay_before, 'Full routing sent underlay traffic onto lan0.')
     query('127.0.0.53', record='A')
     query('127.0.0.53', record='AAAA')
     run(*CLIENT, 'python3', '-c', "import socket; a={v[4][0] for v in socket.getaddrinfo('probe.mastervpn.test',None)}; assert {'10.200.0.2','fdc0:200::2'} <= a")
@@ -315,7 +342,7 @@ def case(binary, service, directory, protocol, full, outcome='graceful', negativ
         for name in ('plaintext', 'dns'):
             run(*CLIENT, 'nft', 'reset', 'counter', 'inet', 'mastervpn_observer', name)
         if outcome == 'cancel':
-            run(*SERVER, 'nft', '-f', '-', input='table inet cancel_wait { chain input { type filter hook input priority 0; policy accept; udp dport 1194 drop; } }')
+            run(*SERVER, 'nft', '-f', '-', input='table inet cancel_wait {\n chain input { type filter hook input priority 0; policy accept; udp dport 1194 drop; }\n}\n')
         log = directory / f'{label}-client.log'
         client = start(CLIENT + [binary, '--session' if lifecycle else '--hold-tunnel', '--owner', '1000', '--profile-id', str(uuid.uuid4()), '--revision', '1'],
                        log, profile(directory, protocol, full, negative))
@@ -368,7 +395,8 @@ def ipc_status():
     require(status['tunnelAvailable'] and status['supportedProtocols'] == ['OpenVPN'], 'Unexpected controller capabilities.')
     value = status['connection']
     if value['phase'] == 'connected':
-        require(value['protection'] == 'enforcing' and not value['cleanupRequired'], 'Connected without verified protection.')
+        # A connected session owns its device and guard until reconciliation.
+        require(value['protection'] == 'enforcing' and value['cleanupRequired'] is True, 'Connected without verified protection.')
     return value
 
 
@@ -564,7 +592,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
             # across authentication/retry; it is not an installation-timing probe.
             dns_before = counter('dns')
             check_pinned_remote(json.loads(JOURNAL.read_text()), protocol)
-            check_dns_blocked(counts_path)
+            check_dns_blocked(counts_path, full)
         answer = None
         if authentication and authentication != 'static':
             answer = authentication_exchange(client, directory, initial, session_id, authentication, outcome, dns_before)
@@ -584,11 +612,11 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
             before = json.loads(JOURNAL.read_text())
             # Silence the owned server port while stopped, avoiding ICMP refusal
             # consuming all retries before the retained-guard probes can finish.
-            run(*SERVER, 'nft', '-f', '-', input='table inet retry_wait { chain input { type filter hook input priority 0; policy accept; udp dport 1194 drop; } }')
+            run(*SERVER, 'nft', '-f', '-', input='table inet retry_wait {\n chain input { type filter hook input priority 0; policy accept; udp dport 1194 drop; }\n}\n')
             stop(server)
             wait_for(client, lambda: ipc_status()['phase'] == 'authenticating' and ipc_status()['retryCount'] >= 1, seconds=60)
             verify_blocked_bootstrap(initial, dns_before)
-            check_dns_blocked(counts_path)
+            check_dns_blocked(counts_path, full)
             server = start(SERVER + ['openvpn', '--config', str(config)], directory / f'{label}-retry-server.log')
             wait_for(server, lambda: any(link['ifname'] == 'tun0' for link in capture(*SERVER, 'ip', '-j', 'link', 'show')))
             run(*SERVER, 'nft', 'delete', 'table', 'inet', 'retry_wait')
@@ -597,7 +625,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
             table, index = verify_live_tunnel(client, initial, full, dns_before)
             check_retry_policy(before, json.loads(JOURNAL.read_text()))
         if hostname:
-            check_dns_blocked(counts_path)
+            check_dns_blocked(counts_path, full)
             no_plaintext(dns_before)
             require(dns_counts(counts_path)['endpoint'] == resolved, 'A protected session repeated endpoint DNS lookup.')
         if answer:
@@ -610,7 +638,14 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
             require(state['initial'] == 1 and state['calls'] == 1 + replies and state['replies'] == replies
                     and state['accepted'] == (outcome == 'graceful') and state['rejected'] == (outcome == 'reject'),
                     'Server observed missing, rejected or replayed authentication exchanges.')
-        require(ipc_request(1000, {'type': 'disconnect', 'sessionId': str(uuid.uuid4())}).get('response') == {'Err': 'staleSession'}, 'Stale disconnect was accepted.')
+        active = ipc_status()['session'] is not None
+        stale = ipc_request(1000, {'type': 'disconnect', 'sessionId': str(uuid.uuid4())}).get('response')
+        if active:
+            require(stale == {'Err': 'staleSession'}, 'Stale disconnect was accepted.')
+        else:
+            # Disconnect is idempotent without a session: an unknown ID changes nothing.
+            require('Ok' in stale and stale['Ok']['connection']['phase'] == 'disconnected'
+                    and ipc_status()['session'] is None, 'Idle disconnect changed controller state.')
         if crash:
             stop(client, signal.SIGKILL)
             require(JOURNAL.exists(), 'Crash discarded recovery ownership.')
@@ -645,7 +680,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
                 dns_before = counter('dns')
                 check_pinned_remote(json.loads(JOURNAL.read_text()), protocol)
                 table, index = verify_live_tunnel(client, initial, full, dns_before)
-                check_dns_blocked(counts_path)
+                check_dns_blocked(counts_path, full)
                 no_plaintext(dns_before)
                 require(dns_counts(counts_path)['endpoint'] == fresh_resolved, 'A fresh protected session repeated endpoint DNS lookup.')
                 ipc_accept({'type': 'disconnect', 'sessionId': fresh})

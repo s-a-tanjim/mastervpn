@@ -165,7 +165,10 @@ public:
         draft.generation = generation;
         draft.state = MVP_TUN_BUILDING;
         draft.route_metric = -1;
-        fields = 0;
+        // Core calls set_mtu only for a configured or pushed tun-mtu; otherwise
+        // the device keeps the kernel default, which is Core's TUN_MTU_DEFAULT.
+        draft.mtu = 1500;
+        fields = Mtu;
         return true;
     }
     bool tun_builder_set_layer(int layer) override {

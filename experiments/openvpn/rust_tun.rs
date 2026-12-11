@@ -123,9 +123,13 @@ pub(super) fn check() {
         assert_eq!(plan.destinations(), &selected);
         assert_eq!(plan.addresses()[0].address.to_string(), "10.8.0.2/24");
         assert_eq!(plan.dns().servers().len(), 2);
+        // The offer bounds the selection; a narrower one keeps exactly its own routes.
+        let narrower = ["10.0.0.0/8".parse().unwrap(), "::/0".parse().unwrap()];
         assert_eq!(
-            TunPlan::compile(&offer, &["10.0.0.0/8".parse().unwrap()], endpoint).err(),
-            Some(TunPolicyError::Routes)
+            TunPlan::compile(&offer, &narrower, endpoint)
+                .unwrap()
+                .destinations(),
+            &narrower
         );
         drop(session); // Must wake the pending builder and join before freeing its buffers.
         assert_eq!(

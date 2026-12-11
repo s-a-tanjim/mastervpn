@@ -107,8 +107,12 @@ pub struct ConnectionHistory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRouting {
+    /// The routing the user chose; with `local_networks_excluded`, minus the
+    /// networks this computer was attached to when it connected.
     pub mode: crate::model::RoutingMode,
     pub destination_count: u32,
+    #[serde(default)]
+    pub local_networks_excluded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

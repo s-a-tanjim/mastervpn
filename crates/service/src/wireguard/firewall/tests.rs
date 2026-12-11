@@ -1,9 +1,11 @@
 use super::*;
+use mastervpn_core::policy::RoutePlan;
 use std::cell::{Cell, RefCell};
 
 fn policy() -> GuardPolicy {
     GuardPolicy {
         destinations: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+        blocked: Vec::new(),
         endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
         dns: None,
         transport: None,
@@ -469,4 +471,58 @@ fn global_dns_blocks_bypassed_dns_transports_in_split_mode() {
             tcp_port: 443
         }
     ));
+}
+
+#[test]
+fn ipv4_only_plans_block_ipv6_except_the_link_the_tunnel_and_the_transport() {
+    let plan =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "fd00::/8".parse().unwrap()])
+            .unwrap();
+    let guard = GuardPolicy::compile(&plan, &["[2001:db8::2]:51820".parse().unwrap()]).unwrap();
+    let id = Uuid::new_v4();
+    let mark = routing::table_id(id).get();
+    let packet = |destination: &str, interface, mark, udp_port| Packet {
+        destination: destination.parse().unwrap(),
+        interface,
+        mark,
+        udp_port,
+        tcp_port: 0,
+    };
+    for (destination, interface, mark, port, expected) in [
+        // Public IPv6, NAT64 and ULA outside the selection never leave directly.
+        ("2a00:1450::1", 2, 0, 443, false),
+        ("64:ff9b::808:808", 2, 0, 443, false),
+        ("fc00::1", 2, 0, 443, false),
+        // A selected IPv6 destination goes through the tunnel only.
+        ("fd00::5", 42, 0, 443, true),
+        ("fd00::5", 2, 0, 443, false),
+        // The link keeps working: link-local and multicast (DHCPv6) stay open.
+        ("fe80::1", 2, 0, 443, true),
+        ("ff02::1:2", 2, 0, 547, true),
+        // The marked transport to an IPv6 server is still allowed.
+        ("2001:db8::2", 2, mark, 51820, true),
+        ("2001:db8::2", 2, 0, 51820, false),
+    ] {
+        assert_eq!(
+            allowed(
+                &guard,
+                id,
+                Some(42),
+                packet(destination, interface, mark, port)
+            ),
+            expected,
+            "{destination} via {interface}"
+        );
+    }
+    // Journals keep the blocked set; records written before it read as empty.
+    let saved: GuardPolicy = serde_json::from_str(&serde_json::to_string(&guard).unwrap()).unwrap();
+    assert_eq!(saved, guard);
+    let legacy: GuardPolicy =
+        serde_json::from_str(&serde_json::to_string(&policy()).unwrap()).unwrap();
+    assert!(legacy.blocked.is_empty());
+    assert!(
+        !serde_json::to_string(&policy())
+            .unwrap()
+            .contains("blocked")
+    );
 }

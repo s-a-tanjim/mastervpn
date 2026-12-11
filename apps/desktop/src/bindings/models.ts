@@ -16,6 +16,11 @@ export type ProfileSummary = {
   peerCount: number;
   routing: RoutingMode;
   warnings: Array<string>;
+  /**
+   * OpenVPN only: the user opted in to non-AEAD data-channel algorithms
+   * (AES-CBC with HMAC) that this profile requires. Absent in older records.
+   */
+  legacyCrypto: boolean;
 };
 
 export type ProfileRecord = {
@@ -79,6 +84,10 @@ export type WireGuardConnectInput = {
   expectedRevision: number;
   allowBootstrapDns: boolean;
   destinations: Array<string> | null;
+  /**
+   * Leave the networks this computer is attached to off the tunnel.
+   */
+  allowLan: boolean;
 };
 
 export type OpenVpnConnectionOptions = {
@@ -110,6 +119,10 @@ export type OpenVpnConnectInput = {
   remote: number;
   allowBootstrapDns: boolean;
   destinations: Array<string>;
+  /**
+   * Leave the networks this computer is attached to off the tunnel.
+   */
+  allowLan: boolean;
   username: string;
   password: string;
   response: string;
@@ -122,7 +135,8 @@ export type MaterialKind =
 
 export type ImportStep =
   | { kind: "ready"; preview: ImportPreview }
-  | { kind: "needsMaterial"; token: string; required: Array<MaterialKind> };
+  | { kind: "needsMaterial"; token: string; required: Array<MaterialKind> }
+  | { kind: "needsLegacyCrypto"; algorithms: Array<string> };
 
 export type ImportMaterial = { kind: MaterialKind; content: string };
 
@@ -204,7 +218,15 @@ export type ConnectionHistory = {
   events: Array<ConnectionTransition>;
 };
 
-export type SessionRouting = { mode: RoutingMode; destinationCount: number };
+export type SessionRouting = {
+  /**
+   * The routing the user chose; with `local_networks_excluded`, minus the
+   * networks this computer was attached to when it connected.
+   */
+  mode: RoutingMode;
+  destinationCount: number;
+  localNetworksExcluded: boolean;
+};
 
 export type ConnectionSnapshot = {
   session: SessionIdentity | null;

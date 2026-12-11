@@ -148,6 +148,7 @@ async function networkFixture(
                     expectedRevision: number;
                     remote: number;
                     allowBootstrapDns: boolean;
+                    allowLan: boolean;
                     destinations: string[];
                     username: string;
                     password: string;
@@ -155,7 +156,8 @@ async function networkFixture(
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,destinations,expectedRevision,password,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,destinations,expectedRevision,password,remote,response,username" ||
+                    typeof input.allowLan !== "boolean" ||
                     input.expectedRevision !== 1 ||
                     ![0, 1, 2].includes(input.remote) ||
                     typeof input.allowBootstrapDns !== "boolean" ||
@@ -173,6 +175,7 @@ async function networkFixture(
                   const input = args.input as {
                     expectedRevision: number;
                     allowBootstrapDns: boolean;
+                    allowLan: boolean;
                     destinations: string[] | null;
                   };
                   if (
@@ -180,8 +183,9 @@ async function networkFixture(
                     args.id !== id ||
                     input?.expectedRevision !== records[0]?.revision ||
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,destinations,expectedRevision" ||
+                      "allowBootstrapDns,allowLan,destinations,expectedRevision" ||
                     typeof input.allowBootstrapDns !== "boolean" ||
+                    typeof input.allowLan !== "boolean" ||
                     (input.destinations !== null &&
                       !Array.isArray(input.destinations)) ||
                     (hostname && !input.allowBootstrapDns)
@@ -207,6 +211,7 @@ async function networkFixture(
                       (args.input as { destinations: string[] | null })
                         .destinations ?? records[0].summary.routes
                     ).length,
+                    localNetworksExcluded: false,
                   },
                   history: { events: [], truncated: false },
                   sequence: "1",
@@ -261,7 +266,11 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect Office" });
   await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("profile");
-  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+  // Only the local network choice: this profile needs no DNS lookup approval.
+  await expect(dialog.getByRole("checkbox")).toHaveCount(1);
+  await expect(
+    dialog.getByLabel("Allow access to my local network"),
+  ).not.toBeChecked();
   await dialog.getByLabel("Traffic to protect").selectOption("selected");
   await dialog
     .getByLabel("Protected destinations")
@@ -301,6 +310,7 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
       input: {
         expectedRevision: 1,
         allowBootstrapDns: false,
+        allowLan: false,
         destinations: ["10.8.0.0/24", "fd00::/64"],
       },
     },
@@ -349,6 +359,7 @@ test("hostname lookup requires fresh approval before a WireGuard connect request
         input: {
           expectedRevision: 1,
           allowBootstrapDns: true,
+          allowLan: false,
           destinations: null,
         },
       },
@@ -447,6 +458,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
         input: {
           expectedRevision: 1,
           allowBootstrapDns: false,
+          allowLan: false,
           destinations: null,
         },
       },
@@ -622,6 +634,7 @@ test("OpenVPN hostname approval resets on server changes and reopening", async (
   expect(calls[0].args.input).toMatchObject({
     remote: 2,
     allowBootstrapDns: true,
+    allowLan: false,
   });
 });
 
@@ -686,6 +699,7 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         expectedRevision: 1,
         remote: 1,
         allowBootstrapDns: false,
+        allowLan: false,
         destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
         username: "synthetic-user",
         password: "synthetic-password",
@@ -752,6 +766,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
         input: {
           expectedRevision: 1,
           allowBootstrapDns: false,
+          allowLan: false,
           destinations: null,
         },
       },
@@ -783,4 +798,29 @@ test("restores a controller-owned session without importing its missing profile"
   await expect(
     page.getByText("Traffic protection is off", { exact: true }),
   ).toBeVisible();
+});
+
+test("local network access is sent with the connection and remembered for the profile", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  const connect = page.getByRole("button", { name: "Connect", exact: true });
+  await connect.click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  const lan = dialog.getByLabel("Allow access to my local network");
+  await expect(lan).not.toBeChecked();
+  await expect(dialog).toContainText("Printers, file shares");
+  await lan.check();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const calls = await page.evaluate(() =>
+    Reflect.get(window, "__CONNECTION_CALLS__"),
+  );
+  expect(calls.at(-1).args.input.allowLan).toBe(true);
+  // The dialog reads the stored choice when it opens again.
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(connect).toBeEnabled();
+  await connect.click();
+  await expect(lan).toBeChecked();
 });

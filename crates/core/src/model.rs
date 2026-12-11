@@ -13,6 +13,10 @@ pub struct ProfileSummary {
     pub peer_count: u32,
     pub routing: RoutingMode,
     pub warnings: Vec<String>,
+    /// OpenVPN only: the user opted in to non-AEAD data-channel algorithms
+    /// (AES-CBC with HMAC) that this profile requires. Absent in older records.
+    #[serde(default)]
+    pub legacy_crypto: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -142,6 +146,9 @@ pub struct WireGuardConnectInput {
     pub expected_revision: u32,
     pub allow_bootstrap_dns: bool,
     pub destinations: Option<Vec<String>>,
+    /// Leave the networks this computer is attached to off the tunnel.
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 /// Profile-provided text. Display as untrusted plain text; never log or persist.
@@ -194,6 +201,9 @@ pub struct OpenVpnConnectInput {
     #[serde(default)]
     pub allow_bootstrap_dns: bool,
     pub destinations: Vec<String>,
+    /// Leave the networks this computer is attached to off the tunnel.
+    #[serde(default)]
+    pub allow_lan: bool,
     #[serde(default)]
     #[ts(type = "string")]
     pub username: zeroize::Zeroizing<String>,
@@ -231,6 +241,11 @@ pub enum ImportStep {
     NeedsMaterial {
         token: String,
         required: Vec<MaterialKind>,
+    },
+    /// The profile imports only with legacy data-channel algorithms. Nothing
+    /// is kept; preview again with explicit consent to continue.
+    NeedsLegacyCrypto {
+        algorithms: Vec<String>,
     },
 }
 

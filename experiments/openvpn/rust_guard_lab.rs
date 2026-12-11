@@ -26,8 +26,7 @@ struct Input {
     #[serde(default)]
     response: Zeroizing<String>,
 }
-#[path = "rust_native.rs"]
-mod native;
+use mastervpn_service::openvpn::native;
 use native::Native;
 
 async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -73,7 +72,9 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             source: input.profile,
             remote: input.remote.try_into()?,
             allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
             destinations: input.destinations,
+            allow_lan: false,
             username: input.username,
             password: input.password,
             response: input.response,

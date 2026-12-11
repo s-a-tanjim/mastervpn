@@ -133,3 +133,20 @@ fn checks_dates_at_use_time_while_expired_stored_profiles_remain_parseable() {
             .is_err()
     ); // 2050
 }
+
+#[test]
+fn accepts_a_matching_key_for_an_x509_v1_client_certificate() {
+    // Older SoftEther servers, including VPN Gate, issue v1 client
+    // certificates: no version field and no extensions.
+    let v1 = include_str!("../../../../tests/fixtures/openvpn/v1.crt");
+    let imported = profile(v1, ED_KEY).unwrap();
+    imported
+        .validate_at(UNIX_EPOCH + Duration::from_secs(1_893_456_000))
+        .unwrap();
+    let again = OpenVpnProfile::parse(imported.source().clone()).unwrap();
+    assert_eq!(imported.source(), again.source());
+    // A key for another certificate is still refused.
+    let other = include_str!("../../../../tests/fixtures/openvpn/p256.key");
+    let error = profile(v1, other).err().unwrap().to_string();
+    assert!(error.contains("does not match"));
+}

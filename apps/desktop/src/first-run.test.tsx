@@ -135,9 +135,8 @@ describe("first-run guidance", () => {
     expect(html).not.toContain("Not a networking check");
     value.controllerReachable = true;
     value.controllerAvailable = true;
-    expect(guide(value)).toContain(
-      "Live VPN and traffic protection testing is still required",
-    );
+    expect(guide(value)).toContain("Connection controls are available");
+    expect(guide(value)).not.toContain("Experimental");
     expect(guide(value)).toContain("do not confirm networking permissions");
   });
 

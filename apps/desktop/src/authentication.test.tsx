@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { buttonTag } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AuthenticationForm } from "./AuthenticationDialog";
 import { ControllerState } from "./controller";
@@ -260,11 +261,13 @@ describe("private authentication flow", () => {
         onCancel={() => {}}
       />,
     );
-    expect(html).toContain('<fieldset class="peer-settings" disabled="">');
-    expect(html).toContain('type="submit" class="button primary" disabled=""');
-    expect(html).toContain(
-      'type="button" class="button secondary">Cancel connection</button>',
-    );
+    expect(html).toMatch(/<fieldset\b[^>]*\bdisabled=""/);
+    const send = buttonTag(html, "Send response");
+    expect(send).toContain('data-variant="default"');
+    expect(send).toContain('type="submit" disabled=""');
+    const cancel = buttonTag(html, "Cancel connection");
+    expect(cancel).toContain('type="button"');
+    expect(cancel).not.toContain('disabled=""');
     expect(html).toContain("response time has elapsed");
     expect(html).not.toContain("rejected authentication");
   });

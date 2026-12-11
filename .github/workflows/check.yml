@@ -128,6 +128,20 @@ jobs:
           ctest --test-dir target/openvpn --output-on-failure
           cargo fmt --manifest-path experiments/openvpn/Cargo.toml -- --check
           cargo clippy --manifest-path experiments/openvpn/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Build and package the networking controller with native OpenVPN
+        env:
+          MASTERVPN_OPENVPN_LIB_DIR: ${{ github.workspace }}/target/openvpn
+        run: |
+          cargo clippy -p mastervpn-service --features openvpn-native --all-targets --locked -- -D warnings
+          cargo test -p mastervpn-service --features openvpn-native --locked
+          MASTERVPN_OPENVPN_RPATH='$ORIGIN' cargo build -p mastervpn-service --release --locked \
+            --features openvpn-native --target-dir target/network
+          cargo build -p mastervpn-service --release --locked
+          sudo apt-get install -y dpkg-dev patchelf
+          cd scripts/linux && MASTERVPN_CONTROLLER_BINARY="$GITHUB_WORKSPACE/target/release/mastervpn-service" \
+            MASTERVPN_NETWORK_CONTROLLER_BINARY="$GITHUB_WORKSPACE/target/network/release/mastervpn-service" \
+            MASTERVPN_OPENVPN_LIBRARY="$MASTERVPN_OPENVPN_LIB_DIR/libmastervpn_openvpn.so" \
+            python3 -m unittest test_controller_package test_build_release
       - name: Inventory the pinned OpenVPN experiment inputs
         run: python3 scripts/dependency_inventory.py openvpn target/dependency-inventories/openvpn.cdx.json
       - name: Fuzz native profile parsing without starting connections

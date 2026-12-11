@@ -6,6 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -100,27 +101,30 @@ class CounterFiles(unittest.TestCase):
             counts.record('endpoint')
 
     def test_blocked_probes_cover_both_families_and_transports(self):
-        dns.Counts(self.path)
-        with patch.object(controller, "run") as probe:
-            controller.check_dns_blocked(self.path)
+        with patch.object(controller, "run") as probe, \
+                patch.object(controller, "underlay_dns_packets", return_value=0):
+            controller.check_dns_blocked()
         calls = [call.args for call in probe.call_args_list]
         self.assertEqual([(args[3], "--tcp" in args) for args in calls], [
             ("192.0.2.2", False), ("192.0.2.2", True),
             ("2001:db8:0::2", False), ("2001:db8:0::2", True)])
         self.assertTrue(all("--blocked" in args for args in calls))
 
-    def test_server_observation_rejects_a_false_client_timeout_success(self):
-        counts = dns.Counts(self.path)
-        # Each client probe returns successfully as if it timed out. The server's
-        # evidence must still reject a query escaping on any one tested path.
-        for leaking_probe in range(4):
-            with self.subTest(leaking_probe=leaking_probe):
-                actions = [lambda: None for _ in range(4)]
-                actions[leaking_probe] = lambda: dns.response(packet(dns.NAME), counts)
-                pending = iter(actions)
-                with patch.object(controller, "run", side_effect=lambda *args: next(pending)()):
-                    with self.assertRaisesRegex(RuntimeError, "reached the server"):
-                        controller.check_dns_blocked(self.path)
+    def test_underlay_observation_rejects_a_false_client_timeout_success(self):
+        # Every client probe reports a block, yet one packet reached the underlay
+        # after the guard: the observer's evidence must still reject it.
+        with patch.object(controller, "run"), \
+                patch.object(controller, "underlay_dns_packets", side_effect=[3, 4]):
+            with self.assertRaisesRegex(RuntimeError, "escaped onto the underlay"):
+                controller.check_dns_blocked()
+
+    def test_answers_through_the_tunnel_are_not_leaks(self):
+        # Under full routing the peer may answer a probe through the tunnel.
+        answered = subprocess.CalledProcessError(1, "query")
+        with patch.object(controller, "run", side_effect=answered) as probe, \
+                patch.object(controller, "underlay_dns_packets", side_effect=[5, 5]):
+            controller.check_dns_blocked()
+        self.assertEqual(probe.call_count, 4)
 
 
 class StreamFixture(unittest.IsolatedAsyncioTestCase):

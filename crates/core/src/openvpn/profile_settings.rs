@@ -49,7 +49,7 @@ impl OpenVpnProfile {
                 writeln!(&mut *source, "{line}").unwrap();
             }
         }
-        Self::parse(source)
+        Self::parse_with(source, self.summary.legacy_crypto)
     }
 }
 

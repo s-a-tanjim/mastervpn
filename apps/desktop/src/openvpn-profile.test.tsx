@@ -18,6 +18,7 @@ const profile: ProfileRecord = {
     dnsServers: [],
     peerCount: 0,
     routing: "serverAssigned",
+    legacyCrypto: false,
     warnings: [
       "Saving this profile does not verify its certificates or the VPN server.",
     ],

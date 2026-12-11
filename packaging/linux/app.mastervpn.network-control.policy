@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>MasterVPN</vendor>
+  <!-- Checked by mastervpn.service for every connect, disconnect and sign-in
+       answer; status needs no authorization. The controller never prompts, so
+       auth_admin results refuse. Administrators can grant other users with a
+       rule in /etc/polkit-1/rules.d (see the package README). -->
+  <action id="app.mastervpn.network-control">
+    <description>Control VPN connections</description>
+    <message>Authentication is required to connect or disconnect MasterVPN</message>
+    <defaults>
+      <allow_any>auth_admin_keep</allow_any>
+      <allow_inactive>auth_admin_keep</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -10,7 +10,7 @@ pub enum ClientError {
     )]
     NotRunning,
     #[error(
-        "Access to the controller was denied. Check the configured OS user and local socket permissions."
+        "You don't have permission to change VPN connections. Users signed in at this computer can connect; otherwise ask an administrator to allow your account."
     )]
     PermissionDenied,
     #[error("The controller did not respond in time.")]
@@ -20,7 +20,7 @@ pub enum ClientError {
     #[error("Desktop and controller protocol versions differ. Install matching versions.")]
     IncompatibleVersion,
     #[error(
-        "The controller connection was rejected or interrupted. Check the administrator-configured UID and matching app/controller versions."
+        "The controller connection was rejected or interrupted. Check that the app and controller versions match and that your account may use MasterVPN."
     )]
     InvalidResponse,
     #[error("The native controller for this operating system is not implemented yet.")]

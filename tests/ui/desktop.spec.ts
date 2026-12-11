@@ -206,6 +206,24 @@ async function desktopFixture(
                 materialToken = null;
                 if (String(args.content).includes("PostUp"))
                   throw "Executable hooks are not allowed.";
+                if (String(args.content).includes("AES-128-CBC")) {
+                  if (!args.allowLegacyCrypto)
+                    return {
+                      kind: "needsLegacyCrypto",
+                      algorithms: ["AES-128-CBC", "SHA1"],
+                    };
+                  Object.assign(summary, {
+                    protocol: "OpenVPN",
+                    addresses: [],
+                    routes: [],
+                    dnsServers: [],
+                    routing: "serverAssigned",
+                    legacyCrypto: true,
+                    warnings: [
+                      "Legacy encryption allowed for this profile: AES-128-CBC, SHA1.",
+                    ],
+                  });
+                }
                 if (String(args.content).includes("ca external.pem")) {
                   materialToken = "material-token";
                   return {
@@ -735,6 +753,59 @@ test("separate files are selected explicitly and reviewed before saving", async 
       .getByLabel("Server endpoint"),
   ).toHaveValue("192.0.2.12:1194");
   await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+});
+
+test("legacy encryption needs explicit per-profile consent before review", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page
+    .getByRole("button", { name: "Import profile", exact: true })
+    .click();
+  await page.getByLabel("Choose VPN configuration").setInputFiles({
+    name: "Gate.ovpn",
+    mimeType: "text/plain",
+    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\n"),
+  });
+  await expect(
+    page.getByRole("heading", { name: "Allow legacy encryption?" }),
+  ).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText("AES-128-CBC, SHA1");
+  const next = page.getByRole("button", { name: "Continue", exact: true });
+  await expect(next).toBeDisabled();
+  await page
+    .getByRole("checkbox", { name: /Allow legacy encryption for this profile/ })
+    .check();
+  await next.click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Legacy encryption allowed",
+  );
+  const calls = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __IMPORT_CALLS__: Array<{
+            command: string;
+            args: Record<string, unknown>;
+          }>;
+        }
+      ).__IMPORT_CALLS__,
+  );
+  expect(
+    calls
+      .filter((call) => call.command === "preview_import")
+      .map((call) => call.args.allowLegacyCrypto),
+  ).toEqual([false, true]);
+  await page
+    .getByRole("button", { name: "Save connection", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toHaveCount(0);
 });
 
 test("invalid import reports the backend error without creating a profile", async ({

@@ -99,6 +99,7 @@ fn input() -> OpenVpnConnectInput {
         remote: 0,
         allow_bootstrap_dns: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan: false,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -116,9 +117,9 @@ fn connection_entry_accepts_only_declared_fields_without_profile_text_or_native_
     }
 }
 
-#[cfg(not(all(target_os = "linux", feature = "linux-lab")))]
+#[cfg(not(all(target_os = "linux", feature = "network")))]
 #[test]
-fn default_build_refuses_options_and_connect_without_contacting_a_controller() {
+fn build_without_network_refuses_options_and_connect_without_contacting_a_controller() {
     tauri::async_runtime::block_on(async {
         let (state, id) = profile(FIXTURE);
         let client = Fake::new();
@@ -140,7 +141,7 @@ fn default_build_refuses_options_and_connect_without_contacting_a_controller() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 mod lab {
     use super::*;
 

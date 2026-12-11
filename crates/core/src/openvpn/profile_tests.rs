@@ -332,3 +332,80 @@ fn import_dispatch_preserves_the_wireguard_engine_boundary() {
     assert_eq!(wireguard.summary().protocol, Protocol::WireGuard);
     assert!(wireguard.wireguard().is_ok());
 }
+
+#[test]
+fn legacy_data_channel_algorithms_require_per_profile_consent() {
+    use crate::import::{legacy_requirement, parse_import_with};
+    use crate::model::{OpenVpnRemoteSettings, OpenVpnSettings};
+    let legacy = format!(
+        "cipher AES-128-CBC\ndata-ciphers AES-256-GCM:AES-128-CBC\nauth SHA1\nresolv-retry infinite\n{FIXTURE}"
+    );
+    for directive in [
+        "cipher AES-128-CBC",
+        "cipher AES-256-CBC",
+        "auth SHA1",
+        "data-ciphers AES-256-GCM:AES-128-CBC",
+    ] {
+        assert!(parse(&format!("{directive}\n{FIXTURE}")).is_err());
+    }
+    assert!(parse(&legacy).is_err());
+
+    let profile = OpenVpnProfile::parse_with(legacy.clone().into(), true).unwrap();
+    assert_eq!(profile.legacy_algorithms(), ["AES-128-CBC", "SHA1"]);
+    assert!(profile.summary().legacy_crypto);
+    assert!(
+        profile
+            .summary()
+            .warnings
+            .iter()
+            .any(|w| w.contains("AES-128-CBC, SHA1"))
+    );
+    assert!(profile.import_notes()[0].contains("resolv-retry"));
+    assert!(!profile.source().contains("resolv-retry"));
+    // The stored source still needs consent; the record supplies it.
+    assert!(parse(profile.source()).is_err());
+    let stored = parse_import_with(profile.source().clone(), true).unwrap();
+    assert_eq!(stored.summary(), profile.summary());
+
+    // Consent alone never marks a modern profile legacy.
+    let modern = OpenVpnProfile::parse_with(FIXTURE.to_owned().into(), true).unwrap();
+    assert!(!modern.summary().legacy_crypto && modern.legacy_algorithms().is_empty());
+    assert_eq!(modern.summary(), parse(FIXTURE).unwrap().summary());
+
+    // Weak or unauthenticated algorithms stay refused even with consent.
+    for directive in [
+        "cipher BF-CBC",
+        "cipher none",
+        "cipher DES-CBC",
+        "auth MD5",
+        "auth none",
+        "data-ciphers AES-128-CBC:BF-CBC",
+    ] {
+        assert!(
+            OpenVpnProfile::parse_with(format!("{directive}\n{FIXTURE}").into(), true).is_err()
+        );
+    }
+
+    assert_eq!(
+        legacy_requirement(legacy.clone().into()).unwrap(),
+        ["AES-128-CBC", "SHA1"]
+    );
+    assert!(
+        legacy_requirement(FIXTURE.to_owned().into())
+            .unwrap()
+            .is_empty()
+    );
+    // Consent cannot fix other problems; the remaining error is reported.
+    let unchecked = legacy.replace("remote-cert-tls server\n", "");
+    assert!(legacy_requirement(unchecked.into()).is_err());
+
+    let edited = profile
+        .with_settings(&OpenVpnSettings {
+            remotes: vec![OpenVpnRemoteSettings {
+                endpoint: "198.51.100.9:443".into(),
+                transport: "tcp-client".into(),
+            }],
+        })
+        .unwrap();
+    assert!(edited.summary().legacy_crypto);
+}

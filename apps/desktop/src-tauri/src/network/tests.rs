@@ -3,7 +3,7 @@ use crate::{
     DesktopState,
     store::{ProfileStore, SystemKeychain},
 };
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 use mastervpn_core::import::ProfileSource;
 use mastervpn_core::{
     config::parse_profile,
@@ -52,6 +52,7 @@ impl ControllerClient for Fake {
                 source,
                 allow_bootstrap_dns,
                 destinations,
+                allow_lan: _,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
@@ -105,7 +106,7 @@ fn profile() -> (SharedState, String) {
     )
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_selection() {
     tauri::async_runtime::block_on(async {
@@ -133,7 +134,8 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                     Some(WireGuardConnectInput {
                         expected_revision: revision,
                         allow_bootstrap_dns: false,
-                        destinations: Some(destinations)
+                        destinations: Some(destinations),
+                        allow_lan: false,
                     }),
                     &client
                 )
@@ -154,6 +156,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             expected_revision: 1,
             allow_bootstrap_dns: false,
             destinations: Some(selected.clone()),
+            allow_lan: false,
         };
         connect_with_input(state.clone(), id.clone(), Some(input), &client)
             .await
@@ -167,6 +170,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                 expected_revision: 1,
                 allow_bootstrap_dns: false,
                 destinations: None,
+                allow_lan: false,
             }),
             &client,
         )
@@ -198,7 +202,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn openvpn_never_reaches_the_wireguard_controller() {
     tauri::async_runtime::block_on(async {
@@ -222,7 +226,7 @@ fn openvpn_never_reaches_the_wireguard_controller() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn connects_the_saved_revision_and_keeps_an_active_revision_pinned_after_edits() {
     tauri::async_runtime::block_on(async {
@@ -285,7 +289,7 @@ fn connects_the_saved_revision_and_keeps_an_active_revision_pinned_after_edits()
     });
 }
 
-#[cfg(not(all(target_os = "linux", feature = "linux-lab")))]
+#[cfg(not(all(target_os = "linux", feature = "network")))]
 #[test]
 fn default_build_never_loads_or_sends_connection_input() {
     tauri::async_runtime::block_on(async {
@@ -307,7 +311,7 @@ fn default_build_never_loads_or_sends_connection_input() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn unsupported_lab_settings_have_actionable_errors_before_sending_credentials() {
     tauri::async_runtime::block_on(async {
@@ -342,7 +346,7 @@ fn unsupported_lab_settings_have_actionable_errors_before_sending_credentials() 
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
     tauri::async_runtime::block_on(async {
@@ -374,6 +378,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                         expected_revision: revision,
                         allow_bootstrap_dns: allow,
                         destinations: None,
+                        allow_lan: false,
                     }),
                     &client
                 )
@@ -396,6 +401,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                 expected_revision: record.revision,
                 allow_bootstrap_dns: true,
                 destinations: None,
+                allow_lan: false,
             }),
             &client,
         )
@@ -409,7 +415,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn lab_connect_loads_secret_natively_and_recovery_needs_only_the_saved_session() {
     use mastervpn_core::connection::model::{FailureCode, ProtectionState};
@@ -471,7 +477,7 @@ fn lab_connect_loads_secret_natively_and_recovery_needs_only_the_saved_session()
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn lab_build_still_refuses_readonly_controllers_and_unknown_profiles() {
     tauri::async_runtime::block_on(async {
@@ -510,7 +516,7 @@ fn lab_build_still_refuses_readonly_controllers_and_unknown_profiles() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn mismatched_controller_protocol_refuses_connect_before_loading_profile() {
     tauri::async_runtime::block_on(async {

@@ -30,7 +30,7 @@ The exporter builds a separate report from permitted fields. It does not seriali
 
 The WebView can request a preview, discard its token, or export its token. It cannot supply file contents or a destination path. Native code uses the OS-configured Downloads folder and an exclusive file create; existing files and final-component symlinks are never overwritten or followed. Unix files are created with mode `0600`. File writes are synchronized before reporting success. A write failure may leave a partial file; the error states this and keeps the preview available. Windows permissions follow the Downloads folder's ACL and still need native qualification.
 
-The serialized report is capped at 32 KiB. IPC version 14 retains the controller history introduced in version 5 while retaining the 16 KiB status-frame limit; the maximum normal history plus counters and host checks is covered by a framing test. Desktop, CLI, and controller must use matching protocol versions. These operations remain restricted to the bundled main window.
+The serialized report is capped at 32 KiB. IPC version 15 retains the controller history introduced in version 5 while retaining the 16 KiB status-frame limit; the maximum normal history plus counters and host checks is covered by a framing test. Desktop, CLI, and controller must use matching protocol versions. These operations remain restricted to the bundled main window.
 
 ## Evidence and remaining work
 

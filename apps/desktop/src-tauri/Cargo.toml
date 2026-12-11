@@ -9,8 +9,12 @@ name = "mastervpn_desktop"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-# Development-only controls; the controller independently requires isolated namespaces.
-linux-lab = []
+default = ["network"]
+# Connection controls. They stay disabled unless the system controller reports
+# an available engine; builds without this feature only prepare profiles.
+network = []
+# Former name of `network`, kept for existing lab scripts.
+linux-lab = ["network"]
 
 [build-dependencies]
 tauri-build = { version = "2.7.4", features = [] }

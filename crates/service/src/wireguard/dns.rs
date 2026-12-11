@@ -180,36 +180,8 @@ impl Resolved {
     }
 
     pub async fn connect() -> Result<Self, EngineError> {
-        let metadata = fs::symlink_metadata(BUS).map_err(|_| EngineError::DnsUnavailable)?;
-        if !metadata.file_type().is_socket() || metadata.uid() != 0 {
-            return Err(EngineError::DnsUnavailable);
-        }
-        for parent in Path::new(BUS).ancestors().skip(1) {
-            let metadata = fs::symlink_metadata(parent).map_err(|_| EngineError::DnsUnavailable)?;
-            if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-                return Err(EngineError::DnsUnavailable);
-            }
-        }
         tokio::time::timeout(DEADLINE, async {
-            let stream = tokio::net::UnixStream::connect(BUS)
-                .await
-                .map_err(|_| EngineError::DnsUnavailable)?;
-            let peer = stream
-                .peer_cred()
-                .map_err(|_| EngineError::DnsUnavailable)?;
-            if peer.uid() != 0 {
-                return Err(EngineError::DnsUnavailable);
-            }
-            let peer_pid = peer
-                .pid()
-                .and_then(|pid| u32::try_from(pid).ok())
-                .ok_or(EngineError::DnsUnavailable)?;
-            same_namespace(peer_pid, "pid")?;
-            let connection = zbus::connection::Builder::unix_stream(stream)
-                .max_queued(16)
-                .build()
-                .await
-                .map_err(|_| EngineError::DnsUnavailable)?;
+            let connection = system_bus().await?;
             let owner = current_owner(&connection).await?;
             let bus = zbus::fdo::DBusProxy::new(&connection)
                 .await
@@ -284,6 +256,45 @@ fn decode_lookup(
             }
         })
         .collect()
+}
+
+/// The system bus, only if its socket and every parent are root-owned and not
+/// writable by others, the listening peer is root, and it shares our PID
+/// namespace. Shared by resolver control and polkit authorization.
+pub(crate) async fn system_bus() -> Result<Connection, EngineError> {
+    let metadata = fs::symlink_metadata(BUS).map_err(|_| EngineError::DnsUnavailable)?;
+    if !metadata.file_type().is_socket() || metadata.uid() != 0 {
+        return Err(EngineError::DnsUnavailable);
+    }
+    for parent in Path::new(BUS).ancestors().skip(1) {
+        let metadata = fs::symlink_metadata(parent).map_err(|_| EngineError::DnsUnavailable)?;
+        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+            return Err(EngineError::DnsUnavailable);
+        }
+    }
+    tokio::time::timeout(DEADLINE, async {
+        let stream = tokio::net::UnixStream::connect(BUS)
+            .await
+            .map_err(|_| EngineError::DnsUnavailable)?;
+        let peer = stream
+            .peer_cred()
+            .map_err(|_| EngineError::DnsUnavailable)?;
+        if peer.uid() != 0 {
+            return Err(EngineError::DnsUnavailable);
+        }
+        let peer_pid = peer
+            .pid()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or(EngineError::DnsUnavailable)?;
+        same_namespace(peer_pid, "pid")?;
+        zbus::connection::Builder::unix_stream(stream)
+            .max_queued(16)
+            .build()
+            .await
+            .map_err(|_| EngineError::DnsUnavailable)
+    })
+    .await
+    .map_err(|_| EngineError::DnsUnavailable)?
 }
 
 fn same_namespace(pid: u32, namespace: &str) -> Result<(), EngineError> {
@@ -445,8 +456,12 @@ fn check_context(
         || stub != "yes"
         || tls != "no"
         || domains.len() > 1024
+        // A catch-all on another link or globally would compete with the tunnel
+        // for every name. More specific search or routing domains elsewhere, as
+        // DHCP and NetworkManager set on ordinary networks, cannot leak: the guard
+        // drops off-tunnel DNS ports, so their names only fail while connected.
         || domains.iter().any(|(link, domain, route_only)| {
-            *link <= 0 || *link as u32 != index || domain != "." || !route_only
+            *link < 0 || (domain == "." && (*link as u32 != index || !route_only))
         })
     {
         Err(EngineError::DnsConflict)
