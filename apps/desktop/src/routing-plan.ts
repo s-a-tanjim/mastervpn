@@ -1122,3 +1122,67 @@ export function storeMap(map: RoutingMap | null): boolean {
     return false;
   }
 }
+
+/** The routing one session was started with. */
+export type AppliedRouting = ConnectRouting & { session: string };
+
+const APPLIED_KEY = "mastervpn-routing-applied";
+const isList = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/** Whether two connections would be routed alike. */
+export function sameRouting(
+  left: ConnectRouting,
+  right: ConnectRouting,
+): boolean {
+  const text = ({ destinations, domains }: ConnectRouting) =>
+    JSON.stringify([
+      destinations,
+      domains && [domains.tunnel, domains.direct, domains.fixed],
+    ]);
+  return text(left) === text(right);
+}
+
+/**
+ * Kept so the Routing page can tell a connection that is not using the saved
+ * map; a session outlives the window, so it is stored beside the map.
+ */
+export function loadApplied(): AppliedRouting | null {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(APPLIED_KEY) ?? "");
+    if (typeof value !== "object" || value === null) return null;
+    const { session, destinations, domains } = value as Record<string, unknown>;
+    const rules = domains as Record<string, unknown> | null;
+    if (
+      typeof session !== "string" ||
+      !(destinations === null || isList(destinations)) ||
+      !(
+        rules === null ||
+        (typeof rules === "object" &&
+          isList(rules.tunnel) &&
+          isList(rules.direct) &&
+          isList(rules.fixed))
+      )
+    )
+      return null;
+    return {
+      session,
+      destinations,
+      domains: rules && {
+        tunnel: rules.tunnel as string[],
+        direct: rules.direct as string[],
+        fixed: rules.fixed as string[],
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function storeApplied(applied: AppliedRouting): void {
+  try {
+    localStorage.setItem(APPLIED_KEY, JSON.stringify(applied));
+  } catch {
+    /* Without it the page reports the connection as not using the map. */
+  }
+}

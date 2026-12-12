@@ -12,11 +12,14 @@ import {
   defaultMap,
   defaultPlan,
   domainSentence,
+  loadApplied,
   loadMap,
   normalizeNetwork,
   projectMap,
   readEntry,
   routingSentence,
+  sameRouting,
+  storeApplied,
   storeMap,
   withoutProfile,
   type RoutingMap,
@@ -594,6 +597,32 @@ describe("stored routing map", () => {
   afterEach(() => vi.unstubAllGlobals());
   const plans = (value: unknown) =>
     items.set("mastervpn-routing", JSON.stringify(value));
+
+  it("remembers what a session was started with", () => {
+    expect(loadApplied()).toBeNull();
+    const applied = {
+      session: "s1",
+      destinations: ["0.0.0.0/0", "::/0"],
+      domains: { tunnel: [], direct: ["fast.com"], fixed: [] },
+    };
+    storeApplied(applied);
+    expect(loadApplied()).toEqual(applied);
+    expect(sameRouting(loadApplied()!, applied)).toBe(true);
+    expect(sameRouting(applied, { ...applied, domains: null })).toBe(false);
+    expect(
+      sameRouting(applied, { ...applied, destinations: ["0.0.0.0/0"] }),
+    ).toBe(false);
+    for (const value of [
+      "not json",
+      "null",
+      JSON.stringify({ session: 1, destinations: [], domains: null }),
+      JSON.stringify({ session: "s", destinations: [1], domains: null }),
+      JSON.stringify({ session: "s", destinations: [], domains: {} }),
+    ]) {
+      items.set("mastervpn-routing-applied", value);
+      expect(loadApplied(), value).toBeNull();
+    }
+  });
 
   it("stores one map and removes the old per-profile maps", () => {
     expect(loadMap()).toBeNull();

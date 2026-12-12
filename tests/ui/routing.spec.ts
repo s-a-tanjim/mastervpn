@@ -233,7 +233,8 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   expect(call.domains).toBeNull();
 
   await page.getByRole("button", { name: "Routing", exact: true }).click();
-  await expect(map.getByText("Office is connected now")).toBeVisible();
+  await expect(map.getByText("Saved. In use now.")).toBeVisible();
+  await expect(map.getByText("connected without this map")).toBeHidden();
 });
 
 test("a dot dropped away from an exit unplugs, and the keyboard choice rewires it", async ({

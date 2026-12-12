@@ -5,7 +5,12 @@ import { Routing } from "./views/Routing";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { OpenVpnConnect } from "./OpenVpnConnect";
 import type { ProfileRecord } from "./bindings/models";
-import { DIRECT, TUNNEL, type RoutingPlan } from "./routing-plan";
+import {
+  DIRECT,
+  TUNNEL,
+  connectRouting,
+  type RoutingPlan,
+} from "./routing-plan";
 
 const profile: ProfileRecord = {
   id: "profile",
@@ -192,14 +197,36 @@ describe("routing map", () => {
     expect(buttonTag(html, "Save routing")).toContain('disabled=""');
   });
 
-  it("marks a saved map and notes when the profile is connected", () => {
+  it("marks a saved map", () => {
     const html = render({
       saved: { fallback: "direct", rules: [split.rules[0]] },
-      connectedId: "profile",
     });
     expect(html).toContain("Saved. Offered each time you connect.");
     expect(html).toContain("Remove saved map");
-    expect(html).toContain("Office is connected now");
+    expect(html).not.toContain("connected without this map");
+  });
+
+  it("says when the connection is not using the saved map", () => {
+    const saved = { fallback: "direct" as const, rules: [split.rules[0]] };
+    const offered = connectRouting(saved, profile)!;
+    expect(offered.destinations).not.toBeNull();
+    // Connected before the map was saved, or started outside this window.
+    const before = render({ saved, connectedId: "profile", live: null });
+    expect(before).toContain("Saved. Not in use yet.");
+    expect(before).toContain(
+      "Office is connected without this map. Disconnect and connect again to use it.",
+    );
+    // Connected with other routing chosen in the dialog.
+    const other = render({
+      saved,
+      connectedId: "profile",
+      live: { destinations: ["0.0.0.0/0", "::/0"], domains: null },
+    });
+    expect(other).toContain("connected without this map");
+
+    const used = render({ saved, connectedId: "profile", live: offered });
+    expect(used).toContain("Saved. In use now.");
+    expect(used).not.toContain("connected without this map");
   });
 });
 

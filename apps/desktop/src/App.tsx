@@ -45,6 +45,9 @@ import { Settings, type Theme } from "./views/Settings";
 import { Routing } from "./views/Routing";
 import {
   connectRouting,
+  loadApplied,
+  type ConnectRouting,
+  storeApplied,
   loadMap,
   storeMap,
   withoutProfile,
@@ -99,6 +102,7 @@ export function App() {
   const [quitToken, setQuitToken] = useState<string | null>(null);
   const [routingMap, setRoutingMap] = useState(loadMap);
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
+  const [appliedRouting, setAppliedRouting] = useState(loadApplied);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
   const waitingSession = authenticationSession(status);
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
@@ -278,6 +282,17 @@ export function App() {
       setError(
         "The routing map could not be stored on this device. It applies until you quit MasterVPN.",
       );
+  }
+
+  /** Remembers what a new session was started with, for the Routing page. */
+  function noteRouting(session: string, input: ConnectRouting) {
+    const applied = {
+      session,
+      destinations: input.destinations,
+      domains: input.domains,
+    };
+    setAppliedRouting(applied);
+    storeApplied(applied);
   }
 
   function saveRouting(map: RoutingMap | null) {
@@ -599,6 +614,11 @@ export function App() {
                 saved={routingMap ?? undefined}
                 draft={routingDraft ?? undefined}
                 connectedId={status?.connection?.session?.profileId}
+                live={
+                  appliedRouting?.session === status?.connection?.session?.id
+                    ? appliedRouting
+                    : null
+                }
                 onSelect={setSelectedId}
                 onImport={() => setImporting(true)}
                 onDraft={setRoutingDraft}
@@ -675,7 +695,11 @@ export function App() {
           onConnect={async (input) => {
             await controller.connect(wireguard.profile.id, input);
             const current = controller.getSnapshot();
-            if (current.status?.connection?.session) return null;
+            const session = current.status?.connection?.session;
+            if (session) {
+              noteRouting(session.id, input);
+              return null;
+            }
             return (
               current.error ||
               "The controller has not confirmed a session. Check its status before trying again."
@@ -692,7 +716,9 @@ export function App() {
           onConnect={async (input) => {
             await controller.connect(openVpn.profile.id, input);
             const current = controller.getSnapshot();
-            if (current.status?.connection?.session) {
+            const session = current.status?.connection?.session;
+            if (session) {
+              noteRouting(session.id, input);
               setOpenVpn(null);
               return null;
             }

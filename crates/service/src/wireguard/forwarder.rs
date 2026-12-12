@@ -189,7 +189,7 @@ async fn answer(context: &Context, message: &[u8], tcp: bool) -> Option<Vec<u8>>
     };
     let Some(exit) = name
         .as_deref()
-        .and_then(|name| context.state.rules().exit_for(name))
+        .and_then(|name| context.state.exit_for(name))
     else {
         return Some(reply);
     };
@@ -252,6 +252,12 @@ async fn place(context: &Context, query: &Query, reply: &[u8], exit: DomainExit)
         return servfail();
     };
     let state = &context.state;
+    // A resolver that still caches this name's CNAME asks for the target by
+    // name next time. A tunnel-ruled target that cannot be remembered would
+    // then go direct, so fail instead.
+    if !state.remember(exit, &answer.aliases) && exit == DomainExit::Tunnel {
+        return servfail();
+    }
     let mut learned = state.lock().await;
     let decision = decide(state, &learned, exit, &answer.addresses, &context.upstream);
     if decision.fail {
@@ -642,6 +648,29 @@ mod tests {
         // Direct-ruled addresses outside the tunnel are already direct.
         let direct = decide(&state, &learned, DomainExit::Direct, &answer, &[]);
         assert!(!direct.fail && direct.new.is_empty());
+    }
+
+    #[test]
+    fn a_ruled_names_cname_target_keeps_its_exit() {
+        let state = state(
+            &["intranet.test"],
+            &["video.test"],
+            &[],
+            &["0.0.0.0/0", "::/0"],
+            true,
+        );
+        let target = "lb-1.cloud.example".to_string();
+        assert_eq!(state.exit_for("api.video.test"), Some(DomainExit::Direct));
+        assert_eq!(state.exit_for(&target), None);
+        // The resolver later asks for the target itself, not `api.video.test`.
+        assert!(state.remember(DomainExit::Direct, std::slice::from_ref(&target)));
+        assert_eq!(state.exit_for(&target), Some(DomainExit::Direct));
+        // A pattern still decides its own names.
+        assert!(state.remember(DomainExit::Direct, &["www.intranet.test".to_string()]));
+        assert_eq!(
+            state.exit_for("www.intranet.test"),
+            Some(DomainExit::Tunnel)
+        );
     }
 
     #[test]

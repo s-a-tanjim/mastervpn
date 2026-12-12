@@ -8,13 +8,13 @@
 use super::firewall::DomainElements;
 use mastervpn_core::{
     connection::model::DomainActivity,
-    domain::{Carriable, DomainRules, Learned},
+    domain::{Aliases, Carriable, DomainExit, DomainRules, Learned},
     policy::RoutePlan,
 };
 use std::{
     net::IpAddr,
     sync::{
-        Arc, OnceLock,
+        Arc, OnceLock, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
 };
@@ -25,6 +25,9 @@ pub(crate) struct DomainState {
     routes: RoutePlan,
     carriable: OnceLock<Carriable>,
     learned: Mutex<Learned>,
+    /// Never held across an await, so unruled queries do not wait behind an
+    /// address being installed or verified.
+    aliases: std::sync::Mutex<Aliases>,
     tunnel: AtomicU32,
     direct: AtomicU32,
     withheld: AtomicU32,
@@ -48,6 +51,7 @@ impl DomainState {
             routes,
             carriable: OnceLock::new(),
             learned: Mutex::new(Learned::default()),
+            aliases: std::sync::Mutex::default(),
             tunnel: AtomicU32::new(0),
             direct: AtomicU32::new(0),
             withheld: AtomicU32::new(0),
@@ -64,6 +68,24 @@ impl DomainState {
 
     pub fn routes(&self) -> &RoutePlan {
         &self.routes
+    }
+
+    /// The exit ruling `name`: a pattern, or a ruled name's CNAME target.
+    pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
+        self.rules.exit_for(name).or_else(|| {
+            self.aliases
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .exit_for(name)
+        })
+    }
+
+    /// Ties an answer's CNAME targets to `exit`; `false` when one did not fit.
+    pub fn remember(&self, exit: DomainExit, names: &[String]) -> bool {
+        self.aliases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(exit, names)
     }
 
     pub fn set_carriable(&self, carriable: Carriable) {

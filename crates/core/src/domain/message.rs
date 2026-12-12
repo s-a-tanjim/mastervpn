@@ -49,14 +49,17 @@ pub struct Query {
 impl Query {
     /// The question as a rule sees it, if it is a plain hostname.
     pub fn name(&self) -> Option<String> {
-        let text = self
-            .labels
-            .iter()
-            .map(|label| std::str::from_utf8(label).ok())
-            .collect::<Option<Vec<_>>>()?
-            .join(".");
-        super::normalize_query_name(&text)
+        hostname(&self.labels)
     }
+}
+
+fn hostname(labels: &[Vec<u8>]) -> Option<String> {
+    let text = labels
+        .iter()
+        .map(|label| std::str::from_utf8(label).ok())
+        .collect::<Option<Vec<_>>>()?
+        .join(".");
+    super::normalize_query_name(&text)
 }
 
 pub fn parse_query(message: &[u8]) -> Result<Query, MessageError> {
@@ -100,6 +103,8 @@ pub struct Answer {
     pub rcode: u8,
     pub truncated: bool,
     pub addresses: Vec<AnswerAddress>,
+    /// The hostnames the question's CNAME chain leads to, normalized.
+    pub aliases: Vec<String>,
     records: Vec<Record>,
     additional_opt: Option<(usize, usize)>,
 }
@@ -222,10 +227,15 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         }
         record.in_chain = true;
     }
+    let aliases = chain[1..]
+        .iter()
+        .filter_map(|labels| hostname(labels))
+        .collect();
     Ok(Answer {
         rcode: (flags & 0xf) as u8,
         truncated: flags & 0x0200 != 0,
         addresses,
+        aliases,
         records,
         additional_opt,
     })
@@ -542,6 +552,7 @@ mod tests {
             )
             .done();
         let answer = inspect_answer(&parsed, &reply).unwrap();
+        assert_eq!(answer.aliases, ["edge.example.org", "cdn.example.net"]);
         assert_eq!(
             answer.addresses,
             [AnswerAddress {

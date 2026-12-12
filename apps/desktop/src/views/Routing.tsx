@@ -27,13 +27,16 @@ import {
   TUNNEL,
   applyFix,
   checkMap,
+  connectRouting,
   defaultMap,
   networkList,
   newRule,
   readEntry,
   routingSentence,
   sameMap,
+  sameRouting,
   type CompiledRouting,
+  type ConnectRouting,
   type ExitId,
   type MapCheck,
   type MapIssue,
@@ -65,7 +68,12 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Chips } from "@/components/app/chips";
-import { FormError, FormField, HelpText } from "@/components/app/form-field";
+import {
+  FormError,
+  FormField,
+  FormWarning,
+  HelpText,
+} from "@/components/app/form-field";
 import { cn } from "@/lib/utils";
 
 const SHOWN_DESTINATIONS = 14;
@@ -78,6 +86,7 @@ export function Routing({
   saved,
   draft,
   connectedId,
+  live,
   onSelect,
   onImport,
   onDraft,
@@ -91,6 +100,8 @@ export function Routing({
   draft?: RoutingMap;
   /** The profile with a session right now, if any. */
   connectedId?: string;
+  /** What that session was started with, when this app started it. */
+  live?: ConnectRouting | null;
   onSelect: (id: string) => void;
   onImport: () => void;
   onDraft: (map: RoutingMap | null) => void;
@@ -128,6 +139,14 @@ export function Routing({
   const check = checkMap(map, profiles);
   const issues = shownIssues(check.issues, profiles);
   const problems = issues.filter((issue) => issue.blocking).length;
+  // A map applies when a connection starts, so a session from before it was
+  // saved (or started with other routing) keeps what it started with.
+  const connected = profiles.find((profile) => profile.id === connectedId);
+  const offered = saved && connected ? connectRouting(saved, connected) : null;
+  const inUse = Boolean(
+    offered?.destinations && live && sameRouting(live, offered),
+  );
+  const unused = Boolean(offered?.destinations) && !inUse;
   const change = (next: RoutingMap) => {
     setMessage("");
     onDraft(next);
@@ -148,9 +167,13 @@ export function Routing({
             ? `${problems} ${problems === 1 ? "problem" : "problems"} to fix before saving`
             : dirty
               ? "Unsaved changes"
-              : saved
-                ? "Saved. Offered each time you connect."
-                : "No saved map. Each VPN uses its profile's own routing."}
+              : inUse
+                ? "Saved. In use now."
+                : unused
+                  ? "Saved. Not in use yet."
+                  : saved
+                    ? "Saved. Offered each time you connect."
+                    : "No saved map. Each VPN uses its profile's own routing."}
         </p>
         <div className="flex flex-wrap items-center gap-2">
           {saved && (
@@ -191,6 +214,12 @@ export function Routing({
       <p className="sr-only" role="status">
         {message}
       </p>
+      {unused && connected && (
+        <FormWarning>
+          {connected.name} is connected without this map. Disconnect and connect
+          again to use it.
+        </FormWarning>
+      )}
 
       <RoutingGraph
         profiles={profiles}
@@ -205,8 +234,6 @@ export function Routing({
         profiles={profiles}
         selected={selected}
         check={check}
-        saved={Boolean(saved)}
-        connectedId={connectedId}
         onSelect={(id) => {
           setMessage("");
           onSelect(id);
@@ -255,15 +282,11 @@ function Outcome({
   profiles,
   selected,
   check,
-  saved,
-  connectedId,
   onSelect,
 }: {
   profiles: ProfileRecord[];
   selected: ProfileRecord;
   check: MapCheck;
-  saved: boolean;
-  connectedId?: string;
   onSelect: (id: string) => void;
 }) {
   const several = profiles.length > 1;
@@ -274,7 +297,6 @@ function Outcome({
     (!several && !compiled?.valid);
   const result = !marked && compiled?.valid ? compiled : null;
   const general = check.issues.filter((issue) => issue.target === "plan");
-  const connected = profiles.find((profile) => profile.id === connectedId);
   return (
     <Card
       className="routing-outcome gap-4"
@@ -330,8 +352,6 @@ function Outcome({
           {selected.summary.protocol === "OpenVPN" &&
             !result?.full &&
             " The server's tunnel network and DNS servers must fall inside the tunnel destinations, which is checked when you connect."}
-          {connected &&
-            ` ${connected.name} is connected now; ${saved ? "a changed map" : "a saved map"} applies the next time you connect.`}
         </HelpText>
         <DomainLimits wireguard={selected.summary.protocol === "WireGuard"} />
       </CardContent>

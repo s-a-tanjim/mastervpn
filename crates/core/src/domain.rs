@@ -17,7 +17,7 @@ pub mod message;
 use crate::policy::{MAX_DESTINATIONS, RoutePlan, usable_unicast};
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 use thiserror::Error;
@@ -26,6 +26,8 @@ use thiserror::Error;
 pub const MAX_PATTERNS: usize = 256;
 /// Addresses one session may learn from DNS answers, across both exits.
 pub const MAX_LEARNED: usize = 4096;
+/// Names one session may tie to a rule through CNAME answers.
+pub const MAX_ALIASES: usize = 1024;
 /// Longest pattern text accepted before normalization (a name is at most 253).
 const MAX_PATTERN_TEXT: usize = 260;
 
@@ -503,6 +505,52 @@ impl Learned {
     }
 }
 
+/// CNAME targets of ruled names, learned from answers this session.
+///
+/// A caching resolver keeps each record of a chain for its own TTL. When the
+/// address records expire before the CNAME (`api.example` for five minutes,
+/// its load balancer's addresses for one), the resolver asks for the target
+/// by name, which matches no pattern. The target therefore keeps the exit of
+/// the name that led to it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aliases {
+    names: BTreeMap<String, DomainExit>,
+}
+
+impl Aliases {
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// `name` must be normalized.
+    pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
+        self.names.get(name).copied()
+    }
+
+    /// Ties `names` to `exit`. A name both exits lead to uses the tunnel, so
+    /// it can never fall back to direct. Returns `false` when a new name did
+    /// not fit within `MAX_ALIASES`.
+    pub fn record(&mut self, exit: DomainExit, names: &[String]) -> bool {
+        let mut complete = true;
+        for name in names {
+            if let Some(known) = self.names.get_mut(name) {
+                if exit == DomainExit::Tunnel {
+                    *known = exit;
+                }
+            } else if self.names.len() < MAX_ALIASES {
+                self.names.insert(name.clone(), exit);
+            } else {
+                complete = false;
+            }
+        }
+        complete
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,6 +563,29 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         DomainRules::compile(&strings(tunnel), &strings(direct), &strings(fixed)).unwrap()
+    }
+
+    #[test]
+    fn cname_targets_keep_the_exit_of_the_name_that_led_to_them() {
+        let names = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let mut aliases = Aliases::default();
+        assert!(aliases.record(DomainExit::Direct, &names(&["lb.example.net", "edge.test"])));
+        assert_eq!(aliases.exit_for("lb.example.net"), Some(DomainExit::Direct));
+        assert_eq!(aliases.exit_for("other.example.net"), None);
+        // A target both exits lead to uses the tunnel and stays there.
+        assert!(aliases.record(DomainExit::Tunnel, &names(&["edge.test"])));
+        assert!(aliases.record(DomainExit::Direct, &names(&["edge.test"])));
+        assert_eq!(aliases.exit_for("edge.test"), Some(DomainExit::Tunnel));
+        assert_eq!(aliases.len(), 2);
+
+        let many = (0..MAX_ALIASES)
+            .map(|index| format!("host{index}.example"))
+            .collect::<Vec<_>>();
+        assert!(!aliases.record(DomainExit::Direct, &many));
+        assert_eq!(aliases.len(), MAX_ALIASES);
+        // Known names still record once the table is full.
+        assert!(aliases.record(DomainExit::Tunnel, &names(&["lb.example.net"])));
+        assert_eq!(aliases.exit_for("lb.example.net"), Some(DomainExit::Tunnel));
     }
 
     #[test]
