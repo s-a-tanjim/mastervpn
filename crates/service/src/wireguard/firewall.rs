@@ -166,7 +166,7 @@ impl GuardPolicy {
             || self.destinations.is_empty()
             || self.destinations.len() > MAX_DESTINATIONS
             || self.destinations != IpNet::aggregate(&self.destinations)
-            || self.blocked.len() > 16
+            || self.blocked.len() > MAX_DESTINATIONS
             || self.blocked != IpNet::aggregate(&self.blocked)
             || self.endpoints.is_empty()
             || self.endpoints.len() > 64

@@ -91,6 +91,8 @@ pub trait ObservedEngine: TunnelEngine {
 struct Tunnel {
     device: TunDevice,
     plan: TunPlan,
+    /// The selection narrowed to the families this tunnel carries.
+    routes: RoutePlan,
 }
 
 /// Owns engine shutdown and a locked recovery journal. Dropping joins the
@@ -223,7 +225,7 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             let addresses: Vec<_> = tunnel.plan.addresses().iter().map(|a| a.address).collect();
             self.backend.verify_addresses(index, &addresses).await?;
             self.backend
-                .verify_routes(index, routing::table_id(self.id).get(), &self.routes)
+                .verify_routes(index, routing::table_id(self.id).get(), &tunnel.routes)
                 .await?;
             let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
             self.backend.verify_dns(index, &dns).await?;
@@ -491,12 +493,21 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             self.target.address().ip(),
         )
         .map_err(|_| EngineError::OpenVpn)?;
+        let routes = self
+            .routes
+            .clone()
+            .carried_by(plan.carries(true), plan.carries(false))
+            .map_err(|_| EngineError::OpenVpn)?;
         self.backend.dns_available().await?;
         self.current()?;
         self.policy = self.journal.prepare_tun(plan.dns().clone())?;
         let device = self.backend.create_tun(self.id, plan.mtu()).await?;
         let index = device.index;
-        self.tunnel = Some(Tunnel { device, plan });
+        self.tunnel = Some(Tunnel {
+            device,
+            plan,
+            routes,
+        });
         self.journal.record_index(index)?;
         let addresses: Vec<_> = self
             .tunnel
@@ -538,8 +549,9 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
         self.backend.apply_dns(index, &dns).await?;
         self.owned_tun(index).await?;
+        let routes = &self.tunnel.as_ref().unwrap().routes;
         self.backend
-            .apply_routes(index, routing::table_id(self.id).get(), &self.routes)
+            .apply_routes(index, routing::table_id(self.id).get(), routes)
             .await?;
         self.owned_tun(index).await?;
         self.backend

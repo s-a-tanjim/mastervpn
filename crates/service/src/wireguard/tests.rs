@@ -59,6 +59,8 @@ pub(super) struct FakeBackend {
     dns: Option<DnsPlan>,
     uncertain_dns: bool,
     pub(super) guard_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Destinations and blocked prefixes of the last applied route plan.
+    pub(super) applied_routes: Option<(Vec<ipnet::IpNet>, Vec<ipnet::IpNet>)>,
     /// Delete the link when this step runs, then fail it, as a concurrent
     /// `ip link del` would.
     lose_link_at: Option<&'static str>,
@@ -310,9 +312,10 @@ impl Backend for FakeBackend {
         &mut self,
         index: u32,
         _table: u32,
-        _plan: &RoutePlan,
+        plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         assert_eq!(index, 42);
+        self.applied_routes = Some((plan.destinations().to_vec(), plan.blocked().to_vec()));
         self.owned_routes = true;
         self.owned_rules = true;
         self.step("apply_routes")
@@ -326,9 +329,16 @@ impl Backend for FakeBackend {
         &mut self,
         _index: u32,
         _table: u32,
-        _plan: &RoutePlan,
+        plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         self.step("verify_routes")?;
+        // Verification checks the plan that was applied, never another one.
+        if let Some((destinations, blocked)) = &self.applied_routes {
+            assert_eq!(
+                (plan.destinations(), plan.blocked()),
+                (&destinations[..], &blocked[..])
+            );
+        }
         if self.owned_routes && self.owned_rules {
             Ok(())
         } else {

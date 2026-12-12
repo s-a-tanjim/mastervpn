@@ -122,11 +122,43 @@ fn full_tunnel_requires_explicit_dual_stack_selection_and_addresses() {
             .iter()
             .all(|route| route.prefix_len() == 0)
     );
+    assert!(plan.carries(true) && plan.carries(false));
+}
+
+#[test]
+fn an_ipv4_only_server_carries_the_ipv4_part_and_leaves_ipv6_to_be_blocked() {
+    // Like VPN Gate: one IPv4 address, redirect-gateway for IPv4, no IPv6.
+    let mut offer = fixture();
     offer.address_count = 1;
-    offer.redirect_ipv6 = 0;
+    offer.route_count = 0;
+    offer.redirect_ipv4 = 1;
+    offer.redirect_flags = 1 | 2 | 256;
+    let plan = compile(&offer, &["0.0.0.0/0", "::/0"]).unwrap();
+    assert_eq!(
+        plan.destinations(),
+        &["0.0.0.0/0".parse::<IpNet>().unwrap()]
+    );
+    assert!(plan.carries(true) && !plan.carries(false));
+    // The IPv6 resolver is unreachable through this tunnel, so it is skipped.
+    assert_eq!(
+        plan.dns().servers(),
+        &["10.8.0.1".parse::<IpAddr>().unwrap()]
+    );
+    // A selection with nothing the tunnel can carry is still refused.
+    assert_eq!(
+        compile(&offer, &["::/0"]).err(),
+        Some(PolicyError::AddressFamily.into())
+    );
+    // An IPv6 address without any IPv6 route does not carry IPv6 either.
+    offer.address_count = 2;
+    let plan = compile(&offer, &["0.0.0.0/0", "::/0"]).unwrap();
+    assert!(!plan.carries(false));
+    // Without a reachable resolver in a carried family, DNS is still required.
+    offer.dns[0] = offer.dns[1];
+    offer.dns_count = 1;
     assert_eq!(
         compile(&offer, &["0.0.0.0/0", "::/0"]).err(),
-        Some(PolicyError::AddressFamily.into())
+        Some(PolicyError::DnsRequired.into())
     );
 }
 

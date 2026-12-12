@@ -181,6 +181,17 @@ const LOCAL_IPV4: [&str; 9] = [
     "240.0.0.0/4",
 ];
 
+/// Traffic that never leaves the local link: link-local, multicast and the
+/// limited broadcast (DHCP), which address configuration and neighbor
+/// discovery need. Blocking a family never blocks these.
+const LINK_SCOPE: [&str; 5] = [
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+    "fe80::/10",
+    "ff00::/8",
+];
+
 /// All of IPv6 except link-local `fe80::/10` and multicast `ff00::/8`, which
 /// neighbor discovery, SLAAC and DHCPv6 need and which never leave the link.
 const BLOCKED_IPV6: [&str; 9] = [
@@ -231,6 +242,42 @@ impl RoutePlan {
             .collect()
     }
 
+    /// The plan for a tunnel that carries only some address families, such as
+    /// a server that assigns no IPv6. Selected destinations of a missing family
+    /// are blocked instead of refusing the connection: they neither leave
+    /// directly nor wait on a tunnel that would drop them. Only a selection
+    /// with nothing the tunnel can carry is refused.
+    pub fn carried_by(self, ipv4: bool, ipv6: bool) -> Result<Self, PolicyError> {
+        let (destinations, dropped): (Vec<IpNet>, Vec<IpNet>) = self
+            .destinations
+            .iter()
+            .partition(|prefix| if prefix.addr().is_ipv4() { ipv4 } else { ipv6 });
+        if dropped.is_empty() {
+            return Ok(self);
+        }
+        if destinations.is_empty() {
+            return Err(PolicyError::AddressFamily);
+        }
+        // Link-scope traffic never leaves the link, and the host still needs it.
+        let mut dropped = dropped;
+        for hole in LINK_SCOPE {
+            let hole: IpNet = hole.parse().expect("constant network");
+            dropped = dropped
+                .into_iter()
+                .flat_map(|prefix| subtract(prefix, &hole))
+                .collect();
+        }
+        let blocked = IpNet::aggregate(&[self.blocked.as_slice(), &dropped].concat());
+        if blocked.len() > MAX_DESTINATIONS {
+            return Err(PolicyError::DestinationLimit);
+        }
+        Ok(Self {
+            destinations,
+            blocked,
+            before_local: self.before_local,
+        })
+    }
+
     /// Explicit user-selected OS destinations before OpenVPN negotiation. This
     /// grants no peer authorization; WireGuard callers must use `compile`.
     pub fn from_destinations(destinations: &[IpNet]) -> Result<Self, PolicyError> {
@@ -272,12 +319,6 @@ impl RoutePlan {
         if destinations.is_empty() || destinations.len() > MAX_DESTINATIONS {
             return Err(PolicyError::DestinationLimit);
         }
-        if destinations
-            .iter()
-            .any(|prefix| !authorized.iter().any(|allowed| allowed.contains(prefix)))
-        {
-            return Err(PolicyError::UnauthorizedDestination);
-        }
         if config.addresses().iter().any(|address| {
             address.addr().is_unspecified()
                 || address.addr().is_multicast()
@@ -285,16 +326,25 @@ impl RoutePlan {
         }) {
             return Err(PolicyError::InvalidAddress);
         }
-        for prefix in &destinations {
-            if !config
+        // A family needs both an interface address and a peer that accepts it.
+        let carries = |ipv4: bool| {
+            config
                 .addresses()
                 .iter()
-                .any(|address| address.addr().is_ipv4() == prefix.addr().is_ipv4())
-            {
-                return Err(PolicyError::AddressFamily);
-            }
+                .any(|address| address.addr().is_ipv4() == ipv4)
+                && authorized
+                    .iter()
+                    .any(|allowed| allowed.addr().is_ipv4() == ipv4)
+        };
+        let plan = Self::new(destinations).carried_by(carries(true), carries(false))?;
+        if plan
+            .destinations
+            .iter()
+            .any(|prefix| !authorized.iter().any(|allowed| allowed.contains(prefix)))
+        {
+            return Err(PolicyError::UnauthorizedDestination);
         }
-        Ok(Self::new(destinations))
+        Ok(plan)
     }
 
     /// At least half of public IPv4 goes through the tunnel: the whole IPv4
@@ -828,13 +878,106 @@ mod tests {
         }
         let v4_only = config(&FIXTURE.replace(", fd00::2/128", ""));
         assert_eq!(
-            RoutePlan::compile(&v4_only, RouteSelection::Full).unwrap_err(),
+            RoutePlan::compile(
+                &v4_only,
+                RouteSelection::Include(vec!["fd00::/8".parse().unwrap()])
+            )
+            .unwrap_err(),
             PolicyError::AddressFamily
         );
         let invalid = config(&FIXTURE.replace("10.8.0.2/32", "127.0.0.2/32"));
         assert_eq!(
             RoutePlan::compile(&invalid, RouteSelection::Profile).unwrap_err(),
             PolicyError::InvalidAddress
+        );
+    }
+
+    #[test]
+    fn a_family_the_tunnel_cannot_carry_is_blocked_instead_of_refused() {
+        let v4_only = config(&FIXTURE.replace(", fd00::2/128", ""));
+        let full = RoutePlan::compile(&v4_only, RouteSelection::Full).unwrap();
+        assert_eq!(
+            full.destinations(),
+            &["0.0.0.0/0".parse::<IpNet>().unwrap()]
+        );
+        // The same block an IPv4-only selection gets: link-scope IPv6 stays open.
+        let ipv4_only = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
+        assert_eq!(full.blocked(), ipv4_only.blocked());
+        assert!(!full.blocked().iter().any(|prefix| {
+            prefix.contains(&"fe80::1".parse::<IpAddr>().unwrap())
+                || prefix.contains(&"ff02::1".parse::<IpAddr>().unwrap())
+        }));
+
+        // The user's own carve-outs stay direct; only what was meant for the
+        // tunnel is blocked.
+        let lan: IpNet = "fd17:625c:f037:2::/64".parse().unwrap();
+        let without_lan =
+            RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+                .unwrap()
+                .excluding(&[lan])
+                .unwrap()
+                .carried_by(true, false)
+                .unwrap();
+        assert_eq!(
+            without_lan.destinations(),
+            &["0.0.0.0/0".parse::<IpNet>().unwrap()]
+        );
+        assert!(
+            !without_lan
+                .blocked()
+                .iter()
+                .any(|prefix| prefix.contains(&lan))
+        );
+        for address in ["2606:4700::1", "fd17:625c:f037:3::1"] {
+            let address: IpAddr = address.parse().unwrap();
+            assert!(
+                without_lan
+                    .blocked()
+                    .iter()
+                    .any(|prefix| prefix.contains(&address))
+            );
+        }
+
+        // An IPv6-only tunnel blocks IPv4 the same way, keeping DHCP and
+        // link-local IPv4 open.
+        let ipv6_only =
+            RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+                .unwrap()
+                .carried_by(false, true)
+                .unwrap();
+        assert_eq!(
+            ipv6_only.destinations(),
+            &["::/0".parse::<IpNet>().unwrap()]
+        );
+        for (address, blocked) in [
+            ("8.8.8.8", true),
+            ("255.255.255.255", false),
+            ("169.254.1.1", false),
+            ("224.0.0.251", false),
+        ] {
+            let address: IpAddr = address.parse().unwrap();
+            assert_eq!(
+                ipv6_only
+                    .blocked()
+                    .iter()
+                    .any(|prefix| prefix.contains(&address)),
+                blocked,
+                "{address}"
+            );
+        }
+
+        // A family is carried only if the peer also accepts it.
+        let v4_peer = config(&FIXTURE.replace("0.0.0.0/0, ::/0", "0.0.0.0/0"));
+        let plan = RoutePlan::compile(&v4_peer, RouteSelection::Full).unwrap();
+        assert_eq!(
+            plan.destinations(),
+            &["0.0.0.0/0".parse::<IpNet>().unwrap()]
+        );
+        // Within a carried family, the peer must still accept every destination.
+        let narrow_peer = config(&FIXTURE.replace("0.0.0.0/0, ::/0", "10.0.0.0/8, ::/0"));
+        assert_eq!(
+            RoutePlan::compile(&narrow_peer, RouteSelection::Full).unwrap_err(),
+            PolicyError::UnauthorizedDestination
         );
     }
 

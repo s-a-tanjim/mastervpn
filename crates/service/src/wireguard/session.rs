@@ -429,15 +429,23 @@ mod tests {
         assert!(
             Configuration::parse(limited.into(), false, Some(vec!["0.0.0.0/0".into()])).is_err()
         );
+        // Without an IPv6 address the IPv6 part is blocked, not tunneled.
         let ipv4 = source.replace(", fd00::2/128", "");
-        assert!(
-            Configuration::parse(
-                ipv4.into(),
-                false,
-                Some(vec!["10.8.0.0/24".into(), "fd00::/64".into()])
-            )
-            .is_err()
+        let narrowed = Configuration::parse(
+            ipv4.clone().into(),
+            false,
+            Some(vec!["10.8.0.0/24".into(), "fd00::/64".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            narrowed.routes.destinations(),
+            &["10.8.0.0/24".parse::<ipnet::IpNet>().unwrap()]
         );
+        assert_eq!(
+            narrowed.routes.blocked(),
+            &["fd00::/64".parse::<ipnet::IpNet>().unwrap()]
+        );
+        assert!(Configuration::parse(ipv4.into(), false, Some(vec!["fd00::/64".into()])).is_err());
     }
 
     #[tokio::test]

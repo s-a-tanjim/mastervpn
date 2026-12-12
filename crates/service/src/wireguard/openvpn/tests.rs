@@ -473,6 +473,32 @@ async fn negotiated_policy_is_durable_and_verified_before_tun_handoff_and_cleanu
 }
 
 #[tokio::test]
+async fn an_ipv4_only_server_tunnels_ipv4_and_blocks_the_selected_ipv6() {
+    let directory = Directory::new();
+    let (host, observed, _cancel) = fixture(&directory);
+    // The selection is dual-stack; the server assigns and routes only IPv4.
+    let mut offer = tun_offer(&host.target);
+    offer.address_count = 1;
+    offer.redirect_ipv6 = 0;
+    offer.redirect_flags = 1 | 2 | 256;
+    observed.borrow_mut().tun_offer = offer;
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    assert_eq!(observed.borrow().tun_approvals, [7]);
+    let ipv4_only = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert_eq!(destinations, ipv4_only.destinations());
+    assert_eq!(blocked, ipv4_only.blocked());
+    // Later checks verify the narrowed plan, and the pinned selection is kept
+    // for a retry whose server might offer IPv6.
+    host.verify().await.unwrap();
+    assert_eq!(host.routes.destinations().len(), 2);
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
 async fn failed_negotiation_never_hands_off_and_retains_recoverable_guard() {
     for stage in [
         "policy",

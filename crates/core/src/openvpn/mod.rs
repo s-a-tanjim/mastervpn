@@ -42,6 +42,8 @@ pub struct TunPlan {
     mtu: u16,
     addresses: Vec<TunnelAddress>,
     destinations: Vec<IpNet>,
+    /// IPv4, IPv6: whether the server both addresses and routes the family.
+    carried: [bool; 2],
     dns: DnsPlan,
 }
 
@@ -51,7 +53,9 @@ impl TunPlan {
     /// Like WireGuard's AllowedIPs, the server's routes bound the selection: each
     /// selected destination must lie inside them, and only the selection is routed
     /// and guarded. Offered routes outside it stay on the ordinary path, so a user
-    /// can keep, for example, the local network off the tunnel. Net30 (Core's
+    /// can keep, for example, the local network off the tunnel. A selected family
+    /// the server neither addresses nor routes is left out (see `carries`) for
+    /// the caller to block; a selection with nothing carried is refused. Net30 (Core's
     /// default without `topology`) is an IPv4 /30 whose gateway is the server's
     /// peer address.
     pub fn compile(
@@ -127,12 +131,6 @@ impl TunPlan {
                 return Err(TunPolicyError::Unsupported);
             }
         }
-        if selected
-            .iter()
-            .any(|prefix| !families[usize::from(prefix.addr().is_ipv6())])
-        {
-            return Err(PolicyError::AddressFamily.into());
-        }
         validate_redirects(offer.redirect_flags, redirects, families)?;
         let mut proposed = Vec::new();
         for entry in &offer.routes[..offer.route_count as usize] {
@@ -154,11 +152,26 @@ impl TunPlan {
             }
         }
         let offered = IpNet::aggregate(&proposed);
-        let destinations = IpNet::aggregate(&selected.to_vec());
-        if destinations.is_empty()
-            || !destinations
-                .iter()
-                .all(|wanted| offered.iter().any(|route| route.contains(wanted)))
+        // A family the server neither addresses nor routes is not carried; the
+        // caller blocks its part of the selection (RoutePlan::carried_by).
+        let mut carried = [false; 2];
+        for family in 0..2 {
+            carried[family] = families[family]
+                && offered
+                    .iter()
+                    .any(|route| usize::from(route.addr().is_ipv6()) == family);
+        }
+        let destinations: Vec<IpNet> = selected
+            .iter()
+            .copied()
+            .filter(|prefix| carried[usize::from(prefix.addr().is_ipv6())])
+            .collect();
+        if destinations.is_empty() {
+            return Err(PolicyError::AddressFamily.into());
+        }
+        if !destinations
+            .iter()
+            .all(|wanted| offered.iter().any(|route| route.contains(wanted)))
         {
             return Err(TunPolicyError::Routes);
         }
@@ -174,6 +187,11 @@ impl TunPlan {
             .iter()
             .map(|server| ip(server.address))
             .collect::<Result<Vec<_>, _>>()?;
+        // A resolver the tunnel cannot reach is skipped, never used directly.
+        let servers: Vec<_> = servers
+            .into_iter()
+            .filter(|server| carried[usize::from(server.is_ipv6())])
+            .collect();
         let dns = DnsPlan::from_servers(&servers, &destinations)?;
         Ok(Self {
             generation: offer.generation,
@@ -181,8 +199,14 @@ impl TunPlan {
             mtu: offer.mtu as u16,
             addresses,
             destinations,
+            carried,
             dns,
         })
+    }
+
+    /// Whether the tunnel carries IPv4 (`true`) or IPv6 (`false`) traffic.
+    pub fn carries(&self, ipv4: bool) -> bool {
+        self.carried[usize::from(!ipv4)]
     }
 
     pub fn generation(&self) -> u64 {
