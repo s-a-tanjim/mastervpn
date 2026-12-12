@@ -84,6 +84,34 @@ fn credential_id(id: &str) -> Result<String, String> {
     Ok(canonical)
 }
 
+/// A stored row's name, summary JSON, revision and credential slot.
+type StoredRow = (String, String, u32, String);
+
+fn decode(id: &str, row: StoredRow) -> Result<(ProfileRecord, String), String> {
+    let (name, summary, revision, credential) = row;
+    let mut summary: ProfileSummary = serde_json::from_str(&summary).map_err(
+        |_| "Stored profile metadata is damaged. Restore a backup or remove the affected profile.",
+    )?;
+    // Older schema-3 summaries persisted a build capability as a profile warning.
+    // Remove only that known obsolete message; settings integrity stays strict.
+    if summary.protocol == Protocol::OpenVPN {
+        summary.warnings.retain(|warning| warning != "OpenVPN connections and settings editing are not available yet. This profile can be saved for later use.");
+    }
+    if revision == 0 {
+        return Err("Stored profile revision is invalid.".into());
+    }
+    Ok((
+        ProfileRecord {
+            id: id.into(),
+            name,
+            summary,
+            storage: StorageMode::Keychain,
+            revision,
+        },
+        credential_id(&credential)?,
+    ))
+}
+
 impl<V: CredentialStore> ProfileStore<V> {
     pub fn open(directory: &Path, vault: V) -> Result<Self, String> {
         let mut options = OpenOptions::new();
@@ -174,37 +202,12 @@ impl<V: CredentialStore> ProfileStore<V> {
             .query_row(
                 "SELECT name, summary, revision, credential_id FROM profiles WHERE id = ?1",
                 [id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, u32>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(database_error)?
             .ok_or("This profile no longer exists. Refresh the profile list.")?;
-        let mut summary: ProfileSummary = serde_json::from_str(&row.1).map_err(|_| "Stored profile metadata is damaged. Restore a backup or remove the affected profile.")?;
-        // Older schema-3 summaries persisted a build capability as a profile warning.
-        // Remove only that known obsolete message; settings integrity stays strict.
-        if summary.protocol == Protocol::OpenVPN {
-            summary.warnings.retain(|warning| warning != "OpenVPN connections and settings editing are not available yet. This profile can be saved for later use.");
-        }
-        if row.2 == 0 {
-            return Err("Stored profile revision is invalid.".into());
-        }
-        Ok((
-            ProfileRecord {
-                id: id.into(),
-                name: row.0,
-                summary,
-                storage: StorageMode::Keychain,
-                revision: row.2,
-            },
-            credential_id(&row.3)?,
-        ))
+        decode(id, row)
     }
 
     pub fn record(&self, id: &str) -> Result<ProfileRecord, String> {
@@ -216,16 +219,30 @@ impl<V: CredentialStore> ProfileStore<V> {
     }
 
     pub fn list(&self) -> Result<Vec<ProfileRecord>, String> {
+        // One query for every stored row; the tray reads this list every few seconds.
         let mut statement = self
             .db
-            .prepare("SELECT id FROM profiles")
+            .prepare_cached("SELECT id, name, summary, revision, credential_id FROM profiles")
             .map_err(database_error)?;
-        let ids = statement
-            .query_map([], |r| r.get::<_, String>(0))
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                ))
+            })
             .map_err(database_error)?;
         let mut records = Vec::new();
-        for id in ids {
-            records.push(self.record(&id.map_err(database_error)?)?);
+        for row in rows {
+            let (id, row) = row.map_err(database_error)?;
+            // Keep `record`'s identity check: only canonical stored IDs are readable.
+            if valid_id(&id)? != id {
+                return Err("This profile no longer exists. Refresh the profile list.".into());
+            }
+            records.push(match self.session.get(&id) {
+                Some((record, _)) => record.clone(),
+                None => decode(&id, row)?.0,
+            });
         }
         records.extend(self.session.values().map(|(record, _)| record.clone()));
         records.sort_by(|a, b| {
