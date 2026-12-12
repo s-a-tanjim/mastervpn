@@ -46,21 +46,21 @@ const status: RuntimeStatus = {
 const noop = () => {};
 
 describe("saved OpenVPN profile", () => {
-  it("shows server-proposed fields and enables endpoint editing", () => {
+  it("hides values the server decides and enables endpoint editing", () => {
     const html = renderToStaticMarkup(
       <Connections
         profiles={[profile]}
-        selected={profile}
-        onSelect={noop}
+        managed={profile}
+        onManage={noop}
         onImport={noop}
         onRename={noop}
         onDelete={noop}
         onEdit={noop}
       />,
     );
-    expect(html).toContain("Negotiated on connection");
-    expect(html).toContain("Assigned on connection");
-    expect(html).toContain("Proposed by the server");
+    expect(html).not.toContain("Negotiated on connection");
+    expect(html).not.toContain("Assigned on connection");
+    expect(html).not.toContain("Proposed by the server");
     expect(html).toContain("Edit settings");
     expect(html).not.toContain('disabled=""');
     expect(html).toContain("Rename");
@@ -81,15 +81,13 @@ describe("saved OpenVPN profile", () => {
         onConnect={noop}
         onDisconnect={noop}
         onImport={noop}
-        onManage={noop}
       />,
     );
     expect(html).toContain(
       "The connected controller does not support OpenVPN.",
     );
-    // Values decided at connection time stay on the manage view.
+    // Profile facts and notes live on Connections only.
     expect(html).not.toContain("Negotiated on connection");
-    expect(html).toContain("1 profile note");
   });
   it("uses protocol capabilities while retaining the build gate", () => {
     const openvpn: RuntimeStatus = {

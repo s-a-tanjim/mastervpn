@@ -269,13 +269,6 @@ pub enum ImportStep {
 
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct DiagnosticPreview {
-    pub token: String,
-    pub content: String,
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
 pub struct RuntimeStatus {
     pub platform: String,
     pub version: String,

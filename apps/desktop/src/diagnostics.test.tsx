@@ -97,9 +97,8 @@ describe("diagnostic presentation", () => {
     expect(html).toContain("Traffic protection is blocking");
     expect(html).toContain("The tunnel connection was interrupted");
     expect(html.indexOf("+9s")).toBeLessThan(html.indexOf("+5s"));
-    expect(html).toContain("Preview support report");
-    expect(html).toContain("Open the desktop app to prepare a report.");
-    expect(html).not.toContain("Support report JSON");
+    expect(html).toContain("Copy diagnostics");
+    expect(html).not.toContain("support report");
   });
 
   it("distinguishes an unavailable timeline from a controller with no recorded changes", () => {

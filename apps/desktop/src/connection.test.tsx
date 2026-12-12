@@ -56,7 +56,6 @@ function render(
       onConnect={() => {}}
       onDisconnect={() => {}}
       onImport={() => {}}
-      onManage={() => {}}
     />,
   );
 }
@@ -98,8 +97,8 @@ describe("controller snapshot presentation", () => {
       "Selected destinations, 2 protected routes",
     );
     expect(connectionPanel).not.toContain("Full tunnel");
-    expect(html).toContain("Saved profile settings");
-    expect(html).toContain("Full tunnel");
+    // The saved profile's settings live on Connections only.
+    expect(html).not.toContain("Full tunnel");
     // Local network access keeps the chosen mode and says what was left out.
     const lan = render(
       {

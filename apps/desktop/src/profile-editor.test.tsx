@@ -141,11 +141,9 @@ describe("profile editing presentation", () => {
         onConnect={() => {}}
         onDisconnect={() => {}}
         onImport={() => {}}
-        onManage={() => {}}
       />,
     );
-    expect(html).toContain("The active session uses revision 1");
-    expect(html).toContain("Saved profile settings");
+    expect(html).toContain("Connected with older settings");
     expect(html).toContain("Session routing is unverified");
   });
 });

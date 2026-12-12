@@ -484,6 +484,11 @@ function DomainLimits({ wireguard }: { wireguard: boolean }) {
 type Point = { x: number; y: number };
 type Geometry = { width: number; height: number; ports: Record<string, Point> };
 type Drag = { id: string; point: Point; over: ExitId | null; moved: boolean };
+/** Added and left as it was: still the generated name and nothing entered. */
+function untouched(rule: MapRule): boolean {
+  return rule.networks.trim() === "" && /^Destination \d+$/.test(rule.name);
+}
+
 /** How a wire is drawn: any VPN exit is the tunnel, Direct is hollow. */
 type Path = "vpn" | "direct" | "none";
 type ExitOption = { exit: ExitId; label: string };
@@ -550,6 +555,60 @@ function RoutingGraph({
   }, []);
   // Port positions follow the DOM layout, so wires are re-measured after each render.
   useLayoutEffect(measure);
+
+  const latest = useRef({ map, onChange });
+  latest.current = { map, onChange };
+  /** Collapses a card; a destination left untouched since it was added goes away. */
+  const close = useCallback((id: string): boolean => {
+    setOpen((current) => (current === id ? null : current));
+    const { map, onChange } = latest.current;
+    const rule = map.rules.find((item) => item.id === id);
+    if (!rule || !untouched(rule)) return false;
+    onChange({ ...map, rules: map.rules.filter((item) => item.id !== id) });
+    return true;
+  }, []);
+  // A click that starts outside the open card collapses it, after the click
+  // has done its own work (opening another card, saving, …).
+  const pressed = useRef<{ id: string; outside: boolean } | null>(null);
+  useEffect(() => {
+    if (open === null) return;
+    const down = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const inside = Boolean(
+        target?.closest(
+          "li.routing-rule[data-open], dialog[open], .routing-port",
+        ),
+      );
+      pressed.current = { id: open, outside: !inside };
+    };
+    const click = () => {
+      const press = pressed.current;
+      pressed.current = null;
+      // After React has rendered that click, so `latest` holds its result.
+      if (press?.outside) setTimeout(() => close(press.id));
+    };
+    document.addEventListener("pointerdown", down, true);
+    document.addEventListener("click", click);
+    return () => {
+      document.removeEventListener("pointerdown", down, true);
+      document.removeEventListener("click", click);
+    };
+  }, [open, close]);
+  const onEscape = (event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key !== "Escape" || open === null) return;
+    const card = (event.target as Element).closest("li.routing-rule");
+    if (!card?.hasAttribute("data-open")) return;
+    event.preventDefault();
+    const removed = close(open);
+    const face = card.querySelector<HTMLElement>(".routing-node-face");
+    if (!removed) face?.focus();
+    else
+      requestAnimationFrame(() =>
+        board.current
+          ?.querySelector<HTMLElement>(".routing-add-button")
+          ?.focus(),
+      );
+  };
   useEffect(() => {
     const element = board.current;
     if (!element || typeof ResizeObserver === "undefined") return;
@@ -829,7 +888,11 @@ function RoutingGraph({
 
             <div className="routing-column routing-column-rules">
               <p className="routing-column-title">To</p>
-              <ul className="routing-rules" aria-label="Destinations">
+              <ul
+                className="routing-rules"
+                aria-label="Destinations"
+                onKeyDown={onEscape}
+              >
                 {map.rules.map((rule) => (
                   <RuleNode
                     key={rule.id}
@@ -842,7 +905,9 @@ function RoutingGraph({
                     held={drag?.id === rule.id}
                     issues={issuesFor(rule.id)}
                     port={port(rule.id)}
-                    onToggle={() => setOpen(open === rule.id ? null : rule.id)}
+                    onToggle={() =>
+                      open === rule.id ? close(rule.id) : setOpen(rule.id)
+                    }
                     onUpdate={(patch) => update(rule.id, patch)}
                     onRemove={() => {
                       setOpen(null);

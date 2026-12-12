@@ -147,9 +147,9 @@ describe("measured traffic presentation", () => {
     );
     expect(live).toContain("1.0 KiB/s");
     expect(live).toContain("0 B/s");
-    expect(live).toContain("8.0 PiB received");
+    expect(live).toContain("8.0 PiB total");
     expect(live).toContain("Last handshake");
-    expect(live).toContain("1 of 1 peer");
+    expect(live).not.toContain("of 1 peer");
     expect(live).not.toContain("Measurements are paused");
     // Latency appears only for sessions the controller can probe.
     expect(live).not.toContain("Latency");
@@ -169,7 +169,7 @@ describe("measured traffic presentation", () => {
       />,
     );
     expect(paused).not.toContain("1.0 KiB/s");
-    expect(paused).toContain("8.0 PiB received");
+    expect(paused).toContain("8.0 PiB total");
     expect(paused).toContain("Measurements are paused or unavailable");
     expect(paused).toContain("may omit traffic");
   });

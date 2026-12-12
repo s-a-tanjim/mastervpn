@@ -1,4 +1,4 @@
-import { Power, RefreshCw, Settings2 } from "lucide-react";
+import { Power, RefreshCw } from "lucide-react";
 import type {
   DomainActivity,
   ProfileRecord,
@@ -13,18 +13,23 @@ import {
   protectionLabel,
 } from "../connection";
 import { routingLabel } from "../profile";
-import type { TrafficHistory } from "../traffic";
+import { formatDuration, type TrafficHistory } from "../traffic";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
-import { ProfileDetails } from "./ProfileDetails";
 import { Traffic } from "./Traffic";
 import { ProtectionDot, StatusDot } from "@/components/app/status-dot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
 import { FormWarning } from "@/components/app/form-field";
 
 export function Overview({
+  profiles = [],
   selected,
+  onSelect,
   activeProfile,
   status,
   pending,
@@ -35,9 +40,10 @@ export function Overview({
   onConnect,
   onDisconnect,
   onImport,
-  onManage,
 }: {
+  profiles?: ProfileRecord[];
   selected?: ProfileRecord;
+  onSelect?: (id: string) => void;
   activeProfile?: ProfileRecord;
   status: RuntimeStatus | null;
   pending: boolean;
@@ -48,7 +54,6 @@ export function Overview({
   onConnect: () => void;
   onDisconnect: () => void;
   onImport: () => void;
-  onManage: (id: string) => void;
 }) {
   const connection = status?.connection;
   const active = Boolean(connection?.session);
@@ -123,13 +128,31 @@ export function Overview({
           <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
             <div className="grid min-w-0 gap-2.5">
               <div className="flex min-w-0 items-center gap-2">
-                <h2 className="truncate text-xl font-semibold tracking-tight">
-                  {displayed
-                    ? displayed.name
-                    : active
-                      ? "VPN session"
-                      : "Review connection status"}
-                </h2>
+                {!active && selected && profiles.length > 1 && onSelect ? (
+                  <h2 className="min-w-0">
+                    <NativeSelect
+                      aria-label="Profile"
+                      value={selected.id}
+                      disabled={pending}
+                      onChange={(e) => onSelect(e.target.value)}
+                      className="h-9 max-w-[28rem] truncate py-0 text-base leading-9 font-semibold"
+                    >
+                      {profiles.map((profile) => (
+                        <NativeSelectOption key={profile.id} value={profile.id}>
+                          {profile.name}
+                        </NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  </h2>
+                ) : (
+                  <h2 className="truncate text-xl font-semibold tracking-tight">
+                    {displayed
+                      ? displayed.name
+                      : active
+                        ? "VPN session"
+                        : "Review connection status"}
+                  </h2>
+                )}
                 {displayed && (
                   <Badge variant="outline">{displayed.summary.protocol}</Badge>
                 )}
@@ -146,6 +169,11 @@ export function Overview({
                   <span role="status" aria-live="polite">
                     {connectionLabel(connection)}
                   </span>
+                  {active && connection?.statistics && (
+                    <span className="font-normal text-muted-foreground tabular-nums">
+                      · {formatDuration(connection.statistics.connectedMillis)}
+                    </span>
+                  )}
                 </span>
                 <span className="flex items-center gap-2 text-sm text-muted-foreground">
                   <ProtectionDot protection={connection?.protection} />
@@ -154,15 +182,6 @@ export function Overview({
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
-              {displayed && (
-                <Button
-                  variant="outline"
-                  onClick={() => onManage(displayed.id)}
-                >
-                  <Settings2 />
-                  Manage connection
-                </Button>
-              )}
               {controllable ? (
                 <Button
                   variant={
@@ -215,25 +234,8 @@ export function Overview({
       <Traffic statistics={connection?.statistics ?? null} history={history} />
       {newerSettings && (
         <FormWarning>
-          The active session uses revision{" "}
-          {connection?.session?.profileRevision}. The saved settings below are
-          revision {displayed?.revision}; disconnect and reconnect to apply
-          them.
+          Connected with older settings. Reconnect to apply the saved ones.
         </FormWarning>
-      )}
-      {displayed && (
-        <Card>
-          <CardHeader>
-            <CardTitle>
-              <h2>
-                {active ? "Saved profile settings" : "Connection details"}
-              </h2>
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="grid gap-4">
-            <ProfileDetails profile={displayed} compact />
-          </CardContent>
-        </Card>
       )}
     </div>
   );

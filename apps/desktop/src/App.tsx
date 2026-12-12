@@ -8,7 +8,6 @@ import {
   BreadcrumbItem,
   BreadcrumbList,
   BreadcrumbPage,
-  BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import {
   SidebarInset,
@@ -63,10 +62,20 @@ function initialTheme(): Theme {
   }
 }
 
+const SELECTED_KEY = "mastervpn-selected-profile";
+function loadSelected(): string | null {
+  try {
+    return localStorage.getItem(SELECTED_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   const [page, setPage] = useState<Page>("overview");
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(loadSelected);
+  const [managedId, setManagedId] = useState<string | null>(null);
   const [controller] = useState(() => new ControllerState(backend));
   const {
     status,
@@ -104,6 +113,15 @@ export function App() {
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const [appliedRouting, setAppliedRouting] = useState(loadApplied);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
+  // Connections manages a profile without changing what Connect starts.
+  const managed = profiles.find((p) => p.id === managedId) ?? selected;
+  useEffect(() => {
+    try {
+      if (selectedId) localStorage.setItem(SELECTED_KEY, selectedId);
+    } catch {
+      /* The choice is a convenience; losing it is harmless. */
+    }
+  }, [selectedId]);
   const waitingSession = authenticationSession(status);
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
   useEffect(
@@ -320,11 +338,11 @@ export function App() {
   }
 
   async function openSettings() {
-    if (!selected || busy) return;
+    if (!managed || busy) return;
     setBusy(true);
     setError("");
     try {
-      setSettings(await backend.settings(selected.id));
+      setSettings(await backend.settings(managed.id));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -348,24 +366,25 @@ export function App() {
   }
 
   async function editProfile() {
-    if (!selected || busy) return;
+    if (!managed || busy) return;
     setBusy(true);
     setError("");
     try {
       if (editing === "delete") {
-        await backend.delete(selected.id);
-        setProfiles((current) => current.filter((p) => p.id !== selected.id));
-        setSelectedId(null);
-        const id = selected.id;
+        const id = managed.id;
+        await backend.delete(id);
+        setProfiles((current) => current.filter((p) => p.id !== id));
+        if (selectedId === id) setSelectedId(null);
+        setManagedId(null);
         setRoutingDraft((draft) => draft && withoutProfile(draft, id));
         if (routingMap && withoutProfile(routingMap, id) !== routingMap)
           storeRouting(withoutProfile(routingMap, id));
         setMessage("Local profile and stored credentials removed.");
       } else {
-        await backend.rename(selected.id, name.trim());
+        await backend.rename(managed.id, name.trim());
         setProfiles((current) =>
           current.map((p) =>
-            p.id === selected.id ? { ...p, name: name.trim() } : p,
+            p.id === managed.id ? { ...p, name: name.trim() } : p,
           ),
         );
         setMessage("Connection renamed.");
@@ -413,10 +432,6 @@ export function App() {
   const activeProfile = profiles.find(
     (profile) => profile.id === status?.connection?.session?.profileId,
   );
-  const crumb =
-    page === "overview"
-      ? (status?.connection?.session ? activeProfile : selected)?.name
-      : undefined;
 
   return (
     <SidebarProvider className="h-svh overflow-hidden">
@@ -429,15 +444,7 @@ export function App() {
         busy={busy || connecting}
         refresh={controller.refresh}
       />
-      <Sidebar
-        page={page}
-        profiles={profiles}
-        selected={selected}
-        status={status}
-        onNavigate={setPage}
-        onSelect={setSelectedId}
-        onImport={() => setImporting(true)}
-      />
+      <Sidebar page={page} version={status?.version} onNavigate={setPage} />
 
       <SidebarInset className="min-w-0 overflow-hidden">
         <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4 lg:px-6">
@@ -449,33 +456,21 @@ export function App() {
           <h1 className="sr-only">{pageInfo?.label}</h1>
           <Breadcrumb className="min-w-0 flex-1">
             <BreadcrumbList>
-              {crumb ? (
-                <>
-                  <BreadcrumbItem className="hidden sm:inline-flex">
-                    {pageInfo?.label}
-                  </BreadcrumbItem>
-                  <BreadcrumbSeparator className="hidden sm:block" />
-                  <BreadcrumbItem className="min-w-0">
-                    <BreadcrumbPage className="truncate">
-                      {crumb}
-                    </BreadcrumbPage>
-                  </BreadcrumbItem>
-                </>
-              ) : (
-                <BreadcrumbItem>
-                  <BreadcrumbPage>{pageInfo?.label}</BreadcrumbPage>
-                </BreadcrumbItem>
-              )}
+              <BreadcrumbItem>
+                <BreadcrumbPage>{pageInfo?.label}</BreadcrumbPage>
+              </BreadcrumbItem>
             </BreadcrumbList>
           </Breadcrumb>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setImporting(true)}
-          >
-            <Plus />
-            Import profile
-          </Button>
+          {page === "profiles" && profiles.length > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setImporting(true)}
+            >
+              <Plus />
+              Import profile
+            </Button>
+          )}
         </header>
 
         <main className="@container/main flex-1 overflow-y-auto">
@@ -569,7 +564,9 @@ export function App() {
                 profileLoadState={profileLoadState}
                 onRetryProfiles={() => void refresh()}
                 onDiagnostics={() => setPage("diagnostics")}
+                profiles={profiles}
                 selected={selected}
+                onSelect={setSelectedId}
                 activeProfile={activeProfile}
                 status={status}
                 history={history}
@@ -580,10 +577,6 @@ export function App() {
                   if (session) void controller.disconnect(session.id);
                 }}
                 onImport={() => setImporting(true)}
-                onManage={(id) => {
-                  setSelectedId(id);
-                  setPage("profiles");
-                }}
               />
             )}
 
@@ -592,11 +585,13 @@ export function App() {
                 busy={busy}
                 onEdit={() => void openSettings()}
                 profiles={profiles}
-                selected={selected}
-                onSelect={setSelectedId}
+                managed={managed}
+                activeId={status?.connection?.session?.profileId}
+                phase={status?.connection?.phase}
+                onManage={setManagedId}
                 onImport={() => setImporting(true)}
                 onRename={() => {
-                  setName(selected?.name ?? "");
+                  setName(managed?.name ?? "");
                   setError("");
                   setEditing("rename");
                 }}
@@ -740,7 +735,7 @@ export function App() {
             onClose={() => setAuthentication(null)}
           />
         )}
-      {editing && selected && (
+      {editing && managed && (
         <Modal
           title={
             editing === "delete"
@@ -764,11 +759,11 @@ export function App() {
               <ModalDescription>
                 Remove{" "}
                 <strong className="font-semibold text-foreground">
-                  {selected.name}
+                  {managed.name}
                 </strong>{" "}
                 and its stored credentials from MasterVPN? Your original
                 configuration file is kept.
-                {status?.connection?.session?.profileId === selected.id &&
+                {status?.connection?.session?.profileId === managed.id &&
                   " The active VPN session will continue. Use Disconnect on Overview to end it."}
               </ModalDescription>
             ) : (

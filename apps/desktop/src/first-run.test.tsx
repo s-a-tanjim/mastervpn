@@ -57,7 +57,6 @@ function overview(
       onImport={noop}
       onConnect={noop}
       onDisconnect={noop}
-      onManage={noop}
     />,
   );
 }

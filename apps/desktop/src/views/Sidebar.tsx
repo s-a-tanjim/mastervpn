@@ -4,27 +4,21 @@ import {
   Network,
   Settings2,
   Waypoints,
-  Plus,
-  ShieldCheck,
 } from "lucide-react";
-import type { ProfileRecord, RuntimeStatus } from "../bindings/models";
+import logo from "../../app-icon.svg";
 import { Badge } from "@/components/ui/badge";
 import {
   Sidebar as SidebarRoot,
   SidebarContent,
   SidebarFooter,
   SidebarGroup,
-  SidebarGroupAction,
   SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
-  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
 } from "@/components/ui/sidebar";
-import { StatusDot } from "@/components/app/status-dot";
 
 export type Page =
   "overview" | "profiles" | "routing" | "diagnostics" | "settings";
@@ -38,20 +32,12 @@ export const navigation = [
 
 export function Sidebar({
   page,
-  profiles,
-  selected,
-  status,
+  version,
   onNavigate,
-  onSelect,
-  onImport,
 }: {
   page: Page;
-  profiles: ProfileRecord[];
-  selected?: ProfileRecord;
-  status: RuntimeStatus | null;
+  version?: string;
   onNavigate: (page: Page) => void;
-  onSelect: (id: string) => void;
-  onImport: () => void;
 }) {
   return (
     <SidebarRoot collapsible="icon" variant="inset">
@@ -67,9 +53,7 @@ export function Sidebar({
                 }}
                 aria-label="MasterVPN overview"
               >
-                <span className="flex aspect-square size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-                  <ShieldCheck className="size-4" />
-                </span>
+                <img src={logo} alt="" className="size-8 shrink-0" />
                 <span className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-medium">MasterVPN</span>
                   <span className="truncate text-xs text-muted-foreground">
@@ -99,70 +83,17 @@ export function Sidebar({
                       <Icon />
                       <span>{label}</span>
                     </SidebarMenuButton>
-                    {id === "profiles" && profiles.length > 0 && (
-                      <SidebarMenuBadge className="tabular-nums">
-                        {profiles.length}
-                      </SidebarMenuBadge>
-                    )}
                   </SidebarMenuItem>
                 ))}
               </SidebarMenu>
             </nav>
           </SidebarGroupContent>
         </SidebarGroup>
-
-        {profiles.length > 0 && (
-          <SidebarGroup className="group-data-[collapsible=icon]:hidden">
-            <SidebarGroupLabel>Your connections</SidebarGroupLabel>
-            <SidebarGroupAction
-              aria-label="Add connection"
-              title="Add connection"
-              onClick={() => onImport()}
-            >
-              <Plus />
-            </SidebarGroupAction>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                {profiles.map((profile) => {
-                  const phase =
-                    status?.connection?.session?.profileId === profile.id
-                      ? status.connection.phase
-                      : undefined;
-                  return (
-                    <SidebarMenuItem key={profile.id}>
-                      <SidebarMenuButton
-                        isActive={selected?.id === profile.id}
-                        tooltip={profile.name}
-                        title={profile.name}
-                        onClick={() => {
-                          onSelect(profile.id);
-                          onNavigate("overview");
-                        }}
-                      >
-                        <StatusDot phase={phase} />
-                        <span className="min-w-0 flex-1 truncate">
-                          {profile.name}
-                        </span>
-                        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                          {phase === "connected"
-                            ? "Active"
-                            : profile.summary.protocol === "WireGuard"
-                              ? "WG"
-                              : "OVPN"}
-                        </span>
-                      </SidebarMenuButton>
-                    </SidebarMenuItem>
-                  );
-                })}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        )}
       </SidebarContent>
 
       <SidebarFooter className="group-data-[collapsible=icon]:hidden">
         <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
-          <span className="network-value">v{status?.version ?? "0.1.0"}</span>
+          <span className="network-value">v{version ?? "0.1.0"}</span>
           {import.meta.env.DEV && (
             <Badge variant="secondary" className="text-[10px]">
               Development

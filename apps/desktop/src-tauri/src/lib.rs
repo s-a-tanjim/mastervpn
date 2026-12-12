@@ -460,7 +460,6 @@ fn controller_status(
 
 pub fn run() {
     tauri::Builder::default()
-        .manage(diagnostics::ExportState::default())
         .manage(quit::QuitState::default())
         .manage(tray::TrayState::default())
         .setup(|app| {
@@ -486,9 +485,7 @@ pub fn run() {
             quit::pending_desktop_quit,
             quit::cancel_desktop_quit,
             quit::confirm_desktop_quit,
-            diagnostics::preview_diagnostics,
-            diagnostics::discard_diagnostics,
-            diagnostics::export_diagnostics,
+            diagnostics::diagnostics_report,
             preview_import,
             complete_import,
             complete_import_files,

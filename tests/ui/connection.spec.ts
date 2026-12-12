@@ -743,9 +743,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
   await expect(
     page.getByText("Traffic protection is active", { exact: true }),
   ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Manage connection", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText(
     "The active VPN session will continue.",

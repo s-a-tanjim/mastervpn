@@ -3,20 +3,13 @@ import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import type { TrafficStatistics } from "../bindings/models";
 import {
   formatBytes,
-  formatDuration,
   formatLatency,
   formatRate,
   handshakeTime,
   HISTORY_MILLIS,
   type TrafficHistory,
 } from "../traffic";
-import {
-  Card,
-  CardContent,
-  CardFooter,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent, CardFooter } from "@/components/ui/card";
 import {
   ChartContainer,
   ChartTooltip,
@@ -104,50 +97,51 @@ export function Traffic({
   );
   return (
     <Card aria-label="Traffic history" role="region">
-      <CardHeader>
-        <CardTitle>
-          <h2>Traffic</h2>
-        </CardTitle>
-      </CardHeader>
+      <h2 className="sr-only">Traffic</h2>
       <CardContent className="grid gap-5">
-        <dl className="grid grid-cols-[repeat(auto-fit,minmax(8.5rem,1fr))] gap-x-8 gap-y-4">
-          <Metric
-            label="Connected for"
-            value={formatDuration(statistics.connectedMillis)}
-          />
-          <Metric
-            label="Download"
-            swatch="var(--chart-2)"
-            value={formatRate(
-              current ? statistics.downloadBytesPerSecond : null,
-            )}
-            detail={`${formatBytes(statistics.receivedBytes)} received`}
-          />
-          <Metric
-            label="Upload"
-            swatch="var(--chart-1)"
-            value={formatRate(current ? statistics.uploadBytesPerSecond : null)}
-            detail={`${formatBytes(statistics.sentBytes)} sent`}
-          />
-          {statistics.latency && (
+        <div className="flex flex-wrap items-end justify-between gap-x-10 gap-y-3">
+          <dl className="flex flex-wrap gap-x-10 gap-y-3">
             <Metric
-              label="Latency"
-              value={formatLatency(statistics.latency.roundTripMicros)}
-              detail="to tunnel DNS"
+              label="Download"
+              swatch="var(--chart-2)"
+              value={formatRate(
+                current ? statistics.downloadBytesPerSecond : null,
+              )}
+              detail={`${formatBytes(statistics.receivedBytes)} total`}
             />
-          )}
-          {handshake && (
             <Metric
-              label="Last handshake"
-              value={<HandshakeTime seconds={handshake.latestUnixSeconds} />}
-              detail={`${handshake.handshakenPeers} of ${handshake.peerCount} ${handshake.peerCount === 1 ? "peer" : "peers"}`}
+              label="Upload"
+              swatch="var(--chart-1)"
+              value={formatRate(
+                current ? statistics.uploadBytesPerSecond : null,
+              )}
+              detail={`${formatBytes(statistics.sentBytes)} total`}
             />
+          </dl>
+          {(statistics.latency || handshake) && (
+            <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
+              {statistics.latency && (
+                <Fact
+                  label="Latency"
+                  title="Round trip to the tunnel's DNS server"
+                >
+                  {formatLatency(statistics.latency.roundTripMicros)}
+                </Fact>
+              )}
+              {handshake && (
+                <Fact label="Last handshake">
+                  <HandshakeTime seconds={handshake.latestUnixSeconds} />
+                  {handshake.peerCount > 1 &&
+                    ` · ${handshake.handshakenPeers} of ${handshake.peerCount} peers`}
+                </Fact>
+              )}
+            </dl>
           )}
-        </dl>
+        </div>
         {hasRates ? (
           <ChartContainer
             config={chartConfig}
-            className="aspect-auto h-56 w-full"
+            className="aspect-auto h-40 w-full"
             role="img"
             aria-label="Download and upload rates collected in this window over the last five minutes. Gaps indicate unavailable measurements."
           >
@@ -261,7 +255,7 @@ function Metric({
   swatch?: string;
 }) {
   return (
-    <div className="grid content-start gap-1">
+    <div className="grid min-w-28 content-start gap-1">
       <dt className="flex items-center gap-1.5 text-sm text-muted-foreground">
         {swatch && (
           <span
@@ -272,12 +266,29 @@ function Metric({
         )}
         {label}
       </dt>
-      <dd className="text-xl leading-tight font-semibold tabular-nums">
+      <dd className="text-2xl leading-tight font-semibold tabular-nums">
         {value}
       </dd>
       {detail && (
         <dd className="text-xs text-muted-foreground tabular-nums">{detail}</dd>
       )}
+    </div>
+  );
+}
+
+function Fact({
+  label,
+  title,
+  children,
+}: {
+  label: string;
+  title?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="flex items-baseline gap-1.5" title={title}>
+      <dt className="text-muted-foreground">{label}</dt>
+      <dd className="font-medium tabular-nums">{children}</dd>
     </div>
   );
 }

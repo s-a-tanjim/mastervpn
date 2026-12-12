@@ -5,7 +5,6 @@ import type {
   ImportMaterial,
   ProfileRecord,
   RuntimeStatus,
-  DiagnosticPreview,
   ProfileSettings,
   ProfileEditPreview,
   EditableSettings,
@@ -41,12 +40,8 @@ export const backend = {
     isDesktop() ? invoke("profile_storage_status") : Promise.resolve(false),
   cleanupCredentials: (): Promise<void> =>
     isDesktop() ? invoke("cleanup_profile_credentials") : desktopOnly(),
-  previewDiagnostics: (): Promise<DiagnosticPreview> =>
-    isDesktop() ? invoke("preview_diagnostics") : desktopOnly(),
-  discardDiagnostics: (token: string): Promise<void> =>
-    isDesktop() ? invoke("discard_diagnostics", { token }) : desktopOnly(),
-  exportDiagnostics: (token: string): Promise<string> =>
-    isDesktop() ? invoke("export_diagnostics", { token }) : desktopOnly(),
+  diagnosticsReport: (): Promise<string> =>
+    isDesktop() ? invoke("diagnostics_report") : desktopOnly(),
   status: (): Promise<RuntimeStatus> =>
     isDesktop()
       ? invoke("runtime_status")

@@ -116,9 +116,8 @@ pub(super) fn confirm_desktop_quit(
     app: tauri::AppHandle,
     state: State<'_, QuitState>,
     profiles: State<'_, super::SharedState>,
-    exports: State<'_, super::diagnostics::ExportState>,
 ) -> Result<(), String> {
-    authorize(&token, &state, &profiles, &exports)?;
+    authorize(&token, &state, &profiles)?;
     app.exit(0);
     Ok(())
 }
@@ -127,14 +126,10 @@ fn authorize(
     token: &str,
     state: &QuitState,
     profiles: &super::SharedState,
-    exports: &super::diagnostics::ExportState,
 ) -> Result<(), String> {
-    // Do not terminate a profile/keychain transaction or an in-flight export.
+    // Do not terminate a profile/keychain transaction.
     let _profiles = idle(profiles).map_err(
         |_| "A profile operation is still running. Wait for it to finish, then try quitting again.",
-    )?;
-    let _exports = idle(exports).map_err(
-        |_| "A support export is still running. Wait for it to finish, then try quitting again.",
     )?;
     state
         .0
@@ -204,36 +199,27 @@ mod tests {
             .unwrap(),
             pending: None,
         }));
-        let exports = super::super::diagnostics::ExportState::default();
         let state = QuitState::default();
         let token = state.0.lock().unwrap().request().unwrap();
         let operation = profiles.lock().unwrap();
         assert!(
-            authorize(&token, &state, &profiles, &exports)
+            authorize(&token, &state, &profiles)
                 .unwrap_err()
                 .contains("profile operation")
         );
         drop(operation);
-        let export = exports.lock().unwrap();
-        assert!(
-            authorize(&token, &state, &profiles, &exports)
-                .unwrap_err()
-                .contains("support export")
-        );
-        drop(export);
         assert!(!state.0.lock().unwrap().confirmed);
-        assert!(authorize("stale", &state, &profiles, &exports).is_err());
-        authorize(&token, &state, &profiles, &exports).unwrap();
+        assert!(authorize("stale", &state, &profiles).is_err());
+        authorize(&token, &state, &profiles).unwrap();
         assert!(state.0.lock().unwrap().confirmed);
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _profile = profiles.lock().unwrap();
-            let _export = exports.lock().unwrap();
             panic!("synthetic interrupted storage operation");
         }));
         assert!(panic.is_err());
         let state = QuitState::default();
         let token = state.0.lock().unwrap().request().unwrap();
-        authorize(&token, &state, &profiles, &exports).unwrap();
+        authorize(&token, &state, &profiles).unwrap();
         assert!(state.0.lock().unwrap().confirmed);
     }
 }

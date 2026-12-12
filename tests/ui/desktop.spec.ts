@@ -38,7 +38,6 @@ async function desktopFixture(
         summary: typeof summary;
         token: string;
       } | null = null;
-      let supportToken: string | null = null;
       const supportCalls: Array<{
         command: string;
         args: Record<string, unknown>;
@@ -150,27 +149,9 @@ async function desktopFixture(
                 edit = null;
                 return updated;
               }
-              case "preview_diagnostics":
+              case "diagnostics_report":
                 supportCalls.push({ command, args });
-                supportToken = "support-preview";
-                return {
-                  token: supportToken,
-                  content:
-                    '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}',
-                };
-              case "discard_diagnostics":
-                supportCalls.push({ command, args });
-                if (args.token === supportToken) supportToken = null;
-                return;
-              case "export_diagnostics":
-                supportCalls.push({ command, args });
-                if (
-                  Object.keys(args).join() !== "token" ||
-                  args.token !== supportToken
-                )
-                  throw "Expected the current preview token only.";
-                supportToken = null;
-                return "mastervpn-support-test.json";
+                return '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}';
               case "runtime_status":
                 return {
                   platform: "linux",
@@ -334,10 +315,16 @@ async function desktopFixture(
   );
 }
 
-async function importOffice(page: Page) {
+/** Import lives on the Connections page. */
+async function openImport(page: Page) {
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page
-    .getByRole("button", { name: "Import profile", exact: true })
+    .getByRole("button", { name: /^Import (profile|your first profile)$/ })
     .click();
+}
+
+async function importOffice(page: Page) {
+  await openImport(page);
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "Office.conf",
     mimeType: "text/plain",
@@ -464,9 +451,7 @@ test("browser preview is honest, responsive, and supports theme preference", asy
   ).toBeVisible();
   await expect(page.getByText("This is a browser preview.")).toBeVisible();
   await page.screenshot({ path: "test-results/overview.png", fullPage: true });
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await expect(
     page.getByRole("button", { name: "Choose files", exact: true }),
   ).toBeDisabled();
@@ -491,54 +476,29 @@ test("browser preview is honest, responsive, and supports theme preference", asy
   expect(errors).toEqual([]);
 });
 
-test("support export requires a preview, sends only its token, and can be cancelled", async ({
+test("diagnostics are copied to the clipboard for a bug report", async ({
   page,
+  context,
 }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await desktopFixture(page);
   await page.goto("/");
   await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
   await page
-    .getByRole("button", { name: "Preview support report", exact: true })
+    .getByRole("button", { name: "Copy diagnostics", exact: true })
     .click();
-  const dialog = page.getByRole("dialog", { name: "Preview support report" });
-  await expect(dialog.getByLabel("Support report JSON")).toContainText(
+  await expect(
+    page.getByRole("button", { name: "Copied", exact: true }),
+  ).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain(
     '"controllerAccess": "notRunning"',
   );
-  await page.keyboard.press("Escape");
-  await expect(dialog).not.toBeVisible();
-  await expect
-    .poll(() =>
-      page.evaluate(() =>
-        (
-          window as unknown as { __SUPPORT_CALLS__: Array<{ command: string }> }
-        ).__SUPPORT_CALLS__.map((call) => call.command),
-      ),
-    )
-    .toEqual(["preview_diagnostics", "discard_diagnostics"]);
-  await page
-    .getByRole("button", { name: "Preview support report", exact: true })
-    .click();
-  await dialog.getByRole("button", { name: "Export to Downloads" }).click();
-  await expect(dialog).not.toBeVisible();
-  await expect(
-    page
-      .getByRole("status")
-      .filter({ hasText: "Saved mastervpn-support-test.json" }),
-  ).toBeVisible();
   const calls = await page.evaluate(
     () =>
-      (
-        window as unknown as {
-          __SUPPORT_CALLS__: Array<{
-            command: string;
-            args: Record<string, unknown>;
-          }>;
-        }
-      ).__SUPPORT_CALLS__,
+      (window as unknown as { __SUPPORT_CALLS__: Array<{ command: string }> })
+        .__SUPPORT_CALLS__,
   );
-  expect(calls.filter((call) => call.command === "export_diagnostics")).toEqual(
-    [{ command: "export_diagnostics", args: { token: "support-preview" } }],
-  );
+  expect(calls).toEqual([{ command: "diagnostics_report", args: {} }]);
 });
 
 test("import, inspect, rename and delete a session profile through typed commands", async ({
@@ -546,9 +506,7 @@ test("import, inspect, rename and delete a session profile through typed command
 }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await page
     .getByLabel("Choose VPN configuration")
     .setInputFiles("tests/fixtures/wireguard-test.conf");
@@ -581,9 +539,7 @@ test("import, inspect, rename and delete a session profile through typed command
     .getByLabel("Connection name", { exact: true })
     .fill("Work network");
   await page.getByRole("button", { name: "Save name" }).click();
-  await expect(
-    page.getByRole("heading", { name: "Work network" }),
-  ).toBeVisible();
+  await expect(page.getByText("Work network", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await page
     .getByRole("button", { name: "Delete connection", exact: true })
@@ -596,9 +552,7 @@ test("import, inspect, rename and delete a session profile through typed command
 test("a profile and its files can be selected together", async ({ page }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   const pem = (text: string) => ({
     mimeType: "text/plain",
     buffer: Buffer.from(text),
@@ -634,9 +588,7 @@ test("separate files are selected explicitly and reviewed before saving", async 
 }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "Office.ovpn",
     mimeType: "text/plain",
@@ -748,9 +700,7 @@ test("legacy encryption needs explicit per-profile consent before review", async
 }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "Gate.ovpn",
     mimeType: "text/plain",
@@ -801,9 +751,7 @@ test("invalid import reports the backend error without creating a profile", asyn
 }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "unsafe.conf",
     mimeType: "text/plain",
@@ -817,7 +765,7 @@ test("invalid import reports the backend error without creating a profile", asyn
   ).not.toBeVisible();
   await page.keyboard.press("Escape");
   await expect(
-    page.getByRole("heading", { name: "Add your first connection" }),
+    page.getByRole("heading", { name: "No connections yet" }),
   ).toBeVisible();
 });
 

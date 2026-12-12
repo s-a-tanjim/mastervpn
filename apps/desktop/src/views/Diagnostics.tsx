@@ -3,7 +3,7 @@ import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
 import { connectionLabel, failureLabel, protectionLabel } from "../connection";
 import { formatDuration } from "../traffic";
-import { SupportExport } from "../SupportExport";
+import { CopyDiagnostics } from "../CopyDiagnostics";
 import { ReadinessRow } from "../ReadinessRow";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,7 +32,8 @@ export function Diagnostics({
           <CardTitle>
             <h2 className="text-base">App readiness</h2>
           </CardTitle>
-          <CardAction>
+          <CardAction className="flex gap-2">
+            <CopyDiagnostics />
             <Button
               variant="outline"
               size="sm"
@@ -141,7 +142,6 @@ export function Diagnostics({
             )}
           </CardContent>
         </Card>
-        <SupportExport />
       </div>
     </div>
   );

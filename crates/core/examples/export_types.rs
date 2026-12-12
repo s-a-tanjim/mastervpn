@@ -32,7 +32,6 @@ fn main() {
         MaterialKind::decl(),
         ImportStep::decl(),
         ImportMaterial::decl(),
-        DiagnosticPreview::decl(),
         CheckState::decl(),
         DirectNetwork::decl(),
         ReadinessCheck::decl(),

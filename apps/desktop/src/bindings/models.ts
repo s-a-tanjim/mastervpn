@@ -156,8 +156,6 @@ export type ImportStep =
 
 export type ImportMaterial = { kind: MaterialKind; content: string };
 
-export type DiagnosticPreview = { token: string; content: string };
-
 export type CheckState =
   "detected" | "missing" | "unverified" | "denied" | "blocked";
 

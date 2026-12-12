@@ -7,23 +7,13 @@ use mastervpn_core::{
             FailureCode, ProtectionState,
         },
     },
-    model::{CheckState, DiagnosticPreview, ReadinessCheck},
+    model::{CheckState, ReadinessCheck},
     readiness::host_checks,
 };
 use mastervpn_ipc::{ControllerStatus, PROTOCOL_VERSION, client::ClientError};
 use serde::Serialize;
-use std::{
-    fs::OpenOptions,
-    io::Write,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
-use tauri::{Manager, State};
-use uuid::Uuid;
 
 const MAX_REPORT_BYTES: usize = 32 * 1024;
-const PREVIEW_LIFETIME: Duration = Duration::from_secs(600);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,119 +196,10 @@ fn report(result: Result<ControllerStatus, ClientError>) -> Result<String, Strin
     Ok(content)
 }
 
-struct Pending {
-    token: String,
-    content: String,
-    created: Instant,
-}
-#[derive(Default)]
-pub(super) struct Exports {
-    pending: Option<Pending>,
-}
-pub(super) type ExportState = Arc<Mutex<Exports>>;
-
-impl Exports {
-    fn prepare(
-        &mut self,
-        result: Result<ControllerStatus, ClientError>,
-    ) -> Result<DiagnosticPreview, String> {
-        let content = report(result)?;
-        let token = Uuid::new_v4().to_string();
-        self.pending = Some(Pending {
-            token: token.clone(),
-            content: content.clone(),
-            created: Instant::now(),
-        });
-        Ok(DiagnosticPreview { token, content })
-    }
-
-    fn discard(&mut self, token: &str) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.token == token || p.created.elapsed() > PREVIEW_LIFETIME)
-        {
-            self.pending = None;
-        }
-    }
-
-    fn save(&mut self, token: &str, directory: &Path) -> Result<String, String> {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.created.elapsed() > PREVIEW_LIFETIME)
-        {
-            self.pending = None;
-        }
-        let pending = self
-            .pending
-            .as_ref()
-            .filter(|p| p.token == token)
-            .ok_or("This support preview expired. Create a new preview before exporting.")?;
-        if !directory.is_absolute() || !directory.is_dir() {
-            return Err("Your Downloads folder is unavailable. Create it or set your system Downloads folder, then retry.".into());
-        }
-        let name = format!("mastervpn-support-{}.json", Uuid::new_v4());
-        save_new(&directory.join(&name), pending.content.as_bytes())?;
-        self.pending = None;
-        Ok(name)
-    }
-}
-
-fn save_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|_| "A new support file could not be created in Downloads. Check folder permissions and free space.")?;
-    file.write_all(bytes).and_then(|()| file.sync_all())
-        .map_err(|_| "The report could not be completely saved. A partial file may remain in Downloads; the preview is still available to retry.".into())
-}
-
+/// The report as text, for the user to copy into a bug report.
 #[tauri::command]
-pub(super) async fn preview_diagnostics(
-    state: State<'_, ExportState>,
-) -> Result<DiagnosticPreview, String> {
-    let result = mastervpn_ipc::client::status().await;
-    state
-        .lock()
-        .map_err(|_| "Support exports are unavailable. Restart MasterVPN.")?
-        .prepare(result)
-}
-
-#[tauri::command]
-pub(super) fn discard_diagnostics(
-    token: String,
-    state: State<'_, ExportState>,
-) -> Result<(), String> {
-    state
-        .lock()
-        .map_err(|_| "Support exports are unavailable. Restart MasterVPN.")?
-        .discard(&token);
-    Ok(())
-}
-
-#[tauri::command]
-pub(super) async fn export_diagnostics(
-    token: String,
-    app: tauri::AppHandle,
-    state: State<'_, ExportState>,
-) -> Result<String, String> {
-    let directory = app.path().download_dir().map_err(
-        |_| "Your Downloads folder is unavailable. Set your system Downloads folder, then retry.",
-    )?;
-    let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        state
-            .lock()
-            .map_err(|_| "Support exports are unavailable. Restart MasterVPN.")?
-            .save(&token, &directory)
-    })
-    .await
-    .map_err(|_| "The support export could not finish. Try again.")?
+pub(super) async fn diagnostics_report() -> Result<String, String> {
+    report(mastervpn_ipc::client::status().await)
 }
 
 #[cfg(test)]

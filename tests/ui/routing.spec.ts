@@ -423,3 +423,56 @@ test("one map serves several profiles: a profile's own wires, else Tunnel's", as
   expect(call.destinations).not.toContain("192.168.0.0/16");
   expect(call.destinations).not.toContain("10.20.0.0/16");
 });
+
+test("an open destination collapses on an outside click or Escape", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const destinations = map
+    .getByRole("list", { name: "Destinations" })
+    .getByRole("listitem");
+  const add = map.getByRole("button", { name: "Add destination" });
+
+  // An added destination left untouched goes away when it collapses,
+  // even when the outside click adds the next one.
+  await add.click();
+  await expect(destinations).toHaveCount(3);
+  await add.click();
+  await expect(destinations).toHaveCount(3);
+  await map.getByLabel("Networks and names").fill("10.20.0.0/16");
+  const rule = destinations.filter({ hasText: "Destination 2" });
+  await expect(destinations.filter({ hasText: "Destination 1" })).toHaveCount(
+    0,
+  );
+  const face = rule.locator(".routing-node-face");
+  await expect(face).toHaveAttribute("aria-expanded", "true");
+
+  // Clicks inside the card keep it open.
+  await map.getByLabel("Name", { exact: true }).click();
+  await expect(face).toHaveAttribute("aria-expanded", "true");
+
+  await map.getByRole("heading", { name: "Routing map" }).click();
+  await expect(face).toHaveAttribute("aria-expanded", "false");
+  await expect(destinations).toHaveCount(3);
+
+  // Escape collapses without reverting and returns focus to the card.
+  await face.click();
+  await map.getByLabel("Networks and names").fill("10.30.0.0/16");
+  await page.keyboard.press("Escape");
+  await expect(face).toHaveAttribute("aria-expanded", "false");
+  await expect(face).toBeFocused();
+  await expect(rule.locator(".routing-node-text")).toContainText(
+    "10.30.0.0/16",
+  );
+
+  // Opening another card closes this one.
+  await face.click();
+  await destinations
+    .filter({ hasText: "Everything else" })
+    .locator(".routing-node-face")
+    .click();
+  await expect(face).toHaveAttribute("aria-expanded", "false");
+});
