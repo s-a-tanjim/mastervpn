@@ -51,6 +51,8 @@ A completed profile requires `client`, `dev tun`, at least one `remote`, a serve
 | `tls-version-min` | `1.2` or `1.3`. |
 | `static-challenge` | Nonempty prompt of at most 1024 UTF-8 bytes, followed by echo flag `0` or `1`. Controls and directional formatting characters are refused. |
 | `key-direction` | `0` or `1`, only with inline `tls-auth`. |
+| `tun-mtu` | 1280–1500. The floor is the IPv6 minimum: the profile cannot say whether the server will assign IPv6, and a smaller MTU would refuse that tunnel. Core sets the device MTU to it; a pushed `tun-mtu` still overrides it. |
+| `mssfix` | A size of 576–1500 (Core's floor), optionally followed by `mtu` or `fixed`. Bare `mssfix` and `mssfix 0` are dropped (see below). |
 
 All non-remote directives and inline block names may occur only once. Remotes accept ASCII DNS hostnames, IPv4, or unbracketed IPv6, with a port from 1 to 65535. Numeric addresses must be usable unicast and agree with an explicit transport family. Import stores hostnames without resolving them. The standalone native experiment accepts hostname profiles only for explicit address pinning before start; the Linux OpenVPN controller/desktop requires explicit per-connection approval for bootstrap DNS, bound to the selected remote and reviewed profile revision.
 
@@ -74,7 +76,7 @@ The [X.509 parser API](https://docs.rs/x509-cert/0.3.0/x509_cert/certificate/str
 
 ### Ignored options
 
-`verb`, `mute`, `float`, `route-method`, `explicit-exit-notify`, `tun-mtu`, `mssfix`, `reneg-sec`, `redirect-gateway` and `resolv-retry` are accepted with any arguments and dropped from the normalized profile; they never reach the engine. They cover logging, a Windows-only route helper, exit notification, and local tuning whose engine defaults are safe (Core itself already ignores the first group). `redirect-gateway` is dropped because the user chooses routing when connecting, and `resolv-retry` because hostnames are resolved only through the per-connection bootstrap DNS approval. Firewall SSL-VPN exports commonly include all of them. The import review lists the dropped names with a fixed note. That note is not saved with the profile: stored metadata must equal a reparse of the stored source, which no longer contains these lines.
+`verb`, `mute`, `float`, `route-method`, `explicit-exit-notify`, `reneg-sec`, `redirect-gateway` and `resolv-retry` are accepted with any arguments and dropped from the normalized profile; they never reach the engine. They cover logging, a Windows-only route helper, exit notification, and local tuning whose engine defaults are safe (Core itself already ignores the first group). Bare `mssfix` and `mssfix 0` are dropped too, once per profile and not alongside a sized `mssfix`: OpenVPN 2 reads them as its default clamp and as off, but Core disables clamping for the first and keeps its default for the second, so dropping both leaves Core's default TCP MSS clamp. `redirect-gateway` is dropped because the user chooses routing when connecting, and `resolv-retry` because hostnames are resolved only through the per-connection bootstrap DNS approval. Firewall SSL-VPN exports commonly include all of them. The import review lists the dropped names with a fixed note. That note is not saved with the profile: stored metadata must equal a reparse of the stored source, which no longer contains these lines.
 
 ### Legacy encryption
 

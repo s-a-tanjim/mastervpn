@@ -113,6 +113,21 @@ mod tests {
     }
 
     #[test]
+    fn remote_edits_keep_packet_size_directives() {
+        let original =
+            OpenVpnProfile::parse(format!("{FIXTURE}tun-mtu 1360\nmssfix 1300 fixed\n").into())
+                .unwrap();
+        let mut settings = original.settings();
+        settings.remotes[0].endpoint = "192.0.2.9:443".into();
+        let edited = original.with_settings(&settings).unwrap();
+        assert!(edited.source().contains("tun-mtu \"1360\"\n"));
+        assert!(edited.source().contains("mssfix \"1300\" \"fixed\"\n"));
+        assert_eq!(edited.settings().remotes[0].endpoint, "192.0.2.9:443");
+        let again = edited.with_settings(&edited.settings()).unwrap();
+        assert_eq!(again.source(), edited.source());
+    }
+
+    #[test]
     fn refuses_directives_family_conflicts_unusable_endpoints_and_unbounded_edits() {
         let original = OpenVpnProfile::parse(FIXTURE.to_owned().into()).unwrap();
         for (endpoint, transport) in [

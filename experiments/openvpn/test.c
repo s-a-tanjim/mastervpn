@@ -54,7 +54,10 @@ int main(int argc, char **argv) {
         "config /tmp/must-not-read\n", "auth-user-pass /tmp/passwords\n", "dev tap\n",
         "ca /tmp/certificate\n", "remote bad_name.example 1194\n", "compress lz4\n",
         "<connection>\nremote 198.51.100.1 1194\n</connection>\n", "cipher BF-CBC\n", "cipher none\n",
-        "auth MD5\n", "data-ciphers AES-256-GCM:BF-CBC\n", "data-ciphers AES-256-GCM::AES-128-CBC\n"};
+        "auth MD5\n", "data-ciphers AES-256-GCM:BF-CBC\n", "data-ciphers AES-256-GCM::AES-128-CBC\n",
+        "tun-mtu 1279\n", "tun-mtu 1501\n", "tun-mtu 01400\n", "tun-mtu\n", "mssfix\n", "mssfix 0\n",
+        "mssfix 575\n", "mssfix 1501\n", "mssfix 1400 both\n", "tun-mtu-max 1400\n",
+        "tun-mtu 1400\ntun-mtu 1400\n"};
     uint8_t altered[262145];
     for (size_t i=0; i<sizeof(rejected)/sizeof(rejected[0]); ++i) {
         size_t prefix = strlen(rejected[i]);
@@ -65,6 +68,13 @@ int main(int argc, char **argv) {
     const char *legacy_option = "cipher AES-128-CBC\ndata-ciphers AES-128-CBC:AES-256-GCM\nauth SHA1\n";
     size_t prefix = strlen(legacy_option);
     memcpy(altered, legacy_option, prefix); memcpy(altered+prefix, profile, length);
+    CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
+    CHECK(mvp_ovpn_destroy(client) == MVP_OK);
+    client = NULL;
+    // Packet-size options in the canonical form the Rust importer stores.
+    const char *packet_options = "tun-mtu \"1400\"\nmssfix \"1360\" \"mtu\"\n";
+    prefix = strlen(packet_options);
+    memcpy(altered, packet_options, prefix); memcpy(altered+prefix, profile, length);
     CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
     CHECK(mvp_ovpn_destroy(client) == MVP_OK);
     client = NULL;

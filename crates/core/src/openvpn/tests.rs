@@ -272,6 +272,24 @@ fn ffi_bounds_flags_addresses_and_metrics_are_revalidated() {
 }
 
 #[test]
+fn negotiated_mtu_reaches_the_plan_within_family_bounds() {
+    // A profile's tun-mtu (1280..=1500) or a pushed one arrives as offer.mtu.
+    for mtu in [1280, 1360, 1500, 9000] {
+        let offer = TunOffer { mtu, ..fixture() };
+        assert_eq!(split(&offer).unwrap().mtu(), mtu as u16);
+    }
+    // IPv4-only tunnels may go below the IPv6 minimum; dual-stack may not.
+    let mut ipv4 = fixture();
+    ipv4.address_count = 1;
+    for mtu in [576, 1279] {
+        let offer = TunOffer { mtu, ..ipv4 };
+        assert_eq!(compile(&offer, &["10.0.0.0/8"]).unwrap().mtu(), mtu as u16);
+        let offer = TunOffer { mtu, ..fixture() };
+        assert_eq!(split(&offer).err(), Some(TunPolicyError::Malformed));
+    }
+}
+
+#[test]
 fn local_dns_permission_is_accepted_without_relaxing_the_plan() {
     // Ordinary servers omit block-outside-dns, so Core offers allow_local_dns = 1.
     let mut offer = fixture();

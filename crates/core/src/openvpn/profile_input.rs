@@ -4,18 +4,23 @@ use std::net::IpAddr;
 /// Directives that are accepted and dropped from the normalized profile. Each
 /// is logging, Windows-only, or local tuning whose engine default is safe;
 /// routing is chosen in the app. Arguments are never interpreted or stored.
-const IGNORED: [&str; 10] = [
+const IGNORED: [&str; 8] = [
     "verb",
     "mute",
     "float",
     "route-method",
     "explicit-exit-notify",
-    "tun-mtu",
-    "mssfix",
     "reneg-sec",
     "redirect-gateway",
     "resolv-retry",
 ];
+
+/// TUN MTU window. 1280 is the IPv6 minimum: the profile cannot know whether
+/// the server will assign IPv6, and a smaller MTU would refuse that tunnel.
+/// Above 1500 only enlarges packets, which is never what a profile needs.
+const TUN_MTU: std::ops::RangeInclusive<u16> = 1280..=1500;
+/// OpenVPN 3 Core's own mssfix floor; the ceiling matches the TUN window.
+const MSSFIX: std::ops::RangeInclusive<u16> = 576..=1500;
 
 /// Server-authentication EKU names that OpenVPN Core compares exactly.
 const SERVER_EKU: [&str; 2] = ["TLS Web Server Authentication", "1.3.6.1.5.5.7.3.1"];
@@ -40,6 +45,8 @@ pub(super) fn parse(
     let mut blocks = BTreeMap::new();
     let mut required = BTreeMap::new();
     let mut ignored: Vec<&'static str> = Vec::new();
+    // Line of a bare `mssfix` or `mssfix 0`, which only restate Core's default.
+    let mut default_mssfix = None;
     let mut lines = source.trim_start_matches('\u{feff}').lines().enumerate();
     while let Some((index, raw)) = lines.next() {
         let number = index + 1;
@@ -132,6 +139,16 @@ pub(super) fn parse(
             continue;
         }
         let args = &tokens[1..];
+        // OpenVPN 2 reads a bare `mssfix` as its default clamp and `mssfix 0` as
+        // off; Core disables on the first and keeps its default on the second.
+        // Dropping both leaves Core's default clamp, which is always safe.
+        if name == "mssfix" && (args.is_empty() || (args.len() == 1 && *args[0] == "0")) {
+            if default_mssfix.replace(number).is_some() || options.contains_key(name) {
+                return Err(invalid(number, "Invalid arguments or duplicate directive."));
+            }
+            ignored.push("mssfix");
+            continue;
+        }
         let valid = match name {
             "client" | "nobind" | "persist-key" | "persist-tun" | "auth-user-pass" => {
                 args.is_empty()
@@ -148,6 +165,15 @@ pub(super) fn parse(
                         || (allow_legacy && *args[0] == "SHA1"))
             }
             "tls-version-min" => args.len() == 1 && matches!(args[0].as_str(), "1.2" | "1.3"),
+            "tun-mtu" => args.len() == 1 && decimal(&args[0], TUN_MTU),
+            "mssfix" => {
+                default_mssfix.is_none()
+                    && (1..=2).contains(&args.len())
+                    && decimal(&args[0], MSSFIX)
+                    && args
+                        .get(1)
+                        .is_none_or(|flag| matches!(flag.as_str(), "mtu" | "fixed"))
+            }
             "data-ciphers" => {
                 args.len() == 1 && {
                     let values: Vec<_> = args[0].split(':').collect();
@@ -245,6 +271,14 @@ pub(super) fn parse(
         .unwrap_or("udp");
     let mut endpoints = Vec::new();
     let mut selected_remotes = Vec::new();
+    // Insert the default in sorted position so the stored source reparses to
+    // identical text.
+    options.entry("tls-version-min".into()).or_insert_with(|| {
+        vec![
+            Zeroizing::new("tls-version-min".into()),
+            Zeroizing::new("1.2".into()),
+        ]
+    });
     let mut normalized = Zeroizing::new(String::with_capacity(MAX_PROFILE_BYTES));
     for (name, tokens) in &options {
         normalized.push_str(name);
@@ -258,9 +292,6 @@ pub(super) fn parse(
             }
         }
         normalized.push('\n');
-    }
-    if !options.contains_key("tls-version-min") {
-        normalized.push_str("tls-version-min \"1.2\"\n");
     }
     for (number, tokens) in remotes {
         let host = tokens[1].as_str();
@@ -348,6 +379,15 @@ pub(super) fn parse(
                 .expect("validated static challenge")
         }),
     })
+}
+
+/// A canonical decimal in `range`: digits only, no sign or leading zero, so the
+/// stored text reparses identically and Core reads the same number.
+fn decimal(value: &str, range: std::ops::RangeInclusive<u16>) -> bool {
+    !value.starts_with('0')
+        && value.len() <= 5
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value.parse().is_ok_and(|n| range.contains(&n))
 }
 
 // References are discarded, never interpreted as paths or used for I/O.

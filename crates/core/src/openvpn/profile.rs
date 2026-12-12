@@ -109,7 +109,7 @@ impl OpenVpnProfile {
         if self
             .ignored
             .iter()
-            .any(|n| matches!(*n, "tun-mtu" | "mssfix" | "reneg-sec" | "float"))
+            .any(|n| matches!(*n, "mssfix" | "reneg-sec" | "float"))
         {
             note.push_str(
                 " Packet size, renegotiation and server address handling use the engine defaults.",

@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
     require(!file.bad() && !seed.empty() && seed.size() < 4096);
     accepted(seed, false);
     accepted("static-challenge \"Synthetic code\" 1\n" + seed, true);
+    accepted("tun-mtu 1360\nmssfix 1300 fixed\n" + seed, false);
     auto hostname = seed;
     const auto remote = hostname.find("remote 198.51.100.1 1194");
     require(remote != std::string::npos);
@@ -68,5 +69,5 @@ int main(int argc, char **argv) {
         large.resize(length, 'x');
         run(large);
     }
-    std::printf("Native profile mutation smoke: %zu cases, 3 accepted seeds.\n", cases);
+    std::printf("Native profile mutation smoke: %zu cases, 4 accepted seeds.\n", cases);
 }

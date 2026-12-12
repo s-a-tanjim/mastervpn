@@ -58,6 +58,16 @@ bool allowed_cipher(const std::string &name, bool &legacy) {
     if (legacy_cipher(name)) legacy = true;
     return aead_cipher(name) || legacy_cipher(name);
 }
+// Canonical decimal only, as the Rust importer stores it.
+bool decimal(const std::string &text, unsigned low, unsigned high) {
+    if (text.empty() || text.size() > 5 || text[0] == '0') return false;
+    unsigned value = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') return false;
+        value = value * 10 + static_cast<unsigned>(ch - '0');
+    }
+    return value >= low && value <= high;
+}
 // Use upstream tokenization so quoting, inline blocks, and escaped options have
 // the same meaning at the policy gate and in the engine. Never merge file paths.
 // `legacy` reports a profile-selected AES-CBC or SHA1 data channel.
@@ -70,7 +80,7 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
     const std::set<std::string> allowed = {"client", "dev", "proto", "remote", "nobind",
         "persist-key", "persist-tun", "auth-user-pass", "remote-cert-tls", "remote-cert-eku", "static-challenge",
         "ca", "cert", "key", "tls-auth", "tls-crypt", "key-direction", "cipher", "data-ciphers",
-        "auth", "tls-version-min"};
+        "auth", "tls-version-min", "tun-mtu", "mssfix"};
     const std::set<std::string> inline_only = {"ca", "cert", "key", "tls-auth", "tls-crypt"};
     for (const auto &option : options) {
         const auto &name = option.ref(0);
@@ -101,6 +111,11 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
             if (digest == "SHA1") legacy = true;
             else if (digest != "SHA256" && digest != "SHA384" && digest != "SHA512") return false;
         }
+        // Same windows as the Rust importer: 1280 keeps an IPv6 tunnel possible,
+        // 576 is Core's mssfix floor, and Core's no-value and `0` forms are refused.
+        if (name == "tun-mtu" && (option.size() != 2 || !decimal(option.ref(1), 1280, 1500))) return false;
+        if (name == "mssfix" && (option.size() < 2 || option.size() > 3 || !decimal(option.ref(1), 576, 1500)
+            || (option.size() == 3 && option.ref(2) != "mtu" && option.ref(2) != "fixed"))) return false;
         if (name == "remote-cert-tls" && (option.size() != 2 || option.ref(1) != "server")) return false;
         if (name == "remote-cert-eku" && (option.size() != 2
             || (option.ref(1) != "TLS Web Server Authentication" && option.ref(1) != "1.3.6.1.5.5.7.3.1"))) return false;

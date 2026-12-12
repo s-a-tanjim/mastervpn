@@ -409,3 +409,64 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
         .unwrap();
     assert!(edited.summary().legacy_crypto);
 }
+
+#[test]
+fn packet_size_directives_are_bounded_canonical_and_kept() {
+    let profile = parse(&format!("{FIXTURE}tun-mtu 1400\nmssfix 1360 mtu\n")).unwrap();
+    let source = profile.source().as_str();
+    assert!(source.contains("tun-mtu \"1400\"\n"));
+    assert!(source.contains("mssfix \"1360\" \"mtu\"\n"));
+    assert!(profile.import_notes().is_empty());
+    assert_eq!(parse(source).unwrap().source(), profile.source());
+    for accepted in [
+        "tun-mtu 1280",
+        "tun-mtu 1500",
+        "tun-mtu \"1300\"",
+        "mssfix 576",
+        "mssfix 1500",
+        "mssfix 1450 fixed",
+    ] {
+        let profile = parse(&format!("{FIXTURE}{accepted}\n")).unwrap();
+        assert!(profile.import_notes().is_empty(), "{accepted}");
+    }
+    for refused in [
+        "tun-mtu",
+        "tun-mtu 1279",
+        "tun-mtu 576",
+        "tun-mtu 1501",
+        "tun-mtu 9000",
+        "tun-mtu 01400",
+        "tun-mtu +1400",
+        "tun-mtu 1400 1400",
+        "tun-mtu 1400\ntun-mtu 1400",
+        "tun-mtu 99999999999",
+        "mssfix 575",
+        "mssfix 1501",
+        "mssfix 00",
+        "mssfix 1400 both",
+        "mssfix 1400 mtu fixed",
+        "mssfix 1400\nmssfix 1400",
+        "mssfix 1400\nmssfix",
+        "mssfix 0\nmssfix 1400",
+        "mssfix\nmssfix 0",
+        "tun-mtu-max 1400",
+    ] {
+        let error = parse(&format!("{FIXTURE}{refused}\n")).err();
+        assert!(error.is_some(), "{refused}");
+    }
+}
+
+#[test]
+fn default_mssfix_forms_are_dropped_with_a_review_note() {
+    for form in ["mssfix", "mssfix 0"] {
+        let profile = parse(&format!("{FIXTURE}{form}\n")).unwrap();
+        assert!(!profile.source().contains("mssfix"), "{form}");
+        assert_eq!(
+            profile.import_notes(),
+            [
+                "Ignored options: mssfix. Packet size, renegotiation and server address handling use the engine defaults."
+            ]
+        );
+        assert!(parse(profile.source()).unwrap().import_notes().is_empty());
+    }
+}
