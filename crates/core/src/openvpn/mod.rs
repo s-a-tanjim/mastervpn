@@ -192,7 +192,9 @@ impl TunPlan {
             .into_iter()
             .filter(|server| carried[usize::from(server.is_ipv6())])
             .collect();
-        let dns = DnsPlan::from_servers(&servers, &destinations)?;
+        // Resolvers outside the selection are routed by the caller
+        // (RoutePlan::with_resolvers), never reached directly.
+        let dns = DnsPlan::assigned(&servers)?;
         Ok(Self {
             generation: offer.generation,
             remote,

@@ -65,6 +65,20 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
         let dns = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
         let negotiated = policy.clone().with_dns(dns).unwrap();
         assert_eq!(policy.objects(id, None), negotiated.objects(id, None));
+        // A server may assign a resolver outside the selection; the session
+        // routes it through the tunnel and the guard's objects do not change.
+        let outside: DnsPlan = serde_json::from_value(json!({"servers": ["192.0.2.53"]})).unwrap();
+        let routed = policy.clone().with_dns(outside.clone()).unwrap();
+        assert_eq!(policy.objects(id, None), routed.objects(id, None));
+        assert!(
+            policy
+                .clone()
+                .with_dns(serde_json::from_value(json!({"servers": ["127.0.0.53"]})).unwrap())
+                .is_err()
+        );
+        // WireGuard resolvers come from the profile and must be selected.
+        let wireguard = GuardPolicy::compile(&routes, &[target.address()]).unwrap();
+        assert!(wireguard.with_dns(outside).is_err());
         firewall.permit(id, &negotiated, 42).await.unwrap();
         let objects = negotiated.objects(id, Some(42));
         let tunnel = objects

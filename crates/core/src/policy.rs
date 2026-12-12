@@ -69,13 +69,15 @@ pub struct DnsPlan {
 
 impl DnsPlan {
     pub fn compile(config: &WireGuardConfig, routes: &RoutePlan) -> Result<Self, PolicyError> {
-        Self::from_servers(config.dns_servers(), routes.destinations())
+        let plan = Self::assigned(config.dns_servers())?;
+        plan.validate(routes.destinations())?;
+        Ok(plan)
     }
 
-    pub(crate) fn from_servers(
-        source: &[IpAddr],
-        destinations: &[IpNet],
-    ) -> Result<Self, PolicyError> {
+    /// Resolvers a server assigns while connecting. They need not lie inside
+    /// the selection: the caller routes them through the tunnel with
+    /// `RoutePlan::with_resolvers`.
+    pub(crate) fn assigned(source: &[IpAddr]) -> Result<Self, PolicyError> {
         let mut servers = Vec::new();
         for address in source {
             if !servers.contains(address) {
@@ -83,21 +85,31 @@ impl DnsPlan {
             }
         }
         let plan = Self { servers };
-        plan.validate(destinations)?;
+        plan.usable()?;
         Ok(plan)
     }
 
-    pub fn validate(&self, destinations: &[IpNet]) -> Result<(), PolicyError> {
+    /// At least one resolver, each a distinct address a tunnel can reach.
+    pub fn usable(&self) -> Result<(), PolicyError> {
         if self.servers.is_empty() || self.servers.len() > 16 {
             return Err(PolicyError::DnsRequired);
         }
         for (index, address) in self.servers.iter().enumerate() {
-            if !usable_unicast(*address)
-                || self.servers[..index].contains(address)
-                || !destinations.iter().any(|prefix| prefix.contains(address))
-            {
+            if !usable_unicast(*address) || self.servers[..index].contains(address) {
                 return Err(PolicyError::DnsUnreachable);
             }
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, destinations: &[IpNet]) -> Result<(), PolicyError> {
+        self.usable()?;
+        if self
+            .servers
+            .iter()
+            .any(|address| !destinations.iter().any(|prefix| prefix.contains(address)))
+        {
+            return Err(PolicyError::DnsUnreachable);
         }
         Ok(())
     }
@@ -275,6 +287,33 @@ impl RoutePlan {
             destinations,
             blocked,
             before_local: self.before_local,
+        })
+    }
+
+    /// Routes the tunnel's resolvers through it even when the selection leaves
+    /// them out. The guard drops DNS everywhere else, so a resolver that stayed
+    /// off the tunnel could answer nothing.
+    pub fn with_resolvers(self, servers: &[IpAddr]) -> Result<Self, PolicyError> {
+        let missing: Vec<IpNet> = servers
+            .iter()
+            .filter(|server| {
+                !self
+                    .destinations
+                    .iter()
+                    .any(|route| route.contains(*server))
+            })
+            .map(|server| IpNet::from(*server))
+            .collect();
+        if missing.is_empty() {
+            return Ok(self);
+        }
+        let destinations = IpNet::aggregate(&[self.destinations.as_slice(), &missing].concat());
+        if destinations.len() > MAX_DESTINATIONS {
+            return Err(PolicyError::DestinationLimit);
+        }
+        Ok(Self {
+            destinations,
+            ..self
         })
     }
 
@@ -889,6 +928,54 @@ mod tests {
         assert_eq!(
             RoutePlan::compile(&invalid, RouteSelection::Profile).unwrap_err(),
             PolicyError::InvalidAddress
+        );
+    }
+
+    #[test]
+    fn resolvers_outside_the_selection_are_routed_through_the_tunnel() {
+        let nets = |values: &[&str]| -> Vec<IpNet> {
+            values.iter().map(|value| value.parse().unwrap()).collect()
+        };
+        let servers: Vec<IpAddr> = vec![
+            "10.234.254.254".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+            "192.0.2.7".parse().unwrap(),
+        ];
+        let narrow = RoutePlan::from_destinations(&nets(&["192.0.2.7/32"]))
+            .unwrap()
+            .with_resolvers(&servers)
+            .unwrap();
+        assert_eq!(
+            narrow.destinations(),
+            nets(&["8.8.8.8/32", "10.234.254.254/32", "192.0.2.7/32"])
+        );
+        assert!(narrow.blocked().is_empty());
+        // A selection that already covers them is unchanged.
+        let full = RoutePlan::from_destinations(&nets(&["0.0.0.0/0", "::/0"])).unwrap();
+        assert_eq!(
+            full.clone()
+                .with_resolvers(&servers)
+                .unwrap()
+                .destinations(),
+            full.destinations()
+        );
+        // An IPv6 resolver stays routed where the rest of IPv6 is blocked.
+        let ipv4 = RoutePlan::from_destinations(&nets(&["0.0.0.0/0"])).unwrap();
+        let routed = ipv4
+            .clone()
+            .with_resolvers(&["fd00::53".parse().unwrap()])
+            .unwrap();
+        assert_eq!(routed.destinations(), nets(&["0.0.0.0/0", "fd00::53/128"]));
+        assert_eq!(routed.blocked(), ipv4.blocked());
+        let crowded: Vec<IpNet> = (0..MAX_DESTINATIONS)
+            .map(|index| format!("10.{index}.0.1/32").parse().unwrap())
+            .collect();
+        assert_eq!(
+            RoutePlan::from_destinations(&crowded)
+                .unwrap()
+                .with_resolvers(&servers)
+                .err(),
+            Some(PolicyError::DestinationLimit)
         );
     }
 

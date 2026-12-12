@@ -499,6 +499,43 @@ async fn an_ipv4_only_server_tunnels_ipv4_and_blocks_the_selected_ipv6() {
 }
 
 #[tokio::test]
+async fn a_resolver_outside_the_selection_is_routed_through_the_tunnel() {
+    let directory = Directory::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    // One selected address; the server's resolver 10.8.0.1 is not in it.
+    host.routes = RoutePlan::from_destinations(&["192.0.2.7/32".parse().unwrap()]).unwrap();
+    host.policy = GuardPolicy::openvpn(&host.routes, &host.target).unwrap();
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert_eq!(
+        destinations,
+        [
+            "10.8.0.1/32".parse().unwrap(),
+            "192.0.2.7/32".parse().unwrap()
+        ]
+    );
+    assert!(blocked.is_empty());
+    host.verify().await.unwrap();
+    // The guard keeps protecting the selection only; its DNS drops cover the rest.
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        record["guard"]["destinations"],
+        serde_json::json!(["192.0.2.7/32"])
+    );
+    assert_eq!(
+        record["guard"]["dns"]["servers"],
+        serde_json::json!(["10.8.0.1"])
+    );
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
 async fn failed_negotiation_never_hands_off_and_retains_recoverable_guard() {
     for stage in [
         "policy",

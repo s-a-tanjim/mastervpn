@@ -179,8 +179,15 @@ impl GuardPolicy {
             return Err(EngineError::InvalidConfiguration);
         }
         if let Some(dns) = &self.dns {
-            dns.validate(&self.destinations)
-                .map_err(|_| EngineError::InvalidConfiguration)?;
+            // A server assigns OpenVPN resolvers after the guard is armed, so
+            // they may lie outside its destinations: the session routes them
+            // through the tunnel and the DNS drops keep them off the uplink.
+            if self.is_openvpn() {
+                dns.usable()
+            } else {
+                dns.validate(&self.destinations)
+            }
+            .map_err(|_| EngineError::InvalidConfiguration)?;
         }
         if let Some(domains) = &self.domains
             && !super::domains::is_forwarder_address(domains.listen)

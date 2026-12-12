@@ -360,9 +360,23 @@ fn endpoint_gateway_and_tunnel_addresses_cannot_be_substituted() {
 }
 
 #[test]
-fn dns_never_adds_routes_or_local_fallback_and_duplicates_keep_priority_order() {
+fn dns_outside_the_selection_is_left_to_route_local_fallback_is_refused_and_duplicates_keep_priority_order()
+ {
     let mut offer = fixture();
-    for dns in ["192.0.2.53", "127.0.0.53", "fe80::1", "::ffff:10.8.0.1"] {
+    // The plan's destinations stay the selection: the caller routes resolvers
+    // outside it through the tunnel (RoutePlan::with_resolvers).
+    offer.dns[0].address = raw("192.0.2.53");
+    let plan = split(&offer).unwrap();
+    assert!(
+        plan.dns()
+            .servers()
+            .contains(&"192.0.2.53".parse().unwrap())
+    );
+    assert_eq!(
+        plan.destinations(),
+        split(&fixture()).unwrap().destinations()
+    );
+    for dns in ["127.0.0.53", "fe80::1", "::ffff:10.8.0.1"] {
         offer.dns[0].address = raw(dns);
         assert_eq!(
             split(&offer).err(),
@@ -433,6 +447,13 @@ fn net30_is_an_ipv4_slash_30_with_its_peer_as_gateway() {
         }]
     );
     assert_eq!(plan.destinations(), ["0.0.0.0/0".parse::<IpNet>().unwrap()]);
+    // One selected address: both pushed resolvers lie outside it and are kept.
+    let narrow = compile(&net30_offer(), &["192.0.2.7/32"]).unwrap();
+    assert_eq!(
+        narrow.destinations(),
+        ["192.0.2.7/32".parse::<IpNet>().unwrap()]
+    );
+    assert_eq!(narrow.dns().servers().len(), 2);
     let shapes: [fn(&mut TunOffer); 3] = [
         |o| o.addresses[0].prefix = 29,
         |o| o.addresses[0].gateway = Ip::default(),

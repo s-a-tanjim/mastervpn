@@ -442,6 +442,13 @@ fn tunnel_closed(offer: &TunOffer, tunnel: &Tunnel) -> bool {
     offer.state == 7 && offer.error == 0 && offer.generation == tunnel.plan.generation()
 }
 
+/// The system log's only record of why a server's settings were turned down; the
+/// messages name the rule, never an address.
+fn refused(error: impl std::fmt::Display) -> EngineError {
+    eprintln!("The server's tunnel settings were refused: {error}");
+    EngineError::OpenVpn
+}
+
 impl<S: TunnelEngine> GuardedTransport<S> {
     /// Validate and apply the first negotiated proposal, then lend its owned TUN
     /// to Core. Further renegotiations require a new guarded session.
@@ -492,12 +499,13 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             self.routes.destinations(),
             self.target.address().ip(),
         )
-        .map_err(|_| EngineError::OpenVpn)?;
+        .map_err(refused)?;
         let routes = self
             .routes
             .clone()
             .carried_by(plan.carries(true), plan.carries(false))
-            .map_err(|_| EngineError::OpenVpn)?;
+            .and_then(|routes| routes.with_resolvers(plan.dns().servers()))
+            .map_err(refused)?;
         self.backend.dns_available().await?;
         self.current()?;
         self.policy = self.journal.prepare_tun(plan.dns().clone())?;
