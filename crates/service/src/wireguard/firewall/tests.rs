@@ -777,3 +777,57 @@ async fn domain_sets_keep_learned_addresses_through_reinstalls_and_recovery() {
         None
     );
 }
+
+#[tokio::test]
+async fn domain_guard_is_owned_whatever_order_nft_lists_sets_and_chains() {
+    let id = Uuid::new_v4();
+    let policy = domain_policy(&["0.0.0.0/0", "::/0"]);
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: Some(DomainElements::default()),
+    };
+    firewall.arm(id, &policy).await.unwrap();
+    // nft 1.1.6 lists a table's chain before its sets; 1.0.9 the reverse.
+    let chain_first = |objects: &mut Vec<Value>| {
+        let at = objects
+            .iter()
+            .position(|object| object.get("chain").is_some())
+            .unwrap();
+        let chain = objects.remove(at);
+        objects.insert(1, chain);
+    };
+    chain_first(&mut firewall.nft.objects.borrow_mut());
+    assert!(firewall.nft.objects.borrow()[2].get("set").is_some());
+    firewall.verify(id, &policy, None).await.unwrap();
+    firewall.block(id, &policy, None).await.unwrap();
+    chain_first(&mut firewall.nft.objects.borrow_mut());
+
+    // Rule order decides what is dropped, so it must still match exactly.
+    let swapped = FakeNft {
+        objects: RefCell::new(firewall.nft.objects.borrow().clone()),
+        ..FakeNft::default()
+    };
+    {
+        let mut objects = swapped.objects.borrow_mut();
+        let rules: Vec<_> = (0..objects.len())
+            .filter(|at| objects[*at].get("rule").is_some())
+            .collect();
+        objects.swap(rules[0], rules[rules.len() - 1]);
+    }
+    let swapped = Firewall {
+        nft: swapped,
+        elements: None,
+    };
+    assert!(swapped.verify(id, &policy, None).await.is_err());
+    assert!(swapped.release(id, &policy).await.is_err());
+
+    let recovery = Firewall {
+        nft: FakeNft {
+            objects: firewall.nft.objects.clone(),
+            ..FakeNft::default()
+        },
+        elements: None,
+    };
+    recovery.release(id, &policy).await.unwrap();
+    assert!(recovery.nft.objects.borrow().is_empty());
+}

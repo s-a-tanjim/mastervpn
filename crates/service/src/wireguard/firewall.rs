@@ -193,7 +193,8 @@ impl GuardPolicy {
     fn objects(&self, id: Uuid, index: Option<u32>) -> Vec<Value> {
         let table = table_name(id);
         let mut objects = vec![json!({"table": {"family": "inet", "name": table}})];
-        // nft lists a table's sets before its chains (verified with nft 1.0.9).
+        // Sets precede the chain whose rules use them; verification ignores
+        // the order nft lists declarations in (see `same_listing`).
         if self.domains.is_some() {
             for (name, _, ipv4) in DOMAIN_SETS {
                 objects.push(
@@ -712,8 +713,8 @@ impl Snapshot {
     ) -> Result<u64, EngineError> {
         let mut actual = self.owned(id)?;
         let handle = actual
-            .first()
-            .and_then(|value| value.get("table"))
+            .iter()
+            .find_map(|value| value.get("table"))
             .and_then(|value| value.get("handle"))
             .and_then(Value::as_u64)
             .filter(|value| *value > 0)
@@ -767,11 +768,33 @@ impl Snapshot {
                 }
             }
         }
-        if actual != policy.objects(id, index) {
+        if !same_listing(actual, policy.objects(id, index)) {
             return Err(EngineError::FirewallVerification);
         }
         Ok(handle)
     }
+}
+
+/// nft orders a table's sets and chains differently across versions (1.0.9
+/// lists sets first, 1.1.6 the chain first). Only rule order has meaning, so
+/// declarations match in any order and rules must match exactly.
+fn same_listing(actual: Vec<Value>, expected: Vec<Value>) -> bool {
+    let split = |objects: Vec<Value>| -> (Vec<Value>, Vec<Value>) {
+        objects
+            .into_iter()
+            .partition(|object| object.get("rule").is_some())
+    };
+    let (rules, mut declarations) = split(actual);
+    let (expected_rules, expected_declarations) = split(expected);
+    rules == expected_rules
+        && declarations.len() == expected_declarations.len()
+        && expected_declarations.iter().all(|wanted| {
+            declarations
+                .iter()
+                .position(|found| found == wanted)
+                .map(|at| declarations.swap_remove(at))
+                .is_some()
+        })
 }
 
 fn normalize_interface_index(
