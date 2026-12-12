@@ -205,7 +205,7 @@ impl DomainRules {
         direct: &[String],
         fixed: &[String],
     ) -> Result<Self, DomainError> {
-        if tunnel.len() + direct.len() > MAX_PATTERNS {
+        if tunnel.is_empty() && direct.is_empty() || tunnel.len() + direct.len() > MAX_PATTERNS {
             return Err(DomainError::PatternLimit);
         }
         if fixed.len() > MAX_DESTINATIONS {
@@ -247,7 +247,8 @@ impl DomainRules {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        if tunnel.is_empty() && direct.is_empty() || tunnel.len() + direct.len() > MAX_PATTERNS {
+        // Empty rules are a session that only splits lookups (`none`).
+        if tunnel.len() + direct.len() > MAX_PATTERNS {
             return Err(DomainError::PatternLimit);
         }
         if tunnel
@@ -265,6 +266,16 @@ impl DomainRules {
             direct,
             fixed: Self::fixed_only(&fixed),
         })
+    }
+
+    /// No patterns: a session whose forwarder only chooses each lookup's DNS
+    /// server (split DNS) and places nothing but automatic names' answers.
+    pub fn none(fixed: &[IpNet]) -> Self {
+        Self {
+            tunnel: Vec::new(),
+            direct: Vec::new(),
+            fixed: Self::fixed_only(fixed),
+        }
     }
 
     /// A whole-family `/0` is the map's "everything else": the default that
@@ -306,6 +317,11 @@ impl DomainRules {
 
     pub fn tunnel(&self) -> &[DomainPattern] {
         &self.tunnel
+    }
+
+    /// No patterns: see [`DomainRules::none`].
+    pub fn is_empty(&self) -> bool {
+        self.tunnel.is_empty() && self.direct.is_empty()
     }
 
     pub fn direct(&self) -> &[DomainPattern] {
@@ -593,6 +609,173 @@ impl Learned {
     }
 }
 
+/// Most names a server or network may add automatically, per source.
+pub const MAX_AUTOMATIC: usize = 64;
+
+/// Single-label search domains a local network may contribute. A network's
+/// DHCP server is not trusted to claim a public top-level domain such as
+/// `com`, which would send every such lookup to it.
+const LOCAL_LABELS: [&str; 9] = [
+    "lan",
+    "home",
+    "local",
+    "localdomain",
+    "internal",
+    "intranet",
+    "corp",
+    "private",
+    "domain",
+];
+
+/// Domains the session learns rather than the user wires: those the VPN
+/// assigns, whose names use the tunnel and are placed like tunnel rules, and
+/// this computer's own search domains, whose names are looked up directly
+/// and placed by nothing but the routes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutomaticNames {
+    vpn: Vec<DomainPattern>,
+    network: Vec<DomainPattern>,
+}
+
+impl AutomaticNames {
+    /// Invalid, duplicate and top-level names are skipped, not refused: the
+    /// user did not write them. At most [`MAX_AUTOMATIC`] per source.
+    pub fn new(vpn: &[String], network: &[String]) -> Self {
+        let collect = |values: &[String], local: bool| {
+            let mut patterns = BTreeSet::new();
+            for value in values {
+                let pattern = DomainPattern::parse(value).or_else(|error| {
+                    let name = value.trim().trim_end_matches('.').to_ascii_lowercase();
+                    match error {
+                        DomainError::BareTopLevel
+                            if local && LOCAL_LABELS.contains(&name.as_str()) =>
+                        {
+                            Ok(DomainPattern {
+                                name,
+                                subdomains_only: false,
+                            })
+                        }
+                        _ => Err(error),
+                    }
+                });
+                if let Ok(pattern) = pattern
+                    && patterns.len() < MAX_AUTOMATIC
+                {
+                    patterns.insert(pattern);
+                }
+            }
+            patterns.into_iter().collect::<Vec<_>>()
+        };
+        Self {
+            vpn: collect(vpn, false),
+            network: collect(network, true),
+        }
+    }
+
+    pub fn vpn(&self) -> &[DomainPattern] {
+        &self.vpn
+    }
+
+    pub fn network(&self) -> &[DomainPattern] {
+        &self.network
+    }
+
+    /// The source ruling `name`, longest match first; equal lengths use the
+    /// tunnel. `name` must be normalized.
+    pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
+        let best = |patterns: &[DomainPattern]| {
+            patterns
+                .iter()
+                .filter(|pattern| pattern.matches(name))
+                .map(|pattern| pattern.name.len())
+                .max()
+        };
+        match (best(&self.vpn), best(&self.network)) {
+            (Some(vpn), Some(network)) if network > vpn => Some(DomainExit::Direct),
+            (Some(_), _) => Some(DomainExit::Tunnel),
+            (None, Some(_)) => Some(DomainExit::Direct),
+            (None, None) => None,
+        }
+    }
+}
+
+/// The addresses a reverse lookup name (`in-addr.arpa`, `ip6.arpa`) asks
+/// about: one host, or the network a partial name covers. `name` must be
+/// normalized. `None` for anything else.
+pub fn reverse_network(name: &str) -> Option<IpNet> {
+    if let Some(labels) = name.strip_suffix(".in-addr.arpa") {
+        let octets = labels
+            .split('.')
+            .map(|label| {
+                (label.len() <= 3 && (label == "0" || !label.starts_with('0')))
+                    .then(|| label.parse::<u8>().ok())
+                    .flatten()
+            })
+            .collect::<Option<Vec<u8>>>()?;
+        if octets.is_empty() || octets.len() > 4 {
+            return None;
+        }
+        let mut bytes = [0u8; 4];
+        for (position, octet) in octets.iter().rev().enumerate() {
+            bytes[position] = *octet;
+        }
+        return IpNet::new(IpAddr::from(bytes), 8 * octets.len() as u8).ok();
+    }
+    let labels = name.strip_suffix(".ip6.arpa")?;
+    let nibbles = labels
+        .split('.')
+        .map(|label| {
+            (label.len() == 1)
+                .then(|| u8::from_str_radix(label, 16).ok())
+                .flatten()
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    if nibbles.is_empty() || nibbles.len() > 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (position, nibble) in nibbles.iter().rev().enumerate() {
+        bytes[position / 2] |= if position % 2 == 0 {
+            nibble << 4
+        } else {
+            *nibble
+        };
+    }
+    IpNet::new(IpAddr::from(bytes), 4 * nibbles.len() as u8).ok()
+}
+
+/// Well-known DNS-over-HTTPS and DNS-over-TLS hosts. Answering "no such
+/// name" for them makes browsers fall back to system DNS, where the routing
+/// map's names apply. Subdomains match too.
+pub const APP_DNS_HOSTS: [&str; 16] = [
+    "dns.google",
+    "dns.google.com",
+    "cloudflare-dns.com",
+    "one.one.one.one",
+    "dns.quad9.net",
+    "dns9.quad9.net",
+    "dns.nextdns.io",
+    "doh.opendns.com",
+    "doh.familyshield.opendns.com",
+    "dns.adguard.com",
+    "dns.adguard-dns.com",
+    "doh.cleanbrowsing.org",
+    "doh.mullvad.net",
+    "dns.mullvad.net",
+    "chrome.cloudflare-dns.com",
+    "doh.dns.sb",
+];
+
+/// Whether `name` (normalized) is an application DNS host to refuse.
+pub fn is_app_dns(name: &str) -> bool {
+    APP_DNS_HOSTS.iter().any(|host| {
+        name == *host
+            || (name.len() > host.len()
+                && name.ends_with(host)
+                && name.as_bytes()[name.len() - host.len() - 1] == b'.')
+    })
+}
+
 /// CNAME targets of ruled names, learned from answers this session.
 ///
 /// A caching resolver keeps each record of a chain for its own TTL. When the
@@ -787,6 +970,67 @@ mod tests {
             DomainRules::compile(&["a.test".into()], &[], &["example.com".into()]),
             Err(DomainError::InvalidFixed)
         );
+    }
+
+    #[test]
+    fn reverse_names_yield_the_address_or_network_they_ask_about() {
+        let net = |text: &str| text.parse::<IpNet>().unwrap();
+        assert_eq!(
+            reverse_network("7.2.0.192.in-addr.arpa"),
+            Some(net("192.0.2.7/32"))
+        );
+        assert_eq!(
+            reverse_network("168.192.in-addr.arpa"),
+            Some(net("192.168.0.0/16"))
+        );
+        assert_eq!(reverse_network("10.in-addr.arpa"), Some(net("10.0.0.0/8")));
+        let v6 = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa";
+        assert_eq!(reverse_network(v6), Some(net("fd00::1/128")));
+        assert_eq!(reverse_network("d.f.ip6.arpa"), Some(net("fd00::/8")));
+        for bad in [
+            "in-addr.arpa",
+            "256.2.0.192.in-addr.arpa",
+            "07.2.0.192.in-addr.arpa",
+            "1.7.2.0.192.in-addr.arpa",
+            "x.f.ip6.arpa",
+            "10.f.ip6.arpa",
+            "example.com",
+        ] {
+            assert_eq!(reverse_network(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn automatic_names_skip_what_a_source_may_not_claim() {
+        let strings = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let names = AutomaticNames::new(
+            &strings(&["corp.example", "com", "bad name", "corp.example."]),
+            &strings(&["lan", "com", "home.arpa", "multipass", "Office.Example"]),
+        );
+        let text = |patterns: &[DomainPattern]| {
+            patterns.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(text(names.vpn()), ["corp.example"]);
+        assert_eq!(
+            text(names.network()),
+            ["home.arpa", "lan", "office.example"]
+        );
+        assert_eq!(names.exit_for("printer.lan"), Some(DomainExit::Direct));
+        assert_eq!(
+            names.exit_for("wiki.corp.example"),
+            Some(DomainExit::Tunnel)
+        );
+        assert_eq!(names.exit_for("example.com"), None);
+        let many: Vec<String> = (0..100).map(|index| format!("n{index}.example")).collect();
+        assert_eq!(AutomaticNames::new(&many, &[]).vpn().len(), MAX_AUTOMATIC);
+    }
+
+    #[test]
+    fn app_dns_hosts_match_with_their_subdomains_only() {
+        assert!(is_app_dns("dns.google"));
+        assert!(is_app_dns("mozilla.cloudflare-dns.com"));
+        assert!(!is_app_dns("google.com"));
+        assert!(!is_app_dns("notcloudflare-dns.com"));
     }
 
     #[test]

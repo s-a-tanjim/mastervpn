@@ -3,7 +3,7 @@ use super::{EngineError, backend::trusted_program, process::run_helper_bounded, 
 use ipnet::IpNet;
 use mastervpn_core::domain::DomainRules;
 use mastervpn_core::openvpn::remote::{TransportProtocol, TransportTarget};
-use mastervpn_core::policy::{DnsPlan, MAX_DESTINATIONS, RoutePlan};
+use mastervpn_core::policy::{DnsPlan, MAX_DESTINATIONS, MAX_ROUTES, RoutePlan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -55,6 +55,11 @@ pub(super) struct GuardDomains {
     /// The forwarder's address on the tunnel: the system resolver's only
     /// server for the tunnel link while domain rules are active.
     listen: IpAddr,
+    /// Split DNS: the forwarder's own marked sockets may reach this
+    /// computer's DNS servers, which the guard keeps in the `direct_dns`
+    /// sets. Absent in older journals, whose guards lack the sets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    split: bool,
 }
 
 impl GuardDomains {
@@ -66,31 +71,50 @@ impl GuardDomains {
     pub fn listen(&self) -> IpAddr {
         self.listen
     }
+
+    pub fn split(&self) -> bool {
+        self.split
+    }
 }
 
 /// Addresses learned from DNS answers, as the guard's named sets hold them.
 /// `tunnel` also holds addresses blocked because the tunnel cannot carry them.
+/// `resolvers` are this computer's own DNS servers under split DNS.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct DomainElements {
     pub tunnel: Vec<IpAddr>,
     pub direct: Vec<IpAddr>,
+    pub resolvers: Vec<IpAddr>,
 }
 
-const DOMAIN_SETS: [(&str, bool, bool); 4] = [
-    // (name, direct, ipv4)
-    ("domain_direct4", true, true),
-    ("domain_direct6", true, false),
-    ("domain_tunnel4", false, true),
-    ("domain_tunnel6", false, false),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetKind {
+    Direct,
+    Tunnel,
+    Resolvers,
+}
+
+const DOMAIN_SETS: [(&str, SetKind, bool); 6] = [
+    // (name, kind, ipv4)
+    ("domain_direct4", SetKind::Direct, true),
+    ("domain_direct6", SetKind::Direct, false),
+    ("domain_tunnel4", SetKind::Tunnel, true),
+    ("domain_tunnel6", SetKind::Tunnel, false),
+    ("direct_dns4", SetKind::Resolvers, true),
+    ("direct_dns6", SetKind::Resolvers, false),
 ];
 
 impl DomainElements {
-    fn of(&self, direct: bool, ipv4: bool) -> Vec<IpAddr> {
-        let mut values: Vec<IpAddr> = if direct { &self.direct } else { &self.tunnel }
-            .iter()
-            .copied()
-            .filter(|address| address.is_ipv4() == ipv4)
-            .collect();
+    fn of(&self, kind: SetKind, ipv4: bool) -> Vec<IpAddr> {
+        let mut values: Vec<IpAddr> = match kind {
+            SetKind::Direct => &self.direct,
+            SetKind::Tunnel => &self.tunnel,
+            SetKind::Resolvers => &self.resolvers,
+        }
+        .iter()
+        .copied()
+        .filter(|address| address.is_ipv4() == ipv4)
+        .collect();
         values.sort();
         values.dedup();
         values
@@ -148,9 +172,33 @@ impl GuardPolicy {
     /// Enforces `rules` with a forwarder listening on `listen`, a loopback
     /// address from `domains::forwarder_address`.
     pub fn with_domains(mut self, rules: DomainRules, listen: IpAddr) -> Result<Self, EngineError> {
-        self.domains = Some(GuardDomains { rules, listen });
+        self.domains = Some(GuardDomains {
+            rules,
+            listen,
+            split: false,
+        });
         self.validate()?;
         Ok(self)
+    }
+
+    /// Split DNS: let the forwarder reach this computer's DNS servers.
+    pub fn with_split_dns(mut self, split: bool) -> Result<Self, EngineError> {
+        match &mut self.domains {
+            Some(domains) => domains.split = split,
+            None if !split => {}
+            None => return Err(EngineError::InvalidConfiguration),
+        }
+        Ok(self)
+    }
+
+    /// The named sets this guard holds.
+    fn element_sets(&self) -> impl Iterator<Item = &'static (&'static str, SetKind, bool)> + '_ {
+        DOMAIN_SETS
+            .iter()
+            .filter(|(_, kind, _)| match &self.domains {
+                None => false,
+                Some(domains) => *kind != SetKind::Resolvers || domains.split,
+            })
     }
 
     pub fn domains(&self) -> Option<&GuardDomains> {
@@ -179,9 +227,12 @@ impl GuardPolicy {
     }
 
     pub fn validate(&self) -> Result<(), EngineError> {
+        // Only an OpenVPN map that sends names alone selects no networks:
+        // its resolvers are routed after negotiation, outside the guard, and
+        // WireGuard plans always route the profile's resolvers.
         if (self.is_openvpn() && self.endpoints.len() != 1)
-            || self.destinations.is_empty()
-            || self.destinations.len() > MAX_DESTINATIONS
+            || (self.destinations.is_empty() && !self.is_openvpn())
+            || self.destinations.len() > MAX_ROUTES
             || self.destinations != IpNet::aggregate(&self.destinations)
             || self.blocked.len() > MAX_DESTINATIONS
             || self.blocked != IpNet::aggregate(&self.blocked)
@@ -219,8 +270,9 @@ impl GuardPolicy {
         let mut objects = vec![json!({"table": {"family": "inet", "name": table}})];
         // Sets precede the chain whose rules use them; verification ignores
         // the order nft lists declarations in (see `same_listing`).
-        if self.domains.is_some() {
-            for (name, _, ipv4) in DOMAIN_SETS {
+        {
+            for (name, _, ipv4) in self.element_sets() {
+                let (name, ipv4) = (*name, *ipv4);
                 objects.push(
                     json!({"set": {"family": "inet", "table": table, "name": name,
                     "type": if ipv4 { "ipv4_addr" } else { "ipv6_addr" }}}),
@@ -295,6 +347,9 @@ impl GuardPolicy {
         }
         let blocks_dns = self.dns.is_some() || self.is_openvpn();
         if blocks_dns {
+            for expressions in self.direct_dns_rules(id) {
+                rule("direct-dns", expressions);
+            }
             for (protocol, port) in DNS_PORTS {
                 rule(
                     "dns",
@@ -313,8 +368,8 @@ impl GuardPolicy {
             )
         };
         if self.domains.is_some() {
-            for (name, direct, ipv4) in DOMAIN_SETS {
-                if direct {
+            for (name, kind, ipv4) in DOMAIN_SETS {
+                if kind == SetKind::Direct {
                     rule(
                         "domain-direct",
                         vec![by_set(name, ipv4), json!({"accept": null})],
@@ -369,8 +424,8 @@ impl GuardPolicy {
             rule("protected", vec![destination, json!({"drop": null})]);
         }
         if self.domains.is_some() {
-            for (name, direct, ipv4) in DOMAIN_SETS {
-                if !direct {
+            for (name, kind, ipv4) in DOMAIN_SETS {
+                if kind == SetKind::Tunnel {
                     rule(
                         "domain-protected",
                         vec![by_set(name, ipv4), json!({"drop": null})],
@@ -404,6 +459,31 @@ impl GuardPolicy {
             self.local_dns(&mut objects, id, index);
         }
         objects
+    }
+
+    /// Split DNS: the forwarder's sockets carry the session's routing mark,
+    /// which only a process with CAP_NET_ADMIN can set, and are bound to the
+    /// server's interface. They alone may reach this computer's own DNS
+    /// servers, on port 53, ahead of the DNS drops.
+    fn direct_dns_rules(&self, id: Uuid) -> Vec<Vec<Value>> {
+        if !self.domains.as_ref().is_some_and(|domains| domains.split) {
+            return Vec::new();
+        }
+        let mut rules = Vec::new();
+        for (name, ipv4) in [("direct_dns4", true), ("direct_dns6", false)] {
+            for protocol in ["udp", "tcp"] {
+                rules.push(vec![
+                    equal(meta("mark"), json!(routing::table_id(id).get())),
+                    equal(
+                        payload(if ipv4 { "ip" } else { "ip6" }, "daddr"),
+                        json!(format!("@{name}")),
+                    ),
+                    equal(payload(protocol, "dport"), json!(53)),
+                    json!({"accept": null}),
+                ]);
+            }
+        }
+        rules
     }
 
     /// (name, ipv4, prefixes) for each non-empty interval set. A family whose
@@ -475,6 +555,9 @@ impl GuardPolicy {
             }
             expressions.push(json!({"accept": null}));
             rule("tunnel", expressions);
+        }
+        for expressions in self.direct_dns_rules(id) {
+            rule("direct-dns", expressions);
         }
         for (protocol, port) in DNS_PORTS {
             rule(
@@ -873,10 +956,10 @@ impl<N: Nft> Firewall<N> {
         }
         for (position, mut object) in policy.objects(id, index).into_iter().enumerate() {
             if let (Some(set), Some(elements)) = (object.get_mut("set"), &self.elements)
-                && let Some((_, direct, ipv4)) =
+                && let Some((_, kind, ipv4)) =
                     DOMAIN_SETS.iter().find(|(name, _, _)| set["name"] == *name)
             {
-                let values = elements.of(*direct, *ipv4);
+                let values = elements.of(*kind, *ipv4);
                 if !values.is_empty() {
                     set["elem"] = json!(values.iter().map(ToString::to_string).collect::<Vec<_>>());
                 }
@@ -917,10 +1000,17 @@ fn element_commands(
         return Err(EngineError::InvalidConfiguration);
     }
     let table = table_name(id);
-    let commands: Vec<Value> = DOMAIN_SETS
+    let sets: Vec<_> = policy.element_sets().collect();
+    if DOMAIN_SETS
         .iter()
-        .filter_map(|(name, direct, ipv4)| {
-            let values = elements.of(*direct, *ipv4);
+        .any(|set| !sets.contains(&set) && !elements.of(set.1, set.2).is_empty())
+    {
+        return Err(EngineError::InvalidConfiguration);
+    }
+    let commands: Vec<Value> = sets
+        .into_iter()
+        .filter_map(|(name, kind, ipv4)| {
+            let values = elements.of(*kind, *ipv4);
             (!values.is_empty()).then(|| {
                 json!({verb: {"element": {"family": "inet", "table": table, "name": name,
                     "elem": values.iter().map(ToString::to_string).collect::<Vec<_>>()}}})
@@ -1089,7 +1179,7 @@ impl Snapshot {
                 value.insert("elem".into(), coverage(&listed, ipv4)?);
             } else if is_set {
                 let listed = value.remove("elem").unwrap_or(json!([]));
-                let (_, direct, ipv4) = DOMAIN_SETS
+                let (_, kind, ipv4) = DOMAIN_SETS
                     .iter()
                     .find(|(name, _, _)| value["name"] == *name)
                     .ok_or(EngineError::FirewallVerification)?;
@@ -1106,7 +1196,7 @@ impl Snapshot {
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 actual.sort();
-                if elements.is_some_and(|expected| expected.of(*direct, *ipv4) != actual) {
+                if elements.is_some_and(|expected| expected.of(*kind, *ipv4) != actual) {
                     return Err(EngineError::FirewallVerification);
                 }
             }

@@ -7,6 +7,12 @@ use std::net::IpAddr;
 use thiserror::Error;
 
 pub const MAX_DESTINATIONS: usize = 256;
+/// Host routes a session may add for the tunnel's resolvers beyond the
+/// selection (see `RoutePlan::with_resolvers`). Kept apart from
+/// `MAX_DESTINATIONS` so a server's assignment never fails a full selection.
+pub const MAX_RESOLVER_ROUTES: usize = 16;
+/// Every prefix a session may route through the tunnel.
+pub const MAX_ROUTES: usize = MAX_DESTINATIONS + MAX_RESOLVER_ROUTES;
 
 pub enum RouteSelection {
     Profile,
@@ -17,10 +23,20 @@ pub enum RouteSelection {
 impl RouteSelection {
     /// No override keeps profile routes; an explicit selection must not be empty.
     pub fn from_strings(destinations: Option<&[String]>) -> Result<Self, PolicyError> {
+        Self::from_request(destinations, false)
+    }
+
+    /// Like `from_strings`, but an explicit selection may be empty when the
+    /// map sends names through the tunnel: the tunnel then carries only its
+    /// resolvers and the addresses those names resolve to.
+    pub fn from_request(
+        destinations: Option<&[String]>,
+        tunnel_names: bool,
+    ) -> Result<Self, PolicyError> {
         let Some(destinations) = destinations else {
             return Ok(Self::Profile);
         };
-        if destinations.is_empty() || destinations.len() > MAX_DESTINATIONS {
+        if (destinations.is_empty() && !tunnel_names) || destinations.len() > MAX_DESTINATIONS {
             return Err(PolicyError::DestinationLimit);
         }
         destinations
@@ -52,11 +68,9 @@ pub enum PolicyError {
     AddressFamily,
     #[error("A tunnel address is unspecified, multicast, or loopback.")]
     InvalidAddress,
-    #[error("Choose between one and 16 DNS servers from the profile before connecting.")]
+    #[error("Set between one and 16 DNS servers in the profile before connecting.")]
     DnsRequired,
-    #[error(
-        "Each DNS server must be a usable unicast address covered by the selected tunnel routes."
-    )]
+    #[error("Each DNS server must be a usable unicast address the tunnel can reach.")]
     DnsUnreachable,
 }
 
@@ -292,9 +306,11 @@ impl RoutePlan {
 
     /// Routes the tunnel's resolvers through it even when the selection leaves
     /// them out. The guard drops DNS everywhere else, so a resolver that stayed
-    /// off the tunnel could answer nothing.
+    /// off the tunnel could answer nothing. Call it after `excluding`: a host
+    /// route is more specific than any network left off the tunnel, so a
+    /// resolver inside the local network still uses the tunnel.
     pub fn with_resolvers(self, servers: &[IpAddr]) -> Result<Self, PolicyError> {
-        let missing: Vec<IpNet> = servers
+        let mut missing: Vec<IpNet> = servers
             .iter()
             .filter(|server| {
                 !self
@@ -304,17 +320,57 @@ impl RoutePlan {
             })
             .map(|server| IpNet::from(*server))
             .collect();
+        missing.sort();
+        missing.dedup();
         if missing.is_empty() {
             return Ok(self);
         }
+        if missing.len() > MAX_RESOLVER_ROUTES {
+            return Err(PolicyError::DestinationLimit);
+        }
         let destinations = IpNet::aggregate(&[self.destinations.as_slice(), &missing].concat());
-        if destinations.len() > MAX_DESTINATIONS {
+        if destinations.len() > MAX_ROUTES {
             return Err(PolicyError::DestinationLimit);
         }
         Ok(Self {
             destinations,
             ..self
         })
+    }
+
+    /// The profile's resolvers routed through the tunnel (`with_resolvers`),
+    /// with the DNS plan that uses them. Each must be an address the peers
+    /// authorize, of a family the tunnel has an address for: WireGuard drops
+    /// anything else, so such a resolver could never answer.
+    pub fn with_profile_resolvers(
+        self,
+        config: &WireGuardConfig,
+    ) -> Result<(Self, DnsPlan), PolicyError> {
+        let dns = DnsPlan::assigned(config.dns_servers())?;
+        let authorized: Vec<IpNet> = config
+            .peers()
+            .iter()
+            .flat_map(|peer| peer.allowed_ips().iter().copied())
+            .collect();
+        if dns.servers().iter().any(|server| {
+            !authorized.iter().any(|allowed| allowed.contains(server))
+                || !config
+                    .addresses()
+                    .iter()
+                    .any(|address| address.addr().is_ipv4() == server.is_ipv4())
+        }) {
+            return Err(PolicyError::DnsUnreachable);
+        }
+        let plan = self.with_resolvers(dns.servers())?;
+        dns.validate(&plan.destinations)?;
+        Ok((plan, dns))
+    }
+
+    /// A selection with no networks, for a map that sends only names through
+    /// the tunnel. Before an OpenVPN server assigns resolvers it routes
+    /// nothing; `with_resolvers` adds them once known.
+    pub fn names_only() -> Self {
+        Self::new(Vec::new())
     }
 
     /// Explicit user-selected OS destinations before OpenVPN negotiation. This
@@ -344,18 +400,25 @@ impl RoutePlan {
             }
         }
         let authorized = IpNet::aggregate(&owners.into_keys().collect::<Vec<_>>());
+        // Only `RouteSelection::from_request` builds an empty selection, for a
+        // map whose tunnel carries names alone.
+        let names_only =
+            matches!(&selection, RouteSelection::Include(prefixes) if prefixes.is_empty());
         let selected = match selection {
             RouteSelection::Profile => authorized.clone(),
             RouteSelection::Full => vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            // A session's own plan, revalidated on retry, may also hold
+            // resolver routes, hence `MAX_ROUTES`; requests are bounded to
+            // `MAX_DESTINATIONS` in `from_request`.
             RouteSelection::Include(prefixes) => {
-                if prefixes.is_empty() || prefixes.len() > MAX_DESTINATIONS {
+                if prefixes.len() > MAX_ROUTES {
                     return Err(PolicyError::DestinationLimit);
                 }
                 prefixes.into_iter().map(|prefix| prefix.trunc()).collect()
             }
         };
         let destinations = IpNet::aggregate(&selected);
-        if destinations.is_empty() || destinations.len() > MAX_DESTINATIONS {
+        if (destinations.is_empty() && !names_only) || destinations.len() > MAX_ROUTES {
             return Err(PolicyError::DestinationLimit);
         }
         if config.addresses().iter().any(|address| {
@@ -444,11 +507,22 @@ impl RoutePlan {
         &self.destinations
     }
 
+    /// Whether the map's "everything else" uses the tunnel for either family:
+    /// the family's whole space, or all of its Internet but networks sent
+    /// direct by hand. Unruled names are then looked up through the tunnel.
+    pub fn everything_else_tunneled(&self) -> bool {
+        self.destinations
+            .iter()
+            .any(|prefix| prefix.prefix_len() == 0)
+            || Self::carries_ipv4_internet(&self.destinations)
+            || Self::carries_ipv6_internet(&self.destinations)
+    }
+
     /// Leaves the given local networks off the tunnel ("allow local network
     /// access"). They are removed from the selection, so neither routes nor the
     /// guard cover them; IPv6 blocking is decided again for what remains.
-    /// Callers check DNS and endpoints against the result, so a tunnel DNS
-    /// server inside a local network refuses the connection rather than leak.
+    /// Resolvers are routed afterwards (`with_resolvers`), so a tunnel DNS
+    /// server inside a local network keeps its host route through the tunnel.
     pub fn excluding(self, local: &[IpNet]) -> Result<Self, PolicyError> {
         let chosen = self.mode();
         let mut remaining = self.destinations.clone();
@@ -501,6 +575,7 @@ impl RoutePlan {
             destination_count: self.destinations.len() as u32,
             local_networks_excluded: self.before_local.is_some(),
             domains: None,
+            dns: None,
         }
     }
 
@@ -906,15 +981,25 @@ mod tests {
     #[test]
     fn rejects_empty_excessive_or_unusable_route_requests() {
         let valid = config(FIXTURE);
-        for prefixes in [
-            vec![],
-            vec!["10.0.0.0/8".parse().unwrap(); MAX_DESTINATIONS + 1],
-        ] {
-            assert_eq!(
-                RoutePlan::compile(&valid, RouteSelection::Include(prefixes)).unwrap_err(),
-                PolicyError::DestinationLimit
-            );
-        }
+        let distinct: Vec<IpNet> = (0..=MAX_ROUTES as u32)
+            .map(|index| {
+                IpNet::from(IpAddr::from(std::net::Ipv4Addr::from(
+                    0x0a00_0000 + index * 2,
+                )))
+            })
+            .collect();
+        assert_eq!(
+            RoutePlan::compile(&valid, RouteSelection::Include(distinct)).unwrap_err(),
+            PolicyError::DestinationLimit
+        );
+        assert_eq!(
+            RoutePlan::compile(&valid, RouteSelection::Profile)
+                .unwrap()
+                .destinations()
+                .len(),
+            2
+        );
+
         let v4_only = config(&FIXTURE.replace(", fd00::2/128", ""));
         assert_eq!(
             RoutePlan::compile(
@@ -970,10 +1055,23 @@ mod tests {
         let crowded: Vec<IpNet> = (0..MAX_DESTINATIONS)
             .map(|index| format!("10.{index}.0.1/32").parse().unwrap())
             .collect();
+        // Resolver routes have their own budget beside a full selection.
         assert_eq!(
             RoutePlan::from_destinations(&crowded)
                 .unwrap()
                 .with_resolvers(&servers)
+                .unwrap()
+                .destinations()
+                .len(),
+            MAX_DESTINATIONS + servers.len()
+        );
+        let many: Vec<IpAddr> = (0..=MAX_RESOLVER_ROUTES as u8)
+            .map(|index| IpAddr::from([192, 0, 2, index]))
+            .collect();
+        assert_eq!(
+            RoutePlan::from_destinations(&crowded)
+                .unwrap()
+                .with_resolvers(&many)
                 .err(),
             Some(PolicyError::DestinationLimit)
         );
@@ -1089,6 +1187,73 @@ mod tests {
         assert_eq!(
             DnsPlan::compile(&missing, &full),
             Err(PolicyError::DnsRequired)
+        );
+    }
+
+    #[test]
+    fn profile_resolvers_outside_the_selection_get_host_routes_the_peers_allow() {
+        let valid = config(FIXTURE);
+        let selected = RoutePlan::compile(
+            &valid,
+            RouteSelection::Include(vec!["10.9.0.0/16".parse().unwrap()]),
+        )
+        .unwrap();
+        let (routed, dns) = selected.with_profile_resolvers(&valid).unwrap();
+        assert_eq!(
+            routed
+                .destinations()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["10.8.0.1/32", "10.9.0.0/16"]
+        );
+        assert_eq!(DnsPlan::compile(&valid, &routed).unwrap(), dns);
+
+        // A map that sends only names through the tunnel routes the resolver alone.
+        let names = RouteSelection::from_request(Some(&[]), true).unwrap();
+        let empty = RoutePlan::compile(&valid, names).unwrap();
+        assert!(empty.destinations().is_empty());
+        let (routed, _) = empty
+            .excluding(&["10.8.0.0/24".parse().unwrap()])
+            .unwrap()
+            .with_profile_resolvers(&valid)
+            .unwrap();
+        assert_eq!(
+            routed.destinations(),
+            ["10.8.0.1/32".parse::<IpNet>().unwrap()]
+        );
+        assert!(matches!(
+            RouteSelection::from_request(Some(&[]), false),
+            Err(PolicyError::DestinationLimit)
+        ));
+
+        // Peers that do not allow the resolver could never carry its answers.
+        let narrow = config(&FIXTURE.replace("0.0.0.0/0, ::/0", "10.9.0.0/16"));
+        let selected = RoutePlan::compile(
+            &narrow,
+            RouteSelection::Include(vec!["10.9.0.0/16".parse().unwrap()]),
+        )
+        .unwrap();
+        assert_eq!(
+            selected.with_profile_resolvers(&narrow).unwrap_err(),
+            PolicyError::DnsUnreachable
+        );
+        // Nor can a family without a tunnel address.
+        let v6_dns = config(
+            &FIXTURE
+                .replace("DNS = 10.8.0.1", "DNS = fd00::1")
+                .replace(", fd00::2/128", ""),
+        );
+        let full = RoutePlan::compile(&v6_dns, RouteSelection::Profile).unwrap();
+        assert_eq!(
+            full.with_profile_resolvers(&v6_dns).unwrap_err(),
+            PolicyError::DnsUnreachable
+        );
+        let missing = config(&FIXTURE.replace("DNS = 10.8.0.1\n", ""));
+        let full = RoutePlan::compile(&missing, RouteSelection::Full).unwrap();
+        assert_eq!(
+            full.with_profile_resolvers(&missing).unwrap_err(),
+            PolicyError::DnsRequired
         );
     }
 

@@ -11,14 +11,17 @@
 //! yet installed (or removed from the sets but still in the kernel).
 use super::firewall::DomainElements;
 use mastervpn_core::{
-    connection::model::DomainActivity,
-    domain::{Aliases, Carriable, DomainExit, DomainRules, Learned},
+    connection::model::{DomainActivity, ResolverActivity, SessionDns},
+    domain::{
+        Aliases, AutomaticNames, Carriable, DomainExit, DomainRules, Learned, reverse_network,
+    },
     policy::RoutePlan,
 };
 use std::{
+    collections::BTreeMap,
     net::IpAddr,
     sync::{
-        Arc, OnceLock, PoisonError,
+        Arc, OnceLock, PoisonError, RwLock,
         atomic::{AtomicU32, Ordering},
     },
     time::Duration,
@@ -30,9 +33,42 @@ use tokio::sync::{Mutex, MutexGuard, watch};
 /// intended state, and a mismatch fails verification (fail closed).
 const SETTLE_LIMIT: Duration = Duration::from_secs(30);
 
+/// How a session looks up names (split DNS), fixed when it starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LookupPolicy {
+    /// Names whose traffic goes direct use this computer's own DNS servers.
+    pub split: bool,
+    /// Refuse well-known DNS-over-HTTPS hosts.
+    pub block_app_dns: bool,
+}
+
+/// One of this computer's own DNS servers, reached through `index`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirectServer {
+    pub address: IpAddr,
+    pub index: u32,
+    pub interface: String,
+}
+
+/// Answered and failed queries per DNS server, for status.
+#[derive(Default)]
+struct Counters {
+    tunnel: BTreeMap<IpAddr, (u32, u32)>,
+    direct: BTreeMap<IpAddr, (u32, u32)>,
+}
+
 pub(crate) struct DomainState {
     rules: DomainRules,
     routes: RoutePlan,
+    lookup: LookupPolicy,
+    automatic: RwLock<AutomaticNames>,
+    /// The sources `automatic` is built from: (VPN, this computer).
+    automatic_sources: std::sync::Mutex<(Vec<String>, Vec<String>)>,
+    /// The tunnel's DNS servers, once known.
+    tunnel_servers: RwLock<Vec<IpAddr>>,
+    /// This computer's own DNS servers; empty when none were found.
+    direct_servers: RwLock<Vec<DirectServer>>,
+    counters: std::sync::Mutex<Counters>,
     carriable: OnceLock<Carriable>,
     learned: Mutex<Learned>,
     /// Never held across an await, so unruled queries do not wait behind an
@@ -82,9 +118,24 @@ impl DomainState {
     /// `carriable` is known up front for WireGuard; OpenVPN sets it once the
     /// server assigns tunnel addresses.
     pub fn new(rules: DomainRules, routes: RoutePlan, carriable: Option<Carriable>) -> Arc<Self> {
+        Self::with_lookup(rules, routes, carriable, LookupPolicy::default())
+    }
+
+    pub fn with_lookup(
+        rules: DomainRules,
+        routes: RoutePlan,
+        carriable: Option<Carriable>,
+        lookup: LookupPolicy,
+    ) -> Arc<Self> {
         let state = Self {
             rules,
             routes,
+            lookup,
+            automatic: RwLock::default(),
+            automatic_sources: std::sync::Mutex::default(),
+            tunnel_servers: RwLock::default(),
+            direct_servers: RwLock::default(),
+            counters: std::sync::Mutex::default(),
             carriable: OnceLock::new(),
             learned: Mutex::new(Learned::default()),
             aliases: std::sync::Mutex::default(),
@@ -108,14 +159,259 @@ impl DomainState {
         &self.routes
     }
 
-    /// The exit ruling `name`: a pattern, or a ruled name's CNAME target.
+    /// The exit whose placement rules `name`'s answers: a user pattern, a
+    /// domain the VPN assigned, or a ruled name's CNAME target. This
+    /// computer's own search domains choose a DNS server but place nothing.
     pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
-        self.rules.exit_for(name).or_else(|| {
-            self.aliases
+        self.rules
+            .exit_for(name)
+            .or_else(|| {
+                self.automatic
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .exit_for(name)
+                    .filter(|exit| *exit == DomainExit::Tunnel)
+            })
+            .or_else(|| {
+                self.aliases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .exit_for(name)
+            })
+    }
+
+    pub fn lookup(&self) -> LookupPolicy {
+        self.lookup
+    }
+
+    /// Which exit's DNS server answers a query for `name` (normalized; `None`
+    /// for names no rule can match) of `qtype`. Without split DNS, always the
+    /// tunnel. The first match wins: a user pattern, an automatic domain, a
+    /// ruled name's CNAME target, the route of a reverse lookup's address,
+    /// then "everything else".
+    pub async fn lookup_exit(&self, name: Option<&str>) -> DomainExit {
+        if !self.lookup.split {
+            return DomainExit::Tunnel;
+        }
+        if let Some(name) = name {
+            let ruled = self.rules.exit_for(name).or_else(|| {
+                self.automatic
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .exit_for(name)
+            });
+            if let Some(exit) = ruled.or_else(|| {
+                self.aliases
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .exit_for(name)
+            }) {
+                return exit;
+            }
+            if let Some(network) = reverse_network(name) {
+                return self.reverse_exit(network).await;
+            }
+        }
+        if self.routes.everything_else_tunneled() {
+            DomainExit::Tunnel
+        } else {
+            DomainExit::Direct
+        }
+    }
+
+    /// A reverse lookup follows its address: the tunnel when any of it is
+    /// routed or learned through the tunnel, so a range spanning both exits
+    /// uses the tunnel.
+    async fn reverse_exit(&self, network: ipnet::IpNet) -> DomainExit {
+        let routed = self
+            .routes
+            .destinations()
+            .iter()
+            .any(|route| route.contains(&network) || network.contains(route));
+        let learned = routed
+            || self
+                .learned
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .exit_for(name)
-        })
+                .await
+                .protected()
+                .any(|address| network.contains(address));
+        if learned {
+            DomainExit::Tunnel
+        } else {
+            DomainExit::Direct
+        }
+    }
+
+    /// Domains the VPN assigned; their names use the tunnel.
+    pub fn set_vpn_names(&self, names: Vec<String>) {
+        let mut sources = self
+            .automatic_sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        sources.0 = names;
+        *self
+            .automatic
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = AutomaticNames::new(&sources.0, &sources.1);
+    }
+
+    /// This computer's search domains the forwarder accepts, for the tunnel
+    /// link's routing domains (empty without split DNS).
+    pub fn link_domains(&self) -> Vec<String> {
+        if !self.lookup.split {
+            return Vec::new();
+        }
+        self.automatic
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .network()
+            .iter()
+            .map(|pattern| pattern.name().to_owned())
+            .collect()
+    }
+
+    /// This computer's own search domains; their names go direct. Ignored
+    /// without split DNS. Returns whether they changed.
+    pub fn set_network_names(&self, names: Vec<String>) -> bool {
+        if !self.lookup.split {
+            return false;
+        }
+        let mut sources = self
+            .automatic_sources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sources.1 == names {
+            return false;
+        }
+        sources.1 = names;
+        *self
+            .automatic
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = AutomaticNames::new(&sources.0, &sources.1);
+        true
+    }
+
+    pub fn set_tunnel_servers(&self, servers: &[IpAddr]) {
+        *self
+            .tunnel_servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = servers.to_vec();
+    }
+
+    pub fn tunnel_servers(&self) -> Vec<IpAddr> {
+        self.tunnel_servers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces this computer's own DNS servers. The caller updates the
+    /// guard's set first, so no query reaches a server it does not allow.
+    pub fn set_direct_servers(&self, servers: Vec<DirectServer>) {
+        *self
+            .direct_servers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = servers;
+    }
+
+    pub fn direct_servers(&self) -> Vec<DirectServer> {
+        self.direct_servers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Counts one query's outcome at `server`.
+    pub fn count(&self, exit: DomainExit, server: IpAddr, answered: bool) {
+        let mut counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let table = match exit {
+            DomainExit::Tunnel => &mut counters.tunnel,
+            DomainExit::Direct => &mut counters.direct,
+        };
+        // Bounded by the servers a session can have (16 per list, plus the
+        // direct servers seen across network changes, cut at 64).
+        if table.len() >= 64 && !table.contains_key(&server) {
+            return;
+        }
+        let entry = table.entry(server).or_default();
+        if answered {
+            entry.0 = entry.0.saturating_add(1);
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    /// The status view of the session's DNS servers and automatic names.
+    pub fn dns_summary(&self) -> SessionDns {
+        let counters = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
+        let activity =
+            |address: IpAddr, interface: Option<String>, table: &BTreeMap<IpAddr, (u32, u32)>| {
+                let (answered, failed) = table.get(&address).copied().unwrap_or_default();
+                ResolverActivity {
+                    address: address.to_string(),
+                    interface,
+                    answered,
+                    failed,
+                }
+            };
+        let automatic = self
+            .automatic
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let names = |patterns: &[mastervpn_core::domain::DomainPattern]| {
+            patterns.iter().map(ToString::to_string).collect()
+        };
+        SessionDns {
+            tunnel: self
+                .tunnel_servers()
+                .into_iter()
+                .map(|address| activity(address, None, &counters.tunnel))
+                .collect(),
+            direct: if self.lookup.split {
+                self.direct_servers()
+                    .into_iter()
+                    .map(|server| {
+                        activity(server.address, Some(server.interface), &counters.direct)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            split: self.lookup.split,
+            vpn_names: names(automatic.vpn()),
+            network_names: if self.lookup.split {
+                names(automatic.network())
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// The session's routing as status reports it. Without a forwarder,
+    /// `tunnel` lists the DNS servers known before connecting.
+    pub(crate) fn session_routing(
+        routes: &RoutePlan,
+        state: Option<&DomainState>,
+        tunnel: &[IpAddr],
+    ) -> mastervpn_core::connection::model::SessionRouting {
+        let mut summary = routes.summary();
+        summary.domains = state
+            .filter(|state| !state.rules().is_empty())
+            .map(DomainState::activity);
+        summary.dns = Some(match state {
+            Some(state) => state.dns_summary(),
+            None => SessionDns {
+                tunnel: tunnel
+                    .iter()
+                    .map(|address| ResolverActivity {
+                        address: address.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        });
+        summary
     }
 
     /// Ties an answer's CNAME targets to `exit`; `false` when one did not fit.
@@ -252,10 +548,19 @@ impl DomainState {
     }
 }
 
-pub(super) fn elements(learned: &Learned) -> DomainElements {
+pub(super) fn elements(learned: &Learned, state: &DomainState) -> DomainElements {
     DomainElements {
         tunnel: learned.protected().copied().collect(),
         direct: learned.direct().iter().copied().collect(),
+        resolvers: if state.lookup.split {
+            state
+                .direct_servers()
+                .iter()
+                .map(|server| server.address)
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 

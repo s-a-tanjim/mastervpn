@@ -45,7 +45,8 @@ export type RoutingPlan = { fallback: Exit; rules: RoutingRule[] };
 
 export type RoutingFix =
   | { kind: "directFamily"; family: 4 | 6; label: string }
-  | { kind: "tunnelDns"; label: string };
+  /** Changes the profile, not the map: `applyFix` leaves the map as it is. */
+  | { kind: "editProfile"; label: string };
 
 export type RoutingIssue = {
   /** A rule id, "fallback", "tunnel", or "plan". */
@@ -586,52 +587,28 @@ export function compileRouting(
   }
 
   const destinations = aggregate(usable);
-  if (destinations.length === 0 && !issues.some((issue) => issue.blocking))
-    issues.push(
-      patterns.tunnel.size > 0
-        ? {
-            target: "tunnel",
-            message:
-              "Names are looked up through the tunnel, so it needs at least one network, such as the profile's DNS servers.",
-            blocking: true,
-            fit: true,
-            fix:
-              wireguard && summary.dnsServers.length > 0
-                ? {
-                    kind: "tunnelDns",
-                    label: "Add DNS as a tunnel destination",
-                  }
-                : undefined,
-          }
-        : {
-            target: "tunnel",
-            message:
-              "Nothing is wired to the tunnel. Connect at least one destination to it.",
-            blocking: true,
-            fit: true,
-          },
-    );
+  // A tunnel that carries only names is valid: the controller routes the
+  // tunnel's DNS servers through it by itself.
+  if (
+    destinations.length === 0 &&
+    patterns.tunnel.size === 0 &&
+    !issues.some((issue) => issue.blocking)
+  )
+    issues.push({
+      target: "tunnel",
+      message:
+        "Nothing is wired to the tunnel. Connect at least one destination to it.",
+      blocking: true,
+      fit: true,
+    });
   if (destinations.length > MAX_DESTINATIONS)
     issues.push({
       target: "plan",
       message: `This map needs ${destinations.length} tunnel routes; the limit is ${MAX_DESTINATIONS}. Use fewer or broader networks.`,
       blocking: true,
     });
-  if (wireguard && destinations.length > 0) {
-    const missing = summary.dnsServers.filter((server) => {
-      const host = parsePrefix(server);
-      return host && !destinations.some((prefix) => contains(prefix, host));
-    });
-    if (missing.length > 0)
-      issues.push({
-        target: "tunnel",
-        message: `The profile's DNS ${missing.length === 1 ? "server" : "servers"} ${missing.join(", ")} must be reached through the tunnel.`,
-        blocking: true,
-        fit: true,
-        fix: { kind: "tunnelDns", label: "Add DNS as a tunnel destination" },
-      });
-  }
-
+  if (wireguard)
+    issues.push(...resolverIssues(summary, addressFamilies, authorized));
   const sorted = (prefixes: Prefix[]) => [...prefixes].sort(byAddress);
   return {
     destinations: destinations.map(formatPrefix),
@@ -659,6 +636,69 @@ export function compileRouting(
     issues,
     valid: !issues.some((issue) => issue.blocking),
   };
+}
+
+const EDIT_PROFILE: RoutingFix = { kind: "editProfile", label: "Edit profile" };
+
+/**
+ * Mirrors the controller: a WireGuard session routes the profile's DNS
+ * servers through the tunnel itself, so each must be inside AllowedIPs and of
+ * a family the profile has a tunnel address for, and there must be one.
+ */
+function resolverIssues(
+  summary: ProfileSummary,
+  addressFamilies: Set<Family>,
+  authorized: Prefix[],
+): RoutingIssue[] {
+  const servers = summary.dnsServers.flatMap((server) => {
+    const host = server.includes("/") ? null : parsePrefix(server.trim());
+    return host ? [{ server, host }] : [];
+  });
+  const issue = (message: string): RoutingIssue => ({
+    target: "tunnel",
+    message,
+    blocking: true,
+    fit: true,
+    fix: EDIT_PROFILE,
+  });
+  if (servers.length === 0) return [issue("This profile has no DNS server.")];
+  const issues: RoutingIssue[] = [];
+  const serverList = (list: typeof servers) =>
+    `${list.length === 1 ? "server" : "servers"} ${list.map(({ server }) => server).join(", ")}`;
+  for (const family of [4, 6] as const) {
+    const unaddressed = servers.filter(
+      ({ host }) =>
+        host.family === family &&
+        addressFamilies.size > 0 &&
+        !addressFamilies.has(family),
+    );
+    if (unaddressed.length > 0)
+      issues.push(
+        issue(
+          `The profile's DNS ${serverList(unaddressed)} ${unaddressed.length === 1 ? "is" : "are"} ${familyName(family)}, and the profile has no ${familyName(family)} tunnel address.`,
+        ),
+      );
+  }
+  const outside = servers.filter(
+    ({ host }) =>
+      (addressFamilies.size === 0 || addressFamilies.has(host.family)) &&
+      !authorized.some((allowed) => contains(allowed, host)),
+  );
+  if (outside.length > 0)
+    issues.push(
+      issue(
+        `The profile's DNS ${serverList(outside)} ${outside.length === 1 ? "is" : "are"} outside the networks its peers allow (AllowedIPs).`,
+      ),
+    );
+  return issues;
+}
+
+/** Canonical text for one IP address (no prefix length), or null. */
+export function normalizeAddress(text: string): string | null {
+  const trimmed = text.trim();
+  if (trimmed.includes("/")) return null;
+  const prefix = parsePrefix(trimmed);
+  return prefix && formatPrefix(prefix).replace(/\/\d+$/, "");
 }
 
 const LOCAL_IPV4 = [
@@ -912,28 +952,14 @@ export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
   return { issues, uses, valid: !issues.some((issue) => issue.blocking) };
 }
 
-/** `via` is how the profile the fix is for takes the map. */
-export function applyFix(
-  map: RoutingMap,
-  fix: RoutingFix,
-  profile: ProfileRecord,
-  via: "profile" | "tunnel",
-): RoutingMap {
-  if (map.rules.length >= MAX_RULES) return map;
-  const rule =
-    fix.kind === "directFamily"
-      ? newRule(
-          `All ${familyName(fix.family)}`,
-          fix.family === 4 ? "0.0.0.0/0" : "::/0",
-          DIRECT,
-        )
-      : newRule(
-          "Profile DNS",
-          profile.summary.dnsServers
-            .flatMap((server) => normalizeNetwork(server) ?? [])
-            .join("\n"),
-          via === "profile" ? profile.id : TUNNEL,
-        );
+/** The map with a fix applied; a fix to the profile leaves it as it is. */
+export function applyFix(map: RoutingMap, fix: RoutingFix): RoutingMap {
+  if (fix.kind === "editProfile" || map.rules.length >= MAX_RULES) return map;
+  const rule = newRule(
+    `All ${familyName(fix.family)}`,
+    fix.family === 4 ? "0.0.0.0/0" : "::/0",
+    DIRECT,
+  );
   return { ...map, rules: [...map.rules, rule] };
 }
 
@@ -965,7 +991,11 @@ const listed = (networks: number, domains: number) =>
 
 /** One line for toolbars and reviews. */
 export function routingSentence(compiled: CompiledRouting): string {
-  if (compiled.destinations.length === 0) return "Nothing uses the tunnel";
+  if (
+    compiled.destinations.length === 0 &&
+    (compiled.domains?.tunnel.length ?? 0) === 0
+  )
+    return "Nothing uses the tunnel";
   const { ipv4, ipv6 } = compiled.defaults;
   const domains = compiled.domains;
   if (ipv4 === "tunnel" || ipv6 === "tunnel") {

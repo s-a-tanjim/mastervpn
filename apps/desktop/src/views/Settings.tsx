@@ -26,12 +26,18 @@ const themes = [
 export function Settings({
   theme,
   setTheme,
+  blockAppDns,
+  onBlockAppDns,
   onQuit,
 }: {
   theme: Theme;
   setTheme: (theme: Theme) => void;
+  /** Sent with every connection; only names on the routing map need it. */
+  blockAppDns: boolean;
+  onBlockAppDns: (value: boolean) => void;
   onQuit?: () => void;
 }) {
+  const blockId = useId();
   return (
     <div className="grid gap-4">
       <Card>
@@ -80,6 +86,15 @@ export function Settings({
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4">
+          <div className="flex items-center justify-between gap-4">
+            <Label htmlFor={blockId}>Block app DNS</Label>
+            <Switch
+              id={blockId}
+              checked={blockAppDns}
+              onCheckedChange={onBlockAppDns}
+            />
+          </div>
+          <Separator />
           <SwitchRow title="Auto-connect" />
           <Separator />
           <SwitchRow title="Kill switch when disconnected" />

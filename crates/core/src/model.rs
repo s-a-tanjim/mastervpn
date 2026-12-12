@@ -153,6 +153,22 @@ pub struct DomainRulesInput {
     pub fixed: Vec<String>,
 }
 
+/// How a connection looks up names (split DNS). Absent, every lookup uses
+/// the tunnel's DNS servers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsChoice {
+    /// Names whose traffic goes direct are looked up through this computer's
+    /// own DNS servers instead of the tunnel's.
+    pub split: bool,
+    /// Answer "no such name" for well-known DNS-over-HTTPS hosts, so browsers
+    /// fall back to system DNS and the routing map's names apply.
+    pub block_app_dns: bool,
+    /// OpenVPN only: DNS servers that replace the ones the server assigns.
+    #[serde(default)]
+    pub servers: Vec<String>,
+}
+
 #[derive(Clone, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireGuardConnectInput {
@@ -165,6 +181,8 @@ pub struct WireGuardConnectInput {
     /// Only with `destinations` from the same routing map.
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
+    #[serde(default)]
+    pub dns: Option<DnsChoice>,
 }
 
 /// Profile-provided text. Display as untrusted plain text; never log or persist.
@@ -222,6 +240,8 @@ pub struct OpenVpnConnectInput {
     pub allow_lan: bool,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
+    #[serde(default)]
+    pub dns: Option<DnsChoice>,
     #[serde(default)]
     #[ts(type = "string")]
     pub username: zeroize::Zeroizing<String>,

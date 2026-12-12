@@ -51,6 +51,7 @@ describe("OpenVPN connection review", () => {
               echo,
             },
           }}
+          dns={{ split: true, blockAppDns: true, servers: [] }}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}
@@ -69,6 +70,7 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={options}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -105,6 +107,7 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, remotes: options.remotes.slice(1) }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -120,6 +123,7 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, requiresPassword: false }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}
@@ -145,6 +149,7 @@ describe("OpenVPN legacy encryption reminder", () => {
               summary: { ...options.profile.summary, legacyCrypto },
             },
           }}
+          dns={{ split: true, blockAppDns: true, servers: [] }}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}

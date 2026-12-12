@@ -1,7 +1,7 @@
 # MasterVPN implementation plan
 
-Status: implementation started; M0 feasibility and M1 foundation are in progress. Linux now has a networking system controller (`mastervpn-controller` package, `serve-network`) that serves WireGuard and OpenVPN from one service and was qualified on a disposable VM's own networking; desktop builds enable Connect whenever that controller reports an engine. IPv6 is blocked when a selection tunnels only the IPv4 Internet. The packaged controller authorizes through polkit (users at the active local session), starts on install and upgrades itself when idle; a release script and CI job build signed per-distribution APT repositories once a signing key is supplied. Routing maps can now hold domain rules (M7) and send selected destinations around a full tunnel; both pass the Linux WireGuard VM harness. Windows/macOS adapters exist as unverified code. Remaining: a real signing key and hosting, live-server OpenVPN qualification, and building, signing and qualifying Windows/macOS.
-Updated: 2026-12-11.
+Status: implementation started; M0 feasibility and M1 foundation are in progress. Linux now has a networking system controller (`mastervpn-controller` package, `serve-network`) that serves WireGuard and OpenVPN from one service and was qualified on a disposable VM's own networking; desktop builds enable Connect whenever that controller reports an engine. IPv6 is blocked when a selection tunnels only the IPv4 Internet. The packaged controller authorizes through polkit (users at the active local session), starts on install and upgrades itself when idle; a release script and CI job build signed per-distribution APT repositories once a signing key is supplied. Routing maps can now hold domain rules (M7) and send selected destinations around a full tunnel; both pass the Linux WireGuard VM harness. Windows/macOS adapters exist as unverified code. Remaining: a real signing key and hosting, live-server OpenVPN qualification, split DNS with names-only maps (M8), and building, signing and qualifying Windows/macOS.
+Updated: 2026-12-12.
 
 ### Implementation evidence
 
@@ -253,7 +253,7 @@ The service/extension owns the connection when the window closes. Quitting the d
 | Exclude selected destinations | Use the tunnel except for listed IPs/subnets | Linux: implemented as a routing map with "everything else" through the tunnel (compiled to at most 256 tunnel prefixes, reported as "All except selected destinations"); WireGuard VM leak test passes. Expose elsewhere only on supported combinations. |
 | Application rules | Include or exclude selected applications | Later, separately qualified for each OS. |
 | Domain rules | Send traffic for selected hostnames, wildcards, and named groups of them through the tunnel or direct | After destination-split qualification; see [domain rules](#domain-rules). |
-| Split DNS | Send selected DNS suffixes to VPN DNS; use ordinary DNS for the rest | Later, separate from destination routing. |
+| Split DNS | Resolve each name on its exit's path: tunnel names through the VPN's DNS, the rest through ordinary DNS | Linux, M8; see [split DNS](#split-dns). |
 
 Rules must cover IPv4 and IPv6, validate CIDRs, and show the resulting policy before saving. Prefer one include/exclude mode per profile rather than ambiguous mixed rules. Specificity determines nested subnet matches; explicit user policy constrains imported and server-pushed routes. Keep WireGuard peer `AllowedIPs` authorization distinct from the operating system's route selection.
 
@@ -265,7 +265,7 @@ Domain-based routing is also separate work: DNS caching, shared CDN IPs, and app
 
 A VPN routes IP packets and never sees a URL path, which is inside TLS. "URL rules" therefore mean hostname rules. A pasted URL is reduced to its host and the editor says the path is ignored. Per-path routing would need a TLS-intercepting proxy and is out of scope.
 
-**Mechanism.** The controller runs a small DNS forwarder. systemd-resolved's link DNS points at it, and it relays to the profile's DNS servers through the tunnel. When a queried name matches a rule, the forwarder installs the answer's addresses before it returns the answer, so the first packet already takes the intended exit. Matching on the queried name makes wildcards work without pre-resolving anything. This depends on invariants the Linux adapter already enforces: all DNS uses the tunnel's resolver, off-tunnel DNS is dropped, and DNS-over-TLS on the owned link is refused. Passive observation of answers (resolved's monitor API, packet logging) is rejected because the answer can reach the application before the route exists.
+**Mechanism.** The controller runs a small DNS forwarder. systemd-resolved's link DNS points at it, and it relays to the profile's DNS servers through the tunnel. When a queried name matches a rule, the forwarder installs the answer's addresses before it returns the answer, so the first packet already takes the intended exit. Matching on the queried name makes wildcards work without pre-resolving anything. This depends on invariants the Linux adapter already enforces: all DNS uses the tunnel's resolver, off-tunnel DNS is dropped, and DNS-over-TLS on the owned link is refused. [Split DNS](#split-dns) replaces the first with: each query uses the resolver of its exit, chosen before the query is sent, and only the forwarder may reach an ordinary resolver. Passive observation of answers (resolved's monitor API, packet logging) is rejected because the answer can reach the application before the route exists.
 
 **Rule model.**
 
@@ -291,7 +291,75 @@ A VPN routes IP packets and never sees a URL path, which is inside TLS. "URL rul
 - Applications that resolve names themselves, such as browsers using DNS-over-HTTPS, bypass the rules. Answering Firefox's canary domain turns off its default; other applications are not covered.
 - Sites sharing a CDN address with a ruled site follow that site's exit.
 - Names resolved before connecting are missed until they are resolved again. Flush resolved's cache and pre-resolve exact names at connect to cover most cases.
-- Direct-rule names are still resolved through the tunnel's DNS until split DNS exists; only the connection goes direct.
+- Direct-rule names are still resolved through the tunnel's DNS until [split DNS](#split-dns) ships; only the connection goes direct.
+
+### Split DNS
+
+Two problems, shipped together. A map that sends only names through the tunnel is refused: the desktop asks for a tunnel network "such as the profile's DNS servers", and the controller refuses an empty selection, so a user on a server that assigns DNS at connect time has to connect once, find the address and wire it by hand. And every lookup goes to the VPN's resolver, including names whose traffic goes direct, so the VPN operator sees all of them and CDNs answer for the exit's location.
+
+Goal: the simplest map (one name to Tunnel, everything else Direct) connects with no extra wiring, and each name is looked up on the path its traffic takes. Every automatic choice appears on the map and can be overridden.
+
+**Tunnel resolvers are routed implicitly.**
+
+- The controller routes the tunnel's resolvers through the tunnel whether or not the map selects them: OpenVPN's assigned servers at each negotiation (`RoutePlan::with_resolvers`, done in `f3e06c2`), and WireGuard's profile servers at session start, after which `AllowedIPs` is checked again because `with_resolvers` checks nothing.
+- The map never stores them: an OpenVPN server can assign different ones on every negotiation.
+- A resolver route is a host route, so it wins over a Direct-wired network or the local-network exclusion while connected.
+- A selection may be empty when the map has tunnel names. "Nothing is wired to the tunnel" stays for a map with neither networks nor names. The journal's reload checks accept the same shape.
+- Resolver routes have their own budget of 16, so an assignment never fails on `MAX_DESTINATIONS`; they stay out of the guard's protected set as today.
+- A server that assigns no resolver, or only one of a family the tunnel cannot carry, is refused with a typed cause whose fix is to set a DNS server. OpenVPN profiles gain an optional DNS list that replaces the assigned one and is routed the same way. A WireGuard profile without DNS shows a blocking issue on the Tunnel card with an "Edit profile" fix before connecting.
+
+**Choosing a resolver.** The forwarder decides the exit before sending a query. The first match wins:
+
+1. A name already tied to an exit this session (CNAME chains) uses that exit's resolver.
+2. A reverse lookup (`in-addr.arpa`, `ip6.arpa`) follows the route plan for its address. A partial name whose range spans both exits uses the tunnel.
+3. Domain rules: the user's patterns, then the automatic patterns below. A user pattern overrides an automatic one with the same name.
+4. The "everything else" exit.
+
+Tunnel-exit queries go to the tunnel's resolvers on the tunnel device, as today. Direct-exit queries go to the ordinary resolvers, unless the Direct card is set to **Through the tunnel**, which keeps today's behaviour for anyone who wants the ISP to see nothing.
+
+**Ordinary resolvers.**
+
+- Read from systemd-resolved for each physical link, never the stub: skip loopback addresses and the forwarder's own. Keep link-local IPv6 servers, scoped to their link.
+- Each upstream socket carries the session's bypass mark and is bound to its link. An address that is also a tunnel resolver is a separate upstream, told apart by link.
+- The tunnel and ordinary lists each keep their own preferred server for the 400 ms hedging. `decide` skips the addresses of both lists.
+- With no ordinary resolver, Direct names use the tunnel, and the Direct card says no resolver was found.
+- A link, address or resolver change recomputes the list. The guard set is replaced in one nft transaction before the forwarder switches lists; a query in flight to a removed server fails and is retried once on the new list, never on the old one.
+
+**Guard.**
+
+- A `direct_dns` set per family holds the ordinary resolvers. It is accepted on port 53 only for packets that carry the bypass mark and leave through the listed link, ahead of the DNS drops in postrouting and the refusal in the output chain, the same shape as the transport exception. Applications cannot set the mark without `CAP_NET_ADMIN`.
+- Verification compares the set with the forwarder's copy, as it does learned sets. Set-element changes do not wake the network watcher.
+- The journal records it as a new field that older records lack; recovery removes it with the session's table.
+
+**Automatic patterns.** Two read-only rows on the map, shown only when not empty, each bounded to 64 names and counted apart from the 256 user patterns:
+
+- **From the VPN**, wired to Tunnel: OpenVPN `dhcp-option DOMAIN`/`DOMAIN-SEARCH` and `dns search-domains`, and WireGuard `DNS =` entries that are names (refused today, see [compatibility](docs/compatibility.md)). OpenVPN's are known after negotiation; the row shows them as assigned by the server until then. Top-level domains are refused, as for user patterns. A pushed name is visible here, so a server cannot quietly claim a name the user sends direct.
+- **From this network**, wired to Direct: the physical links' search and routing domains. This fixes local names (such as a router or printer) failing while connected.
+
+The user can rewire either row or override a single name with their own pattern.
+
+**Answers that cross exits.**
+
+- A Direct answer whose CNAME chain reaches a tunnel-ruled name: ask for that target again through the tunnel, keep the chain up to it, and return the tunnel's addresses.
+- A tunnel answer that reaches a direct-ruled name keeps the tunnel's answer (existing rule: a name both exits lead to uses the tunnel).
+- A Direct answer with an address inside a network wired to Tunnel: ask again through the tunnel, so the address suits the tunnel's exit. The ordinary resolver has already seen the name; only **Through the tunnel** prevents that.
+
+**Interface.**
+
+- Tunnel card: a DNS line with the profile's servers, or "Assigned by the server" until connected and the assigned addresses after.
+- Direct card: a DNS line with the ordinary resolvers and the choice **This network** (default) or **Through the tunnel**.
+- **Block app DNS**, on by default when the map has names: the forwarder answers NXDOMAIN for well-known DNS-over-HTTPS hostnames, as it does for Firefox's canary, so browsers fall back to system DNS.
+- The routing breakdown and Diagnostics show lookups and failures per resolver.
+- While reconnecting, Direct lookups continue and tunnel lookups fail closed; the Tunnel card's DNS line says so.
+- IPC: `SessionRouting` gains the resolvers of each exit; connect commands carry the Direct DNS choice, the block setting and OpenVPN's optional DNS list. Bump the protocol version.
+
+**Other platforms.** The resolver-choice order, reverse-name parsing and pattern sources live in core and are shared. Each platform supplies resolver discovery, binding a socket to a link (`IP_UNICAST_IF` on Windows, `IP_BOUND_IF` on macOS) and pointing system DNS at the forwarder (an NRPT rule for `.` on Windows, match-all DNS settings in the macOS extension). None of this is built outside Linux.
+
+**Limits that remain.**
+
+- The ordinary resolver sees a Direct name before its answer is known, even when that answer lands in a network wired to Tunnel.
+- Applications using DNS-over-HTTPS by hard-coded address bypass the forwarder.
+- All traffic to a tunnel resolver's address uses the tunnel while connected, which matters when a server assigns a public resolver.
 
 ### Protection semantics
 
@@ -536,7 +604,7 @@ Exit: downloadable, tested installers for the declared Linux, Windows, and macOS
 
 ### M6 — Broader compatibility and advanced capabilities
 
-- [ ] Prioritize IKEv2, per-app split tunneling, split DNS, persistent protection, and enterprise protocols using actual user requirements.
+- [ ] Prioritize IKEv2, per-app split tunneling, persistent protection, and enterprise protocols using actual user requirements.
 - [ ] Require a feasibility result, updated threat model, compatibility tests, and support documentation for each new capability.
 
 ### M7 — Domain rules for split tunneling
@@ -551,9 +619,33 @@ Linux first. This can start once M4's include-mode destination split is qualifie
 - [x] Domain to direct, with everything else through the tunnel: `throw` routes and the guard accept set, with separate leak tests for hostile answers. (WireGuard VM-verified: an answer naming the tunnel's resolver moves nothing.)
 - [x] UI: domain entries in routing-map destinations, a connection-review line, a live count of learned addresses, and the stated limits.
 - [x] Qualification in the VM harness with the DNS fixture: ruled names use the intended exit from the first packet, unruled names do not, learned tunnel addresses stay blocked after tunnel loss, and crash recovery removes every owned object. (WireGuard: both directions and exclude mode. OpenVPN: tunnel direction with graceful and SIGKILL endings, and direct names with hostile answers. Exclude mode over OpenVPN uses the same route plan without its own leak test.)
-- [ ] Later, each with its own evidence: importable or preset domain lists, and resolving direct-rule names through the ordinary resolver (split DNS).
+- [ ] Later, with its own evidence: importable or preset domain lists. Split DNS moved to M8.
 
 Exit: both directions pass first-packet, failure-protection, and recovery tests for WireGuard and OpenVPN on the qualified Linux target, and the UI states the remaining limits.
+
+### M8 — Split DNS and names-only maps
+
+Linux first, shipped as one change. Design: [split DNS](#split-dns).
+
+- [x] Core: the resolver-choice order, reverse-name parsing, automatic pattern sources with their bounds, an empty selection allowed when tunnel names exist (`RoutePlan`, OpenVPN configuration, guard, journal), a separate budget for resolver routes, and `with_resolvers` for WireGuard followed by the `AllowedIPs` check.
+- [x] Controller: separate tunnel and ordinary upstream lists with their own preferred server; ordinary resolver discovery, link-local scoping and change handling; asking again through the tunnel for crossing answers; OpenVPN's pushed search domains and optional DNS list; WireGuard `DNS =` names; a typed failure when no usable resolver is assigned.
+- [x] Guard: the `direct_dns` set in postrouting and the output chain, its verification, the journal field and recovery.
+- [x] IPC: resolvers per exit in `SessionRouting`, the Direct DNS choice, Block app DNS and the OpenVPN DNS list; version bump.
+- [x] Desktop: remove the names-only refusal, the "DNS must be reached through the tunnel" check and its `tunnelDns` fix; `routingSentence` counts names; DNS lines on both exit cards with the Direct choice; the two automatic rows; Block app DNS; the WireGuard no-DNS issue; per-resolver counts in the breakdown and Diagnostics; remove the "must be inside" copy from both connect dialogs.
+- [x] Unit tests: names-only maps valid for both protocols, WireGuard DNS outside `AllowedIPs` still blocked, the resolver-choice order, reverse names, crossing answers both ways, link-local and shared-address upstreams, the resolver budget, and the guard and journal round trip.
+- [ ] VM qualification with a logging resolver on the uplink side: no tunnel name reaches it and no direct name reaches the VPN's resolver (and none at all with **Through the tunnel**); a names-only map on both engines; local search domains resolve; the uplink resolver changes mid-session; reconnect and SIGKILL recovery remove every owned object. Then one live VPN Gate connection with a names-only map.
+- [x] Docs: `docs/security.md`, `docs/compatibility.md`, `docs/routing-map.md`, and the local-search-domain gap in `docs/linux-controller.md`.
+
+Exit: a names-only map connects on both engines without hand-wiring a resolver, the uplink packet capture shows only direct names, and recovery leaves nothing behind.
+
+Status 2026-12-12: implemented and unit-tested (core 137, service 222, desktop native 60, frontend 147, OpenVPN adapter ctest 5/5); VM qualification not started. Shared-address upstreams (one address both a tunnel and an ordinary server) are told apart by link and mark but have no unit test: they need marked sockets, so the VM run covers them. Where the build differs from the design above:
+
+- Precedence when choosing a resolver: user rules, then automatic names, then names tied by CNAME this session, then reverse names. The design put CNAME ties first; a user rule now wins over a tie, as it does for placement.
+- The `direct_dns` exception matches the session's mark, the set and port 53, without an outgoing-interface match: each socket is bound to its server's link, and only `CAP_NET_ADMIN` can set the mark.
+- A single-label search domain (such as `lan`) from this computer is accepted only from a fixed list of common local names; the VPN's are never single labels.
+- The automatic rows are not rewired; each offers one action that copies its names into an ordinary destination on the other exit, which overrides them.
+- OpenVPN: on Linux Core turns `dhcp-option DOMAIN` into split domains of the server (`dhcpSearchDomainsAsSplitDomains`); both those and `dns search-domains` count as the VPN's names. The OpenVPN DNS list and the Direct DNS choice are stored by the desktop beside the map (`mastervpn-routing-dns`), not in it, and apply without saving the map.
+- This computer's search domains are also set as route-only domains on the tunnel link, so resolved sends their names to the forwarder as well as to the network's own server (which the guard refuses).
 
 ## 16. Decisions and prerequisites still requiring evidence
 

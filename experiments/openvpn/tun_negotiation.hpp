@@ -210,13 +210,27 @@ public:
     bool tun_builder_set_allow_local_dns(bool allow) override {
         return edit([&] { draft.allow_local_dns = allow; fields |= LocalDns; return true; });
     }
+    // A domain the server names as its own, reported to the controller and
+    // never applied here: the controller shows it and sends its names through
+    // the tunnel. Beyond the limit, repeated or too long for a name, it is left out.
+    void add_domain(const std::string &name) {
+        if (draft.domain_count == MVP_TUN_MAX_DOMAINS || name.empty() || name.size() >= MVP_TUN_DOMAIN_SIZE
+            || name.find('\0') != std::string::npos) return;
+        for (uint32_t i = 0; i < draft.domain_count; ++i)
+            if (name == draft.domains[i]) return;
+        std::memcpy(draft.domains[draft.domain_count++], name.c_str(), name.size() + 1);
+    }
     bool tun_builder_set_dns_options(const openvpn::DnsOptions &options) override {
         return edit([&] {
-            if (!options.search_domains.empty()) return fail(MVP_TUN_UNSUPPORTED);
+            // On Linux Core passes dhcp-option DOMAIN/DOMAIN-SEARCH as a server's
+            // split domains (dhcpSearchDomainsAsSplitDomains); `dns search-domains`
+            // and other platforms use the global list. Both name the VPN's own names.
+            for (const auto &domain : options.search_domains) add_domain(domain.to_string());
             for (const auto &[priority, server] : options.servers) {
-                if (!server.domains.empty() || !server.sni.empty()
+                if (!server.sni.empty()
                     || server.dnssec != openvpn::DnsServer::Security::Unset
                     || (server.transport != openvpn::DnsServer::Transport::Unset && server.transport != openvpn::DnsServer::Transport::Plain)) return fail(MVP_TUN_UNSUPPORTED);
+                for (const auto &domain : server.domains) add_domain(domain.to_string());
                 for (const auto &resolver : server.addresses) {
                     if (resolver.port != 0 && resolver.port != 53) return fail(MVP_TUN_UNSUPPORTED);
                     if (draft.dns_count == MVP_TUN_MAX_DNS) return fail(MVP_TUN_LIMIT);

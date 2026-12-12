@@ -91,6 +91,23 @@ export type DomainRulesInput = {
   fixed: Array<string>;
 };
 
+export type DnsChoice = {
+  /**
+   * Names whose traffic goes direct are looked up through this computer's
+   * own DNS servers instead of the tunnel's.
+   */
+  split: boolean;
+  /**
+   * Answer "no such name" for well-known DNS-over-HTTPS hosts, so browsers
+   * fall back to system DNS and the routing map's names apply.
+   */
+  blockAppDns: boolean;
+  /**
+   * OpenVPN only: DNS servers that replace the ones the server assigns.
+   */
+  servers: Array<string>;
+};
+
 export type WireGuardConnectInput = {
   expectedRevision: number;
   allowBootstrapDns: boolean;
@@ -103,6 +120,7 @@ export type WireGuardConnectInput = {
    * Only with `destinations` from the same routing map.
    */
   domains: DomainRulesInput | null;
+  dns: DnsChoice | null;
 };
 
 export type OpenVpnConnectionOptions = {
@@ -139,6 +157,7 @@ export type OpenVpnConnectInput = {
    */
   allowLan: boolean;
   domains: DomainRulesInput | null;
+  dns: DnsChoice | null;
   username: string;
   password: string;
   response: string;
@@ -197,6 +216,7 @@ export type FailureCode =
   | "unsupportedConfiguration"
   | "engineFailed"
   | "policyVerificationFailed"
+  | "dnsMissing"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -269,6 +289,41 @@ export type DomainActivity = {
   withheld: number;
 };
 
+export type ResolverActivity = {
+  address: string;
+  /**
+   * The network interface a direct server is reached through.
+   */
+  interface?: string;
+  answered: number;
+  failed: number;
+};
+
+export type SessionDns = {
+  /**
+   * The tunnel's DNS servers: the profile's, or those the server assigned.
+   */
+  tunnel: Array<ResolverActivity>;
+  /**
+   * This computer's own DNS servers, for names whose traffic goes direct.
+   * Empty when `split` is off or none were found.
+   */
+  direct: Array<ResolverActivity>;
+  /**
+   * Names whose traffic goes direct use `direct` (or the tunnel when it
+   * is empty).
+   */
+  split: boolean;
+  /**
+   * Domains the VPN assigned; their names use the tunnel.
+   */
+  vpnNames: Array<string>;
+  /**
+   * This computer's own search domains; their names go direct.
+   */
+  networkNames: Array<string>;
+};
+
 export type SessionRouting = {
   /**
    * The routing the user chose; with `local_networks_excluded`, minus the
@@ -281,6 +336,10 @@ export type SessionRouting = {
    * Present when the session enforces domain rules.
    */
   domains?: DomainActivity;
+  /**
+   * The session's DNS servers, once known.
+   */
+  dns?: SessionDns;
 };
 
 export type ConnectionSnapshot = {

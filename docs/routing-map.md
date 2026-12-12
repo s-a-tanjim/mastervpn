@@ -56,7 +56,7 @@ export type MapCheck = { issues: MapIssue[]; uses: Record<string, ProfileUse>; v
 Issues are collected from:
 
 1. A pass over every rule, whatever it is wired to: empty, unreadable entry, URL path note. Extract this from `compileRouting` into a helper both use, so `compileRouting` keeps emitting the same issues in the same order.
-2. `compileRouting` of each on-map profile's projection. `compileRouting` marks profile-fit problems with a new `fit: true` on `RoutingIssue`: no tunnel address for a family, outside AllowedIPs, "Nothing is wired to the tunnel", "Names are looked up through the tunnel…", "DNS … must be reached through the tunnel". Fit issues get `profile: <id>`; an issue targeted at `"tunnel"` from a `via: "profile"` compile is retargeted to that profile's id (its exit card). Everything else is deduplicated by target and message.
+2. `compileRouting` of each on-map profile's projection. `compileRouting` marks profile-fit problems with a new `fit: true` on `RoutingIssue`: no tunnel address for a family, outside AllowedIPs, "Nothing is wired to the tunnel" (only when the tunnel has neither networks nor names), and for WireGuard "This profile has no DNS server" or a DNS server outside AllowedIPs or without a tunnel address of its family. A names-only map is valid: the controller routes the tunnel's DNS servers itself ([split DNS](../PLAN.md#split-dns)). Fit issues get `profile: <id>`; an issue targeted at `"tunnel"` from a `via: "profile"` compile is retargeted to that profile's id (its exit card). Everything else is deduplicated by target and message.
 3. A non-blocking note on a node whose exit names a missing profile: "Its VPN profile was removed. Wire it to another exit."
 4. A non-blocking note on `TUNNEL` when something is wired to it but every profile has its own wires: "No VPN uses this. Each one has its own wires."
 
@@ -73,7 +73,7 @@ A fit issue's `blocking` in `MapCheck.issues` says whether it blocks saving unde
 
 - `defaultMap(profiles)`: the map that reproduces every profile's own routing, shown while nothing is saved. One profile: `defaultPlan(summary)` unchanged. Several: each split WireGuard profile gets a rule `"<name> networks"` (cut to `MAX_NAME`) wired to its own id; `fallback` is `TUNNEL` when any profile is full tunnel, else `DIRECT`.
 - `connectRouting(map | null, profile)`: `null` without a saved map or when the profile is not on it; `{ destinations: null, domains: null }` when its projection does not compile valid; otherwise the compiled destinations and domains. The connect dialogs keep their `ConnectRouting` prop.
-- `applyFix(map, fix, profile, via)`: `directFamily` adds a rule wired to `DIRECT` as now; `tunnelDns` adds the profile's DNS wired to the profile's id when `via` is `"profile"`, else to `TUNNEL`.
+- `applyFix(map, fix)`: `directFamily` adds a rule wired to `DIRECT` as now; `editProfile` returns the map unchanged, and the Routing view opens the profile editor instead ("Edit profile").
 - `withoutProfile(map, id)`: rules wired to `id` become unwired, a `fallback` of `id` becomes `DIRECT`; returns the same object when nothing changes.
 - `sameMap`, `newRule` as now. `MAX_RULES` becomes 48 (it is a UI limit; the controller limits are `MAX_DESTINATIONS` and `MAX_PATTERNS`).
 

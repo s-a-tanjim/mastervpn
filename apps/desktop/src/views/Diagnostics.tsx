@@ -5,6 +5,7 @@ import { connectionLabel, failureLabel, protectionLabel } from "../connection";
 import { formatDuration } from "../traffic";
 import { CopyDiagnostics } from "../CopyDiagnostics";
 import { ReadinessRow } from "../ReadinessRow";
+import { ResolverLookups } from "@/components/app/resolvers";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -25,6 +26,9 @@ export function Diagnostics({
   busy: boolean;
   onRefresh: () => void;
 }) {
+  const dns = status?.connection?.session
+    ? status.connection.routing?.dns
+    : undefined;
   return (
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
       <Card className="gap-4">
@@ -82,6 +86,31 @@ export function Diagnostics({
       </Card>
 
       <div className="grid gap-4">
+        {dns && (dns.tunnel.length > 0 || dns.direct.length > 0) && (
+          <Card className="gap-4" role="region" aria-label="DNS lookups">
+            <CardHeader>
+              <CardTitle>
+                <h3>DNS lookups</h3>
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-3">
+              {(
+                [
+                  ["Tunnel", dns.tunnel],
+                  ["Direct", dns.direct],
+                ] as const
+              ).map(
+                ([label, resolvers]) =>
+                  resolvers.length > 0 && (
+                    <div key={label} className="grid gap-1">
+                      <p className="text-xs font-medium">{label}</p>
+                      <ResolverLookups resolvers={resolvers} />
+                    </div>
+                  ),
+              )}
+            </CardContent>
+          </Card>
+        )}
         <Card className="gap-4" role="region" aria-label="Controller timeline">
           <CardHeader>
             <CardTitle>

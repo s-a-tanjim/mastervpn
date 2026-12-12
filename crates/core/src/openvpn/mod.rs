@@ -45,6 +45,8 @@ pub struct TunPlan {
     /// IPv4, IPv6: whether the server both addresses and routes the family.
     carried: [bool; 2],
     dns: DnsPlan,
+    /// Domains the server names as its own (search and split domains).
+    domains: Vec<String>,
 }
 
 impl TunPlan {
@@ -63,12 +65,25 @@ impl TunPlan {
         selected: &[IpNet],
         expected_remote: IpAddr,
     ) -> Result<Self, TunPolicyError> {
+        Self::compile_with_dns(offer, selected, expected_remote, &[])
+    }
+
+    /// [`compile`](Self::compile), with DNS servers chosen by the user in
+    /// place of the server's when `dns` is not empty. Fails with
+    /// `PolicyError::DnsRequired` when no server the tunnel carries is left.
+    pub fn compile_with_dns(
+        offer: &TunOffer,
+        selected: &[IpNet],
+        expected_remote: IpAddr,
+        dns: &[IpAddr],
+    ) -> Result<Self, TunPolicyError> {
         if offer.state != 2 || offer.error != 0 || offer.generation == 0 {
             return Err(TunPolicyError::NotPending);
         }
         if !(1..=2).contains(&offer.address_count)
             || offer.route_count > 256
             || offer.dns_count > 16
+            || offer.domain_count > 64
             || !(576..=9000).contains(&offer.mtu)
             || !(-1..=1_000_000).contains(&offer.route_metric)
         {
@@ -84,7 +99,9 @@ impl TunPlan {
         if !usable_unicast(remote) || remote != expected_remote {
             return Err(TunPolicyError::Endpoint);
         }
-        if selected.is_empty() || selected.len() > MAX_DESTINATIONS {
+        // An empty selection is a map that sends only names through the
+        // tunnel: it routes the assigned resolvers and learned addresses.
+        if selected.len() > MAX_DESTINATIONS {
             return Err(PolicyError::DestinationLimit.into());
         }
         let selected = IpNet::aggregate(&selected.iter().map(IpNet::trunc).collect::<Vec<_>>());
@@ -166,7 +183,7 @@ impl TunPlan {
             .copied()
             .filter(|prefix| carried[usize::from(prefix.addr().is_ipv6())])
             .collect();
-        if destinations.is_empty() {
+        if destinations.len() < selected.len().min(1) || !carried.contains(&true) {
             return Err(PolicyError::AddressFamily.into());
         }
         if !destinations
@@ -187,6 +204,11 @@ impl TunPlan {
             .iter()
             .map(|server| ip(server.address))
             .collect::<Result<Vec<_>, _>>()?;
+        let servers = if dns.is_empty() {
+            servers
+        } else {
+            dns.to_vec()
+        };
         // A resolver the tunnel cannot reach is skipped, never used directly.
         let servers: Vec<_> = servers
             .into_iter()
@@ -203,6 +225,18 @@ impl TunPlan {
             destinations,
             carried,
             dns,
+            domains: offer.domains[..offer.domain_count as usize]
+                .iter()
+                .map(|name| {
+                    let length = name
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .ok_or(TunPolicyError::Malformed)?;
+                    std::str::from_utf8(&name[..length])
+                        .map(str::to_owned)
+                        .map_err(|_| TunPolicyError::Malformed)
+                })
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -228,6 +262,10 @@ impl TunPlan {
     }
     pub fn dns(&self) -> &DnsPlan {
         &self.dns
+    }
+    /// Unchecked names: `AutomaticNames` keeps the valid ones.
+    pub fn domains(&self) -> &[String] {
+        &self.domains
     }
 }
 

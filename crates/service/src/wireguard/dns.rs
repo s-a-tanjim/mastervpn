@@ -35,23 +35,52 @@ impl LinkDns {
         self.servers.is_empty() && self.domains.is_empty()
     }
     fn belongs_to(&self, plan: &DnsPlan) -> bool {
-        (self.servers.is_empty() || self.servers == plan.servers())
-            && (self.domains.is_empty() || self.domains == [(".".into(), true)])
+        (self.servers.is_empty() || self.servers == plan.servers()) && self.owned_domains()
     }
-    fn matches(&self, plan: &DnsPlan) -> bool {
+    /// Only route-only domains, the root among them, as `routing_domains` sets.
+    fn owned_domains(&self) -> bool {
+        self.domains.is_empty()
+            || (self.domains.iter().all(|(_, route_only)| *route_only)
+                && self.domains.iter().any(|(name, _)| name == "."))
+    }
+    fn settings_match(&self, plan: &DnsPlan) -> bool {
         self.servers == plan.servers()
-            && self.domains == [(".".into(), true)]
             && self.default_route
             && self.llmnr == "no"
             && self.mdns == "no"
             && self.tls == "no"
     }
+    fn domains_match(&self, extra: &[String]) -> bool {
+        let mut actual: Vec<&str> = self.domains.iter().map(|(name, _)| name.as_str()).collect();
+        actual.sort_unstable();
+        let mut expected = routing_domains(extra);
+        expected.sort_unstable();
+        self.domains.iter().all(|(_, route_only)| *route_only) && actual == expected
+    }
+    fn matches(&self, plan: &DnsPlan, extra: &[String]) -> bool {
+        self.settings_match(plan) && self.domains_match(extra)
+    }
+}
+
+/// The tunnel link's route-only domains: every name, and under split DNS
+/// this computer's own search domains too. resolved sends a name to every
+/// link whose longest matching domain ties, so those names also reach the
+/// forwarder instead of only the network's server, which the guard refuses.
+fn routing_domains(extra: &[String]) -> Vec<&str> {
+    let mut names = vec!["."];
+    for name in extra {
+        if name != "." && !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Change {
     Servers(Vec<IpAddr>),
-    Domains,
+    /// The root and these route-only domains (see `routing_domains`).
+    Domains(Vec<String>),
     DefaultRoute,
     Llmnr,
     Mdns,
@@ -68,6 +97,7 @@ pub(super) async fn apply(
     resolver: &impl Resolver,
     index: u32,
     plan: &DnsPlan,
+    extra: &[String],
     cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
     resolver.context(index).await?;
@@ -92,7 +122,7 @@ pub(super) async fn apply(
         Change::Mdns,
         Change::Servers(plan.servers().to_vec()),
         Change::DefaultRoute,
-        Change::Domains,
+        Change::Domains(extra.to_vec()),
     ] {
         // A cancellation never abandons a sent mutation while its reply is pending.
         if *cancellation.borrow() {
@@ -100,19 +130,34 @@ pub(super) async fn apply(
         }
         resolver.change(index, change).await?;
     }
-    verify(resolver, index, plan).await
+    verify(resolver, index, plan, extra).await
 }
 
+/// Checks the link. When only its routing domains differ, because this
+/// computer's search domains changed, they are set again and checked once more.
 pub(super) async fn verify(
     resolver: &impl Resolver,
     index: u32,
     plan: &DnsPlan,
+    extra: &[String],
 ) -> Result<(), EngineError> {
     resolver.context(index).await?;
+    let Some(state) = resolver.read(index).await? else {
+        return Err(EngineError::DnsVerification);
+    };
+    if state.matches(plan, extra) {
+        return Ok(());
+    }
+    if !state.settings_match(plan) || !state.owned_domains() || state.domains.is_empty() {
+        return Err(EngineError::DnsVerification);
+    }
+    resolver
+        .change(index, Change::Domains(extra.to_vec()))
+        .await?;
     if resolver
         .read(index)
         .await?
-        .is_some_and(|state| state.matches(plan))
+        .is_some_and(|state| state.matches(plan, extra))
     {
         Ok(())
     } else {
@@ -177,6 +222,23 @@ impl Resolved {
                 .await?;
         self.stable_owner().await?;
         decode_lookup(answers, &canonical, flags)
+    }
+
+    /// This computer's own DNS servers and search domains (see
+    /// [`ordinary_from`]), every link but `tunnel`'s.
+    pub(super) async fn ordinary(
+        &self,
+        tunnel: u32,
+    ) -> Result<(Vec<super::domains::DirectServer>, Vec<String>), EngineError> {
+        self.stable_owner().await?;
+        let manager: OrdinaryProperties = self.properties(PATH, MANAGER).await?;
+        self.stable_owner().await?;
+        Ok(ordinary_from(
+            manager.servers,
+            manager.domains,
+            tunnel,
+            interface_name,
+        ))
     }
 
     /// Drops cached answers, so names looked up before a session started are
@@ -355,6 +417,82 @@ struct ManagerProperties {
     domains: Vec<(i32, String, bool)>,
 }
 
+/// Every link's DNS servers and domains, for split DNS.
+#[derive(zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
+#[zvariant(signature = "a{sv}")]
+struct OrdinaryProperties {
+    #[zvariant(rename = "DNSEx")]
+    servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
+    #[zvariant(rename = "Domains")]
+    domains: Vec<(i32, String, bool)>,
+}
+
+/// This computer's own DNS servers and search domains: those of every link
+/// but the tunnel's. Global servers (resolved.conf `DNS=`) belong to no link,
+/// so the forwarder could not bind to one; they are left out.
+pub(super) fn ordinary_from(
+    servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
+    domains: Vec<(i32, String, bool)>,
+    tunnel: u32,
+    interface: impl Fn(u32) -> Option<String>,
+) -> (Vec<super::domains::DirectServer>, Vec<String>) {
+    let other = |link: i32| link > 0 && link as u32 != tunnel;
+    let mut found = Vec::new();
+    for (link, family, bytes, port, name) in servers {
+        if !other(link) || !matches!(port, 0 | 53) || !name.is_empty() {
+            continue;
+        }
+        let address = match family {
+            libc::AF_INET => <[u8; 4]>::try_from(bytes)
+                .ok()
+                .map(|b| IpAddr::V4(b.into())),
+            libc::AF_INET6 => <[u8; 16]>::try_from(bytes)
+                .ok()
+                .map(|b| IpAddr::V6(b.into())),
+            _ => None,
+        };
+        let Some(address) = address.filter(|address| {
+            !address.is_loopback() && !address.is_unspecified() && !address.is_multicast()
+        }) else {
+            continue;
+        };
+        let Some(interface) = interface(link as u32) else {
+            continue;
+        };
+        let server = super::domains::DirectServer {
+            address,
+            index: link as u32,
+            interface,
+        };
+        if !found.contains(&server) && found.len() < 16 {
+            found.push(server);
+        }
+    }
+    let mut names: Vec<String> = domains
+        .into_iter()
+        .filter(|(link, domain, _)| other(*link) && domain != "." && domain.len() <= 253)
+        .map(|(_, domain, _)| domain)
+        .collect();
+    names.sort();
+    names.dedup();
+    names.truncate(256);
+    (found, names)
+}
+
+pub(super) fn interface_name(index: u32) -> Option<String> {
+    let mut buffer = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: the buffer holds IF_NAMESIZE bytes, as if_indextoname requires.
+    let name = unsafe { libc::if_indextoname(index, buffer.as_mut_ptr()) };
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: on success the buffer holds a NUL-terminated name.
+    unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
 /// One link's resolver settings.
 #[derive(zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
 #[zvariant(signature = "a{sv}")]
@@ -447,10 +585,12 @@ impl Resolver for Resolved {
                         .call::<_, _, ()>("SetLinkDNS", &(index, addresses))
                         .await
                 }
-                Change::Domains => {
-                    manager
-                        .call("SetLinkDomains", &(index, vec![(".", true)]))
-                        .await
+                Change::Domains(extra) => {
+                    let domains: Vec<(&str, bool)> = routing_domains(&extra)
+                        .into_iter()
+                        .map(|name| (name, true))
+                        .collect();
+                    manager.call("SetLinkDomains", &(index, domains)).await
                 }
                 Change::DefaultRoute => manager.call("SetLinkDefaultRoute", &(index, true)).await,
                 Change::Llmnr => manager.call("SetLinkLLMNR", &(index, "no")).await,

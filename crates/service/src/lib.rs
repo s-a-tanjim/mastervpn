@@ -262,6 +262,7 @@ impl Controller {
                     destinations,
                     allow_lan,
                     domains,
+                    dns,
                 } => {
                     let Some(handle) = &networks.wireguard else {
                         return Err(ErrorCode::NetworkingUnavailable);
@@ -281,6 +282,7 @@ impl Controller {
                         &local,
                         domains,
                     )
+                    .and_then(|config| config.with_dns_choice(dns))
                     .map_err(|_| ErrorCode::InvalidProfile)?;
                     let _exclusive = networks.begin_connect(Protocol::WireGuard).await?;
                     handle
@@ -471,6 +473,7 @@ mod tests {
         ));
         for command in [
             Command::Connect {
+                dns: None,
                 profile_id: "invalid".into(),
                 profile_revision: 0,
                 source: zeroize::Zeroizing::new("secret".into()),

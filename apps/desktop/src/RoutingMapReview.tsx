@@ -25,13 +25,15 @@ export function RoutingMapReview({
   const domains = domainSentence(routing.domains);
   return (
     <div className="grid gap-2 rounded-lg border bg-muted/50 p-3">
-      <Chips
-        values={destinations.slice(0, SHOWN)}
-        more={
-          destinations.length > SHOWN &&
-          `and ${destinations.length - SHOWN} more`
-        }
-      />
+      {destinations.length > 0 && (
+        <Chips
+          values={destinations.slice(0, SHOWN)}
+          more={
+            destinations.length > SHOWN &&
+            `and ${destinations.length - SHOWN} more`
+          }
+        />
+      )}
       {domains && <p className="text-sm">{domains}</p>}
       <HelpText className="text-xs">
         From your routing map: these destinations use the tunnel and everything

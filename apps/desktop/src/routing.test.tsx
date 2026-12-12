@@ -4,7 +4,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Routing } from "./views/Routing";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { OpenVpnConnect } from "./OpenVpnConnect";
-import type { ProfileRecord } from "./bindings/models";
+import type { ProfileRecord, SessionDns } from "./bindings/models";
+import { DEFAULT_DNS } from "./dns-settings";
 import {
   DIRECT,
   TUNNEL,
@@ -50,7 +51,9 @@ const render = (props: Partial<Parameters<typeof Routing>[0]> = {}) =>
       onImport={() => {}}
       onDraft={() => {}}
       onSave={() => {}}
+      onDns={() => {}}
       {...props}
+      dns={props.dns ?? DEFAULT_DNS}
     />,
   );
 
@@ -154,14 +157,16 @@ describe("routing map", () => {
     for (const limit of [
       "Limits of domain rules",
       "Only hostnames are matched. URL paths are ignored.",
-      "DNS-over-HTTPS, bypass the rules",
-      "Firefox&#x27;s canary domain",
+      "Block app DNS stops well-known DNS-over-HTTPS services",
       "share a CDN address",
       "flushes the system DNS cache and looks up exact",
-      "still resolved through the tunnel&#x27;s DNS",
       "outside the peers&#x27; AllowedIPs is blocked, never sent direct",
     ])
       expect(html).toContain(limit);
+    expect(html).not.toContain("resolved through the tunnel&#x27;s DNS");
+    const unblocked = render({ dns: { ...DEFAULT_DNS, blockAppDns: false } });
+    expect(unblocked).toContain("DNS-over-HTTPS, bypass the rules");
+    expect(unblocked).toContain("Firefox&#x27;s canary domain");
     // The limits stay visible without any name in the map.
     expect(render()).toContain("Limits of domain rules");
   });
@@ -183,18 +188,53 @@ describe("routing map", () => {
   });
 
   it("blocks saving a map the profile cannot carry", () => {
+    const bare = {
+      ...profile,
+      summary: { ...profile.summary, dnsServers: [] },
+    };
+    const draft = {
+      fallback: "direct" as const,
+      rules: [
+        { id: "far", name: "Far", networks: "10.50.0.0/16", exit: "tunnel" },
+      ],
+    };
+    const html = render({ profiles: [bare], selected: bare, draft });
+    expect(html).toContain("1 problem to fix before saving");
+    expect(html).toContain("This profile has no DNS server.");
+    expect(buttonTag(html, "Save routing")).toContain('disabled=""');
+    // The fix opens the profile, when the page can.
+    expect(html).not.toContain(">Edit profile</button>");
+    expect(
+      render({
+        profiles: [bare],
+        selected: bare,
+        draft,
+        onEditProfile: () => {},
+      }),
+    ).toContain(">Edit profile</button>");
+    // The profile's DNS server no longer needs a destination of its own.
+    expect(render({ draft })).not.toContain("problem to fix");
+  });
+
+  it("lets only names use the tunnel", () => {
     const html = render({
       draft: {
         fallback: "direct",
         rules: [
-          { id: "far", name: "Far", networks: "10.50.0.0/16", exit: "tunnel" },
+          {
+            id: "sites",
+            name: "Sites",
+            networks: "example.com",
+            exit: "tunnel",
+          },
         ],
       },
     });
-    expect(html).toContain("1 problem to fix before saving");
-    expect(html).toContain("must be reached through the tunnel");
-    expect(html).toContain("Add DNS as a tunnel destination");
-    expect(buttonTag(html, "Save routing")).toContain('disabled=""');
+    expect(html).toContain("Unsaved changes");
+    expect(html).toContain(
+      "1 domain uses the tunnel; everything else goes direct.",
+    );
+    expect(buttonTag(html, "Save routing")).not.toContain('disabled=""');
   });
 
   it("marks a saved map", () => {
@@ -242,7 +282,11 @@ describe("one routing map for several profiles", () => {
     ...profile,
     id: "far",
     name: "Far",
-    summary: { ...profile.summary, routes: ["192.168.0.0/16"] },
+    summary: {
+      ...profile.summary,
+      routes: ["192.168.0.0/16"],
+      dnsServers: ["192.168.0.1"],
+    },
   };
   const several = (props: Partial<Parameters<typeof Routing>[0]> = {}) =>
     render({ profiles: [work, japan, far], selected: work, ...props });
@@ -370,7 +414,7 @@ describe("one routing map for several profiles", () => {
     expect(misfit).toMatch(
       /routing-misfit[^]*10\.8\.0\.0\/24 is outside the networks/,
     );
-    expect(misfit).not.toContain("Through the tunnel");
+    expect(misfit).not.toMatch(/Through the tunnel<\/h3>/);
   });
 });
 
@@ -380,6 +424,7 @@ describe("saved routing map in the connection review", () => {
       <WireGuardConnect
         options={{ profile, requiresBootstrapDns: false }}
         routing={{ destinations: ["10.8.0.0/24"], domains: null }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -403,6 +448,7 @@ describe("saved routing map in the connection review", () => {
             fixed: ["10.8.0.0/24"],
           },
         }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -418,6 +464,7 @@ describe("saved routing map in the connection review", () => {
       <WireGuardConnect
         options={{ profile, requiresBootstrapDns: false }}
         routing={{ destinations: null, domains: null }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -447,6 +494,7 @@ describe("saved routing map in the connection review", () => {
           destinations: ["10.20.0.0/16"],
           domains: { tunnel: [], direct: ["video.test"], fixed: [] },
         }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -457,5 +505,162 @@ describe("saved routing map in the connection review", () => {
     expect(html).not.toContain("<textarea");
     expect(html).not.toContain("Full tunnel requires server support");
     expect(html).toContain("Domain rules: 1 pattern direct.");
+  });
+});
+
+describe("DNS on the routing map", () => {
+  const openvpn: ProfileRecord = {
+    ...profile,
+    id: "ovpn",
+    name: "Provider",
+    summary: {
+      ...profile.summary,
+      protocol: "OpenVPN",
+      addresses: [],
+      routes: [],
+      dnsServers: [],
+      routing: "serverAssigned",
+    },
+  };
+  const sessionDns = (changes: Partial<SessionDns> = {}): SessionDns => ({
+    tunnel: [{ address: "10.8.0.1", answered: 12, failed: 1 }],
+    direct: [
+      { address: "192.168.1.1", interface: "wlan0", answered: 3, failed: 0 },
+    ],
+    split: true,
+    vpnNames: [],
+    networkNames: [],
+    ...changes,
+  });
+  const exitCard = (html: string, exit: string) =>
+    html.match(
+      new RegExp(
+        `class="routing-node routing-exit" data-exit="${exit}"[^]*?(?=class="routing-node routing-exit"|$)`,
+      ),
+    )?.[0] ?? "";
+
+  it("shows each exit's DNS once, with the Direct choice", () => {
+    const html = render();
+    const tunnel = exitCard(html, TUNNEL);
+    expect(tunnel).toMatch(
+      /<dt>DNS<\/dt><dd class="network-value">10\.8\.0\.1<\/dd>/,
+    );
+    expect(html).not.toContain("Routes and DNS");
+    expect(html.match(/<dt>DNS<\/dt>/g)).toHaveLength(1);
+    const direct = exitCard(html, DIRECT);
+    expect(direct).toContain('value="network" selected=""');
+    expect(direct).toContain(">This network</option>");
+    expect(direct).toContain(">Through the tunnel</option>");
+    expect(render({ dns: { ...DEFAULT_DNS, direct: "tunnel" } })).toContain(
+      'value="tunnel" selected=""',
+    );
+  });
+
+  it("shows OpenVPN's assigned DNS and lets it be replaced", () => {
+    const html = render({ profiles: [openvpn], selected: openvpn });
+    const tunnel = exitCard(html, TUNNEL);
+    expect(tunnel).toContain("<dt>Routes</dt>");
+    expect(tunnel).toContain("<dd>Assigned by the server</dd>");
+    expect(buttonTag(tunnel, "Use other servers")).toBeTruthy();
+    const replaced = render({
+      profiles: [openvpn],
+      selected: openvpn,
+      dns: {
+        ...DEFAULT_DNS,
+        servers: { ovpn: ["9.9.9.9", "149.112.112.112"] },
+      },
+    });
+    expect(exitCard(replaced, TUNNEL)).toContain(
+      '<dd class="network-value">9.9.9.9, 149.112.112.112</dd>',
+    );
+    expect(buttonTag(replaced, "Change servers")).toBeTruthy();
+    // While connected, the servers the session uses.
+    const live = render({
+      profiles: [openvpn],
+      selected: openvpn,
+      connectedId: "ovpn",
+      session: { dns: sessionDns(), reconnecting: true },
+    });
+    expect(exitCard(live, TUNNEL)).toContain(
+      '<dd class="network-value">10.8.0.1</dd>',
+    );
+    expect(exitCard(live, TUNNEL)).toContain(
+      "Tunnel lookups fail until it reconnects.",
+    );
+  });
+
+  it("lists this network's DNS servers while connected, or says none were found", () => {
+    const connected = (dns: SessionDns) =>
+      exitCard(
+        render({
+          connectedId: "profile",
+          session: { dns, reconnecting: false },
+        }),
+        DIRECT,
+      );
+    expect(connected(sessionDns())).toContain(
+      '<dd class="network-value">192.168.1.1 (wlan0)</dd>',
+    );
+    expect(connected(sessionDns({ direct: [] }))).toContain(
+      "None found, so lookups use the tunnel",
+    );
+    expect(connected(sessionDns({ split: false, direct: [] }))).not.toContain(
+      "None found",
+    );
+    expect(exitCard(render(), DIRECT)).not.toContain("None found");
+  });
+
+  it("shows the session's own names as read-only rows, only when there are some", () => {
+    const html = render({
+      connectedId: "profile",
+      session: {
+        dns: sessionDns({
+          vpnNames: ["corp.example", "lab.example", "intra.example"],
+          networkNames: ["home.arpa"],
+        }),
+        reconnecting: false,
+      },
+    });
+    const rows = [
+      ...html.matchAll(
+        /<li class="routing-node routing-rule routing-automatic" data-exit="([a-z]+)"[^]*?<strong>([^<]+)<\/strong><small>([^<]*)<\/small><\/span><span class="routing-via">([^<]+)</g,
+      ),
+    ].map((match) => match.slice(1));
+    expect(rows).toEqual([
+      ["tunnel", "From the VPN", "corp.example, lab.example +1", "Tunnel"],
+      ["direct", "From this network", "home.arpa", "Direct"],
+    ]);
+    // Not part of the map: nothing to save.
+    expect(html).not.toContain("Unsaved changes");
+    expect(html).not.toMatch(/routing-automatic[^>]*data-issue/);
+    const none = render({
+      connectedId: "profile",
+      session: { dns: sessionDns(), reconnecting: false },
+    });
+    expect(none).not.toContain("routing-automatic");
+    expect(render()).not.toContain("routing-automatic");
+  });
+
+  it("counts lookups per DNS server in the breakdown", () => {
+    const html = render({
+      connectedId: "profile",
+      session: { dns: sessionDns(), reconnecting: false },
+    });
+    const outcome = html.slice(html.indexOf("When you connect"));
+    expect(outcome).toContain(
+      '<span class="network-value text-foreground">10.8.0.1</span> 12 answered, 1 failed',
+    );
+    expect(outcome).toContain(
+      '<span class="network-value text-foreground">192.168.1.1 (wlan0)</span> 3 answered<',
+    );
+    // Another profile's session says nothing about the selected one.
+    const other = render({
+      profiles: [profile, openvpn],
+      connectedId: "ovpn",
+      session: { dns: sessionDns(), reconnecting: false },
+    });
+    expect(other.slice(other.indexOf("When you connect"))).not.toContain(
+      "answered",
+    );
   });
 });

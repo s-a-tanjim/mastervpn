@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Power } from "lucide-react";
 import type {
+  DnsChoice,
   OpenVpnConnectInput,
   OpenVpnConnectionOptions,
 } from "./bindings/models";
@@ -35,6 +36,7 @@ import type { ConnectRouting } from "./routing-plan";
 export function OpenVpnConnect({
   options,
   routing = null,
+  dns,
   unavailable,
   onClose,
   onConnect,
@@ -42,6 +44,8 @@ export function OpenVpnConnect({
   options: OpenVpnConnectionOptions;
   /** What the saved routing map offers this profile, when it is on the map. */
   routing?: ConnectRouting | null;
+  /** The DNS choices from Routing and Settings, sent with every connection. */
+  dns: DnsChoice;
   unavailable: string;
   onClose: () => void;
   onConnect: (input: OpenVpnConnectInput) => Promise<string | null>;
@@ -92,6 +96,7 @@ export function OpenVpnConnect({
               ? ["0.0.0.0/0"]
               : ["0.0.0.0/0", "::/0"],
       domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
+      dns: { ...dns, servers: [...dns.servers] },
       username: username.current?.value ?? "",
       password: password.current?.value ?? "",
       response: response.current?.value ?? "",
@@ -234,23 +239,23 @@ export function OpenVpnConnect({
             </FormField>
             <HelpText>
               Enter IPv4 or IPv6 CIDRs, separated by commas or lines. Other
-              destinations use your ordinary connection. The provider's tunnel
-              networks and DNS servers must be inside these destinations.
+              destinations use your ordinary connection. Each must be inside the
+              networks the server routes.
             </HelpText>
           </>
         ) : mode === "ipv4" ? (
           <HelpText>
             For servers that assign only an IPv4 address. IPv6 is blocked while
             connected, so nothing bypasses the VPN; apps fall back to IPv4.
-            Server routes and DNS are checked against your selection before the
+            Server routes are checked against your selection before the
             connection is reported as active.
           </HelpText>
         ) : (
           <HelpText>
             Full tunnel requires server support for both IPv4 and IPv6. If the
             server assigns only an IPv4 address, choose All IPv4 traffic. Server
-            routes and DNS are checked against your selection before the
-            connection is reported as active.
+            routes are checked against your selection before the connection is
+            reported as active.
           </HelpText>
         )}
         <CheckboxCard

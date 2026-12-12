@@ -54,6 +54,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let status = runtime()?.block_on(mastervpn_ipc::client::request(
                 mastervpn_ipc::Command::Connect {
+                    dns: None,
                     profile_id: (*id).into(),
                     profile_revision: revision,
                     source,

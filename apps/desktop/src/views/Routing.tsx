@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -16,8 +17,19 @@ import {
   Trash2,
   Waypoints,
 } from "lucide-react";
-import type { DirectNetwork, ProfileRecord } from "../bindings/models";
+import type {
+  DirectNetwork,
+  ProfileRecord,
+  SessionDns,
+} from "../bindings/models";
 import { backend } from "../bridge";
+import {
+  MAX_DNS_SERVERS,
+  readServers,
+  withServers,
+  type DirectDns,
+  type DnsSettings,
+} from "../dns-settings";
 import {
   DIRECT,
   FALLBACK,
@@ -68,6 +80,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Chips } from "@/components/app/chips";
+import { ResolverLookups, resolverName } from "@/components/app/resolvers";
 import {
   FormError,
   FormField,
@@ -91,6 +104,10 @@ export function Routing({
   onImport,
   onDraft,
   onSave,
+  dns,
+  onDns,
+  session,
+  onEditProfile,
 }: {
   profiles: ProfileRecord[];
   selected?: ProfileRecord;
@@ -107,6 +124,13 @@ export function Routing({
   onDraft: (map: RoutingMap | null) => void;
   /** Null removes the saved map so connections use each profile's own routing. */
   onSave: (map: RoutingMap | null) => void;
+  /** DNS choices; they apply at once, without saving the map. */
+  dns: DnsSettings;
+  onDns: (dns: DnsSettings) => void;
+  /** The session of the profile `connectedId` names. */
+  session?: { dns?: SessionDns; reconnecting: boolean };
+  /** Opens a profile's settings, for problems only the profile can fix. */
+  onEditProfile?: (id: string) => void;
 }) {
   const [message, setMessage] = useState("");
   if (!selected)
@@ -224,15 +248,22 @@ export function Routing({
       <RoutingGraph
         profiles={profiles}
         selected={selected}
+        connected={connected}
+        session={session}
+        dns={dns}
+        onDns={onDns}
         map={map}
         check={check}
         issues={issues}
         onChange={change}
+        onEditProfile={onEditProfile}
       />
 
       <Outcome
         profiles={profiles}
         selected={selected}
+        lookups={connected?.id === selected.id ? session?.dns : undefined}
+        blockAppDns={dns.blockAppDns}
         check={check}
         onSelect={(id) => {
           setMessage("");
@@ -281,11 +312,16 @@ function shownIssues(
 function Outcome({
   profiles,
   selected,
+  lookups,
+  blockAppDns,
   check,
   onSelect,
 }: {
   profiles: ProfileRecord[];
   selected: ProfileRecord;
+  /** The selected profile's session DNS, while it is connected. */
+  lookups?: SessionDns;
+  blockAppDns: boolean;
   check: MapCheck;
   onSelect: (id: string) => void;
 }) {
@@ -345,21 +381,29 @@ function Outcome({
             />
           </div>
         )}
-        {result && <Breakdown compiled={result} />}
+        {result && <Breakdown compiled={result} lookups={lookups} />}
         <HelpText className="text-xs">
-          Tunnel destinations stay blocked if the tunnel fails. System DNS goes
-          through the VPN for all traffic; this is not split DNS.
+          Tunnel destinations stay blocked if the tunnel fails.
           {selected.summary.protocol === "OpenVPN" &&
             !result?.full &&
-            " The server's tunnel network and DNS servers must fall inside the tunnel destinations, which is checked when you connect."}
+            " The server must route the tunnel destinations, which is checked when you connect."}
         </HelpText>
-        <DomainLimits wireguard={selected.summary.protocol === "WireGuard"} />
+        <DomainLimits
+          wireguard={selected.summary.protocol === "WireGuard"}
+          blockAppDns={blockAppDns}
+        />
       </CardContent>
     </Card>
   );
 }
 
-function Breakdown({ compiled }: { compiled: CompiledRouting }) {
+function Breakdown({
+  compiled,
+  lookups,
+}: {
+  compiled: CompiledRouting;
+  lookups?: SessionDns;
+}) {
   const shown = compiled.destinations.slice(0, SHOWN_DESTINATIONS);
   const { ipv4, ipv6 } = compiled.defaults;
   // Exclude mode: everything uses the tunnel apart from what is sent direct.
@@ -374,7 +418,7 @@ function Breakdown({ compiled }: { compiled: CompiledRouting }) {
           <ShieldCheck className="size-3.5 text-primary" />
           Through the tunnel
         </h3>
-        {compiled.full ? (
+        {compiled.destinations.length === 0 ? null : compiled.full ? (
           <p className="text-sm">All IPv4 and IPv6 traffic.</p>
         ) : except ? (
           <p className="text-sm">
@@ -391,6 +435,7 @@ function Breakdown({ compiled }: { compiled: CompiledRouting }) {
           </>
         )}
         <Names values={tunnelNames} />
+        <ResolverLookups resolvers={lookups?.tunnel} />
       </div>
       <div className="grid content-start gap-2 bg-card p-4">
         <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -419,6 +464,7 @@ function Breakdown({ compiled }: { compiled: CompiledRouting }) {
                 ? "Other IPv4 destinations, including your local network, use your ordinary connection. Other IPv6 is blocked while connected, so it cannot bypass the tunnel."
                 : "Every other destination, including your local network, uses your ordinary connection."}
         </p>
+        <ResolverLookups resolvers={lookups?.direct} />
       </div>
     </div>
   );
@@ -440,7 +486,13 @@ function Names({ values }: { values: string[] }) {
 }
 
 /** What hostname rules cannot do, stated wherever they can be added. */
-function DomainLimits({ wireguard }: { wireguard: boolean }) {
+function DomainLimits({
+  wireguard,
+  blockAppDns,
+}: {
+  wireguard: boolean;
+  blockAppDns: boolean;
+}) {
   return (
     <section
       className="grid gap-1.5 rounded-lg border bg-muted/50 px-3.5 py-3 text-xs text-muted-foreground"
@@ -451,11 +503,18 @@ function DomainLimits({ wireguard }: { wireguard: boolean }) {
       </h3>
       <ul className="grid list-disc gap-1 pl-4">
         <li>Only hostnames are matched. URL paths are ignored.</li>
-        <li>
-          Apps that do their own DNS, for example browsers using DNS-over-HTTPS,
-          bypass the rules. MasterVPN answers Firefox's canary domain so its
-          default DNS-over-HTTPS turns off.
-        </li>
+        {blockAppDns ? (
+          <li>
+            Apps that do their own DNS bypass the rules. Block app DNS stops
+            well-known DNS-over-HTTPS services, so browsers use system DNS.
+          </li>
+        ) : (
+          <li>
+            Apps that do their own DNS, for example browsers using
+            DNS-over-HTTPS, bypass the rules. MasterVPN answers Firefox's canary
+            domain so its default DNS-over-HTTPS turns off.
+          </li>
+        )}
         <li>
           Sites that share a CDN address with a ruled site follow that site's
           exit.
@@ -465,7 +524,6 @@ function DomainLimits({ wireguard }: { wireguard: boolean }) {
           next lookup. MasterVPN flushes the system DNS cache and looks up exact
           names when you connect.
         </li>
-        <li>Names sent direct are still resolved through the tunnel's DNS.</li>
         <li>
           Whoever answers DNS for a name you send direct decides which addresses
           leave outside the tunnel. Networks you wire by hand never move.
@@ -505,21 +563,54 @@ function trace(from: Point, to: Point, lane: number): string {
   return `M${from.x} ${from.y}H${lane - cut}L${lane} ${from.y + turn}V${to.y - turn}L${lane + cut} ${to.y}H${to.x}`;
 }
 
+/** A read-only row the connected session adds to the map. */
+type Automatic = {
+  id: string;
+  name: string;
+  names: string[];
+  exit: ExitId;
+  /** Where a copy goes to override the row, and the action's label. */
+  other: ExitId;
+  action: string;
+};
+
+/** Names as one destination's text, within its length limit. */
+function namesText(names: string[]): string {
+  let text = "";
+  for (const name of names) {
+    const next = text ? `${text}\n${name}` : name;
+    if (next.length > MAX_NETWORKS_TEXT) break;
+    text = next;
+  }
+  return text;
+}
+
 function RoutingGraph({
   profiles,
   selected,
+  connected,
+  session,
+  dns,
+  onDns,
   map,
   check,
   issues,
   onChange,
+  onEditProfile,
 }: {
   profiles: ProfileRecord[];
   selected: ProfileRecord;
+  /** The profile with a session right now, if any. */
+  connected?: ProfileRecord;
+  session?: { dns?: SessionDns; reconnecting: boolean };
+  dns: DnsSettings;
+  onDns: (dns: DnsSettings) => void;
   map: RoutingMap;
   check: MapCheck;
   /** The map's issues as shown, see `shownIssues`. */
   issues: MapIssue[];
   onChange: (map: RoutingMap) => void;
+  onEditProfile?: (id: string) => void;
 }) {
   const board = useRef<HTMLDivElement>(null);
   const exits = useRef<Record<ExitId, HTMLElement | null>>({});
@@ -657,13 +748,72 @@ function RoutingGraph({
   });
   // One profile without wires of its own: Tunnel is simply that profile.
   const single = profiles.length === 1 && profileExits.length === 0;
+  const takesTunnel = (profile?: ProfileRecord) => {
+    const use = profile && check.uses[profile.id];
+    return use?.kind === "map" && use.via === "tunnel";
+  };
+  // Whose DNS the Tunnel card shows: the connected VPN, else the selected one.
+  const tunnelProfile = single
+    ? selected
+    : takesTunnel(connected)
+      ? connected
+      : takesTunnel(selected)
+        ? selected
+        : undefined;
+  const liveDns = (profile: ProfileRecord) =>
+    profile.id === connected?.id ? session?.dns : undefined;
+  const dnsFact = (profile: ProfileRecord, label?: string) => (
+    <DnsFact
+      key={profile.id}
+      profile={profile}
+      label={label}
+      live={liveDns(profile)}
+      reconnecting={profile.id === connected?.id && !!session?.reconnecting}
+      servers={dns.servers[profile.id] ?? []}
+      onServers={(servers) => onDns(withServers(dns, profile.id, servers))}
+    />
+  );
+
+  // The session's own names, shown while connected and never saved.
+  const connectedUse = connected && check.uses[connected.id];
+  const vpnExit =
+    connected && connectedUse?.kind === "map" && connectedUse.via === "profile"
+      ? connected.id
+      : TUNNEL;
+  const automatic: Automatic[] = [];
+  if (session?.dns?.vpnNames.length)
+    automatic.push({
+      id: "automatic-vpn",
+      name: "From the VPN",
+      names: session.dns.vpnNames,
+      exit: vpnExit,
+      other: DIRECT,
+      action: "Send direct",
+    });
+  if (session?.dns?.networkNames.length)
+    automatic.push({
+      id: "automatic-network",
+      name: "From this network",
+      names: session.dns.networkNames,
+      exit: DIRECT,
+      other: vpnExit,
+      action: "Send through the tunnel",
+    });
 
   const issuesFor = (target: string) =>
-    issues.filter((issue) => issue.target === target);
+    issues
+      .filter((issue) => issue.target === target)
+      .map((issue) =>
+        issue.fix?.kind === "editProfile" && !onEditProfile
+          ? { ...issue, fix: undefined }
+          : issue,
+      );
   const exitOf = (id: string) =>
     id === FALLBACK
       ? map.fallback
-      : (map.rules.find((rule) => rule.id === id)?.exit ?? null);
+      : (automatic.find((row) => row.id === id)?.exit ??
+        map.rules.find((rule) => rule.id === id)?.exit ??
+        null);
   const wire = (id: string, exit: ExitId | null) =>
     onChange(
       id === FALLBACK
@@ -683,17 +833,9 @@ function RoutingGraph({
       ),
     });
   const fix = (issue: MapIssue) => {
-    const profile = profileNamed(issue.profile ?? null) ?? selected;
-    const use = check.uses[profile.id];
-    if (issue.fix)
-      onChange(
-        applyFix(
-          map,
-          issue.fix,
-          profile,
-          use?.kind === "map" ? use.via : "tunnel",
-        ),
-      );
+    if (issue.fix?.kind === "editProfile")
+      onEditProfile?.((profileNamed(issue.profile ?? null) ?? selected).id);
+    else if (issue.fix) onChange(applyFix(map, issue.fix));
   };
 
   const boardPoint = (event: ReactPointerEvent): Point => {
@@ -781,7 +923,11 @@ function RoutingGraph({
     if (level >= 0 && lanes[level] < share) share = lanes[level] - spacing / 2;
     return from.x + (to.x - from.x) * share;
   };
-  const nodes = [...map.rules.map((rule) => rule.id), FALLBACK];
+  const nodes = [
+    ...map.rules.map((rule) => rule.id),
+    ...automatic.map((row) => row.id),
+    FALLBACK,
+  ];
   const wires = nodes.flatMap((id) => {
     const exit = live(exitOf(id));
     const from = ports[`out:${id}`];
@@ -942,6 +1088,26 @@ function RoutingGraph({
                     </span>
                   </button>
                 </li>
+                {automatic.map((row) => (
+                  <AutomaticNode
+                    key={row.id}
+                    row={row}
+                    path={pathOf(row.exit)}
+                    label={labelOf(row.exit)}
+                    open={open === row.id}
+                    full={map.rules.length >= MAX_RULES}
+                    onToggle={() => setOpen(open === row.id ? null : row.id)}
+                    onCopy={() => {
+                      const rule = newRule(
+                        row.name,
+                        namesText(row.names),
+                        row.other,
+                      );
+                      onChange({ ...map, rules: [...map.rules, rule] });
+                      setOpen(rule.id);
+                    }}
+                  />
+                ))}
                 <FallbackNode
                   exit={live(map.fallback)}
                   path={pathOf(map.fallback)}
@@ -975,13 +1141,20 @@ function RoutingGraph({
                   </span>
                 </div>
                 {single ? (
-                  <ProfileFacts profile={selected} />
+                  <ProfileFacts profile={selected} dns={dnsFact(selected)} />
                 ) : (
-                  followers.length > 0 && (
-                    <p className="routing-exit-line">
-                      {`Used by ${followers.map((profile) => profile.name).join(", ")}`}
-                    </p>
-                  )
+                  <>
+                    {followers.length > 0 && (
+                      <p className="routing-exit-line">
+                        {`Used by ${followers.map((profile) => profile.name).join(", ")}`}
+                      </p>
+                    )}
+                    {tunnelProfile && (
+                      <dl className="routing-facts">
+                        {dnsFact(tunnelProfile, `${tunnelProfile.name} DNS`)}
+                      </dl>
+                    )}
+                  </>
                 )}
                 <Issues issues={issuesFor(TUNNEL)} onFix={fix} />
               </div>
@@ -1014,7 +1187,7 @@ function RoutingGraph({
                             : "Follows Tunnel"}
                     </p>
                     {use?.kind === "map" && use.via === "profile" && (
-                      <ProfileFacts profile={profile} />
+                      <ProfileFacts profile={profile} dns={dnsFact(profile)} />
                     )}
                     <Issues issues={issuesFor(profile.id)} onFix={fix} />
                   </div>
@@ -1042,7 +1215,11 @@ function RoutingGraph({
                     <small>Your ordinary connection, outside the VPN</small>
                   </span>
                 </div>
-                <DirectFacts />
+                <DirectFacts
+                  direct={dns.direct}
+                  onDirect={(direct) => onDns({ ...dns, direct })}
+                  live={connected ? session?.dns : undefined}
+                />
               </div>
             </div>
           </div>
@@ -1058,29 +1235,159 @@ function RoutingGraph({
 }
 
 /** What a profile's tunnel can carry, as far as the profile says. */
-function ProfileFacts({ profile }: { profile: ProfileRecord }) {
+function ProfileFacts({
+  profile,
+  dns,
+}: {
+  profile: ProfileRecord;
+  /** The profile's DNS line, see `DnsFact`. */
+  dns: React.ReactNode;
+}) {
   return (
     <dl className="routing-facts">
       {profile.summary.endpoints.length > 0 && (
         <Fact label="Server" values={profile.summary.endpoints} />
       )}
       {profile.summary.protocol === "WireGuard" ? (
-        <>
-          <Fact label="Peers allow" values={profile.summary.routes} />
-          <Fact label="DNS" values={profile.summary.dnsServers} />
-        </>
+        <Fact label="Peers allow" values={profile.summary.routes} />
       ) : (
         <div>
-          <dt>Routes and DNS</dt>
+          <dt>Routes</dt>
           <dd>Assigned by the server, checked when you connect</dd>
         </div>
       )}
+      {dns}
     </dl>
   );
 }
 
-/** This computer's address and gateway on the ordinary connection. */
-function DirectFacts() {
+/**
+ * The tunnel's DNS servers: a WireGuard profile's own; for OpenVPN the ones
+ * the server assigned while connected, else the replacements set here, else
+ * the server's to come. OpenVPN's replacements are edited in place.
+ */
+function DnsFact({
+  profile,
+  label = "DNS",
+  live,
+  reconnecting,
+  servers,
+  onServers,
+}: {
+  profile: ProfileRecord;
+  label?: string;
+  /** This profile's session DNS, while it is connected. */
+  live?: SessionDns;
+  reconnecting: boolean;
+  /** OpenVPN only: servers that replace the assigned ones. */
+  servers: string[];
+  onServers: (servers: string[]) => void;
+}) {
+  const id = useId();
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const openvpn = profile.summary.protocol === "OpenVPN";
+  const values = !openvpn
+    ? profile.summary.dnsServers
+    : live?.tunnel.length
+      ? live.tunnel.map((resolver) => resolver.address)
+      : servers;
+  const save = () => {
+    const read = readServers(text);
+    if (read.error !== null) return setError(read.error);
+    onServers(read.servers);
+    setEditing(false);
+  };
+  return (
+    <div className="routing-dns">
+      <dt>{label}</dt>
+      <dd className={values.length > 0 ? "network-value" : undefined}>
+        {values.length > 0
+          ? `${values.slice(0, 3).join(", ")}${values.length > 3 ? ` +${values.length - 3}` : ""}`
+          : openvpn
+            ? "Assigned by the server"
+            : "None"}
+      </dd>
+      {reconnecting && <dd>Tunnel lookups fail until it reconnects.</dd>}
+      {openvpn && !editing && (
+        <dd>
+          <button
+            className="routing-fact-action"
+            onClick={() => {
+              setText(servers.join("\n"));
+              setError("");
+              setEditing(true);
+            }}
+          >
+            {servers.length > 0 ? "Change servers" : "Use other servers"}
+          </button>
+        </dd>
+      )}
+      {openvpn && editing && (
+        <dd className="grid gap-2 pt-1">
+          <Textarea
+            id={id}
+            aria-label={`DNS servers for ${profile.name}`}
+            className="min-h-0 font-mono text-[13px]"
+            value={text}
+            rows={2}
+            maxLength={MAX_DNS_SERVERS * 48}
+            spellCheck={false}
+            placeholder="10.8.0.1, 2001:db8::53"
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? `${id}-error` : undefined}
+            onChange={(event) => {
+              setText(event.target.value);
+              setError("");
+            }}
+          />
+          {error && (
+            <p id={`${id}-error`} className="text-destructive">
+              {error}
+            </p>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            <Button size="xs" onClick={save}>
+              Save
+            </Button>
+            <Button size="xs" variant="ghost" onClick={() => setEditing(false)}>
+              Cancel
+            </Button>
+            {servers.length > 0 && (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  onServers([]);
+                  setEditing(false);
+                }}
+              >
+                Use the server's
+              </Button>
+            )}
+          </div>
+        </dd>
+      )}
+    </div>
+  );
+}
+
+/**
+ * This computer's address and gateway on the ordinary connection, and where
+ * names sent direct are looked up.
+ */
+function DirectFacts({
+  direct,
+  onDirect,
+  live,
+}: {
+  direct: DirectDns;
+  onDirect: (direct: DirectDns) => void;
+  /** The session's DNS, while connected. */
+  live?: SessionDns;
+}) {
+  const id = useId();
   const [network, setNetwork] = useState<DirectNetwork | null>(null);
   useEffect(() => {
     let current = true;
@@ -1094,16 +1401,45 @@ function DirectFacts() {
       current = false;
     };
   }, []);
-  if (!network?.address && !network?.gateway) return null;
   return (
     <dl className="routing-facts">
-      {network.address && (
+      {network?.address && (
         <Fact
           label="Address"
           values={[`${network.address} (${network.interface})`]}
         />
       )}
-      {network.gateway && <Fact label="Gateway" values={[network.gateway]} />}
+      {network?.gateway && <Fact label="Gateway" values={[network.gateway]} />}
+      <div className="routing-dns">
+        <dt>
+          <label htmlFor={id}>DNS</label>
+        </dt>
+        <dd>
+          <NativeSelect
+            id={id}
+            size="sm"
+            className="h-7 text-xs"
+            value={direct}
+            onChange={(event) =>
+              onDirect(event.target.value === "tunnel" ? "tunnel" : "network")
+            }
+          >
+            <NativeSelectOption value="network">
+              This network
+            </NativeSelectOption>
+            <NativeSelectOption value="tunnel">
+              Through the tunnel
+            </NativeSelectOption>
+          </NativeSelect>
+        </dd>
+        {live?.split && (
+          <dd className={live.direct.length > 0 ? "network-value" : undefined}>
+            {live.direct.length > 0
+              ? live.direct.map(resolverName).join(", ")
+              : "None found, so lookups use the tunnel"}
+          </dd>
+        )}
+      </div>
     </dl>
   );
 }
@@ -1390,6 +1726,73 @@ function RuleNode({
         data-held={held ? "" : undefined}
         aria-hidden="true"
         {...port}
+      />
+    </li>
+  );
+}
+
+function AutomaticNode({
+  row,
+  path,
+  label,
+  open,
+  full,
+  onToggle,
+  onCopy,
+}: {
+  row: Automatic;
+  path: Path;
+  label: string;
+  open: boolean;
+  /** No room for another destination. */
+  full: boolean;
+  onToggle: () => void;
+  onCopy: () => void;
+}) {
+  return (
+    <li
+      className="routing-node routing-rule routing-automatic"
+      data-exit={row.exit}
+      data-path={path}
+      data-open={open ? "" : undefined}
+    >
+      <span
+        className="routing-port routing-port-in"
+        data-port={`in:${row.id}`}
+      />
+      <button
+        className="routing-node-face"
+        aria-expanded={open}
+        onClick={onToggle}
+      >
+        <span className="routing-node-text">
+          <strong>{row.name}</strong>
+          <small>
+            {row.names.slice(0, 2).join(", ")}
+            {row.names.length > 2 && ` +${row.names.length - 2}`}
+          </small>
+        </span>
+        <span className="routing-via">{label}</span>
+      </button>
+      {open && (
+        <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
+          <Chips kind="name" values={row.names} />
+          <Button
+            variant="outline"
+            size="sm"
+            className="justify-self-start"
+            disabled={full}
+            onClick={onCopy}
+          >
+            <Plus />
+            {row.action}
+          </Button>
+        </div>
+      )}
+      <span
+        className="routing-port routing-port-out"
+        data-port={`out:${row.id}`}
+        aria-hidden="true"
       />
     </li>
   );

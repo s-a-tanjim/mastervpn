@@ -40,7 +40,7 @@ use mastervpn_core::{
         Action, CounterSample, Effect, Event, HandshakeSample, Verification,
         model::{FailureCode, ProtectionState},
     },
-    policy::{DnsPlan, RoutePlan, RouteSelection},
+    policy::{RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
 use std::{
@@ -78,10 +78,10 @@ impl Configuration {
     ) -> Result<Self, Box<dyn Error>> {
         let profile = parse_profile(source)?;
         let selection = RouteSelection::from_strings(destinations.as_deref())?;
-        let routes = RoutePlan::compile(&profile.wireguard, selection)?.excluding(local)?;
-        let dns = DnsPlan::compile(&profile.wireguard, &routes)?
-            .servers()
-            .to_vec();
+        let (routes, dns) = RoutePlan::compile(&profile.wireguard, selection)?
+            .excluding(local)?
+            .with_profile_resolvers(&profile.wireguard)?;
+        let dns = dns.servers().to_vec();
         let endpoints = profile
             .wireguard
             .peers()

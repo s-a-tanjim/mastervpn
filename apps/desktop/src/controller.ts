@@ -1,4 +1,5 @@
 import type {
+  DnsChoice,
   DomainRulesInput,
   RuntimeStatus,
   OpenVpnConnectInput,
@@ -16,6 +17,8 @@ const copyDomains = (domains: DomainRulesInput | null) =>
     direct: [...domains.direct],
     fixed: [...domains.fixed],
   };
+const copyDns = (dns: DnsChoice | null) =>
+  dns && { ...dns, servers: [...dns.servers] };
 
 type Transport = {
   status: () => Promise<RuntimeStatus>;
@@ -187,11 +190,13 @@ export class ControllerState {
             ...input,
             destinations: [...input.destinations],
             domains: copyDomains(input.domains),
+            dns: copyDns(input.dns),
           }
         : {
             ...input,
             destinations: input.destinations ? [...input.destinations] : null,
             domains: copyDomains(input.domains),
+            dns: copyDns(input.dns),
           }
       : undefined;
     if (input && "remote" in input) {

@@ -88,11 +88,13 @@ describe("controller snapshot ownership", () => {
       allowLan: false,
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
+      dns: { split: true, blockAppDns: true, servers: [] as string[] },
     };
     const command = controller.connect("profile", input);
     input.allowBootstrapDns = false;
     input.destinations[0] = "0.0.0.0/0";
     input.domains.tunnel[0] = "example.org";
+    input.dns.split = false;
     await controller.connect("profile", input);
     expect(transport.connect).toHaveBeenCalledTimes(1);
     expect(transport.connect).toHaveBeenCalledWith("profile", {
@@ -101,6 +103,7 @@ describe("controller snapshot ownership", () => {
       allowLan: false,
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
+      dns: { split: true, blockAppDns: true, servers: [] },
     });
     reply.reject(new Error("Lost acknowledgement"));
     await command;
@@ -142,12 +145,14 @@ describe("controller snapshot ownership", () => {
       allowLan: false,
       destinations: ["0.0.0.0/0", "::/0"],
       domains: null,
+      dns: { split: true, blockAppDns: false, servers: ["10.8.0.1"] },
       username: "synthetic-user",
       password: "synthetic-password",
       response: "synthetic-code",
     };
     const request = controller.connect("profile", input);
     input.allowBootstrapDns = false;
+    input.dns.servers[0] = "192.0.2.53";
     const duplicate = { ...input, password: "duplicate-password" };
     await controller.connect("profile", duplicate);
     expect(duplicate.password).toBe("");
@@ -162,6 +167,11 @@ describe("controller snapshot ownership", () => {
     expect(input.response).toBe("");
     const sent = transport.connect.mock.calls[0][1];
     expect(sent?.allowBootstrapDns).toBe(true);
+    expect(sent?.dns).toEqual({
+      split: true,
+      blockAppDns: false,
+      servers: ["10.8.0.1"],
+    });
     expect(sent && "remote" in sent ? sent.response : undefined).toBe("");
     expect(
       controller.getSnapshot().status?.connection?.session?.profileId,

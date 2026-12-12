@@ -284,6 +284,18 @@ button.routing-node-face:hover {
   background: var(--surface-subtle);
 }
 
+/* Rows the session adds: read-only, so their dots cannot be dragged. */
+.routing-automatic {
+  border-style: dashed;
+  background: var(--surface-subtle);
+}
+
+.routing-rule.routing-automatic .routing-port-out,
+.routing-rule.routing-automatic .routing-port-out:hover {
+  cursor: default;
+  transform: none;
+}
+
 .routing-node[data-issue] {
   border-color: var(--danger);
 }
@@ -459,6 +471,24 @@ button.routing-node-face:hover {
   color: var(--ink-secondary);
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.routing-dns dd + dd {
+  margin-top: 4px;
+}
+
+.routing-fact-action {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.routing-fact-action:hover {
+  text-decoration: none;
 }
 
 .routing-legend {

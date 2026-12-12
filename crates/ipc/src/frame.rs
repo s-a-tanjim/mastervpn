@@ -188,6 +188,7 @@ mod tests {
                 connection: ConnectionSnapshot {
                     routing: Some(mastervpn_core::connection::model::SessionRouting {
                         domains: None,
+                        dns: None,
                         mode: mastervpn_core::model::RoutingMode::Split,
                         destination_count: 256,
                         local_networks_excluded: false,
@@ -225,6 +226,7 @@ mod tests {
             request_id: 9,
             command: crate::Command::Connect {
                 domains: None,
+                dns: None,
                 profile_id: "5be67ac8-94ea-4adf-ade0-86165d7a0c2e".into(),
                 profile_revision: 2,
                 source: Zeroizing::new(source.clone()),
@@ -335,6 +337,7 @@ mod tests {
                 profile_revision: 3,
                 configuration: crate::OpenVpnInput {
                     domains: None,
+                    dns: None,
                     source: "client\n<key>synthetic-private-key</key>".to_owned().into(),
                     remote: 2,
                     allow_bootstrap_dns: false,

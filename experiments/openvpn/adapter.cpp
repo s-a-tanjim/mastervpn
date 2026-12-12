@@ -298,7 +298,7 @@ struct mvp_ovpn : NegotiatingClient {
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 10; }
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 11; }
 extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};

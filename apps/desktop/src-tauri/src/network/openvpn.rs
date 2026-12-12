@@ -115,11 +115,15 @@ async fn connect_using(
             "Approve system DNS lookup for this connection before using a server name.".into(),
         );
     }
-    if input.destinations.is_empty()
+    let domains = domain_selection(input.domains)?;
+    let names_only = input.destinations.is_empty();
+    if (names_only && !DomainSelection::has_tunnel_names(domains.as_ref()))
         || input.destinations.len() > MAX_DESTINATIONS
         || input.destinations.iter().any(|v| v.len() > 64)
     {
-        return Err("Choose 1–256 protected destinations in CIDR notation.".into());
+        return Err(
+            "Wire at least one destination to the tunnel, and at most 256 networks.".into(),
+        );
     }
     let destinations = input
         .destinations
@@ -127,8 +131,11 @@ async fn connect_using(
         .map(|value| value.trim().parse())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "Use valid IPv4 or IPv6 CIDRs for protected destinations.")?;
-    let routes = RoutePlan::from_destinations(&destinations).map_err(|e| e.to_string())?;
-    let domains = domain_selection(input.domains)?;
+    let routes = if names_only {
+        RoutePlan::names_only()
+    } else {
+        RoutePlan::from_destinations(&destinations).map_err(|e| e.to_string())?
+    };
     if [&input.username, &input.password, &input.response]
         .iter()
         .any(|v| v.len() > 4096 || v.contains('\0'))
@@ -165,6 +172,7 @@ async fn connect_using(
                     .map(ToString::to_string)
                     .collect(),
                 domains,
+                dns: input.dns,
                 username: input.username,
                 password: input.password,
                 response: input.response,

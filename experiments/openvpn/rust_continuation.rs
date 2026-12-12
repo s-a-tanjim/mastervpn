@@ -24,6 +24,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
         source.push_str("static-challenge 'Initial code' 0\n");
     }
     Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        dns: None,
         source: source.into(),
         remote,
         allow_bootstrap_dns: false,
@@ -62,6 +63,7 @@ fn begin(config: &Configuration, fixture: u32) -> Native {
 }
 pub(super) fn check() {
     let unresolved = Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        dns: None,
         source: format!(
             "{}static-challenge 'Code' 0\n",
             include_str!("fixture.ovpn").replace("198.51.100.1", "vpn.example.com")

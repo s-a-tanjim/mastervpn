@@ -3,7 +3,7 @@ use mastervpn_core::{
     connection::{ProfileRef, model::ConnectionPhase},
     domain::{DomainPattern, DomainRules},
     model::{DomainRulesInput, RuntimeStatus, WireGuardConnectInput, WireGuardConnectionOptions},
-    policy::{DnsPlan, RoutePlan, RouteSelection},
+    policy::{RoutePlan, RouteSelection},
 };
 use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientError};
 use std::future::Future;
@@ -150,8 +150,8 @@ async fn connect_with_input(
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
     let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
-    let (destinations, domains) = input
-        .map(|input| (input.destinations, input.domains))
+    let (destinations, domains, dns) = input
+        .map(|input| (input.destinations, input.domains, input.dns))
         .unwrap_or_default();
     if domains.is_some() && destinations.is_none() {
         return Err("Domain rules need the destinations of the same routing map.".into());
@@ -172,11 +172,14 @@ async fn connect_with_input(
             "Review and allow system DNS lookup before connecting to a hostname endpoint.".into(),
         );
     }
-    let selection =
-        RouteSelection::from_strings(destinations.as_deref()).map_err(|error| error.to_string())?;
-    let routes =
-        RoutePlan::compile(&loaded.wireguard, selection).map_err(|error| error.to_string())?;
-    DnsPlan::compile(&loaded.wireguard, &routes).map_err(|error| error.to_string())?;
+    let selection = RouteSelection::from_request(
+        destinations.as_deref(),
+        DomainSelection::has_tunnel_names(domains.as_ref()),
+    )
+    .map_err(|error| error.to_string())?;
+    RoutePlan::compile(&loaded.wireguard, selection)
+        .and_then(|routes| routes.with_profile_resolvers(&loaded.wireguard))
+        .map_err(|error| error.to_string())?;
     let result = client
         .request(Command::Connect {
             profile_id: profile.id(),
@@ -186,6 +189,7 @@ async fn connect_with_input(
             destinations,
             allow_lan,
             domains,
+            dns,
         })
         .await
         .map_err(|error| error.to_string())?;

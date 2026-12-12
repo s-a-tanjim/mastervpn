@@ -1,6 +1,6 @@
 //! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 10.
 //! Check the native ABI version before reading. Counts and flags require validation.
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -113,6 +113,9 @@ pub struct TunOffer {
     pub addresses: [Address; 2],
     pub routes: [Route; 256],
     pub dns: [Dns; 16],
+    pub domain_count: u32,
+    /// NUL-terminated search domains the server pushed.
+    pub domains: [[u8; 256]; 64],
 }
 
 impl Default for TunOffer {

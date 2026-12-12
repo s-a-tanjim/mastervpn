@@ -20,6 +20,7 @@ use super::{
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use mastervpn_core::domain::{
     Admission, DomainExit, FIREFOX_CANARY, Learned, MAX_LEARNED, Placement, expiry_deadline,
+    is_app_dns,
     message::{
         AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, inspect_answer,
         parse_query, reply_with, without_records,
@@ -30,7 +31,7 @@ use std::{
     future::Future,
     io,
     mem::{size_of, zeroed},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV6},
     os::fd::AsRawFd,
     sync::{
         Arc, MutexGuard, PoisonError,
@@ -76,8 +77,10 @@ pub(super) struct Context {
 /// What the forwarder's tasks share.
 struct Shared {
     context: Context,
-    /// The upstream server that answered last; queries start there.
+    /// The tunnel server that answered last; queries start there.
     preferred: AtomicUsize,
+    /// The same for this computer's own DNS servers (split DNS).
+    direct_preferred: AtomicUsize,
     installs: Installs,
 }
 
@@ -119,9 +122,11 @@ impl Forwarder {
         })
         .map_err(|_| EngineError::DnsUnavailable)?;
         let loopback = loopback_index().map_err(|_| EngineError::DnsUnavailable)?;
+        context.state.set_tunnel_servers(&context.upstream);
         let shared = Arc::new(Shared {
             context,
             preferred: AtomicUsize::new(0),
+            direct_preferred: AtomicUsize::new(0),
             installs: Installs::default(),
         });
         let installer = shared.clone();
@@ -231,19 +236,59 @@ async fn serve_stream(mut stream: TcpStream, shared: &Shared) -> io::Result<()> 
 async fn answer(shared: &Shared, message: &[u8], tcp: bool) -> Option<Vec<u8>> {
     let query = parse_query(message).ok()?;
     let name = query.name();
-    if name.as_deref() == Some(FIREFOX_CANARY) {
+    let state = &shared.context.state;
+    if name.as_deref() == Some(FIREFOX_CANARY)
+        || (state.lookup().block_app_dns && name.as_deref().is_some_and(is_app_dns))
+    {
         return Some(reply_with(&query, message, RCODE_NXDOMAIN));
     }
-    let Some(reply) = relay(shared, message, tcp).await else {
+    let via = state.lookup_exit(name.as_deref()).await;
+    let Some((used, mut reply)) = relay(shared, via, message, tcp).await else {
         return Some(reply_with(&query, message, RCODE_SERVFAIL));
     };
-    let Some(exit) = name
-        .as_deref()
-        .and_then(|name| shared.context.state.exit_for(name))
-    else {
+    // An answer from this computer's DNS servers that leads into the tunnel
+    // is asked again through it, so its addresses suit the tunnel's exit.
+    let crossed = used == DomainExit::Direct && leads_into_tunnel(state, &query, &reply);
+    if crossed {
+        match relay(shared, DomainExit::Tunnel, message, tcp).await {
+            Some((_, tunneled)) => reply = tunneled,
+            None => return Some(reply_with(&query, message, RCODE_SERVFAIL)),
+        }
+    }
+    let ruled = name.as_deref().and_then(|name| state.exit_for(name));
+    let Some(exit) = (if crossed {
+        Some(DomainExit::Tunnel)
+    } else {
+        ruled
+    }) else {
         return Some(reply);
     };
     Some(place(shared, &query, &reply, exit).await)
+}
+
+/// Whether a direct answer's CNAME chain reaches a name placed through the
+/// tunnel, or one of its addresses lies in a network wired to the tunnel by
+/// hand (networks win over names, so its traffic would use the tunnel).
+fn leads_into_tunnel(state: &DomainState, query: &Query, reply: &[u8]) -> bool {
+    let Ok(answer) = inspect_answer(query, reply) else {
+        return false;
+    };
+    answer
+        .aliases
+        .iter()
+        .any(|alias| state.exit_for(alias) == Some(DomainExit::Tunnel))
+        || answer.addresses.iter().any(|found| {
+            state
+                .rules()
+                .fixed()
+                .iter()
+                .any(|network| network.contains(&found.address))
+                && state
+                    .routes()
+                    .destinations()
+                    .iter()
+                    .any(|route| route.contains(&found.address))
+        })
 }
 
 /// What one ruled answer requires, decided under the domain lock.
@@ -340,10 +385,12 @@ async fn place(shared: &Shared, query: &Query, reply: &[u8], exit: DomainExit) -
         return servfail();
     }
     let now = Instant::now().into_std();
+    let mut upstream = shared.context.upstream.clone();
+    upstream.extend(state.direct_servers().iter().map(|server| server.address));
     let Some(admitted) = admit(
         state,
         &shared.installs,
-        &shared.context.upstream,
+        &upstream,
         exit,
         &answer.addresses,
         |found| expiry_deadline(now, answer.ttl(found.record).unwrap_or(0)),
@@ -628,6 +675,7 @@ async fn install(context: &Context, new: &[(IpAddr, Placement)]) -> Result<(), E
             &DomainElements {
                 tunnel: pick(&[Placement::Tunnel, Placement::Held]),
                 direct: pick(&[Placement::Direct]),
+                ..Default::default()
             },
         )
         .await?;
@@ -668,29 +716,89 @@ async fn remove_expired(context: &Context, addresses: &[IpAddr]) -> Result<(), E
             &DomainElements {
                 tunnel: Vec::new(),
                 direct: addresses.to_vec(),
+                ..Default::default()
             },
         )
         .await
 }
 
-/// Sends the query through the tunnel, starting with the server that
-/// answered last (see [`hedged`]).
-async fn relay(shared: &Shared, message: &[u8], tcp: bool) -> Option<Vec<u8>> {
+/// Where one upstream query goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Upstream {
+    target: SocketAddr,
+    /// The interface the socket is bound to.
+    index: u32,
+    /// The session's routing mark, which takes the socket around the
+    /// tunnel's routes; only this computer's own DNS servers use it.
+    mark: Option<u32>,
+}
+
+/// Sends the query to `via`'s DNS servers, starting with the one that
+/// answered last (see [`hedged`]). Direct queries use the tunnel when this
+/// computer has no DNS server of its own. Returns the exit actually used.
+async fn relay(
+    shared: &Shared,
+    via: DomainExit,
+    message: &[u8],
+    tcp: bool,
+) -> Option<(DomainExit, Vec<u8>)> {
     let context = &shared.context;
-    let start = shared.preferred.load(Ordering::Relaxed);
-    let (server, reply) = hedged(context.upstream.len(), start, |position| {
-        let target = SocketAddr::new(context.upstream[position], PORT);
+    let direct = match via {
+        DomainExit::Direct => context.state.direct_servers(),
+        DomainExit::Tunnel => Vec::new(),
+    };
+    let (used, upstreams, preferred) = if direct.is_empty() {
+        let upstreams: Vec<_> = context
+            .upstream
+            .iter()
+            .map(|address| Upstream {
+                target: SocketAddr::new(*address, PORT),
+                index: context.index,
+                mark: None,
+            })
+            .collect();
+        (DomainExit::Tunnel, upstreams, &shared.preferred)
+    } else {
+        let upstreams: Vec<_> = direct
+            .iter()
+            .map(|server| Upstream {
+                target: direct_target(server.address, server.index),
+                index: server.index,
+                mark: Some(context.table),
+            })
+            .collect();
+        (DomainExit::Direct, upstreams, &shared.direct_preferred)
+    };
+    if upstreams.is_empty() {
+        return None;
+    }
+    let start = preferred.load(Ordering::Relaxed) % upstreams.len();
+    let state = &context.state;
+    let (server, reply) = hedged(upstreams.len(), start, |position| {
+        let upstream = upstreams[position];
         async move {
-            if tcp {
-                relay_tcp(context, target, message).await
+            let result = if tcp {
+                relay_tcp(upstream, message).await
             } else {
-                relay_udp(context, target, message).await
-            }
+                relay_udp(upstream, message).await
+            };
+            state.count(used, upstream.target.ip(), result.is_ok());
+            result
         }
     })
     .await?;
-    shared.preferred.store(server, Ordering::Relaxed);
-    Some(reply)
+    preferred.store(server, Ordering::Relaxed);
+    Some((used, reply))
+}
+
+/// A link-local server is only meaningful on its own link.
+fn direct_target(address: IpAddr, index: u32) -> SocketAddr {
+    match address {
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => {
+            SocketAddr::V6(SocketAddrV6::new(v6, PORT, 0, index))
+        }
+        _ => SocketAddr::new(address, PORT),
+    }
 }
 
 /// Asks `count` servers in turn from `start`, returning the first reply and
@@ -733,9 +841,13 @@ where
     }
 }
 
-async fn relay_udp(context: &Context, target: SocketAddr, message: &[u8]) -> io::Result<Vec<u8>> {
+async fn relay_udp(upstream: Upstream, message: &[u8]) -> io::Result<Vec<u8>> {
+    let target = upstream.target;
     let socket = UdpSocket::bind(SocketAddr::new(unspecified(target.ip()), 0)).await?;
-    bind_to_index(socket.as_raw_fd(), context.index)?;
+    bind_to_index(socket.as_raw_fd(), upstream.index)?;
+    if let Some(mark) = upstream.mark {
+        set_mark(socket.as_raw_fd(), mark)?;
+    }
     socket.connect(target).await?;
     socket.send(message).await?;
     let mut buffer = vec![0u8; MAX_UDP];
@@ -744,13 +856,17 @@ async fn relay_udp(context: &Context, target: SocketAddr, message: &[u8]) -> io:
     Ok(buffer)
 }
 
-async fn relay_tcp(context: &Context, target: SocketAddr, message: &[u8]) -> io::Result<Vec<u8>> {
+async fn relay_tcp(upstream: Upstream, message: &[u8]) -> io::Result<Vec<u8>> {
+    let target = upstream.target;
     let socket = if target.is_ipv4() {
         TcpSocket::new_v4()?
     } else {
         TcpSocket::new_v6()?
     };
-    bind_to_index(socket.as_raw_fd(), context.index)?;
+    bind_to_index(socket.as_raw_fd(), upstream.index)?;
+    if let Some(mark) = upstream.mark {
+        set_mark(socket.as_raw_fd(), mark)?;
+    }
     let mut stream = socket.connect(target).await?;
     let length = u16::try_from(message.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     stream.write_all(&length.to_be_bytes()).await?;
@@ -784,6 +900,27 @@ pub(super) fn bind_to_index(fd: i32, index: u32) -> io::Result<()> {
             libc::SO_BINDTOIFINDEX,
             (&value as *const libc::c_int).cast(),
             size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The routing mark that takes a socket around the session's tunnel routes
+/// (the owned rule skips marked packets) and that the guard's split-DNS
+/// exception requires.
+fn set_mark(fd: i32, mark: u32) -> io::Result<()> {
+    // SAFETY: a valid descriptor and a live u32 of the given size.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&mark as *const u32).cast(),
+            size_of::<u32>() as libc::socklen_t,
         )
     };
     if result == 0 {
@@ -927,6 +1064,7 @@ pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::domains::{DirectServer, LookupPolicy};
     use super::*;
     use mastervpn_core::domain::{Carriable, DomainRules};
     use mastervpn_core::policy::RoutePlan;
@@ -1511,5 +1649,178 @@ mod tests {
             "{elapsed:?}"
         );
         assert_eq!(hedged(0, 0, ask).await, None);
+    }
+
+    fn split_state(destinations: &[&str], split: bool) -> Arc<DomainState> {
+        let rules =
+            DomainRules::compile(&["example.com".into()], &["video.test".into()], &[]).unwrap();
+        let routes = RoutePlan::from_destinations(
+            &destinations
+                .iter()
+                .map(|prefix| prefix.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let state = DomainState::with_lookup(
+            rules,
+            routes,
+            None,
+            LookupPolicy {
+                split,
+                block_app_dns: false,
+            },
+        );
+        state.set_vpn_names(vec!["corp.example".into()]);
+        state
+    }
+
+    #[tokio::test]
+    async fn each_lookup_goes_to_its_exits_dns_servers() {
+        // Without split DNS every lookup uses the tunnel.
+        let off = split_state(&["10.8.0.0/24"], false);
+        for name in ["video.test", "other.org", "1.1.168.192.in-addr.arpa"] {
+            assert_eq!(off.lookup_exit(Some(name)).await, DomainExit::Tunnel);
+        }
+        assert!(!off.set_network_names(vec!["lan".into()]));
+
+        // Everything else direct.
+        let split = split_state(&["10.8.0.0/24"], true);
+        for (name, exit) in [
+            ("www.example.com", DomainExit::Tunnel),
+            ("api.video.test", DomainExit::Direct),
+            ("other.org", DomainExit::Direct),
+            ("intranet.corp.example", DomainExit::Tunnel),
+            ("5.0.8.10.in-addr.arpa", DomainExit::Tunnel),
+            ("8.10.in-addr.arpa", DomainExit::Tunnel),
+            ("1.1.168.192.in-addr.arpa", DomainExit::Direct),
+        ] {
+            assert_eq!(split.lookup_exit(Some(name)).await, exit, "{name}");
+        }
+        assert_eq!(split.lookup_exit(None).await, DomainExit::Direct);
+        // A placed tunnel address makes its reverse name use the tunnel too.
+        assert!(split.remember(DomainExit::Tunnel, &["cdn.other.org".into()]));
+        assert_eq!(
+            split.lookup_exit(Some("cdn.other.org")).await,
+            DomainExit::Tunnel
+        );
+
+        // Everything else tunneled: this computer's search domains go direct,
+        // and the VPN's win a tie with them.
+        let full = split_state(&["0.0.0.0/0", "::/0"], true);
+        assert!(full.set_network_names(vec!["lan".into(), "corp.example".into()]));
+        assert!(!full.set_network_names(vec!["lan".into(), "corp.example".into()]));
+        for (name, exit) in [
+            ("other.org", DomainExit::Tunnel),
+            ("printer.lan", DomainExit::Direct),
+            ("intranet.corp.example", DomainExit::Tunnel),
+            ("api.video.test", DomainExit::Direct),
+        ] {
+            assert_eq!(full.lookup_exit(Some(name)).await, exit, "{name}");
+        }
+        // Automatic network names choose a path only; they place nothing.
+        assert_eq!(full.exit_for("printer.lan"), None);
+        assert_eq!(
+            full.exit_for("intranet.corp.example"),
+            Some(DomainExit::Tunnel)
+        );
+    }
+
+    #[test]
+    fn link_local_servers_keep_their_link() {
+        assert_eq!(
+            direct_target("fe80::1".parse().unwrap(), 3),
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 3))
+        );
+        assert_eq!(
+            direct_target("192.168.1.1".parse().unwrap(), 3),
+            "192.168.1.1:53".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn status_counts_each_servers_answers_and_failures() {
+        let state = split_state(&["10.8.0.0/24"], true);
+        state.set_tunnel_servers(&["10.8.0.1".parse().unwrap()]);
+        state.set_direct_servers(vec![DirectServer {
+            address: "192.168.1.1".parse().unwrap(),
+            index: 2,
+            interface: "eth0".into(),
+        }]);
+        let direct: IpAddr = "192.168.1.1".parse().unwrap();
+        state.count(DomainExit::Direct, direct, true);
+        state.count(DomainExit::Direct, direct, true);
+        state.count(DomainExit::Direct, direct, false);
+        state.count(DomainExit::Tunnel, "10.8.0.1".parse().unwrap(), true);
+        let summary = state.dns_summary();
+        assert!(summary.split);
+        assert_eq!(summary.tunnel[0].answered, 1);
+        assert_eq!(
+            (
+                summary.direct[0].interface.as_deref(),
+                summary.direct[0].answered,
+                summary.direct[0].failed
+            ),
+            (Some("eth0"), 2, 1)
+        );
+        assert_eq!(summary.vpn_names, ["corp.example"]);
+    }
+
+    fn wire_name(text: &str) -> Vec<u8> {
+        let mut output = Vec::new();
+        for label in text.split('.') {
+            output.push(label.len() as u8);
+            output.extend_from_slice(label.as_bytes());
+        }
+        output.push(0);
+        output
+    }
+
+    /// A query for `name`'s A record and a reply carrying `records`
+    /// (owner, type, rdata).
+    fn exchange(name: &str, records: &[(&str, u16, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend(wire_name(name));
+        query.extend_from_slice(&[0, 1, 0, 1]);
+        let mut reply = query.clone();
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+        reply[7] = records.len() as u8;
+        for (owner, kind, rdata) in records {
+            reply.extend(wire_name(owner));
+            reply.extend_from_slice(&kind.to_be_bytes());
+            reply.extend_from_slice(&[0, 1, 0, 0, 1, 44]);
+            reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            reply.extend_from_slice(rdata);
+        }
+        (query, reply)
+    }
+
+    #[test]
+    fn a_direct_answer_leading_into_the_tunnel_is_asked_again_through_it() {
+        let state = state(
+            &["example.com"],
+            &[],
+            &["10.20.0.0/16"],
+            &["10.20.0.0/16"],
+            false,
+        );
+        let a = |address: [u8; 4]| address.to_vec();
+        let crosses = |records: &[(&str, u16, Vec<u8>)]| {
+            let (query, reply) = exchange("www.other.org", records);
+            leads_into_tunnel(&state, &parse_query(&query).unwrap(), &reply)
+        };
+        // A CNAME chain into a tunnel-ruled name.
+        assert!(crosses(&[
+            ("www.other.org", 5, wire_name("edge.example.com")),
+            ("edge.example.com", 1, a([198, 51, 100, 7])),
+        ]));
+        // An address in a network wired to the tunnel by hand.
+        assert!(crosses(&[("www.other.org", 1, a([10, 20, 0, 5]))]));
+        // Anything else stays with the direct answer.
+        assert!(!crosses(&[("www.other.org", 1, a([198, 51, 100, 9]))]));
+        assert!(!crosses(&[
+            ("www.other.org", 5, wire_name("edge.cdn.test")),
+            ("edge.cdn.test", 1, a([198, 51, 100, 9])),
+        ]));
     }
 }

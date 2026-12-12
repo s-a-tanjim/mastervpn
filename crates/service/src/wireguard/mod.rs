@@ -223,6 +223,8 @@ trait Backend {
     }
     /// OpenVPN: the negotiated tunnel addresses decide what can be carried.
     fn tunnel_addresses(&mut self, _addresses: &[ipnet::IpNet]) {}
+    /// Domains an OpenVPN server names as its own, once negotiated.
+    fn vpn_names(&mut self, _names: &[String]) {}
 }
 
 #[must_use = "Explicitly stop the device and verify cleanup before dropping it."]
@@ -356,7 +358,9 @@ impl<B: Backend> Device<B> {
                     .map_err(|_| EngineError::InvalidConfiguration)?;
                 let guard = GuardPolicy::compile(plan, endpoints)?.with_dns(dns)?;
                 match &self.domains {
-                    Some(state) => guard.with_domains(state.rules().clone(), listen),
+                    Some(state) => guard
+                        .with_domains(state.rules().clone(), listen)?
+                        .with_split_dns(state.lookup().split),
                     None => Ok(guard),
                 }
             })

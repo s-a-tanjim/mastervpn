@@ -76,6 +76,7 @@ fn request(command: Command) -> Request {
 
 fn connect() -> Request {
     request(Command::Connect {
+        dns: None,
         domains: None,
         profile_id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17".into(),
         profile_revision: 1,
@@ -101,6 +102,7 @@ async fn wireguard_destinations_are_validated_before_executor_session_creation()
         let (controller, worker) = start(ConnectionManager::default());
         let mut input = connect();
         if let Command::Connect {
+            dns: None,
             source,
             destinations: selected,
             ..
@@ -233,7 +235,9 @@ async fn rejects_invalid_and_unsupported_profiles_before_creating_sessions() {
         let (controller, worker) = start(ConnectionManager::default());
         let mut request = connect();
         if let Command::Connect {
-            source: original, ..
+            dns: None,
+            source: original,
+            ..
         } = &mut request.command
         {
             **original = source;
@@ -301,6 +305,7 @@ fn connect_openvpn() -> Request {
         profile_id: "5b0f3c1e-9a43-4f7e-8f5e-2d7f0c6a9e11".into(),
         profile_revision: 1,
         configuration: mastervpn_ipc::OpenVpnInput {
+            dns: None,
             domains: None,
             source: include_str!("../../../experiments/openvpn/fixture.ovpn")
                 .to_owned()

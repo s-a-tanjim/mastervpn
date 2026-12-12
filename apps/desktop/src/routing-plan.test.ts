@@ -257,31 +257,78 @@ describe("routing map compilation", () => {
       fit: true,
     });
     expect(issue.fix?.label).toBe("Send all IPv6 direct");
-    const fixed = applyFix(plan, issue.fix!, record("p", "P", v4), "tunnel");
+    const fixed = applyFix(plan, issue.fix!);
     expect(compileRouting(planFor(fixed), v4)).toMatchObject({
       destinations: ["0.0.0.0/0"],
       valid: true,
     });
   });
 
-  it("keeps profile DNS inside the tunnel and can add it", () => {
+  it("leaves routing the profile's DNS to the controller", () => {
+    // The DNS server is outside the selection; the controller adds its route.
     const plan: RoutingPlan = {
       fallback: "direct",
       rules: [rule("office", "10.20.0.0/16", "tunnel")],
     };
-    const compiled = compileRouting(plan, summary);
-    expect(blocking(plan)).toEqual(["tunnel"]);
-    expect(compiled.issues[0].fit).toBe(true);
-    const fixed = applyFix(
-      plan,
-      compiled.issues[0].fix!,
-      record("p", "P"),
-      "tunnel",
-    );
-    expect(compileRouting(planFor(fixed), summary)).toMatchObject({
-      destinations: ["10.8.0.1/32", "10.20.0.0/16"],
+    expect(compileRouting(plan, summary)).toMatchObject({
+      destinations: ["10.20.0.0/16"],
+      issues: [],
       valid: true,
     });
+  });
+
+  it("checks a WireGuard profile's DNS servers the way the controller does", () => {
+    const plan: RoutingPlan = {
+      fallback: "direct",
+      rules: [rule("office", "10.20.0.0/16", "tunnel")],
+    };
+    const tunnelIssues = (changes: Partial<ProfileSummary>) =>
+      compileRouting(plan, { ...summary, ...changes }).issues.filter(
+        (issue) => issue.target === "tunnel",
+      );
+    expect(tunnelIssues({ dnsServers: [] })).toEqual([
+      {
+        target: "tunnel",
+        message: "This profile has no DNS server.",
+        blocking: true,
+        fit: true,
+        fix: { kind: "editProfile", label: "Edit profile" },
+      },
+    ]);
+    expect(
+      tunnelIssues({
+        routes: ["10.20.0.0/16", "::/0"],
+        dnsServers: ["10.8.0.1", "10.20.0.53"],
+      }).map((issue) => [issue.message, issue.blocking, issue.fit]),
+    ).toEqual([
+      [
+        "The profile's DNS server 10.8.0.1 is outside the networks its peers allow (AllowedIPs).",
+        true,
+        true,
+      ],
+    ]);
+    expect(
+      tunnelIssues({
+        addresses: ["10.8.0.2/32"],
+        dnsServers: ["fd00::1", "fd00::2", "10.8.0.1"],
+      }).map((issue) => issue.message),
+    ).toEqual([
+      "The profile's DNS servers fd00::1, fd00::2 are IPv6, and the profile has no IPv6 tunnel address.",
+    ]);
+    // Fixing the profile changes nothing on the map.
+    const map: RoutingMap = { fallback: DIRECT, rules: [] };
+    expect(applyFix(map, { kind: "editProfile", label: "Edit profile" })).toBe(
+      map,
+    );
+    // OpenVPN servers are assigned at connect time and checked by the controller.
+    expect(
+      compileRouting(plan, {
+        ...summary,
+        protocol: "OpenVPN",
+        routes: [],
+        dnsServers: [],
+      }).valid,
+    ).toBe(true);
   });
 
   it("needs at least one tunnel destination and at most 256 routes", () => {
@@ -435,13 +482,19 @@ describe("one map for every profile", () => {
         fit: true,
         message: expect.stringContaining("outside the networks"),
       }),
-      // Retargeted from the generic tunnel to Work's own exit.
+    ]);
+    // A problem with Tunnel is retargeted to Work's own exit.
+    const bare = checkMap(map, [
+      record("work", "Work", { routes: ["10.0.0.0/8"], dnsServers: [] }),
+      japan,
+    ]);
+    expect(bare.issues).toContainEqual(
       expect.objectContaining({
         target: "work",
         profile: "work",
-        message: expect.stringContaining("DNS server 10.8.0.1"),
+        message: "This profile has no DNS server.",
       }),
-    ]);
+    );
   });
 
   it("lets Tunnel misfit some profiles as long as one fits", () => {
@@ -449,7 +502,10 @@ describe("one map for every profile", () => {
       fallback: DIRECT,
       rules: [wiredTo("lab", "10.20.0.0/16, 10.8.0.1", TUNNEL)],
     };
-    const far = record("far", "Far", { routes: ["192.168.0.0/16"] });
+    const far = record("far", "Far", {
+      routes: ["192.168.0.0/16"],
+      dnsServers: ["192.168.0.1"],
+    });
     const fine = checkMap(map, [japan, far]);
     expect(fine.valid).toBe(true);
     expect(fine.issues).toEqual([
@@ -546,21 +602,10 @@ describe("one map for every profile", () => {
     ).toBe(true);
   });
 
-  it("fixes for the profile that needs it", () => {
-    const fix = { kind: "tunnelDns" as const, label: "Add DNS" };
+  it("fixes a family by sending it direct", () => {
     const map: RoutingMap = { fallback: DIRECT, rules: [] };
-    expect(applyFix(map, fix, work, "profile").rules[0]).toMatchObject({
-      networks: "10.8.0.1/32",
-      exit: "work",
-    });
-    expect(applyFix(map, fix, work, "tunnel").rules[0].exit).toBe(TUNNEL);
     expect(
-      applyFix(
-        map,
-        { kind: "directFamily", family: 6, label: "" },
-        work,
-        "profile",
-      ).rules[0],
+      applyFix(map, { kind: "directFamily", family: 6, label: "" }).rules[0],
     ).toMatchObject({ networks: "::/0", exit: DIRECT });
   });
 
@@ -935,28 +980,65 @@ describe("domain rules", () => {
     ).toBe("This map lists 257 domain patterns. Keep it to 256 or fewer.");
   });
 
-  it("needs a tunnel network for lookups when only names use the tunnel", () => {
+  it("lets only names use the tunnel, for both protocols", () => {
     const plan: RoutingPlan = {
       fallback: "direct",
       rules: [rule("sites", "example.com", "tunnel")],
     };
-    const compiled = compileRouting(plan, summary);
-    expect(blocking(plan)).toEqual(["tunnel"]);
-    expect(compiled.issues[0].message).toContain(
-      "Names are looked up through the tunnel",
-    );
-    expect(compiled.issues[0].fit).toBe(true);
-    const fixed = applyFix(
-      plan,
-      compiled.issues[0].fix!,
-      record("p", "P"),
-      "tunnel",
-    );
-    expect(compileRouting(planFor(fixed), summary)).toMatchObject({
-      destinations: ["10.8.0.1/32"],
-      domains: { tunnel: ["example.com"], fixed: ["10.8.0.1/32"] },
-      valid: true,
+    const openvpn = {
+      ...summary,
+      protocol: "OpenVPN" as const,
+      routes: [],
+      dnsServers: [],
+    };
+    for (const profile of [summary, openvpn]) {
+      const compiled = compileRouting(plan, profile);
+      expect(compiled, profile.protocol).toMatchObject({
+        destinations: [],
+        domains: { tunnel: ["example.com"], direct: [], fixed: [] },
+        full: false,
+        ipv6Blocked: false,
+        issues: [],
+        valid: true,
+      });
+      expect(routingSentence(compiled)).toBe(
+        "1 domain uses the tunnel; everything else goes direct",
+      );
+    }
+    expect(
+      connectRouting(
+        { fallback: DIRECT, rules: [rule("sites", "example.com", "tunnel")] },
+        record("p", "P"),
+      ),
+    ).toEqual({
+      destinations: [],
+      domains: { tunnel: ["example.com"], direct: [], fixed: [] },
     });
+    // Names sent direct alone still leave the tunnel with nothing.
+    const direct = compileRouting(
+      { fallback: "direct", rules: [rule("sites", "example.com", "direct")] },
+      summary,
+    );
+    expect(direct.issues.map((issue) => issue.message)).toContain(
+      "Nothing is wired to the tunnel. Connect at least one destination to it.",
+    );
+    expect(routingSentence(direct)).toBe("Nothing uses the tunnel");
+    expect(
+      routingSentence(
+        compileRouting(
+          {
+            fallback: "direct",
+            rules: [
+              rule("office", "10.20.0.0/16", "tunnel"),
+              rule("sites", "example.com, *.example.org", "tunnel"),
+            ],
+          },
+          summary,
+        ),
+      ),
+    ).toBe(
+      "1 network and 2 domains use the tunnel; everything else goes direct",
+    );
   });
 
   it("presents exclude mode as the tunnel minus its exceptions", () => {

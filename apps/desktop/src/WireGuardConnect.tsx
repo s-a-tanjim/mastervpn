@@ -26,6 +26,7 @@ import {
   storeAllowLan,
 } from "./lan-access";
 import type {
+  DnsChoice,
   WireGuardConnectInput,
   WireGuardConnectionOptions,
 } from "./bindings/models";
@@ -33,6 +34,7 @@ import type {
 export function WireGuardConnect({
   options,
   routing = null,
+  dns,
   unavailable,
   onClose,
   onConnect,
@@ -40,6 +42,8 @@ export function WireGuardConnect({
   options: WireGuardConnectionOptions;
   /** What the saved routing map offers this profile, when it is on the map. */
   routing?: ConnectRouting | null;
+  /** The DNS choices from Routing and Settings, sent with every connection. */
+  dns: DnsChoice;
   unavailable: string;
   onClose: () => void;
   onConnect: (input: WireGuardConnectInput) => Promise<string | null>;
@@ -101,6 +105,7 @@ export function WireGuardConnect({
                   ? settingsList(destinations)
                   : null,
             domains: mode === "map" ? (routing?.domains ?? null) : null,
+            dns: { ...dns, servers: [] },
           })
             .then((message) => {
               if (!mounted.current) return;
@@ -183,9 +188,6 @@ export function WireGuardConnect({
         <HelpText>
           Profile DNS:{" "}
           {options.profile.summary.dnsServers.join(", ") || "None configured"}.
-          Every DNS server must be inside the selected routes. System DNS goes
-          through the VPN globally; this is not split DNS. Off-tunnel DNS stays
-          blocked, but HTTPS-based DNS in bypassed traffic is not inspected.
         </HelpText>
         <CheckboxCard
           checked={allowLan}

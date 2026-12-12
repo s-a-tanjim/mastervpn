@@ -1,9 +1,9 @@
-use super::super::domains::DomainState;
+use super::super::domains::{DomainState, LookupPolicy};
 use super::{EngineError, RoutePlan, TransportTarget};
 use mastervpn_core::connection::RetryPolicy;
 use mastervpn_core::domain::DomainRules;
 use mastervpn_core::{openvpn::profile::OpenVpnProfile, policy::MAX_DESTINATIONS};
-use mastervpn_ipc::OpenVpnInput;
+use mastervpn_ipc::{DomainSelection, OpenVpnInput};
 use std::{
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
@@ -19,6 +19,8 @@ pub struct Configuration {
     target: OnceLock<TransportTarget>,
     pub(super) routes: RoutePlan,
     pub(super) domains: Option<Arc<DomainState>>,
+    /// DNS servers that replace the ones the server assigns; empty keeps them.
+    pub(super) dns_servers: Vec<std::net::IpAddr>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     response: Mutex<Option<Zeroizing<String>>>,
@@ -36,7 +38,8 @@ impl Configuration {
         local: &[ipnet::IpNet],
     ) -> Result<Self, EngineError> {
         let valid_credential = |value: &str| value.len() <= 4096 && !value.contains('\0');
-        if input.destinations.is_empty()
+        let names_only = input.destinations.is_empty();
+        if (names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()))
             || input.destinations.len() > MAX_DESTINATIONS
             || !valid_credential(&input.username)
             || !valid_credential(&input.password)
@@ -74,24 +77,52 @@ impl Configuration {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| EngineError::InvalidConfiguration)?;
         let local = if input.allow_lan { local } else { &[] };
-        let routes = RoutePlan::from_destinations(&destinations)
-            .and_then(|routes| routes.excluding(local))
-            .map_err(|_| EngineError::InvalidConfiguration)?;
-        // What the tunnel can carry is known once the server assigns addresses.
-        let domains = input
-            .domains
-            .map(|selection| {
+        let routes = if names_only {
+            Ok(RoutePlan::names_only())
+        } else {
+            RoutePlan::from_destinations(&destinations)
+        }
+        .and_then(|routes| routes.excluding(local))
+        .map_err(|_| EngineError::InvalidConfiguration)?;
+        let choice = input.dns.unwrap_or_default();
+        // Replacement servers, used instead of the ones the server assigns.
+        let mut dns_servers = Vec::new();
+        for value in &choice.servers {
+            let address: std::net::IpAddr = value
+                .trim()
+                .parse()
+                .map_err(|_| EngineError::InvalidConfiguration)?;
+            if !dns_servers.contains(&address) {
+                dns_servers.push(address);
+            }
+        }
+        if dns_servers.len() > 16 {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        let lookup = LookupPolicy {
+            split: choice.split,
+            block_app_dns: choice.block_app_dns,
+        };
+        // What the tunnel can carry is known once the server assigns
+        // addresses. Split DNS runs the forwarder even without domain rules.
+        let rules = match input.domains {
+            Some(selection) => Some(
                 DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
-                    .map(|rules| DomainState::new(rules.with_fixed(local), routes.clone(), None))
-                    .map_err(|_| EngineError::InvalidConfiguration)
-            })
-            .transpose()?;
+                    .map_err(|_| EngineError::InvalidConfiguration)?
+                    .with_fixed(local),
+            ),
+            None if lookup.split || lookup.block_app_dns => Some(DomainRules::none(local)),
+            None => None,
+        };
+        let domains =
+            rules.map(|rules| DomainState::with_lookup(rules, routes.clone(), None, lookup));
         Ok(Self {
             profile,
             remote: input.remote,
             target,
             routes,
             domains,
+            dns_servers,
             username: input.username,
             password: input.password,
             response: Mutex::new((!input.response.is_empty()).then_some(input.response)),
@@ -105,10 +136,12 @@ impl Configuration {
     ) -> Result<super::GuardPolicy, EngineError> {
         let policy = super::GuardPolicy::openvpn(&self.routes, target)?;
         match &self.domains {
-            Some(state) => policy.with_domains(
-                state.rules().clone(),
-                super::super::domains::forwarder_address(),
-            ),
+            Some(state) => policy
+                .with_domains(
+                    state.rules().clone(),
+                    super::super::domains::forwarder_address(),
+                )?
+                .with_split_dns(state.lookup().split),
             None => Ok(policy),
         }
     }
@@ -205,6 +238,7 @@ mod tests {
     use super::*;
     fn input() -> OpenVpnInput {
         OpenVpnInput {
+            dns: None,
             domains: None,
             source: format!(
                 "{}remote vpn.example.com 443 tcp6-client\n",
@@ -338,6 +372,54 @@ mod tests {
             );
             assert!(config.target().is_err());
             assert_eq!(&*config.take_response().unwrap(), "synthetic-code");
+        }
+    }
+
+    #[test]
+    fn the_dns_choice_shapes_lookups_and_replacement_servers() {
+        let target = |config: &Configuration| answer(config);
+        // Every lookup through the tunnel needs no forwarder.
+        let plain = Configuration::parse(input()).unwrap();
+        assert!(plain.domains.is_none() && plain.dns_servers.is_empty());
+        let split = || {
+            let mut split = input();
+            split.dns = Some(mastervpn_core::model::DnsChoice {
+                split: true,
+                block_app_dns: true,
+                servers: vec![
+                    " 192.0.2.53".into(),
+                    "2001:db8::53".into(),
+                    "192.0.2.53".into(),
+                ],
+            });
+            split
+        };
+        let config = Configuration::parse(split()).unwrap();
+        let state = config.domains.as_ref().unwrap();
+        assert!(state.rules().is_empty() && state.lookup().split && state.lookup().block_app_dns);
+        assert_eq!(
+            config.dns_servers,
+            [
+                "192.0.2.53".parse::<std::net::IpAddr>().unwrap(),
+                "2001:db8::53".parse().unwrap()
+            ]
+        );
+        let guard = config.guard_policy(&target(&config)).unwrap();
+        assert!(guard.domains().unwrap().split());
+        // Status names the replacement servers before the tunnel is up.
+        let routing = crate::wireguard::domains::DomainState::session_routing(
+            &config.routes,
+            None,
+            &config.dns_servers,
+        );
+        assert_eq!(routing.dns.unwrap().tunnel.len(), 2);
+        for servers in [
+            vec!["dns.example".to_owned()],
+            (1..=17).map(|n| format!("192.0.2.{n}")).collect(),
+        ] {
+            let mut bad = split();
+            bad.dns.as_mut().unwrap().servers = servers;
+            assert!(Configuration::parse(bad).is_err());
         }
     }
 }

@@ -75,6 +75,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     id: Uuid::new_v4(),
                     target,
                     routes: config.routes.clone(),
+                    dns_servers: config.dns_servers.clone(),
                     policy,
                     cancellation: cancel,
                     tunnel: None,
@@ -98,9 +99,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        let mut summary = config.routes.summary();
-        summary.domains = config.domains.as_ref().map(|state| state.activity());
-        Some(summary)
+        Some(crate::wireguard::domains::DomainState::session_routing(
+            &config.routes,
+            config.domains.as_deref(),
+            &config.dns_servers,
+        ))
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()

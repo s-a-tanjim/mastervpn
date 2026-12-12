@@ -41,6 +41,9 @@ pub enum FailureCode {
     UnsupportedConfiguration,
     EngineFailed,
     PolicyVerificationFailed,
+    /// The server assigned no DNS server the tunnel can reach; the profile
+    /// needs DNS servers of its own.
+    DnsMissing,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,
@@ -129,6 +132,41 @@ pub struct SessionRouting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub domains: Option<DomainActivity>,
+    /// The session's DNS servers, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub dns: Option<SessionDns>,
+}
+
+/// Where the session sends name lookups.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionDns {
+    /// The tunnel's DNS servers: the profile's, or those the server assigned.
+    pub tunnel: Vec<ResolverActivity>,
+    /// This computer's own DNS servers, for names whose traffic goes direct.
+    /// Empty when `split` is off or none were found.
+    pub direct: Vec<ResolverActivity>,
+    /// Names whose traffic goes direct use `direct` (or the tunnel when it
+    /// is empty).
+    pub split: bool,
+    /// Domains the VPN assigned; their names use the tunnel.
+    pub vpn_names: Vec<String>,
+    /// This computer's own search domains; their names go direct.
+    pub network_names: Vec<String>,
+}
+
+/// One DNS server and what the session's forwarder asked it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolverActivity {
+    pub address: String,
+    /// The network interface a direct server is reached through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub interface: Option<String>,
+    pub answered: u32,
+    pub failed: u32,
 }
 
 /// What the controller's domain-rule forwarder has done this session.

@@ -108,6 +108,8 @@ struct Protected<S: TransportEngine, B: TunBackend> {
     id: Uuid,
     target: TransportTarget,
     routes: RoutePlan,
+    /// DNS servers that replace the server's; empty keeps them.
+    dns_servers: Vec<std::net::IpAddr>,
     policy: GuardPolicy,
     cancellation: watch::Receiver<bool>,
     tunnel: Option<Tunnel>,
@@ -426,6 +428,7 @@ impl<S: TransportEngine> GuardedTransport<S> {
             id: Uuid::new_v4(),
             target,
             routes,
+            dns_servers: Vec::new(),
             policy,
             cancellation,
             tunnel: None,
@@ -565,12 +568,25 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         if matches!(offer.state, 0 | 1) {
             return Ok(false);
         }
-        let plan = TunPlan::compile(
+        let plan = TunPlan::compile_with_dns(
             &offer,
             self.routes.destinations(),
             self.target.address().ip(),
+            &self.dns_servers,
         )
-        .map_err(refused)?;
+        .map_err(|error| match error {
+            // Without a DNS server the tunnel carries, no name could be
+            // looked up; the profile needs servers of its own.
+            mastervpn_core::openvpn::TunPolicyError::Policy(
+                mastervpn_core::policy::PolicyError::DnsRequired,
+            ) => {
+                eprintln!("The server assigned no DNS server the tunnel carries.");
+                EngineError::OpenVpnFailure(
+                    mastervpn_core::connection::model::FailureCode::DnsMissing,
+                )
+            }
+            error => refused(error),
+        })?;
         let routes = self
             .routes
             .clone()
@@ -619,6 +635,8 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             }
         }
         self.backend.tunnel_addresses(&addresses);
+        let names = self.tunnel.as_ref().unwrap().plan.domains().to_vec();
+        self.backend.vpn_names(&names);
         self.owned_tun(index).await?;
         if self.policy.domains().is_some() {
             self.backend

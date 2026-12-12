@@ -52,6 +52,13 @@ import {
   withoutProfile,
   type RoutingMap,
 } from "./routing-plan";
+import {
+  dnsChoice,
+  loadDns,
+  storeDns,
+  withServers,
+  type DnsSettings,
+} from "./dns-settings";
 
 function initialTheme(): Theme {
   try {
@@ -112,6 +119,7 @@ export function App() {
   const [routingMap, setRoutingMap] = useState(loadMap);
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const [appliedRouting, setAppliedRouting] = useState(loadApplied);
+  const [dnsSettings, setDnsSettings] = useState(loadDns);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
   // Connections manages a profile without changing what Connect starts.
   const managed = profiles.find((p) => p.id === managedId) ?? selected;
@@ -302,6 +310,15 @@ export function App() {
       );
   }
 
+  /** DNS choices apply from the next connection, without saving the map. */
+  function changeDns(next: DnsSettings) {
+    setDnsSettings(next);
+    if (!storeDns(next))
+      setError(
+        "DNS settings could not be stored on this device. They apply until you quit MasterVPN.",
+      );
+  }
+
   /** Remembers what a new session was started with, for the Routing page. */
   function noteRouting(session: string, input: ConnectRouting) {
     const applied = {
@@ -337,12 +354,12 @@ export function App() {
     await refreshStorage();
   }
 
-  async function openSettings() {
-    if (!managed || busy) return;
+  async function openSettings(profile = managed) {
+    if (!profile || busy) return;
     setBusy(true);
     setError("");
     try {
-      setSettings(await backend.settings(managed.id));
+      setSettings(await backend.settings(profile.id));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -379,6 +396,8 @@ export function App() {
         setRoutingDraft((draft) => draft && withoutProfile(draft, id));
         if (routingMap && withoutProfile(routingMap, id) !== routingMap)
           storeRouting(withoutProfile(routingMap, id));
+        if (dnsSettings.servers[id])
+          changeDns(withServers(dnsSettings, id, []));
         setMessage("Local profile and stored credentials removed.");
       } else {
         await backend.rename(managed.id, name.trim());
@@ -618,6 +637,21 @@ export function App() {
                 onImport={() => setImporting(true)}
                 onDraft={setRoutingDraft}
                 onSave={saveRouting}
+                dns={dnsSettings}
+                onDns={changeDns}
+                session={
+                  status?.connection?.session
+                    ? {
+                        dns: status.connection.routing?.dns,
+                        reconnecting:
+                          status.connection.phase === "reconnecting",
+                      }
+                    : undefined
+                }
+                onEditProfile={(id) => {
+                  const profile = profiles.find((p) => p.id === id);
+                  if (profile) void openSettings(profile);
+                }}
               />
             )}
 
@@ -633,6 +667,10 @@ export function App() {
               <Settings
                 theme={theme}
                 setTheme={setTheme}
+                blockAppDns={dnsSettings.blockAppDns}
+                onBlockAppDns={(blockAppDns) =>
+                  changeDns({ ...dnsSettings, blockAppDns })
+                }
                 onQuit={() => {
                   void desktopQuit
                     .request()
@@ -683,6 +721,7 @@ export function App() {
         <WireGuardConnect
           options={wireguard}
           routing={connectRouting(routingMap, wireguard.profile)}
+          dns={dnsChoice(dnsSettings, wireguard.profile)}
           unavailable={
             connectionControl(status, true, false, "WireGuard").reason
           }
@@ -706,6 +745,7 @@ export function App() {
         <OpenVpnConnect
           options={openVpn}
           routing={connectRouting(routingMap, openVpn.profile)}
+          dns={dnsChoice(dnsSettings, openVpn.profile)}
           unavailable={connectionControl(status, true, false, "OpenVPN").reason}
           onClose={() => setOpenVpn(null)}
           onConnect={async (input) => {

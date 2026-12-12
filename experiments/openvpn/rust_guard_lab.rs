@@ -72,6 +72,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     drop(source);
     if session {
         let config = openvpn::Configuration::parse(mastervpn_ipc::OpenVpnInput {
+            dns: None,
             source: input.profile,
             remote: input.remote.try_into()?,
             allow_bootstrap_dns: false,

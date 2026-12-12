@@ -38,7 +38,7 @@ static mvp_ovpn *create(const uint8_t *profile, size_t length) {
     return client;
 }
 int main(int argc, char **argv) {
-    CHECK(argc == 2 && mvp_ovpn_abi_version() == 10);
+    CHECK(argc == 2 && mvp_ovpn_abi_version() == 11);
     uint8_t profile[262145];
     FILE *file = fopen(argv[1], "rb"); CHECK(file);
     size_t length = fread(profile, 1, sizeof(profile)-1, file);

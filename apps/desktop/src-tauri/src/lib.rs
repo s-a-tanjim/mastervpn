@@ -540,6 +540,7 @@ mod tests {
         };
         let reported = ConnectionSnapshot {
             routing: Some(mastervpn_core::connection::model::SessionRouting {
+                dns: None,
                 mode: mastervpn_core::model::RoutingMode::Split,
                 destination_count: 2,
                 local_networks_excluded: false,

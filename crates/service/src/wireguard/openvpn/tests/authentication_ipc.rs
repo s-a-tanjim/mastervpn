@@ -79,6 +79,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
         let profile = profile_ref();
         let config = configuration();
         let input = OpenVpnInput {
+            dns: None,
             domains: None,
             source: config.profile().source().as_str().to_owned().into(),
             remote: 0,

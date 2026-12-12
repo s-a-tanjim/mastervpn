@@ -95,6 +95,7 @@ fn profile(source: &str) -> (SharedState, String) {
 }
 fn input() -> OpenVpnConnectInput {
     OpenVpnConnectInput {
+        dns: None,
         expected_revision: 1,
         remote: 0,
         allow_bootstrap_dns: false,

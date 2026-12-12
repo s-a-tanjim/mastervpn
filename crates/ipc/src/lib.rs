@@ -2,11 +2,12 @@ pub mod client;
 pub mod frame;
 
 use mastervpn_core::connection::model::ConnectionSnapshot;
+pub use mastervpn_core::model::DnsChoice;
 use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 17;
+pub const PROTOCOL_VERSION: u16 = 18;
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +51,8 @@ pub enum Command {
         /// Hostname rules, bound to this request's profile revision.
         #[serde(default)]
         domains: Option<DomainSelection>,
+        #[serde(default)]
+        dns: Option<DnsChoice>,
     },
     ConnectOpenVpn {
         profile_id: String,
@@ -83,6 +86,14 @@ pub struct DomainSelection {
     pub fixed: Vec<String>,
 }
 
+impl DomainSelection {
+    /// Whether names use the tunnel, which lets a selection of networks be
+    /// empty: the tunnel then carries its resolvers and those names' answers.
+    pub fn has_tunnel_names(selection: Option<&Self>) -> bool {
+        selection.is_some_and(|selection| !selection.tunnel.is_empty())
+    }
+}
+
 /// Secret input only; never derive Debug or echo this in a response or log.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -101,6 +112,8 @@ pub struct OpenVpnInput {
     /// Hostname rules, bound to this request's profile revision.
     #[serde(default)]
     pub domains: Option<DomainSelection>,
+    #[serde(default)]
+    pub dns: Option<DnsChoice>,
     #[serde(default)]
     pub username: Zeroizing<String>,
     #[serde(default)]

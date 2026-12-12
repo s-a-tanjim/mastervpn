@@ -116,7 +116,25 @@ int main(int argc, char **argv) {
     CHECK(!client.tun_builder_add_route("172.16.0.0", 16, -1, false));
     CHECK(client.read_offer().error == MVP_TUN_LIMIT && !client.read_offer().route_count);
 
-    for (const char *extra : {"dhcp-option DOMAIN private.invalid\n", "dhcp-option PROXY_HTTP proxy.invalid 8080\n"}) {
+    // Domains the server names as its own reach the reviewed offer, bounded
+    // and without repeats.
+    const auto domains_of = [&](const std::string &push) {
+        configure_test_tun(client, std::string(tun_fixture) + push);
+        std::thread engine([&] { CHECK(client.tun_builder_establish() == -1); });
+        const auto offer = review(&client);
+        CHECK(mvp_ovpn_tun_reject(&client, offer.generation) == MVP_OK);
+        engine.join();
+        return offer;
+    };
+    auto offer = domains_of("dhcp-option DOMAIN corp.example\ndhcp-option DOMAIN-SEARCH lab.example\ndhcp-option DOMAIN corp.example\n");
+    CHECK(offer.domain_count == 2 && offer.dns_count == 2);
+    CHECK(std::strcmp(offer.domains[0], "corp.example") == 0 && std::strcmp(offer.domains[1], "lab.example") == 0);
+    std::string many;
+    for (unsigned i = 0; i < MVP_TUN_MAX_DOMAINS + 2; ++i) many += "dhcp-option DOMAIN d" + std::to_string(i) + ".example\n";
+    offer = domains_of(many);
+    CHECK(offer.domain_count == MVP_TUN_MAX_DOMAINS && std::strcmp(offer.domains[63], "d63.example") == 0);
+    openvpn::DnsOptions dns;
+    for (const char *extra : {"dhcp-option PROXY_HTTP proxy.invalid 8080\n"}) {
         bool failed = false;
         try { configure_test_tun(client, std::string(tun_fixture) + extra); }
         catch (...) { failed = true; }
@@ -124,7 +142,7 @@ int main(int argc, char **argv) {
         CHECK(client.tun_builder_establish() == -1);
     }
     configure_test_tun(client);
-    openvpn::DnsOptions dns;
+    dns = {};
     dns.servers[1].transport = openvpn::DnsServer::Transport::TLS;
     CHECK(!client.tun_builder_set_dns_options(dns));
     CHECK(client.read_offer().error == MVP_TUN_UNSUPPORTED);

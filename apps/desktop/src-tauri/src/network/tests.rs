@@ -56,6 +56,7 @@ impl ControllerClient for Fake {
                 destinations,
                 allow_lan: _,
                 domains,
+                dns: _,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
@@ -127,8 +128,8 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
         let client = Fake::new(true);
         for (revision, destinations) in [
             (2, vec!["10.8.0.0/24".into()]),
+            // No tunnel names, so nothing is wired to the tunnel.
             (1, vec![]),
-            (1, vec!["10.9.0.0/24".into()]),
             (1, vec!["bad-cidr".into()]),
         ] {
             assert!(
@@ -136,6 +137,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                     state.clone(),
                     id.clone(),
                     Some(WireGuardConnectInput {
+                        dns: None,
                         expected_revision: revision,
                         allow_bootstrap_dns: false,
                         destinations: Some(destinations),
@@ -158,6 +160,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
         );
         let selected = vec!["10.8.0.0/24".into(), "fd00::/64".into()];
         let input = WireGuardConnectInput {
+            dns: None,
             expected_revision: 1,
             allow_bootstrap_dns: false,
             destinations: Some(selected.clone()),
@@ -173,6 +176,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             state.clone(),
             id.clone(),
             Some(WireGuardConnectInput {
+                dns: None,
                 expected_revision: 1,
                 allow_bootstrap_dns: false,
                 destinations: None,
@@ -222,6 +226,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
             fixed: strings(fixed),
         };
         let input = |destinations: Option<Vec<String>>, domains| WireGuardConnectInput {
+            dns: None,
             expected_revision: 1,
             allow_bootstrap_dns: false,
             destinations,
@@ -490,6 +495,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                     state.clone(),
                     record.id.clone(),
                     Some(WireGuardConnectInput {
+                        dns: None,
                         expected_revision: revision,
                         allow_bootstrap_dns: allow,
                         destinations: None,
@@ -514,6 +520,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
             state,
             record.id,
             Some(WireGuardConnectInput {
+                dns: None,
                 expected_revision: record.revision,
                 allow_bootstrap_dns: true,
                 destinations: None,

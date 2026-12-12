@@ -208,6 +208,7 @@ fn fixture(
             id: Uuid::new_v4(),
             target,
             routes,
+            dns_servers: Vec::new(),
             policy,
             cancellation,
             tunnel: None,
@@ -226,6 +227,7 @@ fn profile_ref() -> ProfileRef {
 
 fn configuration() -> Configuration {
     Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        dns: None,
         domains: None,
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .replace("proto udp", "proto tcp-client")
@@ -537,6 +539,28 @@ async fn a_resolver_outside_the_selection_is_routed_through_the_tunnel() {
 }
 
 #[tokio::test]
+async fn a_names_only_selection_routes_just_the_assigned_resolvers() {
+    let directory = Directory::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    host.routes = RoutePlan::names_only();
+    host.policy = GuardPolicy::openvpn(&host.routes, &host.target).unwrap();
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert_eq!(destinations, ["10.8.0.1/32".parse().unwrap()]);
+    assert!(blocked.is_empty());
+    host.verify().await.unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["guard"]["destinations"], serde_json::json!([]));
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
 async fn failed_negotiation_never_hands_off_and_retains_recoverable_guard() {
     for stage in [
         "policy",
@@ -820,6 +844,7 @@ fn ipv4_only_openvpn_guards_carry_the_ipv6_block() {
 #[test]
 fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
     let input = |allow_lan| mastervpn_ipc::OpenVpnInput {
+        dns: None,
         domains: None,
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .to_owned()

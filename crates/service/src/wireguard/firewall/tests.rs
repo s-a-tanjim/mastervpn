@@ -387,6 +387,8 @@ fn passes(
                                         })
                                     } else if name.starts_with("domain_direct") {
                                         sets.direct.contains(&packet.destination)
+                                    } else if name.starts_with("direct_dns") {
+                                        sets.resolvers.contains(&packet.destination)
                                     } else {
                                         sets.tunnel.contains(&packet.destination)
                                     }
@@ -682,6 +684,7 @@ fn domain_sets_protect_tunnel_answers_and_release_direct_ones_but_never_dns() {
             "2001:db8::5".parse().unwrap(),
         ],
         direct: vec!["10.20.0.7".parse().unwrap()],
+        ..Default::default()
     };
     // Everything else direct: a learned tunnel address is dropped off-tunnel.
     let split = domain_policy(&["10.8.0.0/24"]);
@@ -809,6 +812,7 @@ async fn domain_sets_keep_learned_addresses_through_reinstalls_and_recovery() {
             "198.51.100.7".parse().unwrap(),
             "198.51.100.8".parse().unwrap(),
         ],
+        ..Default::default()
     };
     firewall.add_elements(id, &policy, &learned).await.unwrap();
     // The live session must match exactly; recovery accepts what is there.
@@ -1092,6 +1096,7 @@ async fn expired_direct_addresses_leave_both_direct_sets_in_one_batch() {
             "198.51.100.7".parse().unwrap(),
             "2001:db8::7".parse().unwrap(),
         ],
+        ..Default::default()
     };
     let table = table_name(id);
     assert_eq!(
@@ -1210,4 +1215,118 @@ async fn a_changed_guard_is_replaced_by_block_and_removed_by_release() {
         firewall.release(id).await.unwrap();
         assert!(firewall.nft.objects.borrow().is_empty());
     }
+}
+
+#[test]
+fn split_dns_lets_only_the_forwarders_marked_sockets_reach_this_computers_resolvers() {
+    let id = Uuid::new_v4();
+    let mark = routing::table_id(id).get();
+    let sets = DomainElements {
+        resolvers: vec!["192.168.1.1".parse().unwrap(), "fe80::1".parse().unwrap()],
+        ..Default::default()
+    };
+    let plain = domain_policy(&["0.0.0.0/0", "::/0"]);
+    let split = plain.clone().with_split_dns(true).unwrap();
+    let query = |destination: &str, mark: u32, udp_port: u16, tcp_port: u16| Packet {
+        destination: destination.parse().unwrap(),
+        interface: 2,
+        mark,
+        udp_port,
+        tcp_port,
+    };
+    for chain in [CHAIN, LOCAL_CHAIN] {
+        for (udp, tcp) in [(53, 0), (0, 53)] {
+            for server in ["192.168.1.1", "fe80::1"] {
+                assert!(passes(
+                    &split,
+                    id,
+                    Some(42),
+                    &query(server, mark, udp, tcp),
+                    &sets,
+                    chain
+                ));
+                // Without the session's mark, or without split DNS, DNS stays blocked.
+                assert!(!passes(
+                    &split,
+                    id,
+                    Some(42),
+                    &query(server, 0, udp, tcp),
+                    &sets,
+                    chain
+                ));
+                assert!(!passes(
+                    &plain,
+                    id,
+                    Some(42),
+                    &query(server, mark, udp, tcp),
+                    &sets,
+                    chain
+                ));
+            }
+            // Another server, even marked, stays blocked.
+            assert!(!passes(
+                &split,
+                id,
+                Some(42),
+                &query("192.168.1.2", mark, udp, tcp),
+                &sets,
+                chain
+            ));
+        }
+        // Only port 53: DNS over TLS and other traffic to the server stay protected.
+        assert!(!passes(
+            &split,
+            id,
+            Some(42),
+            &query("192.168.1.1", mark, 853, 0),
+            &sets,
+            chain
+        ));
+    }
+    assert!(!allowed_with(
+        &split,
+        id,
+        Some(42),
+        query("192.168.1.1", mark, 0, 443),
+        &sets
+    ));
+
+    // The resolver sets exist only under split DNS.
+    let names = |policy: &GuardPolicy| -> Vec<String> {
+        policy
+            .objects(id, None)
+            .iter()
+            .filter_map(|object| object["set"]["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert!(names(&split).contains(&"direct_dns4".to_owned()));
+    assert!(
+        !names(&plain)
+            .iter()
+            .any(|name| name.starts_with("direct_dns"))
+    );
+    assert_eq!(
+        element_commands("add", id, &plain, &sets),
+        Err(EngineError::InvalidConfiguration)
+    );
+    let table = table_name(id);
+    assert_eq!(
+        element_commands("add", id, &split, &sets).unwrap(),
+        Some(json!({"nftables": [
+            {"add": {"element": {"family": "inet", "table": table,
+                "name": "direct_dns4", "elem": ["192.168.1.1"]}}},
+            {"add": {"element": {"family": "inet", "table": table,
+                "name": "direct_dns6", "elem": ["fe80::1"]}}},
+        ]}))
+    );
+    // Split DNS needs domain sets; journals without the field read as off.
+    assert_eq!(
+        policy().with_split_dns(true).unwrap_err(),
+        EngineError::InvalidConfiguration
+    );
+    let journal = serde_json::to_value(&plain).unwrap();
+    assert!(!journal.to_string().contains("split"));
+    let restored: GuardPolicy =
+        serde_json::from_value(serde_json::to_value(&split).unwrap()).unwrap();
+    assert_eq!(restored, split);
 }

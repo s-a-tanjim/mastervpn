@@ -184,7 +184,7 @@ fn server_routes_bound_but_never_expand_the_user_selection() {
     );
     offer.redirect_ipv4 = 0;
     offer.redirect_flags = 0;
-    // Wider than offered or empty selections are refused.
+    // Wider than offered selections are refused; an empty one routes nothing.
     assert_eq!(
         compile(&offer, &["10.0.0.0/7", "fd00::/8"]).err(),
         Some(TunPolicyError::Routes)
@@ -193,7 +193,7 @@ fn server_routes_bound_but_never_expand_the_user_selection() {
         compile(&offer, &["10.8.0.0/16", "fd00::/7"]).err(),
         Some(TunPolicyError::Routes)
     );
-    assert!(compile(&offer, &[]).is_err());
+    assert!(compile(&offer, &[]).unwrap().destinations().is_empty());
     offer.routes[0].prefix = 9;
     assert_eq!(split(&offer).err(), Some(TunPolicyError::Routes));
     offer.route_count = 3;
@@ -418,9 +418,18 @@ fn dns_outside_the_selection_is_left_to_route_local_fallback_is_refused_and_dupl
 
 #[test]
 fn user_policy_has_independent_size_limits() {
+    // A names-only map selects nothing; the caller routes the resolvers.
+    let names_only = compile(&fixture(), &[]).unwrap();
+    assert!(names_only.destinations().is_empty());
+    assert!(!names_only.dns().servers().is_empty());
+    let mut no_family = fixture();
+    no_family.route_count = 0;
+    no_family.redirect_ipv4 = 0;
+    no_family.redirect_ipv6 = 0;
+    no_family.redirect_flags = 0;
     assert_eq!(
-        compile(&fixture(), &[]).err(),
-        Some(PolicyError::DestinationLimit.into())
+        compile(&no_family, &[]).err(),
+        Some(PolicyError::AddressFamily.into())
     );
     let selected = vec!["10.0.0.0/8"; MAX_DESTINATIONS + 1];
     assert_eq!(
@@ -504,4 +513,76 @@ fn net30_is_an_ipv4_slash_30_with_its_peer_as_gateway() {
     let mut offer = net30_offer();
     offer.addresses[0].local = raw("10.234.187.35");
     assert!(compile(&offer, &["0.0.0.0/0"]).is_err(), "broadcast local");
+}
+
+#[test]
+fn chosen_dns_servers_replace_the_servers_and_must_be_carried() {
+    let with = |offer: &TunOffer, routes: &[&str], dns: &[&str]| {
+        TunPlan::compile_with_dns(
+            offer,
+            &routes
+                .iter()
+                .map(|route| route.parse().unwrap())
+                .collect::<Vec<_>>(),
+            "198.51.100.1".parse().unwrap(),
+            &dns.iter()
+                .map(|dns| dns.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut offer = fixture();
+    offer.dns_count = 0;
+    // A server that assigns none needs servers of the user's own.
+    assert_eq!(
+        with(&offer, &["10.0.0.0/8", "fd00::/8"], &[]).err(),
+        Some(PolicyError::DnsRequired.into())
+    );
+    let plan = with(
+        &fixture(),
+        &["10.0.0.0/8", "fd00::/8"],
+        &["192.0.2.53", "2001:db8::53"],
+    )
+    .unwrap();
+    assert_eq!(
+        plan.dns().servers(),
+        &[
+            "192.0.2.53".parse::<IpAddr>().unwrap(),
+            "2001:db8::53".parse().unwrap()
+        ]
+    );
+    // A family the tunnel does not carry is skipped; none left is refused.
+    offer.address_count = 1;
+    offer.route_count = 0;
+    offer.redirect_ipv4 = 1;
+    offer.redirect_flags = 1 | 2 | 256;
+    let full = ["0.0.0.0/0", "::/0"];
+    let plan = with(&offer, &full, &["192.0.2.53", "2001:db8::53"]).unwrap();
+    assert_eq!(
+        plan.dns().servers(),
+        &["192.0.2.53".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        with(&offer, &full, &["2001:db8::53"]).err(),
+        Some(PolicyError::DnsRequired.into())
+    );
+    assert_eq!(
+        with(&offer, &full, &["127.0.0.1"]).err(),
+        Some(PolicyError::DnsUnreachable.into())
+    );
+}
+
+#[test]
+fn the_servers_domains_are_read_and_must_be_terminated() {
+    let mut offer = fixture();
+    offer.domain_count = 2;
+    offer.domains[0][..13].copy_from_slice(b"corp.example\0");
+    offer.domains[1][..4].copy_from_slice(b"lan\0");
+    assert_eq!(split(&offer).unwrap().domains(), ["corp.example", "lan"]);
+    assert!(split(&fixture()).unwrap().domains().is_empty());
+    offer.domains[1] = [b'a'; 256];
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Malformed));
+    offer.domains[1][..3].copy_from_slice(b"\xff\xfe\0");
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Malformed));
+    offer.domain_count = 65;
+    assert_eq!(split(&offer).err(), Some(TunPolicyError::Malformed));
 }

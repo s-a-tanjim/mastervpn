@@ -43,6 +43,7 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
     });
     status.connection.sequence = secret.into();
     status.connection.routing = Some(mastervpn_core::connection::model::SessionRouting {
+        dns: None,
         mode: mastervpn_core::model::RoutingMode::Split,
         destination_count: 172939,
         local_networks_excluded: false,

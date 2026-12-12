@@ -1,4 +1,4 @@
-//! The bounded negotiation POD, copied across ABI version 10 for this experiment.
+//! The bounded negotiation POD, copied across ABI version 11 for this experiment.
 use super::{Session, Snapshot};
 use mastervpn_core::openvpn::{TunPlan, TunPolicyError, abi::TunOffer as Offer};
 use std::{

@@ -64,6 +64,8 @@ const failures: Record<FailureCode, string> = {
     "The VPN engine or profile settings are unavailable. Check Diagnostics.",
   policyVerificationFailed:
     "Routing, DNS, IPv6, or traffic protection could not be verified.",
+  dnsMissing:
+    "The server assigned no DNS server. Add DNS servers for this profile.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:
     "Networking cleanup is incomplete. Restore networking before reconnecting.",

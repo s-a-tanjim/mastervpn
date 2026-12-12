@@ -30,6 +30,7 @@ describe("WireGuard bootstrap DNS review", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={{ ...options, requiresBootstrapDns: false }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -46,16 +47,16 @@ describe("WireGuard bootstrap DNS review", () => {
     expect(html).toContain('value="profile" selected=""');
     expect(html).toContain("Selected destinations");
     expect(html).toContain("AllowedIPs");
-    expect(html).toContain(
-      "Every DNS server must be inside the selected routes",
-    );
-    expect(html).toContain("System DNS goes through the VPN globally");
+    expect(html).toContain("Profile DNS: None configured.");
+    expect(html).not.toContain("must be inside the selected routes");
+    expect(html).not.toContain("this is not split DNS");
     expect(html).not.toContain("Traffic protection is off during this step");
   });
   it("starts without approval and explains the unprotected lookup and pinned retry addresses", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={options}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -74,6 +75,7 @@ describe("WireGuard bootstrap DNS review", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={options}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}
