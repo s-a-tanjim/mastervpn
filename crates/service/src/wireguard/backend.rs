@@ -228,9 +228,20 @@ impl Backend for LinuxBackend {
         let routes = super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone());
         match &self.domains {
             Some(state) => {
-                let learned = state.lock().await;
-                routes
-                    .verify_with(index, table, plan, Some(&domains::learned_routes(&learned)))
+                state
+                    .read_consistent(|learned| {
+                        let routes = &routes;
+                        async move {
+                            routes
+                                .verify_with(
+                                    index,
+                                    table,
+                                    plan,
+                                    Some(&domains::learned_routes(&learned)),
+                                )
+                                .await
+                        }
+                    })
                     .await
             }
             None => routes.verify(index, table, plan).await,
@@ -361,14 +372,17 @@ impl Backend for LinuxBackend {
         policy: &super::firewall::GuardPolicy,
         index: Option<u32>,
     ) -> Result<(), EngineError> {
-        let state = self.domains.clone();
-        let learned = match &state {
-            Some(state) => Some(state.lock().await),
-            None => None,
-        };
-        self.firewall(learned.as_deref())
-            .verify(id, policy, index)
-            .await
+        match self.domains.clone() {
+            Some(state) => {
+                state
+                    .read_consistent(|learned| {
+                        let firewall = self.firewall(Some(&learned));
+                        async move { firewall.verify(id, policy, index).await }
+                    })
+                    .await
+            }
+            None => self.firewall(None).verify(id, policy, index).await,
+        }
     }
     async fn block_guard(
         &mut self,
@@ -388,10 +402,10 @@ impl Backend for LinuxBackend {
     async fn release_guard(
         &mut self,
         id: uuid::Uuid,
-        policy: &super::firewall::GuardPolicy,
+        _: &super::firewall::GuardPolicy,
     ) -> Result<(), EngineError> {
         super::firewall::Firewall::new(self.cancelled.clone())
-            .release(id, policy)
+            .release(id)
             .await
     }
     async fn find(
@@ -420,6 +434,7 @@ impl Backend for LinuxBackend {
                 name: String::new(),
                 alias: String::new(),
                 wireguard: false,
+                counters: None,
                 up: message
                     .header
                     .flags
@@ -429,6 +444,9 @@ impl Backend for LinuxBackend {
                 match attribute {
                     LinkAttribute::IfName(name) => identity.name = name,
                     LinkAttribute::IfAlias(alias) => identity.alias = alias,
+                    LinkAttribute::Stats64(stats) => {
+                        identity.counters = Some((stats.rx_bytes, stats.tx_bytes))
+                    }
                     LinkAttribute::LinkInfo(info) => {
                         identity.wireguard = info
                             .iter()

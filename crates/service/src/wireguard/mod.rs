@@ -132,6 +132,8 @@ struct LinkIdentity {
     alias: String,
     wireguard: bool,
     up: bool,
+    /// Kernel byte counters (received, sent) of the tunnel's inner traffic.
+    counters: Option<(u64, u64)>,
 }
 
 trait Backend {
@@ -588,6 +590,16 @@ impl<B: Backend> Device<B> {
         self.name = format!("mvpn{}", &self.id.simple().to_string()[..11]);
         self.alias = format!("mastervpn:{}", self.id);
         Ok(())
+    }
+
+    /// The owned link's byte counters, from one netlink request: cheap
+    /// enough for every second, and it also proves the link is still ours and up.
+    async fn counters(&mut self) -> Result<(u64, u64), EngineError> {
+        let identity = self.owned().await?.ok_or(EngineError::NotRunning)?;
+        if !identity.up {
+            return Err(EngineError::NotRunning);
+        }
+        identity.counters.ok_or(EngineError::InvalidStatistics)
     }
 
     async fn statistics(&mut self) -> Result<DeviceStats, EngineError> {

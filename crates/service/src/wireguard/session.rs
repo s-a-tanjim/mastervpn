@@ -5,7 +5,7 @@ use super::{
     journal::{Journal, SessionOwner},
     lab,
 };
-use crate::executor::{Executor, Platform};
+use crate::executor::{Depth, Executor, Platform};
 use mastervpn_core::{
     config::{MAX_PROFILE_BYTES, parse_profile},
     connection::{
@@ -136,6 +136,44 @@ struct LinuxPlatform {
     device: Device<LinuxBackend>,
     owner: u32,
     emit_ready: bool,
+    liveness: super::stats::Liveness,
+    /// Handshake details from the last full check, shown between full checks.
+    handshake: Option<mastervpn_core::connection::HandshakeSample>,
+}
+
+impl LinuxPlatform {
+    /// What the UI shows: the link's own counters, plus the handshake and
+    /// latency from the last full check.
+    async fn sample(&mut self) -> Result<CounterSample, EngineError> {
+        let (received_bytes, sent_bytes) = self.device.counters().await?;
+        Ok(CounterSample {
+            received_bytes,
+            sent_bytes,
+            handshake: self.handshake,
+            latency: self.device.backend.latency(),
+        })
+    }
+
+    /// One full check. A failure is read once more after a short pause, so a
+    /// transient fault (an interrupted netlink dump, a slow helper) does not
+    /// tear the tunnel down; a real fault fails both reads. The guard stays in
+    /// place throughout, so the retry cannot leak.
+    async fn verify(
+        &mut self,
+        config: &Configuration,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<super::stats::DeviceStats, EngineError> {
+        match self.device.verify(&config.wireguard, &config.routes).await {
+            Err(error) if error != EngineError::Cancelled => {
+                tokio::select! {
+                    _ = super::backend::cancelled(cancel.clone()) => return Err(EngineError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                self.device.verify(&config.wireguard, &config.routes).await
+            }
+            result => result,
+        }
+    }
 }
 
 impl Platform for LinuxPlatform {
@@ -182,12 +220,15 @@ impl Platform for LinuxPlatform {
                 Action::VerifyPolicy => {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
                     loop {
-                        let statistics = match self.device.verify(&config.wireguard, &config.routes).await {
-                            Ok(stats) => stats.established().then(|| stats.sample()),
+                        let established = match self.device.verify(&config.wireguard, &config.routes).await {
+                            Ok(stats) => stats.established().then(|| stats.sample().handshake),
                             Err(EngineError::AddressNotReady) => None,
                             Err(error) => return Err(error),
                         };
-                        if let Some(statistics) = statistics {
+                        if let Some(handshake) = established {
+                            self.liveness = Default::default();
+                            self.handshake = handshake;
+                            let statistics = self.sample().await?;
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true, routes_verified: true, dns_verified: true,
                                 ipv6_verified: true, protection: ProtectionState::Enforcing,
@@ -219,25 +260,32 @@ impl Platform for LinuxPlatform {
     async fn inspect(
         &mut self,
         connected: bool,
+        depth: Depth,
         config: Option<&Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
-        self.device.backend.set_cancellation(cancel);
+        self.device.backend.set_cancellation(cancel.clone());
         if connected {
             let config = config.ok_or(FailureCode::CleanupIncomplete)?;
-            self.device
-                .verify(&config.wireguard, &config.routes)
-                .await
-                .map_err(failure)
-                .and_then(|stats| {
-                    if stats.established() {
-                        let mut sample = stats.sample();
-                        sample.latency = self.device.backend.latency();
-                        Ok(Some(sample))
-                    } else {
-                        Err(FailureCode::PeerUnreachable)
-                    }
-                })
+            if depth == Depth::Full {
+                let stats = self.verify(config, &cancel).await.map_err(failure)?;
+                if !stats.established() {
+                    return Err(FailureCode::PeerUnreachable);
+                }
+                let probe_failing = self
+                    .device
+                    .backend
+                    .latency()
+                    .is_some_and(|latency| latency.round_trip.is_none());
+                if self
+                    .liveness
+                    .unreachable(std::time::Instant::now(), &stats, probe_failing)
+                {
+                    return Err(FailureCode::PeerUnreachable);
+                }
+                self.handshake = stats.sample().handshake;
+            }
+            self.sample().await.map(Some).map_err(failure)
         } else {
             let guard = self
                 .device
@@ -285,6 +333,8 @@ pub(crate) fn controller(
         device: Device::new(LinuxBackend::for_recovery(cancelled)?, journal),
         owner,
         emit_ready: false,
+        liveness: Default::default(),
+        handshake: None,
     };
     let (handle, executor) = Executor::with_manager(owner, platform, manager)
         .map_err(|_| EngineError::SessionOwnership)?;
@@ -343,6 +393,8 @@ pub async fn run_session_lab(owner: u32) -> Result<(), Box<dyn Error>> {
         device: Device::new(LinuxBackend::new(cancelled)?, journal),
         owner,
         emit_ready: true,
+        liveness: Default::default(),
+        handshake: None,
     };
     let (handle, executor) = Executor::new(owner, platform)?;
     let mut terminate = signal(SignalKind::terminate())?;

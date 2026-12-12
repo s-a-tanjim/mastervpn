@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Controller,
-    executor::{Executor, Platform},
+    executor::{Depth, Executor, Platform},
 };
 use mastervpn_core::connection::{
     Action, ConnectionManager, CounterSample, Effect, Event,
@@ -81,6 +81,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     retry_ready: false,
                     dns_uncertain: false,
                     guard_armed: false,
+                    freshness: Default::default(),
                 },
                 self.owner,
                 create,
@@ -146,11 +147,12 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     async fn inspect(
         &mut self,
         connected: bool,
+        depth: Depth,
         config: Option<&Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
         match &mut self.state {
-            State::Active(session) => session.inspect(connected, config, cancel).await,
+            State::Active(session) => session.inspect(connected, depth, config, cancel).await,
             State::Dormant(context) => {
                 if connected {
                     return Err(FailureCode::PolicyVerificationFailed);
@@ -173,11 +175,12 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
 
     async fn observe(
         &mut self,
+        depth: Depth,
         config: Option<&Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Event {
         match &mut self.state {
-            State::Active(session) => session.observe(config, cancel).await,
+            State::Active(session) => session.observe(depth, config, cancel).await,
             State::Dormant(_) => Event::Failed(FailureCode::PolicyVerificationFailed),
         }
     }

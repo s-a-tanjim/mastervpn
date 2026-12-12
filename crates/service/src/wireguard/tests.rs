@@ -92,6 +92,7 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
         self.step("create_tun")?;
         self.configured = true;
         self.link = Some(LinkIdentity {
+            counters: Some((0, 0)),
             index: 42,
             name: super::openvpn::tun_name(id),
             alias: format!("mastervpn:openvpn:{id}"),
@@ -239,6 +240,7 @@ impl Backend for FakeBackend {
     }
     async fn create(&mut self, name: &str, alias: &str, _mtu: u16) -> Result<(), EngineError> {
         self.link = Some(LinkIdentity {
+            counters: Some((0, 0)),
             index: 42,
             name: name.into(),
             alias: alias.into(),
@@ -731,6 +733,7 @@ async fn preexisting_or_changed_interfaces_are_never_removed() {
     let directory = Directory::new();
     let mut device = Device::new(FakeBackend::default(), directory.open());
     device.backend.link = Some(LinkIdentity {
+        counters: Some((0, 0)),
         index: 42,
         name: device.name.clone(),
         alias: "someone-else".into(),
@@ -845,6 +848,7 @@ async fn recovers_create_intent_before_an_index_was_committed() {
         let mut device = Device::new(FakeBackend::default(), directory.open());
         if exists {
             device.backend.link = Some(LinkIdentity {
+                counters: Some((0, 0)),
                 index: 42,
                 name: device.name.clone(),
                 alias: device.alias.clone(),

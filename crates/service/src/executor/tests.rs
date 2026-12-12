@@ -11,6 +11,7 @@ struct Log {
     guard: bool,
     fail_prepare: Option<FailureCode>,
     inspections: Vec<bool>,
+    depths: Vec<Depth>,
     fail_start: u32,
     fail_cleanup: bool,
     lose_guard: bool,
@@ -162,6 +163,7 @@ impl Platform for Fake {
     async fn inspect(
         &mut self,
         connected: bool,
+        depth: Depth,
         _: Option<&u32>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
@@ -178,6 +180,7 @@ impl Platform for Fake {
             return Err(FailureCode::ProtectionLost);
         }
         log.inspections.push(connected);
+        log.depths.push(depth);
         if log.lose_guard || (!connected && !log.guard) {
             Err(FailureCode::ProtectionLost)
         } else {

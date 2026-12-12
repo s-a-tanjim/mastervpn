@@ -20,6 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Patterns across both exits in one map.
@@ -28,6 +29,14 @@ pub const MAX_PATTERNS: usize = 256;
 pub const MAX_LEARNED: usize = 4096;
 /// Names one session may tie to a rule through CNAME answers.
 pub const MAX_ALIASES: usize = 1024;
+/// How long a direct-ruled address is kept after its last answer's TTL ran
+/// out. Generous so that long-lived flows opened from that answer (video,
+/// downloads, websockets) keep their exit; only addresses whose fallback is
+/// the tunnel ever expire (see [`Placement::expires`]).
+pub const EXPIRY_GRACE: Duration = Duration::from_secs(15 * 60);
+/// Longest answer TTL honoured when computing an expiry, so a hostile or
+/// careless TTL cannot pin an address for the whole session.
+pub const MAX_HONOURED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest pattern text accepted before normalization (a name is at most 253).
 const MAX_PATTERN_TEXT: usize = 260;
 
@@ -401,14 +410,42 @@ pub enum Placement {
     Blocked,
 }
 
-/// Addresses learned this session. They stay until the session ends so a live
-/// connection never changes exit mid-stream.
+impl Placement {
+    /// Whether a learned address with this placement may be forgotten while
+    /// the session runs (TTL expiry, or eviction when the session is full).
+    ///
+    /// Forgetting an address returns it to "everything else". That is safe
+    /// only when "everything else" sends it through the tunnel:
+    /// - `Direct` is learned only for an address the plan routes into the
+    ///   tunnel (see [`DomainRules::place`]), so it falls back into the
+    ///   tunnel: at worst a direct flow moves into the tunnel. Safe.
+    /// - `Tunnel` is learned only for an address the plan does *not* route
+    ///   into the tunnel, so without its host route it would leave directly.
+    ///   Never expires.
+    /// - `Held` is protected precisely because its fallback is direct (or
+    ///   unreachable); dropping the guard element could leak. Never expires.
+    pub fn expires(self) -> bool {
+        matches!(self, Placement::Direct)
+    }
+}
+
+/// When a learned address answered with `ttl` seconds at `now` may expire.
+pub fn expiry_deadline(now: Instant, ttl: u32) -> Instant {
+    now + Duration::from_secs(u64::from(ttl)).min(MAX_HONOURED_TTL) + EXPIRY_GRACE
+}
+
+/// Addresses learned this session. Tunnel and held addresses stay until the
+/// session ends; direct ones, whose fallback is the tunnel, expire
+/// [`EXPIRY_GRACE`] after their last answer's TTL (see [`Placement::expires`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Learned {
     tunnel: BTreeSet<IpAddr>,
     /// Refused tunnel addresses: protected (blocked) with no route.
     held: BTreeSet<IpAddr>,
     direct: BTreeSet<IpAddr>,
+    /// When each direct address may be forgotten. A direct address without
+    /// an entry has not been seen in an answer yet and is evicted first.
+    expiry: BTreeMap<IpAddr, Instant>,
     refused: u64,
 }
 
@@ -431,8 +468,8 @@ impl Learned {
         self.len() == 0
     }
 
-    /// Checks without recording; call `record` once the address is installed.
-    /// An address keeps its first placement for the whole session.
+    /// Checks without recording. An address keeps its first placement for as
+    /// long as it stays learned.
     pub fn admit(&self, placement: Placement, address: IpAddr) -> Admission {
         if self.tunnel.contains(&address)
             || self.held.contains(&address)
@@ -476,6 +513,57 @@ impl Learned {
             }
             Placement::Unchanged | Placement::Blocked => {}
         }
+    }
+
+    /// An answer named `address` again: keep it until at least `deadline`.
+    /// Only addresses whose placement expires carry a deadline.
+    pub fn seen(&mut self, address: IpAddr, deadline: Instant) {
+        if self.direct.contains(&address) {
+            let entry = self.expiry.entry(address).or_insert(deadline);
+            *entry = (*entry).max(deadline);
+        }
+    }
+
+    /// Expirable addresses whose deadline passed, except those `skip` keeps.
+    pub fn expired(&self, now: Instant, skip: impl Fn(IpAddr) -> bool) -> Vec<IpAddr> {
+        self.direct
+            .iter()
+            .copied()
+            .filter(|address| {
+                self.expiry
+                    .get(address)
+                    .is_some_and(|deadline| *deadline <= now)
+                    && !skip(*address)
+            })
+            .collect()
+    }
+
+    /// Up to `count` expirable addresses, least recently answered first, for
+    /// making room when the session is full. `skip` excludes addresses.
+    pub fn oldest_expiring(&self, count: usize, skip: impl Fn(IpAddr) -> bool) -> Vec<IpAddr> {
+        let mut candidates: Vec<_> = self
+            .direct
+            .iter()
+            .copied()
+            .filter(|address| !skip(*address))
+            .map(|address| (self.expiry.get(&address).copied(), address))
+            .collect();
+        if candidates.len() > count {
+            candidates.select_nth_unstable(count);
+            candidates.truncate(count);
+        }
+        candidates.sort_unstable();
+        candidates.into_iter().map(|(_, address)| address).collect()
+    }
+
+    /// Forgets a learned address, returning the placement it had.
+    pub fn forget(&mut self, address: IpAddr) -> Option<Placement> {
+        let placement = self.placement_of(address)?;
+        self.tunnel.remove(&address);
+        self.held.remove(&address);
+        self.direct.remove(&address);
+        self.expiry.remove(&address);
+        Some(placement)
     }
 
     pub fn note_refused(&mut self) {
@@ -845,5 +933,83 @@ mod tests {
             Admission::Full
         );
         assert_eq!(learned.admit(Placement::Direct, address), Admission::Known);
+    }
+
+    #[test]
+    fn only_addresses_that_fall_back_into_the_tunnel_expire() {
+        assert!(Placement::Direct.expires());
+        for placement in [
+            Placement::Tunnel,
+            Placement::Held,
+            Placement::Unchanged,
+            Placement::Blocked,
+        ] {
+            assert!(!placement.expires(), "{placement:?}");
+        }
+        let start = Instant::now();
+        let mut learned = Learned::default();
+        let (tunnel, held, direct) = (ip("203.0.113.5"), ip("2001:db8::1"), ip("198.51.100.7"));
+        learned.record(Placement::Tunnel, tunnel);
+        learned.record(Placement::Held, held);
+        learned.record(Placement::Direct, direct);
+        let deadline = expiry_deadline(start, 60);
+        assert_eq!(deadline - start, Duration::from_secs(60) + EXPIRY_GRACE);
+        assert!(EXPIRY_GRACE >= Duration::from_secs(600));
+        for address in [tunnel, held, direct] {
+            learned.seen(address, deadline);
+        }
+        // Tunnel and held addresses never carry a deadline.
+        let late = start + Duration::from_secs(30 * 24 * 3600);
+        assert_eq!(learned.expired(late, |_| false), [direct]);
+        assert!(
+            learned
+                .expired(deadline - Duration::from_secs(1), |_| false)
+                .is_empty()
+        );
+        // A later answer extends the deadline; an earlier one never shortens it.
+        learned.seen(direct, expiry_deadline(start, 3600));
+        learned.seen(direct, deadline);
+        assert!(learned.expired(deadline, |_| false).is_empty());
+        assert!(
+            learned
+                .expired(late, |address| address == direct)
+                .is_empty()
+        );
+        assert_eq!(learned.forget(direct), Some(Placement::Direct));
+        assert_eq!(learned.forget(direct), None);
+        assert!(learned.expired(late, |_| false).is_empty());
+        assert_eq!(learned.len(), 2);
+        // A huge TTL is capped.
+        assert_eq!(
+            expiry_deadline(start, u32::MAX) - start,
+            MAX_HONOURED_TTL + EXPIRY_GRACE
+        );
+    }
+
+    #[test]
+    fn eviction_picks_the_least_recently_answered_direct_addresses() {
+        let start = Instant::now();
+        let mut learned = Learned::default();
+        learned.record(Placement::Tunnel, ip("203.0.113.5"));
+        for (index, address) in ["198.51.100.1", "198.51.100.2", "198.51.100.3"]
+            .into_iter()
+            .enumerate()
+        {
+            learned.record(Placement::Direct, ip(address));
+            learned.seen(ip(address), start + Duration::from_secs(10 - index as u64));
+        }
+        assert_eq!(
+            learned.oldest_expiring(2, |_| false),
+            [ip("198.51.100.3"), ip("198.51.100.2")]
+        );
+        assert_eq!(
+            learned.oldest_expiring(2, |address| address == ip("198.51.100.3")),
+            [ip("198.51.100.2"), ip("198.51.100.1")]
+        );
+        // Never a tunnel address, however many are asked for.
+        assert_eq!(learned.oldest_expiring(10, |_| false).len(), 3);
+        // Unseen direct addresses go first.
+        learned.record(Placement::Direct, ip("198.51.100.9"));
+        assert_eq!(learned.oldest_expiring(1, |_| false), [ip("198.51.100.9")]);
     }
 }

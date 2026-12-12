@@ -11,6 +11,22 @@ use std::{
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
+/// How much one periodic check covers while no action is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Depth {
+    /// Counters and engine state only: cheap enough for every second.
+    Counters,
+    /// Everything that enforces the session: firewall guard, routes, addresses
+    /// and DNS, as well as the counters.
+    Full,
+}
+
+/// A full policy check runs at least this often while connected, and at once
+/// after any kernel, resolver or firewall change notice.
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(5);
+/// Guard reads while a retry or an authentication answer is pending.
+const GUARD_CHECK: Duration = Duration::from_secs(1);
+
 pub(crate) trait Platform {
     type Configuration;
     fn routing(
@@ -27,19 +43,22 @@ pub(crate) trait Platform {
         config: Option<&Self::Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Event;
+    /// Without a connection only the guard is checked, and always fully.
     async fn inspect(
         &mut self,
         connected: bool,
+        depth: Depth,
         config: Option<&Self::Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode>;
     /// Connected observation can also suspend an interactive authentication exchange.
     async fn observe(
         &mut self,
+        depth: Depth,
         config: Option<&Self::Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Event {
-        match self.inspect(true, config, cancel).await {
+        match self.inspect(true, depth, config, cancel).await {
             Ok(Some(sample)) => Event::Observed(sample),
             Ok(None) => Event::StatisticsUnavailable,
             Err(code) => Event::Failed(code),
@@ -181,6 +200,7 @@ pub(crate) struct Executor<P: Platform> {
     commands: mpsc::Receiver<Command<P::Configuration>>,
     changes: Option<watch::Receiver<()>>,
     resolver_changes: Option<watch::Receiver<()>>,
+    firewall_changes: Option<watch::Receiver<()>>,
 }
 
 struct State<C> {
@@ -368,6 +388,7 @@ impl<P: Platform> Executor<P> {
                 commands: receiver,
                 changes: None,
                 resolver_changes: None,
+                firewall_changes: None,
             },
         ))
     }
@@ -376,6 +397,11 @@ impl<P: Platform> Executor<P> {
     pub async fn run_with_network_changes(mut self) -> ConnectionSnapshot {
         let monitor = crate::network_changes::Monitor::start().ok();
         self.changes = monitor
+            .as_ref()
+            .map(crate::network_changes::Monitor::changes);
+        // nftables change notices: a guard edited by anyone is checked at once.
+        let firewall = crate::network_changes::Monitor::firewall().ok();
+        self.firewall_changes = firewall
             .as_ref()
             .map(crate::network_changes::Monitor::changes);
         let resolver = crate::wireguard::ResolverMonitor::start();
@@ -392,15 +418,18 @@ impl<P: Platform> Executor<P> {
             mut commands,
             mut changes,
             mut resolver_changes,
+            mut firewall_changes,
         } = self;
         let mut next: Option<Effect> = None;
         let mut closing = false;
+        // When the last full policy check (or verifying action) finished.
+        let mut checked: Option<tokio::time::Instant> = None;
         let mut observation = tokio::time::interval(Duration::from_secs(1));
         observation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let (attempt, action) = if let Some(effect) = next.take() {
+            let (attempt, action, notified) = if let Some(effect) = next.take() {
                 state.attempt = Some(effect.attempt);
-                (effect.attempt, Some(effect.action))
+                (effect.attempt, Some(effect.action), false)
             } else {
                 if closing {
                     return state.snapshot();
@@ -416,19 +445,32 @@ impl<P: Platform> Executor<P> {
                         continue;
                     }
                     _ = observation.tick(), if inspect => {
-                        (state.attempt.unwrap(), None)
+                        (state.attempt.unwrap(), None, false)
                     }
                     _ = crate::network_changes::changed(&mut changes), if inspect => {
-                        (state.attempt.unwrap(), None)
+                        (state.attempt.unwrap(), None, true)
                     }
                     _ = crate::network_changes::changed(&mut resolver_changes), if inspect => {
-                        (state.attempt.unwrap(), None)
+                        (state.attempt.unwrap(), None, true)
+                    }
+                    _ = crate::network_changes::changed(&mut firewall_changes), if inspect => {
+                        (state.attempt.unwrap(), None, true)
                     }
                 }
+            };
+            let depth = if notified || checked.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
+                Depth::Full
+            } else {
+                Depth::Counters
             };
             let config = state.config.clone();
             let snapshot = state.snapshot();
             let connected = snapshot.phase == ConnectionPhase::Connected;
+            // A retained guard without a connection has no counters to read:
+            // between full checks there is nothing to do.
+            if action.is_none() && !connected && depth == Depth::Counters {
+                continue;
+            }
             let cleaning = matches!(action, Some(Action::CancelAndReconcile { .. }));
             let (cancel, cancelled) = watch::channel(false);
             let effect = action.as_ref().map(|action| Effect {
@@ -438,7 +480,7 @@ impl<P: Platform> Executor<P> {
             let operation = perform(
                 &mut platform,
                 effect.as_ref(),
-                &snapshot,
+                Situation::of(&snapshot, depth),
                 config.as_deref(),
                 cancelled,
                 state.clock.clone(),
@@ -476,6 +518,10 @@ impl<P: Platform> Executor<P> {
                 }
             };
             // The old future has completed; only now may replacement cleanup mutate.
+            // Setup verifies policy itself, so it restarts the heartbeat too.
+            if depth == Depth::Full || action.is_some() {
+                checked = Some(tokio::time::Instant::now());
+            }
             let finished_cleanup = cleaning && replacement.is_none();
             next = if let Some(answer) = replacement
                 .as_ref()
@@ -496,22 +542,44 @@ impl<P: Platform> Executor<P> {
     }
 }
 
+/// What an idle check needs to know about the session.
+#[derive(Clone, Copy, Debug)]
+struct Situation {
+    connected: bool,
+    protection: ProtectionState,
+    depth: Depth,
+}
+
+impl Situation {
+    fn of(snapshot: &ConnectionSnapshot, depth: Depth) -> Self {
+        Self {
+            connected: snapshot.phase == ConnectionPhase::Connected,
+            protection: snapshot.protection,
+            depth,
+        }
+    }
+}
+
 async fn perform<P: Platform>(
     platform: &mut P,
     effect: Option<&Effect>,
-    snapshot: &ConnectionSnapshot,
+    situation: Situation,
     config: Option<&P::Configuration>,
     mut cancel: watch::Receiver<bool>,
     clock: AuthenticationClock,
     response: Option<Zeroizing<String>>,
 ) -> Option<Event> {
-    let connected = snapshot.phase == ConnectionPhase::Connected;
-    let protection = snapshot.protection;
+    let Situation {
+        connected,
+        protection,
+        depth,
+    } = situation;
     let action = effect.map(|effect| &effect.action);
     match action {
         Some(Action::WaitAuthentication { deadline }) => {
             let mut check = tokio::time::interval(Duration::from_millis(250));
             check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut guarded: Option<tokio::time::Instant> = None;
             loop {
                 // Tokio/Instant timers may pause during suspend. Recheck the
                 // authoritative boot clock after wake and before every guard read.
@@ -525,8 +593,12 @@ async fn perform<P: Platform>(
                             return Some(event);
                         }
                         if protection == ProtectionState::Blocking
-                            && let Err(code) = inspect_guard(platform, config, &cancel).await {
-                            return Some(Event::Failed(code));
+                            && guarded.is_none_or(|at| at.elapsed() >= GUARD_CHECK)
+                        {
+                            if let Err(code) = inspect_guard(platform, config, &cancel).await {
+                                return Some(Event::Failed(code));
+                            }
+                            guarded = Some(tokio::time::Instant::now());
                         }
                     }
                 }
@@ -536,7 +608,8 @@ async fn perform<P: Platform>(
             let deadline = tokio::time::Instant::now() + *delay;
             let deadline = tokio::time::sleep_until(deadline);
             tokio::pin!(deadline);
-            let mut check = tokio::time::interval(Duration::from_millis(250));
+            let mut check = tokio::time::interval(GUARD_CHECK);
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = &mut deadline => return Some(Event::RetryDue),
@@ -557,7 +630,7 @@ async fn perform<P: Platform>(
             Event::Failed(FailureCode::PolicyVerificationFailed)
         }),
         Some(_) => Some(platform.execute(effect.unwrap(), config, cancel).await),
-        None if connected => Some(platform.observe(config, cancel).await),
+        None if connected => Some(platform.observe(depth, config, cancel).await),
         None => match inspect_guard(platform, config, &cancel).await {
             Ok(()) => None,
             Err(code) => Some(Event::Failed(code)),
@@ -574,12 +647,18 @@ async fn inspect_guard<P: Platform>(
     config: Option<&P::Configuration>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<(), FailureCode> {
-    match platform.inspect(false, config, cancel.clone()).await {
+    match platform
+        .inspect(false, Depth::Full, config, cancel.clone())
+        .await
+    {
         Ok(_) => Ok(()),
         Err(_) if *cancel.borrow() => {
             // Keep the sender alive so this read cannot observe cancellation.
             let (_uncancelled, receiver) = watch::channel(false);
-            platform.inspect(false, config, receiver).await.map(|_| ())
+            platform
+                .inspect(false, Depth::Full, config, receiver)
+                .await
+                .map(|_| ())
         }
         Err(code) => Err(code),
     }

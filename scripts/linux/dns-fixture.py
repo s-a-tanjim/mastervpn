@@ -141,6 +141,12 @@ def probe(args):
             # EPERM before any packet leaves; the server counters still verify it.
             assert args.blocked, "DNS query was refused locally"
             return
+        except ConnectionRefusedError:
+            # The guard's output chain answers blocked DNS with ICMP port
+            # unreachable so resolvers fail over at once; the fixture always
+            # listens, so a refusal never comes from the server itself.
+            assert args.blocked, "DNS query was refused"
+            return
     assert not args.blocked, "Off-tunnel DNS escaped the traffic guard"
     validate_reply(result, request, kind)
 

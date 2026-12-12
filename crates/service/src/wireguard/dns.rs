@@ -230,6 +230,15 @@ impl Resolved {
             .map_err(|_| EngineError::DnsUnavailable)
     }
 
+    /// Every property of `interface` in one round trip.
+    async fn properties<T>(&self, path: &str, interface: &str) -> Result<T, EngineError>
+    where
+        T: for<'de> serde::Deserialize<'de> + zbus::zvariant::Type,
+    {
+        let properties = self.proxy(path, "org.freedesktop.DBus.Properties").await?;
+        read_call(properties.call("GetAll", &(interface,))).await
+    }
+
     async fn stable_owner(&self) -> Result<(), EngineError> {
         if current_owner(&self.connection).await? == self.owner {
             same_namespace(self.pid, "net")
@@ -332,6 +341,38 @@ async fn current_owner(connection: &Connection) -> Result<String, EngineError> {
         .map_err(|_| EngineError::DnsUnavailable)
 }
 
+/// The resolver-wide settings a session depends on.
+#[derive(zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
+#[zvariant(signature = "a{sv}")]
+struct ManagerProperties {
+    #[zvariant(rename = "ResolvConfMode")]
+    mode: String,
+    #[zvariant(rename = "DNSStubListener")]
+    stub: String,
+    #[zvariant(rename = "DNSOverTLS")]
+    tls: String,
+    #[zvariant(rename = "Domains")]
+    domains: Vec<(i32, String, bool)>,
+}
+
+/// One link's resolver settings.
+#[derive(zbus::zvariant::DeserializeDict, zbus::zvariant::Type)]
+#[zvariant(signature = "a{sv}")]
+struct LinkProperties {
+    #[zvariant(rename = "DNSEx")]
+    servers: Vec<(i32, Vec<u8>, u16, String)>,
+    #[zvariant(rename = "Domains")]
+    domains: Vec<(String, bool)>,
+    #[zvariant(rename = "DefaultRoute")]
+    default_route: bool,
+    #[zvariant(rename = "LLMNR")]
+    llmnr: String,
+    #[zvariant(rename = "MulticastDNS")]
+    mdns: String,
+    #[zvariant(rename = "DNSOverTLS")]
+    tls: String,
+}
+
 async fn read_call<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T, EngineError> {
     tokio::time::timeout(DEADLINE, call)
         .await
@@ -342,12 +383,14 @@ async fn read_call<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T, 
 impl Resolver for Resolved {
     async fn context(&self, index: u32) -> Result<(), EngineError> {
         self.stable_owner().await?;
-        let manager = self.proxy(PATH, MANAGER).await?;
-        let mode: String = read_call(manager.get_property("ResolvConfMode")).await?;
-        let stub: String = read_call(manager.get_property("DNSStubListener")).await?;
-        let tls: String = read_call(manager.get_property("DNSOverTLS")).await?;
-        let domains: Vec<(i32, String, bool)> = read_call(manager.get_property("Domains")).await?;
-        check_context(&mode, &stub, &tls, &domains, index)?;
+        let manager: ManagerProperties = self.properties(PATH, MANAGER).await?;
+        check_context(
+            &manager.mode,
+            &manager.stub,
+            &manager.tls,
+            &manager.domains,
+            index,
+        )?;
         self.stable_owner().await
     }
 
@@ -366,23 +409,21 @@ impl Resolver for Resolved {
                 }
                 _ => return Err(EngineError::DnsUnavailable),
             };
-        let link = self
-            .proxy(path.as_str(), "org.freedesktop.resolve1.Link")
+        let link: LinkProperties = self
+            .properties(path.as_str(), "org.freedesktop.resolve1.Link")
             .await?;
-        let servers: Vec<(i32, Vec<u8>, u16, String)> =
-            read_call(link.get_property("DNSEx")).await?;
-        let servers = decode_servers(servers)?;
-        let domains: Vec<(String, bool)> = read_call(link.get_property("Domains")).await?;
+        let servers = decode_servers(link.servers)?;
+        let domains = link.domains;
         if domains.len() > 256 || domains.iter().any(|(name, _)| name.len() > 253) {
             return Err(EngineError::DnsConflict);
         }
         let state = LinkDns {
             servers,
             domains,
-            default_route: read_call(link.get_property("DefaultRoute")).await?,
-            llmnr: read_call(link.get_property("LLMNR")).await?,
-            mdns: read_call(link.get_property("MulticastDNS")).await?,
-            tls: read_call(link.get_property("DNSOverTLS")).await?,
+            default_route: link.default_route,
+            llmnr: link.llmnr,
+            mdns: link.mdns,
+            tls: link.tls,
         };
         self.stable_owner().await?;
         Ok(Some(state))

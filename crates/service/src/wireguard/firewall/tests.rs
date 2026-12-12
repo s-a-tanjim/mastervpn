@@ -10,6 +10,8 @@ fn policy() -> GuardPolicy {
         dns: None,
         transport: None,
         domains: None,
+        reject_local_dns: true,
+        prefix_sets: true,
     }
 }
 
@@ -35,7 +37,11 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
         firewall.arm(id, &policy).await.unwrap();
         firewall.verify(id, &policy, None).await.unwrap();
         let objects = firewall.nft.objects.borrow().clone();
-        let rules: Vec<_> = objects.iter().filter_map(|o| o.get("rule")).collect();
+        let rules: Vec<_> = objects
+            .iter()
+            .filter_map(|o| o.get("rule"))
+            .filter(|rule| rule["chain"] == CHAIN)
+            .collect();
         let transports: Vec<_> = rules
             .iter()
             .filter(|r| r["comment"].as_str().unwrap().ends_with(":transport"))
@@ -108,7 +114,7 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
             firewall.verify(id, &changed, None).await,
             Err(EngineError::FirewallVerification)
         );
-        firewall.release(id, &policy).await.unwrap();
+        firewall.release(id).await.unwrap();
     }
     assert!(
         serde_json::to_value(policy())
@@ -124,11 +130,46 @@ struct FakeNft {
     next_handle: Cell<u64>,
     lose_ack: Cell<bool>,
     reject: Cell<bool>,
+    listings: RefCell<Vec<String>>,
 }
 
 impl Nft for FakeNft {
-    async fn run(&self, commands: Option<Value>, _: bool) -> Result<Vec<u8>, EngineError> {
-        if let Some(commands) = commands {
+    async fn list(&self, listing: Listing<'_>, _: bool) -> Result<Vec<u8>, EngineError> {
+        self.listings.borrow_mut().push(format!("{listing:?}"));
+        let objects = self.objects.borrow();
+        let kept: Vec<_> = match listing {
+            Listing::Tables => objects
+                .iter()
+                .filter(|object| object.get("table").is_some())
+                .cloned()
+                .collect(),
+            Listing::Flowtables => objects
+                .iter()
+                .filter(|object| object.get("flowtable").is_some())
+                .cloned()
+                .collect(),
+            Listing::Table(name) => {
+                let kept: Vec<_> = objects
+                    .iter()
+                    .filter(|object| {
+                        let (kind, value) = object.as_object().unwrap().iter().next().unwrap();
+                        value["family"] == "inet"
+                            && value[if kind == "table" { "name" } else { "table" }] == name
+                    })
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    // nft fails for a table that does not exist.
+                    return Err(EngineError::FirewallVerification);
+                }
+                kept
+            }
+        };
+        Ok(serde_json::to_vec(&json!({"nftables": kept})).unwrap())
+    }
+
+    async fn run(&self, commands: Value, _: bool) -> Result<Vec<u8>, EngineError> {
+        {
             if self.reject.replace(false) {
                 return Err(EngineError::FirewallVerification);
             }
@@ -203,8 +244,8 @@ async fn guard_survives_interface_lifetime_and_releases_only_explicitly() {
     firewall.block(id, &policy, Some(42)).await.unwrap();
     firewall.verify(id, &policy, None).await.unwrap();
     assert!(!firewall.nft.objects.borrow().is_empty());
-    firewall.release(id, &policy).await.unwrap();
-    firewall.release(id, &policy).await.unwrap();
+    firewall.release(id).await.unwrap();
+    firewall.release(id).await.unwrap();
     assert!(firewall.nft.objects.borrow().is_empty());
 }
 
@@ -229,7 +270,7 @@ async fn failed_or_uncertain_transactions_preserve_protection_and_foreign_state(
     );
     firewall.block(id, &policy, Some(42)).await.unwrap();
     firewall.nft.lose_ack.set(true);
-    firewall.release(id, &policy).await.unwrap();
+    firewall.release(id).await.unwrap();
     assert_eq!(*firewall.nft.objects.borrow(), vec![foreign]);
 }
 
@@ -279,8 +320,19 @@ fn allowed_with(
     packet: Packet,
     sets: &DomainElements,
 ) -> bool {
+    passes(policy, id, index, &packet, sets, CHAIN)
+}
+
+fn passes(
+    policy: &GuardPolicy,
+    id: Uuid,
+    index: Option<u32>,
+    packet: &Packet,
+    sets: &DomainElements,
+    chain: &str,
+) -> bool {
     for object in policy.objects(id, index) {
-        let Some(rule) = object.get("rule") else {
+        let Some(rule) = object.get("rule").filter(|rule| rule["chain"] == chain) else {
             continue;
         };
         let mut matched = true;
@@ -294,6 +346,10 @@ fn allowed_with(
                         "oif" => right == packet.interface,
                         "mark" => right == packet.mark,
                         "nfproto" => right == if packet.destination.is_ipv4() { 2 } else { 10 },
+                        "l4proto" => {
+                            (right == "udp" && packet.udp_port != 0)
+                                || (right == "tcp" && packet.tcp_port != 0)
+                        }
                         _ => panic!("Unexpected meta match"),
                     }
                 } else {
@@ -322,7 +378,14 @@ fn allowed_with(
                                 } else if let Some(name) =
                                     right.as_str().and_then(|text| text.strip_prefix('@'))
                                 {
-                                    if name.starts_with("domain_direct") {
+                                    if PREFIX_SETS.contains(&name) {
+                                        policy.prefix_sets().iter().any(|(set, _, prefixes)| {
+                                            *set == name
+                                                && prefixes.iter().any(|prefix| {
+                                                    prefix.contains(&packet.destination)
+                                                })
+                                        })
+                                    } else if name.starts_with("domain_direct") {
                                         sets.direct.contains(&packet.destination)
                                     } else {
                                         sets.tunnel.contains(&packet.destination)
@@ -340,7 +403,9 @@ fn allowed_with(
                 matched &= matches;
             } else if matched && statement.get("accept").is_some() {
                 return true;
-            } else if matched && statement.get("drop").is_some() {
+            } else if matched
+                && (statement.get("drop").is_some() || statement.get("reject").is_some())
+            {
                 return false;
             }
         }
@@ -768,7 +833,7 @@ async fn domain_sets_keep_learned_addresses_through_reinstalls_and_recovery() {
         elements: None,
     };
     recovery.verify(id, &policy, None).await.unwrap();
-    recovery.release(id, &policy).await.unwrap();
+    recovery.release(id).await.unwrap();
     assert!(recovery.nft.objects.borrow().is_empty());
 
     // Policies without domain rules refuse element changes.
@@ -833,7 +898,9 @@ async fn domain_guard_is_owned_whatever_order_nft_lists_sets_and_chains() {
         elements: None,
     };
     assert!(swapped.verify(id, &policy, None).await.is_err());
-    assert!(swapped.release(id, &policy).await.is_err());
+    // Release still removes it: the table's name is this session's alone.
+    swapped.release(id).await.unwrap();
+    assert!(swapped.nft.objects.borrow().is_empty());
 
     let recovery = Firewall {
         nft: FakeNft {
@@ -842,6 +909,305 @@ async fn domain_guard_is_owned_whatever_order_nft_lists_sets_and_chains() {
         },
         elements: None,
     };
-    recovery.release(id, &policy).await.unwrap();
+    recovery.release(id).await.unwrap();
     assert!(recovery.nft.objects.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn a_large_foreign_ruleset_is_never_read() {
+    let nft = FakeNft::default();
+    let foreign: Vec<Value> = std::iter::once(
+        json!({"table": {"family": "inet", "name": "other", "handle": 9000}}),
+    )
+    .chain((0..MAX_OBJECTS * 2).map(|position| {
+        json!({"rule": {"family": "inet", "table": "other", "chain": "c", "handle": position + 9001,
+                "expr": [{"accept": null}]}})
+    }))
+    .collect();
+    nft.next_handle.set(100_000);
+    *nft.objects.borrow_mut() = foreign;
+    let firewall = Firewall {
+        nft,
+        elements: None,
+    };
+    let id = Uuid::new_v4();
+    let policy = policy();
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    firewall.release(id).await.unwrap();
+    let listings = firewall.nft.listings.borrow();
+    assert!(listings.iter().all(|listing| !listing.contains("other")));
+}
+
+#[test]
+fn local_dns_is_refused_at_once_but_never_more_than_postrouting_drops() {
+    let id = Uuid::new_v4();
+    let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
+    let wireguard = policy().with_dns(dns).unwrap();
+    let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
+    let target = mastervpn_core::openvpn::profile::OpenVpnProfile::parse(
+        include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+            .replace("1194", "53")
+            .into(),
+    )
+    .unwrap()
+    .remotes()[0]
+        .numeric_target()
+        .unwrap();
+    let openvpn = GuardPolicy::openvpn(&routes, &target).unwrap();
+    let mut refused = 0;
+    for policy in [&wireguard, &openvpn, &domain_policy(&["0.0.0.0/0"])] {
+        for index in [None, Some(42)] {
+            for destination in [
+                "192.0.2.2",
+                "198.51.100.1",
+                "203.0.113.9",
+                "10.8.0.1",
+                "2001:db8::5",
+            ] {
+                for interface in [1, 2, 42] {
+                    for mark in [0, routing::table_id(id).get()] {
+                        for (udp_port, tcp_port) in
+                            [(53, 0), (0, 53), (853, 0), (0, 443), (5355, 0), (51820, 0)]
+                        {
+                            let packet = Packet {
+                                destination: destination.parse().unwrap(),
+                                interface,
+                                mark,
+                                udp_port,
+                                tcp_port,
+                            };
+                            let sets = DomainElements::default();
+                            if !passes(policy, id, index, &packet, &sets, LOCAL_CHAIN) {
+                                refused += 1;
+                                assert!(!passes(policy, id, index, &packet, &sets, CHAIN));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused > 0);
+    // Old journals have no such chain, and their guards still verify.
+    let mut legacy = serde_json::to_value(&wireguard).unwrap();
+    legacy.as_object_mut().unwrap().remove("rejectLocalDns");
+    let legacy: GuardPolicy = serde_json::from_value(legacy).unwrap();
+    assert!(legacy.objects(id, None).iter().all(|object| {
+        object["chain"]["name"] != LOCAL_CHAIN && object["rule"]["chain"] != LOCAL_CHAIN
+    }));
+}
+
+#[tokio::test]
+async fn split_prefixes_are_one_set_lookup_and_listing_forms_do_not_matter() {
+    let prefixes: Vec<IpNet> = (0..200u32)
+        .map(|n| {
+            format!("10.{}.{}.0/24", n / 100, (n % 100) * 2)
+                .parse()
+                .unwrap()
+        })
+        .chain(["2001:db8::/48".parse().unwrap()])
+        .collect();
+    let routes = RoutePlan::from_destinations(&prefixes).unwrap();
+    let policy = GuardPolicy::compile(&routes, &["192.0.2.2:51820".parse().unwrap()]).unwrap();
+    let id = Uuid::new_v4();
+    let objects = policy.objects(id, None);
+    let protected = objects
+        .iter()
+        .filter(|object| {
+            object["rule"]["comment"]
+                .as_str()
+                .is_some_and(|tag| tag.ends_with(":protected"))
+        })
+        .count();
+    assert_eq!(protected, 2);
+    // nft may list adjacent or merged contents differently.
+    let forms = [
+        json!([{"prefix": {"addr": "198.51.100.0", "len": 25}}, {"prefix": {"addr": "198.51.100.128", "len": 25}}]),
+        json!([{"prefix": {"addr": "198.51.100.0", "len": 24}}]),
+        json!([{"range": ["198.51.100.0", "198.51.100.255"]}]),
+        json!([{"range": ["198.51.100.0", "198.51.100.9"]}, {"elem": {"val": "198.51.100.10"}}, {"range": ["198.51.100.11", "198.51.100.255"]}]),
+    ];
+    for form in &forms {
+        assert_eq!(
+            coverage(form, true).unwrap(),
+            coverage(&forms[0], true).unwrap()
+        );
+    }
+    assert!(coverage(&json!(["2001:db8::1"]), true).is_err());
+    assert!(coverage(&json!([{"range": ["198.51.100.9", "198.51.100.1"]}]), true).is_err());
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    // One address taken out of the protected set is a changed guard.
+    for object in firewall.nft.objects.borrow_mut().iter_mut() {
+        if object["set"]["name"] == "protected4" {
+            object["set"]["elem"][0] = json!({"range": ["10.0.0.1", "10.0.0.255"]});
+        }
+    }
+    assert_eq!(
+        firewall.verify(id, &policy, None).await,
+        Err(EngineError::FirewallVerification)
+    );
+}
+
+#[test]
+fn guards_recorded_before_prefix_sets_keep_their_rules() {
+    let routes = RoutePlan::from_destinations(&[
+        "10.0.0.0/8".parse().unwrap(),
+        "2001:db8::/32".parse().unwrap(),
+    ])
+    .unwrap();
+    let policy = GuardPolicy::compile(&routes, &["192.0.2.2:51820".parse().unwrap()]).unwrap();
+    let mut legacy = serde_json::to_value(&policy).unwrap();
+    assert_eq!(legacy["prefixSets"], true);
+    legacy.as_object_mut().unwrap().remove("prefixSets");
+    let legacy: GuardPolicy = serde_json::from_value(legacy).unwrap();
+    let id = Uuid::new_v4();
+    let objects = legacy.objects(id, None);
+    assert!(objects.iter().all(|object| object.get("set").is_none()));
+    assert_eq!(
+        objects
+            .iter()
+            .filter(|object| object["rule"]["comment"]
+                .as_str()
+                .is_some_and(|tag| tag.ends_with(":protected")))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn expired_direct_addresses_leave_both_direct_sets_in_one_batch() {
+    let ruled = domain_policy(&["0.0.0.0/0", "::/0"]);
+    let id = Uuid::new_v4();
+    let none = DomainElements::default();
+    assert_eq!(element_commands("delete", id, &ruled, &none).unwrap(), None);
+    let removed = DomainElements {
+        tunnel: Vec::new(),
+        direct: vec![
+            "198.51.100.7".parse().unwrap(),
+            "2001:db8::7".parse().unwrap(),
+        ],
+    };
+    let table = table_name(id);
+    assert_eq!(
+        element_commands("delete", id, &ruled, &removed).unwrap(),
+        Some(json!({"nftables": [
+            {"delete": {"element": {"family": "inet", "table": table,
+                "name": "domain_direct4", "elem": ["198.51.100.7"]}}},
+            {"delete": {"element": {"family": "inet", "table": table,
+                "name": "domain_direct6", "elem": ["2001:db8::7"]}}},
+        ]}))
+    );
+    assert_eq!(
+        element_commands("delete", id, &policy(), &removed),
+        Err(EngineError::InvalidConfiguration)
+    );
+}
+
+#[tokio::test]
+async fn the_dns_refusal_verifies_with_its_code_listed_by_number_or_name() {
+    let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
+    let policy = policy().with_dns(dns).unwrap();
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    let id = Uuid::new_v4();
+    firewall.arm(id, &policy).await.unwrap();
+    // As nft 1.0.9 lists it: no l4proto match, the code as a number.
+    let listed = firewall.nft.objects.borrow().clone();
+    let refusals: Vec<_> = listed
+        .iter()
+        .filter(|object| {
+            object["rule"]["chain"] == LOCAL_CHAIN
+                && object["rule"]["comment"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(":dns")
+        })
+        .collect();
+    assert_eq!(refusals.len(), 8);
+    for refusal in refusals {
+        assert_eq!(refusal["rule"]["expr"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            refusal["rule"]["expr"][1],
+            json!({"reject": {"type": "icmpx", "expr": 1}})
+        );
+    }
+    firewall.verify(id, &policy, None).await.unwrap();
+    for object in firewall.nft.objects.borrow_mut().iter_mut() {
+        if object["rule"]["chain"] == LOCAL_CHAIN
+            && object["rule"]["comment"]
+                .as_str()
+                .unwrap()
+                .ends_with(":dns")
+        {
+            object["rule"]["expr"][1]["reject"]["expr"] = json!("port-unreachable");
+        }
+    }
+    firewall.verify(id, &policy, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_guard_is_replaced_by_block_and_removed_by_release() {
+    let id = Uuid::new_v4();
+    let policy = policy();
+    for change in 0..3 {
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+            elements: None,
+        };
+        firewall.arm(id, &policy).await.unwrap();
+        firewall.permit(id, &policy, 42).await.unwrap();
+        let table = table_name(id);
+        {
+            let mut objects = firewall.nft.objects.borrow_mut();
+            match change {
+                // A protecting rule deleted.
+                0 => {
+                    let at = objects
+                        .iter()
+                        .rposition(|object| object["rule"]["chain"] == CHAIN)
+                        .unwrap();
+                    objects.remove(at);
+                }
+                // A rule added in front that lets everything out.
+                1 => objects.insert(
+                    2,
+                    json!({"rule": {"family": "inet", "table": table, "chain": CHAIN,
+                        "handle": 900, "expr": [{"accept": null}]}}),
+                ),
+                // An object of a kind the guard never makes.
+                _ => objects.push(
+                    json!({"counter": {"family": "inet", "table": table, "name": "c", "handle": 901}}),
+                ),
+            }
+        }
+        assert!(firewall.verify(id, &policy, Some(42)).await.is_err());
+        // Blocking restores the exact guard, without the tunnel exception.
+        firewall.block(id, &policy, Some(42)).await.unwrap();
+        firewall.verify(id, &policy, None).await.unwrap();
+        assert_eq!(
+            firewall
+                .nft
+                .objects
+                .borrow()
+                .iter()
+                .filter(|object| object.get("table").is_some())
+                .count(),
+            1
+        );
+        // A changed table is released too.
+        firewall.nft.objects.borrow_mut().push(
+            json!({"rule": {"family": "inet", "table": table, "chain": CHAIN,
+                "handle": 902, "expr": [{"accept": null}]}}),
+        );
+        firewall.release(id).await.unwrap();
+        assert!(firewall.nft.objects.borrow().is_empty());
+    }
 }

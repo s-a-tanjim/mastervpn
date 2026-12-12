@@ -11,7 +11,7 @@ use rtnetlink::{
     packet_route::{
         AddressFamily, RouteNetlinkMessage,
         address::{AddressAttribute, AddressFlags, AddressMessage},
-        route::{RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType},
+        route::{RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType},
         rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage},
     },
 };
@@ -296,30 +296,54 @@ impl LinuxRoutes {
                 .into_iter()
                 .filter(|route| route_table(route) == table)
                 .collect();
-            if routes.len() != expected.len() + blocked.len() + tunnel.len() + direct.len()
-                || tunnel.iter().any(|address| {
-                    !routes.iter().any(|route| {
-                        matches_route(route, index, table, **address, host_length(**address))
-                    })
-                })
-                || direct.iter().any(|address| {
-                    !routes
-                        .iter()
-                        .any(|route| matches_throw_route(route, table, **address))
-                })
-                || expected.iter().any(|prefix| {
-                    !routes.iter().any(|route| {
-                        matches_route(route, index, table, prefix.addr(), prefix.prefix_len())
-                    })
-                })
-                || blocked.iter().any(|prefix| {
-                    !routes.iter().any(|route| {
-                        matches_blocked_route(route, table, prefix.addr(), prefix.prefix_len())
-                    })
-                })
-            {
+            let wanted = Wanted {
+                expected: &expected,
+                blocked: &blocked,
+                tunnel: &tunnel,
+                direct: &direct,
+            };
+            if !table_matches(&routes, index, table, &wanted) {
                 return Err(EngineError::RoutingVerification);
             }
+        }
+        Ok(())
+    }
+
+    /// Removes learned host routes. Callers order this against the guard:
+    /// only direct (`throw`) routes are ever removed mid-session, before
+    /// their guard element, so the address falls back into the tunnel.
+    pub async fn remove_learned(
+        &self,
+        index: u32,
+        table: u32,
+        learned: &LearnedRoutes,
+        cancellable: bool,
+    ) -> Result<(), EngineError> {
+        let mut messages = Vec::with_capacity(learned.tunnel.len() + learned.direct.len());
+        for address in &learned.direct {
+            messages.push(throw_route_message(table, *address)?);
+        }
+        for address in &learned.tunnel {
+            messages.push(route_message(
+                index,
+                table,
+                *address,
+                host_length(*address),
+            )?);
+        }
+        for message in messages {
+            self.bounded(
+                async {
+                    self.handle
+                        .route()
+                        .del(message)
+                        .execute()
+                        .await
+                        .map_err(|_| EngineError::Netlink)
+                },
+                cancellable,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -584,46 +608,207 @@ fn throw_route_message(table: u32, address: IpAddr) -> Result<RouteMessage, Engi
         .build())
 }
 
+#[cfg(test)]
 fn matches_throw_route(route: &RouteMessage, table: u32, address: IpAddr) -> bool {
     route.header.kind == RouteType::Throw
         && matches_detached_route(route, table, address, host_length(address))
 }
 
+#[cfg(test)]
 fn matches_blocked_route(route: &RouteMessage, table: u32, address: IpAddr, prefix: u8) -> bool {
     route.header.kind == RouteType::Unreachable
         && matches_detached_route(route, table, address, prefix)
 }
 
+#[cfg(test)]
 fn matches_detached_route(route: &RouteMessage, table: u32, address: IpAddr, prefix: u8) -> bool {
+    identity_is(detached_route_identity(route, table), address, prefix)
+}
+
+/// One family's routes the session table must hold, exactly.
+struct Wanted<'a> {
+    expected: &'a [&'a ipnet::IpNet],
+    blocked: &'a [&'a ipnet::IpNet],
+    tunnel: &'a [&'a IpAddr],
+    direct: &'a [&'a IpAddr],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RouteKind {
+    Tunnel,
+    Throw,
+    Unreachable,
+}
+
+/// What a well-formed owned route stands for: kind, family, prefix length
+/// and destination (`None`: a default route reported without one).
+type RouteKey = (RouteKind, bool, u8, Option<IpAddr>);
+
+/// The session table holds exactly `wanted`: as many routes as wanted, and
+/// each wanted route present. Equivalent to asking `matches_route` and
+/// friends of every route for every wanted entry, but indexes the dump once
+/// so thousands of learned addresses cost O(learned + routes).
+fn table_matches(routes: &[RouteMessage], index: u32, table: u32, wanted: &Wanted) -> bool {
+    if routes.len()
+        != wanted.expected.len() + wanted.blocked.len() + wanted.tunnel.len() + wanted.direct.len()
+    {
+        return false;
+    }
+    let present: HashSet<RouteKey> = routes
+        .iter()
+        .filter_map(|route| route_key(route, index, table))
+        .collect();
+    let has = |kind: RouteKind, address: IpAddr, prefix: u8| {
+        present.contains(&(kind, address.is_ipv4(), prefix, Some(address)))
+            || (prefix == 0 && present.contains(&(kind, address.is_ipv4(), 0, None)))
+    };
+    wanted
+        .tunnel
+        .iter()
+        .all(|address| has(RouteKind::Tunnel, **address, host_length(**address)))
+        && wanted
+            .direct
+            .iter()
+            .all(|address| has(RouteKind::Throw, **address, host_length(**address)))
+        && wanted
+            .expected
+            .iter()
+            .all(|prefix| has(RouteKind::Tunnel, prefix.addr(), prefix.prefix_len()))
+        && wanted
+            .blocked
+            .iter()
+            .all(|prefix| has(RouteKind::Unreachable, prefix.addr(), prefix.prefix_len()))
+}
+
+fn route_key(route: &RouteMessage, index: u32, table: u32) -> Option<RouteKey> {
+    if let Some((destination, ipv4, prefix)) = tunnel_route_identity(route, index, table) {
+        return Some((RouteKind::Tunnel, ipv4, prefix, destination));
+    }
+    let (destination, ipv4, prefix) = detached_route_identity(route, table)?;
+    let kind = match route.header.kind {
+        RouteType::Throw => RouteKind::Throw,
+        RouteType::Unreachable => RouteKind::Unreachable,
+        _ => return None,
+    };
+    Some((kind, ipv4, prefix, destination))
+}
+
+/// The family of a route message as an `is_ipv4` flag, if it is IP.
+fn route_family(route: &RouteMessage) -> Option<bool> {
+    match route.header.address_family {
+        AddressFamily::Inet => Some(true),
+        AddressFamily::Inet6 => Some(false),
+        _ => None,
+    }
+}
+
+/// A destination attribute as an address of the route's own family.
+fn destination_address(value: &RouteAddress, ipv4: bool) -> Option<IpAddr> {
+    match value {
+        RouteAddress::Inet(address) if ipv4 => Some(IpAddr::V4(*address)),
+        RouteAddress::Inet6(address) if !ipv4 => Some(IpAddr::V6(*address)),
+        _ => None,
+    }
+}
+
+/// A route's destination, family and prefix length if it is an owned
+/// tunnel route through `index` in `table`; `None` destination means none
+/// was reported.
+fn tunnel_route_identity(
+    route: &RouteMessage,
+    index: u32,
+    table: u32,
+) -> Option<(Option<IpAddr>, bool, u8)> {
+    let ipv4 = route_family(route)?;
+    if route_table(route) != table
+        || route.header.source_prefix_length != 0
+        || route.header.tos != 0
+        || route.header.protocol != PROTOCOL
+        || route.header.kind != RouteType::Unicast
+        || route.header.scope
+            != if ipv4 {
+                RouteScope::Link
+            } else {
+                RouteScope::Universe
+            }
+    {
+        return None;
+    }
+    let mut destination = None;
+    let mut output = None;
+    let mut metric = None;
+    let mut seen = Vec::with_capacity(route.attributes.len());
+    for attribute in &route.attributes {
+        let kind = discriminant(attribute);
+        if seen.contains(&kind) {
+            return None;
+        }
+        seen.push(kind);
+        match attribute {
+            RouteAttribute::Destination(value) => {
+                destination = Some(destination_address(value, ipv4)?);
+            }
+            RouteAttribute::Oif(value) => output = Some(*value),
+            RouteAttribute::Priority(value) => metric = Some(*value),
+            RouteAttribute::Table(_)
+            | RouteAttribute::Preference(_)
+            | RouteAttribute::CacheInfo(_) => {}
+            _ => return None,
+        }
+    }
+    let prefix = route.header.destination_prefix_length;
+    (output == Some(index) && metric == Some(METRIC) && (destination.is_some() || prefix == 0))
+        .then_some((destination, ipv4, prefix))
+}
+
+/// Like [`tunnel_route_identity`], for an owned unreachable or throw route.
+fn detached_route_identity(route: &RouteMessage, table: u32) -> Option<(Option<IpAddr>, bool, u8)> {
+    let ipv4 = route_family(route)?;
     if !owns_blocked_route(route, table)
-        || route.header.address_family != address_family(address)
-        || route.header.destination_prefix_length != prefix
         || route.header.source_prefix_length != 0
         || route.header.tos != 0
         || route.header.scope != RouteScope::Universe
     {
-        return false;
+        return None;
     }
     let mut destination = None;
     let mut metric = None;
-    let mut seen = HashSet::new();
+    let mut seen = Vec::with_capacity(route.attributes.len());
     for attribute in &route.attributes {
-        if !seen.insert(discriminant(attribute)) {
-            return false;
+        let kind = discriminant(attribute);
+        if seen.contains(&kind) {
+            return None;
         }
+        seen.push(kind);
         match attribute {
-            RouteAttribute::Destination(value) => destination = Some(value.clone()),
+            RouteAttribute::Destination(value) => {
+                destination = Some(destination_address(value, ipv4)?);
+            }
             RouteAttribute::Priority(value) => metric = Some(*value),
             // IPv6 reports unreachable routes on the loopback device.
             RouteAttribute::Oif(1)
             | RouteAttribute::Table(_)
             | RouteAttribute::Preference(_)
             | RouteAttribute::CacheInfo(_) => {}
-            _ => return false,
+            _ => return None,
         }
     }
-    metric == Some(METRIC)
-        && (destination == Some(address.into()) || (prefix == 0 && destination.is_none()))
+    let prefix = route.header.destination_prefix_length;
+    (metric == Some(METRIC) && (destination.is_some() || prefix == 0)).then_some((
+        destination,
+        ipv4,
+        prefix,
+    ))
+}
+
+/// Whether an identity stands for `address`/`prefix`.
+#[cfg(test)]
+fn identity_is(identity: Option<(Option<IpAddr>, bool, u8)>, address: IpAddr, prefix: u8) -> bool {
+    identity.is_some_and(|(destination, ipv4, length)| {
+        ipv4 == address.is_ipv4()
+            && length == prefix
+            && (destination == Some(address) || (prefix == 0 && destination.is_none()))
+    })
 }
 
 fn route_table(route: &RouteMessage) -> u32 {
@@ -721,6 +906,7 @@ fn owns_rule(rule: &RuleMessage, table: u32) -> bool {
     })
 }
 
+#[cfg(test)]
 fn matches_route(
     route: &RouteMessage,
     index: u32,
@@ -728,43 +914,7 @@ fn matches_route(
     address: IpAddr,
     prefix: u8,
 ) -> bool {
-    if route_table(route) != table
-        || route.header.address_family != address_family(address)
-        || route.header.destination_prefix_length != prefix
-        || route.header.source_prefix_length != 0
-        || route.header.tos != 0
-        || route.header.protocol != PROTOCOL
-        || route.header.kind != RouteType::Unicast
-        || route.header.scope
-            != if address.is_ipv4() {
-                RouteScope::Link
-            } else {
-                RouteScope::Universe
-            }
-    {
-        return false;
-    }
-    let mut destination = None;
-    let mut output = None;
-    let mut metric = None;
-    let mut seen = HashSet::new();
-    for attribute in &route.attributes {
-        if !seen.insert(discriminant(attribute)) {
-            return false;
-        }
-        match attribute {
-            RouteAttribute::Destination(value) => destination = Some(value.clone()),
-            RouteAttribute::Oif(value) => output = Some(*value),
-            RouteAttribute::Priority(value) => metric = Some(*value),
-            RouteAttribute::Table(_)
-            | RouteAttribute::Preference(_)
-            | RouteAttribute::CacheInfo(_) => {}
-            _ => return false,
-        }
-    }
-    output == Some(index)
-        && metric == Some(METRIC)
-        && (destination == Some(address.into()) || (prefix == 0 && destination.is_none()))
+    identity_is(tunnel_route_identity(route, index, table), address, prefix)
 }
 
 fn standard_rules<'a>(rules: impl Iterator<Item = &'a RuleMessage>) -> bool {

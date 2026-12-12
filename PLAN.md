@@ -274,7 +274,7 @@ A VPN routes IP packets and never sees a URL path, which is inside TLS. "URL rul
 - A name that a ruled name's answer points to through CNAME keeps that rule's exit for the session, because a caching resolver later asks for the target by name. A pattern that matches the target itself wins.
 - The longest matching suffix wins among domain rules. Explicit CIDR rules always win over domain rules, so a DNS answer cannot move an address out of a network the user wired by hand. Domain rules only redirect addresses otherwise governed by "everything else".
 - Bound the input: about 256 patterns per map and about 4096 learned addresses per session.
-- Learned addresses stay for the whole session so a live connection never changes exit mid-stream.
+- Tunnel-ruled (and withheld) learned addresses stay for the whole session: without them the address would leave directly. Direct-ruled ones fall back into the tunnel, so they expire 15 minutes after their answer's TTL and are evicted, least recently answered first, when the session is full; a full session fails a tunnel-ruled query only when nothing can be evicted.
 
 **Enforcement.**
 

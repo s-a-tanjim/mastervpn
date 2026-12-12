@@ -109,6 +109,13 @@ pub struct Answer {
     additional_opt: Option<(usize, usize)>,
 }
 
+impl Answer {
+    /// The TTL, in seconds, of the answer record that carried an address.
+    pub fn ttl(&self, record: usize) -> Option<u32> {
+        self.records.get(record).map(|record| record.ttl)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
     owner: Vec<Vec<u8>>,
@@ -680,6 +687,8 @@ mod tests {
         reply.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
         let answer = inspect_answer(&parsed, &reply).unwrap();
         assert_eq!(answer.addresses.len(), 2);
+        assert_eq!(answer.ttl(answer.addresses[0].record), Some(300));
+        assert_eq!(answer.ttl(99), None);
         let rebuilt = without_records(&parsed, &reply, &answer, &BTreeSet::from([1])).unwrap();
         let again = inspect_answer(&parsed, &rebuilt).unwrap();
         assert_eq!(

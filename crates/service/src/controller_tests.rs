@@ -51,6 +51,7 @@ impl<C> Platform for Fake<C> {
     async fn inspect(
         &mut self,
         _: bool,
+        _: crate::executor::Depth,
         _: Option<&Self::Configuration>,
         _: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {

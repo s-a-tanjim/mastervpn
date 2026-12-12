@@ -114,6 +114,37 @@ struct Protected<S: TransportEngine, B: TunBackend> {
     retry_ready: bool,
     dns_uncertain: bool,
     guard_armed: bool,
+    freshness: Freshness,
+}
+
+/// When the full host check last passed, so polling the engine does not
+/// repeat it many times a second. Anything that approves or changes host
+/// state checks afresh; so does any change of the tunnel device.
+#[derive(Debug)]
+pub(super) struct Freshness {
+    checked: Option<(tokio::time::Instant, Option<u32>)>,
+    /// How old a passed check may be and still count.
+    pub max_age: std::time::Duration,
+}
+
+impl Default for Freshness {
+    fn default() -> Self {
+        Self {
+            checked: None,
+            max_age: std::time::Duration::ZERO,
+        }
+    }
+}
+
+impl Freshness {
+    fn valid(&self, index: Option<u32>) -> bool {
+        self.checked
+            .is_some_and(|(at, checked)| checked == index && at.elapsed() < self.max_age)
+    }
+    /// The next cached check runs in full.
+    pub fn expire(&mut self) {
+        self.checked = None;
+    }
 }
 
 impl<S: TransportEngine, B: TunBackend> Drop for Protected<S, B> {
@@ -210,7 +241,26 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             .start()?;
         Ok(())
     }
+    /// The full host check, or the last one if it is still fresh.
+    async fn verify_cached(&mut self) -> Result<(), EngineError> {
+        if self
+            .freshness
+            .valid(self.tunnel.as_ref().map(|t| t.device.index))
+        {
+            return self.current();
+        }
+        self.verify().await
+    }
     async fn verify(&mut self) -> Result<(), EngineError> {
+        self.freshness.expire();
+        self.verify_host().await?;
+        self.freshness.checked = Some((
+            tokio::time::Instant::now(),
+            self.tunnel.as_ref().map(|t| t.device.index),
+        ));
+        Ok(())
+    }
+    async fn verify_host(&mut self) -> Result<(), EngineError> {
         self.current()?;
         if let Some(tunnel) = &self.tunnel {
             let index = tunnel.device.index;
@@ -244,6 +294,7 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
         self.current()
     }
     async fn failed(&mut self) -> Result<(), EngineError> {
+        self.freshness.expire();
         self.stop();
         self.backend.stop_forwarder();
         self.backend.stop_latency();
@@ -292,11 +343,17 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             .ok_or(EngineError::NotRunning)?
             .transport_offer()?;
         // Even while Core waits or uses an approved socket, observe guard loss.
-        self.verify().await?;
+        // Releasing a socket always follows a fresh check.
+        let pending = !matches!(offer.state, 0 | 2 | 3);
+        if pending {
+            self.verify().await?;
+        } else {
+            self.verify_cached().await?;
+        }
         // The worker can fail during awaited policy inspection and close the
         // copied offer. Preserve its typed cause before treating that as bad metadata.
         self.engine_failure()?;
-        if matches!(offer.state, 0 | 2 | 3) {
+        if !pending {
             return Ok(false);
         }
         let review = TransportReview::compile(
@@ -375,6 +432,7 @@ impl<S: TransportEngine> GuardedTransport<S> {
             retry_ready: false,
             dns_uncertain: false,
             guard_armed: false,
+            freshness: Default::default(),
         };
         Ok(Self {
             inner: inner.begin(owner, profile).await?,
@@ -407,7 +465,7 @@ impl<S: ObservedEngine, B: TunBackend> Protected<S, B> {
         result
     }
     async fn observe_inner(&mut self) -> Result<EngineObservation, EngineError> {
-        self.verify().await?;
+        self.verify_cached().await?;
         self.engine_failure()?;
         let engine = self.engine.as_mut().ok_or(EngineError::NotRunning)?;
         let value =
@@ -480,7 +538,20 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             .as_mut()
             .ok_or(EngineError::NotRunning)?
             .tun_offer()?;
-        self.verify().await?;
+        // Building or replacing a tunnel always follows a fresh check.
+        let settled = match &self.tunnel {
+            Some(tunnel) => {
+                matches!(offer.state, 8 | 9)
+                    && offer.generation == tunnel.plan.generation()
+                    && !tunnel_closed(&offer, tunnel)
+            }
+            None => matches!(offer.state, 0 | 1),
+        };
+        if settled {
+            self.verify_cached().await?;
+        } else {
+            self.verify().await?;
+        }
         self.engine_failure()?;
         if let Some(tunnel) = &self.tunnel {
             if tunnel_closed(&offer, tunnel) {

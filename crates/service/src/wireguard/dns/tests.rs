@@ -275,3 +275,58 @@ fn broker_errors_cannot_be_mistaken_for_a_rejected_mutation() {
         assert_eq!(mutation_error(name), EngineError::DnsConflict);
     }
 }
+
+#[test]
+fn one_get_all_reply_decodes_every_property_a_check_needs() {
+    use std::collections::HashMap;
+    use zbus::zvariant::{Value, serialized::Context, to_bytes};
+    let context = Context::new_dbus(zbus::zvariant::LE, 0);
+    let mut link: HashMap<&str, Value> = HashMap::new();
+    link.insert(
+        "DNSEx",
+        Value::from(vec![(
+            libc::AF_INET,
+            vec![10u8, 8, 0, 1],
+            0u16,
+            String::new(),
+        )]),
+    );
+    link.insert("Domains", Value::from(vec![(".".to_owned(), true)]));
+    link.insert("DefaultRoute", Value::from(true));
+    link.insert("LLMNR", Value::from("no"));
+    link.insert("MulticastDNS", Value::from("no"));
+    link.insert("DNSOverTLS", Value::from("no"));
+    link.insert("ScopesMask", Value::from(1u64));
+    let (decoded, _): (LinkProperties, _) =
+        to_bytes(context, &link).unwrap().deserialize().unwrap();
+    assert_eq!(
+        decode_servers(decoded.servers).unwrap(),
+        ["10.8.0.1".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(decoded.domains, [(".".to_owned(), true)]);
+    assert!(decoded.default_route);
+    assert_eq!(
+        (
+            decoded.llmnr.as_str(),
+            decoded.mdns.as_str(),
+            decoded.tls.as_str()
+        ),
+        ("no", "no", "no")
+    );
+    let mut manager: HashMap<&str, Value> = HashMap::new();
+    manager.insert("ResolvConfMode", Value::from("stub"));
+    manager.insert("DNSStubListener", Value::from("yes"));
+    manager.insert("DNSOverTLS", Value::from("no"));
+    manager.insert("Domains", Value::from(Vec::<(i32, String, bool)>::new()));
+    let (decoded, _): (ManagerProperties, _) =
+        to_bytes(context, &manager).unwrap().deserialize().unwrap();
+    assert_eq!(decoded.mode, "stub");
+    // A resolver missing a property fails the check rather than passing it.
+    link.remove("DNSEx");
+    assert!(
+        to_bytes(context, &link)
+            .unwrap()
+            .deserialize::<LinkProperties>()
+            .is_err()
+    );
+}

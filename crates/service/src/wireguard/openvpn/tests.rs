@@ -214,6 +214,7 @@ fn fixture(
             retry_ready: false,
             dns_uncertain: false,
             guard_armed: false,
+            freshness: Default::default(),
         },
         observed,
         cancel,

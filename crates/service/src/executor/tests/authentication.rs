@@ -436,10 +436,13 @@ async fn authentication_timer_reports_expiry_without_restarting_its_deadline() {
             attempt: effect.attempt,
             action,
         }),
-        &ConnectionSnapshot {
-            protection: ProtectionState::Blocking,
-            ..ConnectionSnapshot::default()
-        },
+        Situation::of(
+            &ConnectionSnapshot {
+                protection: ProtectionState::Blocking,
+                ..ConnectionSnapshot::default()
+            },
+            Depth::Full,
+        ),
         None,
         cancel,
         Arc::new(crate::clock::boot_time),
@@ -455,7 +458,7 @@ async fn authentication_timer_reports_expiry_without_restarting_its_deadline() {
             attempt: effect.attempt,
             action: Action::WaitAuthentication { deadline },
         }),
-        &ConnectionSnapshot::default(),
+        Situation::of(&ConnectionSnapshot::default(), Depth::Full),
         None,
         cancel,
         Arc::new(|| None),

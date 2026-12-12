@@ -55,10 +55,11 @@ jobs:
                          and item.get("target", {}).get("kind") == ["lib"]
                          and item.get("profile", {}).get("test") and item.get("executable")]
           assert len(executables) == 1, "Expected one service test binary"
-          subprocess.run(["sudo", "unshare", "--net", "--mount", "--propagation", "private", "--fork",
-                          executables[0], "--ignored", "--exact",
-                          "network_changes::tests::kernel_link_change_reaches_monitor"],
-                         check=True, timeout=30)
+          for test in ["network_changes::tests::kernel_link_change_reaches_monitor",
+                       "network_changes::tests::nftables_changes_reach_monitor_except_set_elements"]:
+              subprocess.run(["sudo", "unshare", "--net", "--mount", "--propagation", "private", "--fork",
+                              executables[0], "--ignored", "--exact", test],
+                             check=True, timeout=30)
           PY
       - name: Check opt-in Linux desktop controls
         if: runner.os == 'Linux'

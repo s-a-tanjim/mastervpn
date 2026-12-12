@@ -16,6 +16,8 @@ use uuid::Uuid;
 const MAX_DOCUMENT: usize = 512 * 1024;
 const MAX_OBJECTS: usize = 4096;
 const CHAIN: &str = "egress";
+/// Answers this host's own off-tunnel DNS at once (see `reject_local_dns`).
+const LOCAL_CHAIN: &str = "local_dns";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -33,6 +35,17 @@ pub(super) struct GuardPolicy {
     // Domain rules: the journal records the rules, never learned addresses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     domains: Option<GuardDomains>,
+    /// The host's own blocked DNS is refused in the output hook instead of
+    /// dropped in postrouting, so resolvers fail over at once instead of
+    /// waiting out their timeouts. Absent in older journals, whose guards
+    /// lack the chain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reject_local_dns: bool,
+    /// Protected and blocked prefixes live in interval sets, one lookup per
+    /// packet, instead of one rule per prefix. Absent in older journals,
+    /// whose guards hold the rules.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prefix_sets: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +109,8 @@ impl GuardPolicy {
             dns: None,
             transport: None,
             domains: None,
+            reject_local_dns: true,
+            prefix_sets: true,
         };
         policy.validate()?;
         Ok(policy)
@@ -109,6 +124,8 @@ impl GuardPolicy {
             dns: None,
             transport: Some(target.protocol()),
             domains: None,
+            reject_local_dns: true,
+            prefix_sets: true,
         };
         policy.validate()?;
         Ok(policy)
@@ -210,6 +227,16 @@ impl GuardPolicy {
                 );
             }
         }
+        if self.prefix_sets {
+            for (name, ipv4, prefixes) in self.prefix_sets() {
+                objects.push(
+                    json!({"set": {"family": "inet", "table": table, "name": name,
+                    "type": if ipv4 { "ipv4_addr" } else { "ipv6_addr" },
+                    "flags": ["interval"],
+                    "elem": prefixes.iter().map(|prefix| element(*prefix)).collect::<Vec<_>>()}}),
+                );
+            }
+        }
         objects.push(
             json!({"chain": {"family": "inet", "table": table, "name": CHAIN,
                 "type": "filter", "hook": "postrouting", "prio": 300, "policy": "accept"}}),
@@ -266,17 +293,16 @@ impl GuardPolicy {
             expressions.push(json!({"accept": null}));
             rule("tunnel", expressions);
         }
-        if self.dns.is_some() || self.is_openvpn() {
-            for protocol in ["udp", "tcp"] {
-                for port in [53, 853, 5353, 5355] {
-                    rule(
-                        "dns",
-                        vec![
-                            equal(payload(protocol, "dport"), json!(port)),
-                            json!({"drop": null}),
-                        ],
-                    );
-                }
+        let blocks_dns = self.dns.is_some() || self.is_openvpn();
+        if blocks_dns {
+            for (protocol, port) in DNS_PORTS {
+                rule(
+                    "dns",
+                    vec![
+                        equal(payload(protocol, "dport"), json!(port)),
+                        json!({"drop": null}),
+                    ],
+                );
             }
         }
         // Learned direct addresses leave the protected set; DNS stays blocked.
@@ -296,7 +322,34 @@ impl GuardPolicy {
                 }
             }
         }
-        for prefix in &self.destinations {
+        let sets = if self.prefix_sets {
+            self.prefix_sets()
+        } else {
+            Vec::new()
+        };
+        let in_set = |kind: &str, ipv4: bool| {
+            sets.iter()
+                .find(|(name, family, _)| name.starts_with(kind) && *family == ipv4)
+                .map(|(name, _, _)| by_set(name, ipv4))
+        };
+        let whole = |ipv4: bool| {
+            self.destinations
+                .iter()
+                .any(|prefix| prefix.prefix_len() == 0 && prefix.addr().is_ipv4() == ipv4)
+        };
+        if self.prefix_sets {
+            for ipv4 in [true, false] {
+                let destination = if whole(ipv4) {
+                    Some(equal(meta("nfproto"), json!(if ipv4 { 2 } else { 10 })))
+                } else {
+                    in_set("protected", ipv4)
+                };
+                if let Some(destination) = destination {
+                    rule("protected", vec![destination, json!({"drop": null})]);
+                }
+            }
+        }
+        for prefix in self.destinations.iter().filter(|_| !self.prefix_sets) {
             let family = if prefix.addr().is_ipv4() { "ip" } else { "ip6" };
             let destination = if prefix.prefix_len() == 0 {
                 equal(
@@ -325,7 +378,14 @@ impl GuardPolicy {
                 }
             }
         }
-        for prefix in &self.blocked {
+        if self.prefix_sets {
+            for ipv4 in [true, false] {
+                if let Some(blocked) = in_set("blocked", ipv4) {
+                    rule("blocked", vec![blocked, json!({"drop": null})]);
+                }
+            }
+        }
+        for prefix in self.blocked.iter().filter(|_| !self.prefix_sets) {
             let family = if prefix.addr().is_ipv4() { "ip" } else { "ip6" };
             rule(
                 "blocked",
@@ -340,9 +400,190 @@ impl GuardPolicy {
                 ],
             );
         }
+        if blocks_dns && self.reject_local_dns {
+            self.local_dns(&mut objects, id, index);
+        }
         objects
     }
+
+    /// (name, ipv4, prefixes) for each non-empty interval set. A family whose
+    /// whole space is protected needs no set: one rule matches the family.
+    fn prefix_sets(&self) -> Vec<(&'static str, bool, Vec<IpNet>)> {
+        let mut sets = Vec::new();
+        for (kind, prefixes) in [
+            ("protected", &self.destinations),
+            ("blocked", &self.blocked),
+        ] {
+            for ipv4 in [true, false] {
+                let family: Vec<IpNet> = prefixes
+                    .iter()
+                    .copied()
+                    .filter(|prefix| prefix.addr().is_ipv4() == ipv4)
+                    .collect();
+                if family.is_empty() || family.iter().any(|prefix| prefix.prefix_len() == 0) {
+                    continue;
+                }
+                let name = match (kind, ipv4) {
+                    ("protected", true) => "protected4",
+                    ("protected", false) => "protected6",
+                    (_, true) => "blocked4",
+                    (_, false) => "blocked6",
+                };
+                sets.push((name, ipv4, family));
+            }
+        }
+        sets
+    }
+
+    /// The same exceptions as the egress chain, then a refusal for every DNS
+    /// port that chain drops. It only answers sooner: whatever it refuses,
+    /// postrouting would drop.
+    fn local_dns(&self, objects: &mut Vec<Value>, id: Uuid, index: Option<u32>) {
+        let table = table_name(id);
+        objects.push(
+            json!({"chain": {"family": "inet", "table": table, "name": LOCAL_CHAIN,
+                "type": "filter", "hook": "output", "prio": 300, "policy": "accept"}}),
+        );
+        let mut rule = |tag: &str, expr: Vec<Value>| {
+            objects.push(json!({"rule": {
+                "family": "inet", "table": table, "chain": LOCAL_CHAIN,
+                "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
+            }}))
+        };
+        rule(
+            "loopback",
+            vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
+        );
+        for endpoint in &self.endpoints {
+            if !DNS_PORTS.iter().any(|(_, port)| *port == endpoint.port()) {
+                continue;
+            }
+            let family = if endpoint.is_ipv4() { "ip" } else { "ip6" };
+            rule(
+                "transport",
+                vec![
+                    equal(meta("mark"), json!(routing::table_id(id).get())),
+                    equal(payload(family, "daddr"), json!(endpoint.ip().to_string())),
+                    json!({"accept": null}),
+                ],
+            );
+        }
+        if let Some(index) = index {
+            let mut expressions = vec![equal(meta("oif"), json!(index))];
+            if self.is_openvpn() {
+                expressions.push(equal(meta("oifname"), json!(super::openvpn::tun_name(id))));
+            }
+            expressions.push(json!({"accept": null}));
+            rule("tunnel", expressions);
+        }
+        for (protocol, port) in DNS_PORTS {
+            rule(
+                "dns",
+                vec![
+                    equal(payload(protocol, "dport"), json!(port)),
+                    // The port's protocol match implies the l4proto one, and
+                    // nft lists it without; 1 is ICMPX port unreachable.
+                    json!({"reject": {"type": "icmpx", "expr": PORT_UNREACHABLE}}),
+                ],
+            );
+        }
+    }
 }
+
+/// A set element for one prefix: a single address is listed bare.
+fn element(prefix: IpNet) -> Value {
+    if prefix.prefix_len() == prefix.max_prefix_len() {
+        json!(prefix.addr().to_string())
+    } else {
+        json!({"prefix": {"addr": prefix.addr().to_string(), "len": prefix.prefix_len()}})
+    }
+}
+
+const PREFIX_SETS: [&str; 4] = ["protected4", "protected6", "blocked4", "blocked6"];
+
+/// The addresses an interval set's listing covers, as merged inclusive
+/// ranges. nft may list the same contents as prefixes, ranges or single
+/// addresses, merged or not; only what they cover is compared.
+fn covered(elements: &Value, ipv4: bool) -> Result<Vec<(u128, u128)>, EngineError> {
+    let address = |value: &Value| -> Result<u128, EngineError> {
+        match value.as_str().and_then(|text| text.parse::<IpAddr>().ok()) {
+            Some(IpAddr::V4(address)) if ipv4 => Ok(u32::from(address).into()),
+            Some(IpAddr::V6(address)) if !ipv4 => Ok(u128::from(address)),
+            _ => Err(EngineError::FirewallVerification),
+        }
+    };
+    let mut ranges = elements
+        .as_array()
+        .ok_or(EngineError::FirewallVerification)?
+        .iter()
+        .map(|element| {
+            // Element statements (timeouts, counters) wrap the value.
+            let element = element.get("elem").map_or(element, |inner| &inner["val"]);
+            if let Some(prefix) = element.get("prefix") {
+                let net: IpNet = format!(
+                    "{}/{}",
+                    prefix["addr"]
+                        .as_str()
+                        .ok_or(EngineError::FirewallVerification)?,
+                    prefix["len"]
+                        .as_u64()
+                        .ok_or(EngineError::FirewallVerification)?
+                )
+                .parse()
+                .map_err(|_| EngineError::FirewallVerification)?;
+                let start = address(&json!(net.network().to_string()))?;
+                let end = address(&json!(net.broadcast().to_string()))?;
+                Ok((start, end))
+            } else if let Some(range) = element.get("range").and_then(Value::as_array) {
+                match range.as_slice() {
+                    [start, end] => Ok((address(start)?, address(end)?)),
+                    _ => Err(EngineError::FirewallVerification),
+                }
+            } else {
+                let value = address(element)?;
+                Ok((value, value))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    ranges.sort();
+    let mut merged: Vec<(u128, u128)> = Vec::new();
+    for (start, end) in ranges {
+        if start > end {
+            return Err(EngineError::FirewallVerification);
+        }
+        match merged.last_mut() {
+            Some(last) if start <= last.1.saturating_add(1) => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Ok(merged)
+}
+
+/// `covered` in a comparable form (JSON numbers cannot hold IPv6 addresses).
+fn coverage(elements: &Value, ipv4: bool) -> Result<Value, EngineError> {
+    Ok(json!(
+        covered(elements, ipv4)?
+            .iter()
+            .map(|(start, end)| format!("{start:x}-{end:x}"))
+            .collect::<Vec<_>>()
+    ))
+}
+
+/// NFT_REJECT_ICMPX_PORT_UNREACH.
+const PORT_UNREACHABLE: u8 = 1;
+
+/// Resolver traffic the guard keeps off the uplink: classic DNS, DNS over TLS,
+/// multicast DNS and LLMNR.
+const DNS_PORTS: [(&str, u16); 8] = [
+    ("udp", 53),
+    ("udp", 853),
+    ("udp", 5353),
+    ("udp", 5355),
+    ("tcp", 53),
+    ("tcp", 853),
+    ("tcp", 5353),
+    ("tcp", 5355),
+];
 
 pub(super) fn table_name(id: Uuid) -> String {
     format!("mvpn_{}", id.simple())
@@ -358,9 +599,22 @@ fn equal(left: Value, right: Value) -> Value {
     json!({"match": {"op": "==", "left": left, "right": right}})
 }
 
+/// What one listing covers. The guard never reads the whole ruleset: other
+/// software's tables can be large, and none of them matter except flowtables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Listing<'a> {
+    /// Every table's header, without contents.
+    Tables,
+    /// Every flowtable: offloaded flows would bypass the guard's chain.
+    Flowtables,
+    /// One inet table with everything in it.
+    Table(&'a str),
+}
+
 pub(super) trait Nft {
-    async fn run(&self, commands: Option<Value>, cancellable: bool)
-    -> Result<Vec<u8>, EngineError>;
+    /// Applies `commands` as one transaction.
+    async fn run(&self, commands: Value, cancellable: bool) -> Result<Vec<u8>, EngineError>;
+    async fn list(&self, listing: Listing<'_>, cancellable: bool) -> Result<Vec<u8>, EngineError>;
 }
 
 pub(super) struct LinuxNft {
@@ -373,33 +627,20 @@ impl LinuxNft {
     }
 }
 
-impl Nft for LinuxNft {
-    async fn run(
+impl LinuxNft {
+    async fn helper(
         &self,
-        commands: Option<Value>,
+        args: &[&str],
+        input: Option<&[u8]>,
         cancellable: bool,
     ) -> Result<Vec<u8>, EngineError> {
         let program = trusted_program(&["/usr/sbin/nft", "/usr/bin/nft"])
             .map_err(|_| EngineError::FirewallHelperUnavailable)?;
-        let bytes = commands
-            .map(|value| serde_json::to_vec(&value))
-            .transpose()
-            .map_err(|_| EngineError::InvalidConfiguration)?;
-        if bytes
-            .as_ref()
-            .is_some_and(|bytes| bytes.len() > MAX_DOCUMENT)
-        {
-            return Err(EngineError::InvalidConfiguration);
-        }
         let (_sender, cleanup) = watch::channel(false);
         run_helper_bounded(
             &program,
-            if bytes.is_some() {
-                &["-j", "-n", "-f", "-"]
-            } else {
-                &["-j", "-n", "list", "ruleset"]
-            },
-            bytes.as_deref(),
+            args,
+            input,
             if cancellable {
                 self.cancellation.clone()
             } else {
@@ -417,6 +658,26 @@ impl Nft for LinuxNft {
                 error
             }
         })
+    }
+}
+
+impl Nft for LinuxNft {
+    async fn run(&self, commands: Value, cancellable: bool) -> Result<Vec<u8>, EngineError> {
+        let bytes = serde_json::to_vec(&commands).map_err(|_| EngineError::InvalidConfiguration)?;
+        if bytes.len() > MAX_DOCUMENT {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        self.helper(&["-j", "-n", "-f", "-"], Some(&bytes), cancellable)
+            .await
+    }
+
+    async fn list(&self, listing: Listing<'_>, cancellable: bool) -> Result<Vec<u8>, EngineError> {
+        let args: &[&str] = match listing {
+            Listing::Tables => &["-j", "-n", "list", "tables"],
+            Listing::Flowtables => &["-j", "-n", "list", "flowtables"],
+            Listing::Table(name) => &["-j", "-n", "list", "table", "inet", name],
+        };
+        self.helper(args, None, cancellable).await
     }
 }
 
@@ -445,12 +706,41 @@ impl<N> Firewall<N> {
 }
 
 impl<N: Nft> Firewall<N> {
-    async fn snapshot(&self, cancellable: bool) -> Result<Snapshot, EngineError> {
-        Snapshot::read(&self.nft.run(None, cancellable).await?)
+    /// Flowtables plus this session's own table, if it exists.
+    async fn snapshot(&self, id: Uuid, cancellable: bool) -> Result<Snapshot, EngineError> {
+        let name = table_name(id);
+        let mut objects = Snapshot::read(&self.nft.list(Listing::Flowtables, cancellable).await?)?
+            .objects
+            .into_iter()
+            .filter(|object| object.get("flowtable").is_some())
+            .collect::<Vec<_>>();
+        if self.exists(&name, cancellable).await? {
+            match self.nft.list(Listing::Table(&name), cancellable).await {
+                Ok(bytes) => objects.extend(Snapshot::read(&bytes)?.objects),
+                // Deleted between the two reads: absent, unless it still exists.
+                Err(error) => {
+                    if self.exists(&name, cancellable).await? {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(Snapshot { objects })
+    }
+
+    async fn exists(&self, name: &str, cancellable: bool) -> Result<bool, EngineError> {
+        Ok(
+            Snapshot::read(&self.nft.list(Listing::Tables, cancellable).await?)?
+                .objects
+                .iter()
+                .any(|object| {
+                    object["table"]["family"] == "inet" && object["table"]["name"] == name
+                }),
+        )
     }
 
     pub async fn available(&self, id: Uuid) -> Result<(), EngineError> {
-        let snapshot = self.snapshot(true).await?;
+        let snapshot = self.snapshot(id, true).await?;
         if snapshot.has_flowtable() || !snapshot.owned(id)?.is_empty() {
             return Err(EngineError::FirewallConflict);
         }
@@ -472,7 +762,7 @@ impl<N: Nft> Firewall<N> {
         if index == 0 {
             return Err(EngineError::InvalidConfiguration);
         }
-        let snapshot = self.snapshot(true).await?;
+        let snapshot = self.snapshot(id, true).await?;
         let handle = snapshot.verify(id, policy, None, self.elements.as_ref())?;
         self.install(id, policy, Some(index), Some(handle), true)
             .await
@@ -486,27 +776,31 @@ impl<N: Nft> Firewall<N> {
         policy: &GuardPolicy,
         added: &DomainElements,
     ) -> Result<(), EngineError> {
-        if policy.domains.is_none() {
-            return Err(EngineError::InvalidConfiguration);
+        self.change_elements("add", id, policy, added).await
+    }
+
+    /// Removes learned addresses from the live guard, all in one transaction.
+    /// The caller has already taken their routes away.
+    pub async fn remove_elements(
+        &self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        removed: &DomainElements,
+    ) -> Result<(), EngineError> {
+        self.change_elements("delete", id, policy, removed).await
+    }
+
+    async fn change_elements(
+        &self,
+        verb: &str,
+        id: Uuid,
+        policy: &GuardPolicy,
+        elements: &DomainElements,
+    ) -> Result<(), EngineError> {
+        match element_commands(verb, id, policy, elements)? {
+            Some(commands) => self.nft.run(commands, false).await.map(|_| ()),
+            None => Ok(()),
         }
-        let table = table_name(id);
-        let commands: Vec<Value> = DOMAIN_SETS
-            .iter()
-            .filter_map(|(name, direct, ipv4)| {
-                let values = added.of(*direct, *ipv4);
-                (!values.is_empty()).then(|| {
-                    json!({"add": {"element": {"family": "inet", "table": table, "name": name,
-                        "elem": values.iter().map(ToString::to_string).collect::<Vec<_>>()}}})
-                })
-            })
-            .collect();
-        if commands.is_empty() {
-            return Ok(());
-        }
-        self.nft
-            .run(Some(json!({"nftables": commands})), false)
-            .await
-            .map(|_| ())
     }
 
     pub async fn verify(
@@ -515,7 +809,7 @@ impl<N: Nft> Firewall<N> {
         policy: &GuardPolicy,
         index: Option<u32>,
     ) -> Result<(), EngineError> {
-        self.snapshot(true)
+        self.snapshot(id, true)
             .await?
             .verify(id, policy, index, self.elements.as_ref())
             .map(|_| ())
@@ -527,33 +821,38 @@ impl<N: Nft> Firewall<N> {
         policy: &GuardPolicy,
         old_index: Option<u32>,
     ) -> Result<(), EngineError> {
-        let snapshot = self.snapshot(false).await?;
-        if snapshot.owned(id)?.is_empty() {
+        let snapshot = self.snapshot(id, false).await?;
+        let Some(table) = snapshot.table_handle(id)? else {
             // Restore a missing guard before any device/routing cleanup.
             return self.install(id, policy, None, None, false).await;
-        }
+        };
         if snapshot
             .verify(id, policy, None, self.elements.as_ref())
             .is_ok()
         {
             return Ok(());
         }
-        let handle = snapshot.verify(id, policy, old_index, self.elements.as_ref())?;
+        // The tunnel exception goes, or a table someone changed is replaced
+        // whatever it now holds: its name is this session's alone. Deletion
+        // and the fresh guard are one transaction, so nothing leaks between.
+        let handle = snapshot
+            .verify(id, policy, old_index, self.elements.as_ref())
+            .unwrap_or(table);
         self.install(id, policy, None, Some(handle), false).await
     }
 
-    pub async fn release(&self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
-        let snapshot = self.snapshot(false).await?;
-        if snapshot.owned(id)?.is_empty() {
+    pub async fn release(&self, id: Uuid) -> Result<(), EngineError> {
+        let snapshot = self.snapshot(id, false).await?;
+        // Release removes the whole table, whatever it holds now: any learned
+        // addresses go with it, and so does anything someone added to it.
+        let Some(handle) = snapshot.table_handle(id)? else {
             return Ok(());
-        }
-        // Release removes the whole table: any learned addresses go with it.
-        let handle = snapshot.verify_owned(id, policy, None, None)?;
+        };
         let result = self
             .nft
-            .run(Some(json!({"nftables": [delete_table(handle)]})), false)
+            .run(json!({"nftables": [delete_table(handle)]}), false)
             .await;
-        if self.snapshot(false).await?.owned(id)?.is_empty() {
+        if self.snapshot(id, false).await?.table_handle(id)?.is_none() {
             Ok(())
         } else {
             Err(result.err().unwrap_or(EngineError::CleanupIncomplete))
@@ -573,11 +872,10 @@ impl<N: Nft> Firewall<N> {
             commands.push(delete_table(handle));
         }
         for (position, mut object) in policy.objects(id, index).into_iter().enumerate() {
-            if let (Some(set), Some(elements)) = (object.get_mut("set"), &self.elements) {
-                let (_, direct, ipv4) = DOMAIN_SETS
-                    .iter()
-                    .find(|(name, _, _)| set["name"] == *name)
-                    .expect("guard sets are domain sets");
+            if let (Some(set), Some(elements)) = (object.get_mut("set"), &self.elements)
+                && let Some((_, direct, ipv4)) =
+                    DOMAIN_SETS.iter().find(|(name, _, _)| set["name"] == *name)
+            {
                 let values = elements.of(*direct, *ipv4);
                 if !values.is_empty() {
                     set["elem"] = json!(values.iter().map(ToString::to_string).collect::<Vec<_>>());
@@ -592,11 +890,11 @@ impl<N: Nft> Firewall<N> {
         }
         let result = self
             .nft
-            .run(Some(json!({"nftables": commands})), cancellable)
+            .run(json!({"nftables": commands}), cancellable)
             .await;
         // Inspect after a lost ACK too; do not infer installation from exit status.
         let verified = self
-            .snapshot(false)
+            .snapshot(id, false)
             .await?
             .verify(id, policy, index, self.elements.as_ref())
             .map(|_| ());
@@ -606,6 +904,30 @@ impl<N: Nft> Firewall<N> {
             verified
         }
     }
+}
+
+/// One `verb` ("add" or "delete") per non-empty domain set; `None` for none.
+fn element_commands(
+    verb: &str,
+    id: Uuid,
+    policy: &GuardPolicy,
+    elements: &DomainElements,
+) -> Result<Option<Value>, EngineError> {
+    if policy.domains.is_none() {
+        return Err(EngineError::InvalidConfiguration);
+    }
+    let table = table_name(id);
+    let commands: Vec<Value> = DOMAIN_SETS
+        .iter()
+        .filter_map(|(name, direct, ipv4)| {
+            let values = elements.of(*direct, *ipv4);
+            (!values.is_empty()).then(|| {
+                json!({verb: {"element": {"family": "inet", "table": table, "name": name,
+                    "elem": values.iter().map(ToString::to_string).collect::<Vec<_>>()}}})
+            })
+        })
+        .collect();
+    Ok((!commands.is_empty()).then(|| json!({"nftables": commands})))
 }
 
 fn delete_table(handle: u64) -> Value {
@@ -679,6 +1001,27 @@ impl Snapshot {
             .any(|object| object.get("flowtable").is_some())
     }
 
+    /// The kernel handle of this session's table, whatever it contains.
+    fn table_handle(&self, id: Uuid) -> Result<Option<u64>, EngineError> {
+        let name = table_name(id);
+        let mut tables = self.objects.iter().filter_map(|object| {
+            object
+                .get("table")
+                .filter(|table| table["family"] == "inet" && table["name"] == name)
+        });
+        let Some(table) = tables.next() else {
+            return Ok(None);
+        };
+        if tables.next().is_some() {
+            return Err(EngineError::FirewallVerification);
+        }
+        table["handle"]
+            .as_u64()
+            .filter(|handle| *handle > 0)
+            .map(Some)
+            .ok_or(EngineError::FirewallVerification)
+    }
+
     fn owned(&self, id: Uuid) -> Result<Vec<Value>, EngineError> {
         let name = table_name(id);
         let mut result = Vec::new();
@@ -740,7 +1083,11 @@ impl Snapshot {
             if value.get("flags") == Some(&json!([])) {
                 value.remove("flags");
             }
-            if is_set {
+            if is_set && PREFIX_SETS.contains(&value["name"].as_str().unwrap_or_default()) {
+                let ipv4 = value["type"] == "ipv4_addr";
+                let listed = value.remove("elem").unwrap_or(json!([]));
+                value.insert("elem".into(), coverage(&listed, ipv4)?);
+            } else if is_set {
                 let listed = value.remove("elem").unwrap_or(json!([]));
                 let (_, direct, ipv4) = DOMAIN_SETS
                     .iter()
@@ -765,6 +1112,15 @@ impl Snapshot {
             }
             if let Some(expressions) = value.get_mut("expr").and_then(Value::as_array_mut) {
                 for expression in expressions {
+                    // nft 1.0.9 lists the ICMPX code as a number even without
+                    // -n; other versions may print its name.
+                    if let Some(code) = expression
+                        .get_mut("reject")
+                        .and_then(|reject| reject.get_mut("expr"))
+                        .filter(|code| *code == "port-unreachable")
+                    {
+                        *code = json!(PORT_UNREACHABLE);
+                    }
                     normalize_interface_index(expression, |name| {
                         let name = std::ffi::CString::new(name).ok()?;
                         // nft 1.0.x renders oif indices as names even with -n.
@@ -775,7 +1131,16 @@ impl Snapshot {
                 }
             }
         }
-        if !same_listing(actual, policy.objects(id, index)) {
+        let mut expected = policy.objects(id, index);
+        for object in &mut expected {
+            if let Some(set) = object.get_mut("set")
+                && PREFIX_SETS.contains(&set["name"].as_str().unwrap_or_default())
+            {
+                let ipv4 = set["type"] == "ipv4_addr";
+                set["elem"] = coverage(&set["elem"], ipv4)?;
+            }
+        }
+        if !same_listing(actual, expected) {
             return Err(EngineError::FirewallVerification);
         }
         Ok(handle)
@@ -791,8 +1156,18 @@ fn same_listing(actual: Vec<Value>, expected: Vec<Value>) -> bool {
             .into_iter()
             .partition(|object| object.get("rule").is_some())
     };
-    let (rules, mut declarations) = split(actual);
-    let (expected_rules, expected_declarations) = split(expected);
+    let (mut rules, mut declarations) = split(actual);
+    let (mut expected_rules, expected_declarations) = split(expected);
+    // Order matters within a chain only; nft may list the chains either way.
+    // The sort is stable, so each chain keeps its rules' order.
+    let chain = |rule: &Value| {
+        rule["rule"]["chain"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    rules.sort_by_key(chain);
+    expected_rules.sort_by_key(chain);
     rules == expected_rules
         && declarations.len() == expected_declarations.len()
         && expected_declarations.iter().all(|wanted| {
