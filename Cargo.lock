@@ -2206,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "idna",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keyring",
  "libc",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mastervpn-core",
  "serde",
@@ -2254,7 +2254,7 @@ dependencies = [
 
 [[package]]
 name = "mastervpn-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",

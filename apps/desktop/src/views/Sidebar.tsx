@@ -93,7 +93,7 @@ export function Sidebar({
 
       <SidebarFooter className="group-data-[collapsible=icon]:hidden">
         <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
-          <span className="network-value">v{version ?? "0.1.0"}</span>
+          <span className="network-value">v{version ?? "0.1.1"}</span>
           {import.meta.env.DEV && (
             <Badge variant="secondary" className="text-[10px]">
               Development
