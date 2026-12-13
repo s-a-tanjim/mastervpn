@@ -1,7 +1,7 @@
 // UNVERIFIED: written on Linux; never compiled, signed or run. See docs/macos.md.
 //
 // The NEPacketTunnelProvider inside the MasterVPN system extension. On macOS
-// this process is the networking controller (PLAN.md section 4): it receives
+// this process is the networking controller: it receives
 // the same Connect/Status/Disconnect shapes as the Linux/Windows service and
 // revalidates everything it receives.
 //

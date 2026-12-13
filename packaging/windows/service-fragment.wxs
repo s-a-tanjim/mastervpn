@@ -52,7 +52,7 @@
           <ServiceDependency Id="BFE" />
           <ServiceDependency Id="nsi" />
         </ServiceInstall>
-        <!-- Stop on upgrade/uninstall. PLAN.md section 14: an active connection
+        <!-- Stop on upgrade/uninstall. An active connection
              must be disconnected first; the custom action that checks this
              (querying Status over the pipe) is NOT written yet. -->
         <ServiceControl Id="MasterVPNServiceControl" Name="MasterVPN"

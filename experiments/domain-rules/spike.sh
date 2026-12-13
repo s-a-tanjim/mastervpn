@@ -3,7 +3,7 @@
 # it creates a WireGuard tunnel, a peer namespace and changes systemd-resolved
 # per-link DNS on the tunnel. Everything it creates is removed on exit.
 #
-# Questions it answers (PLAN.md, M7 first item):
+# Questions it answers:
 #  1. Where can a controller-owned DNS forwarder listen so that
 #     systemd-resolved's per-link socket reaches it? Candidates: the tunnel's
 #     own address, and a loopback address.

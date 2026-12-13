@@ -1,4 +1,4 @@
-//! The domain-rule DNS forwarder (PLAN.md, "Domain rules").
+//! The domain-rule DNS forwarder.
 //!
 //! systemd-resolved's only server for the tunnel link is this forwarder, on
 //! the tunnel's own address. It relays every query to the profile's DNS

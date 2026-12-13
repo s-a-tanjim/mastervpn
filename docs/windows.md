@@ -12,7 +12,7 @@ What has actually been checked, on Linux, on 2026-12-11:
 
 The existing `.github/workflows/check.yml` matrix already includes `windows-latest`, so the first remote CI run will compile this module with MSVC and run its unit tests under `-D warnings`. No remote run has happened yet.
 
-### What must be proven (PLAN.md M0 and M3)
+### What must be proven
 
 In order of risk:
 
@@ -60,7 +60,7 @@ The Windows service mirrors the [Linux controller](linux-controller.md). It uses
 
 ### Why WireGuardNT rather than the embeddable tunnel service
 
-PLAN.md names the embeddable tunnel service (`tunnel.dll`). That component runs one extra Windows service per tunnel, reads a configuration file, and configures addresses, routes, DNS and its own firewall. MasterVPN assigns those to its own network-policy module and keeps one controller process. WireGuardNT (`wireguard.dll`) gives the same kernel data path and leaves policy to the caller, which matches the Linux design. The module calls about ten exports through `GetProcAddress`. It does not use the third-party `wireguard-nt` crate: the surface is small, the DLL is loaded only by absolute path, and there is no extra wrapper to audit. If this choice stands, PLAN.md's wording should be updated.
+The first design named the embeddable tunnel service (`tunnel.dll`). That component runs one extra Windows service per tunnel, reads a configuration file, and configures addresses, routes, DNS and its own firewall. MasterVPN assigns those to its own network-policy module and keeps one controller process. WireGuardNT (`wireguard.dll`) gives the same kernel data path and leaves policy to the caller, which matches the Linux design. The module calls about ten exports through `GetProcAddress`. It does not use the third-party `wireguard-nt` crate: the surface is small, the DLL is loaded only by absolute path, and there is no extra wrapper to audit.
 
 ### Authorization
 

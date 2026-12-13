@@ -2,8 +2,8 @@
 //!
 //! # Why WireGuardNT through our own FFI
 //!
-//! PLAN.md names "the WireGuard embeddable tunnel service". Upstream offers two
-//! embedding levels (<https://www.wireguard.com/embedding/>):
+//! The first design named "the WireGuard embeddable tunnel service". Upstream
+//! offers two embedding levels (<https://www.wireguard.com/embedding/>):
 //!
 //! 1. `tunnel.dll` from wireguard-windows (`embeddable-dll-service`): one extra
 //!    Windows service per tunnel, fed a `.conf` file. It configures addresses,
@@ -17,7 +17,6 @@
 //! 1 would hand those to a second service that competes with our guard and
 //! needs the private key in a file. Option 2 matches the Linux design (kernel
 //! WireGuard + our own routing/DNS/guard), so this module uses WireGuardNT.
-//! PLAN.md's wording should be updated by its owner if this choice stands.
 //!
 //! We call the DLL through ~10 `GetProcAddress` lookups instead of the
 //! third-party `wireguard-nt` crate: the surface is small and stable

@@ -3,7 +3,7 @@
 // Which NetworkExtension settings a requested routing/protection combination
 // maps to, and which combinations are refused.
 //
-// PLAN.md section 7, "Protection semantics": on macOS, full-tunnel
+// Protection semantics: on macOS, full-tunnel
 // `includeAllNetworks` enforcement and excluded routes are not freely
 // composable, and Apple's documented system exceptions matter. Each
 // combination must be qualified on real Macs. If strict protection plus a
@@ -13,7 +13,7 @@
 // `qualified` is deliberately tiny. Nothing in it has been qualified yet
 // either; it lists only the combination with a plausible enforcement
 // mechanism, so the extension can be exercised. Widen it only with recorded
-// packet-capture evidence (PLAN.md section 13).
+// packet-capture evidence.
 
 import Foundation
 

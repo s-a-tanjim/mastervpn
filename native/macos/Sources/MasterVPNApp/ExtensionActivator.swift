@@ -6,7 +6,7 @@
 // or Privacy & Security (macOS 14); the app must explain that and show the
 // pending state rather than claiming the VPN is ready.
 //
-// Replacement policy (PLAN.md section 14): never replace a running networking
+// Replacement policy: never replace a running networking
 // controller without a guarded disconnect. If the tunnel is active, the
 // replacement is cancelled and reported; the app asks the user to disconnect
 // and retries.

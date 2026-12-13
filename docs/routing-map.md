@@ -10,7 +10,7 @@ After this change there is **one** map. Its exits are the generic **Tunnel** (wh
 
 ## Not in scope
 
-- Two VPNs connected at the same time. The controller serves one session (`PLAN.md`: "Limit v1 to one active VPN tunnel per machine"). The map is drawn so it can describe that later; this change only decides what each profile gets when it is the one connected.
+- Two VPNs connected at the same time. The controller serves one session: v1 is limited to one active VPN tunnel per machine. The map is drawn so it can describe that later; this change only decides what each profile gets when it is the one connected.
 - Any change to `compileRouting`'s routing maths, to connect requests, or to the controller.
 
 ## Model
@@ -56,7 +56,7 @@ export type MapCheck = { issues: MapIssue[]; uses: Record<string, ProfileUse>; v
 Issues are collected from:
 
 1. A pass over every rule, whatever it is wired to: empty, unreadable entry, URL path note. Extract this from `compileRouting` into a helper both use, so `compileRouting` keeps emitting the same issues in the same order.
-2. `compileRouting` of each on-map profile's projection. `compileRouting` marks profile-fit problems with a new `fit: true` on `RoutingIssue`: no tunnel address for a family, outside AllowedIPs, "Nothing is wired to the tunnel" (only when the tunnel has neither networks nor names), and for WireGuard "This profile has no DNS server" or a DNS server outside AllowedIPs or without a tunnel address of its family. A names-only map is valid: the controller routes the tunnel's DNS servers itself ([split DNS](../PLAN.md#split-dns)). Fit issues get `profile: <id>`; an issue targeted at `"tunnel"` from a `via: "profile"` compile is retargeted to that profile's id (its exit card). Everything else is deduplicated by target and message.
+2. `compileRouting` of each on-map profile's projection. `compileRouting` marks profile-fit problems with a new `fit: true` on `RoutingIssue`: no tunnel address for a family, outside AllowedIPs, "Nothing is wired to the tunnel" (only when the tunnel has neither networks nor names), and for WireGuard "This profile has no DNS server" or a DNS server outside AllowedIPs or without a tunnel address of its family. A names-only map is valid: the controller routes the tunnel's DNS servers itself. Fit issues get `profile: <id>`; an issue targeted at `"tunnel"` from a `via: "profile"` compile is retargeted to that profile's id (its exit card). Everything else is deduplicated by target and message.
 3. A non-blocking note on a node whose exit names a missing profile: "Its VPN profile was removed. Wire it to another exit."
 4. A non-blocking note on `TUNNEL` when something is wired to it but every profile has its own wires: "No VPN uses this. Each one has its own wires."
 

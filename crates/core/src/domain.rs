@@ -3,7 +3,7 @@
 //! A VPN routes IP packets, so a rule names hosts, never URL paths. The
 //! controller's DNS forwarder matches each queried name against these rules
 //! and places the answer's addresses before relaying the answer, so the first
-//! packet already takes the intended exit (PLAN.md, "Domain rules").
+//! packet already takes the intended exit.
 //!
 //! Precedence, from strongest:
 //! 1. Networks the user wired by hand (`fixed`) and the attached local

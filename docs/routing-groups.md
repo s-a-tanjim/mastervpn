@@ -54,7 +54,7 @@ So a real service list does not fit today's bounds:
 
 ## Part A: controller (Rust)
 
-Files: `crates/core/src/domain.rs`, `crates/service/src/wireguard/{journal.rs,forwarder.rs}`, `crates/ipc/src/lib.rs`, `scripts/linux/*.py`, `PLAN.md`.
+Files: `crates/core/src/domain.rs`, `crates/service/src/wireguard/{journal.rs,forwarder.rs}`, `crates/ipc/src/lib.rs`, `scripts/linux/*.py`.
 
 1. `MAX_PATTERNS = 8192`. `DomainError::PatternLimit`'s text names the constant instead of "256".
 2. `DomainRules::exit_for`: `tunnel` and `direct` are already sorted by `(name, subdomains_only)`. Walk the query name's suffixes from the whole name down to two labels and binary-search each list; the first suffix found decides, with the same result as today in every case (`*.example.com` does not match `example.com` itself; equal names cannot be on both exits). Keep the public signature.

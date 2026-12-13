@@ -4,7 +4,7 @@
 
 The Swift sources, plists and scripts described here were written on Linux, where no Swift toolchain, Xcode, Apple Developer account or Mac was available. **None of it has been compiled, signed, notarized, activated or connected.** The property lists and entitlements parse as XML property lists, and the XcodeGen spec parses as YAML; nothing else was checked.
 
-### What must be proven (PLAN.md M0 and M3)
+### What must be proven
 
 1. **Signing and entitlements.** A Developer ID team with the `packet-tunnel-provider-systemextension` Network Extension entitlement and the System Extension entitlement. Provisioning profiles must match `App/MasterVPN.entitlements` and `Extension/MasterVPNTunnel.entitlements`. Check whether the extension needs the app sandbox entitlements as written.
 2. **Build.** WireGuardKit's Go bridge (`libwg-go.a`) through the external build target in `project.yml`, the system-extension target, and embedding the extension in the Tauri-built app.
@@ -15,7 +15,7 @@ The Swift sources, plists and scripts described here were written on Linux, wher
 
 ## Design
 
-On macOS the NetworkExtension system extension is the networking controller (PLAN.md section 4). There is no root daemon. The desktop app activates the extension, saves one `NETunnelProviderManager`, and speaks the same request/response JSON as the Linux socket and the Windows pipe:
+On macOS the NetworkExtension system extension is the networking controller. There is no root daemon. The desktop app activates the extension, saves one `NETunnelProviderManager`, and speaks the same request/response JSON as the Linux socket and the Windows pipe:
 
 - **Connect** carries the request, including the secret profile text, only in the transient `startVPNTunnel(options:)` payload under `app.mastervpn.request`. Nothing secret is written to saved preferences. Starts without that payload (on demand, system initiated) are refused; "always block" is a later mode.
 - **Status** and **Disconnect** use `sendProviderMessage`. Disconnect checks the session ID (`staleSession` otherwise). When the provider is not running, the app answers Status itself with Disconnected/Off.
@@ -34,7 +34,7 @@ Only the configuration's owning app can start the provider or message it; the sy
 | Exclude selected | While active | Refused until `excludedRoutes` under `includeAllNetworks` is qualified |
 | Any | Off | Refused: unprotected connections are not offered on macOS yet |
 
-Refusal is never a silent downgrade to ordinary routing (PLAN.md section 7). The app saves the plan **before** starting the tunnel, so the system enforces it before provider setup. The provider recomputes the plan and refuses to start if the saved configuration differs.
+Refusal is never a silent downgrade to ordinary routing. The app saves the plan **before** starting the tunnel, so the system enforces it before provider setup. The provider recomputes the plan and refuses to start if the saved configuration differs.
 
 WireGuardKit derives OS routes from the peers' `AllowedIPs`. A destination selection narrower than `AllowedIPs` would need a custom settings generator, so the provider refuses it rather than routing more than requested.
 
