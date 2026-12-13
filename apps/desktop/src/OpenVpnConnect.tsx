@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Power } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Eye, EyeOff, Power } from "lucide-react";
 import type {
   DnsChoice,
   OpenVpnConnectInput,
@@ -7,8 +7,10 @@ import type {
 } from "./bindings/models";
 import { Modal, ModalDescription, ModalFooter } from "./Modal";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   NativeSelect,
   NativeSelectOption,
@@ -63,6 +65,11 @@ export function OpenVpnConnect({
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
   );
+  const savedUsername = options.savedUsername ?? null;
+  const canRemember = options.profile.storage === "keychain";
+  const [remember, setRemember] = useState(savedUsername !== null);
+  const rememberId = useId();
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const username = useRef<HTMLInputElement>(null);
@@ -101,9 +108,11 @@ export function OpenVpnConnect({
       username: username.current?.value ?? "",
       password: password.current?.value ?? "",
       response: response.current?.value ?? "",
+      rememberCredentials: options.requiresPassword && canRemember && remember,
     };
     if (username.current) username.current.value = "";
     if (password.current) password.current.value = "";
+    setShowPassword(false);
     if (response.current) response.current.value = "";
     try {
       const result = await onConnect(input);
@@ -266,15 +275,14 @@ export function OpenVpnConnect({
         </HelpText>
         {options.requiresPassword ? (
           <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
-            <FieldLegend className="mb-0 px-1 text-sm">
-              Session credentials
-            </FieldLegend>
+            <FieldLegend className="mb-0 px-1 text-sm">Credentials</FieldLegend>
             <div className="grid gap-4 sm:grid-cols-2">
               <FormField label="Username">
                 {(id) => (
                   <Input
                     id={id}
                     ref={username}
+                    defaultValue={savedUsername ?? undefined}
                     autoComplete="off"
                     autoCapitalize="none"
                     spellCheck={false}
@@ -285,22 +293,52 @@ export function OpenVpnConnect({
               </FormField>
               <FormField label="Password">
                 {(id) => (
-                  <Input
-                    id={id}
-                    ref={password}
-                    type="password"
-                    autoComplete="off"
-                    maxLength={4096}
-                    required
-                  />
+                  <div className="relative">
+                    <Input
+                      id={id}
+                      className="pr-9"
+                      ref={password}
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="off"
+                      maxLength={4096}
+                      placeholder={savedUsername !== null ? "Saved" : undefined}
+                      required={savedUsername === null}
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      className="absolute top-1/2 right-0.5 -translate-y-1/2 text-muted-foreground"
+                      aria-label={
+                        showPassword ? "Hide password" : "Show password"
+                      }
+                      aria-pressed={showPassword}
+                      onClick={() => setShowPassword((shown) => !shown)}
+                    >
+                      {showPassword ? <EyeOff /> : <Eye />}
+                    </Button>
+                  </div>
                 )}
               </FormField>
             </div>
-            <HelpText className="text-xs">
-              Used for this session
-              {options.staticChallenge ? "" : " and its retries"}, not saved to
-              the profile.
-            </HelpText>
+            {canRemember ? (
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id={rememberId}
+                  checked={remember}
+                  onCheckedChange={(value) => setRemember(value === true)}
+                />
+                <Label htmlFor={rememberId} className="font-normal">
+                  Remember username and password
+                </Label>
+              </div>
+            ) : (
+              <HelpText className="text-xs">
+                Used for this session
+                {options.staticChallenge ? "" : " and its retries"}, not saved
+                to the profile.
+              </HelpText>
+            )}
           </FieldSet>
         ) : (
           <HelpText>

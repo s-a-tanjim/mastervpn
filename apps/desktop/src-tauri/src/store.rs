@@ -15,8 +15,13 @@ pub trait CredentialStore: Send {
     fn save(&self, id: &str, secret: &str) -> Result<(), String>;
     fn load(&self, id: &str) -> Result<Zeroizing<String>, String>;
     fn delete(&self, id: &str) -> Result<(), String>;
+    /// A profile's remembered sign-in, kept apart from its settings.
+    fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String>;
+    fn save_login(&self, id: &str, secret: &str) -> Result<(), String>;
+    fn delete_login(&self, id: &str) -> Result<(), String>;
 }
 pub struct SystemKeychain;
+const LOGINS: &str = "app.mastervpn.logins";
 impl CredentialStore for SystemKeychain {
     fn load(&self, id: &str) -> Result<Zeroizing<String>, String> {
         keyring::Entry::new("app.mastervpn.profiles", id).and_then(|e| e.get_password()).map(Zeroizing::new)
@@ -32,6 +37,39 @@ impl CredentialStore for SystemKeychain {
             Err(_) => Err("Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.".into()),
         }
     }
+    fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
+        match keyring::Entry::new(LOGINS, id).and_then(|e| e.get_password()) {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => {
+                Err("Could not read the saved password. Unlock your keychain and retry.".into())
+            }
+        }
+    }
+    fn save_login(&self, id: &str, secret: &str) -> Result<(), String> {
+        keyring::Entry::new(LOGINS, id).and_then(|e| e.set_password(secret))
+            .map_err(|_| "Could not save the password to your system keychain. Unlock it and retry, or turn off Remember.".into())
+    }
+    fn delete_login(&self, id: &str) -> Result<(), String> {
+        match keyring::Entry::new(LOGINS, id).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => {
+                Err("Could not remove the saved password. Unlock your keychain and retry.".into())
+            }
+        }
+    }
+}
+
+/// A username and password remembered for one keychain profile.
+pub struct SavedLogin {
+    pub username: Zeroizing<String>,
+    pub password: Zeroizing<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredLogin {
+    username: Zeroizing<String>,
+    password: Zeroizing<String>,
 }
 
 pub struct LoadedProfile {
@@ -392,11 +430,60 @@ impl<V: CredentialStore> ProfileStore<V> {
         Ok(LoadedProfile { record, profile })
     }
 
+    /// Only profiles kept in the keychain can remember a sign-in.
+    fn kept(&self, id: &str) -> Result<String, String> {
+        let id = valid_id(id)?;
+        if self.session.contains_key(&id) {
+            return Err(
+                "Keep this profile in your system keychain to remember its password.".into(),
+            );
+        }
+        self.metadata(&id)?;
+        Ok(id)
+    }
+
+    pub fn saved_login(&self, id: &str) -> Result<Option<SavedLogin>, String> {
+        let id = self.kept(id)?;
+        let Some(secret) = self.vault.load_login(&id)? else {
+            return Ok(None);
+        };
+        let stored: StoredLogin = serde_json::from_str(&secret)
+            .map_err(|_| "The saved password is damaged. Enter it again.")?;
+        Ok(Some(SavedLogin {
+            username: stored.username,
+            password: stored.password,
+        }))
+    }
+
+    pub fn remember_login(
+        &mut self,
+        id: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let id = self.kept(id)?;
+        let secret = Zeroizing::new(
+            serde_json::to_string(&StoredLogin {
+                username: username.to_owned().into(),
+                password: password.to_owned().into(),
+            })
+            .map_err(|_| "Could not encode the password.")?,
+        );
+        self.vault.save_login(&id, &secret)
+    }
+
+    pub fn forget_login(&mut self, id: &str) -> Result<(), String> {
+        let id = self.kept(id)?;
+        self.vault.delete_login(&id)
+    }
+
     pub fn delete(&mut self, id: &str) -> Result<(), String> {
         let id = valid_id(id)?;
         if self.session.remove(&id).is_some() {
             return Ok(());
         }
+        // Forget the sign-in first: a failure leaves the profile, so retrying finds it.
+        self.vault.delete_login(&id)?;
         // Removing the pointer first makes interrupted deletion recoverable from the registry.
         self.db
             .execute("DELETE FROM profiles WHERE id = ?1", [&id])

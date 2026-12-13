@@ -36,6 +36,7 @@ const options: OpenVpnConnectionOptions = {
   ],
   requiresPassword: true,
   staticChallenge: null,
+  savedUsername: null,
 };
 
 describe("OpenVPN connection review", () => {
@@ -82,7 +83,7 @@ describe("OpenVPN connection review", () => {
       "All IPv4 traffic",
       "If yours assigns only IPv4, choose All IPv4 traffic.",
       "Selected destinations",
-      "Session credentials",
+      "Credentials",
       "Username",
       "Password",
       "not saved to the profile",
@@ -130,9 +131,61 @@ describe("OpenVPN connection review", () => {
     );
     expect(html).toContain("stored client certificate and private key");
     expect(html).not.toContain('type="password"');
-    expect(html).not.toContain("Session credentials");
+    expect(html).not.toContain("Credentials");
     expect(buttonTag(html, "Connect")).toContain('disabled=""');
     expect(html).toContain('role="alert">Controller unavailable');
+  });
+});
+
+describe("OpenVPN remembered credentials", () => {
+  const kept = {
+    ...options,
+    remotes: options.remotes.slice(1),
+    profile: { ...options.profile, storage: "keychain" as const },
+  };
+  it("offers to remember only for a keychain profile", () => {
+    const session = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={options}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(session).not.toContain("Remember username and password");
+    const html = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={kept}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).toContain("Remember username and password");
+    expect(html).not.toContain("not saved to the profile");
+    const [, remember] = roleTags(html, "checkbox");
+    expect(remember).toContain('aria-checked="false"');
+    expect(html).not.toContain('placeholder="Saved"');
+    expect(html).toMatch(/aria-label="Show password" aria-pressed="false"/);
+  });
+  it("fills the saved username and lets the saved password stand", () => {
+    const html = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={{ ...kept, savedUsername: "synthetic-user" }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).toContain('value="synthetic-user"');
+    expect(html).toContain('placeholder="Saved"');
+    const password = html.match(/<input[^>]*type="password"[^>]*>/)![0];
+    expect(password).not.toContain("required");
+    const [, remember] = roleTags(html, "checkbox");
+    expect(remember).toContain('aria-checked="true"');
   });
 });
 

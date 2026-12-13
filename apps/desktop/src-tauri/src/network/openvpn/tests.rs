@@ -106,6 +106,7 @@ fn input() -> OpenVpnConnectInput {
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
+        remember_credentials: false,
     }
 }
 
@@ -185,6 +186,10 @@ mod lab {
                 .await
                 .unwrap();
             assert!(options.requires_password);
+            assert_eq!(
+                options.saved_username, None,
+                "a session profile never remembers"
+            );
             assert!(
                 options.remotes[0].requires_bootstrap_dns
                     && !options.remotes[1].requires_bootstrap_dns
@@ -318,7 +323,7 @@ mod lab {
         tauri::async_runtime::block_on(async {
             let (state, id) = profile(FIXTURE);
             let client = Fake::new();
-            for mode in 0..9 {
+            for mode in 0..10 {
                 let mut value = input();
                 match mode {
                     0 => value.remote = 8,
@@ -329,6 +334,8 @@ mod lab {
                     5 => value.username.clear(),
                     6 => value.password = "private-sentinel\0".to_owned().into(),
                     7 => value.password = "x".repeat(4097).into(),
+                    // Only a keychain profile can remember its sign-in.
+                    8 => value.remember_credentials = true,
                     _ => value.response = "synthetic-code".to_owned().into(),
                 }
                 let error = connect_using(state.clone(), id.clone(), value, &client)
