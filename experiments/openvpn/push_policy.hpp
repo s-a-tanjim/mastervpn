@@ -23,19 +23,30 @@ public:
         // Leave authentication, informational, and other Core controls alone.
         if (message.compare(0, 5, "PUSH_") != 0) return true;
         try {
-            if (message.compare(0, 11, "PUSH_REPLY,") == 0 && reply(message)) return true;
+            if (message.compare(0, 11, "PUSH_REPLY,") == 0) {
+                if (reply(message)) return true;
+            } else {
+                const auto type = message.substr(0, message.find(','));
+                why = word(type) ? "unsupported " + type : "unsupported push message";
+            }
         } catch (...) {
             // Parser exceptions can contain server text or tokens. Never forward it.
+            why.clear();
         }
+        if (why.empty()) why = "malformed reply";
         rejected = true;
         return false;
     }
+    // Why the reply was refused, for diagnostics: fixed text and option names
+    // only, never values such as addresses, domains or tokens. Empty if accepted.
+    const std::string &refused() const noexcept { return why; }
 
 private:
     using Option = openvpn::Option;
     using IP = openvpn::IP::Addr;
     using Pair = openvpn::IP::AddrMaskPair;
     bool rejected = false;
+    std::string why;
     bool complete = false;
     bool redirect4 = false, redirect6 = false;
     size_t bytes = 0, chunks = 0, count = 0;
@@ -65,6 +76,44 @@ private:
         for (const unsigned char ch : text)
             if (ch <= 32 || ch >= 127 || ch == ',' || ch == '\\' || ch == '"' || ch == '\'') return false;
         return !text.empty();
+    }
+    // One DNS name: dot-separated labels of 1-63 letters, digits, '-' or '_',
+    // not starting or ending with '-', at most 253 bytes, no trailing dot.
+    static bool domain(const std::string &text) {
+        if (text.empty() || text.size() > 253) return false;
+        size_t label = 0;
+        for (size_t i = 0; i < text.size(); ++i) {
+            const unsigned char ch = text[i];
+            if (ch == '.') {
+                if (!label || text[i - 1] == '-') return false;
+                label = 0;
+                continue;
+            }
+            const bool alnum = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+            if ((!alnum && ch != '-' && ch != '_') || (ch == '-' && !label) || ++label > 63) return false;
+        }
+        return label && text.back() != '-';
+    }
+    // A word safe to log: an option name or keyword, never an address or name.
+    static bool word(const std::string &text) {
+        if (text.empty() || text.size() > 32) return false;
+        for (const unsigned char ch : text)
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+                || ch == '-' || ch == '_' || ch == '!')) return false;
+        return true;
+    }
+    // Names the option and, for options that take a keyword first, that keyword.
+    static std::string describe(const Option &o) {
+        if (o.empty() || !word(o.ref(0))) return "unrecognized option";
+        std::string text = o.ref(0);
+        if (o.size() > 1 && one_of(text, {"dhcp-option", "dns", "redirect-gateway", "topology",
+                "protocol-flags", "cipher", "auth", "key-derivation", "push-continuation"}) && word(o.ref(1)))
+            text += " " + o.ref(1);
+        return text;
+    }
+    bool refuse(std::string reason) {
+        why = std::move(reason);
+        return false;
     }
     static bool one_of(const std::string &value, std::initializer_list<const char *> choices) {
         for (const auto *choice : choices) if (value == choice) return true;
@@ -100,9 +149,12 @@ private:
         if (name == "block-outside-dns") return n == 1;
         if (name == "route-metric") return n == 2 && number(o.ref(1), 0, 65535);
         if (name == "tun-mtu") return n == 2 && number(o.ref(1), 576, 9000);
+        // DOMAIN/DOMAIN-SEARCH name the server's own domains; the controller
+        // sends lookups for them through the tunnel (tun_negotiation.hpp).
         if (name == "dhcp-option")
             return n == 3 && ((o.ref(1) == "DNS" && ip(o.ref(2), IP::V4))
-                || (o.ref(1) == "DNS6" && ip(o.ref(2), IP::V6)));
+                || (o.ref(1) == "DNS6" && ip(o.ref(2), IP::V6))
+                || ((o.ref(1) == "DOMAIN" || o.ref(1) == "DOMAIN-SEARCH") && domain(o.ref(2))));
         if (name == "dns") {
             if (n < 5 || n > 12 || o.ref(1) != "server" || !number(o.ref(2), 0, 127)
                 || o.ref(3) != "address") return false;
@@ -142,41 +194,41 @@ private:
         return local != peer && (local & ~3u) == (peer & ~3u) && host(local) && host(peer);
     }
     bool reply(const std::string &message) {
-        if (message.size() > message_limit) return false;
-        for (const unsigned char ch : message) if (ch < 32 || ch >= 127) return false;
+        if (message.size() > message_limit) return refuse("reply too long");
+        for (const unsigned char ch : message) if (ch < 32 || ch >= 127) return refuse("reply not printable ASCII");
         openvpn::OptionList::Limits limits("Invalid server push", total_limit, 64, 16, 0, 64);
         const auto options = openvpn::OptionList::parse_from_csv_static(message.substr(11), &limits);
-        if (options.empty() || options.size() > option_limit) return false;
+        if (options.empty() || options.size() > option_limit) return refuse("reply option count");
         // Core permits post-connect token refreshes, but ignores other PUSH_REPLY
         // options then. Only a bounded standalone token refresh may use that path.
         std::set<std::string> refreshed;
         bool continuation = false;
         if (!complete) {
             if (message.size() > total_limit - bytes || ++chunks > chunk_limit
-                || options.size() > option_limit - count) return false;
+                || options.size() > option_limit - count) return refuse("reply too large");
             bytes += message.size();
             count += options.size();
         }
         for (size_t i = 0; i < options.size(); ++i) {
             const auto &o = options[i];
-            if (o.empty() || o.size() > 20) return false;
+            if (o.empty() || o.size() > 20) return refuse("option size: " + describe(o));
             for (size_t term = 0; term < o.size(); ++term)
-                if (o.ref(term).empty() || o.ref(term).size() > 4096) return false;
+                if (o.ref(term).empty() || o.ref(term).size() > 4096) return refuse("option size: " + describe(o));
             const auto &name = o.ref(0);
             if (complete) {
                 if ((name != "auth-token" && name != "auth-token-user")
-                    || !refreshed.insert(name).second || !allowed(o)) return false;
+                    || !refreshed.insert(name).second || !allowed(o)) return refuse("after reply: " + describe(o));
                 continue;
             }
             if (name == "push-continuation") {
                 if (i + 1 != options.size() || o.size() != 2
-                    || !one_of(o.ref(1), {"1", "2"}) || (o.ref(1) == "1" && chunks == 1)) return false;
+                    || !one_of(o.ref(1), {"1", "2"}) || (o.ref(1) == "1" && chunks == 1)) return refuse(describe(o));
                 continuation = o.ref(1) == "2";
                 continue;
             }
-            if (!allowed(o)) return false;
+            if (!allowed(o)) return refuse(describe(o));
             const bool multiple = name == "route" || name == "route-ipv6" || name == "dhcp-option" || name == "dns";
-            if (!seen.insert(name).second && !multiple) return false;
+            if (!seen.insert(name).second && !multiple) return refuse("repeated " + describe(o));
             if (name == "topology") topology = o.ref(1);
             if (name == "ifconfig") { ifconfig_local = o.ref(1); ifconfig_second = o.ref(2); }
             if (name == "redirect-gateway") {
@@ -190,12 +242,14 @@ private:
         if (complete) return refreshed.count("auth-token") != 0;
         // Core can silently omit routes for an unassigned family and ignore
         // legacy DNS when modern DNS exists. Reject those combinations first.
-        if (seen.count("dns") && seen.count("dhcp-option")) return false;
+        if (seen.count("dns") && seen.count("dhcp-option")) return refuse("dns with dhcp-option");
         if (!continuation) {
-            if (seen.count("auth-token-user") && !seen.count("auth-token")) return false;
-            if ((seen.count("route") || seen.count("route-gateway") || redirect4) && !seen.count("ifconfig")) return false;
-            if ((seen.count("route-ipv6") || redirect6) && !seen.count("ifconfig-ipv6")) return false;
-            if (seen.count("ifconfig") && !ifconfig_valid()) return false;
+            if (seen.count("auth-token-user") && !seen.count("auth-token")) return refuse("auth-token-user without auth-token");
+            if ((seen.count("route") || seen.count("route-gateway") || redirect4) && !seen.count("ifconfig"))
+                return refuse("IPv4 routes without ifconfig");
+            if ((seen.count("route-ipv6") || redirect6) && !seen.count("ifconfig-ipv6"))
+                return refuse("IPv6 routes without ifconfig-ipv6");
+            if (seen.count("ifconfig") && !ifconfig_valid()) return refuse("ifconfig for topology " + (word(topology) ? topology : std::string("net30")));
         }
         complete = !continuation;
         return true;

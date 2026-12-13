@@ -6,7 +6,10 @@ use crate::{
     wireguard::EngineError,
 };
 use mastervpn_core::openvpn::{
-    abi::{ABI_VERSION, AuthOffer, Snapshot, TransportOffer, TransportTarget, TunOffer},
+    abi::{
+        ABI_VERSION, AuthOffer, FAILURE_REASON_SIZE, Snapshot, TransportOffer, TransportTarget,
+        TunOffer,
+    },
     profile::OpenVpnProfile,
 };
 use std::{
@@ -54,6 +57,7 @@ unsafe extern "C" {
     fn mvp_ovpn_tun_read(handle: *mut c_void, out: *mut TunOffer) -> i32;
     fn mvp_ovpn_tun_approve(handle: *mut c_void, generation: u64, fd: i32) -> i32;
     fn mvp_ovpn_snapshot(handle: *mut c_void, out: *mut Snapshot) -> i32;
+    fn mvp_ovpn_failure_reason(handle: *mut c_void, out: *mut u8, size: usize) -> i32;
     fn mvp_ovpn_auth_read(handle: *mut c_void, out: *mut AuthOffer) -> i32;
     fn mvp_ovpn_auth_join(handle: *mut c_void, generation: u64) -> i32;
     fn mvp_ovpn_auth_reply(
@@ -68,6 +72,8 @@ unsafe extern "C" {
 pub struct Native {
     handle: Option<NonNull<c_void>>,
     target: TransportTarget,
+    /// The failure's cause is logged once, when a snapshot first shows it.
+    reason_logged: bool,
     _serialized: PhantomData<Rc<()>>,
 }
 fn checked(result: i32) -> Result<(), EngineError> {
@@ -138,6 +144,7 @@ impl Native {
         let session = Self {
             handle: Some(NonNull::new(handle).ok_or(EngineError::OpenVpn)?),
             target: *target,
+            reason_logged: false,
             _serialized: PhantomData,
         };
         checked(unsafe {
@@ -175,6 +182,26 @@ impl Native {
             &config.target()?.to_abi(),
             resolved_remote,
         )
+    }
+    /// Why the engine failed: a Core error label such as `AUTH_FAILED`, or
+    /// `CLIENT_HALT (server push refused: <option>)`. The adapter admits only
+    /// printable ASCII labels and option names, never engine or server text.
+    pub fn failure_reason(&self) -> Result<String, EngineError> {
+        let mut text = [0u8; FAILURE_REASON_SIZE];
+        checked(unsafe { mvp_ovpn_failure_reason(self.ptr()?, text.as_mut_ptr(), text.len()) })?;
+        let length = text
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(EngineError::OpenVpn)?;
+        let reason = &text[..length];
+        if reason.is_empty()
+            || !reason
+                .iter()
+                .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        {
+            return Ok("no cause recorded".to_owned());
+        }
+        Ok(String::from_utf8_lossy(reason).into_owned())
     }
     /// The live native handle, for test-only native calls in the ABI experiments.
     pub fn ptr(&self) -> Result<*mut c_void, EngineError> {
@@ -269,6 +296,11 @@ impl ObservedEngine for Native {
     fn snapshot(&mut self) -> Result<Snapshot, EngineError> {
         let mut snapshot = Snapshot::default();
         checked(unsafe { mvp_ovpn_snapshot(self.ptr()?, &mut snapshot) })?;
+        if snapshot.failure != 0 && !self.reason_logged {
+            self.reason_logged = true;
+            let reason = self.failure_reason()?;
+            crate::log_warn!("engine", "OpenVPN stopped: {reason}.");
+        }
         Ok(snapshot)
     }
 }

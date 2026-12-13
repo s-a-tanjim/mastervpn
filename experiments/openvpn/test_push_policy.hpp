@@ -35,6 +35,8 @@ static void check_push_parser() {
         "redirect-gateway def1 ipv6,block-outside-dns,tun-mtu 1400",
         "redirect-gateway ipv6 !ipv4",
         "dhcp-option DNS 10.8.0.1,dhcp-option DNS6 fd00::1",
+        "dhcp-option DOMAIN corp.example,dhcp-option DOMAIN-SEARCH lab.example,dhcp-option DOMAIN corp",
+        "dhcp-option DOMAIN a-b_c.0.example,dhcp-option DOMAIN CORP.Example",
         "dns server 0 address 10.8.0.1 fd00::1,dns server 127 address 10.8.0.2",
         "cipher AES-256-GCM,auth SHA256,key-derivation tls-ekm,peer-id 16777214",
         "protocol-flags cc-exit dyn-tls-crypt tls-ekm aead-epoch,ping 10,ping-restart 60",
@@ -61,7 +63,11 @@ static void check_push_parser() {
         "ifconfig-ipv6 fd00::2/129 fd00::1", "ifconfig-ipv6 fd00::2 fd00::1",
         "redirect-gateway bypass-dns", "redirect-gateway local", "redirect-gateway def1 def1",
         "redirect-private", "block-ipv4", "block-ipv6", "tun-mtu 575", "tun-mtu 9001", "tun-mtu +1400",
-        "dhcp-option DOMAIN private.invalid", "dhcp-option DNS 10.8.0.1 extra", "dhcp-option DNS fd00::1",
+        "dhcp-option DOMAIN", "dhcp-option DOMAIN a.example b.example", "dhcp-option DOMAIN -a.example",
+        "dhcp-option DOMAIN a-.example", "dhcp-option DOMAIN a..example", "dhcp-option DOMAIN .example",
+        "dhcp-option DOMAIN a.example.", "dhcp-option DOMAIN a/b.example", "dhcp-option DOMAIN a\xc3\xa9.example",
+        "dhcp-option DOMAIN-SEARCH a:b", "dhcp-option ADAPTER_DOMAIN_SUFFIX corp.example",
+        "dhcp-option domain corp.example", "dhcp-option DNS 10.8.0.1 extra", "dhcp-option DNS fd00::1",
         "dhcp-option PROXY_HTTP proxy.invalid 8080", "dns search-domains private.invalid",
         "dns server -1 address 10.8.0.1", "dns server 128 address 10.8.0.1",
         "dns server 0 address 10.8.0.1:53", "dns server 0 address [fd00::1]:53",
@@ -87,6 +93,11 @@ static void check_push_parser() {
     for (const char *options : {
         "ping 3,ping-restart 10,ifconfig 10.234.187.33 10.234.187.34,dhcp-option DNS 10.234.254.254,"
             "dhcp-option DNS 8.8.8.8,route-gateway 10.234.187.34,redirect-gateway def1",
+        // A firewall's reply naming its domain alongside its resolver.
+        "route 10.20.0.0 255.255.255.0,route 10.21.0.0 255.255.255.0,dhcp-option DNS 10.20.0.11,"
+            "dhcp-option DOMAIN corp.example,route-gateway 10.8.0.1,topology subnet,ping 10,"
+            "ping-restart 120,ifconfig 10.8.0.6 255.255.255.0,peer-id 1,cipher AES-256-GCM,"
+            "protocol-flags cc-exit tls-ekm dyn-tls-crypt,tun-mtu 1500",
         "topology net30,ifconfig 10.8.0.6 10.8.0.5", "topology net30",
         "topology subnet,ifconfig 10.8.0.2 255.255.255.0"
     }) {
@@ -126,6 +137,42 @@ static void check_push_parser() {
     CHECK(user_limit.accept("PUSH_REPLY,auth-token a,auth-token-user " + codec.encode(std::string(255, 'u'))));
     Policy user_overflow;
     CHECK(!user_overflow.accept("PUSH_REPLY,auth-token a,auth-token-user " + codec.encode(std::string(256, 'u'))));
+    // A label holds 63 bytes and a name 253.
+    const std::string label(63, 'a');
+    Policy label_limit;
+    CHECK(label_limit.accept("PUSH_REPLY,dhcp-option DOMAIN " + label + ".example"));
+    Policy label_overflow;
+    CHECK(!label_overflow.accept("PUSH_REPLY,dhcp-option DOMAIN a" + label + ".example"));
+    const std::string longest = label + "." + label + "." + label + "." + std::string(61, 'a');
+    Policy name_limit;
+    CHECK(longest.size() == 253 && name_limit.accept("PUSH_REPLY,dhcp-option DOMAIN " + longest));
+    Policy name_overflow;
+    CHECK(!name_overflow.accept("PUSH_REPLY,dhcp-option DOMAIN " + longest + "a"));
+    // refused() names the option (and its keyword), never its values.
+    for (const auto &[options, reason] : std::vector<std::pair<std::string, std::string>>{
+        {"dhcp-option PROXY_HTTP proxy.invalid 8080", "dhcp-option PROXY_HTTP"},
+        {"dhcp-option DOMAIN a..example", "dhcp-option DOMAIN"},
+        {"route 10.1.2.3 255.255.0.0", "route"},
+        {"cipher AES-256-CBC", "cipher AES-256-CBC"},
+        {"dns server 0 transport DoT", "dns server"},
+        {"compress", "compress"},
+        {"?route 10.0.0.0", "unrecognized option"},
+        {"route-gateway 10.8.0.1", "IPv4 routes without ifconfig"},
+        {"route-ipv6 fd00::/64", "IPv6 routes without ifconfig-ipv6"},
+        {"dhcp-option DNS 10.8.0.1,dns server 0 address 10.8.0.2", "dns with dhcp-option"},
+        {"topology net30,ifconfig 10.8.0.2 10.8.0.9", "ifconfig for topology net30"},
+        {"auth-token-user dXNlcg==", "auth-token-user without auth-token"}}) {
+        Policy policy;
+        CHECK(policy.refused().empty() && !policy.accept("PUSH_REPLY," + options));
+        CHECK(policy.refused() == reason);
+        CHECK(!policy.accept("PUSH_REPLY,topology subnet") && policy.refused() == reason);
+    }
+    Policy accepted;
+    CHECK(accepted.accept("PUSH_REPLY,topology subnet,ifconfig 10.8.0.2 255.255.255.0") && accepted.refused().empty());
+    Policy other;
+    CHECK(!other.accept("PUSH_OTHER,ignored") && other.refused() == "unsupported PUSH_OTHER");
+    Policy bare;
+    CHECK(!bare.accept("PUSH_REPLY") && bare.refused() == "unsupported PUSH_REPLY");
     Policy huge;
     CHECK(!huge.accept("PUSH_REPLY," + std::string(Policy::message_limit, ' ')));
     Policy multi;
@@ -217,9 +264,15 @@ static void check_control_policy(const char *fixture) {
     std::string embedded = "PUSH_REPLY,block-outside-dns";
     embedded.push_back('\0');
     embedded += ",up /tmp/synthetic-secret";
-    for (const std::string &message : std::vector<std::string>{"PUSH_REPLY,up /tmp/synthetic-secret", "PUSH_REPLY,block-outside-dns-evil",
-        "PUSH_UPDATE,?up /tmp/synthetic-secret", "PUSH_UPDATE,-route 10.0.0.0",
-        "PUSH_REPLY,topology subnet\nup /tmp/synthetic-secret", "PUSH_REPLY,topology subnet", embedded}) {
+    // The reason names what was refused and never repeats a value.
+    for (const auto &[message, reason] : std::vector<std::pair<std::string, std::string>>{
+        {"PUSH_REPLY,up /tmp/synthetic-secret", "up"},
+        {"PUSH_REPLY,block-outside-dns-evil", "block-outside-dns-evil"},
+        {"PUSH_UPDATE,?up /tmp/synthetic-secret", "unsupported PUSH_UPDATE"},
+        {"PUSH_UPDATE,-route 10.0.0.0", "unsupported PUSH_UPDATE"},
+        {"PUSH_REPLY,topology subnet\nup /tmp/synthetic-secret", "reply not printable ASCII"},
+        {"PUSH_REPLY,topology subnet", "repeated topology subnet"},
+        {embedded, "reply not printable ASCII"}}) {
         openvpn_io::io_context context;
         PushTestNotify notify;
         openvpn::ClientProto::Session::Ptr session = new openvpn::ClientProto::Session(context, *session_config, &notify);
@@ -232,7 +285,7 @@ static void check_control_policy(const char *fixture) {
         CHECK(partial == before + 2);
         mastervpn::ControlPolicyTest::deliver(*session, message);
         CHECK(session->fatal() == openvpn::Error::CLIENT_HALT && notify.terminated == 1);
-        CHECK(session->fatal_reason() == "MasterVPN rejected server push");
+        CHECK(session->fatal_reason() == "MasterVPN rejected server push: " + reason);
         CHECK(mastervpn::ControlPolicyTest::accumulated(*session) == partial);
         CHECK(builder.read_offer().state == MVP_TUN_EMPTY);
     }

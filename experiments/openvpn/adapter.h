@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* Experimental, process-local C ABI used by the isolated Linux lab.
- * Check ABI version 11 before using the interface. All buffers are borrowed
+ * Check ABI version 12 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
  * The host serializes create/credentials/transport_pin/transport_pin_resolved/start/destroy; cancel and snapshot
@@ -208,6 +208,12 @@ MVP_OVPN_API int mvp_ovpn_transport_approve(mvp_ovpn *, uint64_t generation, uin
 MVP_OVPN_API int mvp_ovpn_start(mvp_ovpn *);
 MVP_OVPN_API int mvp_ovpn_cancel(mvp_ovpn *);
 MVP_OVPN_API int mvp_ovpn_snapshot(mvp_ovpn *, mvp_snapshot *out);
+#define MVP_FAILURE_REASON_SIZE 128
+/* Why the sticky failure was set, for diagnostics: NUL-terminated printable
+ * ASCII, a Core error label such as AUTH_FAILED or CLIENT_HALT, optionally
+ * followed by a MasterVPN refusal naming options (never their values). Never
+ * server or engine text. Empty while there is no failure. */
+MVP_OVPN_API int mvp_ovpn_failure_reason(mvp_ovpn *, char *out, size_t size);
 MVP_OVPN_API int mvp_ovpn_auth_read(mvp_ovpn *, mvp_auth_offer *out);
 /* Join a terminal FINISHED/FAILED attempt without a classified failure, preserving its
  * pending dynamic challenge. Rejects running/ready/cancelled attempts, missing
