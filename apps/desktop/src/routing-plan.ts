@@ -3,6 +3,7 @@ import type {
   ProfileRecord,
   ProfileSummary,
 } from "./bindings/models";
+import catalog from "./domain-groups.json";
 
 /**
  * A routing map is a small longest-prefix routing table drawn as a graph:
@@ -24,13 +25,33 @@ export const DIRECT = "direct";
 /** TUNNEL, DIRECT, or a profile id (a UUID, so it never equals the other two). */
 export type ExitId = string;
 
+/**
+ * A reusable list of names and networks, saved with the map. Built-in groups
+ * (ids starting with BUILTIN) ship with the app and hold names only.
+ */
+export type MapGroup = { id: string; name: string; entries: string };
+export type BuiltinGroup = {
+  id: string;
+  name: string;
+  category: string;
+  entries: string[];
+};
+export const BUILTIN = "builtin:";
+
 export type MapRule = {
   id: string;
   name: string;
   networks: string;
   exit: ExitId | null;
+  /** Attached group ids, custom or built-in; omitted when there are none. */
+  groups?: string[];
 };
-export type RoutingMap = { fallback: ExitId; rules: MapRule[] };
+export type RoutingMap = {
+  fallback: ExitId;
+  rules: MapRule[];
+  /** Custom groups; omitted when there are none. */
+  groups?: MapGroup[];
+};
 
 export type RoutingRule = {
   id: string;
@@ -39,9 +60,14 @@ export type RoutingRule = {
   networks: string;
   /** Null while the destination is not wired to an exit. */
   exit: Exit | null;
+  groups?: string[];
 };
 
-export type RoutingPlan = { fallback: Exit; rules: RoutingRule[] };
+export type RoutingPlan = {
+  fallback: Exit;
+  rules: RoutingRule[];
+  groups?: MapGroup[];
+};
 
 export type RoutingFix =
   | { kind: "directFamily"; family: 4 | 6; label: string }
@@ -49,17 +75,22 @@ export type RoutingFix =
   | { kind: "editProfile"; label: string };
 
 export type RoutingIssue = {
-  /** A rule id, "fallback", "tunnel", or "plan". */
+  /** A rule id, "fallback", "tunnel", "plan", or "group:<id>". */
   target: string;
   message: string;
   /** Blocking issues keep the map from being saved or offered on connect. */
   blocking: boolean;
-  /** Set when the issue is about what a destination's text field holds. */
-  field?: "networks";
+  /** Set when the issue is about what a destination's or group's text holds. */
+  field?: "networks" | "entries";
   fix?: RoutingFix;
   /** About whether the profile can carry the map, rather than the map itself. */
   fit?: true;
 };
+
+/** Where an entry was placed: a destination, and the group it came from. */
+export type Placed = { rule: string; group?: string; exit: Exit };
+/** The same entry on both exits, settled for `applied`; see `compileRouting`. */
+export type Override = { entry: string; applied: Placed; ignored: Placed };
 
 export type CompiledRouting = {
   destinations: string[];
@@ -69,6 +100,8 @@ export type CompiledRouting = {
   domains: DomainRulesInput | null;
   /** Where "everything else" goes for each family, after whole-family rules. */
   defaults: { ipv4: Exit; ipv6: Exit };
+  /** Group entries left out because an earlier placement took the other exit. */
+  overrides: Override[];
   full: boolean;
   /** IPv6 outside the tunnel is blocked while connected; see `ipv6Blocked`. */
   ipv6Blocked: boolean;
@@ -89,7 +122,10 @@ export const MAX_RULES = 48;
 export const MAX_NAME = 40;
 export const MAX_NETWORKS_TEXT = 4096;
 /** Domain patterns across both exits, as in crates/core/src/domain.rs. */
-export const MAX_PATTERNS = 256;
+export const MAX_PATTERNS = 8192;
+export const MAX_GROUPS = 32;
+export const MAX_GROUP_TEXT = 16384;
+export const MAX_RULE_GROUPS = 16;
 
 type Family = 4 | 6;
 type Prefix = { family: Family; bits: bigint; length: number };
@@ -345,28 +381,141 @@ export function normalizeNetwork(text: string): string | null {
   return prefix && formatPrefix(prefix);
 }
 
+/** A group's entries, read once: names as patterns, networks as prefixes. */
+type ParsedGroup = {
+  names: readonly string[];
+  networks: Prefix[];
+  /** The first unreadable entry's problem. */
+  problem: string | null;
+  empty: boolean;
+};
+type GroupIndex = (id: string) => ParsedGroup | null;
+
+const builtins = new Map<string, BuiltinGroup>(
+  catalog.groups.map((group) => [group.id, group]),
+);
+// Built-ins are generated and tested as valid names, so they are not read
+// again at run time. Custom groups are cached by text: a group is read again
+// only after an edit, and the cache is bounded because each keystroke makes
+// a new text.
+const parsedBuiltins = new Map<string, ParsedGroup>();
+const parsedTexts = new Map<string, ParsedGroup>();
+const MAX_PARSED_TEXTS = 64;
+
+export function builtinGroups(): readonly BuiltinGroup[] {
+  return catalog.groups;
+}
+
+function parseGroupText(text: string): ParsedGroup {
+  const cached = parsedTexts.get(text);
+  if (cached) return cached;
+  const tokens = networkList(text);
+  const parsed: ParsedGroup = {
+    names: [],
+    networks: [],
+    problem: null,
+    empty: tokens.length === 0,
+  };
+  const names: string[] = [];
+  for (const token of tokens) {
+    const read = readEntry(token);
+    if (read.kind === "name") names.push(read.value);
+    else if (read.kind === "network")
+      parsed.networks.push(parsePrefix(read.value)!);
+    else parsed.problem ??= entryProblem(token, read.error);
+  }
+  parsed.names = names;
+  if (parsedTexts.size >= MAX_PARSED_TEXTS)
+    parsedTexts.delete(parsedTexts.keys().next().value!);
+  parsedTexts.set(text, parsed);
+  return parsed;
+}
+
+function groupIndex(groups: MapGroup[] = []): GroupIndex {
+  const custom = new Map(groups.map((group) => [group.id, group]));
+  return (id) => {
+    const group = custom.get(id);
+    if (group) return parseGroupText(group.entries);
+    let parsed = parsedBuiltins.get(id);
+    const builtin = parsed ? undefined : builtins.get(id);
+    if (builtin) {
+      parsed = {
+        names: builtin.entries,
+        networks: [],
+        problem: null,
+        empty: false,
+      };
+      parsedBuiltins.set(id, parsed);
+    }
+    return parsed ?? null;
+  };
+}
+
+/** A group's name, or null when the map has no group with this id. */
+export function groupLabel(
+  map: Pick<RoutingMap, "groups">,
+  id: string,
+): string | null {
+  const group = map.groups?.find((item) => item.id === id);
+  if (group) return group.name.trim() || "Unnamed group";
+  return builtins.get(id)?.name ?? null;
+}
+
+/** How many readable entries a group holds, or null when it does not exist. */
+export function groupSize(
+  map: Pick<RoutingMap, "groups">,
+  id: string,
+): number | null {
+  const parsed = groupIndex(map.groups)(id);
+  return parsed && parsed.names.length + parsed.networks.length;
+}
+
+export const groupTarget = (id: string) => `group:${id}`;
+
+/** Problems in custom groups' text, reported once per group, attached or not. */
+function groupIssues(
+  groups: MapGroup[] | undefined,
+  index: GroupIndex,
+  issues: RoutingIssue[],
+) {
+  for (const group of groups ?? []) {
+    const parsed = index(group.id)!;
+    if (parsed.problem || parsed.empty)
+      issues.push({
+        target: groupTarget(group.id),
+        message:
+          parsed.problem ??
+          "Add a network or a name, such as 10.20.0.0/16 or example.com.",
+        blocking: parsed.problem !== null,
+        field: "entries",
+      });
+  }
+}
+
 const familyName = (family: Family) => (family === 4 ? "IPv4" : "IPv6");
 const exitPhrase = (exit: Exit) =>
   exit === "tunnel" ? "through the tunnel" : "direct";
 
 /**
  * The pass over one destination that does not depend on its exit: empty text,
- * unreadable entries, URL paths, and being unwired. `use` takes each readable
- * entry and may return a conflict to report; a destination reports only its
- * first conflict or unreadable entry.
+ * unreadable entries, URL paths, missing groups, and being unwired. `use`
+ * takes each readable typed entry and may return a conflict to report; a
+ * destination reports only its first conflict or unreadable entry.
  */
 function readRule(
   rule: MapRule,
   issues: RoutingIssue[],
+  groups: GroupIndex,
   use: (
     read: Exclude<DestinationEntry, { kind: "invalid" }>,
   ) => string | null = () => null,
 ) {
   const tokens = networkList(rule.networks);
-  if (tokens.length === 0)
+  const attached = rule.groups ?? [];
+  if (tokens.length === 0 && attached.length === 0)
     issues.push({
       target: rule.id,
-      message: "Add a network or a name, such as 10.20.0.0/16 or example.com.",
+      message: "Add a network, a name or a group.",
       blocking: false,
       field: "networks",
     });
@@ -405,7 +554,13 @@ function readRule(
       });
     reported = true;
   }
-  if (!rule.exit && tokens.length > 0 && !reported)
+  if (attached.some((id) => !groups(id)))
+    issues.push({
+      target: rule.id,
+      message: "A group it uses no longer exists, so it is skipped.",
+      blocking: false,
+    });
+  if (!rule.exit && (tokens.length > 0 || attached.length > 0) && !reported)
     issues.push({
       target: rule.id,
       message: "Not connected, so it has no effect. Drag its dot to an exit.",
@@ -413,8 +568,12 @@ function readRule(
     });
 }
 
-type Entry = { prefix: Prefix; exit: Exit; source: string };
-type NameEntry = { exit: Exit; source: string; text: string };
+/** `group` is set when the entry came from a group rather than being typed. */
+type Entry = { prefix: Prefix; exit: Exit; source: string; group?: string };
+type NameEntry = { exit: Exit; source: string; text: string; group?: string };
+
+const placed = (rule: string, exit: Exit, group?: string): Placed =>
+  group === undefined ? { rule, exit } : { rule, group, exit };
 type Piece = { prefix: Prefix; source: string; origin: Prefix };
 
 export function compileRouting(
@@ -430,15 +589,16 @@ export function compileRouting(
     direct: new Set(),
   };
   const names = new Map(plan.rules.map((rule) => [rule.id, rule.name]));
-  const namedRules: RoutingRule[] = [];
+  const groups = groupIndex(plan.groups);
+  const withNames = new Set<string>();
 
+  // Typed entries first: the same entry typed on both exits is a problem.
   for (const rule of plan.rules) {
     const exit = rule.exit;
-    let hasNames = false;
-    readRule(rule, issues, (read) => {
+    readRule(rule, issues, groups, (read) => {
       if (!exit) return null;
       if (read.kind === "name") {
-        hasNames = true;
+        withNames.add(rule.id);
         const name = read.value.replace(/^\*\./, "");
         const existing = named.get(name);
         if (existing && existing.exit !== exit)
@@ -456,8 +616,51 @@ export function compileRouting(
         entries.set(key(prefix), { prefix, exit, source: rule.id });
       return null;
     });
-    if (hasNames) namedRules.push(rule);
   }
+  // Then group entries, in map and attach order. An entry already placed on
+  // the other exit keeps that placement: typed beats a group, and among
+  // groups the destination higher on the map wins.
+  const overrides: Override[] = [];
+  for (const rule of plan.rules) {
+    const exit = rule.exit;
+    if (!exit) continue;
+    for (const group of rule.groups ?? []) {
+      const parsed = groups(group);
+      if (!parsed) continue;
+      for (const value of parsed.names) {
+        const name = value.startsWith("*.") ? value.slice(2) : value;
+        const existing = named.get(name);
+        if (existing && existing.exit !== exit) {
+          overrides.push({
+            entry: value,
+            applied: placed(existing.source, existing.exit, existing.group),
+            ignored: placed(rule.id, exit, group),
+          });
+          continue;
+        }
+        if (!existing)
+          named.set(name, { exit, source: rule.id, text: value, group });
+        patterns[exit].add(value);
+        withNames.add(rule.id);
+      }
+      for (const prefix of parsed.networks) {
+        const existing = entries.get(key(prefix));
+        if (existing && existing.exit !== exit) {
+          overrides.push({
+            entry: formatPrefix(prefix),
+            applied: placed(existing.source, existing.exit, existing.group),
+            ignored: placed(rule.id, exit, group),
+          });
+          continue;
+        }
+        if (!existing)
+          entries.set(key(prefix), { prefix, exit, source: rule.id, group });
+      }
+    }
+  }
+  issues.push(...overrideIssues(overrides, plan, names));
+  groupIssues(plan.groups, groups, issues);
+  const namedRules = plan.rules.filter((rule) => withNames.has(rule.id));
   const patternCount = patterns.tunnel.size + patterns.direct.size;
   if (patternCount > MAX_PATTERNS)
     issues.push({
@@ -629,6 +832,7 @@ export function compileRouting(
             ).map(formatPrefix),
           },
     defaults,
+    overrides,
     full:
       destinations.length === 2 &&
       destinations.every((prefix) => prefix.length === 0),
@@ -636,6 +840,45 @@ export function compileRouting(
     issues,
     valid: !issues.some((issue) => issue.blocking),
   };
+}
+
+/** One note on the ignored destination per destination that is applied instead. */
+function overrideIssues(
+  overrides: Override[],
+  plan: RoutingPlan,
+  names: Map<string, string>,
+): RoutingIssue[] {
+  const pairs = new Map<
+    string,
+    { ignored: string; applied: string; entries: Set<string>; groups: string[] }
+  >();
+  for (const { entry, applied, ignored } of overrides) {
+    const id = `${ignored.rule}\n${applied.rule}`;
+    let pair = pairs.get(id);
+    if (!pair) {
+      pair = {
+        ignored: ignored.rule,
+        applied: applied.rule,
+        entries: new Set(),
+        groups: [],
+      };
+      pairs.set(id, pair);
+    }
+    pair.entries.add(entry);
+    if (ignored.group && !pair.groups.includes(ignored.group))
+      pair.groups.push(ignored.group);
+  }
+  return [...pairs.values()].map((pair) => {
+    const count = pair.entries.size;
+    const groups = pair.groups
+      .map((id) => `“${groupLabel(plan, id) ?? id}”`)
+      .join(" and ");
+    return {
+      target: pair.ignored,
+      message: `${count} ${count === 1 ? "entry" : "entries"} of ${groups} ${count === 1 ? "is" : "are"} also in “${names.get(pair.applied)}”, which is applied.`,
+      blocking: false,
+    };
+  });
 }
 
 const EDIT_PROFILE: RoutingFix = { kind: "editProfile", label: "Edit profile" };
@@ -834,6 +1077,7 @@ export function projectMap(
     plan: {
       fallback: map.fallback === tunnel ? "tunnel" : "direct",
       rules,
+      ...(map.groups ? { groups: map.groups } : {}),
     },
   };
 }
@@ -911,7 +1155,9 @@ export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
       );
   }
   const entries: RoutingIssue[] = [];
-  for (const rule of map.rules) readRule(rule, entries);
+  const groups = groupIndex(map.groups);
+  for (const rule of map.rules) readRule(rule, entries, groups);
+  groupIssues(map.groups, groups, entries);
   entries.forEach(add);
 
   const known = new Set<ExitId>([
@@ -968,11 +1214,76 @@ export function withoutProfile(map: RoutingMap, id: string): RoutingMap {
   if (map.fallback !== id && !map.rules.some((rule) => rule.exit === id))
     return map;
   return {
+    ...map,
     fallback: map.fallback === id ? DIRECT : map.fallback,
     rules: map.rules.map((rule) =>
       rule.exit === id ? { ...rule, exit: null } : rule,
     ),
   };
+}
+
+let nextGroup = 0;
+export function newGroup(name: string): MapGroup {
+  nextGroup += 1;
+  return {
+    id: `group-${Date.now().toString(36)}-${nextGroup}`,
+    name,
+    entries: "",
+  };
+}
+
+/** The map with a custom group added, or replaced when its id is known. */
+export function withGroup(map: RoutingMap, group: MapGroup): RoutingMap {
+  const groups = map.groups ?? [];
+  return {
+    ...map,
+    groups: groups.some((item) => item.id === group.id)
+      ? groups.map((item) => (item.id === group.id ? group : item))
+      : [...groups, group],
+  };
+}
+
+/** One destination's groups; none leaves no `groups` key, so maps compare equal. */
+export function withRuleGroups(
+  map: RoutingMap,
+  id: string,
+  groups: string[],
+): RoutingMap {
+  return {
+    ...map,
+    rules: map.rules.map((rule) => {
+      if (rule.id !== id) return rule;
+      const next = { ...rule };
+      delete next.groups;
+      return groups.length > 0 ? { ...next, groups } : next;
+    }),
+  };
+}
+
+/** The map without a custom group, detached from every destination. */
+export function withoutGroup(map: RoutingMap, id: string): RoutingMap {
+  let next: RoutingMap = { ...map };
+  const groups = (map.groups ?? []).filter((group) => group.id !== id);
+  delete next.groups;
+  if (groups.length > 0) next.groups = groups;
+  for (const rule of map.rules)
+    if (rule.groups?.includes(id))
+      next = withRuleGroups(
+        next,
+        rule.id,
+        rule.groups.filter((group) => group !== id),
+      );
+  return next;
+}
+
+/** Moves a destination one place; higher destinations win between groups. */
+export function moveRule(map: RoutingMap, id: string, by: -1 | 1): RoutingMap {
+  const from = map.rules.findIndex((rule) => rule.id === id);
+  const to = from + by;
+  if (from < 0 || to < 0 || to >= map.rules.length) return map;
+  const rules = [...map.rules];
+  [rules[from], rules[to]] = [rules[to], rules[from]];
+  return { ...map, rules };
 }
 
 export function sameMap(a: RoutingMap, b: RoutingMap): boolean {
@@ -1060,16 +1371,45 @@ const isExit = (value: unknown): value is Exit =>
 const isExitId = (value: unknown): value is ExitId =>
   typeof value === "string" && value.length <= 64;
 
+const unique = (values: string[]) => new Set(values).size === values.length;
+
+function readGroups(value: unknown): MapGroup[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_GROUPS) return null;
+  const read: MapGroup[] = [];
+  for (const group of value as Array<Record<string, unknown> | null>) {
+    if (
+      typeof group?.id !== "string" ||
+      typeof group.name !== "string" ||
+      typeof group.entries !== "string" ||
+      group.id.length > 64 ||
+      group.id.startsWith(BUILTIN) ||
+      group.name.length > MAX_NAME ||
+      group.entries.length > MAX_GROUP_TEXT
+    )
+      return null;
+    read.push({ id: group.id, name: group.name, entries: group.entries });
+  }
+  return unique(read.map((group) => group.id)) ? read : null;
+}
+
 function readMap<T extends ExitId>(
   value: unknown,
   exitOk: (exit: unknown) => exit is T,
-): { fallback: T; rules: Array<MapRule & { exit: T | null }> } | null {
+): {
+  fallback: T;
+  rules: Array<MapRule & { exit: T | null }>;
+  groups?: MapGroup[];
+} | null {
   if (typeof value !== "object" || value === null) return null;
-  const { fallback, rules } = value as Record<string, unknown>;
+  const { fallback, rules, groups } = value as Record<string, unknown>;
   if (!exitOk(fallback) || !Array.isArray(rules) || rules.length > MAX_RULES)
     return null;
+  const custom = readGroups(groups);
+  if (!custom) return null;
   const read: Array<MapRule & { exit: T | null }> = [];
   for (const rule of rules as Array<Record<string, unknown> | null>) {
+    const attached = rule?.groups;
     if (
       typeof rule?.id !== "string" ||
       typeof rule.name !== "string" ||
@@ -1077,7 +1417,14 @@ function readMap<T extends ExitId>(
       rule.id.length > 64 ||
       rule.name.length > MAX_NAME ||
       rule.networks.length > MAX_NETWORKS_TEXT ||
-      !(rule.exit === null || exitOk(rule.exit))
+      !(rule.exit === null || exitOk(rule.exit)) ||
+      !(
+        attached === undefined ||
+        (isList(attached) &&
+          attached.length <= MAX_RULE_GROUPS &&
+          attached.every((id) => id.length <= 64) &&
+          unique(attached))
+      )
     )
       return null;
     read.push({
@@ -1085,11 +1432,13 @@ function readMap<T extends ExitId>(
       name: rule.name,
       networks: rule.networks,
       exit: rule.exit,
+      ...(attached?.length ? { groups: [...attached] } : {}),
     });
   }
-  return new Set(read.map((rule) => rule.id)).size === read.length
-    ? { fallback, rules: read }
-    : null;
+  if (!unique(read.map((rule) => rule.id))) return null;
+  return custom.length > 0
+    ? { fallback, rules: read, groups: custom }
+    : { fallback, rules: read };
 }
 
 /**

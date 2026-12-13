@@ -19,8 +19,8 @@ use super::{
 };
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use mastervpn_core::domain::{
-    Admission, DomainExit, FIREFOX_CANARY, Learned, MAX_LEARNED, Placement, expiry_deadline,
-    is_app_dns,
+    Admission, DomainExit, DomainRules, FIREFOX_CANARY, Learned, MAX_LEARNED, Placement,
+    expiry_deadline, is_app_dns,
     message::{
         AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, inspect_answer,
         parse_query, reply_with, without_records,
@@ -61,6 +61,8 @@ const TCP_IDLE: Duration = Duration::from_secs(10);
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_TCP_CONNECTIONS: usize = 16;
 const MAX_UDP: usize = 4096;
+/// Exact names looked up one after another at connect (see [`prime`]).
+const MAX_PRIMED: usize = 256;
 
 pub(super) struct Context {
     pub state: Arc<DomainState>,
@@ -1045,7 +1047,7 @@ fn receive_now(
     }
 }
 
-/// Clears the system resolver's cache and looks up each exact ruled name, so
+/// Clears the system resolver's cache and looks up exact ruled names, so
 /// answers cached before the session are replaced by ruled ones.
 pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1055,11 +1057,22 @@ pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
         if resolver.flush_caches().await.is_err() {
             return;
         }
-        for name in state.rules().exact_names() {
+        for name in primed_names(state.rules()) {
             let _ =
                 tokio::time::timeout(Duration::from_secs(3), resolver.resolve_hostname(name)).await;
         }
     })
+}
+
+/// The names [`prime`] looks up: at most [`MAX_PRIMED`], shortest first, then
+/// alphabetical. Each answer is learned, so a map of bundled service lists
+/// must not resolve all of its names at connect; the flush already makes the
+/// rest go through the forwarder on their next lookup.
+fn primed_names(rules: &DomainRules) -> Vec<&str> {
+    let mut names: Vec<&str> = rules.exact_names().collect();
+    names.sort_unstable_by(|one, other| one.len().cmp(&other.len()).then(one.cmp(other)));
+    names.truncate(MAX_PRIMED);
+    names
 }
 
 #[cfg(test)]
@@ -1098,6 +1111,43 @@ mod tests {
             addresses.push("fd00::2/128".parse().unwrap());
         }
         DomainState::new(rules, routes, Some(Carriable::new(&addresses, None)))
+    }
+
+    #[test]
+    fn priming_looks_up_a_bounded_number_of_the_shortest_exact_names() {
+        let strings = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let small = DomainRules::compile(
+            &strings(&["b.test", "*.wild.test", "a.example"]),
+            &strings(&["cdn.a.example", "aa.test"]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            primed_names(&small),
+            ["b.test", "aa.test", "a.example", "cdn.a.example"]
+        );
+
+        let (mut tunnel, mut direct) = (Vec::new(), Vec::new());
+        for index in 0..600 {
+            let name = format!("host{index}.example");
+            if index % 2 == 0 {
+                tunnel.push(name);
+            } else {
+                direct.push(name);
+            }
+        }
+        tunnel.push("a.much.longer.name.example".into());
+        let large = DomainRules::compile(&tunnel, &direct, &[]).unwrap();
+        // Unpadded numbers sort by length, then text, in numeric order.
+        let expected: Vec<String> = (0..MAX_PRIMED)
+            .map(|index| format!("host{index}.example"))
+            .collect();
+        assert_eq!(primed_names(&large), expected);
     }
 
     fn found(values: &[(&str, usize)]) -> Vec<AnswerAddress> {

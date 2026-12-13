@@ -2,14 +2,22 @@ import { describe, expect, it } from "vitest";
 import { buttonTag } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Routing } from "./views/Routing";
+import { RuleEntries } from "./views/RoutingEntries";
+import { GroupsPanel, Overlaps } from "./views/RoutingGroups";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { OpenVpnConnect } from "./OpenVpnConnect";
 import type { ProfileRecord, SessionDns } from "./bindings/models";
 import { DEFAULT_DNS } from "./dns-settings";
 import {
   DIRECT,
+  MAX_RULE_GROUPS,
   TUNNEL,
+  builtinGroups,
+  checkMap,
   connectRouting,
+  projectMap,
+  compileRouting,
+  type RoutingMap,
   type RoutingPlan,
 } from "./routing-plan";
 
@@ -662,5 +670,203 @@ describe("DNS on the routing map", () => {
     expect(other.slice(other.indexOf("When you connect"))).not.toContain(
       "answered",
     );
+  });
+});
+
+describe("routing groups on the map", () => {
+  const lab = {
+    id: "lab",
+    name: "Lab sites",
+    entries: "lab.test, 192.0.2.0/24",
+  };
+  const grouped: RoutingMap = {
+    fallback: TUNNEL,
+    rules: [
+      {
+        id: "tv",
+        name: "TV",
+        networks: "tv.test",
+        exit: DIRECT,
+        groups: ["builtin:netflix", "builtin:youtube", "lab"],
+      },
+      {
+        id: "work",
+        name: "Work",
+        networks: "example.com",
+        exit: TUNNEL,
+        groups: ["lab"],
+      },
+    ],
+    groups: [lab],
+  };
+  const size = (id: string) =>
+    builtinGroups().find((group) => group.id === id)!.entries.length;
+  const noop = () => {};
+
+  it("leads a destination's summary with its group names", () => {
+    const html = render({ draft: grouped });
+    expect(html).toMatch(
+      /<strong>TV<\/strong><small class="network-value">Netflix, YouTube(<!-- -->)? \+2<\/small>/,
+    );
+    expect(buttonTag(html, "Groups")).not.toContain("data-issue");
+  });
+
+  it("holds a destination's groups and entries as chips in one field", () => {
+    const field = (rule: (typeof grouped.rules)[number]) =>
+      renderToStaticMarkup(
+        <RuleEntries id="entries" map={grouped} rule={rule} onChange={noop} />,
+      );
+    const html = field({
+      ...grouped.rules[1],
+      networks: "192.168.7.9/16, example.com\nwww.*.example.com",
+    });
+    // Groups lead, then each typed entry as it is read.
+    expect(html).toMatch(/<span>Lab sites<\/span><small>2<\/small>/);
+    expect(html).toContain('aria-label="Remove Lab sites"');
+    expect(html).toMatch(
+      /data-kind="network"><button class="network-value" aria-label="Edit 192\.168\.0\.0\/16"/,
+    );
+    expect(html).toMatch(
+      /data-kind="name"><button aria-label="Edit example\.com"/,
+    );
+    expect(html).toContain('data-kind="invalid"');
+    expect(html).toContain('aria-label="Remove www.*.example.com"');
+    // One input takes all three; its suggestions stay closed until typing.
+    expect(html.match(/<input/g)).toHaveLength(1);
+    expect(html).toMatch(
+      /<input[^>]*id="entries"[^>]*role="combobox"[^>]*aria-expanded="false"/,
+    );
+    expect(html).not.toContain("placeholder=");
+    expect(html).not.toContain("<select");
+    expect(html).not.toContain('role="listbox"');
+
+    const tv = field(grouped.rules[0]);
+    expect(tv).toContain(`<small>${size("builtin:netflix")}</small>`);
+
+    const empty = field({ ...grouped.rules[1], networks: "", groups: [] });
+    expect(empty).toContain('placeholder="10.20.0.0/16, example.com, Netflix"');
+    expect(empty).not.toContain("routing-entry-chip");
+
+    const gone = field({
+      ...grouped.rules[1],
+      groups: Array.from({ length: MAX_RULE_GROUPS }, (_, i) =>
+        i === 0 ? "removed" : `builtin:${i}`,
+      ),
+    });
+    expect(gone).toContain('aria-label="Remove missing group"');
+    expect(gone).toContain("data-missing");
+    expect(gone).toMatch(
+      /<button(?=[^>]*aria-label="Show groups")[^>]*disabled=""/,
+    );
+    expect(gone).toContain(
+      `A destination takes up to ${MAX_RULE_GROUPS} groups.`,
+    );
+  });
+
+  it("lists custom groups with their users and problems, then the built-ins", () => {
+    const broken = { id: "broken", name: "", entries: "a.*.test" };
+    const map = { ...grouped, groups: [lab, broken] };
+    const html = renderToStaticMarkup(
+      <GroupsPanel
+        map={map}
+        issues={checkMap(map, [profile]).issues}
+        onChange={noop}
+      />,
+    );
+    expect(html).toContain("Your groups");
+    expect(html).toContain('aria-label="Search groups"');
+    // Groups are rows; the one that blocks saving is the one open.
+    expect(html).toContain(
+      "<strong>Lab sites</strong><small>Used by TV, Work</small></span>" +
+        '<small class="routing-group-count">2 entries</small>',
+    );
+    expect(html.match(/aria-expanded="true"/g)).toHaveLength(1);
+    expect(html).toContain('aria-label="Has a problem"');
+    expect(html).not.toContain('aria-label="Delete Lab sites"');
+    expect(html).toContain('aria-label="Delete Unnamed group"');
+    // The problem sits under the field and describes it.
+    const field = html.match(/<textarea[^>]*>a\.\*\.test<\/textarea>/)?.[0];
+    expect(field).toContain('aria-invalid="true"');
+    const described = field?.match(/aria-describedby="([^"]+)"/)?.[1];
+    expect(html).toContain(`id="${described}"`);
+    expect(html).toContain("A wildcard must be a whole first label");
+    expect(buttonTag(html, "New group")).not.toContain('disabled=""');
+    for (const category of ["Office", "Streaming", "Social", "AI"])
+      expect(html).toContain(`>${category}</h4>`);
+    expect(html).toContain(
+      `<strong>Netflix</strong><small>Used by TV</small></span><small class="routing-group-count">${size("builtin:netflix")} entries</small>`,
+    );
+    expect(html).not.toContain("Copy to your groups");
+
+    // Nothing to fix: every group starts closed, and an empty one says so
+    // in its row instead of warning.
+    const empty = { id: "empty", name: "Microsoft", entries: "" };
+    const calm = { ...grouped, groups: [lab, empty] };
+    const closed = renderToStaticMarkup(
+      <GroupsPanel
+        map={calm}
+        issues={checkMap(calm, [profile]).issues}
+        onChange={noop}
+      />,
+    );
+    expect(closed).not.toContain('aria-expanded="true"');
+    expect(closed).toContain(
+      '<small class="routing-group-count">Empty</small>',
+    );
+    expect(closed).not.toContain("Add a network or a name");
+
+    const page = render({ draft: map });
+    expect(page).toContain("1 problem to fix before saving");
+    expect(buttonTag(page, "Groups, has a problem")).toContain("data-issue");
+  });
+
+  it("says which entry applies where destinations overlap, only when some do", () => {
+    const outcome = (html: string) =>
+      html.slice(html.indexOf("When you connect"));
+    const html = render({ draft: grouped });
+    const shown = outcome(html);
+    expect(shown).toContain("Applied where destinations overlap");
+    // Lab is in TV (direct) and Work (tunnel); TV is higher on the map.
+    expect(shown).toContain(
+      '<td class="px-3 py-1.5 break-all">lab.test</td><td class="px-3 py-1.5">TV, Direct</td><td class="px-3 py-1.5">Work</td><td class="px-3 py-1.5 text-muted-foreground">Higher on the map</td>',
+    );
+    expect(html).toContain(
+      "2 entries of “Lab sites” are also in “TV”, which is applied.",
+    );
+    expect(outcome(render({ draft: split }))).not.toContain(
+      "Applied where destinations overlap",
+    );
+
+    // Typed entries win, and a long list is cut short.
+    const typed: RoutingMap = {
+      fallback: TUNNEL,
+      rules: [
+        {
+          id: "tv",
+          name: "TV",
+          networks: "",
+          exit: TUNNEL,
+          groups: ["builtin:netflix"],
+        },
+        {
+          id: "home",
+          name: "Home",
+          networks: builtinGroups()
+            .find((group) => group.id === "builtin:netflix")!
+            .entries.join("\n"),
+          exit: DIRECT,
+        },
+      ],
+    };
+    const compiled = compileRouting(
+      projectMap(typed, profile.id)!.plan,
+      profile.summary,
+    );
+    const list = renderToStaticMarkup(
+      <Overlaps map={typed} compiled={compiled} />,
+    );
+    expect(list.match(/<tr class="border-t">/g)).toHaveLength(14);
+    expect(list).toContain(">Typed</td>");
+    expect(list).toContain(`and ${size("builtin:netflix") - 14} more`);
   });
 });

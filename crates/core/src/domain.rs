@@ -23,8 +23,9 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
-/// Patterns across both exits in one map.
-pub const MAX_PATTERNS: usize = 256;
+/// Patterns across both exits in one map: room for several bundled service
+/// lists (one large service is close to 900 names).
+pub const MAX_PATTERNS: usize = 8192;
 /// Addresses one session may learn from DNS answers, across both exits.
 pub const MAX_LEARNED: usize = 4096;
 /// Names one session may tie to a rule through CNAME answers.
@@ -53,7 +54,7 @@ pub enum DomainExit {
 
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum DomainError {
-    #[error("Use between one and 256 domain patterns in total.")]
+    #[error("Use between one and {max} domain patterns in total.", max = MAX_PATTERNS)]
     PatternLimit,
     #[error(
         "Use a hostname such as example.com or *.example.com. Wildcards must be a whole first label."
@@ -175,6 +176,8 @@ pub fn normalize_query_name(name: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DomainRules {
+    /// Both lists are sorted by `(name, subdomains_only)` without duplicates
+    /// (see `new`), which `exit_for` and the conflict check rely on.
     tunnel: Vec<DomainPattern>,
     direct: Vec<DomainPattern>,
     /// Networks wired by hand on either exit, plus local networks left off
@@ -251,10 +254,7 @@ impl DomainRules {
         if tunnel.len() + direct.len() > MAX_PATTERNS {
             return Err(DomainError::PatternLimit);
         }
-        if tunnel
-            .iter()
-            .any(|pattern| direct.iter().any(|other| other.name == pattern.name))
-        {
+        if share_a_name(&tunnel, &direct) {
             return Err(DomainError::Conflict);
         }
         // Local networks are added to the request's fixed list, so allow both.
@@ -299,20 +299,27 @@ impl DomainRules {
 
     /// The exit of the longest matching pattern, if any. `name` must be
     /// normalized. Equal names cannot carry different exits (see `compile`).
+    ///
+    /// Tries the name itself, then each shorter suffix after a dot, so the
+    /// first suffix a pattern covers is the longest match. Only a plain
+    /// pattern covers the whole name; either kind covers a shorter suffix.
     pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
-        let best = |patterns: &[DomainPattern]| {
-            patterns
-                .iter()
-                .filter(|pattern| pattern.matches(name))
-                .map(|pattern| pattern.name.len())
-                .max()
-        };
-        match (best(&self.tunnel), best(&self.direct)) {
-            (Some(tunnel), Some(direct)) if direct > tunnel => Some(DomainExit::Direct),
-            (Some(_), _) => Some(DomainExit::Tunnel),
-            (None, Some(_)) => Some(DomainExit::Direct),
-            (None, None) => None,
+        let suffixes = std::iter::once((name, false)).chain(
+            name.match_indices('.')
+                .map(|(dot, _)| (&name[dot + 1..], true)),
+        );
+        for (suffix, shorter) in suffixes {
+            let covers = |patterns: &[DomainPattern]| {
+                holds(patterns, suffix, false) || shorter && holds(patterns, suffix, true)
+            };
+            if covers(&self.tunnel) {
+                return Some(DomainExit::Tunnel);
+            }
+            if covers(&self.direct) {
+                return Some(DomainExit::Direct);
+            }
         }
+        None
     }
 
     pub fn tunnel(&self) -> &[DomainPattern] {
@@ -373,6 +380,33 @@ impl DomainRules {
             DomainExit::Direct => Placement::Unchanged,
         }
     }
+}
+
+/// Whether sorted `patterns` hold exactly this pattern.
+fn holds(patterns: &[DomainPattern], name: &str, subdomains_only: bool) -> bool {
+    patterns
+        .binary_search_by(|pattern| {
+            (pattern.name.as_str(), pattern.subdomains_only).cmp(&(name, subdomains_only))
+        })
+        .is_ok()
+}
+
+/// Whether two lists sorted by name hold a name in common, in any wildcard
+/// combination.
+fn share_a_name(left: &[DomainPattern], right: &[DomainPattern]) -> bool {
+    let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
+    while let (Some(one), Some(other)) = (left.peek(), right.peek()) {
+        match one.name.cmp(&other.name) {
+            std::cmp::Ordering::Less => {
+                left.next();
+            }
+            std::cmp::Ordering::Greater => {
+                right.next();
+            }
+            std::cmp::Ordering::Equal => return true,
+        }
+    }
+    false
 }
 
 /// What the tunnel can carry beyond its routes: address families with a
@@ -969,6 +1003,156 @@ mod tests {
         assert_eq!(
             DomainRules::compile(&["a.test".into()], &[], &["example.com".into()]),
             Err(DomainError::InvalidFixed)
+        );
+    }
+
+    /// The linear scan `exit_for` replaced, kept as its reference.
+    fn linear_exit_for(rules: &DomainRules, name: &str) -> Option<DomainExit> {
+        let best = |patterns: &[DomainPattern]| {
+            patterns
+                .iter()
+                .filter(|pattern| pattern.matches(name))
+                .map(|pattern| pattern.name.len())
+                .max()
+        };
+        match (best(rules.tunnel()), best(rules.direct())) {
+            (Some(tunnel), Some(direct)) if direct > tunnel => Some(DomainExit::Direct),
+            (Some(_), _) => Some(DomainExit::Tunnel),
+            (None, Some(_)) => Some(DomainExit::Direct),
+            (None, None) => None,
+        }
+    }
+
+    /// A fixed-seed xorshift, so the generated maps are the same every run.
+    struct Generator(u64);
+
+    impl Generator {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % bound as u64) as usize
+        }
+
+        /// One to `depth` labels from the first `alphabet` of a small set, so
+        /// names nest and repeat, under one of two top-level domains.
+        fn name(&mut self, depth: usize, alphabet: usize) -> String {
+            const LABELS: [&str; 9] = ["a", "b", "ab", "api", "cdn", "www", "x-1", "zz", "q"];
+            let mut labels: Vec<&str> = (0..1 + self.below(depth))
+                .map(|_| LABELS[self.below(alphabet)])
+                .collect();
+            labels.push(["test", "example"][self.below(2)]);
+            labels.join(".")
+        }
+    }
+
+    #[test]
+    fn suffix_lookup_matches_a_linear_scan_of_every_pattern() {
+        let mut generator = Generator(0x5eed_d0e5_1234_abcd);
+        let mut exits = BTreeMap::new();
+        let (mut tunnel, mut direct) = (Vec::new(), Vec::new());
+        for _ in 0..5000 {
+            let name = generator.name(5, 7);
+            // One exit per name; both wildcard forms may land on it.
+            let exit = *exits
+                .entry(name.clone())
+                .or_insert(if generator.below(2) == 0 {
+                    DomainExit::Tunnel
+                } else {
+                    DomainExit::Direct
+                });
+            let pattern = if generator.below(3) == 0 {
+                format!("*.{name}")
+            } else {
+                name
+            };
+            match exit {
+                DomainExit::Tunnel => tunnel.push(pattern),
+                DomainExit::Direct => direct.push(pattern),
+            }
+        }
+        let map = DomainRules::compile(&tunnel, &direct, &[]).unwrap();
+        assert!(map.tunnel().len() + map.direct().len() > 2500);
+        assert!(map.tunnel().iter().any(|pattern| {
+            pattern.subdomains_only()
+                && map
+                    .tunnel()
+                    .contains(&DomainPattern::parse(pattern.name()).unwrap())
+        }));
+        let mut queries: Vec<String> = (0..5000).map(|_| generator.name(6, 9)).collect();
+        queries.extend(
+            [
+                "",
+                "test",
+                "example",
+                ".test",
+                "a..b.test",
+                "a.test.",
+                "zz.a.test",
+            ]
+            .map(String::from),
+        );
+        let mut found = 0;
+        for name in &queries {
+            let exit = map.exit_for(name);
+            assert_eq!(exit, linear_exit_for(&map, name), "{name}");
+            found += usize::from(exit.is_some());
+        }
+        // Both outcomes are well represented.
+        assert!(found > 1000 && found < queries.len() - 500, "{found}");
+    }
+
+    #[test]
+    fn a_name_on_both_exits_conflicts_whatever_lies_between() {
+        let strings = |values: &[&str]| values.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let tunnel = strings(&["a.test", "*.b.test", "c.test", "*.m.test", "z.test"]);
+        for (direct, conflict) in [
+            (&["b.test", "d.test"][..], true),
+            (&["*.z.test"], true),
+            (&["*.a.test", "*.b.test"], true),
+            (&["m.test"], true),
+            (&["b.test.test", "a.test.example", "y.test"], false),
+            (&["aa.test", "ma.test", "zz.test"], false),
+        ] {
+            assert_eq!(
+                DomainRules::compile(&tunnel, &strings(direct), &[]).err(),
+                conflict.then_some(DomainError::Conflict),
+                "{direct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_map_holds_up_to_the_pattern_limit() {
+        // The first half through the tunnel, the rest direct.
+        let names = |count: usize| {
+            let mut tunnel: Vec<_> = (0..count)
+                .map(|index| format!("host{index}.example"))
+                .collect();
+            let direct = tunnel.split_off(count / 2);
+            (tunnel, direct)
+        };
+        let (tunnel, direct) = names(MAX_PATTERNS);
+        let map = DomainRules::compile(&tunnel, &direct, &[]).unwrap();
+        assert_eq!(map.tunnel().len() + map.direct().len(), MAX_PATTERNS);
+        assert_eq!(map.exit_for("www.host0.example"), Some(DomainExit::Tunnel));
+        assert_eq!(
+            map.exit_for(&format!("host{}.example", MAX_PATTERNS - 1)),
+            Some(DomainExit::Direct)
+        );
+        let text = serde_json::to_string(&map).unwrap();
+        assert_eq!(serde_json::from_str::<DomainRules>(&text).unwrap(), map);
+
+        let (tunnel, direct) = names(MAX_PATTERNS + 1);
+        assert_eq!(
+            DomainRules::compile(&tunnel, &direct, &[]),
+            Err(DomainError::PatternLimit)
+        );
+        let over = text.replacen(r#""direct":["#, r#""direct":["extra.example","#, 1);
+        assert!(serde_json::from_str::<DomainRules>(&over).is_err());
+        assert_eq!(
+            DomainError::PatternLimit.to_string(),
+            "Use between one and 8192 domain patterns in total."
         );
     }
 

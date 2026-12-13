@@ -17,7 +17,9 @@ use std::{
 };
 use uuid::Uuid;
 
-const MAX_RECORD_BYTES: u64 = 32 * 1024;
+// Above the 2 MiB IPC frame, so the domain rules of any request the frame
+// accepts fit (8192 patterns of the longest name are about 2 MiB).
+const MAX_RECORD_BYTES: u64 = 4 * 1024 * 1024;
 const RECORD: &CStr = c"device.json";
 const PENDING: &CStr = c"device.pending";
 const LOCK: &CStr = c"device.lock";

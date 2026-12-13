@@ -491,6 +491,352 @@ button.routing-node-face:hover {
   text-decoration: none;
 }
 
+/* Groups: chips on a destination, and built-ins in the groups sheet. */
+.routing-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 4px 2px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+  font-weight: 560;
+}
+
+.routing-group-chip > svg {
+  flex: none;
+  margin-left: -2px;
+  color: var(--ink-muted);
+}
+
+.routing-group-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-group-chip small {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.routing-group-chip[data-missing] {
+  border-style: dashed;
+  color: var(--ink-muted);
+}
+
+.routing-group-chip button {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.routing-group-chip button:hover {
+  background: var(--hover-surface);
+  color: var(--ink);
+}
+
+/* One field for a destination's networks, names and groups. */
+.routing-entries {
+  position: relative;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  cursor: text;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+.routing-entries:focus-within {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.routing-entries[data-invalid] {
+  border-color: var(--danger);
+}
+
+.routing-entries-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  max-height: 176px;
+  padding: 6px 32px 6px 8px;
+  overflow-y: auto;
+}
+
+.routing-entries input {
+  flex: 1 1 96px;
+  min-width: 96px;
+  height: 24px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  outline: none;
+}
+
+.routing-entries input::placeholder {
+  color: var(--ink-muted);
+}
+
+.routing-entries-toggle {
+  position: absolute;
+  top: 7px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.routing-entries-toggle:hover:not(:disabled) {
+  background: var(--hover-surface);
+  color: var(--ink);
+}
+
+.routing-entries-toggle:disabled {
+  opacity: 0.4;
+}
+
+.routing-entry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 1px 3px 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+}
+
+.routing-entry-chip[data-kind="name"] {
+  border-style: dashed;
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+.routing-entry-chip[data-kind="invalid"] {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.routing-entry-chip button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.routing-entry-chip button:first-child {
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+
+.routing-entry-chip button:last-child {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--ink-muted);
+}
+
+.routing-entry-chip button:last-child:hover {
+  background: var(--hover-surface);
+  color: var(--ink);
+}
+
+.routing-options {
+  z-index: 50;
+  width: var(--radix-popover-trigger-width);
+  max-height: min(264px, var(--radix-popover-content-available-height));
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow-dialog);
+  overflow-y: auto;
+}
+
+.routing-options-title {
+  padding: 8px 8px 3px;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.routing-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: default;
+}
+
+.routing-option[aria-selected="true"] {
+  background: var(--hover-surface);
+}
+
+.routing-option > svg {
+  flex: none;
+  color: var(--ink-muted);
+}
+
+.routing-option > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-option > small {
+  flex: none;
+  margin-left: auto;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.routing-groups-search {
+  position: relative;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.routing-groups-search svg {
+  position: absolute;
+  top: 50%;
+  left: 27px;
+  width: 15px;
+  height: 15px;
+  color: var(--ink-muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.routing-groups-list {
+  display: grid;
+  flex: 1;
+  align-content: start;
+  gap: 20px;
+  min-height: 0;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.routing-group-row {
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.routing-group-row[data-open] {
+  border-color: var(--line-strong);
+}
+
+.routing-group-row[data-issue] {
+  border-color: var(--danger);
+}
+
+.routing-group-face {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+}
+
+.routing-group-face:hover {
+  background: var(--hover-surface);
+}
+
+.routing-group-face > svg:first-child {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  transition: transform 0.12s ease-out;
+}
+
+.routing-group-face[aria-expanded="true"] > svg:first-child {
+  transform: rotate(90deg);
+}
+
+.routing-group-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.routing-group-text strong {
+  overflow: hidden;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-group-text small {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-group-alert {
+  flex-shrink: 0;
+  color: var(--danger);
+}
+
+.routing-group-count {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.routing-group-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.routing-group-more {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.routing-groups-button[data-issue] {
+  border-color: var(--danger);
+}
+
 .routing-legend {
   padding: 9px 26px;
   border-top: 1px solid var(--line);

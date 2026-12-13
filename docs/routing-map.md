@@ -104,6 +104,10 @@ A fit issue's `blocking` in `MapCheck.issues` says whether it blocks saving unde
 - **Settings**: "Split tunneling is set on the Routing page."
 - Copy stays minimal: no reassurance text, each fact once.
 
+## Groups
+
+A destination can attach reusable groups of names and networks: custom ones saved in the map (`RoutingMap.groups`, `MapRule.groups`) and read-only built-ins for common services. When two destinations on different exits hold the same entry, a typed entry beats one from a group, and between groups the destination higher on the map wins; the "When you connect" card lists what was applied. See [Routing groups](routing-groups.md).
+
 ## Tests
 
 - `routing-plan.test.ts`: existing `compileRouting` tests keep passing (add `fit: true` where asserted). New: projection (own wires, generic, not on the map, other profile's rules ignored, missing profile); `checkMap` validity (specific misfit blocks, generic misfit blocks only when no profile fits, grouping and retargeting); `defaultMap`; `connectRouting`; `withoutProfile`; `applyFix` exits; storage and migration (none, one, several, over the limit, unreadable, removal clears the old key).

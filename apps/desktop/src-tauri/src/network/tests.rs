@@ -251,7 +251,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
                 rules(&["example.com"], &["*.example.com"], &[]),
                 "both the tunnel and Direct",
             ),
-            (map(), rules(&[], &[], &[]), "between one and 256"),
+            (map(), rules(&[], &[], &[]), "between one and 8192"),
             (
                 map(),
                 rules(&["example.com"], &[], &["example.org"]),
@@ -269,7 +269,8 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
             .unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
-        let many: Vec<String> = (0..257)
+        let limit = mastervpn_core::domain::MAX_PATTERNS;
+        let many: Vec<String> = (0..=limit)
             .map(|index| format!("host{index}.example.com"))
             .collect();
         let error = connect_with_input(
@@ -286,7 +287,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
         )
         .await
         .unwrap_err();
-        assert!(error.contains("256"), "{error}");
+        assert!(error.contains(&limit.to_string()), "{error}");
         assert!(
             client
                 .calls

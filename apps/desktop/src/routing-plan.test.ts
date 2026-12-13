@@ -3,25 +3,39 @@ import type { ProfileRecord, ProfileSummary } from "./bindings/models";
 import {
   DIRECT,
   FALLBACK,
+  MAX_GROUP_TEXT,
+  MAX_GROUPS,
+  MAX_NAME,
+  MAX_RULE_GROUPS,
   MAX_RULES,
   TUNNEL,
   applyFix,
+  builtinGroups,
   checkMap,
   compileRouting,
   connectRouting,
   defaultMap,
   defaultPlan,
   domainSentence,
+  groupLabel,
+  groupSize,
   loadApplied,
   loadMap,
+  moveRule,
+  newGroup,
   normalizeNetwork,
   projectMap,
   readEntry,
   routingSentence,
+  sameMap,
   sameRouting,
   storeApplied,
   storeMap,
+  withGroup,
+  withRuleGroups,
+  withoutGroup,
   withoutProfile,
+  type MapGroup,
   type RoutingMap,
   type RoutingPlan,
 } from "./routing-plan";
@@ -961,23 +975,23 @@ describe("domain rules", () => {
     });
   });
 
-  it("allows at most 256 patterns across both exits", () => {
+  it("allows at most 8192 patterns across both exits", () => {
     const names = (count: number, offset = 0) =>
       Array.from({ length: count }, (_, i) => `h${i + offset}.test`).join(",");
     const plan = (count: number): RoutingPlan => ({
       fallback: "direct",
       rules: [
         rule("office", `10.8.0.0/24, ${names(count - 6)}`, "tunnel"),
-        rule("direct", names(6, 1000), "direct"),
+        rule("direct", names(6, 100000), "direct"),
       ],
     });
-    expect(compileRouting(plan(256), summary).valid).toBe(true);
-    expect(blocking(plan(257))).toEqual(["plan"]);
+    expect(compileRouting(plan(8192), summary).valid).toBe(true);
+    expect(blocking(plan(8193))).toEqual(["plan"]);
     expect(
-      compileRouting(plan(257), summary).issues.find(
+      compileRouting(plan(8193), summary).issues.find(
         (issue) => issue.target === "plan",
       )?.message,
-    ).toBe("This map lists 257 domain patterns. Keep it to 256 or fewer.");
+    ).toBe("This map lists 8193 domain patterns. Keep it to 8192 or fewer.");
   });
 
   it("lets only names use the tunnel, for both protocols", () => {
@@ -1086,5 +1100,365 @@ describe("domain rules", () => {
         { ...summary, dnsServers: [] },
       ).direct,
     ).toEqual(["10.9.0.0/16"]);
+  });
+});
+
+describe("routing groups", () => {
+  const sites: MapGroup = {
+    id: "sites",
+    name: "Sites",
+    entries: "example.com, *.cdn.test\n198.51.100.0/24",
+  };
+  const media: MapGroup = {
+    id: "media",
+    name: "Media",
+    entries: "example.com, video.test",
+  };
+  const grouped = (
+    id: string,
+    networks: string,
+    exit: "tunnel" | "direct" | null,
+    groups: string[],
+  ) => ({ ...rule(id, networks, exit), groups });
+  const planOf = (
+    rules: RoutingPlan["rules"],
+    groups: MapGroup[] = [sites, media],
+  ): RoutingPlan => ({ fallback: "direct", rules, groups });
+
+  it("sends every entry of an attached group through its destination's exit", () => {
+    const compiled = compileRouting(
+      planOf([grouped("work", "10.8.0.0/24", "tunnel", ["sites"])]),
+      summary,
+    );
+    expect(compiled.valid).toBe(true);
+    expect(compiled.destinations).toEqual(["10.8.0.0/24", "198.51.100.0/24"]);
+    expect(compiled.domains).toEqual({
+      tunnel: ["*.cdn.test", "example.com"],
+      direct: [],
+      fixed: ["10.8.0.0/24", "198.51.100.0/24"],
+    });
+    expect(compiled.overrides).toEqual([]);
+
+    const netflix = builtinGroups().find(
+      (group) => group.id === "builtin:netflix",
+    )!;
+    const direct = compileRouting(
+      {
+        fallback: "tunnel",
+        rules: [grouped("tv", "", "direct", ["builtin:netflix"])],
+      },
+      summary,
+    );
+    expect(direct.valid).toBe(true);
+    expect(direct.domains?.direct).toEqual(netflix.entries);
+    // Only groups and nothing typed: not empty.
+    expect(direct.issues.map((issue) => issue.message)).toEqual([]);
+  });
+
+  it("applies a typed entry over the same entry from a group", () => {
+    const plan = planOf([
+      grouped("work", "", "tunnel", ["media"]),
+      rule("home", "example.com", "direct"),
+    ]);
+    const compiled = compileRouting(plan, summary);
+    expect(compiled.valid).toBe(true);
+    expect(compiled.domains).toMatchObject({
+      tunnel: ["video.test"],
+      direct: ["example.com"],
+    });
+    expect(compiled.overrides).toEqual([
+      {
+        entry: "example.com",
+        applied: { rule: "home", exit: "direct" },
+        ignored: { rule: "work", group: "media", exit: "tunnel" },
+      },
+    ]);
+    expect(compiled.issues.filter((issue) => issue.target === "work")).toEqual([
+      {
+        target: "work",
+        message: "1 entry of “Media” is also in “home”, which is applied.",
+        blocking: false,
+      },
+    ]);
+  });
+
+  it("applies the destination higher on the map between two groups", () => {
+    const map: RoutingMap = {
+      fallback: DIRECT,
+      rules: [
+        grouped("work", "", TUNNEL, ["sites"]),
+        grouped("home", "", DIRECT, ["media"]),
+      ],
+      groups: [sites, media],
+    };
+    const first = compileRouting(planFor(map), summary);
+    expect(first.valid).toBe(true);
+    expect(first.domains).toMatchObject({
+      tunnel: ["*.cdn.test", "example.com"],
+      direct: ["video.test"],
+    });
+    expect(first.overrides).toEqual([
+      {
+        entry: "example.com",
+        applied: { rule: "work", group: "sites", exit: "tunnel" },
+        ignored: { rule: "home", group: "media", exit: "direct" },
+      },
+    ]);
+
+    const moved = moveRule(map, "home", -1);
+    expect(moved.rules.map((item) => item.id)).toEqual(["home", "work"]);
+    expect(moveRule(moved, "home", -1)).toBe(moved);
+    expect(moveRule(moved, "work", 1)).toBe(moved);
+    const second = compileRouting(planFor(moved), summary);
+    expect(second.domains).toMatchObject({
+      tunnel: ["*.cdn.test"],
+      direct: ["example.com", "video.test"],
+    });
+    expect(second.overrides[0]).toMatchObject({
+      applied: { rule: "home" },
+      ignored: { rule: "work" },
+    });
+    expect(
+      second.issues.find((issue) => issue.target === "work")?.message,
+    ).toBe("1 entry of “Sites” is also in “home”, which is applied.");
+  });
+
+  it("settles networks from groups the same way", () => {
+    const compiled = compileRouting(
+      planOf(
+        [
+          grouped("work", "", "tunnel", ["nets"]),
+          rule("home", "192.0.2.0/24", "direct"),
+        ],
+        [{ id: "nets", name: "Nets", entries: "192.0.2.0/24, 203.0.113.0/24" }],
+      ),
+      summary,
+    );
+    expect(compiled.valid).toBe(true);
+    expect(compiled.destinations).toEqual(["203.0.113.0/24"]);
+    expect(compiled.overrides).toEqual([
+      {
+        entry: "192.0.2.0/24",
+        applied: { rule: "home", exit: "direct" },
+        ignored: { rule: "work", group: "nets", exit: "tunnel" },
+      },
+    ]);
+  });
+
+  it("still refuses one entry typed on both exits", () => {
+    expect(
+      blocking(
+        planOf([
+          grouped("work", "example.com", "tunnel", ["media"]),
+          rule("home", "example.com", "direct"),
+        ]),
+      ),
+    ).toEqual(["home"]);
+  });
+
+  it("does not count a longer name on the other exit as an overlap", () => {
+    const compiled = compileRouting(
+      planOf([
+        grouped("work", "", "tunnel", ["media"]),
+        rule("home", "www.example.com", "direct"),
+      ]),
+      summary,
+    );
+    expect(compiled.valid).toBe(true);
+    expect(compiled.overrides).toEqual([]);
+    expect(compiled.domains).toMatchObject({
+      tunnel: ["example.com", "video.test"],
+      direct: ["www.example.com"],
+    });
+  });
+
+  it("skips a missing group with a note and blocks on an unreadable one", () => {
+    const broken: MapGroup = {
+      id: "broken",
+      name: "Broken",
+      entries: "a.*.test",
+    };
+    const map: RoutingMap = {
+      fallback: DIRECT,
+      rules: [grouped("work", "10.8.0.0/24", TUNNEL, ["gone"])],
+      groups: [broken, { id: "blank", name: "", entries: "" }],
+    };
+    const check = checkMap(map, [record("p", "P"), record("q", "Q")]);
+    expect(check.valid).toBe(false);
+    const about = (target: string) =>
+      check.issues.filter((issue) => issue.target === target);
+    expect(about("work")).toEqual([
+      {
+        target: "work",
+        message: "A group it uses no longer exists, so it is skipped.",
+        blocking: false,
+      },
+    ]);
+    // Once, though two profiles take the map and nothing uses the group.
+    expect(about("group:broken")).toEqual([
+      {
+        target: "group:broken",
+        message:
+          "“a.*.test” has a wildcard inside a name. A wildcard must be a whole first label, such as *.example.com.",
+        blocking: true,
+        field: "entries",
+      },
+    ]);
+    expect(about("group:blank")).toMatchObject([
+      { blocking: false, field: "entries" },
+    ]);
+    expect(
+      checkMap(withoutGroup(map, "broken"), [record("p", "P")]).valid,
+    ).toBe(true);
+    expect(groupLabel(map, "blank")).toBe("Unnamed group");
+    expect(groupLabel(map, "gone")).toBeNull();
+    expect(groupLabel(map, "builtin:netflix")).toBe("Netflix");
+    expect(groupSize({ groups: [sites] }, "sites")).toBe(3);
+    expect(groupSize(map, "gone")).toBeNull();
+  });
+
+  it("edits groups without leaving empty keys behind", () => {
+    const base: RoutingMap = {
+      fallback: DIRECT,
+      rules: [rule("work", "10.8.0.0/24", TUNNEL)],
+    };
+    const group = { ...newGroup("Lab"), entries: "lab.test" };
+    expect(group.id.startsWith("group-")).toBe(true);
+    const added = withRuleGroups(withGroup(base, group), "work", [
+      group.id,
+      "builtin:netflix",
+    ]);
+    expect(added.groups).toEqual([group]);
+    expect(added.rules[0].groups).toEqual([group.id, "builtin:netflix"]);
+    expect(withGroup(added, { ...group, name: "Lab 2" }).groups?.[0].name).toBe(
+      "Lab 2",
+    );
+
+    const removed = withoutGroup(added, group.id);
+    expect(removed.groups).toBeUndefined();
+    expect(removed.rules[0].groups).toEqual(["builtin:netflix"]);
+    expect(sameMap(withRuleGroups(removed, "work", []), base)).toBe(true);
+  });
+
+  it("carries groups into each profile's plan, and maps without them stay as they were", () => {
+    const map: RoutingMap = {
+      fallback: DIRECT,
+      rules: [grouped("work", "", TUNNEL, ["sites"])],
+      groups: [sites],
+    };
+    expect(planFor(map).groups).toEqual([sites]);
+    expect(planFor(map).rules[0].groups).toEqual(["sites"]);
+    const plain: RoutingMap = {
+      fallback: DIRECT,
+      rules: [rule("work", "10.8.0.0/24", TUNNEL)],
+    };
+    expect(planFor(plain)).toEqual({ fallback: "direct", rules: plain.rules });
+    expect(withoutProfile(map, "p")).toBe(map);
+    expect(
+      withoutProfile({ ...map, rules: [{ ...map.rules[0], exit: "p" }] }, "p")
+        .groups,
+    ).toEqual([sites]);
+  });
+
+  it("fits the whole catalog in one OpenVPN map", () => {
+    const ids = builtinGroups().map((group) => group.id);
+    const openvpn = {
+      ...summary,
+      protocol: "OpenVPN" as const,
+      routes: [],
+      dnsServers: [],
+    };
+    const compiled = compileRouting(
+      {
+        fallback: "direct",
+        rules: [
+          grouped("a", "", "tunnel", ids.slice(0, MAX_RULE_GROUPS)),
+          grouped("b", "", "tunnel", ids.slice(MAX_RULE_GROUPS)),
+        ],
+      },
+      openvpn,
+    );
+    expect(compiled.valid).toBe(true);
+    expect(compiled.domains?.tunnel.length).toBe(
+      builtinGroups().reduce((sum, group) => sum + group.entries.length, 0),
+    );
+  });
+
+  describe("storage", () => {
+    const items = new Map<string, string>();
+    beforeEach(() => {
+      items.clear();
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) => items.get(key) ?? null,
+        setItem: (key: string, value: string) => void items.set(key, value),
+        removeItem: (key: string) => void items.delete(key),
+      });
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("round-trips groups and refuses each limit", () => {
+      const map: RoutingMap = {
+        fallback: DIRECT,
+        rules: [grouped("work", "", TUNNEL, ["sites", "builtin:netflix"])],
+        groups: [sites],
+      };
+      storeMap(map);
+      expect(loadMap()).toEqual(map);
+      const plain = { fallback: DIRECT, rules: [rule("a", "", null)] };
+      storeMap(plain);
+      expect(items.get("mastervpn-routing-map")).toBe(JSON.stringify(plain));
+      items.set(
+        "mastervpn-routing-map",
+        JSON.stringify({
+          ...plain,
+          groups: [],
+          rules: [{ ...plain.rules[0], groups: [] }],
+        }),
+      );
+      expect(loadMap()).toEqual(plain);
+
+      const many = (count: number) =>
+        Array.from({ length: count }, (_, index) => `g${index}`);
+      const group = (id: string, changes: Partial<MapGroup> = {}) => ({
+        id,
+        name: id,
+        entries: "",
+        ...changes,
+      });
+      const fits: RoutingMap = {
+        fallback: DIRECT,
+        rules: [grouped("work", "", TUNNEL, many(MAX_RULE_GROUPS))],
+        groups: [
+          ...many(MAX_GROUPS - 1).map((id) => group(id)),
+          group("long", {
+            name: "n".repeat(MAX_NAME),
+            entries: "e".repeat(MAX_GROUP_TEXT),
+          }),
+        ],
+      };
+      storeMap(fits);
+      expect(loadMap()).toEqual(fits);
+      for (const value of [
+        { ...fits, groups: many(MAX_GROUPS + 1).map((id) => group(id)) },
+        {
+          ...fits,
+          groups: [group("x", { entries: "e".repeat(MAX_GROUP_TEXT + 1) })],
+        },
+        { ...fits, groups: [group("x", { name: "n".repeat(MAX_NAME + 1) })] },
+        { ...fits, groups: [group("builtin:netflix")] },
+        { ...fits, groups: [group("x"), group("x")] },
+        { ...fits, groups: [{ id: "x", name: "x" }] },
+        { ...fits, groups: {} },
+        {
+          ...fits,
+          rules: [grouped("w", "", TUNNEL, many(MAX_RULE_GROUPS + 1))],
+        },
+        { ...fits, rules: [grouped("w", "", TUNNEL, ["a", "a"])] },
+        { ...fits, rules: [{ ...rule("w", "", TUNNEL), groups: [1] }] },
+      ]) {
+        items.set("mastervpn-routing-map", JSON.stringify(value));
+        expect(loadMap()).toBeNull();
+      }
+    });
   });
 });

@@ -3,11 +3,14 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
   CircleAlert,
   Globe,
   Laptop,
@@ -41,6 +44,8 @@ import {
   checkMap,
   connectRouting,
   defaultMap,
+  groupLabel,
+  moveRule,
   networkList,
   newRule,
   readEntry,
@@ -88,6 +93,9 @@ import {
   HelpText,
 } from "@/components/app/form-field";
 import { cn } from "@/lib/utils";
+import { Issues } from "./RoutingIssues";
+import { RuleEntries } from "./RoutingEntries";
+import { GroupsSheet, Overlaps, groupProblem } from "./RoutingGroups";
 
 const SHOWN_DESTINATIONS = 14;
 /** Beyond this many VPN exits, only the wired ones and the selected one show. */
@@ -133,6 +141,17 @@ export function Routing({
   onEditProfile?: (id: string) => void;
 }) {
   const [message, setMessage] = useState("");
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  // checkMap compiles the map once per profile, so it runs only when its
+  // inputs change, not on every render.
+  const base = useMemo(() => saved ?? defaultMap(profiles), [saved, profiles]);
+  const map = draft ?? base;
+  const check = useMemo(() => checkMap(map, profiles), [map, profiles]);
+  const connected = profiles.find((profile) => profile.id === connectedId);
+  const offered = useMemo(
+    () => (saved && connected ? connectRouting(saved, connected) : null),
+    [saved, connected],
+  );
   if (!selected)
     return (
       <Empty className="border bg-card">
@@ -157,16 +176,12 @@ export function Routing({
       </Empty>
     );
 
-  const base = saved ?? defaultMap(profiles);
-  const map = draft ?? base;
   const dirty = !sameMap(map, base);
-  const check = checkMap(map, profiles);
   const issues = shownIssues(check.issues, profiles);
   const problems = issues.filter((issue) => issue.blocking).length;
+  const groupMarked = groupProblem(check.issues);
   // A map applies when a connection starts, so a session from before it was
   // saved (or started with other routing) keeps what it started with.
-  const connected = profiles.find((profile) => profile.id === connectedId);
-  const offered = saved && connected ? connectRouting(saved, connected) : null;
   const inUse = Boolean(
     offered?.destinations && live && sameRouting(live, offered),
   );
@@ -200,6 +215,17 @@ export function Routing({
                     : "No saved map. Each VPN uses its profile's own routing."}
         </p>
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            className="routing-groups-button"
+            data-issue={groupMarked ? "" : undefined}
+            onClick={() => setGroupsOpen(true)}
+          >
+            {groupMarked && <CircleAlert className="text-destructive" />}
+            Groups
+            {groupMarked && <span className="sr-only">, has a problem</span>}
+          </Button>
           {saved && (
             <Button
               variant="ghost"
@@ -259,7 +285,16 @@ export function Routing({
         onEditProfile={onEditProfile}
       />
 
+      <GroupsSheet
+        open={groupsOpen}
+        onOpenChange={setGroupsOpen}
+        map={map}
+        issues={check.issues}
+        onChange={change}
+      />
+
       <Outcome
+        map={map}
         profiles={profiles}
         selected={selected}
         lookups={connected?.id === selected.id ? session?.dns : undefined}
@@ -310,6 +345,7 @@ function shownIssues(
 }
 
 function Outcome({
+  map,
   profiles,
   selected,
   lookups,
@@ -317,6 +353,7 @@ function Outcome({
   check,
   onSelect,
 }: {
+  map: RoutingMap;
   profiles: ProfileRecord[];
   selected: ProfileRecord;
   /** The selected profile's session DNS, while it is connected. */
@@ -382,6 +419,7 @@ function Outcome({
           </div>
         )}
         {result && <Breakdown compiled={result} lookups={lookups} />}
+        {result && <Overlaps map={map} compiled={result} />}
         <HelpText className="text-xs">
           Tunnel destinations stay blocked if the tunnel fails.
           {selected.summary.protocol === "OpenVPN" &&
@@ -542,9 +580,13 @@ function DomainLimits({
 type Point = { x: number; y: number };
 type Geometry = { width: number; height: number; ports: Record<string, Point> };
 type Drag = { id: string; point: Point; over: ExitId | null; moved: boolean };
-/** Added and left as it was: still the generated name and nothing entered. */
+/** Added and left as it was: still the generated name, nothing entered or attached. */
 function untouched(rule: MapRule): boolean {
-  return rule.networks.trim() === "" && /^Destination \d+$/.test(rule.name);
+  return (
+    rule.networks.trim() === "" &&
+    !rule.groups?.length &&
+    /^Destination \d+$/.test(rule.name)
+  );
 }
 
 /** How a wire is drawn: any VPN exit is the tunnel, Direct is hollow. */
@@ -667,7 +709,7 @@ function RoutingGraph({
       const target = event.target instanceof Element ? event.target : null;
       const inside = Boolean(
         target?.closest(
-          "li.routing-rule[data-open], dialog[open], .routing-port",
+          "li.routing-rule[data-open], [data-routing-options], dialog[open], .routing-port",
         ),
       );
       pressed.current = { id: open, outside: !inside };
@@ -1039,10 +1081,13 @@ function RoutingGraph({
                 aria-label="Destinations"
                 onKeyDown={onEscape}
               >
-                {map.rules.map((rule) => (
+                {map.rules.map((rule, index) => (
                   <RuleNode
                     key={rule.id}
                     rule={rule}
+                    map={map}
+                    first={index === 0}
+                    last={index === map.rules.length - 1}
                     exit={live(rule.exit)}
                     path={pathOf(rule.exit)}
                     label={labelOf(live(rule.exit))}
@@ -1055,6 +1100,8 @@ function RoutingGraph({
                       open === rule.id ? close(rule.id) : setOpen(rule.id)
                     }
                     onUpdate={(patch) => update(rule.id, patch)}
+                    onMap={onChange}
+                    onMove={(by) => onChange(moveRule(map, rule.id, by))}
                     onRemove={() => {
                       setOpen(null);
                       onChange({
@@ -1456,42 +1503,6 @@ function Fact({ label, values }: { label: string; values: string[] }) {
   );
 }
 
-function Issues({
-  issues,
-  onFix,
-  inline = false,
-}: {
-  issues: MapIssue[];
-  onFix?: (issue: MapIssue) => void;
-  /** Under the field it is about, rather than at the foot of the card. */
-  inline?: boolean;
-}) {
-  return issues.map((issue) => (
-    <div
-      className="routing-issue"
-      data-inline={inline ? "" : undefined}
-      data-blocking={issue.blocking ? "" : undefined}
-      key={issue.message}
-    >
-      <CircleAlert size={14} />
-      <p>
-        {issue.message}
-        {issue.fix && onFix && (
-          <>
-            {" "}
-            <button
-              className="font-medium underline underline-offset-3 hover:no-underline"
-              onClick={() => onFix(issue)}
-            >
-              {issue.fix.label}
-            </button>
-          </>
-        )}
-      </p>
-    </div>
-  ));
-}
-
 type PortHandlers = {
   onPointerDown: (event: ReactPointerEvent<HTMLElement>) => void;
   onPointerMove: (event: ReactPointerEvent<HTMLElement>) => void;
@@ -1580,6 +1591,9 @@ function ExitChoice({
 
 function RuleNode({
   rule,
+  map,
+  first,
+  last,
   exit,
   path,
   label,
@@ -1590,9 +1604,15 @@ function RuleNode({
   port,
   onToggle,
   onUpdate,
+  onMap,
+  onMove,
   onRemove,
 }: {
   rule: MapRule;
+  /** The whole map, for the groups the rule can attach. */
+  map: RoutingMap;
+  first: boolean;
+  last: boolean;
   /** The rule's exit, or null when it is unwired or its exit is gone. */
   exit: ExitId | null;
   path: Path;
@@ -1604,22 +1624,22 @@ function RuleNode({
   port: PortHandlers;
   onToggle: () => void;
   onUpdate: (patch: Partial<MapRule>) => void;
+  onMap: (map: RoutingMap) => void;
+  onMove: (by: -1 | 1) => void;
   onRemove: () => void;
 }) {
   const entries = networkList(rule.networks).map(readEntry);
-  const shown = entries.map((entry) => entry.value);
-  const networks = entries.flatMap((entry) =>
-    entry.kind === "network" ? [entry.value] : [],
-  );
-  const names = entries.flatMap((entry) =>
-    entry.kind === "name" ? [entry.value] : [],
-  );
+  // Group names lead the summary: they say more than their first entries.
+  const shown = [
+    ...(rule.groups ?? []).map((id) => groupLabel(map, id) ?? "Missing group"),
+    ...entries.map((entry) => entry.value),
+  ];
   // While the field is visible its problems sit under it; a closed card
-  // still shows them at its foot.
-  const fieldIssues = open
-    ? issues.filter((issue) => issue.field === "networks")
-    : [];
-  const cardIssues = issues.filter((issue) => !fieldIssues.includes(issue));
+  // still shows them at its foot. An open, empty field says what it takes
+  // itself, so the note that nothing is added waits until the card closes.
+  const about = issues.filter((issue) => issue.field === "networks");
+  const fieldIssues = open && shown.length > 0 ? about : [];
+  const cardIssues = issues.filter((issue) => !(open && about.includes(issue)));
   return (
     <li
       className="routing-node routing-rule"
@@ -1659,33 +1679,24 @@ function RuleNode({
             )}
           </FormField>
           <FormField
-            label="Networks and names"
+            label="Networks, names and groups"
             description={
               fieldIssues.length > 0
                 ? undefined
-                : "CIDRs such as 10.20.0.0/16, hostnames such as example.com, or *.example.com for subdomains only. Separate them with commas or lines."
+                : "A CIDR, a hostname (*.example.com for subdomains only) or a group’s name. Enter or a comma adds it."
             }
           >
             {(id) => (
               <>
-                <Textarea
+                <RuleEntries
                   id={id}
-                  className="font-mono text-[13px]"
-                  autoFocus={rule.networks === ""}
-                  value={rule.networks}
-                  rows={3}
-                  maxLength={MAX_NETWORKS_TEXT}
-                  spellCheck={false}
-                  placeholder="10.20.0.0/16, example.com"
-                  aria-invalid={
-                    fieldIssues.some((issue) => issue.blocking) || undefined
-                  }
-                  aria-describedby={
+                  map={map}
+                  rule={rule}
+                  invalid={fieldIssues.some((issue) => issue.blocking)}
+                  describedBy={
                     fieldIssues.length > 0 ? `${id}-issues` : undefined
                   }
-                  onChange={(event) =>
-                    onUpdate({ networks: event.target.value })
-                  }
+                  onChange={onMap}
                 />
                 {fieldIssues.length > 0 && (
                   <div id={`${id}-issues`} className="grid gap-1.5">
@@ -1695,12 +1706,6 @@ function RuleNode({
               </>
             )}
           </FormField>
-          {(networks.length > 0 || names.length > 0) && (
-            <div className="grid gap-1.5">
-              {networks.length > 0 && <Chips values={networks} />}
-              {names.length > 0 && <Chips kind="name" values={names} />}
-            </div>
-          )}
           <ExitChoice
             name={`exit-${rule.id}`}
             value={exit}
@@ -1708,15 +1713,38 @@ function RuleNode({
             optional
             onChange={(next) => onUpdate({ exit: next })}
           />
-          <Button
-            variant="ghost"
-            size="sm"
-            className="justify-self-start text-destructive hover:bg-destructive-soft hover:text-destructive"
-            onClick={onRemove}
-          >
-            <Trash2 />
-            Remove destination
-          </Button>
+          <div className="flex flex-wrap items-center gap-1">
+            <Button
+              variant="ghost"
+              size="xs"
+              className="text-destructive hover:bg-destructive-soft hover:text-destructive"
+              onClick={onRemove}
+            >
+              <Trash2 />
+              Remove destination
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              className="ml-auto"
+              aria-label="Move up"
+              title="Move up"
+              disabled={first}
+              onClick={() => onMove(-1)}
+            >
+              <ArrowUp />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Move down"
+              title="Move down"
+              disabled={last}
+              onClick={() => onMove(1)}
+            >
+              <ArrowDown />
+            </Button>
+          </div>
         </div>
       )}
       <Issues issues={cardIssues} />
