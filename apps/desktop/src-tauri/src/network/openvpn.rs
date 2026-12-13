@@ -1,9 +1,10 @@
 use super::*;
+use crate::store::SavedLogin;
 use mastervpn_core::{
     import::ImportedProfile,
     model::{
         OpenVpnConnectInput, OpenVpnConnectionOptions, OpenVpnRemoteChoice, Protocol,
-        StaticChallengePrompt,
+        StaticChallengePrompt, StorageMode,
     },
     openvpn::profile::OpenVpnProfile,
     policy::MAX_DESTINATIONS,
@@ -59,7 +60,13 @@ async fn options_using(
     if status.connection.session.is_some() {
         return Err("Disconnect or restore the current session before connecting again.".into());
     }
-    let (record, profile) = load(state, id, revision).await?;
+    let (record, profile) = load(state.clone(), id, revision).await?;
+    // A locked keychain only means the dialog asks for the password.
+    let saved_username = saved(state, &record, &profile)
+        .await
+        .ok()
+        .flatten()
+        .map(|login| login.username.to_string());
     let remotes: Vec<_> = profile
         .remotes()
         .iter()
@@ -79,7 +86,21 @@ async fn options_using(
                 prompt: challenge.prompt().to_owned().into(),
                 echo: challenge.echo(),
             }),
+        saved_username,
     })
+}
+
+/// The sign-in remembered for a keychain profile that asks for one.
+async fn saved(
+    state: SharedState,
+    record: &mastervpn_core::model::ProfileRecord,
+    profile: &OpenVpnProfile,
+) -> Result<Option<SavedLogin>, String> {
+    if !profile.requires_password() || record.storage != StorageMode::Keychain {
+        return Ok(None);
+    }
+    let id = record.id.clone();
+    access(state, move |state| state.profiles.saved_login(&id)).await
 }
 
 pub(crate) async fn connect(
@@ -105,7 +126,31 @@ async fn connect_using(
     if same_session(&status, &id)? {
         return Ok(controller_status(Ok(status)));
     }
-    let (record, profile) = load(state, id, input.expected_revision).await?;
+    let (record, profile) = load(state.clone(), id, input.expected_revision).await?;
+    let mut input = input;
+    if input.remember_credentials
+        && (!profile.requires_password() || record.storage != StorageMode::Keychain)
+    {
+        return Err("Keep this profile in your system keychain to remember its password.".into());
+    }
+    // Read only when it matters: to fill a blank password or to forget it.
+    let saved = if profile.requires_password()
+        && record.storage == StorageMode::Keychain
+        && (input.password.is_empty() || !input.remember_credentials)
+    {
+        saved(state.clone(), &record, &profile).await?
+    } else {
+        None
+    };
+    let mut from_saved = false;
+    if let Some(login) = &saved
+        && input.password.is_empty()
+        && (input.username.is_empty() || input.username == login.username)
+    {
+        input.username = login.username.clone();
+        input.password = login.password.clone();
+        from_saved = true;
+    }
     let remote = profile
         .remotes()
         .get(input.remote as usize)
@@ -154,6 +199,20 @@ async fn connect_using(
     }
     if profile.has_static_challenge() == input.response.is_empty() {
         return Err("Enter a response only when this profile requests a challenge, and do not leave a requested response empty.".into());
+    }
+    if input.remember_credentials && !from_saved {
+        let (id, username, password) = (
+            record.id.clone(),
+            input.username.clone(),
+            input.password.clone(),
+        );
+        access(state, move |state| {
+            state.profiles.remember_login(&id, &username, &password)
+        })
+        .await?;
+    } else if !input.remember_credentials && saved.is_some() {
+        let id = record.id.clone();
+        access(state, move |state| state.profiles.forget_login(&id)).await?;
     }
     // The controller independently reparses and validates every field.
     let result = client

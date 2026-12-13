@@ -15,6 +15,11 @@ static void check_failure_projection() {
         CHECK(!snapshot.reserved);
         return snapshot;
     };
+    auto reason = [](mvp_ovpn &client) {
+        char text[MVP_FAILURE_REASON_SIZE];
+        CHECK(mvp_ovpn_failure_reason(&client, text, sizeof(text)) == MVP_OK);
+        return std::string(text);
+    };
     // Use pinned Core's event types, names and severity flags, not fabricated
     // handshakes or packet traffic. Each test starts with a fresh native owner.
     const std::pair<Type, uint32_t> cases[] = {
@@ -35,8 +40,11 @@ static void check_failure_projection() {
         mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
         send(client, CONNECTED);
         CHECK(read(client).connected);
+        CHECK(reason(client).empty());
         send(client, type);
         CHECK(read(client).failure == expected && !read(client).connected);
+        // The label is Core's fixed event name; the event's info text never passes.
+        CHECK(reason(client) == Base(type).name());
         send(client, INFO); send(client, DISCONNECTED); send(client, CONNECTED);
         CHECK(read(client).failure == expected && !read(client).connected);
         CHECK(read(client).connection_generation == 1);
@@ -49,14 +57,14 @@ static void check_failure_projection() {
     send(promoted, CLIENT_SETUP);
     send(promoted, CONNECTION_TIMEOUT);
     send(promoted, CERT_VERIFY_FAIL);
-    CHECK(read(promoted).failure == MVP_FAILURE_AUTHENTICATION);
+    CHECK(read(promoted).failure == MVP_FAILURE_AUTHENTICATION && reason(promoted) == "AUTH_FAILED");
     // Returning an unclassified generic error must not obscure an earlier cause.
     api::Status status; status.error = true; status.message = "AUTH_FAILED: synthetic-secret";
     promoted.finish_status(status);
     CHECK(read(promoted).failure == MVP_FAILURE_AUTHENTICATION);
     mvp_ovpn unknown; unknown.snapshot.phase = MVP_RUNNING;
     unknown.finish_status(status);
-    CHECK(read(unknown).failure == MVP_FAILURE_ENGINE);
+    CHECK(read(unknown).failure == MVP_FAILURE_ENGINE && reason(unknown) == "ENGINE_ERROR");
     send(unknown, TRANSPORT_ERROR);
     CHECK(read(unknown).failure == MVP_FAILURE_ENGINE);
     for (const auto &[label, expected] : {
@@ -69,6 +77,22 @@ static void check_failure_projection() {
         mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
         status.status = label; client.finish_status(status);
         CHECK(read(client).failure == expected);
+    }
+    // A push this host refused names the refused option; a server's own halt
+    // text is left out, and unexpected characters end the label.
+    for (const auto &[info, expected] : {
+        std::pair{"MasterVPN rejected server push: dhcp-option DOMAIN", "CLIENT_HALT (server push refused: dhcp-option DOMAIN)"},
+        std::pair{"MasterVPN rejected server push: up/tmp\nsecret", "CLIENT_HALT (server push refused: up"},
+        std::pair{"synthetic-sensitive server halt text", "CLIENT_HALT"}}) {
+        mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
+        api::Event event; event.name = "CLIENT_HALT"; event.error = event.fatal = true; event.info = info;
+        client.event(event);
+        CHECK(read(client).failure == MVP_FAILURE_POLICY && reason(client) == expected);
+    }
+    {
+        mvp_ovpn client; char small[MVP_FAILURE_REASON_SIZE - 1];
+        CHECK(mvp_ovpn_failure_reason(&client, small, sizeof(small)) == MVP_INVALID_ARGUMENT && !small[0]);
+        CHECK(mvp_ovpn_failure_reason(nullptr, small, 0) == MVP_INVALID_ARGUMENT);
     }
     mvp_ovpn informational; informational.snapshot.phase = MVP_RUNNING;
     send(informational, INFO);

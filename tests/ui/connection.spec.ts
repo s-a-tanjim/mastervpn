@@ -153,6 +153,7 @@ async function networkFixture(
                   profile: structuredClone(records[0]),
                   requiresPassword: true,
                   staticChallenge: { prompt: "Provider code", echo: false },
+                  savedUsername: null,
                   remotes: [
                     {
                       endpoint: "192.0.2.1:1194",
@@ -191,11 +192,13 @@ async function networkFixture(
                     username: string;
                     password: string;
                     response: string;
+                    rememberCredentials: boolean;
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,password,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,password,rememberCredentials,remote,response,username" ||
                     typeof input.allowLan !== "boolean" ||
+                    typeof input.rememberCredentials !== "boolean" ||
                     !dnsChoice(input.dns, true) ||
                     input.expectedRevision !== 1 ||
                     input.domains !== null ||
@@ -476,6 +479,12 @@ test("tray profile review rejects stale revisions and never reuses unsubmitted c
   await expect(form.getByLabel("Password", { exact: true })).toHaveValue(
     "unsubmitted-test-password",
   );
+  const password = form.getByLabel("Password", { exact: true });
+  await expect(password).toHaveAttribute("type", "password");
+  await form.getByRole("button", { name: "Show password" }).click();
+  await expect(password).toHaveAttribute("type", "text");
+  await form.getByRole("button", { name: "Hide password" }).click();
+  await expect(password).toHaveAttribute("type", "password");
   await form.getByRole("button", { name: "Cancel", exact: true }).click();
   await choose();
   await expect(form.getByLabel("Password", { exact: true })).toHaveValue("");
@@ -776,6 +785,7 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         username: "synthetic-user",
         password: "synthetic-password",
         response: "fresh-synthetic-code",
+        rememberCredentials: false,
       },
     },
   });

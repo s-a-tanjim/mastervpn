@@ -513,6 +513,7 @@ describe("saved routing map in the connection review", () => {
           ],
           requiresPassword: false,
           staticChallenge: null,
+          savedUsername: null,
         }}
         routing={{
           destinations: ["10.20.0.0/16"],

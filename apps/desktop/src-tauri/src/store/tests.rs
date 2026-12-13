@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default, Clone)]
 struct Vault {
     secrets: Arc<Mutex<BTreeMap<String, String>>>,
+    logins: Arc<Mutex<BTreeMap<String, String>>>,
     fail: bool,
     fail_delete: bool,
     fail_after_save: bool,
@@ -40,6 +41,32 @@ impl CredentialStore for Vault {
             return Err("locked".into());
         }
         self.secrets.lock().unwrap().remove(id);
+        Ok(())
+    }
+    fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
+        if self.fail {
+            return Err("locked".into());
+        }
+        Ok(self
+            .logins
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .map(Zeroizing::new))
+    }
+    fn save_login(&self, id: &str, secret: &str) -> Result<(), String> {
+        if self.fail {
+            return Err("locked".into());
+        }
+        self.logins.lock().unwrap().insert(id.into(), secret.into());
+        Ok(())
+    }
+    fn delete_login(&self, id: &str) -> Result<(), String> {
+        if self.fail {
+            return Err("locked".into());
+        }
+        self.logins.lock().unwrap().remove(id);
         Ok(())
     }
 }
@@ -591,4 +618,40 @@ fn stored_legacy_source_loads_only_with_the_records_consent() {
     *source = format!("cipher AES-256-CBC\n{}", source.as_str());
     drop(secrets);
     assert!(store.load(&modern.id).is_err());
+}
+
+#[test]
+fn keychain_profiles_remember_and_forget_a_login_that_deletion_removes() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    let kept = store.save("Kept", &fixture(), true).unwrap();
+    assert!(store.saved_login(&kept.id).unwrap().is_none());
+    store
+        .remember_login(&kept.id, "synthetic-user", "synthetic \"pass\"\nword")
+        .unwrap();
+    let login = store.saved_login(&kept.id).unwrap().unwrap();
+    assert_eq!(login.username.as_str(), "synthetic-user");
+    assert_eq!(login.password.as_str(), "synthetic \"pass\"\nword");
+    // The login is apart from the profile source and survives a settings edit.
+    store.update(&kept.id, 1, &edited()).unwrap();
+    assert!(store.saved_login(&kept.id).unwrap().is_some());
+    store.forget_login(&kept.id).unwrap();
+    assert!(store.saved_login(&kept.id).unwrap().is_none());
+
+    store.remember_login(&kept.id, "u", "p").unwrap();
+    store.vault.fail = true;
+    assert!(store.delete(&kept.id).is_err());
+    store.vault.fail = false;
+    assert_eq!(
+        store.list().unwrap().len(),
+        1,
+        "a failed forget keeps the profile"
+    );
+    store.delete(&kept.id).unwrap();
+    assert!(store.vault.logins.lock().unwrap().is_empty());
+
+    let session = store.save("Session", &fixture(), false).unwrap();
+    assert!(store.remember_login(&session.id, "u", "p").is_err());
+    assert!(store.saved_login(&session.id).is_err());
+    assert!(store.vault.logins.lock().unwrap().is_empty());
 }

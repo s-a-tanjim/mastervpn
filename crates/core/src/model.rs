@@ -224,6 +224,8 @@ pub struct OpenVpnConnectionOptions {
     pub remotes: Vec<OpenVpnRemoteChoice>,
     pub requires_password: bool,
     pub static_challenge: Option<StaticChallengePrompt>,
+    /// Username of the sign-in remembered in the keychain. The password stays there.
+    pub saved_username: Option<String>,
 }
 
 /// Transient credential entry. Never log, serialize back to the UI, or persist.
@@ -251,6 +253,10 @@ pub struct OpenVpnConnectInput {
     #[serde(default)]
     #[ts(type = "string")]
     pub response: zeroize::Zeroizing<String>,
+    /// Keep the username and password in the keychain; false forgets a saved one.
+    /// An empty password uses the saved one.
+    #[serde(default)]
+    pub remember_credentials: bool,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

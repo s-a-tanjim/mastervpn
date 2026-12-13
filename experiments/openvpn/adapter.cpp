@@ -158,29 +158,50 @@ struct mvp_ovpn : NegotiatingClient {
         snapshot.event = event;
         if (snapshot.event_count != std::numeric_limits<uint64_t>::max()) ++snapshot.event_count;
     }
-    void fail_locked(uint32_t cause) {
+    char reason[MVP_FAILURE_REASON_SIZE]{};
+    // Keeps the label of the cause that set the failure: letters, digits and
+    // a few separators only, so no engine or server text can pass through.
+    void fail_locked(uint32_t cause, const std::string &label) {
         if (cancelled.load() || !cause) return;
-        if (mastervpn::failure_priority(cause) > mastervpn::failure_priority(snapshot.failure))
+        if (mastervpn::failure_priority(cause) > mastervpn::failure_priority(snapshot.failure)) {
             snapshot.failure = cause;
+            size_t length = 0;
+            for (const unsigned char ch : label) {
+                const bool safe = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+                    || ch == ' ' || ch == '_' || ch == '-' || ch == ':' || ch == '!' || ch == '(' || ch == ')';
+                if (!safe || length + 1 == sizeof(reason)) break;
+                reason[length++] = static_cast<char>(ch);
+            }
+            reason[length] = '\0';
+        }
         snapshot.connected = 0;
+    }
+    // Core's event and error names are fixed labels. A push this host refused
+    // carries the filter's option names (push_policy.hpp); other halt text is
+    // the server's and is left out.
+    static std::string event_label(const api::Event &event) {
+        static const std::string refused = "MasterVPN rejected server push: ";
+        if (event.name == "CLIENT_HALT" && event.info.compare(0, refused.size(), refused) == 0)
+            return event.name + " (server push refused: " + event.info.substr(refused.size()) + ")";
+        return event.name;
     }
     void finish_status(const api::Status &status) {
         std::lock_guard<std::mutex> lock(mutex);
         if (status.error) {
             const auto cause = mastervpn::failure_label(status.status);
-            if (cause) fail_locked(cause);
+            if (cause) fail_locked(cause, status.status);
             else if (!snapshot.failure && auth.state() != MVP_AUTH_DYNAMIC && auth.state() != MVP_AUTH_WAITING)
-                fail_locked(MVP_FAILURE_ENGINE);
+                fail_locked(MVP_FAILURE_ENGINE, status.status.empty() ? "ENGINE_ERROR" : status.status);
         }
         // An interrupted deferred authentication exchange cannot be treated as
         // an ordinary timeout and replayed by this host's retry policy.
-        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_UNSUPPORTED);
+        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_UNSUPPORTED, "AUTH_PENDING interrupted");
     }
     void note(uint32_t event) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (event == MVP_EVENT_TRANSPORT_DENIED || event == MVP_EVENT_TUN_DENIED)
-            fail_locked(MVP_FAILURE_POLICY);
-        else if (event == MVP_EVENT_ENGINE_ERROR) fail_locked(MVP_FAILURE_ENGINE);
+        if (event == MVP_EVENT_TRANSPORT_DENIED) fail_locked(MVP_FAILURE_POLICY, "transport denied by host");
+        else if (event == MVP_EVENT_TUN_DENIED) fail_locked(MVP_FAILURE_POLICY, "tunnel settings denied by host");
+        else if (event == MVP_EVENT_ENGINE_ERROR) fail_locked(MVP_FAILURE_ENGINE, "ENGINE_ERROR");
         note_locked(event);
     }
     void sample() {
@@ -218,7 +239,8 @@ struct mvp_ovpn : NegotiatingClient {
         std::lock_guard<std::mutex> lock(mutex);
         uint32_t kind = MVP_EVENT_PROGRESS;
         const auto cause = mastervpn::failure_label(event.name);
-        fail_locked(cause);
+        const auto label = event_label(event);
+        fail_locked(cause, label);
         if (event.name == "AUTH_FAILED") {
             kind = MVP_EVENT_AUTH_FAILED;
             auth.failed();
@@ -230,15 +252,15 @@ struct mvp_ovpn : NegotiatingClient {
         }
         else if (cause || event.error || event.fatal) {
             kind = MVP_EVENT_ENGINE_ERROR;
-            if (!cause) fail_locked(MVP_FAILURE_ENGINE);
+            if (!cause) fail_locked(MVP_FAILURE_ENGINE, label);
         }
         if (kind == MVP_EVENT_ENGINE_ERROR && auth.state() == MVP_AUTH_INVALID)
-            fail_locked(MVP_FAILURE_UNSUPPORTED);
+            fail_locked(MVP_FAILURE_UNSUPPORTED, "invalid challenge (" + label + ")");
         if (event.error || event.fatal || event.name == "DISCONNECTED" || event.name == "RECONNECTING"
             || event.name == "CONNECTING" || event.name == "PAUSE" || event.name == "RESUME"
             || kind == MVP_EVENT_AUTH_REQUIRED || kind == MVP_EVENT_AUTH_FAILED) snapshot.connected = 0;
         else if (event.name == "CONNECTED" && !cancelled.load() && !snapshot.failure && snapshot.phase == MVP_RUNNING && !snapshot.connected) {
-            if (snapshot.connection_generation == std::numeric_limits<uint64_t>::max()) { kind = MVP_EVENT_ENGINE_ERROR; fail_locked(MVP_FAILURE_ENGINE); }
+            if (snapshot.connection_generation == std::numeric_limits<uint64_t>::max()) { kind = MVP_EVENT_ENGINE_ERROR; fail_locked(MVP_FAILURE_ENGINE, "connection generation overflow"); }
             else { ++snapshot.connection_generation; snapshot.connected = 1; }
         }
         note_locked(kind);
@@ -298,7 +320,7 @@ struct mvp_ovpn : NegotiatingClient {
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 11; }
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 12; }
 extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};
@@ -427,6 +449,16 @@ extern "C" int mvp_ovpn_snapshot(mvp_ovpn *client, mvp_snapshot *out) {
         std::lock_guard<std::mutex> lock(client->mutex);
         *out = client->snapshot;
         if (client->cancelled.load()) out->connected = 0;
+        return MVP_OK;
+    }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_failure_reason(mvp_ovpn *client, char *out, size_t size) {
+    if (out && size) out[0] = '\0';
+    if (!client || !out || size < MVP_FAILURE_REASON_SIZE) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        std::memcpy(out, client->reason, sizeof(client->reason));
         return MVP_OK;
     }
     catch (...) { return MVP_ENGINE_ERROR; }

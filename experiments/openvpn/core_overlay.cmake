@@ -13,7 +13,8 @@ set(control_hook [=[
         // MasterVPN: inspect push text before Core ignores or transforms options.
         if (!mastervpn_push_policy.accept(msg))
         {
-            transport_error(Error::CLIENT_HALT, "MasterVPN rejected server push");
+            // refused() holds option names only; the adapter logs it as the cause.
+            transport_error(Error::CLIENT_HALT, "MasterVPN rejected server push: " + mastervpn_push_policy.refused());
             return;
         }
 ]=])

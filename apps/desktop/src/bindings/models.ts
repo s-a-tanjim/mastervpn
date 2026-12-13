@@ -128,6 +128,10 @@ export type OpenVpnConnectionOptions = {
   remotes: Array<OpenVpnRemoteChoice>;
   requiresPassword: boolean;
   staticChallenge: StaticChallengePrompt | null;
+  /**
+   * Username of the sign-in remembered in the keychain. The password stays there.
+   */
+  savedUsername: string | null;
 };
 
 export type StaticChallengePrompt = { prompt: string; echo: boolean };
@@ -161,6 +165,11 @@ export type OpenVpnConnectInput = {
   username: string;
   password: string;
   response: string;
+  /**
+   * Keep the username and password in the keychain; false forgets a saved one.
+   * An empty password uses the saved one.
+   */
+  rememberCredentials: boolean;
 };
 
 export type ImportPreview = { token: string; summary: ProfileSummary };
