@@ -15,6 +15,8 @@ import type {
   AuthenticationPrompt,
   AuthenticationResponse,
   DirectNetwork,
+  DirectStatistics,
+  LogBatch,
 } from "./bindings/models";
 
 export const isDesktop = () => isTauri();
@@ -40,6 +42,9 @@ export const backend = {
     isDesktop() ? invoke("profile_storage_status") : Promise.resolve(false),
   cleanupCredentials: (): Promise<void> =>
     isDesktop() ? invoke("cleanup_profile_credentials") : desktopOnly(),
+  /** The controller's log after `after`, a decimal sequence. */
+  controllerLogs: (after: string | null): Promise<LogBatch> =>
+    isDesktop() ? invoke("controller_logs", { after }) : desktopOnly(),
   diagnosticsReport: (): Promise<string> =>
     isDesktop() ? invoke("diagnostics_report") : desktopOnly(),
   status: (): Promise<RuntimeStatus> =>
@@ -59,6 +64,9 @@ export const backend = {
   /** The ordinary connection, read from this computer; null when unknown. */
   directNetwork: (): Promise<DirectNetwork | null> =>
     isDesktop() ? invoke("direct_network") : Promise.resolve(null),
+  /** Live rates and gateway latency of that connection; null when unknown. */
+  directStatistics: (): Promise<DirectStatistics | null> =>
+    isDesktop() ? invoke("direct_statistics") : Promise.resolve(null),
   profiles: (): Promise<ProfileRecord[]> =>
     isDesktop() ? invoke("list_profiles") : Promise.resolve([]),
   openVpnOptions: (

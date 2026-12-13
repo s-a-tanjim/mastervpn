@@ -126,8 +126,8 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
 
     loop {
         tokio::select! {
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            _ = terminate.recv() => { crate::log_info!("controller", "Stopping: terminate signal."); break }
+            _ = interrupt.recv() => { crate::log_info!("controller", "Stopping: interrupt signal."); break }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept() => {
                 let (mut stream, _) = accepted?;
@@ -140,10 +140,17 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     // One bounded request per connection. No request bodies enter logs.
-                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
                         let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;
                         frame::write(&mut stream, &controller.handle_peer(peer, request).await).await
                     }).await;
+                    match outcome {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => crate::log_warn!(
+                            "request", "A request from UID {} was not answered: {error}", peer.uid),
+                        Err(_) => crate::log_warn!(
+                            "request", "A request from UID {} timed out after 5 s.", peer.uid),
+                    }
                 });
             }
         }
@@ -192,6 +199,22 @@ pub async fn serve_network(
     let runtime = Runtime::new()?;
     let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);
+    crate::log_info!(
+        "controller",
+        "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}; {}.",
+        env!("CARGO_PKG_VERSION"),
+        mastervpn_ipc::PROTOCOL_VERSION,
+        deployment,
+        if cfg!(feature = "openvpn-native") {
+            "linked"
+        } else {
+            "not linked"
+        },
+        match allowed_uid {
+            Some(uid) => format!("only UID {uid} may connect"),
+            None => "polkit authorizes each change".into(),
+        }
+    );
     // Native OpenVPN objects are not Send: that executor runs on this task.
     #[cfg(feature = "openvpn-native")]
     let (result, openvpn_retained) = {

@@ -645,6 +645,7 @@ export function App() {
                         dns: status.connection.routing?.dns,
                         reconnecting:
                           status.connection.phase === "reconnecting",
+                        statistics: status.connection.statistics,
                       }
                     : undefined
                 }

@@ -1,6 +1,7 @@
 import { TriangleAlert } from "lucide-react";
 import type { ProfileRecord } from "../bindings/models";
 import { routingLabel } from "../profile";
+import { Endpoints } from "@/components/app/endpoints";
 import { cn } from "@/lib/utils";
 
 /** What the saved profile fixes; values decided at connection time are left out. */
@@ -9,8 +10,8 @@ export function ProfileDetails({ profile }: { profile: ProfileRecord }) {
   return (
     <>
       <dl className="flex flex-wrap gap-x-10 gap-y-4">
-        <Detail label="Server" mono>
-          {summary.endpoints.join(", ")}
+        <Detail label="Server">
+          <Endpoints values={summary.endpoints} />
         </Detail>
         {summary.routing !== "serverAssigned" && (
           <Detail label="Routing">{routingLabel[summary.routing]}</Detail>

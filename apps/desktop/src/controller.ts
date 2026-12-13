@@ -64,6 +64,8 @@ export class ControllerState {
   private revision = 0;
   private reading: Promise<void> | null = null;
   private polling = false;
+  /** A poll was asked for while one ran; its answer may be discarded. */
+  private pollAgain = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   /** Serialized last accepted status; equal reads do not notify listeners. */
   private statusKey = "null";
@@ -149,12 +151,20 @@ export class ControllerState {
   }
 
   private async poll() {
-    if (this.polling) return;
+    if (this.polling) {
+      // A new subscriber discards the read in flight, so read once more
+      // after it instead of waiting a whole interval.
+      this.pollAgain = true;
+      return;
+    }
     clearTimeout(this.timer);
     this.timer = undefined;
     this.polling = true;
     try {
-      await this.refresh();
+      do {
+        this.pollAgain = false;
+        await this.refresh();
+      } while (this.pollAgain && this.listeners.size && !hidden());
     } finally {
       this.polling = false;
     }

@@ -1,5 +1,6 @@
 use mastervpn_core::connection::model::*;
 use mastervpn_core::import::ImportMaterial;
+use mastervpn_core::logs::{LogBatch, LogLevel, LogRecord};
 use mastervpn_core::model::*;
 use ts_rs::TS;
 
@@ -35,6 +36,7 @@ fn main() {
         ImportMaterial::decl(),
         CheckState::decl(),
         DirectNetwork::decl(),
+        DirectStatistics::decl(),
         ReadinessCheck::decl(),
         ConnectionPhase::decl(),
         ProtectionState::decl(),
@@ -51,6 +53,9 @@ fn main() {
         SessionRouting::decl(),
         ConnectionSnapshot::decl(),
         RuntimeStatus::decl(),
+        LogLevel::decl(),
+        LogRecord::decl(),
+        LogBatch::decl(),
     ] {
         println!("export {declaration}\n");
     }

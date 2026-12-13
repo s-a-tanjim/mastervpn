@@ -122,11 +122,7 @@ pub(super) fn confirm_desktop_quit(
     Ok(())
 }
 
-fn authorize(
-    token: &str,
-    state: &QuitState,
-    profiles: &super::SharedState,
-) -> Result<(), String> {
+fn authorize(token: &str, state: &QuitState, profiles: &super::SharedState) -> Result<(), String> {
     // Do not terminate a profile/keychain transaction.
     let _profiles = idle(profiles).map_err(
         |_| "A profile operation is still running. Wait for it to finish, then try quitting again.",

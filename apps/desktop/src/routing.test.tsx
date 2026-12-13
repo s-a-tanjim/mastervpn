@@ -65,6 +65,16 @@ const render = (props: Partial<Parameters<typeof Routing>[0]> = {}) =>
     />,
   );
 
+/** A marked-up fragment as its text, one space between its parts. */
+const text = (markup: string) =>
+  markup
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+/** The header's tags: whether the map is saved, changed or in use. */
+const state = (html: string) =>
+  text(html.match(/class="routing-state[^"]*"[^>]*>([^]*?)<\/p>/)?.[1] ?? "");
+
 describe("routing map", () => {
   it("invites an import when there is no profile", () => {
     const html = render({ profiles: [], selected: undefined });
@@ -75,9 +85,7 @@ describe("routing map", () => {
   it("shows the profile's own routing before anything is saved", () => {
     const html = render();
     expect(html).toContain("Routing map");
-    expect(html).toContain(
-      "No saved map. Each VPN uses its profile&#x27;s own routing.",
-    );
+    expect(state(html)).toBe("No saved map");
     // One profile without wires of its own: Tunnel is that profile.
     expect(html).toMatch(/<strong>Tunnel<\/strong><small>Office<\/small>/);
     expect(html).toContain("Peers allow");
@@ -85,7 +93,7 @@ describe("routing map", () => {
     expect(html).not.toContain('aria-label="Profile"');
     expect(html).toContain("Everything else");
     expect(html).toContain("All traffic uses the tunnel.");
-    expect(buttonTag(html, "Save routing")).toContain('disabled=""');
+    expect(buttonTag(html, "Save")).toContain('disabled=""');
     expect(html).not.toContain("Remove saved map");
     expect(html).toContain("Add destination");
   });
@@ -100,7 +108,7 @@ describe("routing map", () => {
     expect(html).toContain(
       "1 network uses the tunnel; everything else goes direct.",
     );
-    const save = buttonTag(html, "Save routing");
+    const save = buttonTag(html, "Save");
     expect(save).toContain('data-variant="default"');
     expect(save).not.toContain('disabled=""');
   });
@@ -161,7 +169,7 @@ describe("routing map", () => {
     expect(html).toMatch(/data-kind="name"[^>]*>video\.test</);
     expect(html).toContain("video.test, *.bank.test");
     expect(html).toContain("the path is ignored");
-    expect(buttonTag(html, "Save routing")).not.toContain('disabled=""');
+    expect(buttonTag(html, "Save")).not.toContain('disabled=""');
     for (const limit of [
       "Limits of domain rules",
       "Only hostnames are matched. URL paths are ignored.",
@@ -192,7 +200,7 @@ describe("routing map", () => {
     expect(html).toContain(
       "example.com is also sent direct by “A” as *.example.com.",
     );
-    expect(buttonTag(html, "Save routing")).toContain('disabled=""');
+    expect(buttonTag(html, "Save")).toContain('disabled=""');
   });
 
   it("blocks saving a map the profile cannot carry", () => {
@@ -207,9 +215,9 @@ describe("routing map", () => {
       ],
     };
     const html = render({ profiles: [bare], selected: bare, draft });
-    expect(html).toContain("1 problem to fix before saving");
+    expect(state(html)).toBe("1 problem");
     expect(html).toContain("This profile has no DNS server.");
-    expect(buttonTag(html, "Save routing")).toContain('disabled=""');
+    expect(buttonTag(html, "Save")).toContain('disabled=""');
     // The fix opens the profile, when the page can.
     expect(html).not.toContain(">Edit profile</button>");
     expect(
@@ -242,14 +250,14 @@ describe("routing map", () => {
     expect(html).toContain(
       "1 domain uses the tunnel; everything else goes direct.",
     );
-    expect(buttonTag(html, "Save routing")).not.toContain('disabled=""');
+    expect(buttonTag(html, "Save")).not.toContain('disabled=""');
   });
 
   it("marks a saved map", () => {
     const html = render({
       saved: { fallback: "direct", rules: [split.rules[0]] },
     });
-    expect(html).toContain("Saved. Offered each time you connect.");
+    expect(state(html)).toBe("Saved");
     expect(html).toContain("Remove saved map");
     expect(html).not.toContain("connected without this map");
   });
@@ -260,7 +268,7 @@ describe("routing map", () => {
     expect(offered.destinations).not.toBeNull();
     // Connected before the map was saved, or started outside this window.
     const before = render({ saved, connectedId: "profile", live: null });
-    expect(before).toContain("Saved. Not in use yet.");
+    expect(state(before)).toBe("Saved Not in use yet");
     expect(before).toContain(
       "Office is connected without this map. Disconnect and connect again to use it.",
     );
@@ -273,7 +281,7 @@ describe("routing map", () => {
     expect(other).toContain("connected without this map");
 
     const used = render({ saved, connectedId: "profile", live: offered });
-    expect(used).toContain("Saved. In use now.");
+    expect(state(used)).toBe("Saved In use");
     expect(used).not.toContain("connected without this map");
   });
 });
@@ -299,11 +307,13 @@ describe("one routing map for several profiles", () => {
   const several = (props: Partial<Parameters<typeof Routing>[0]> = {}) =>
     render({ profiles: [work, japan, far], selected: work, ...props });
   const card = (html: string, exit: string) =>
-    html.match(
-      new RegExp(
-        `class="routing-node routing-exit" data-exit="${exit}"[^]*?class="routing-exit-line">([^<]*)`,
-      ),
-    )?.[1];
+    text(
+      html.match(
+        new RegExp(
+          `class="routing-node routing-exit" data-exit="${exit}"[^]*?class="routing-exit-line">([^]*?)</p>`,
+        ),
+      )?.[1] ?? "",
+    );
 
   it("gives every profile an exit and says what each takes", () => {
     const html = several({
@@ -329,9 +339,7 @@ describe("one routing map for several profiles", () => {
     expect(card(html, TUNNEL)).toBe("Used by Japan");
     expect(card(html, "work")).toBe("Only what is wired here");
     expect(card(html, "japan")).toBe("Follows Tunnel");
-    expect(card(html, "far")).toBe(
-      "The map does not fit. Uses its own routing.",
-    );
+    expect(card(html, "far")).toBe("Does not fit Own routing");
     // Facts only for a profile with wires of its own.
     expect(html.match(/<dt>Peers allow<\/dt>/g)).toHaveLength(1);
     // Far's misfit is named and does not block: Japan takes Tunnel.
@@ -339,7 +347,7 @@ describe("one routing map for several profiles", () => {
       "Far: This profile&#x27;s peers only allow 192.168.0.0/16",
     );
     expect(html).toContain("Unsaved changes");
-    expect(buttonTag(html, "Save routing")).not.toContain('disabled=""');
+    expect(buttonTag(html, "Save")).not.toContain('disabled=""');
     expect(html).toMatch(/<span class="routing-via">Work<\/span>/);
     expect(html).toContain('aria-label="Profile"');
     expect(html).toContain(
@@ -388,8 +396,8 @@ describe("one routing map for several profiles", () => {
     expect(html).toContain(
       "Far, Far 2: This profile&#x27;s peers only allow 192.168.0.0/16",
     );
-    expect(html).toContain("1 problem to fix before saving");
-    expect(buttonTag(html, "Save routing")).toContain('disabled=""');
+    expect(state(html)).toBe("1 problem");
+    expect(buttonTag(html, "Save")).toContain('disabled=""');
   });
 
   it("shows a profile that is not on the map and one the map does not fit", () => {
@@ -409,11 +417,11 @@ describe("one routing map for several profiles", () => {
       saved: { ...map, rules: [map.rules[0]] },
       selected: japan,
     });
-    expect(card(own, "japan")).toBe("Not on the map. Uses its own routing.");
+    expect(card(own, "japan")).toBe("Own routing");
     expect(own).toContain(
       "Japan is not on the map. It connects with the profile&#x27;s own routing.",
     );
-    expect(own).toContain("Saved. Offered each time you connect.");
+    expect(state(own)).toBe("Saved");
 
     const misfit = several({ saved: map, selected: far });
     expect(misfit).toContain(
@@ -816,7 +824,7 @@ describe("routing groups on the map", () => {
     expect(closed).not.toContain("Add a network or a name");
 
     const page = render({ draft: map });
-    expect(page).toContain("1 problem to fix before saving");
+    expect(state(page)).toBe("1 problem");
     expect(buttonTag(page, "Groups, has a problem")).toContain("data-issue");
   });
 

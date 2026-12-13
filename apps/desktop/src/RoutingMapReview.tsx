@@ -36,8 +36,7 @@ export function RoutingMapReview({
       )}
       {domains && <p className="text-sm">{domains}</p>}
       <HelpText className="text-xs">
-        From your routing map: these destinations use the tunnel and everything
-        else goes direct. Change the map on the Routing page.
+        From your routing map. Everything else goes direct.
       </HelpText>
     </div>
   );

@@ -78,6 +78,13 @@ const profile: ProfileRecord = {
   },
 };
 
+/** The connection card's text, one space between its parts and tags. */
+const panel = (html: string) =>
+  html
+    .slice(0, html.indexOf("</section>"))
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ");
+
 describe("controller snapshot presentation", () => {
   it("uses the controller's session routing instead of the saved profile's full-tunnel label", () => {
     const session: ConnectionSnapshot = {
@@ -92,10 +99,8 @@ describe("controller snapshot presentation", () => {
       },
     };
     const html = render(session, true, profile);
-    const connectionPanel = html.slice(0, html.indexOf("</section>"));
-    expect(connectionPanel).toContain(
-      "Selected destinations, 2 protected routes",
-    );
+    const connectionPanel = panel(html);
+    expect(connectionPanel).toContain("Selected destinations 2 routes");
     expect(connectionPanel).not.toContain("Full tunnel");
     // The saved profile's settings live on Connections only.
     expect(html).not.toContain("Full tunnel");
@@ -112,9 +117,7 @@ describe("controller snapshot presentation", () => {
       true,
       profile,
     );
-    expect(lan.slice(0, lan.indexOf("</section>"))).toContain(
-      "Full tunnel except local networks, 46 protected routes",
-    );
+    expect(panel(lan)).toContain("Full tunnel except local networks 46 routes");
     // Exclude mode with domain rules shows the forwarder's live counts.
     const except = render(
       {
@@ -134,45 +137,41 @@ describe("controller snapshot presentation", () => {
       true,
       profile,
     );
-    const exceptPanel = except.slice(0, except.indexOf("</section>"));
+    const exceptPanel = panel(except);
+    expect(exceptPanel).toContain("All except selected destinations 17 routes");
     expect(exceptPanel).toContain(
-      "All except selected destinations, 17 protected routes",
-    );
-    expect(exceptPanel).toContain(
-      "Domain rules: 12 addresses via tunnel, 3 direct, 1 withheld",
+      "Domain rules 12 via tunnel 3 direct 1 withheld",
     );
     expect(
-      render(
-        {
-          ...session,
-          routing: {
-            mode: "exceptSelected",
-            destinationCount: 20,
-            localNetworksExcluded: true,
-            domains: {
-              patterns: 1,
-              tunnelAddresses: 1,
-              directAddresses: 0,
-              withheld: 0,
+      panel(
+        render(
+          {
+            ...session,
+            routing: {
+              mode: "exceptSelected",
+              destinationCount: 20,
+              localNetworksExcluded: true,
+              domains: {
+                patterns: 1,
+                tunnelAddresses: 1,
+                directAddresses: 0,
+                withheld: 0,
+              },
             },
           },
-        },
-        true,
-        profile,
+          true,
+          profile,
+        ),
       ),
-    ).toContain(
-      "All except selected destinations and local networks, 20 protected routes</span><span>Domain rules: 1 address via tunnel, 0 direct</span>",
+    ).toMatch(
+      /All except selected destinations and local networks 20 routes Domain rules 1 via tunnel 0 direct (?!\d+ withheld)/,
     );
     expect(connectionPanel).not.toContain("Domain rules");
     const unknown = render({ ...session, routing: null }, true, profile);
-    expect(unknown.slice(0, unknown.indexOf("</section>"))).toContain(
-      "Session routing is unverified",
-    );
+    expect(panel(unknown)).toContain("Routing unverified");
     // Idle and unreachable states leave routing to the saved settings below.
     const unreachable = render(null, true, profile);
-    expect(
-      unreachable.slice(0, unreachable.indexOf("</section>")),
-    ).not.toContain("outing is unverified");
+    expect(panel(unreachable)).not.toContain("outing unverified");
   });
   it("keeps cancellation available while waiting and explains prompt expiry without claiming server rejection", () => {
     const waiting: ConnectionSnapshot = {
@@ -184,7 +183,7 @@ describe("controller snapshot presentation", () => {
     const html = render(waiting, true);
     expect(html).toContain("Authentication required");
     expect(html).toContain("Cancel connection");
-    expect(html).toContain("Traffic protection is blocking");
+    expect(html).toContain("Blocking traffic");
     const expired = render(
       { ...waiting, phase: "failed", failure: "authenticationExpired" },
       true,
@@ -320,14 +319,15 @@ describe("controller snapshot presentation", () => {
   });
   it("does not infer disconnected or protection-off when the controller is unreachable", () => {
     const unknown = render(null, false, profile);
-    expect(unknown).toContain("Status unavailable");
-    expect(unknown).toContain("Controller status is unavailable.");
-    expect(unknown).toContain("Traffic protection is unverified");
+    // One line says it: the status is the reason the button is disabled.
+    expect(unknown).toContain("Controller unavailable");
+    expect(unknown).toContain('aria-describedby="connection-status"');
+    expect(unknown).not.toContain("Controller status is unavailable.");
     expect(unknown).not.toContain("Disconnected");
-    expect(unknown).not.toContain("Traffic protection is off");
+    expect(unknown).not.toContain("Protection");
     const idle = render(snapshot, false, profile);
     expect(idle).toContain("Disconnected");
-    expect(idle).toContain("Traffic protection is off");
+    expect(idle).toContain("Protection off");
   });
 
   it("keeps protection independent of connection state and surfaces incomplete cleanup", () => {
@@ -353,13 +353,13 @@ describe("controller snapshot presentation", () => {
       failure: "cleanupIncomplete",
     });
     expect(blocked).toContain("Connection failed");
-    expect(blocked).toContain("Traffic protection is blocking");
+    expect(blocked).toContain("Blocking traffic");
     expect(blocked).toContain('role="alert"');
     expect(blocked).toContain("Networking cleanup is incomplete.");
     const unprotected = render({ ...active, phase: "connected" });
     expect(unprotected).toContain("Connected");
-    expect(unprotected).toContain("Traffic protection is off");
-    expect(unprotected).not.toContain("Traffic protection is active");
+    expect(unprotected).toContain("Protection off");
+    expect(unprotected).not.toContain("Protection on");
     expect(unprotected).not.toContain("not connected");
   });
 });

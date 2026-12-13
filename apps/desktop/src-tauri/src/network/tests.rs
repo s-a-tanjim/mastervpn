@@ -47,6 +47,7 @@ impl ControllerClient for Fake {
             Command::ConnectOpenVpn { .. } => {
                 panic!("OpenVPN input reached the WireGuard-only test controller")
             }
+            Command::Logs { .. } => panic!("log reads do not go through request"),
             Command::Status {} => "status",
             Command::Connect {
                 profile_id,

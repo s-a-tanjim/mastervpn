@@ -96,8 +96,12 @@ fn profile_actions_require_idle_authorized_capabilities_and_bind_revisions() {
         assert!(layout.entries.iter().all(|e| e.action.is_none()));
     }
     let unknown = model.layout(None, Some(&records));
-    assert_eq!(unknown.connection, "Connection status unavailable");
-    assert_eq!(unknown.protection, "Traffic protection: unverified");
+    assert_eq!(unknown.connection, "Controller unavailable");
+    assert_eq!(unknown.protection, None);
+    status.controller_reachable = true;
+    status.connection.as_mut().unwrap().protection = Protection::Blocking;
+    let blocking = model.layout(Some(&status), Some(&records));
+    assert_eq!(blocking.protection, Some("Blocking traffic"));
 }
 
 #[test]

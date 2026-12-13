@@ -17,7 +17,8 @@ pub(super) struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Layout {
     pub connection: &'static str,
-    pub protection: &'static str,
+    /// Absent without a controller report: the connection line says so alone.
+    pub protection: Option<&'static str>,
     pub entries: Vec<Entry>,
 }
 
@@ -52,7 +53,7 @@ impl Model {
                 .retain(|id| profiles.iter().any(|p| &p.id == id));
         }
         let connection = match snapshot.map(|s| s.phase) {
-            None => "Connection status unavailable",
+            None => "Controller unavailable",
             Some(Phase::Disconnected) => "Last reported: Disconnected",
             Some(Phase::Preparing) => "Last reported: Preparing",
             Some(Phase::Authenticating) => "Last reported: Establishing connection",
@@ -62,13 +63,13 @@ impl Model {
             Some(Phase::Disconnecting) => "Last reported: Disconnecting",
             Some(Phase::Failed) => "Last reported: Connection failed",
         };
-        let protection = match snapshot.map(|s| s.protection) {
-            None => "Traffic protection: unverified",
-            Some(Protection::Off) => "Traffic protection: off",
-            Some(Protection::Enforcing) => "Traffic protection: active",
-            Some(Protection::Blocking) => "Traffic protection: blocking",
-            Some(Protection::Degraded) => "Traffic protection: needs attention",
-        };
+        // The same words as the window's protection tag.
+        let protection = snapshot.map(|s| match s.protection {
+            Protection::Off => "Protection off",
+            Protection::Enforcing => "Protection on",
+            Protection::Blocking => "Blocking traffic",
+            Protection::Degraded => "Protection needs attention",
+        });
         let available = status.is_some_and(|s| s.controller_available && s.controller_reachable);
         let mut entries = Vec::new();
         if let Some(s) = snapshot

@@ -35,6 +35,7 @@ impl ControllerClient for Fake {
         let mut snapshot = self.state.lock().unwrap();
         match command {
             Command::Status {} => self.calls.lock().unwrap().push("status"),
+            Command::Logs { .. } => panic!("log reads do not go through request"),
             Command::ConnectOpenVpn {
                 profile_id,
                 profile_revision,

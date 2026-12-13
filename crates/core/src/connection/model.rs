@@ -71,7 +71,8 @@ pub struct HandshakeStatistics {
     pub latest_unix_seconds: Option<String>,
 }
 
-/// Round trip of a probe sent through the tunnel to the session's DNS server.
+/// Round trip of a probe: through the tunnel to the session's DNS server, or
+/// out of the Direct interface to its gateway.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LatencyStatistics {

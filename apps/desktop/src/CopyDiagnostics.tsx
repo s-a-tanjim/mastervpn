@@ -48,7 +48,7 @@ export function CopyDiagnostics() {
  * WebKit only lets a page write the clipboard during the click itself, so the
  * pending text goes in as a promise; elsewhere it is written once it arrives.
  */
-async function writeClipboard(text: Promise<string>) {
+export async function writeClipboard(text: Promise<string>) {
   const clipboard = navigator.clipboard;
   if (clipboard?.write && typeof ClipboardItem !== "undefined") {
     try {

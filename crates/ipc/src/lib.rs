@@ -7,7 +7,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 19;
+pub const PROTOCOL_VERSION: u16 = 20;
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +69,13 @@ pub enum Command {
         session_id: String,
         challenge_id: String,
         response: Zeroizing<String>,
+    },
+    /// The controller's log records after the cursor `after`, or from the
+    /// oldest one kept. Authorized like a networking command: records may
+    /// name servers and destinations.
+    Logs {
+        #[serde(default)]
+        after: Option<u64>,
     },
 }
 
@@ -141,13 +148,14 @@ pub struct Response {
 pub enum Reply {
     Status(Box<ControllerStatus>),
     Authentication(mastervpn_core::model::AuthenticationPrompt),
+    Logs(mastervpn_core::logs::LogBatch),
 }
 
 impl Reply {
     pub fn into_status(self) -> Option<ControllerStatus> {
         match self {
             Self::Status(status) => Some(*status),
-            Self::Authentication(_) => None,
+            Self::Authentication(_) | Self::Logs(_) => None,
         }
     }
 }

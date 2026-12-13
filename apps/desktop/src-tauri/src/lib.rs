@@ -17,8 +17,8 @@ use mastervpn_core::{
         start_import_with,
     },
     model::{
-        CheckState, DirectNetwork, EditableSettings, ImportPreview, ImportStep, ProfileEditPreview,
-        ProfileRecord, ProfileSettings, RuntimeStatus,
+        CheckState, DirectNetwork, DirectStatistics, EditableSettings, ImportPreview, ImportStep,
+        ProfileEditPreview, ProfileRecord, ProfileSettings, RuntimeStatus,
     },
     readiness::{check, host_checks},
 };
@@ -334,6 +334,11 @@ fn direct_network() -> Option<DirectNetwork> {
 }
 
 #[tauri::command]
+fn direct_statistics(meter: State<'_, direct::SharedMeter>) -> Option<DirectStatistics> {
+    direct::statistics(meter.inner())
+}
+
+#[tauri::command]
 async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
     let result = mastervpn_ipc::client::status().await;
     let mut status = controller_status(result);
@@ -384,6 +389,26 @@ async fn connect_openvpn_profile(
 #[tauri::command]
 async fn disconnect_session(session_id: String) -> Result<RuntimeStatus, String> {
     network::disconnect(session_id).await
+}
+
+/// The controller's log after the cursor `after`, a decimal sequence.
+#[tauri::command]
+async fn controller_logs(after: Option<String>) -> Result<mastervpn_core::logs::LogBatch, String> {
+    let after = after
+        .map(|after| {
+            after
+                .parse::<u64>()
+                .map_err(|_| "Invalid log cursor.".to_string())
+        })
+        .transpose()?;
+    mastervpn_ipc::client::logs(after)
+        .await
+        .map_err(|error| match error {
+            mastervpn_ipc::client::ClientError::PermissionDenied => {
+                "Only users allowed to connect can read the controller log.".to_string()
+            }
+            error => error.to_string(),
+        })
 }
 
 #[tauri::command]
@@ -462,6 +487,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(quit::QuitState::default())
         .manage(tray::TrayState::default())
+        .manage(direct::SharedMeter::default())
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
             std::fs::create_dir_all(&directory)?;
@@ -501,6 +527,8 @@ pub fn run() {
             rename_profile,
             runtime_status,
             direct_network,
+            direct_statistics,
+            controller_logs,
             connect_profile,
             wireguard_connection_options,
             openvpn_connection_options,

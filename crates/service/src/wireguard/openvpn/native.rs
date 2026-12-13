@@ -212,7 +212,10 @@ impl TransportEngine for Native {
             && unsafe { mvp_ovpn_destroy(handle.as_ptr()) } != 0
         {
             // A failed join cannot release the journal lock to another owner.
-            eprintln!("Native engine shutdown failed; terminating with protection retained.");
+            crate::log_error!(
+                "engine",
+                "Native engine shutdown failed; terminating with protection retained."
+            );
             std::process::abort();
         }
     }

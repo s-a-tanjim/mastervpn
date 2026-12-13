@@ -399,6 +399,8 @@ pub(crate) fn controller(
 }
 
 pub(super) fn failure(error: EngineError) -> FailureCode {
+    // The code alone loses the cause; the message holds no secrets.
+    crate::log_warn!("engine", "{error}");
     match error {
         EngineError::EndpointResolution => FailureCode::EndpointResolutionFailed,
         EngineError::OpenVpnFailure(cause) => cause,

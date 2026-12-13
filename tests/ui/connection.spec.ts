@@ -68,6 +68,18 @@ async function networkFixture(
           ];
       const calls: Array<{ command: string; args: Record<string, unknown> }> =
         [];
+      // The DNS choice every connection carries; `servers` is OpenVPN's alone.
+      const dnsChoice = (value: unknown, servers: boolean) => {
+        if (typeof value !== "object" || value === null) return false;
+        const dns = value as Record<string, unknown>;
+        return (
+          Object.keys(dns).sort().join() === "blockAppDns,servers,split" &&
+          typeof dns.split === "boolean" &&
+          typeof dns.blockAppDns === "boolean" &&
+          Array.isArray(dns.servers) &&
+          (servers || dns.servers.length === 0)
+        );
+      };
       Object.defineProperty(window, "__CONNECTION_CALLS__", { value: calls });
       const status = () => ({
         platform: "linux",
@@ -151,14 +163,16 @@ async function networkFixture(
                     allowLan: boolean;
                     destinations: string[];
                     domains: null;
+                    dns: unknown;
                     username: string;
                     password: string;
                     response: string;
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,domains,expectedRevision,password,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,password,remote,response,username" ||
                     typeof input.allowLan !== "boolean" ||
+                    !dnsChoice(input.dns, true) ||
                     input.expectedRevision !== 1 ||
                     input.domains !== null ||
                     ![0, 1, 2].includes(input.remote) ||
@@ -180,14 +194,16 @@ async function networkFixture(
                     allowLan: boolean;
                     destinations: string[] | null;
                     domains: null;
+                    dns: unknown;
                   };
                   if (
                     Object.keys(args).sort().join() !== "id,input" ||
                     args.id !== id ||
                     input?.expectedRevision !== records[0]?.revision ||
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,domains,expectedRevision" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision" ||
                     typeof input.allowBootstrapDns !== "boolean" ||
+                    !dnsChoice(input.dns, false) ||
                     typeof input.allowLan !== "boolean" ||
                     (input.destinations !== null &&
                       !Array.isArray(input.destinations)) ||
@@ -262,6 +278,9 @@ async function networkFixture(
   );
 }
 
+/** What a connection sends before any DNS setting is changed. */
+const DEFAULT_DNS_CHOICE = { split: true, blockAppDns: true, servers: [] };
+
 test("WireGuard selected destinations are reviewed, reset on cancel, and shown as the session scope", async ({
   page,
 }) => {
@@ -297,9 +316,9 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
     .fill("10.8.0.0/24\nfd00::/64");
   await dialog.getByRole("button", { name: "Connect", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByLabel("Connection status")).toContainText(
-    "Selected destinations, 2 protected routes",
-  );
+  await expect(
+    page.getByLabel("Session routing").locator('[data-slot="badge"]'),
+  ).toHaveText(["Selected destinations", "2 routes"]);
   await expect(page.getByLabel("Connection status")).not.toContainText(
     "Full tunnel",
   );
@@ -317,6 +336,7 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
         allowLan: false,
         destinations: ["10.8.0.0/24", "fd00::/64"],
         domains: null,
+        dns: DEFAULT_DNS_CHOICE,
       },
     },
   });
@@ -338,7 +358,7 @@ test("hostname lookup requires fresh approval before a WireGuard connect request
     dialog.getByRole("button", { name: "Connect", exact: true }),
   ).toBeDisabled();
   await expect(dialog).toContainText(
-    "Traffic protection is off during this step",
+    "traffic protection is off during this step",
   );
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
@@ -367,6 +387,7 @@ test("hostname lookup requires fresh approval before a WireGuard connect request
           allowLan: false,
           destinations: null,
           domains: null,
+          dns: DEFAULT_DNS_CHOICE,
         },
       },
     },
@@ -444,9 +465,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
   ).toEqual([]);
   await dialog.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(
-    page.getByText("Traffic protection is active", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText("Protection on", { exact: true })).toBeVisible();
   await page.evaluate(() =>
     window.__QUIT__.tray({
       type: "disconnect",
@@ -467,6 +486,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
           allowLan: false,
           destinations: null,
           domains: null,
+          dns: DEFAULT_DNS_CHOICE,
         },
       },
     },
@@ -477,9 +497,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
       sessionId: "22222222-2222-4222-8222-222222222222",
     }),
   );
-  await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText("Protection off", { exact: true })).toBeVisible();
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
   ).toHaveLength(2);
@@ -709,6 +727,7 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         allowLan: false,
         destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
         domains: null,
+        dns: DEFAULT_DNS_CHOICE,
         username: "synthetic-user",
         password: "synthetic-password",
         response: "fresh-synthetic-code",
@@ -740,9 +759,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
   await expect(
     page.getByRole("button", { name: "Disconnect", exact: true }),
   ).toBeEnabled();
-  await expect(
-    page.getByText("Traffic protection is active", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText("Protection on", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText(
@@ -775,6 +792,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
           allowLan: false,
           destinations: null,
           domains: null,
+          dns: DEFAULT_DNS_CHOICE,
         },
       },
     },
@@ -791,7 +809,7 @@ test("restores a controller-owned session without importing its missing profile"
   await networkFixture(page, true);
   await page.goto("/");
   await expect(
-    page.getByText("Traffic protection needs attention", { exact: true }),
+    page.getByText("Protection needs attention", { exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
     "Networking cleanup is incomplete.",

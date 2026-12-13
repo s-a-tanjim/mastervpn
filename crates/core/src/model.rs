@@ -1,4 +1,4 @@
-use crate::connection::model::ConnectionSnapshot;
+use crate::connection::model::{ConnectionSnapshot, LatencyStatistics};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -318,6 +318,24 @@ pub struct DirectNetwork {
     /// This computer's IPv4 address on that interface.
     pub address: Option<String>,
     pub gateway: Option<String>,
+}
+
+/// Live measurements of the Direct interface, taken by the desktop from local
+/// kernel counters and a probe to the gateway. The counters cover everything
+/// on the interface, a VPN's own encrypted packets included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectStatistics {
+    pub interface: String,
+    /// Bytes per second since the previous reading, as a decimal string.
+    /// Absent on the first reading, after a gap or a counter reset.
+    pub download_bytes_per_second: Option<String>,
+    pub upload_bytes_per_second: Option<String>,
+    /// Round trip of an ICMP echo to the gateway, sent out of this interface.
+    /// Absent until a probe finishes, or when none can be sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latency: Option<LatencyStatistics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

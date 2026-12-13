@@ -341,6 +341,7 @@ impl<C> State<C> {
             if *previous == snapshot {
                 false
             } else {
+                log_change(previous, &snapshot);
                 *previous = snapshot;
                 true
             }
@@ -557,6 +558,45 @@ impl Situation {
             protection: snapshot.protection,
             depth,
         }
+    }
+}
+
+/// One log line when a session's phase, protection or failure changes; the
+/// statistics that change every second are not logged.
+fn log_change(previous: &ConnectionSnapshot, next: &ConnectionSnapshot) {
+    let changed = previous.phase != next.phase
+        || previous.protection != next.protection
+        || previous.failure != next.failure
+        || previous.retry_count != next.retry_count
+        || previous.cleanup_required != next.cleanup_required;
+    if !changed {
+        return;
+    }
+    let session = next
+        .session
+        .as_ref()
+        .or(previous.session.as_ref())
+        .map_or("-", |session| session.id.get(..8).unwrap_or(&session.id));
+    let mut line = format!(
+        "Session {session}: {:?} → {:?}, protection {:?}",
+        previous.phase, next.phase, next.protection
+    );
+    if next.retry_count > 0 {
+        line += &format!(", retry {}", next.retry_count);
+    }
+    if next.cleanup_required {
+        line += ", cleanup required";
+    }
+    match next.failure {
+        Some(failure) => {
+            line += &format!(", failure {failure:?}");
+            if next.phase == ConnectionPhase::Failed {
+                crate::log_error!("session", "{line}.");
+            } else {
+                crate::log_warn!("session", "{line}.");
+            }
+        }
+        None => crate::log_info!("session", "{line}."),
     }
 }
 

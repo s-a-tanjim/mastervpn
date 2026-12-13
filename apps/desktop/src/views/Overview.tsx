@@ -112,9 +112,12 @@ export function Overview({
   );
   const controllable = Boolean(selected || active);
   // One line under the status: why the button is disabled, else what to do.
-  const note = controllable
-    ? control.reason || connectionDescription(status)
-    : "The controller has not confirmed an idle connection.";
+  // Without a controller report the status itself is the reason.
+  const note = !connection
+    ? ""
+    : controllable
+      ? control.reason || connectionDescription(status)
+      : "The controller has not confirmed an idle connection.";
   const failure = connectionFailure(connection);
   const domains = active ? connection?.routing?.domains : undefined;
   return (
@@ -160,13 +163,13 @@ export function Overview({
                   <Badge variant="secondary">Session only</Badge>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                 <span className="flex items-center gap-2 font-medium">
                   <StatusDot
                     phase={connection?.phase ?? "unknown"}
                     className="size-2.5"
                   />
-                  <span role="status" aria-live="polite">
+                  <span id="connection-status" role="status" aria-live="polite">
                     {connectionLabel(connection)}
                   </span>
                   {active && connection?.statistics && (
@@ -175,10 +178,15 @@ export function Overview({
                     </span>
                   )}
                 </span>
-                <span className="flex items-center gap-2 text-sm text-muted-foreground">
-                  <ProtectionDot protection={connection?.protection} />
-                  <span>{protectionLabel(connection)}</span>
-                </span>
+                {connection && (
+                  <Badge
+                    variant="outline"
+                    className="gap-1.5 font-normal text-muted-foreground"
+                  >
+                    <ProtectionDot protection={connection.protection} />
+                    <span>{protectionLabel(connection)}</span>
+                  </Badge>
+                )}
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -192,7 +200,11 @@ export function Overview({
                   disabled={control.disabled}
                   aria-busy={pending}
                   aria-describedby={
-                    control.reason ? "connection-note" : undefined
+                    !control.reason
+                      ? undefined
+                      : connection
+                        ? "connection-note"
+                        : "connection-status"
                   }
                   onClick={
                     control.action === "connect" ? onConnect : onDisconnect
@@ -209,13 +221,32 @@ export function Overview({
             </div>
           </div>
           {active && (
-            <p className="flex flex-wrap gap-x-5 gap-y-1 text-sm text-muted-foreground">
-              <span>
-                {connection?.routing
-                  ? `${sessionScope(connection.routing)}, ${routeCount(connection.routing.destinationCount)}`
-                  : "Session routing is unverified"}
-              </span>
-              {domains && <span>{domainActivity(domains)}</span>}
+            <p
+              aria-label="Session routing"
+              className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
+            >
+              {connection?.routing ? (
+                <>
+                  <Badge variant="secondary">
+                    {sessionScope(connection.routing)}
+                  </Badge>
+                  <Badge variant="outline">
+                    {routeCount(connection.routing.destinationCount)}
+                  </Badge>
+                </>
+              ) : (
+                <Badge variant="outline">Routing unverified</Badge>
+              )}
+              {domains && (
+                <>
+                  <span className="pl-2">Domain rules</span>
+                  {domainActivity(domains).map((part) => (
+                    <Badge key={part} variant="outline">
+                      {part}
+                    </Badge>
+                  ))}
+                </>
+              )}
             </p>
           )}
           {note && (
@@ -242,7 +273,7 @@ export function Overview({
 }
 
 function routeCount(count: number): string {
-  return `${count} protected ${count === 1 ? "route" : "routes"}`;
+  return `${count} ${count === 1 ? "route" : "routes"}`;
 }
 
 function sessionScope(routing: SessionRouting): string {
@@ -252,8 +283,14 @@ function sessionScope(routing: SessionRouting): string {
     : `${routingLabel[routing.mode]} except local networks`;
 }
 
-/** Live counts from the controller's DNS forwarder for this session. */
-export function domainActivity(domains: DomainActivity): string {
-  const withheld = domains.withheld > 0 ? `, ${domains.withheld} withheld` : "";
-  return `Domain rules: ${domains.tunnelAddresses} ${domains.tunnelAddresses === 1 ? "address" : "addresses"} via tunnel, ${domains.directAddresses} direct${withheld}`;
+/**
+ * Live counts of addresses from the controller's DNS forwarder for this
+ * session, one tag each.
+ */
+export function domainActivity(domains: DomainActivity): string[] {
+  return [
+    `${domains.tunnelAddresses} via tunnel`,
+    `${domains.directAddresses} direct`,
+    ...(domains.withheld > 0 ? [`${domains.withheld} withheld`] : []),
+  ];
 }

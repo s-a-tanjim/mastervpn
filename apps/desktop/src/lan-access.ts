@@ -29,4 +29,4 @@ export function storeAllowLan(profileId: string, allow: boolean): void {
 
 export const LAN_ACCESS_TITLE = "Allow access to my local network";
 export const LAN_ACCESS_DESCRIPTION =
-  "Printers, file shares and other devices on the networks this computer is on (such as 192.168.1.0/24) stay reachable outside the VPN. Local names like printer.local still don't resolve, and networks you join later are covered after you reconnect.";
+  "Printers, file shares and other local devices stay reachable outside the VPN. Names like printer.local do not resolve, and a network joined later needs a reconnect.";

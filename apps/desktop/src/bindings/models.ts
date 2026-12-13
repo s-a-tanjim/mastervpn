@@ -187,6 +187,21 @@ export type DirectNetwork = {
   gateway: string | null;
 };
 
+export type DirectStatistics = {
+  interface: string;
+  /**
+   * Bytes per second since the previous reading, as a decimal string.
+   * Absent on the first reading, after a gap or a counter reset.
+   */
+  downloadBytesPerSecond: string | null;
+  uploadBytesPerSecond: string | null;
+  /**
+   * Round trip of an ICMP echo to the gateway, sent out of this interface.
+   * Absent until a probe finishes, or when none can be sent.
+   */
+  latency?: LatencyStatistics;
+};
+
 export type ReadinessCheck = {
   id: string;
   label: string;
@@ -364,4 +379,36 @@ export type RuntimeStatus = {
   connection: ConnectionSnapshot | null;
   checks: Array<ReadinessCheck>;
   message: string;
+};
+
+export type LogLevel = "error" | "warn" | "info" | "debug";
+
+export type LogRecord = {
+  /**
+   * Increases by one per record for the controller's lifetime.
+   */
+  sequence: string;
+  unixMillis: string;
+  level: LogLevel;
+  /**
+   * The part of the controller that wrote it, such as `request` or `engine`.
+   */
+  source: string;
+  message: string;
+};
+
+export type LogBatch = {
+  records: Array<LogRecord>;
+  /**
+   * The cursor for the next read: the last sequence this reply covers.
+   */
+  next: string;
+  /**
+   * Records after the cursor were dropped before this read.
+   */
+  missed: boolean;
+  /**
+   * More records are waiting after `next`.
+   */
+  more: boolean;
 };

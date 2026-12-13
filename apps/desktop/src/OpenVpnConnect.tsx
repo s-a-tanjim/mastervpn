@@ -24,6 +24,7 @@ import {
 } from "@/components/app/form-field";
 import { settingsList } from "./ProfileEditor";
 import { errorMessage } from "./bridge";
+import { transportLabel } from "./profile";
 import { RoutingMapReview } from "./RoutingMapReview";
 import {
   LAN_ACCESS_DESCRIPTION,
@@ -128,8 +129,7 @@ export function OpenVpnConnect({
       onClose={onClose}
     >
       <ModalDescription>
-        Review server and traffic protection for saved revision{" "}
-        {options.profile.revision}. These choices apply to this connection.
+        For this connection. The saved profile stays as it is.
       </ModalDescription>
       {options.profile.summary.legacyCrypto && (
         <FormWarning>
@@ -158,7 +158,7 @@ export function OpenVpnConnect({
             >
               {options.remotes.map((remote, index) => (
                 <NativeSelectOption key={index} value={index}>
-                  {remote.endpoint} · {remote.transport}
+                  {remote.endpoint} · {transportLabel(remote.transport)}
                 </NativeSelectOption>
               ))}
             </NativeSelect>
@@ -167,12 +167,10 @@ export function OpenVpnConnect({
         {needsDns && (
           <>
             <HelpText className="rounded-lg border border-warning-border bg-warning-soft px-3.5 py-2.5 text-warning-foreground">
-              This server name needs a system DNS lookup before protection
-              starts. Your current DNS may send the lookup outside the VPN;
-              traffic protection is off during this step. No credentials or
-              profile keys are sent to the DNS resolver. The selected address
-              stays fixed for this session, retries and authentication replies.
-              Cancel and start a new connection to look up a changed address.
+              The server name is looked up through your system DNS, outside the
+              VPN, and traffic protection is off during this step. The address
+              found stays fixed for this session, retries and authentication
+              replies.
             </HelpText>
             <CheckboxCard
               checked={allowDns}
@@ -221,7 +219,10 @@ export function OpenVpnConnect({
         <RoutingMapReview routing={routing} active={mode === "map"} />
         {mode === "map" ? null : mode === "split" ? (
           <>
-            <FormField label="Protected destinations">
+            <FormField
+              label="Protected destinations"
+              description="CIDRs within the networks the server routes, separated by commas or lines. Everything else uses your ordinary connection."
+            >
               {(id) => (
                 <Textarea
                   id={id}
@@ -237,25 +238,16 @@ export function OpenVpnConnect({
                 />
               )}
             </FormField>
-            <HelpText>
-              Enter IPv4 or IPv6 CIDRs, separated by commas or lines. Other
-              destinations use your ordinary connection. Each must be inside the
-              networks the server routes.
-            </HelpText>
           </>
         ) : mode === "ipv4" ? (
           <HelpText>
             For servers that assign only an IPv4 address. IPv6 is blocked while
-            connected, so nothing bypasses the VPN; apps fall back to IPv4.
-            Server routes are checked against your selection before the
-            connection is reported as active.
+            connected.
           </HelpText>
         ) : (
           <HelpText>
-            Full tunnel requires server support for both IPv4 and IPv6. If the
-            server assigns only an IPv4 address, choose All IPv4 traffic. Server
-            routes are checked against your selection before the connection is
-            reported as active.
+            Needs a server that assigns both IPv4 and IPv6 addresses. If yours
+            assigns only IPv4, choose All IPv4 traffic.
           </HelpText>
         )}
         <CheckboxCard
@@ -269,10 +261,8 @@ export function OpenVpnConnect({
           description={LAN_ACCESS_DESCRIPTION}
         />
         <HelpText>
-          The controller activates protection before starting the tunnel.
-          Selected traffic stays blocked after a failure. Use Cancel or Restore
-          networking to release it after cleanup. Off-tunnel DNS stays blocked
-          while protection is active.
+          Protected traffic stays blocked if the tunnel fails, until you cancel
+          or restore networking.
         </HelpText>
         {options.requiresPassword ? (
           <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
@@ -307,9 +297,9 @@ export function OpenVpnConnect({
               </FormField>
             </div>
             <HelpText className="text-xs">
-              Credentials are kept only for this session
-              {options.staticChallenge ? "." : " and its retries."} They are not
-              saved to the profile.
+              Used for this session
+              {options.staticChallenge ? "" : " and its retries"}, not saved to
+              the profile.
             </HelpText>
           </FieldSet>
         ) : (
@@ -342,10 +332,8 @@ export function OpenVpnConnect({
               )}
             </FormField>
             <HelpText className="text-xs" id="challenge-retry">
-              The response is used once. Automatic retry is disabled for this
-              session. After a failure, restore networking and connect again
-              with a fresh response. If the server requests another response,
-              use Answer challenge on the connection screen.
+              Used once. Automatic retry is disabled for this session; after a
+              failure, connect again with a fresh response.
             </HelpText>
           </FieldSet>
         )}

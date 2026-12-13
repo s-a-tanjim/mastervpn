@@ -64,13 +64,15 @@ fn render(app: &tauri::AppHandle, menu: &Menu<tauri::Wry>, layout: &Layout) -> t
         false,
         None::<&str>,
     )?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        "mastervpn-protection",
-        layout.protection,
-        false,
-        None::<&str>,
-    )?)?;
+    if let Some(protection) = layout.protection {
+        menu.append(&MenuItem::with_id(
+            app,
+            "mastervpn-protection",
+            protection,
+            false,
+            None::<&str>,
+        )?)?;
+    }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
     for entry in &layout.entries {
         menu.append(&MenuItem::with_id(

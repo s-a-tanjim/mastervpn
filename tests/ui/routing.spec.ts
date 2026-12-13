@@ -105,6 +105,13 @@ async function routingFixture(page: Page, others: string[] = []) {
                 address: "192.168.7.20",
                 gateway: "192.168.7.1",
               };
+            case "direct_statistics":
+              return {
+                interface: "eth0",
+                downloadBytesPerSecond: "2048",
+                uploadBytesPerSecond: "512",
+                latency: { roundTripMicros: 3200 },
+              };
             case "list_profiles":
               return structuredClone(records);
             case "wireguard_connection_options":
@@ -151,6 +158,19 @@ async function routingFixture(page: Page, others: string[] = []) {
                   }),
                 },
                 sequence: "1",
+                statistics: {
+                  sequence: "1",
+                  elapsedMillis: "1000",
+                  connectedMillis: "1000",
+                  receivedBytes: "4096",
+                  sentBytes: "1024",
+                  downloadBytesPerSecond: "1048576",
+                  uploadBytesPerSecond: "30720",
+                  totalsComplete: true,
+                  current: true,
+                  handshake: null,
+                  latency: { roundTripMicros: 42000 },
+                },
               };
               return status();
             }
@@ -183,13 +203,13 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   await page.goto("/");
   await page.getByRole("button", { name: "Routing", exact: true }).click();
   const map = page.getByRole("region", { name: "Routing map" });
-  await expect(
-    map.getByText("No saved map. Each VPN uses its profile's own routing."),
-  ).toBeVisible();
+  await expect(map.locator(".routing-state")).toHaveText("No saved map");
   await expect(map.locator(".routing-wire")).toHaveCount(1);
-  await expect(map.locator('.routing-exit[data-exit="direct"]')).toContainText(
-    "192.168.7.20 (eth0)",
+  const address = map.locator(
+    '.routing-exit[data-exit="direct"] .routing-tagged',
   );
+  await expect(address).toContainText("192.168.7.20");
+  await expect(address.locator(".routing-tag")).toHaveText("eth0");
   const save = map.getByRole("button", { name: "Save routing" });
   await expect(save).toBeDisabled();
 
@@ -218,9 +238,7 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   ).toBeVisible();
 
   await save.click();
-  await expect(
-    map.getByText("Saved. Offered each time you connect."),
-  ).toBeVisible();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
   expect(
     await page.evaluate(() => localStorage.getItem("mastervpn-routing-map")),
   ).toContain("192.168.7.9/16");
@@ -242,8 +260,33 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   expect(call.domains).toBeNull();
 
   await page.getByRole("button", { name: "Routing", exact: true }).click();
-  await expect(map.getByText("Saved. In use now.")).toBeVisible();
+  await expect(
+    map.locator(".routing-state").getByText("In use", { exact: true }),
+  ).toBeVisible();
   await expect(map.getByText("connected without this map")).toBeHidden();
+
+  // Each exit's speed and latency: the session's for Tunnel, the
+  // interface's own for Direct.
+  const tunnel = map.locator('.routing-exit[data-exit="tunnel"]');
+  await expect(tunnel).toContainText("Speed1.0 MiB/s30.0 KiB/s");
+  await expect(tunnel).toContainText("Latency42 ms");
+  await expect(direct).toContainText("Speed2.0 KiB/s512 B/s");
+  await expect(direct).toContainText("Latency3.2 ms");
+});
+
+test("an exit shows no speed or latency until they are measured", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const direct = map.locator('.routing-exit[data-exit="direct"]');
+  await expect(direct).toContainText("Latency3.2 ms");
+  // Disconnected: the tunnel has nothing to show.
+  const tunnel = map.locator('.routing-exit[data-exit="tunnel"]');
+  await expect(tunnel).not.toContainText("Speed");
+  await expect(tunnel).not.toContainText("Latency");
 });
 
 test("a dot dropped away from an exit unplugs, and the keyboard choice rewires it", async ({
@@ -328,9 +371,7 @@ test("names in a destination become domain rules and are offered on connect", as
     ),
   ).toBeVisible();
   await map.getByRole("button", { name: "Save routing" }).click();
-  await expect(
-    map.getByText("Saved. Offered each time you connect."),
-  ).toBeVisible();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
 
   await page.getByRole("button", { name: "Overview", exact: true }).click();
   await page.getByRole("button", { name: "Connect", exact: true }).click();
@@ -347,12 +388,14 @@ test("names in a destination become domain rules and are offered on connect", as
     fixed: ["192.0.2.0/24"],
   });
   expect(call.destinations).not.toContain("192.0.2.0/24");
-  await expect(
-    page.getByText("Domain rules: 0 addresses via tunnel, 2 direct"),
-  ).toBeVisible();
-  await expect(
-    page.getByText("All except selected destinations, 25 protected routes"),
-  ).toBeVisible();
+  const session = page.getByLabel("Session routing");
+  await expect(session).toContainText("Domain rules");
+  await expect(session.locator('[data-slot="badge"]')).toHaveText([
+    "All except selected destinations",
+    "25 routes",
+    "0 via tunnel",
+    "2 direct",
+  ]);
 });
 
 test("one map serves several profiles: a profile's own wires, else Tunnel's", async ({
@@ -370,9 +413,14 @@ test("one map serves several profiles: a profile's own wires, else Tunnel's", as
   );
   await expect(office).toContainText("Follows Tunnel");
   await expect(japan).toContainText("Follows Tunnel");
-  await expect(map.locator('.routing-exit[data-exit="tunnel"]')).toContainText(
-    "Used by Office, Japan",
-  );
+  await expect(
+    map.locator('.routing-exit[data-exit="tunnel"] .routing-exit-line'),
+  ).toContainText("Used by");
+  await expect(
+    map.locator(
+      '.routing-exit[data-exit="tunnel"] .routing-exit-line .routing-tag',
+    ),
+  ).toHaveText(["Office", "Japan"]);
 
   // Wire a destination to Office by dragging its dot onto Office's exit.
   await map.getByRole("button", { name: "Add destination" }).click();
@@ -398,9 +446,7 @@ test("one map serves several profiles: a profile's own wires, else Tunnel's", as
   const home = map.getByRole("listitem").filter({ hasText: "Home" });
   await expect(home.locator(".routing-via")).toHaveText("Direct");
   await map.getByRole("button", { name: "Save routing" }).click();
-  await expect(
-    map.getByText("Saved. Offered each time you connect."),
-  ).toBeVisible();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
 
   const outcome = page.getByRole("region", { name: "When you connect" });
   await expect(outcome).toContainText(
@@ -432,6 +478,39 @@ test("one map serves several profiles: a profile's own wires, else Tunnel's", as
   expect(call.destinations).toContain("::/0");
   expect(call.destinations).not.toContain("192.168.0.0/16");
   expect(call.destinations).not.toContain("10.20.0.0/16");
+});
+
+test("long entries and profile names stay inside the destinations column", async ({
+  page,
+}) => {
+  await routingFixture(page, [
+    "Server 203.0.113.126 tcp 443",
+    "Relay relay.example.net udp 1194",
+  ]);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await addEntries(map, "192.0.2.90/32");
+  // A URL is read as its hostname, and the hint quotes the whole URL.
+  await addEntries(
+    map,
+    "https://downloads.example.com/releases/stable/latest/notes.html",
+  );
+  await expect(map.locator(".routing-issue").first()).toContainText(
+    "downloads.example.com",
+  );
+
+  const exits = (await map.locator(".routing-column-exits").boundingBox())!;
+  const field = (await map.getByLabel(ENTRIES).boundingBox())!;
+  for (const card of await map.locator(".routing-rule").all()) {
+    const box = (await card.boundingBox())!;
+    expect(box.x + box.width).toBeLessThan(exits.x);
+  }
+  const editor = (await map.locator(".routing-editor").boundingBox())!;
+  const select = (await map.getByLabel("Send through").boundingBox())!;
+  expect(select.x + select.width).toBeLessThanOrEqual(editor.x + editor.width);
+  expect(field.x + field.width).toBeLessThanOrEqual(editor.x + editor.width);
 });
 
 test("an open destination collapses on an outside click or Escape", async ({
@@ -518,9 +597,7 @@ test("a built-in group attached to a destination is offered on connect", async (
     ),
   ).toBeVisible();
   await map.getByRole("button", { name: "Save routing" }).click();
-  await expect(
-    map.getByText("Saved. Offered each time you connect."),
-  ).toBeVisible();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
 
   await page.getByRole("button", { name: "Overview", exact: true }).click();
   await page.getByRole("button", { name: "Connect", exact: true }).click();

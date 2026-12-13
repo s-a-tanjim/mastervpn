@@ -27,7 +27,7 @@ flowchart LR
     tauri --> keychain
   end
 
-  sock["control.sock<br/><small>/run/mastervpn<br/>length + JSON · v18</small>"]
+  sock["control.sock<br/><small>/run/mastervpn<br/>length + JSON · v19</small>"]
   tauri --> sock
 
   subgraph root["Controller · root"]

@@ -45,6 +45,22 @@ async function desktopFixture(
       Object.defineProperty(window, "__SUPPORT_CALLS__", {
         value: supportCalls,
       });
+      // The controller's log: three records at first, an error later.
+      const logCalls: Array<string | null> = [];
+      Object.defineProperty(window, "__LOG_CALLS__", { value: logCalls });
+      const logRecord = (sequence: number, level: string, message: string) => ({
+        sequence: String(sequence),
+        unixMillis: String(1_700_000_000_000 + sequence * 1000),
+        level,
+        source: "session",
+        message,
+      });
+      const logRecords = [
+        logRecord(1, "info", "Session 0a1b2c3d: Disconnected → Preparing."),
+        logRecord(2, "debug", "polkit authorized connect for UID 1000."),
+        logRecord(3, "warn", "The Linux networking operation failed."),
+        logRecord(4, "error", "Session 0a1b2c3d: Connecting → Failed."),
+      ];
       const importCalls: Array<{
         command: string;
         args: Record<string, unknown>;
@@ -148,6 +164,23 @@ async function desktopFixture(
                 settings.set(updated.id, pending.settings);
                 edit = null;
                 return updated;
+              }
+              case "controller_logs": {
+                const after = (args.after as string | null) ?? null;
+                logCalls.push(after);
+                const available = logRecords.slice(
+                  0,
+                  logCalls.length > 2 ? 4 : 3,
+                );
+                const records = available.filter(
+                  (record) => Number(record.sequence) > Number(after ?? 0),
+                );
+                return {
+                  records,
+                  next: records.at(-1)?.sequence ?? after ?? "0",
+                  missed: false,
+                  more: false,
+                };
               }
               case "diagnostics_report":
                 supportCalls.push({ command, args });
@@ -668,8 +701,13 @@ test("separate files are selected explicitly and reviewed before saving", async 
     .getByLabel("Server endpoint")
     .fill("192.0.2.12:1194");
   await editor.getByRole("button", { name: "Review changes" }).click();
-  await expect(editor).toContainText("[2001:db8::4]:443 (tcp6-client)");
-  await expect(editor).toContainText("192.0.2.12:1194 (udp)");
+  const servers = editor.getByRole("listitem");
+  await expect(servers.filter({ hasText: "[2001:db8::4]:443" })).toContainText(
+    "TCP · IPv6",
+  );
+  await expect(servers.filter({ hasText: "192.0.2.12:1194" })).toContainText(
+    "UDP",
+  );
   await editor.getByRole("button", { name: "Back to settings" }).click();
   await expect(
     editor.getByRole("group", { name: "Server 1" }).getByLabel("Transport"),
@@ -769,6 +807,47 @@ test("invalid import reports the backend error without creating a profile", asyn
   ).toBeVisible();
 });
 
+test("the controller log streams new records at the chosen level", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
+  const log = page.getByRole("region", { name: "Controller log" });
+  const rows = log.getByRole("listitem");
+  // Info and above by default; the error arrives on a later read.
+  await expect(rows).toHaveCount(3);
+  await expect(rows.last()).toContainText(
+    "ErrorsessionSession 0a1b2c3d: Connecting → Failed.",
+  );
+  await expect(rows.first()).toContainText("Info");
+  await expect(log).not.toContainText("polkit authorized");
+  const calls = () =>
+    page.evaluate(() => Reflect.get(window, "__LOG_CALLS__") as string[]);
+  // Reads continue from the last record seen. (Development mode starts the
+  // reader twice; the first one's records are discarded, as the count shows.)
+  const cursors = (await calls()).filter((after) => after !== null);
+  expect(cursors[0]).toBe("3");
+  await expect.poll(async () => (await calls()).at(-1)).toBe("4");
+
+  const level = log.getByLabel("Lowest level shown");
+  await level.selectOption("debug");
+  await expect(rows).toHaveCount(4);
+  await level.selectOption("error");
+  await expect(rows).toHaveCount(1);
+
+  await log.getByRole("button", { name: "Pause" }).click();
+  const paused = (await calls()).length;
+  await page.waitForTimeout(1500);
+  expect(await calls()).toHaveLength(paused);
+  await log.getByRole("button", { name: "Resume" }).click();
+  await expect.poll(async () => (await calls()).length).toBeGreaterThan(paused);
+  // The level is remembered.
+  await page.reload();
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
+  await expect(log.getByLabel("Lowest level shown")).toHaveValue("error");
+});
+
 test("diagnostics displays native prerequisite failures without implying protection", async ({
   page,
 }) => {
@@ -784,7 +863,6 @@ test("diagnostics displays native prerequisite failures without implying protect
     }),
   ).toBeVisible();
   await expect(page.getByText("Missing", { exact: true })).toHaveCount(2);
-  await expect(
-    page.getByText("Traffic protection is unverified"),
-  ).toBeVisible();
+  // The protection row reports no state it was not given.
+  await expect(page.getByText("No controller report")).toBeVisible();
 });

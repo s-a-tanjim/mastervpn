@@ -19,10 +19,10 @@ const phases: Record<ConnectionPhase, string> = {
 };
 
 const protection: Record<ProtectionState, string> = {
-  off: "Traffic protection is off",
-  enforcing: "Traffic protection is active",
-  blocking: "Traffic protection is blocking",
-  degraded: "Traffic protection needs attention",
+  off: "Protection off",
+  enforcing: "Protection on",
+  blocking: "Blocking traffic",
+  degraded: "Protection needs attention",
 };
 
 const sessionControls: Record<ConnectionPhase, string> = {
@@ -76,7 +76,7 @@ const failures: Record<FailureCode, string> = {
 export function connectionLabel(
   snapshot?: Pick<ConnectionSnapshot, "phase"> | null,
 ): string {
-  return snapshot ? phases[snapshot.phase] : "Status unavailable";
+  return snapshot ? phases[snapshot.phase] : "Controller unavailable";
 }
 
 export function authenticationSession(
@@ -96,9 +96,20 @@ export function authenticationSession(
 export function protectionLabel(
   snapshot?: Pick<ConnectionSnapshot, "protection"> | null,
 ): string {
-  return snapshot
-    ? protection[snapshot.protection]
-    : "Traffic protection is unverified";
+  return snapshot ? protection[snapshot.protection] : "Protection unverified";
+}
+
+/** The state alone, for a row already titled "Traffic protection". */
+export function protectionState(
+  snapshot?: Pick<ConnectionSnapshot, "protection"> | null,
+): string {
+  if (!snapshot) return "No controller report";
+  return {
+    off: "Off",
+    enforcing: "On",
+    blocking: "Blocking traffic",
+    degraded: "Needs attention",
+  }[snapshot.protection];
 }
 
 export function failureLabel(code: FailureCode): string {

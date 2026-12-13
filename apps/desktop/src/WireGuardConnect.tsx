@@ -74,12 +74,13 @@ export function WireGuardConnect({
       onClose={onClose}
     >
       <ModalDescription>
-        Review routing and traffic protection for saved revision{" "}
-        {options.profile.revision}. These choices apply to this connection and
-        its retries. They do not change your saved profile or its peers'
-        AllowedIPs.
+        For this connection and its retries. The saved profile stays as it is.
       </ModalDescription>
-      <Chips values={options.profile.summary.endpoints} />
+      <dl className="grid gap-2.5 text-sm">
+        <Fact label="Server" values={options.profile.summary.endpoints} />
+        <Fact label="Peers allow" values={options.profile.summary.routes} />
+        <Fact label="DNS" values={options.profile.summary.dnsServers} />
+      </dl>
       <form
         className="grid gap-4"
         onSubmit={(event) => {
@@ -153,16 +154,11 @@ export function WireGuardConnect({
           )}
         </FormField>
         <RoutingMapReview routing={routing} active={mode === "map"} />
-        <HelpText>
-          Profile destinations:{" "}
-          <span className="network-value text-foreground">
-            {options.profile.summary.routes.join(", ") || "None"}
-          </span>
-          . Selected destinations must stay within these peer-authorized
-          networks.
-        </HelpText>
         {mode === "selected" && (
-          <FormField label="Protected destinations">
+          <FormField
+            label="Protected destinations"
+            description="CIDRs within what the peers allow, separated by commas or lines. Everything else uses your ordinary connection."
+          >
             {(id) => (
               <Textarea
                 id={id}
@@ -180,14 +176,7 @@ export function WireGuardConnect({
           </FormField>
         )}
         <HelpText>
-          Enter IPv4 or IPv6 CIDRs, separated by commas or lines. Destinations
-          outside the selected routes use your ordinary connection, including
-          local networks. Protected destinations stay blocked if the tunnel
-          fails.
-        </HelpText>
-        <HelpText>
-          Profile DNS:{" "}
-          {options.profile.summary.dnsServers.join(", ") || "None configured"}.
+          Protected destinations stay blocked if the tunnel fails.
         </HelpText>
         <CheckboxCard
           checked={allowLan}
@@ -202,11 +191,9 @@ export function WireGuardConnect({
         {options.requiresBootstrapDns && (
           <>
             <HelpText className="rounded-lg border border-warning-border bg-warning-soft px-3.5 py-2.5 text-warning-foreground">
-              This profile uses server names. Your current system DNS may send
-              these lookups outside the VPN. Traffic protection is off during
-              this step. No profile keys are sent to the DNS resolver. Resolved
-              addresses stay fixed for this session and its retries. Cancel and
-              start a new connection to look up changed server addresses.
+              The server name is looked up through your system DNS, outside the
+              VPN, and traffic protection is off during this step. The address
+              found stays fixed for this session and its retries.
             </HelpText>
             <CheckboxCard
               checked={allowed}
@@ -241,5 +228,17 @@ export function WireGuardConnect({
         </ModalFooter>
       </form>
     </Modal>
+  );
+}
+
+/** A fact the profile fixes, its values as chips. */
+function Fact({ label, values }: { label: string; values: string[] }) {
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+      <dt className="w-24 shrink-0 text-muted-foreground">{label}</dt>
+      <dd className="min-w-0">
+        {values.length > 0 ? <Chips values={values} /> : "None"}
+      </dd>
+    </div>
   );
 }

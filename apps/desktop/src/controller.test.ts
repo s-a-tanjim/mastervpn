@@ -292,7 +292,7 @@ describe("controller snapshot ownership", () => {
     stop();
   });
 
-  it("does not overlap polls or retain a result across unmount, and stops its timer", async () => {
+  it("does not overlap polls or retain a result across unmount, reads again for a new subscriber, and stops its timer", async () => {
     vi.useFakeTimers();
     const old = deferred<RuntimeStatus>();
     const transport = {
@@ -311,10 +311,12 @@ describe("controller snapshot ownership", () => {
     expect(transport.status).toHaveBeenCalledTimes(1);
     stopFirst();
     const stopSecond = controller.subscribe(() => {});
+    // The second subscriber does not start a read beside the one in flight.
+    expect(transport.status).toHaveBeenCalledTimes(1);
     old.resolve(runtime("connected"));
+    // The old answer is dropped and a fresh read follows at once.
     await vi.advanceTimersByTimeAsync(0);
-    expect(controller.getSnapshot().status).toBeNull();
-    await vi.advanceTimersByTimeAsync(IDLE_POLL_MILLIS);
+    expect(transport.status).toHaveBeenCalledTimes(2);
     expect(controller.getSnapshot().status?.connection?.phase).toBe(
       "disconnected",
     );

@@ -161,7 +161,7 @@ describe("first-run guidance", () => {
     expect(html.split("Controller startup")).toHaveLength(2);
     expect(html).toContain("View setup checks");
     expect(html).not.toContain(">Disconnected<");
-    expect(html).not.toContain("Traffic protection is off");
+    expect(html).not.toContain("Protection off");
     value.checks[1].state = "detected";
     const cleared = guide(value);
     expect(cleared).not.toContain("Controller startup");
@@ -193,13 +193,13 @@ describe("first-run guidance", () => {
       const html = overview(value, state);
       expect(html).not.toContain("Getting started");
       expect(html).toContain("Restore networking");
-      expect(html).toContain("Traffic protection is blocking");
+      expect(html).toContain("Blocking traffic");
     }
     value.connection!.session = null;
     const html = overview(value, "failed");
     expect(html).not.toContain("Getting started");
     expect(html).toContain("Review connection status");
-    expect(html).toContain("Traffic protection is blocking");
+    expect(html).toContain("Blocking traffic");
     expect(html).not.toContain("Add a connection");
   });
 });

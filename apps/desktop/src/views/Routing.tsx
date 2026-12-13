@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -11,6 +12,9 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronRight,
   CircleAlert,
   Globe,
   Laptop,
@@ -22,10 +26,14 @@ import {
 } from "lucide-react";
 import type {
   DirectNetwork,
+  DirectStatistics,
+  LatencyStatistics,
   ProfileRecord,
   SessionDns,
+  TrafficStatistics,
 } from "../bindings/models";
 import { backend } from "../bridge";
+import { formatLatency, formatRate } from "../traffic";
 import {
   MAX_DNS_SERVERS,
   readServers,
@@ -60,6 +68,8 @@ import {
   type MapRule,
   type RoutingMap,
 } from "../routing-plan";
+import { readEndpoint } from "../profile";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -92,12 +102,20 @@ import {
   FormWarning,
   HelpText,
 } from "@/components/app/form-field";
-import { cn } from "@/lib/utils";
 import { Issues } from "./RoutingIssues";
 import { RuleEntries } from "./RoutingEntries";
 import { GroupsSheet, Overlaps, groupProblem } from "./RoutingGroups";
 
 const SHOWN_DESTINATIONS = 14;
+/** How often the Direct card reads its interface while the page shows. */
+const DIRECT_POLL_MILLIS = 1000;
+
+/** What the routing page reads from the active session. */
+type LiveSession = {
+  dns?: SessionDns;
+  reconnecting: boolean;
+  statistics?: TrafficStatistics | null;
+};
 /** Beyond this many VPN exits, only the wired ones and the selected one show. */
 const SHOWN_PROFILES = 6;
 
@@ -136,7 +154,7 @@ export function Routing({
   dns: DnsSettings;
   onDns: (dns: DnsSettings) => void;
   /** The session of the profile `connectedId` names. */
-  session?: { dns?: SessionDns; reconnecting: boolean };
+  session?: LiveSession;
   /** Opens a profile's settings, for problems only the profile can fix. */
   onEditProfile?: (id: string) => void;
 }) {
@@ -196,24 +214,44 @@ export function Routing({
       <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
         <h2 className="truncate text-base font-semibold">Routing map</h2>
         <p
-          className={cn(
-            "routing-state text-xs text-muted-foreground max-md:basis-full md:ml-auto",
-            dirty && "font-medium text-foreground",
-          )}
+          className="routing-state flex flex-wrap items-center gap-1.5 max-md:basis-full md:ml-auto"
           data-dirty={dirty || undefined}
         >
-          {(dirty || saved) && problems > 0
-            ? `${problems} ${problems === 1 ? "problem" : "problems"} to fix before saving`
-            : dirty
-              ? "Unsaved changes"
-              : inUse
-                ? "Saved. In use now."
-                : unused
-                  ? "Saved. Not in use yet."
-                  : saved
-                    ? "Saved. Offered each time you connect."
-                    : "No saved map. Each VPN uses its profile's own routing."}
+          {(dirty || saved) && problems > 0 ? (
+            <Badge
+              variant="outline"
+              className="border-destructive/40 text-destructive"
+            >
+              <CircleAlert />
+              {`${problems} ${problems === 1 ? "problem" : "problems"}`}
+            </Badge>
+          ) : dirty ? (
+            <Badge
+              variant="outline"
+              className="border-warning-border bg-warning-soft text-warning-foreground"
+            >
+              Unsaved changes
+            </Badge>
+          ) : saved ? (
+            <>
+              <Badge variant="secondary">
+                <Check />
+                Saved
+              </Badge>
+              {inUse && (
+                <Badge className="bg-success-soft text-success-foreground">
+                  In use
+                </Badge>
+              )}
+              {unused && <Badge variant="outline">Not in use yet</Badge>}
+            </>
+          ) : (
+            <Badge variant="outline" className="text-muted-foreground">
+              No saved map
+            </Badge>
+          )}
         </p>
+        {/* Short labels beside the title; each keeps its full accessible name. */}
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
@@ -231,6 +269,7 @@ export function Routing({
               variant="ghost"
               size="sm"
               className="text-muted-foreground"
+              aria-label="Remove saved map"
               onClick={() => {
                 onSave(null);
                 setMessage(
@@ -238,26 +277,28 @@ export function Routing({
                 );
               }}
             >
-              Remove saved map
+              Remove
             </Button>
           )}
           <Button
             variant="outline"
             size="sm"
             disabled={!dirty}
+            aria-label="Discard changes"
             onClick={() => change(base)}
           >
-            Discard changes
+            Discard
           </Button>
           <Button
             size="sm"
             disabled={!dirty || !check.valid}
+            aria-label="Save routing"
             onClick={() => {
               onSave(map);
               setMessage("Routing map saved.");
             }}
           >
-            Save routing
+            Save
           </Button>
         </div>
       </div>
@@ -420,12 +461,12 @@ function Outcome({
         )}
         {result && <Breakdown compiled={result} lookups={lookups} />}
         {result && <Overlaps map={map} compiled={result} />}
-        <HelpText className="text-xs">
-          Tunnel destinations stay blocked if the tunnel fails.
-          {selected.summary.protocol === "OpenVPN" &&
-            !result?.full &&
-            " The server must route the tunnel destinations, which is checked when you connect."}
-        </HelpText>
+        {selected.summary.protocol === "OpenVPN" && !result?.full && (
+          <HelpText className="text-xs">
+            The server must route the tunnel destinations, which is checked when
+            you connect.
+          </HelpText>
+        )}
         <DomainLimits
           wireguard={selected.summary.protocol === "WireGuard"}
           blockAppDns={blockAppDns}
@@ -452,10 +493,17 @@ function Breakdown({
   return (
     <div className="grid gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
       <div className="grid content-start gap-2 bg-card p-4">
-        <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-          <ShieldCheck className="size-3.5 text-primary" />
-          Through the tunnel
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
+          <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <ShieldCheck className="size-3.5 text-primary" />
+            Through the tunnel
+          </h3>
+          {(compiled.destinations.length > 0 || tunnelNames.length > 0) && (
+            <Badge variant="outline" className="font-normal">
+              Blocked if the tunnel fails
+            </Badge>
+          )}
+        </div>
         {compiled.destinations.length === 0 ? null : compiled.full ? (
           <p className="text-sm">All IPv4 and IPv6 traffic.</p>
         ) : except ? (
@@ -532,14 +580,15 @@ function DomainLimits({
   blockAppDns: boolean;
 }) {
   return (
-    <section
-      className="grid gap-1.5 rounded-lg border bg-muted/50 px-3.5 py-3 text-xs text-muted-foreground"
-      aria-labelledby="domain-limits"
-    >
-      <h3 id="domain-limits" className="font-medium text-foreground">
+    <details className="routing-limits group text-xs text-muted-foreground">
+      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-full border px-2.5 py-1 font-medium text-foreground outline-none select-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
         Limits of domain rules
-      </h3>
-      <ul className="grid list-disc gap-1 pl-4">
+        <ChevronDown
+          aria-hidden="true"
+          className="size-3.5 text-muted-foreground transition-transform group-open:rotate-180"
+        />
+      </summary>
+      <ul className="mt-2 grid list-disc gap-1 rounded-lg border bg-muted/50 py-3 pr-3.5 pl-8">
         <li>Only hostnames are matched. URL paths are ignored.</li>
         {blockAppDns ? (
           <li>
@@ -573,7 +622,7 @@ function DomainLimits({
           </li>
         )}
       </ul>
-    </section>
+    </details>
   );
 }
 
@@ -644,7 +693,7 @@ function RoutingGraph({
   selected: ProfileRecord;
   /** The profile with a session right now, if any. */
   connected?: ProfileRecord;
-  session?: { dns?: SessionDns; reconnecting: boolean };
+  session?: LiveSession;
   dns: DnsSettings;
   onDns: (dns: DnsSettings) => void;
   map: RoutingMap;
@@ -1193,7 +1242,12 @@ function RoutingGraph({
                   <>
                     {followers.length > 0 && (
                       <p className="routing-exit-line">
-                        {`Used by ${followers.map((profile) => profile.name).join(", ")}`}
+                        Used by
+                        {followers.map((profile) => (
+                          <span key={profile.id} className="routing-tag">
+                            {profile.name}
+                          </span>
+                        ))}
                       </p>
                     )}
                     {tunnelProfile && (
@@ -1202,6 +1256,14 @@ function RoutingGraph({
                       </dl>
                     )}
                   </>
+                )}
+                {connected && session?.statistics?.current && (
+                  <LiveFacts
+                    download={session.statistics.downloadBytesPerSecond}
+                    upload={session.statistics.uploadBytesPerSecond}
+                    latency={session.statistics.latency}
+                    latencyTitle="Round trip to the tunnel's DNS server"
+                  />
                 )}
                 <Issues issues={issuesFor(TUNNEL)} onFix={fix} />
               </div>
@@ -1225,13 +1287,24 @@ function RoutingGraph({
                       </span>
                     </div>
                     <p className="routing-exit-line">
-                      {use?.kind !== "map"
-                        ? "Not on the map. Uses its own routing."
-                        : !use.compiled.valid
-                          ? "The map does not fit. Uses its own routing."
-                          : use.via === "profile"
-                            ? "Only what is wired here"
-                            : "Follows Tunnel"}
+                      {use?.kind !== "map" ? (
+                        <span className="routing-tag">Own routing</span>
+                      ) : !use.compiled.valid ? (
+                        <>
+                          <span className="routing-tag" data-tone="danger">
+                            Does not fit
+                          </span>
+                          <span className="routing-tag">Own routing</span>
+                        </>
+                      ) : use.via === "profile" ? (
+                        <span className="routing-tag" data-tone="brand">
+                          Only what is wired here
+                        </span>
+                      ) : (
+                        <span className="routing-tag" data-tone="brand">
+                          Follows Tunnel
+                        </span>
+                      )}
                     </p>
                     {use?.kind === "map" && use.via === "profile" && (
                       <ProfileFacts profile={profile} dns={dnsFact(profile)} />
@@ -1259,7 +1332,7 @@ function RoutingGraph({
                   <Globe size={16} />
                   <span className="routing-node-text">
                     <strong>Direct</strong>
-                    <small>Your ordinary connection, outside the VPN</small>
+                    <small>Outside the VPN</small>
                   </span>
                 </div>
                 <DirectFacts
@@ -1272,11 +1345,26 @@ function RoutingGraph({
           </div>
         </div>
       </div>
-      <p className="routing-legend text-xs">
-        Drag a destination's dot to an exit to wire it. When destinations
-        overlap, the most specific network wins. Networks win over names, and
-        the longest matching name wins among names.
-      </p>
+      {/* Not a list: the board's destinations are the only list items here. */}
+      <div className="routing-legend">
+        <p>Drag a dot to an exit to wire it.</p>
+        <p className="routing-order">
+          When destinations overlap
+          {["Narrowest network", "Longest name", "Everything else"].map(
+            (step, index) => (
+              <Fragment key={step}>
+                {index > 0 && (
+                  <>
+                    <ChevronRight size={12} aria-hidden="true" />
+                    <span className="sr-only">, then</span>
+                  </>
+                )}
+                <span className="routing-tag">{step}</span>
+              </Fragment>
+            ),
+          )}
+        </p>
+      </div>
     </div>
   );
 }
@@ -1293,7 +1381,24 @@ function ProfileFacts({
   return (
     <dl className="routing-facts">
       {profile.summary.endpoints.length > 0 && (
-        <Fact label="Server" values={profile.summary.endpoints} />
+        <div>
+          <dt>Server</dt>
+          <dd className="routing-tagged">
+            {profile.summary.endpoints.slice(0, 3).map((value, index) => {
+              const { address, transport } = readEndpoint(value);
+              return (
+                <span key={`${value}:${index}`}>
+                  <span className="network-value">{address}</span>
+                  {transport && (
+                    <span className="routing-tag">{transport}</span>
+                  )}
+                </span>
+              );
+            })}
+            {profile.summary.endpoints.length > 3 &&
+              `+${profile.summary.endpoints.length - 3}`}
+          </dd>
+        </div>
       )}
       {profile.summary.protocol === "WireGuard" ? (
         <Fact label="Peers allow" values={profile.summary.routes} />
@@ -1436,6 +1541,10 @@ function DirectFacts({
 }) {
   const id = useId();
   const [network, setNetwork] = useState<DirectNetwork | null>(null);
+  const measured = useDirectStatistics();
+  // Readings of another interface than the one shown are not this card's.
+  const statistics =
+    measured && measured.interface === network?.interface ? measured : null;
   useEffect(() => {
     let current = true;
     backend
@@ -1451,12 +1560,27 @@ function DirectFacts({
   return (
     <dl className="routing-facts">
       {network?.address && (
-        <Fact
-          label="Address"
-          values={[`${network.address} (${network.interface})`]}
-        />
+        <div>
+          <dt>Address</dt>
+          <dd className="routing-tagged">
+            <span>
+              <span className="network-value">{network.address}</span>
+              <span className="routing-tag">{network.interface}</span>
+            </span>
+          </dd>
+        </div>
       )}
       {network?.gateway && <Fact label="Gateway" values={[network.gateway]} />}
+      {statistics && (
+        <LiveFacts
+          download={statistics.downloadBytesPerSecond}
+          upload={statistics.uploadBytesPerSecond}
+          latency={statistics.latency}
+          rateTitle={`Everything on ${statistics.interface}, the tunnel's own packets included`}
+          latencyTitle="Round trip to the gateway"
+          inline
+        />
+      )}
       <div className="routing-dns">
         <dt>
           <label htmlFor={id}>DNS</label>
@@ -1489,6 +1613,89 @@ function DirectFacts({
       </div>
     </dl>
   );
+}
+
+/** Reads the Direct interface every second while the window shows. */
+function useDirectStatistics(): DirectStatistics | null {
+  const [statistics, setStatistics] = useState<DirectStatistics | null>(null);
+  useEffect(() => {
+    let current = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = () => {
+      if (document.visibilityState === "hidden") {
+        timer = setTimeout(read, DIRECT_POLL_MILLIS);
+        return;
+      }
+      backend
+        .directStatistics()
+        .then((value) => {
+          if (current) setStatistics(value);
+        })
+        .catch(() => {
+          if (current) setStatistics(null);
+        })
+        .finally(() => {
+          if (current) timer = setTimeout(read, DIRECT_POLL_MILLIS);
+        });
+    };
+    read();
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, []);
+  return statistics;
+}
+
+/**
+ * An exit's speed and latency right now; each line only once measured.
+ * `inline` puts the lines in the caller's own list.
+ */
+function LiveFacts({
+  download,
+  upload,
+  latency,
+  rateTitle,
+  latencyTitle,
+  inline,
+}: {
+  download: string | null;
+  upload: string | null;
+  latency?: LatencyStatistics;
+  rateTitle?: string;
+  latencyTitle: string;
+  inline?: boolean;
+}) {
+  const facts = (
+    <>
+      {(download !== null || upload !== null) && (
+        <div title={rateTitle}>
+          <dt>Speed</dt>
+          <dd className="routing-speed">
+            <span>
+              <ArrowDown size={12} aria-label="Download" />
+              {formatRate(download)}
+            </span>
+            <span>
+              <ArrowUp size={12} aria-label="Upload" />
+              {formatRate(upload)}
+            </span>
+          </dd>
+        </div>
+      )}
+      {latency && (
+        <div title={latencyTitle}>
+          <dt>Latency</dt>
+          <dd className="network-value">
+            {formatLatency(latency.roundTripMicros)}
+          </dd>
+        </div>
+      )}
+    </>
+  );
+  if (inline) return facts;
+  if (download === null && upload === null && !latency) return null;
+  return <dl className="routing-facts routing-live">{facts}</dl>;
 }
 
 function Fact({ label, values }: { label: string; values: string[] }) {

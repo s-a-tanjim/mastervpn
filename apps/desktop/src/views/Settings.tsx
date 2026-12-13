@@ -3,14 +3,7 @@ import { useId } from "react";
 import { isDesktop } from "../bridge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardAction,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
@@ -40,13 +33,9 @@ export function Settings({
   const blockId = useId();
   return (
     <div className="grid gap-4">
+      {/* One list of rows: each names its own setting, so no section titles. */}
       <Card>
-        <CardHeader>
-          <CardTitle>
-            <h2>Appearance</h2>
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
+        <CardContent className="grid gap-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <p className="text-sm font-medium">Theme</p>
             <div
@@ -73,63 +62,52 @@ export function Settings({
               ))}
             </div>
           </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            <h2>Connection preferences</h2>
-          </CardTitle>
-          <CardDescription>
-            Split tunneling is set on the Routing page.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4">
+          <Separator />
           <div className="flex items-center justify-between gap-4">
-            <Label htmlFor={blockId}>Block app DNS</Label>
+            <div className="grid gap-1">
+              <Label htmlFor={blockId}>Block app DNS</Label>
+              <p
+                id={`${blockId}-hint`}
+                className="text-xs text-muted-foreground"
+              >
+                Keeps browsers on system DNS, so domain rules apply.
+              </p>
+            </div>
             <Switch
               id={blockId}
+              aria-describedby={`${blockId}-hint`}
               checked={blockAppDns}
               onCheckedChange={onBlockAppDns}
             />
           </div>
           <Separator />
-          <SwitchRow title="Auto-connect" />
+          <PlannedRow title="Auto-connect" />
           <Separator />
-          <SwitchRow title="Kill switch when disconnected" />
+          <PlannedRow title="Kill switch" />
         </CardContent>
       </Card>
 
       {isDesktop() && onQuit && (
-        <Card>
-          <CardHeader>
-            <CardTitle>
-              <h2>Quit</h2>
-            </CardTitle>
-            <CardAction>
-              <Button variant="outline" size="sm" onClick={onQuit}>
-                <LogOut />
-                Quit MasterVPN…
-              </Button>
-            </CardAction>
-          </CardHeader>
-        </Card>
+        <Button
+          variant="outline"
+          size="sm"
+          className="justify-self-start"
+          onClick={onQuit}
+        >
+          <LogOut />
+          Quit MasterVPN…
+        </Button>
       )}
     </div>
   );
 }
 
-/** Not yet supported: shown off and disabled rather than hidden. */
-function SwitchRow({ title }: { title: string }) {
-  const id = useId();
+/** Not yet supported: named with a tag, without a control that cannot be used. */
+function PlannedRow({ title }: { title: string }) {
   return (
-    <div className="flex items-center justify-between gap-4">
-      <Label htmlFor={id} className="text-muted-foreground">
-        {title}
-        <Badge variant="secondary">Soon</Badge>
-      </Label>
-      <Switch id={id} checked={false} disabled />
+    <div className="flex items-center justify-between gap-4 text-sm font-medium text-muted-foreground">
+      {title}
+      <Badge variant="secondary">Soon</Badge>
     </div>
   );
 }

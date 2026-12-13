@@ -144,6 +144,6 @@ describe("profile editing presentation", () => {
       />,
     );
     expect(html).toContain("Connected with older settings");
-    expect(html).toContain("Session routing is unverified");
+    expect(html).toContain("Routing unverified");
   });
 });

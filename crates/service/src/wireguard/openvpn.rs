@@ -506,7 +506,10 @@ fn tunnel_closed(offer: &TunOffer, tunnel: &Tunnel) -> bool {
 /// The system log's only record of why a server's settings were turned down; the
 /// messages name the rule, never an address.
 fn refused(error: impl std::fmt::Display) -> EngineError {
-    eprintln!("The server's tunnel settings were refused: {error}");
+    crate::log_error!(
+        "engine",
+        "The server's tunnel settings were refused: {error}"
+    );
     EngineError::OpenVpn
 }
 
@@ -580,7 +583,10 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             mastervpn_core::openvpn::TunPolicyError::Policy(
                 mastervpn_core::policy::PolicyError::DnsRequired,
             ) => {
-                eprintln!("The server assigned no DNS server the tunnel carries.");
+                crate::log_error!(
+                    "engine",
+                    "The server assigned no DNS server the tunnel carries."
+                );
                 EngineError::OpenVpnFailure(
                     mastervpn_core::connection::model::FailureCode::DnsMissing,
                 )

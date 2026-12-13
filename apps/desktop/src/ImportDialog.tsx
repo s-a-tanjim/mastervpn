@@ -24,6 +24,7 @@ import {
   FormWarning,
 } from "@/components/app/form-field";
 import { Detail } from "./views/ProfileDetails";
+import { Endpoints } from "@/components/app/endpoints";
 import { cn } from "@/lib/utils";
 import {
   nameFromFile,
@@ -336,8 +337,8 @@ export function ImportDialog({
             )}
           </FormField>
           <dl className="grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-2">
-            <Detail label="Endpoint" mono>
-              {preview.summary.endpoints.join(", ")}
+            <Detail label="Endpoint">
+              <Endpoints values={preview.summary.endpoints} />
             </Detail>
             <Detail label="Traffic routing">
               {routingLabel[preview.summary.routing]}

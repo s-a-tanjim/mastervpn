@@ -85,7 +85,7 @@ describe("diagnostic presentation", () => {
     expect(html).toContain("repair the controller package");
     expect(html).toContain("The controller timeline is unavailable.");
     expect(html).not.toContain(">Disconnected<");
-    expect(html).not.toContain("Traffic protection is off");
+    expect(html).not.toContain("Protection off");
   });
 
   it("shows newest transitions first, independent protection, and bounded-history disclosure", () => {
@@ -94,7 +94,7 @@ describe("diagnostic presentation", () => {
     );
     expect(html).toContain("Controller timeline");
     expect(html).toContain("Earlier transitions were omitted");
-    expect(html).toContain("Traffic protection is blocking");
+    expect(html).toContain("Blocking traffic");
     expect(html).toContain("The tunnel connection was interrupted");
     expect(html.indexOf("+9s")).toBeLessThan(html.indexOf("+5s"));
     expect(html).toContain("Copy diagnostics");

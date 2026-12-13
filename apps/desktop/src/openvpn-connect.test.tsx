@@ -77,17 +77,16 @@ describe("OpenVPN connection review", () => {
       />,
     );
     for (const text of [
-      "saved revision 2",
       "Traffic to protect",
       "All IPv4 and IPv6 traffic",
       "All IPv4 traffic",
-      "If the server assigns only an IPv4 address, choose All IPv4 traffic.",
+      "If yours assigns only IPv4, choose All IPv4 traffic.",
       "Selected destinations",
       "Session credentials",
       "Username",
       "Password",
       "not saved to the profile",
-      "Restore networking",
+      "restore networking",
     ])
       expect(html).toContain(text);
     expect(html).toContain('value="0" selected=""');
