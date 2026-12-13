@@ -1,6 +1,8 @@
 //! The ordinary connection the Routing page calls "Direct": the default
 //! route of the main routing table and the address of its interface. Read
 //! from local kernel state only; nothing is sent anywhere.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
+
 use mastervpn_core::{
     connection::model::LatencyStatistics,
     model::{DirectNetwork, DirectStatistics},
