@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Controller, Network, executor::Executor};
+use crate::{Controller, executor::Executor};
 use mastervpn_core::{connection::model::ConnectionPhase, model::AuthenticationPrompt};
 use mastervpn_ipc::{
     Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Reply, Request, Response, frame,
@@ -74,15 +74,19 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
     .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
-    controller.network = Some(Network::OpenVpn(handle));
+    controller.networks.openvpn = Some(handle);
     let controls = async {
         let profile = profile_ref();
         let config = configuration();
         let input = OpenVpnInput {
+            dns: None,
+            domains: None,
             source: config.profile().source().as_str().to_owned().into(),
             remote: 0,
             allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            allow_lan: false,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
@@ -103,7 +107,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
         .into_status()
         .unwrap();
         let session = accepted.connection.session.unwrap().id;
-        let Some(Network::OpenVpn(handle)) = &controller.network else {
+        let Some(handle) = &controller.networks.openvpn else {
             unreachable!()
         };
         session::phase(handle, ConnectionPhase::Authenticating).await;

@@ -1,11 +1,13 @@
-//! Owning native adapter shared by the guarded lab and its real-ABI proof.
+//! Owning adapter for the native OpenVPN 3 Core library (`libmastervpn_openvpn`).
+//! The extern block names no library: the final link chooses the production
+//! adapter or a test transport build. See build.rs.
+use crate::{
+    openvpn::{self, ObservedEngine, TransportEngine, TunnelEngine},
+    wireguard::EngineError,
+};
 use mastervpn_core::openvpn::{
     abi::{ABI_VERSION, AuthOffer, Snapshot, TransportOffer, TransportTarget, TunOffer},
     profile::OpenVpnProfile,
-};
-use mastervpn_service::{
-    openvpn::{self, ObservedEngine, TransportEngine, TunnelEngine},
-    wireguard::EngineError,
 };
 use std::{
     ffi::c_void,
@@ -63,7 +65,7 @@ unsafe extern "C" {
     ) -> i32;
     fn mvp_ovpn_destroy(handle: *mut c_void) -> i32;
 }
-pub(crate) struct Native {
+pub struct Native {
     handle: Option<NonNull<c_void>>,
     target: TransportTarget,
     _serialized: PhantomData<Rc<()>>,
@@ -76,7 +78,7 @@ fn checked(result: i32) -> Result<(), EngineError> {
     }
 }
 impl Native {
-    pub(crate) fn new(
+    pub fn new(
         profile: &OpenVpnProfile,
         target: &TransportTarget,
         username: &str,
@@ -146,7 +148,7 @@ impl Native {
         })?;
         Ok((session, info))
     }
-    pub(crate) fn configured(config: &openvpn::Configuration) -> Result<Self, EngineError> {
+    pub fn configured(config: &openvpn::Configuration) -> Result<Self, EngineError> {
         let (session, info) = Self::create_configured(config)?;
         let response = config.take_response()?;
         session.credentials(
@@ -174,7 +176,8 @@ impl Native {
             resolved_remote,
         )
     }
-    pub(crate) fn ptr(&self) -> Result<*mut c_void, EngineError> {
+    /// The live native handle, for test-only native calls in the ABI experiments.
+    pub fn ptr(&self) -> Result<*mut c_void, EngineError> {
         self.handle
             .map(NonNull::as_ptr)
             .ok_or(EngineError::NotRunning)
@@ -209,7 +212,10 @@ impl TransportEngine for Native {
             && unsafe { mvp_ovpn_destroy(handle.as_ptr()) } != 0
         {
             // A failed join cannot release the journal lock to another owner.
-            eprintln!("Native engine shutdown failed; terminating with protection retained.");
+            crate::log_error!(
+                "engine",
+                "Native engine shutdown failed; terminating with protection retained."
+            );
             std::process::abort();
         }
     }

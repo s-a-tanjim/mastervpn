@@ -46,7 +46,7 @@ Every pending offer is read from the engine owned by this guard. Rust matches it
 
 ## Negotiated TUN setup
 
-`approve_tunnel()` compiles the proposal against the independently selected destinations and pinned remote. Unsupported proposals, missing or unreachable DNS, extra routes, unsupported topology, and subsequent renegotiation are refused. The current route adapter uses direct raw-IP TUN routes; the accepted subnet gateway is validated but no Ethernet neighbor or gateway route is needed.
+`approve_tunnel()` compiles the proposal against the independently selected destinations and pinned remote. Unsupported proposals, missing or unreachable DNS, extra routes, unsupported topology, and subsequent renegotiation are refused. The current route adapter uses direct raw-IP TUN routes; the accepted subnet gateway or net30 peer is validated but no Ethernet neighbor or gateway route is needed.
 
 After resolver preflight, schema 8 is durable before opening `/dev/net/tun`. Creation uses `IFF_TUN_EXCL`, raw IP without packet headers, a single queue, and no persistence. The adapter verifies namespace, generated name, ownership alias, and explicit netlink TUN attributes. The kernel index is durable before address, resolver, or route mutation. Addresses suppress automatic main-table prefix routes; address readiness has a bounded wait. Existing adapters apply systemd-resolved settings and private marked routing. Only verified device/MTU, addresses, routes, DNS, and firewall state permit native descriptor approval.
 

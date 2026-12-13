@@ -1,4 +1,6 @@
 import type {
+  DnsChoice,
+  DomainRulesInput,
   RuntimeStatus,
   OpenVpnConnectInput,
   WireGuardConnectInput,
@@ -8,6 +10,15 @@ import type {
 import { errorMessage } from "./bridge";
 import { authenticationSession } from "./connection";
 import { TrafficRecorder, type TrafficHistory } from "./traffic";
+
+const copyDomains = (domains: DomainRulesInput | null) =>
+  domains && {
+    tunnel: [...domains.tunnel],
+    direct: [...domains.direct],
+    fixed: [...domains.fixed],
+  };
+const copyDns = (dns: DnsChoice | null) =>
+  dns && { ...dns, servers: [...dns.servers] };
 
 type Transport = {
   status: () => Promise<RuntimeStatus>;
@@ -30,6 +41,15 @@ type State = {
   history: TrafficHistory;
 };
 
+/** Poll cadence while a session or command may still change state. */
+export const ACTIVE_POLL_MILLIS = 1000;
+/** Poll cadence with no session and nothing pending. */
+export const IDLE_POLL_MILLIS = 5000;
+/** How long after a command the active cadence continues regardless of state. */
+const SETTLE_MILLIS = 5000;
+
+const hidden = () => typeof document !== "undefined" && document.hidden;
+
 /** Serializes UI requests and ignores status reads begun before a command. */
 export class ControllerState {
   private state: State = {
@@ -44,7 +64,12 @@ export class ControllerState {
   private revision = 0;
   private reading: Promise<void> | null = null;
   private polling = false;
+  /** A poll was asked for while one ran; its answer may be discarded. */
+  private pollAgain = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
+  /** Serialized last accepted status; equal reads do not notify listeners. */
+  private statusKey = "null";
+  private settleUntil = 0;
 
   constructor(private readonly transport: Transport) {}
 
@@ -52,30 +77,98 @@ export class ControllerState {
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
-    if (this.listeners.size === 1) void this.poll();
+    if (this.listeners.size === 1) {
+      if (typeof document !== "undefined")
+        document.addEventListener("visibilitychange", this.visibilityChanged);
+      void this.poll();
+    }
     return () => {
       this.listeners.delete(listener);
       if (!this.listeners.size) {
+        if (typeof document !== "undefined")
+          document.removeEventListener(
+            "visibilitychange",
+            this.visibilityChanged,
+          );
         clearTimeout(this.timer);
+        this.timer = undefined;
         this.revision += 1;
       }
     };
   };
 
+  private visibilityChanged = () => {
+    if (hidden()) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    } else void this.poll();
+  };
+
   private update(patch: Partial<State>) {
-    if ("status" in patch)
-      patch.history = this.traffic.record(patch.status?.connection ?? null);
     this.state = { ...this.state, ...patch };
     this.listeners.forEach((listener) => listener());
   }
 
+  /** Records traffic for every read but notifies only when something shown changed. */
+  private accept(status: RuntimeStatus | null, patch?: Partial<State>) {
+    const key = JSON.stringify(status);
+    const history = this.traffic.record(status?.connection ?? null);
+    if (
+      !patch &&
+      key === this.statusKey &&
+      !this.state.loading &&
+      // A non-empty chart scrolls with time even when the status is unchanged.
+      !history.points.length &&
+      !this.state.history.points.length
+    )
+      return;
+    this.statusKey = key;
+    this.update({ ...patch, status, loading: false, history });
+  }
+
+  /** A session, enforced or blocking protection, or a recent command may still move. */
+  private active() {
+    const connection = this.state.status?.connection;
+    return (
+      this.state.pending ||
+      Date.now() < this.settleUntil ||
+      (!!connection &&
+        (connection.phase !== "disconnected" ||
+          !!connection.session ||
+          connection.protection !== "off" ||
+          connection.cleanupRequired))
+    );
+  }
+
+  private schedule() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.polling || !this.listeners.size || hidden()) return;
+    this.timer = setTimeout(
+      () => void this.poll(),
+      this.active() ? ACTIVE_POLL_MILLIS : IDLE_POLL_MILLIS,
+    );
+  }
+
   private async poll() {
-    if (this.polling) return;
+    if (this.polling) {
+      // A new subscriber discards the read in flight, so read once more
+      // after it instead of waiting a whole interval.
+      this.pollAgain = true;
+      return;
+    }
+    clearTimeout(this.timer);
+    this.timer = undefined;
     this.polling = true;
-    await this.refresh();
-    this.polling = false;
-    if (this.listeners.size)
-      this.timer = setTimeout(() => void this.poll(), 1000);
+    try {
+      do {
+        this.pollAgain = false;
+        await this.refresh();
+      } while (this.pollAgain && this.listeners.size && !hidden());
+    } finally {
+      this.polling = false;
+    }
+    this.schedule();
   }
 
   refresh = async (): Promise<void> => {
@@ -85,10 +178,9 @@ export class ControllerState {
     this.reading = (async () => {
       try {
         const status = await this.transport.status();
-        if (revision === this.revision) this.update({ status, loading: false });
+        if (revision === this.revision) this.accept(status);
       } catch {
-        if (revision === this.revision)
-          this.update({ status: null, loading: false });
+        if (revision === this.revision) this.accept(null);
       }
     })();
     try {
@@ -104,10 +196,17 @@ export class ControllerState {
   ) => {
     const request = input
       ? "remote" in input
-        ? { ...input, destinations: [...input.destinations] }
+        ? {
+            ...input,
+            destinations: [...input.destinations],
+            domains: copyDomains(input.domains),
+            dns: copyDns(input.dns),
+          }
         : {
             ...input,
             destinations: input.destinations ? [...input.destinations] : null,
+            domains: copyDomains(input.domains),
+            dns: copyDns(input.dns),
           }
       : undefined;
     if (input && "remote" in input) {
@@ -183,15 +282,18 @@ export class ControllerState {
     this.revision += 1;
     this.update({ pending: true, error: "" });
     try {
-      this.update({ status: await send(), loading: false });
+      this.accept(await send());
     } catch (error) {
       // An interrupted reply does not prove whether the controller accepted work.
-      this.update({ status: null, loading: false, error: errorMessage(error) });
+      this.accept(null, { error: errorMessage(error) });
     } finally {
+      this.settleUntil = Date.now() + SETTLE_MILLIS;
       this.update({ pending: false });
     }
     // Wait out any older read before fetching an authoritative current snapshot.
     await this.reading;
     await this.refresh();
+    // Resume the active cadence now rather than after an idle wait.
+    this.schedule();
   }
 }

@@ -1,17 +1,21 @@
 use super::super::controller::ControllerPlatform;
 use super::*;
-use crate::{Controller, Network, executor::Executor};
+use crate::{Controller, executor::Executor};
 use mastervpn_core::connection::model::{ConnectionPhase, ProtectionState};
 use mastervpn_ipc::{Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Request};
 
 fn input(address: &str) -> OpenVpnInput {
     OpenVpnInput {
+        dns: None,
+        domains: None,
         source: include_str!("../../../../../../experiments/openvpn/fixture.ovpn")
             .replace("198.51.100.1", address)
             .into(),
         remote: 0,
         allow_bootstrap_dns: false,
+        allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan: false,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -35,7 +39,7 @@ fn allow_next(controller: &Controller) {
     *controller.last_connect.lock().unwrap() = None;
 }
 async fn phase(controller: &Controller, desired: ConnectionPhase) {
-    let Some(Network::OpenVpn(handle)) = &controller.network else {
+    let Some(handle) = &controller.networks.openvpn else {
         panic!("wrong controller")
     };
     super::session::phase(handle, desired).await;
@@ -177,7 +181,7 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
         ControllerPlatform::new(1000, FakeBackend::default(), journal, factory).unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
-    controller.network = Some(Network::OpenVpn(handle));
+    controller.networks.openvpn = Some(handle);
     let controls = async {
         let profile = profile_ref();
         for uid in [0, 1001] {
@@ -192,11 +196,14 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
         assert!(controller.last_connect.lock().unwrap().is_none());
         assert!(engines.borrow().is_empty());
         let wrong = request(Command::Connect {
+            dns: None,
+            domains: None,
             profile_id: profile.id(),
             profile_revision: 1,
             source: "secret".to_owned().into(),
             allow_bootstrap_dns: false,
             destinations: None,
+            allow_lan: false,
         });
         assert!(matches!(
             controller.handle(1000, wrong).await.result,
@@ -229,6 +236,17 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
             Err(ErrorCode::RateLimited)
         ));
         phase(&controller, ConnectionPhase::Connected).await;
+        // The desktop shows the session's protected routes from this summary.
+        let Some(handle) = &controller.networks.openvpn else {
+            unreachable!()
+        };
+        let routing = handle
+            .snapshots
+            .borrow()
+            .routing
+            .clone()
+            .expect("session routing");
+        assert_eq!(routing.destination_count, 2);
         let first: serde_json::Value =
             serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
                 .unwrap();
@@ -346,7 +364,7 @@ async fn controller_recovers_saved_owner_without_profile_secrets_or_native_creat
     let (platform, manager) = ControllerPlatform::new(1000, backend, journal, factory).unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
-    controller.network = Some(Network::OpenVpn(handle));
+    controller.networks.openvpn = Some(handle);
     let controls = async {
         let saved = controller
             .handle(1000, Request::status(1))
@@ -426,7 +444,7 @@ async fn native_factory_refusal_leaves_no_guard_or_recovery_record() {
     .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
-    controller.network = Some(Network::OpenVpn(handle));
+    controller.networks.openvpn = Some(handle);
     let controls = async {
         controller
             .handle(1000, connect(&profile_ref(), "198.51.100.1"))

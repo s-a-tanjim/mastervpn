@@ -160,13 +160,17 @@ class Harness(unittest.TestCase):
                 session.reject_unapproved({'configuration': {}}, [], path)
 
     def test_server_counts_reject_false_dns_timeout_success_on_every_path(self):
-        with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
+        with tempfile.TemporaryDirectory(dir=self.directory) as temporary, \
+             mock.patch.object(session, 'JOURNAL', Path(temporary) / 'absent.json'), \
+             mock.patch.object(session, 'counter', return_value=0):
             path = Path(temporary) / 'counts'
             counts = Counts(path)
-            with mock.patch.object(session, 'query') as query:
-                session.check_dns_blocked(path)
-            self.assertEqual(query.call_args_list, [mock.call(host, blocked=True, tcp=tcp)
-                             for host in session.UNDERLAY for tcp in (False, True)])
+            for full in (False, True):
+                with mock.patch.object(session, 'query') as query:
+                    session.check_dns_blocked(path, full)
+                # Without an established TUN nothing carries the probes: all must be dropped.
+                self.assertEqual(query.call_args_list, [mock.call(host, blocked=True, tcp=tcp, check=True)
+                                 for host in session.UNDERLAY for tcp in (False, True)])
             for leaking in range(4):
                 with self.subTest(leaking=leaking):
                     probes = iter(range(4))
@@ -176,6 +180,25 @@ class Harness(unittest.TestCase):
                     with mock.patch.object(session, 'query', side_effect=query), \
                          self.assertRaisesRegex(RuntimeError, 'reached the server'):
                         session.check_dns_blocked(path)
+
+    def test_full_tunnel_dns_answers_are_allowed_but_underlay_dns_is_not(self):
+        with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
+            journal = Path(temporary) / 'journal.json'
+            journal.write_text(json.dumps({'version': 8, 'interfaceIndex': 42}))
+            path = Path(temporary) / 'counts'
+            counts = Counts(path)
+            def answered(*args, **kwargs):
+                counts.record('probe')
+            with mock.patch.object(session, 'JOURNAL', journal), \
+                 mock.patch.object(session, 'counter', return_value=3), \
+                 mock.patch.object(session, 'query', side_effect=answered) as query:
+                session.check_dns_blocked(path, True)
+            self.assertTrue(all(call.kwargs['check'] is False for call in query.call_args_list))
+            with mock.patch.object(session, 'JOURNAL', journal), \
+                 mock.patch.object(session, 'counter', side_effect=[3, 4]), \
+                 mock.patch.object(session, 'query'), \
+                 self.assertRaisesRegex(RuntimeError, 'escaped onto the underlay'):
+                session.check_dns_blocked(path, True)
 
     def test_pins_preserve_family_port_transport_and_retry_ownership(self):
         for protocol in session.PROTOCOLS:
@@ -334,11 +357,23 @@ class Harness(unittest.TestCase):
             with mock.patch.object(session, 'JOURNAL', journal), mock.patch.object(session, 'capture', side_effect=capture), \
                  mock.patch.object(session, 'run', return_value=mock.Mock(returncode=0)), \
                  mock.patch.object(session, 'ping') as ping, mock.patch.object(session, 'query'), \
+                 mock.patch.object(session, 'counter', return_value=0), \
                  mock.patch.object(session, 'no_plaintext') as observer:
                 self.assertEqual(session.verify_live_tunnel(mock.Mock(), [[], [], [], []], full, dns_before=7), (0x6D000001, 42))
                 observer.assert_called_once_with(7)
                 for address in session.UNDERLAY:
-                    ping.assert_any_call(address, blocked=full)
+                    # Full routing reaches the underlay through the TUN; split uses lan0.
+                    if full:
+                        ping.assert_any_call(address, interface='mvpt-fixture')
+                    else:
+                        ping.assert_any_call(address)
+        with mock.patch.object(session, 'JOURNAL', journal), mock.patch.object(session, 'capture', side_effect=capture), \
+             mock.patch.object(session, 'run', return_value=mock.Mock(returncode=0)), \
+             mock.patch.object(session, 'ping'), mock.patch.object(session, 'query'), \
+             mock.patch.object(session, 'counter', side_effect=[0, 1]), \
+             mock.patch.object(session, 'no_plaintext'), \
+             self.assertRaisesRegex(RuntimeError, 'underlay traffic onto lan0'):
+            session.verify_live_tunnel(mock.Mock(), [[], [], [], []], True, dns_before=7)
 
     def test_private_ipc_driver_handles_new_rounds_and_cancellation(self):
         session_id = '00000000-0000-0000-0000-000000000010'
@@ -415,10 +450,11 @@ time.sleep(30)
 
     def test_lifecycle_events_require_protection_before_connected(self):
         log = self.directory / 'lifecycle.log'
-        value = {'event': 'connection', 'snapshot': {'phase': 'connected', 'protection': 'enforcing', 'cleanupRequired': False}}
+        value = {'event': 'connection', 'snapshot': {'phase': 'connected', 'protection': 'enforcing', 'cleanupRequired': True}}
         log.write_text(json.dumps(value) + '\n{"event":"stopped"}\n')
         self.assertEqual(session.events(log, lifecycle=True), ['connected', 'stopped'])
-        for change in ({'protection': 'off'}, {'cleanupRequired': True}, {'phase': 'unexpected'}):
+        # Connected owns resources until reconciliation, so cleanupRequired must stay true.
+        for change in ({'protection': 'off'}, {'cleanupRequired': False}, {'phase': 'unexpected'}):
             invalid = {'event': 'connection', 'snapshot': {**value['snapshot'], **change}}
             log.write_text(json.dumps(invalid) + '\n')
             with self.assertRaises(RuntimeError):

@@ -1,4 +1,129 @@
-# Read-only controller development package
+# Linux packages
+
+A release is one package, **`mastervpn`**, built on the target distribution.
+It contains the desktop app (built by Tauri) and the networking controller
+(a system service, built as `mastervpn-controller` and then merged). The two
+speak one IPC protocol version, so shipping them together means they always
+install and upgrade as a pair: when the controller refuses an upgrade during a
+connection, the app is not replaced either.
+
+`scripts/linux/build_release.py` builds it and an APT repository;
+`scripts/linux/build_controller_package.py` builds the controller alone
+(`mastervpn-controller`), for a headless machine that needs no GUI libraries.
+`mastervpn` conflicts with that package and with the earlier separate desktop
+package (`master-vpn`), so apt replaces them. A read-only
+**`mastervpn-controller-dev`** package for development is described at the end.
+
+To install a local build directly:
+
+```sh
+nvm use   # if Node comes from nvm: the build needs npm on PATH
+python3 scripts/linux/build_release.py ~/mastervpn-release --unsigned
+sudo apt install ~/mastervpn-release/$(. /etc/os-release; echo "$VERSION_CODENAME")/mastervpn_*.deb
+```
+
+The package version is the controller's (`<workspace version>~<NETWORK_REVISION>`
+from `build_controller_package.py`); raise one of them for every release so
+`apt` sees an upgrade.
+
+## Release builds and the APT repository
+
+Run on each target distribution (Ubuntu 24.04, Ubuntu 26.04, Debian 13); the
+OpenSSL and libc dependencies follow the build host. Besides the Rust and Node
+toolchains it needs cmake, a C++ compiler, the OpenSSL, LZ4 and Asio
+development packages, the Tauri GTK/WebKit development packages, dpkg-dev,
+apt-utils (for `apt-ftparchive`) and gnupg (see `.github/workflows/release.yml`):
+
+```sh
+export GNUPGHOME=/path/to/release-gnupg MASTERVPN_SIGNING_KEY=<fingerprint>
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 scripts/linux/build_release.py target/release
+```
+
+It builds the Release OpenVPN library, the controller and the desktop app,
+merges them into `mastervpn_<version>_<arch>.deb`, and writes
+`target/release/<codename>/apt/` with
+`InRelease`, `Release.gpg` and `mastervpn-archive-keyring.gpg` (the public key,
+checked with `gpgv` before the build finishes), plus `SHA256SUMS` and
+`release.json`. Without a key, `--unsigned` builds an unsigned repository for
+local testing only. Nothing is uploaded. `.github/workflows/release.yml` runs the
+same build for all three distributions on version tags or on demand and uploads
+the results as workflow artifacts; set the repository secrets
+`MASTERVPN_SIGNING_PRIVATE_KEY` (armored secret key) and `MASTERVPN_SIGNING_KEY`
+(fingerprint) to sign.
+
+Users then install from your hosted repository:
+
+```sh
+sudo install -m 0644 mastervpn-archive-keyring.gpg /usr/share/keyrings/
+echo "deb [signed-by=/usr/share/keyrings/mastervpn-archive-keyring.gpg] https://<your-host>/apt <codename> main" \
+  | sudo tee /etc/apt/sources.list.d/mastervpn.list
+sudo apt update && sudo apt install mastervpn
+```
+
+## Networking controller (in `mastervpn`, or `mastervpn-controller` alone)
+
+This package installs `/usr/lib/mastervpn/mastervpn-service` built with the
+`openvpn-native` feature, the OpenVPN 3 Core adapter
+`/usr/lib/mastervpn/libmastervpn_openvpn.so` beside it, a `mastervpn.service`
+unit that runs `serve-network`, and the polkit action
+`/usr/share/polkit-1/actions/app.mastervpn.network-control.policy`. Connections
+change **this computer's** routes, DNS and firewall. It depends on
+wireguard-tools, nftables, systemd-resolved, dbus and polkitd.
+
+Ubuntu uses systemd-resolved already. A Debian desktop usually does not:
+installing the package there pulls it in, it takes over `/etc/resolv.conf`
+(as a link to its local stub), and NetworkManager hands it the network's DNS
+servers. Name resolution keeps working; tools that read `/etc/resolv.conf`
+directly see `127.0.0.53`. The controller needs systemd-resolved to send a
+connection's DNS through the tunnel. To build only
+this package:
+
+```sh
+cmake -S experiments/openvpn -B target/openvpn-release -DCMAKE_BUILD_TYPE=Release
+cmake --build target/openvpn-release --target mastervpn_openvpn
+MASTERVPN_OPENVPN_LIB_DIR=$PWD/target/openvpn-release MASTERVPN_OPENVPN_RPATH='$ORIGIN' \
+  cargo build -p mastervpn-service --release --locked --features openvpn-native --target-dir target/network
+SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 scripts/linux/build_controller_package.py \
+  target/network/release/mastervpn-service target/packages/mastervpn-controller.deb \
+  --openvpn-library target/openvpn-release/libmastervpn_openvpn.so
+```
+
+The builder requires the controller's build information to list both
+protocols and its runtime search path to be exactly `$ORIGIN`, so it loads only
+the library installed beside it.
+
+**Who can connect.** There is nothing to configure. polkit decides per request:
+users signed in at the active local session may connect, disconnect and answer
+sign-in prompts; remote (SSH) and inactive users are refused, and root is always
+allowed. Any local user can read status. Any authorized user can disconnect the
+current connection, whoever started it. To allow others, for example a group on
+a headless machine, add a rule as shown in
+[the controller guide](../../docs/linux-controller.md#shared-access-through-polkit).
+
+**Install, upgrade, remove.** Installation enables and starts
+`mastervpn.service`; a later `systemctl disable` by an administrator survives
+upgrades. Upgrades and removal stop an idle controller themselves and the new
+one starts afterwards. While a connection owns networking they are refused
+before anything is stopped or unpacked, so the Internet and the app keep
+working: disconnect in MasterVPN, then retry (`sudo apt-get install -f` or
+the same `apt` command). While connected, system DNS goes through the tunnel,
+so `apt` can only reach mirrors the VPN's DNS server resolves. If a connection starts during the stop, the operation is
+refused and the controller is started again.
+
+The unit keeps `CAP_NET_ADMIN` (links, routes, rules, nftables, TUN, socket
+marks) and `CAP_SYS_PTRACE` (reading the resolver's and bus daemon's namespace
+links in `/proc` to prove they serve this namespace), plus
+`CAP_NET_BIND_SERVICE` for the domain-rule DNS forwarder on port 53 of a
+per-session loopback address, allows only
+`/dev/net/tun`, and otherwise keeps the read-only unit's sandboxing. Recovery
+journals live in `/run/mastervpn/{wireguard,openvpn}`, so they last exactly as
+long as the kernel objects they describe. `Restart=on-failure` brings a crashed
+controller back; it reports the saved session as needing cleanup, and a user's
+Disconnect releases protection after verified cleanup. Stopping the service
+while connected removes the tunnel but keeps the blocking guard until the next
+start and Disconnect, or a reboot.
+
+## Read-only controller development package (`mastervpn-controller-dev`)
 
 This unsigned local package installs `/usr/lib/mastervpn/mastervpn-service`,
 `/usr/lib/systemd/system/mastervpn.service` and the dpkg-managed configuration
@@ -70,10 +195,10 @@ Error-unwind paths keep the marker. Retry or repair the package operation using
 the package manager before starting the service. Do not remove coordination files
 or the runtime directory to bypass an error. The unit uses
 [`RuntimeDirectoryPreserve=yes`](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#RuntimeDirectoryPreserve=)
-so a failed startup cannot erase the gate. A controller crash also preserves its
-stale socket; an administrator must verify the owner process is gone before
-removing that exact socket. The gate is local to this boot: `/run` is cleared on
-reboot, so finish interrupted package repair before starting after a reboot.
+so a failed startup cannot erase the gate. A controller crash leaves its socket;
+the next controller to obtain `/run/mastervpn/control.lock` replaces it. The gate
+is local to this boot: `/run` is cleared on reboot, so finish interrupted package
+repair before starting after a reboot.
 
 The earlier `0.1.0~dev1` package has neither the lock protocol nor a preserving
 unit. On a running systemd host, upgrade preflight requires its old unit to be

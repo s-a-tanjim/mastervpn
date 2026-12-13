@@ -3,7 +3,7 @@ use crate::{
     DesktopState,
     store::{ProfileStore, SystemKeychain},
 };
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 use mastervpn_core::import::ProfileSource;
 use mastervpn_core::{
     config::parse_profile,
@@ -17,6 +17,7 @@ struct Fake {
     available: bool,
     protocols: Vec<mastervpn_core::model::Protocol>,
     destinations: Mutex<Option<Vec<String>>>,
+    domains: Mutex<Option<mastervpn_ipc::DomainSelection>>,
 }
 
 impl Fake {
@@ -26,6 +27,7 @@ impl Fake {
             calls: Mutex::new(vec![]),
             available,
             destinations: Mutex::new(None),
+            domains: Mutex::new(None),
             protocols: if available {
                 vec![mastervpn_core::model::Protocol::WireGuard]
             } else {
@@ -45,6 +47,7 @@ impl ControllerClient for Fake {
             Command::ConnectOpenVpn { .. } => {
                 panic!("OpenVPN input reached the WireGuard-only test controller")
             }
+            Command::Logs { .. } => panic!("log reads do not go through request"),
             Command::Status {} => "status",
             Command::Connect {
                 profile_id,
@@ -52,9 +55,13 @@ impl ControllerClient for Fake {
                 source,
                 allow_bootstrap_dns,
                 destinations,
+                allow_lan: _,
+                domains,
+                dns: _,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
+                *self.domains.lock().unwrap() = domains;
                 assert!(source.contains("PrivateKey = AQEBA"));
                 snapshot.session = Some(SessionIdentity {
                     id: Uuid::new_v4().to_string(),
@@ -105,7 +112,7 @@ fn profile() -> (SharedState, String) {
     )
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_selection() {
     tauri::async_runtime::block_on(async {
@@ -122,8 +129,8 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
         let client = Fake::new(true);
         for (revision, destinations) in [
             (2, vec!["10.8.0.0/24".into()]),
+            // No tunnel names, so nothing is wired to the tunnel.
             (1, vec![]),
-            (1, vec!["10.9.0.0/24".into()]),
             (1, vec!["bad-cidr".into()]),
         ] {
             assert!(
@@ -131,9 +138,12 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                     state.clone(),
                     id.clone(),
                     Some(WireGuardConnectInput {
+                        dns: None,
                         expected_revision: revision,
                         allow_bootstrap_dns: false,
-                        destinations: Some(destinations)
+                        destinations: Some(destinations),
+                        allow_lan: false,
+                        domains: None,
                     }),
                     &client
                 )
@@ -151,9 +161,12 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
         );
         let selected = vec!["10.8.0.0/24".into(), "fd00::/64".into()];
         let input = WireGuardConnectInput {
+            dns: None,
             expected_revision: 1,
             allow_bootstrap_dns: false,
             destinations: Some(selected.clone()),
+            allow_lan: false,
+            domains: None,
         };
         connect_with_input(state.clone(), id.clone(), Some(input), &client)
             .await
@@ -164,9 +177,12 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             state.clone(),
             id.clone(),
             Some(WireGuardConnectInput {
+                dns: None,
                 expected_revision: 1,
                 allow_bootstrap_dns: false,
                 destinations: None,
+                allow_lan: false,
+                domains: None,
             }),
             &client,
         )
@@ -198,7 +214,117 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
+#[test]
+fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
+    tauri::async_runtime::block_on(async {
+        let (state, id) = profile();
+        let client = Fake::new(true);
+        let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect();
+        let rules = |tunnel: &[&str], direct: &[&str], fixed: &[&str]| DomainRulesInput {
+            tunnel: strings(tunnel),
+            direct: strings(direct),
+            fixed: strings(fixed),
+        };
+        let input = |destinations: Option<Vec<String>>, domains| WireGuardConnectInput {
+            dns: None,
+            expected_revision: 1,
+            allow_bootstrap_dns: false,
+            destinations,
+            allow_lan: false,
+            domains: Some(domains),
+        };
+        let map = || Some(strings(&["10.8.0.0/24"]));
+        for (destinations, domains, expected) in [
+            (
+                map(),
+                rules(&["a*.example.com"], &[], &[]),
+                "whole first label",
+            ),
+            (map(), rules(&["com"], &[], &[]), "top-level domain"),
+            (
+                map(),
+                rules(&["https://example.com/a"], &[], &[]),
+                "hostname",
+            ),
+            (
+                map(),
+                rules(&["example.com"], &["*.example.com"], &[]),
+                "both the tunnel and Direct",
+            ),
+            (map(), rules(&[], &[], &[]), "between one and 8192"),
+            (
+                map(),
+                rules(&["example.com"], &[], &["example.org"]),
+                "CIDR",
+            ),
+            (None, rules(&["example.com"], &[], &[]), "same routing map"),
+        ] {
+            let error = connect_with_input(
+                state.clone(),
+                id.clone(),
+                Some(input(destinations, domains)),
+                &client,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        let limit = mastervpn_core::domain::MAX_PATTERNS;
+        let many: Vec<String> = (0..=limit)
+            .map(|index| format!("host{index}.example.com"))
+            .collect();
+        let error = connect_with_input(
+            state.clone(),
+            id.clone(),
+            Some(input(
+                map(),
+                DomainRulesInput {
+                    tunnel: many,
+                    ..Default::default()
+                },
+            )),
+            &client,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains(&limit.to_string()), "{error}");
+        assert!(
+            client
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| *call == "status")
+        );
+
+        connect_with_input(
+            state,
+            id,
+            Some(input(
+                map(),
+                rules(
+                    &["Bücher.Example.", "*.stream.test", "a.test", "A.test"],
+                    &["cdn.a.test"],
+                    &["10.8.0.9/24", "192.0.2.0/24"],
+                ),
+            )),
+            &client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *client.domains.lock().unwrap(),
+            Some(mastervpn_ipc::DomainSelection {
+                tunnel: strings(&["a.test", "*.stream.test", "xn--bcher-kva.example"]),
+                direct: strings(&["cdn.a.test"]),
+                fixed: strings(&["10.8.0.0/24", "192.0.2.0/24"]),
+            })
+        );
+    });
+}
+
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn openvpn_never_reaches_the_wireguard_controller() {
     tauri::async_runtime::block_on(async {
@@ -222,7 +348,7 @@ fn openvpn_never_reaches_the_wireguard_controller() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn connects_the_saved_revision_and_keeps_an_active_revision_pinned_after_edits() {
     tauri::async_runtime::block_on(async {
@@ -285,7 +411,7 @@ fn connects_the_saved_revision_and_keeps_an_active_revision_pinned_after_edits()
     });
 }
 
-#[cfg(not(all(target_os = "linux", feature = "linux-lab")))]
+#[cfg(not(all(target_os = "linux", feature = "network")))]
 #[test]
 fn default_build_never_loads_or_sends_connection_input() {
     tauri::async_runtime::block_on(async {
@@ -307,7 +433,7 @@ fn default_build_never_loads_or_sends_connection_input() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn unsupported_lab_settings_have_actionable_errors_before_sending_credentials() {
     tauri::async_runtime::block_on(async {
@@ -342,7 +468,7 @@ fn unsupported_lab_settings_have_actionable_errors_before_sending_credentials() 
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
     tauri::async_runtime::block_on(async {
@@ -371,9 +497,12 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                     state.clone(),
                     record.id.clone(),
                     Some(WireGuardConnectInput {
+                        dns: None,
                         expected_revision: revision,
                         allow_bootstrap_dns: allow,
                         destinations: None,
+                        allow_lan: false,
+                        domains: None,
                     }),
                     &client
                 )
@@ -393,9 +522,12 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
             state,
             record.id,
             Some(WireGuardConnectInput {
+                dns: None,
                 expected_revision: record.revision,
                 allow_bootstrap_dns: true,
                 destinations: None,
+                allow_lan: false,
+                domains: None,
             }),
             &client,
         )
@@ -409,7 +541,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn lab_connect_loads_secret_natively_and_recovery_needs_only_the_saved_session() {
     use mastervpn_core::connection::model::{FailureCode, ProtectionState};
@@ -471,7 +603,7 @@ fn lab_connect_loads_secret_natively_and_recovery_needs_only_the_saved_session()
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn lab_build_still_refuses_readonly_controllers_and_unknown_profiles() {
     tauri::async_runtime::block_on(async {
@@ -510,7 +642,7 @@ fn lab_build_still_refuses_readonly_controllers_and_unknown_profiles() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 #[test]
 fn mismatched_controller_protocol_refuses_connect_before_loading_profile() {
     tauri::async_runtime::block_on(async {

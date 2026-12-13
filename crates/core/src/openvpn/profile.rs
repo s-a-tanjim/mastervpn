@@ -29,6 +29,7 @@ pub struct OpenVpnProfile {
     remotes: Vec<Remote>,
     requires_password: bool,
     ignored: Vec<&'static str>,
+    legacy: Vec<&'static str>,
     static_challenge: Option<Challenge>,
 }
 
@@ -61,6 +62,12 @@ fn protocol(value: &str) -> Option<&'static str> {
 fn aead(value: &str) -> bool {
     matches!(value, "AES-128-GCM" | "AES-256-GCM" | "CHACHA20-POLY1305")
 }
+/// Non-AEAD data-channel ciphers, accepted only for a profile whose user opted
+/// in. 64-bit block ciphers (BF-CBC, DES), MD5 and `none` are never accepted.
+const LEGACY_CIPHERS: [&str; 3] = ["AES-128-CBC", "AES-192-CBC", "AES-256-CBC"];
+fn legacy_cipher(value: &str) -> Option<&'static str> {
+    LEGACY_CIPHERS.iter().copied().find(|&known| known == value)
+}
 
 impl OpenVpnProfile {
     pub fn summary(&self) -> &ProfileSummary {
@@ -81,6 +88,11 @@ impl OpenVpnProfile {
     pub fn static_challenge(&self) -> Option<&Challenge> {
         self.static_challenge.as_ref()
     }
+    /// Legacy data-channel algorithms this profile names, in profile order.
+    /// Nonempty only when the profile was parsed with legacy consent.
+    pub fn legacy_algorithms(&self) -> &[&'static str] {
+        &self.legacy
+    }
     /// Review-time notes for directives dropped during this import. They are not
     /// part of the summary because the stored source no longer contains them.
     pub fn import_notes(&self) -> Vec<String> {
@@ -88,13 +100,16 @@ impl OpenVpnProfile {
             return vec![];
         }
         let mut note = format!("Ignored options: {}.", self.ignored.join(", "));
+        if self.ignored.contains(&"resolv-retry") {
+            note.push_str(" Server hostnames are resolved when you connect, after your approval.");
+        }
         if self.ignored.contains(&"redirect-gateway") {
             note.push_str(" Choose which traffic uses the VPN when you connect.");
         }
         if self
             .ignored
             .iter()
-            .any(|n| matches!(*n, "tun-mtu" | "mssfix" | "reneg-sec" | "float"))
+            .any(|n| matches!(*n, "mssfix" | "reneg-sec" | "float"))
         {
             note.push_str(
                 " Packet size, renegotiation and server address handling use the engine defaults.",
@@ -112,8 +127,13 @@ impl OpenVpnProfile {
         Ok(())
     }
 
+    /// Parse with modern data-channel algorithms only.
     pub fn parse(source: Zeroizing<String>) -> Result<Self, ImportError> {
-        input::parse(source, false)?.complete(vec![])
+        Self::parse_with(source, false)
+    }
+    /// `allow_legacy` must come from the user's recorded per-profile consent.
+    pub fn parse_with(source: Zeroizing<String>, allow_legacy: bool) -> Result<Self, ImportError> {
+        input::parse(source, false, allow_legacy)?.complete(vec![])
     }
 }
 
@@ -126,6 +146,7 @@ pub struct OpenVpnDraft {
     remotes: Vec<Remote>,
     requires_password: bool,
     ignored: Vec<&'static str>,
+    legacy: Vec<&'static str>,
     static_challenge: Option<Challenge>,
 }
 
@@ -153,7 +174,16 @@ impl MaterialKind {
 
 impl OpenVpnDraft {
     pub fn prepare(source: Zeroizing<String>) -> Result<Self, ImportError> {
-        input::parse(source, true)
+        Self::prepare_with(source, false)
+    }
+    pub fn prepare_with(
+        source: Zeroizing<String>,
+        allow_legacy: bool,
+    ) -> Result<Self, ImportError> {
+        input::parse(source, true, allow_legacy)
+    }
+    pub fn legacy_algorithms(&self) -> &[&'static str] {
+        &self.legacy
     }
     pub fn required(&self) -> Vec<MaterialKind> {
         self.required.keys().copied().collect()
@@ -225,6 +255,7 @@ impl OpenVpnDraft {
             remotes: self.remotes.clone(),
             requires_password: self.requires_password,
             ignored: self.ignored.clone(),
+            legacy: self.legacy.clone(),
             static_challenge: self.static_challenge.clone(),
         })
     }

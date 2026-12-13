@@ -25,9 +25,11 @@ struct Input {
     password: Zeroizing<String>,
     #[serde(default)]
     response: Zeroizing<String>,
+    /// Domain rules; honoured only by `--session`.
+    #[serde(default)]
+    domains: Option<mastervpn_ipc::DomainSelection>,
 }
-#[path = "rust_native.rs"]
-mod native;
+use mastervpn_service::openvpn::native;
 use native::Native;
 
 async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -70,13 +72,17 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     drop(source);
     if session {
         let config = openvpn::Configuration::parse(mastervpn_ipc::OpenVpnInput {
+            dns: None,
             source: input.profile,
             remote: input.remote.try_into()?,
             allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
             destinations: input.destinations,
+            allow_lan: false,
             username: input.username,
             password: input.password,
             response: input.response,
+            domains: input.domains,
         })?;
         return openvpn::run_session_lab(owner, profile_ref, config, Native::configured).await;
     }

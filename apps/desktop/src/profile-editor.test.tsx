@@ -18,6 +18,7 @@ const initial: ProfileSettings = {
       routes: ["10.8.0.0/16"],
       routing: "split",
       peerCount: 1,
+      legacyCrypto: false,
       warnings: [],
     },
   },
@@ -66,7 +67,7 @@ describe("profile editing presentation", () => {
       "TCP · IPv6",
       "Add server",
       "Review changes",
-      "Certificates and keys stay in native storage",
+      "Import a new profile to change authentication or TLS settings",
     ])
       expect(html).toContain(text);
     expect(html).toContain('disabled="" aria-label="Remove server 1"');
@@ -140,11 +141,9 @@ describe("profile editing presentation", () => {
         onConnect={() => {}}
         onDisconnect={() => {}}
         onImport={() => {}}
-        onManage={() => {}}
       />,
     );
-    expect(html).toContain("The active session uses revision 1");
-    expect(html).toContain("Saved profile settings");
-    expect(html).toContain("Session routing is unverified");
+    expect(html).toContain("Connected with older settings");
+    expect(html).toContain("Routing unverified");
   });
 });

@@ -1,0 +1,60 @@
+# UNVERIFIED: XcodeGen spec (https://github.com/yonaskolb/XcodeGen), never
+# generated or built. `xcodegen generate` produces MasterVPNMac.xcodeproj,
+# which stays out of source control. See docs/macos.md.
+#
+# Xcode builds only the system extension. The desktop app bundle is built by
+# Tauri; packaging/macos/build-dmg.sh copies the extension into
+# MasterVPN.app/Contents/Library/SystemExtensions and signs inside-out.
+name: MasterVPNMac
+options:
+  bundleIdPrefix: app.mastervpn
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    # PLACEHOLDER: set from the signing environment, never committed.
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    ENABLE_HARDENED_RUNTIME: YES
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  MasterVPNMac:
+    path: .
+  WireGuardKit:
+    url: https://git.zx2c4.com/wireguard-apple
+    exactVersion: 1.0.15-26  # PLACEHOLDER pin; review before use
+targets:
+  # Builds libwg-go.a for WireGuardKit (Go toolchain required). This mirrors
+  # wireguard-apple's own "WireGuardGoBridgemacOS" external build target.
+  WireGuardGoBridgemacOS:
+    type: ""
+    platform: macOS
+    legacy:
+      toolPath: /usr/bin/make
+      arguments: $(ACTION)
+      # PLACEHOLDER: path to the checked-out package's Sources/WireGuardKitGo.
+      workingDirectory: $(BUILD_DIR)/../../SourcePackages/checkouts/wireguard-apple/Sources/WireGuardKitGo
+  MasterVPNTunnel:
+    type: system-extension
+    platform: macOS
+    sources:
+      - Sources/MasterVPNTunnel
+    info:
+      path: Extension/Info.plist
+    entitlements:
+      path: Extension/MasterVPNTunnel.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.mastervpn.desktop.tunnel
+        PRODUCT_MODULE_NAME: MasterVPNTunnel
+        # PLACEHOLDER: Developer ID provisioning profile with the
+        # packet-tunnel-provider-systemextension entitlement.
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        CODE_SIGN_IDENTITY: "Developer ID Application"
+    dependencies:
+      - target: WireGuardGoBridgemacOS
+      - package: MasterVPNMac
+        product: MasterVPNShared
+      - package: WireGuardKit
+        product: WireGuardKit

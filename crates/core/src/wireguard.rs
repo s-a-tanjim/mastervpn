@@ -13,6 +13,9 @@ pub struct WireGuardConfig {
     pub(crate) private_key: Zeroizing<String>,
     pub(crate) addresses: Vec<IpNet>,
     pub(crate) dns_servers: Vec<IpAddr>,
+    /// `DNS =` entries that are names: search domains looked up through
+    /// the tunnel.
+    pub(crate) dns_search_domains: Vec<String>,
     pub(crate) mtu: Option<u16>,
     pub(crate) listen_port: Option<u16>,
     pub(crate) peers: Vec<WireGuardPeer>,
@@ -69,6 +72,9 @@ impl WireGuardConfig {
     }
     pub fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
+    }
+    pub fn dns_search_domains(&self) -> &[String] {
+        &self.dns_search_domains
     }
     pub fn mtu(&self) -> Option<u16> {
         self.mtu

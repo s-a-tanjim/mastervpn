@@ -38,7 +38,7 @@ static mvp_ovpn *create(const uint8_t *profile, size_t length) {
     return client;
 }
 int main(int argc, char **argv) {
-    CHECK(argc == 2 && mvp_ovpn_abi_version() == 10);
+    CHECK(argc == 2 && mvp_ovpn_abi_version() == 11);
     uint8_t profile[262145];
     FILE *file = fopen(argv[1], "rb"); CHECK(file);
     size_t length = fread(profile, 1, sizeof(profile)-1, file);
@@ -53,15 +53,33 @@ int main(int argc, char **argv) {
     const char *rejected[] = {"up /tmp/must-not-run\n", "plugin /tmp/must-not-load\n",
         "config /tmp/must-not-read\n", "auth-user-pass /tmp/passwords\n", "dev tap\n",
         "ca /tmp/certificate\n", "remote bad_name.example 1194\n", "compress lz4\n",
-        "<connection>\nremote 198.51.100.1 1194\n</connection>\n"};
+        "<connection>\nremote 198.51.100.1 1194\n</connection>\n", "cipher BF-CBC\n", "cipher none\n",
+        "auth MD5\n", "data-ciphers AES-256-GCM:BF-CBC\n", "data-ciphers AES-256-GCM::AES-128-CBC\n",
+        "tun-mtu 1279\n", "tun-mtu 1501\n", "tun-mtu 01400\n", "tun-mtu\n", "mssfix\n", "mssfix 0\n",
+        "mssfix 575\n", "mssfix 1501\n", "mssfix 1400 both\n", "tun-mtu-max 1400\n",
+        "tun-mtu 1400\ntun-mtu 1400\n"};
     uint8_t altered[262145];
     for (size_t i=0; i<sizeof(rejected)/sizeof(rejected[0]); ++i) {
         size_t prefix = strlen(rejected[i]);
         memcpy(altered, rejected[i], prefix); memcpy(altered+prefix, profile, length);
         CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) != MVP_OK && !client);
     }
+    // Rust admits AES-CBC/SHA1 only with per-profile consent; the engine accepts it.
+    const char *legacy_option = "cipher AES-128-CBC\ndata-ciphers AES-128-CBC:AES-256-GCM\nauth SHA1\n";
+    size_t prefix = strlen(legacy_option);
+    memcpy(altered, legacy_option, prefix); memcpy(altered+prefix, profile, length);
+    CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
+    CHECK(mvp_ovpn_destroy(client) == MVP_OK);
+    client = NULL;
+    // Packet-size options in the canonical form the Rust importer stores.
+    const char *packet_options = "tun-mtu \"1400\"\nmssfix \"1360\" \"mtu\"\n";
+    prefix = strlen(packet_options);
+    memcpy(altered, packet_options, prefix); memcpy(altered+prefix, profile, length);
+    CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
+    CHECK(mvp_ovpn_destroy(client) == MVP_OK);
+    client = NULL;
     const char *challenge_option = "static-challenge \"One-time test code\" 1\n";
-    size_t prefix = strlen(challenge_option);
+    prefix = strlen(challenge_option);
     memcpy(altered, challenge_option, prefix); memcpy(altered+prefix, profile, length);
     CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK);
     CHECK(info.static_challenge && info.challenge_echo && info.requires_password);

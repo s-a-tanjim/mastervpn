@@ -208,12 +208,14 @@ fn fixture(
             id: Uuid::new_v4(),
             target,
             routes,
+            dns_servers: Vec::new(),
             policy,
             cancellation,
             tunnel: None,
             retry_ready: false,
             dns_uncertain: false,
             guard_armed: false,
+            freshness: Default::default(),
         },
         observed,
         cancel,
@@ -225,12 +227,16 @@ fn profile_ref() -> ProfileRef {
 
 fn configuration() -> Configuration {
     Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        dns: None,
+        domains: None,
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .replace("proto udp", "proto tcp-client")
             .into(),
         remote: 0,
         allow_bootstrap_dns: false,
+        allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan: false,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -467,6 +473,91 @@ async fn negotiated_policy_is_durable_and_verified_before_tun_handoff_and_cleanu
     assert!(at("remove_rules") < at("close_tun"));
     assert!(at("close_tun") < at("dns_removed"));
     assert!(at("dns_removed") < at("release_guard"));
+}
+
+#[tokio::test]
+async fn an_ipv4_only_server_tunnels_ipv4_and_blocks_the_selected_ipv6() {
+    let directory = Directory::new();
+    let (host, observed, _cancel) = fixture(&directory);
+    // The selection is dual-stack; the server assigns and routes only IPv4.
+    let mut offer = tun_offer(&host.target);
+    offer.address_count = 1;
+    offer.redirect_ipv6 = 0;
+    offer.redirect_flags = 1 | 2 | 256;
+    observed.borrow_mut().tun_offer = offer;
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    assert_eq!(observed.borrow().tun_approvals, [7]);
+    let ipv4_only = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert_eq!(destinations, ipv4_only.destinations());
+    assert_eq!(blocked, ipv4_only.blocked());
+    // Later checks verify the narrowed plan, and the pinned selection is kept
+    // for a retry whose server might offer IPv6.
+    host.verify().await.unwrap();
+    assert_eq!(host.routes.destinations().len(), 2);
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
+async fn a_resolver_outside_the_selection_is_routed_through_the_tunnel() {
+    let directory = Directory::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    // One selected address; the server's resolver 10.8.0.1 is not in it.
+    host.routes = RoutePlan::from_destinations(&["192.0.2.7/32".parse().unwrap()]).unwrap();
+    host.policy = GuardPolicy::openvpn(&host.routes, &host.target).unwrap();
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert_eq!(
+        destinations,
+        [
+            "10.8.0.1/32".parse().unwrap(),
+            "192.0.2.7/32".parse().unwrap()
+        ]
+    );
+    assert!(blocked.is_empty());
+    host.verify().await.unwrap();
+    // The guard keeps protecting the selection only; its DNS drops cover the rest.
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        record["guard"]["destinations"],
+        serde_json::json!(["192.0.2.7/32"])
+    );
+    assert_eq!(
+        record["guard"]["dns"]["servers"],
+        serde_json::json!(["10.8.0.1"])
+    );
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
+async fn a_names_only_selection_routes_just_the_assigned_resolvers() {
+    let directory = Directory::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    host.routes = RoutePlan::names_only();
+    host.policy = GuardPolicy::openvpn(&host.routes, &host.target).unwrap();
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert_eq!(destinations, ["10.8.0.1/32".parse().unwrap()]);
+    assert!(blocked.is_empty());
+    host.verify().await.unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["guard"]["destinations"], serde_json::json!([]));
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
 }
 
 #[tokio::test]
@@ -726,4 +817,61 @@ async fn failed_setup_and_cleanup_preserve_recovery_evidence() {
         assert!(host.journal.record().is_some());
         assert_eq!(host.backend.guard_state, Some(None));
     }
+}
+
+#[test]
+fn ipv4_only_openvpn_guards_carry_the_ipv6_block() {
+    let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
+    let profile = OpenVpnProfile::parse(source.to_string().into()).unwrap();
+    let target = profile.remotes()[0].numeric_target().unwrap();
+    let all_but_lan = RoutePlan::from_destinations(&[
+        "0.0.0.0/1".parse().unwrap(),
+        "128.0.0.0/2".parse().unwrap(),
+        "193.0.0.0/8".parse().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(all_but_lan.blocked().len(), 9);
+    let guarded =
+        serde_json::to_value(GuardPolicy::openvpn(&all_but_lan, &target).unwrap()).unwrap();
+    assert_eq!(guarded["blocked"].as_array().unwrap().len(), 9);
+    let dual =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    let guarded = serde_json::to_value(GuardPolicy::openvpn(&dual, &target).unwrap()).unwrap();
+    assert!(guarded.get("blocked").is_none());
+}
+
+#[test]
+fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
+    let input = |allow_lan| mastervpn_ipc::OpenVpnInput {
+        dns: None,
+        domains: None,
+        source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+            .to_owned()
+            .into(),
+        remote: 0,
+        allow_bootstrap_dns: false,
+        allow_legacy_crypto: false,
+        destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan,
+        username: "synthetic-user".to_owned().into(),
+        password: "synthetic-password".to_owned().into(),
+        response: Default::default(),
+    };
+    let lan: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
+    let carried = |configuration: &Configuration, address: &str| {
+        let address: std::net::IpAddr = address.parse().unwrap();
+        configuration
+            .routes
+            .destinations()
+            .iter()
+            .any(|prefix| prefix.contains(&address))
+    };
+    let refused = Configuration::parse_excluding(input(false), &[lan]).unwrap();
+    assert!(carried(&refused, "192.168.1.20"));
+    let allowed = Configuration::parse_excluding(input(true), &[lan]).unwrap();
+    assert!(!carried(&allowed, "192.168.1.20"));
+    assert!(carried(&allowed, "192.168.2.20"));
+    assert!(carried(&allowed, "8.8.8.8"));
+    assert!(carried(&allowed, "2001:db8::1"));
 }

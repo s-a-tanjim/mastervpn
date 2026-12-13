@@ -3,6 +3,12 @@ name = "mastervpn-service"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+build = "build.rs"
+
+[features]
+# Links the native OpenVPN 3 Core adapter (libmastervpn_openvpn) into the system
+# controller. See build.rs and docs/linux-controller.md.
+openvpn-native = []
 
 [dependencies]
 mastervpn-core = { path = "../core" }
@@ -20,6 +26,27 @@ rtnetlink = "0.24"
 futures-util = "0.3"
 ipnet = { version = "2", features = ["serde"] }
 zbus = { version = "4.4", default-features = false, features = ["tokio"] }
+
+# UNVERIFIED Windows service (src/windows, docs/windows.md). Never built for
+# Windows by this repository; declared per target so Linux builds are unchanged.
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22"
+ipnet = "2"
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Rpc",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

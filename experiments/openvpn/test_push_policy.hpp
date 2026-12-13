@@ -47,14 +47,17 @@ static void check_push_parser() {
     for (const char *options : {
         "", "unknown value", "up /tmp/hook", "plugin /tmp/plugin", "config /tmp/nested",
         "compress", "comp-lzo no", "allow-compression no", "route-nopull", "pull-filter accept route",
-        "block-outside-dns-evil", "block-outside-dns extra", "topology subnet extra", "topology net30",
+        "block-outside-dns-evil", "block-outside-dns extra", "topology subnet extra", "topology p2p",
         "topology subnet,topology subnet", "?route 10.0.0.0", "-route 10.0.0.0", "--route 10.0.0.0",
         "route example.invalid", "route 10.1.2.3 255.255.0.0", "route 10.0.0.0 255.0.255.0",
         "route 10.0.0.0 255.0.0.0 net_gateway", "route 10.0.0.0 255.0.0.0 10.8.0.1",
         "route 10.0.0.0 255.0.0.0 vpn_gateway -1", "route 10.0.0.0 255.0.0.0 vpn_gateway 65536",
         "route-ipv6 fd00::1/64", "route-ipv6 10.0.0.0/8", "route-ipv6 fe80::%1/64",
         "route-ipv6 fd00::/64 net_gateway", "route-ipv6 fd00::/64 vpn_gateway 0 extra",
-        "route-gateway dhcp", "route-gateway fd00::1", "ifconfig 10.8.0.2 10.8.0.1",
+        "route-gateway dhcp", "route-gateway fd00::1", "ifconfig 10.8.0.2 10.8.0.5",
+        "ifconfig 10.8.0.3 10.8.0.2", "ifconfig 10.8.0.0 10.8.0.1", "ifconfig 10.8.0.2 10.8.0.2",
+        "topology net30,ifconfig 10.8.0.2 255.255.255.252", "topology subnet,ifconfig 10.8.0.2 10.8.0.1",
+        "ifconfig fd00::2 fd00::1",
         "ifconfig-ipv6 fd00::2/129 fd00::1", "ifconfig-ipv6 fd00::2 fd00::1",
         "redirect-gateway bypass-dns", "redirect-gateway local", "redirect-gateway def1 def1",
         "redirect-private", "block-ipv4", "block-ipv6", "tun-mtu 575", "tun-mtu 9001", "tun-mtu +1400",
@@ -80,6 +83,22 @@ static void check_push_parser() {
         CHECK(!policy.accept(std::string("PUSH_REPLY,") + options));
         CHECK(!policy.accept("PUSH_REPLY,topology subnet")); // Rejection is sticky.
     }
+    // Complete replies: Core defaults to net30, as many OpenVPN 2.x servers send.
+    for (const char *options : {
+        "ping 3,ping-restart 10,ifconfig 10.234.187.33 10.234.187.34,dhcp-option DNS 10.234.254.254,"
+            "dhcp-option DNS 8.8.8.8,route-gateway 10.234.187.34,redirect-gateway def1",
+        "topology net30,ifconfig 10.8.0.6 10.8.0.5", "topology net30",
+        "topology subnet,ifconfig 10.8.0.2 255.255.255.0"
+    }) {
+        Policy policy;
+        CHECK(policy.accept(std::string("PUSH_REPLY,") + options));
+    }
+    Policy chunked;
+    CHECK(chunked.accept("PUSH_REPLY,ifconfig 10.8.0.2 10.8.0.1,push-continuation 2"));
+    CHECK(chunked.accept("PUSH_REPLY,topology net30,push-continuation 1"));
+    Policy late_subnet;
+    CHECK(late_subnet.accept("PUSH_REPLY,ifconfig 10.8.0.2 10.8.0.1,push-continuation 2"));
+    CHECK(!late_subnet.accept("PUSH_REPLY,topology subnet,push-continuation 1"));
     for (const char *message : {"PUSH_REPLY", "PUSH_REPLYsuffix,topology subnet", "PUSH_UPDATE,?up /tmp/hook",
         "PUSH_UPDATE,-route 10.0.0.0", "PUSH_UPDATE,route 10.0.0.0", "PUSH_OTHER,ignored"}) {
         Policy policy;

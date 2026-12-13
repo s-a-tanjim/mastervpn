@@ -38,7 +38,6 @@ async function desktopFixture(
         summary: typeof summary;
         token: string;
       } | null = null;
-      let supportToken: string | null = null;
       const supportCalls: Array<{
         command: string;
         args: Record<string, unknown>;
@@ -46,6 +45,22 @@ async function desktopFixture(
       Object.defineProperty(window, "__SUPPORT_CALLS__", {
         value: supportCalls,
       });
+      // The controller's log: three records at first, an error later.
+      const logCalls: Array<string | null> = [];
+      Object.defineProperty(window, "__LOG_CALLS__", { value: logCalls });
+      const logRecord = (sequence: number, level: string, message: string) => ({
+        sequence: String(sequence),
+        unixMillis: String(1_700_000_000_000 + sequence * 1000),
+        level,
+        source: "session",
+        message,
+      });
+      const logRecords = [
+        logRecord(1, "info", "Session 0a1b2c3d: Disconnected → Preparing."),
+        logRecord(2, "debug", "polkit authorized connect for UID 1000."),
+        logRecord(3, "warn", "The Linux networking operation failed."),
+        logRecord(4, "error", "Session 0a1b2c3d: Connecting → Failed."),
+      ];
       const importCalls: Array<{
         command: string;
         args: Record<string, unknown>;
@@ -150,27 +165,26 @@ async function desktopFixture(
                 edit = null;
                 return updated;
               }
-              case "preview_diagnostics":
-                supportCalls.push({ command, args });
-                supportToken = "support-preview";
+              case "controller_logs": {
+                const after = (args.after as string | null) ?? null;
+                logCalls.push(after);
+                const available = logRecords.slice(
+                  0,
+                  logCalls.length > 2 ? 4 : 3,
+                );
+                const records = available.filter(
+                  (record) => Number(record.sequence) > Number(after ?? 0),
+                );
                 return {
-                  token: supportToken,
-                  content:
-                    '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}',
+                  records,
+                  next: records.at(-1)?.sequence ?? after ?? "0",
+                  missed: false,
+                  more: false,
                 };
-              case "discard_diagnostics":
+              }
+              case "diagnostics_report":
                 supportCalls.push({ command, args });
-                if (args.token === supportToken) supportToken = null;
-                return;
-              case "export_diagnostics":
-                supportCalls.push({ command, args });
-                if (
-                  Object.keys(args).join() !== "token" ||
-                  args.token !== supportToken
-                )
-                  throw "Expected the current preview token only.";
-                supportToken = null;
-                return "mastervpn-support-test.json";
+                return '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}';
               case "runtime_status":
                 return {
                   platform: "linux",
@@ -206,6 +220,24 @@ async function desktopFixture(
                 materialToken = null;
                 if (String(args.content).includes("PostUp"))
                   throw "Executable hooks are not allowed.";
+                if (String(args.content).includes("AES-128-CBC")) {
+                  if (!args.allowLegacyCrypto)
+                    return {
+                      kind: "needsLegacyCrypto",
+                      algorithms: ["AES-128-CBC", "SHA1"],
+                    };
+                  Object.assign(summary, {
+                    protocol: "OpenVPN",
+                    addresses: [],
+                    routes: [],
+                    dnsServers: [],
+                    routing: "serverAssigned",
+                    legacyCrypto: true,
+                    warnings: [
+                      "Legacy encryption allowed for this profile: AES-128-CBC, SHA1.",
+                    ],
+                  });
+                }
                 if (String(args.content).includes("ca external.pem")) {
                   materialToken = "material-token";
                   return {
@@ -316,10 +348,16 @@ async function desktopFixture(
   );
 }
 
-async function importOffice(page: Page) {
+/** Import lives on the Connections page. */
+async function openImport(page: Page) {
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page
-    .getByRole("button", { name: "Import profile", exact: true })
+    .getByRole("button", { name: /^Import (profile|your first profile)$/ })
     .click();
+}
+
+async function importOffice(page: Page) {
+  await openImport(page);
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "Office.conf",
     mimeType: "text/plain",
@@ -341,17 +379,8 @@ test("first-run guidance exposes setup checks and opens the existing import flow
   await page.goto("/");
   const guide = page.getByRole("region", { name: "Getting started" });
   await expect(guide).toBeVisible();
-  await expect(guide).toContainText("no MasterVPN account is required");
-  await expect(guide).toContainText("An earlier session may still be active");
-  await guide
-    .getByText("Installation and permission checks", { exact: true })
-    .click();
-  await expect(
-    guide.getByText("WireGuard tools", { exact: true }),
-  ).toBeVisible();
-  await expect(
-    guide.getByText("Detected prerequisites do not confirm", { exact: false }),
-  ).toBeVisible();
+  await expect(guide).toContainText("WireGuard .conf or OpenVPN .ovpn");
+  await expect(guide).toContainText("The VPN controller is not running.");
   await guide.getByRole("button", { name: "View setup checks" }).click();
   await expect(
     page.getByRole("heading", { name: "App readiness" }),
@@ -453,13 +482,9 @@ test("browser preview is honest, responsive, and supports theme preference", asy
   await expect(
     page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
-  await expect(
-    page.getByText("Traffic protection is unverified"),
-  ).toBeVisible();
+  await expect(page.getByText("This is a browser preview.")).toBeVisible();
   await page.screenshot({ path: "test-results/overview.png", fullPage: true });
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await expect(
     page.getByRole("button", { name: "Choose files", exact: true }),
   ).toBeDisabled();
@@ -484,55 +509,29 @@ test("browser preview is honest, responsive, and supports theme preference", asy
   expect(errors).toEqual([]);
 });
 
-test("support export requires a preview, sends only its token, and can be cancelled", async ({
+test("diagnostics are copied to the clipboard for a bug report", async ({
   page,
+  context,
 }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await desktopFixture(page);
   await page.goto("/");
   await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
   await page
-    .getByRole("button", { name: "Preview support report", exact: true })
+    .getByRole("button", { name: "Copy diagnostics", exact: true })
     .click();
-  const dialog = page.getByRole("dialog", { name: "Preview support report" });
-  await expect(dialog.getByLabel("Support report JSON")).toContainText(
+  await expect(
+    page.getByRole("button", { name: "Copied", exact: true }),
+  ).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain(
     '"controllerAccess": "notRunning"',
   );
-  await expect(dialog).toContainText("It does not upload the report");
-  await page.keyboard.press("Escape");
-  await expect(dialog).not.toBeVisible();
-  await expect
-    .poll(() =>
-      page.evaluate(() =>
-        (
-          window as unknown as { __SUPPORT_CALLS__: Array<{ command: string }> }
-        ).__SUPPORT_CALLS__.map((call) => call.command),
-      ),
-    )
-    .toEqual(["preview_diagnostics", "discard_diagnostics"]);
-  await page
-    .getByRole("button", { name: "Preview support report", exact: true })
-    .click();
-  await dialog.getByRole("button", { name: "Export to Downloads" }).click();
-  await expect(dialog).not.toBeVisible();
-  await expect(
-    page
-      .getByRole("status")
-      .filter({ hasText: "Saved mastervpn-support-test.json" }),
-  ).toBeVisible();
   const calls = await page.evaluate(
     () =>
-      (
-        window as unknown as {
-          __SUPPORT_CALLS__: Array<{
-            command: string;
-            args: Record<string, unknown>;
-          }>;
-        }
-      ).__SUPPORT_CALLS__,
+      (window as unknown as { __SUPPORT_CALLS__: Array<{ command: string }> })
+        .__SUPPORT_CALLS__,
   );
-  expect(calls.filter((call) => call.command === "export_diagnostics")).toEqual(
-    [{ command: "export_diagnostics", args: { token: "support-preview" } }],
-  );
+  expect(calls).toEqual([{ command: "diagnostics_report", args: {} }]);
 });
 
 test("import, inspect, rename and delete a session profile through typed commands", async ({
@@ -540,9 +539,7 @@ test("import, inspect, rename and delete a session profile through typed command
 }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await page
     .getByLabel("Choose VPN configuration")
     .setInputFiles("tests/fixtures/wireguard-test.conf");
@@ -575,9 +572,7 @@ test("import, inspect, rename and delete a session profile through typed command
     .getByLabel("Connection name", { exact: true })
     .fill("Work network");
   await page.getByRole("button", { name: "Save name" }).click();
-  await expect(
-    page.getByRole("heading", { name: "Work network" }),
-  ).toBeVisible();
+  await expect(page.getByText("Work network", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await page
     .getByRole("button", { name: "Delete connection", exact: true })
@@ -590,9 +585,7 @@ test("import, inspect, rename and delete a session profile through typed command
 test("a profile and its files can be selected together", async ({ page }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   const pem = (text: string) => ({
     mimeType: "text/plain",
     buffer: Buffer.from(text),
@@ -628,9 +621,7 @@ test("separate files are selected explicitly and reviewed before saving", async 
 }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "Office.ovpn",
     mimeType: "text/plain",
@@ -710,8 +701,13 @@ test("separate files are selected explicitly and reviewed before saving", async 
     .getByLabel("Server endpoint")
     .fill("192.0.2.12:1194");
   await editor.getByRole("button", { name: "Review changes" }).click();
-  await expect(editor).toContainText("[2001:db8::4]:443 (tcp6-client)");
-  await expect(editor).toContainText("192.0.2.12:1194 (udp)");
+  const servers = editor.getByRole("listitem");
+  await expect(servers.filter({ hasText: "[2001:db8::4]:443" })).toContainText(
+    "TCP · IPv6",
+  );
+  await expect(servers.filter({ hasText: "192.0.2.12:1194" })).toContainText(
+    "UDP",
+  );
   await editor.getByRole("button", { name: "Back to settings" }).click();
   await expect(
     editor.getByRole("group", { name: "Server 1" }).getByLabel("Transport"),
@@ -737,14 +733,63 @@ test("separate files are selected explicitly and reviewed before saving", async 
   await editor.getByRole("button", { name: "Cancel", exact: true }).click();
 });
 
+test("legacy encryption needs explicit per-profile consent before review", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await openImport(page);
+  await page.getByLabel("Choose VPN configuration").setInputFiles({
+    name: "Gate.ovpn",
+    mimeType: "text/plain",
+    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\n"),
+  });
+  await expect(
+    page.getByRole("heading", { name: "Allow legacy encryption?" }),
+  ).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText("AES-128-CBC, SHA1");
+  const next = page.getByRole("button", { name: "Continue", exact: true });
+  await expect(next).toBeDisabled();
+  await page
+    .getByRole("checkbox", { name: /Allow legacy encryption for this profile/ })
+    .check();
+  await next.click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  await expect(page.getByRole("dialog")).toContainText(
+    "Legacy encryption allowed",
+  );
+  const calls = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __IMPORT_CALLS__: Array<{
+            command: string;
+            args: Record<string, unknown>;
+          }>;
+        }
+      ).__IMPORT_CALLS__,
+  );
+  expect(
+    calls
+      .filter((call) => call.command === "preview_import")
+      .map((call) => call.args.allowLegacyCrypto),
+  ).toEqual([false, true]);
+  await page
+    .getByRole("button", { name: "Save connection", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toHaveCount(0);
+});
+
 test("invalid import reports the backend error without creating a profile", async ({
   page,
 }) => {
   await desktopFixture(page);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Import profile", exact: true })
-    .click();
+  await openImport(page);
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "unsafe.conf",
     mimeType: "text/plain",
@@ -758,8 +803,49 @@ test("invalid import reports the backend error without creating a profile", asyn
   ).not.toBeVisible();
   await page.keyboard.press("Escape");
   await expect(
-    page.getByRole("heading", { name: "Add your first connection" }),
+    page.getByRole("heading", { name: "No connections yet" }),
   ).toBeVisible();
+});
+
+test("the controller log streams new records at the chosen level", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
+  const log = page.getByRole("region", { name: "Controller log" });
+  const rows = log.getByRole("listitem");
+  // Info and above by default; the error arrives on a later read.
+  await expect(rows).toHaveCount(3);
+  await expect(rows.last()).toContainText(
+    "ErrorsessionSession 0a1b2c3d: Connecting → Failed.",
+  );
+  await expect(rows.first()).toContainText("Info");
+  await expect(log).not.toContainText("polkit authorized");
+  const calls = () =>
+    page.evaluate(() => Reflect.get(window, "__LOG_CALLS__") as string[]);
+  // Reads continue from the last record seen. (Development mode starts the
+  // reader twice; the first one's records are discarded, as the count shows.)
+  const cursors = (await calls()).filter((after) => after !== null);
+  expect(cursors[0]).toBe("3");
+  await expect.poll(async () => (await calls()).at(-1)).toBe("4");
+
+  const level = log.getByLabel("Lowest level shown");
+  await level.selectOption("debug");
+  await expect(rows).toHaveCount(4);
+  await level.selectOption("error");
+  await expect(rows).toHaveCount(1);
+
+  await log.getByRole("button", { name: "Pause" }).click();
+  const paused = (await calls()).length;
+  await page.waitForTimeout(1500);
+  expect(await calls()).toHaveLength(paused);
+  await log.getByRole("button", { name: "Resume" }).click();
+  await expect.poll(async () => (await calls()).length).toBeGreaterThan(paused);
+  // The level is remembered.
+  await page.reload();
+  await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
+  await expect(log.getByLabel("Lowest level shown")).toHaveValue("error");
 });
 
 test("diagnostics displays native prerequisite failures without implying protection", async ({
@@ -777,7 +863,6 @@ test("diagnostics displays native prerequisite failures without implying protect
     }),
   ).toBeVisible();
   await expect(page.getByText("Missing", { exact: true })).toHaveCount(2);
-  await expect(
-    page.getByText("Traffic protection is unverified"),
-  ).toBeVisible();
+  // The protection row reports no state it was not given.
+  await expect(page.getByText("No controller report")).toBeVisible();
 });

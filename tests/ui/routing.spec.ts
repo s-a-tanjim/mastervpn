@@ -1,0 +1,865 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import type {
+  ConnectionSnapshot,
+  DomainRulesInput,
+} from "../../apps/desktop/src/bindings/models";
+import catalog from "../../apps/desktop/src/domain-groups.json";
+import { quitFixture } from "./quit-fixture";
+
+declare global {
+  interface Window {
+    __ROUTING_CALLS__: Array<{
+      destinations: string[] | null;
+      domains: DomainRulesInput | null;
+    }>;
+  }
+}
+
+const ENTRIES = "Networks, names and groups";
+
+/** Types into a destination's one field and adds what was typed. */
+async function addEntries(map: Locator, text: string) {
+  await map.getByLabel(ENTRIES).fill(text);
+  await map.getByLabel(ENTRIES).press("Enter");
+}
+
+// This exercises the map's wiring and the connection input it produces.
+// Route authorization and DNS coverage are enforced and tested natively in Rust.
+async function routingFixture(page: Page, others: string[] = []) {
+  await quitFixture(page);
+  await page.addInitScript((others) => {
+    Object.defineProperty(window, "isTauri", { value: true });
+    const id = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+    const idle: ConnectionSnapshot = {
+      session: null,
+      phase: "disconnected",
+      protection: "off",
+      sequence: "0",
+      cleanupRequired: false,
+      routing: null,
+      history: { events: [], truncated: false },
+      retryCount: 0,
+      failure: null,
+      statistics: null,
+    };
+    let snapshot = idle;
+    const record = {
+      id,
+      name: "Office",
+      storage: "session",
+      revision: 1,
+      summary: {
+        protocol: "WireGuard",
+        addresses: ["10.8.0.2/32", "fd00::2/128"],
+        endpoints: ["192.0.2.2:51820"],
+        dnsServers: ["10.8.0.1"],
+        routes: ["0.0.0.0/0", "::/0"],
+        peerCount: 1,
+        routing: "full",
+        warnings: [],
+      },
+    };
+    // Further full-tunnel profiles, each with its own DNS server.
+    const records = [
+      record,
+      ...others.map((name, index) => ({
+        ...record,
+        id: `00000000-0000-4000-8000-00000000000${index + 1}`,
+        name,
+        summary: { ...record.summary, dnsServers: [`10.9.${index}.1`] },
+      })),
+    ];
+    const byId = (value: unknown) =>
+      records.find((profile) => profile.id === value);
+    const calls: Array<{
+      destinations: string[] | null;
+      domains: DomainRulesInput | null;
+    }> = [];
+    Object.defineProperty(window, "__ROUTING_CALLS__", { value: calls });
+    const status = () => ({
+      platform: "linux",
+      version: "test",
+      controllerAvailable: true,
+      supportedProtocols: ["WireGuard"],
+      controllerReachable: true,
+      checks: [],
+      connection: structuredClone(snapshot),
+      message: "Experimental Linux lab mode.",
+    });
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      value: {
+        transformCallback: (
+          callback: Parameters<typeof window.__QUIT__.register>[0],
+        ) => window.__QUIT__.register(callback),
+        invoke: async (command: string, args: Record<string, unknown> = {}) => {
+          if (window.__QUIT__.handles(command))
+            return window.__QUIT__.invoke(command, args);
+          switch (command) {
+            case "profile_storage_status":
+              return false;
+            case "runtime_status":
+              return status();
+            case "direct_network":
+              return {
+                interface: "eth0",
+                address: "192.168.7.20",
+                gateway: "192.168.7.1",
+              };
+            case "direct_statistics":
+              return {
+                interface: "eth0",
+                downloadBytesPerSecond: "2048",
+                uploadBytesPerSecond: "512",
+                latency: { roundTripMicros: 3200 },
+              };
+            case "list_profiles":
+              return structuredClone(records);
+            case "wireguard_connection_options":
+              return {
+                profile: structuredClone(byId(args.id)),
+                requiresBootstrapDns: false,
+              };
+            case "connect_profile": {
+              const input = args.input as {
+                expectedRevision: number;
+                destinations: string[] | null;
+                domains: DomainRulesInput | null;
+              };
+              if (!byId(args.id) || input.expectedRevision !== 1)
+                throw "Review the current profile first.";
+              calls.push({
+                destinations: input.destinations,
+                domains: input.domains,
+              });
+              snapshot = {
+                ...idle,
+                session: {
+                  id: "22222222-2222-4222-8222-222222222222",
+                  profileId: args.id as string,
+                  profileRevision: 1,
+                },
+                phase: "connected",
+                protection: "enforcing",
+                routing: {
+                  mode: input.destinations?.includes("::/0")
+                    ? "exceptSelected"
+                    : "split",
+                  destinationCount: input.destinations?.length ?? 2,
+                  localNetworksExcluded: false,
+                  ...(input.domains && {
+                    domains: {
+                      patterns:
+                        input.domains.tunnel.length +
+                        input.domains.direct.length,
+                      tunnelAddresses: 0,
+                      directAddresses: 2,
+                      withheld: 0,
+                    },
+                  }),
+                },
+                sequence: "1",
+                statistics: {
+                  sequence: "1",
+                  elapsedMillis: "1000",
+                  connectedMillis: "1000",
+                  receivedBytes: "4096",
+                  sentBytes: "1024",
+                  downloadBytesPerSecond: "1048576",
+                  uploadBytesPerSecond: "30720",
+                  totalsComplete: true,
+                  current: true,
+                  handshake: null,
+                  latency: { roundTripMicros: 42000 },
+                },
+              };
+              return status();
+            }
+            default:
+              throw `Unexpected command: ${command}`;
+          }
+        },
+      },
+    });
+  }, others);
+}
+
+/** The "When you connect" card and the tag for what an exit takes unlisted. */
+const outcomeOf = (page: Page) =>
+  page.getByRole("region", { name: "When you connect" });
+const scope = (page: Page, exit: "tunnel" | "direct") =>
+  outcomeOf(page).locator(`[data-scope="${exit}"]`);
+
+/** Drag a destination's dot the way a person does: press, travel, release. */
+async function dragDot(
+  page: Page,
+  rule: ReturnType<Page["locator"]>,
+  to: { x: number; y: number },
+) {
+  const dot = (await rule.locator(".routing-port-out").boundingBox())!;
+  await page.mouse.move(dot.x + dot.width / 2, dot.y + dot.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(to.x - 40, to.y, { steps: 6 });
+  await page.mouse.move(to.x, to.y, { steps: 4 });
+}
+
+test("a destination wired to Direct is carved out of the tunnel and offered on connect", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await expect(map.locator(".routing-state")).toHaveText("No saved map");
+  await expect(map.locator(".routing-wire")).toHaveCount(1);
+  const address = map.locator(
+    '.routing-exit[data-exit="direct"] .routing-tagged',
+  );
+  await expect(address).toContainText("192.168.7.20");
+  await expect(address.locator(".routing-tag")).toHaveText("eth0");
+  const save = map.getByRole("button", { name: "Save routing" });
+  await expect(save).toBeDisabled();
+
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Home network");
+  await addEntries(map, "192.168.7.9/16");
+  const rule = map.getByRole("listitem").filter({ hasText: "Home network" });
+  await expect(rule).toContainText("Not connected");
+  await expect(rule).toContainText("192.168.0.0/16");
+  await expect(map.locator(".routing-wire")).toHaveCount(1);
+
+  const direct = map.locator('.routing-exit[data-exit="direct"]');
+  const target = (await direct.boundingBox())!;
+  await dragDot(page, rule, {
+    x: target.x + target.width / 2,
+    y: target.y + target.height / 2,
+  });
+  await expect(direct).toHaveAttribute("data-over", "");
+  await expect(map.locator(".routing-wire-held")).toHaveCount(1);
+  await page.mouse.up();
+  await expect(rule.locator(".routing-via")).toHaveText("Direct");
+  await expect(map.locator('.routing-wire[data-exit="direct"]')).toHaveCount(1);
+  await expect(map.getByText("Unsaved changes")).toBeVisible();
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  await expect(outcomeOf(page).locator("[data-kind]")).toHaveText([
+    "192.168.0.0/16",
+  ]);
+
+  await save.click();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
+  expect(
+    await page.evaluate(() => localStorage.getItem("mastervpn-routing-map")),
+  ).toContain("192.168.7.9/16");
+
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+  await expect(dialog.getByText("192.169.0.0/16")).toBeVisible();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  // 16 IPv4 networks around the carved-out /16, plus all of IPv6.
+  expect(call.destinations).toHaveLength(17);
+  expect(call.destinations).toContain("::/0");
+  expect(call.destinations).toContain("192.169.0.0/16");
+  expect(call.destinations).not.toContain("192.168.0.0/16");
+  expect(call.destinations).not.toContain("0.0.0.0/0");
+  expect(call.domains).toBeNull();
+
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await expect(
+    map.locator(".routing-state").getByText("In use", { exact: true }),
+  ).toBeVisible();
+  await expect(map.getByText("connected without this map")).toBeHidden();
+
+  // Each exit's speed and latency: the session's for Tunnel, the
+  // interface's own for Direct.
+  const tunnel = map.locator('.routing-exit[data-exit="tunnel"]');
+  await expect(tunnel).toContainText("Speed1.0 MiB/s30.0 KiB/s");
+  await expect(tunnel).toContainText("Latency42 ms");
+  await expect(direct).toContainText("Speed2.0 KiB/s512 B/s");
+  await expect(direct).toContainText("Latency3.2 ms");
+});
+
+test("an exit shows no speed or latency until they are measured", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const direct = map.locator('.routing-exit[data-exit="direct"]');
+  await expect(direct).toContainText("Latency3.2 ms");
+  // Disconnected: the tunnel has nothing to show.
+  const tunnel = map.locator('.routing-exit[data-exit="tunnel"]');
+  await expect(tunnel).not.toContainText("Speed");
+  await expect(tunnel).not.toContainText("Latency");
+});
+
+test("a dot dropped away from an exit unplugs, and the keyboard choice rewires it", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await addEntries(map, "10.20.0.0/16");
+  const rule = map.getByRole("listitem").filter({ hasText: "Destination 1" });
+  await map.getByRole("radio", { name: "Direct" }).check();
+  await expect(rule.locator(".routing-via")).toHaveText("Direct");
+  await expect(map.locator(".routing-wire")).toHaveCount(2);
+
+  const board = (await map.locator(".routing-board").boundingBox())!;
+  await dragDot(page, rule, {
+    x: board.x + board.width / 2 + 60,
+    y: board.y + board.height - 12,
+  });
+  await page.mouse.up();
+  await expect(rule.locator(".routing-via")).toHaveText("Not connected");
+  await expect(map.locator(".routing-wire")).toHaveCount(1);
+
+  // "Everything else" always has an exit: an empty drop leaves it wired.
+  const fallback = map
+    .getByRole("listitem")
+    .filter({ hasText: "Everything else" });
+  await dragDot(page, fallback, {
+    x: board.x + board.width / 2 + 60,
+    y: board.y + board.height - 12,
+  });
+  await page.mouse.up();
+  await expect(fallback.locator(".routing-via")).toHaveText("Tunnel");
+
+  await addEntries(map, "www.*.example.com");
+  // The problem is reported under the field it is about.
+  await expect(rule.locator(".routing-editor")).toContainText(
+    "A wildcard must be a whole first label",
+  );
+  await expect(map.getByLabel(ENTRIES)).toHaveAttribute("aria-invalid", "true");
+  await expect(rule.locator('[data-kind="invalid"]')).toHaveText(
+    "www.*.example.com",
+  );
+  await expect(
+    map.getByRole("button", { name: "Save routing" }),
+  ).toBeDisabled();
+  await map.getByRole("button", { name: "Discard changes" }).click();
+  await expect(
+    map.getByRole("list", { name: "Destinations" }).getByRole("listitem"),
+  ).toHaveCount(2);
+});
+
+test("names in a destination become domain rules and are offered on connect", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await expect(map.getByText("Limits of domain rules")).toBeVisible();
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Streaming");
+  await addEntries(
+    map,
+    "https://Video.test/watch?v=1, *.cdn.test, 192.0.2.0/24",
+  );
+  const rule = map.getByRole("listitem").filter({ hasText: "Streaming" });
+  await expect(rule).toContainText("is read as video.test");
+  await expect(rule.locator('[data-kind="name"]')).toHaveText([
+    "video.test",
+    "*.cdn.test",
+  ]);
+  await expect(rule.locator('[data-kind="network"]')).toHaveText([
+    "192.0.2.0/24",
+  ]);
+  await map.getByRole("radio", { name: "Direct" }).check();
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  await expect(outcomeOf(page).locator("[data-kind]")).toHaveText([
+    "192.0.2.0/24",
+    "*.cdn.test",
+    "video.test",
+  ]);
+  await map.getByRole("button", { name: "Save routing" }).click();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
+
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(
+    dialog.getByText("Domain rules: 2 patterns direct."),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  expect(call.domains).toEqual({
+    tunnel: [],
+    direct: ["*.cdn.test", "video.test"],
+    fixed: ["192.0.2.0/24"],
+  });
+  expect(call.destinations).not.toContain("192.0.2.0/24");
+  const session = page.getByLabel("Session routing");
+  await expect(session).toContainText("Domain rules");
+  await expect(session.locator('[data-slot="badge"]')).toHaveText([
+    "All except selected destinations",
+    "25 routes",
+    "0 via tunnel",
+    "2 direct",
+  ]);
+});
+
+test("one map serves several profiles: a profile's own wires, else Tunnel's", async ({
+  page,
+}) => {
+  await routingFixture(page, ["Japan"]);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const office = map.locator(
+    '.routing-exit[data-exit="c3222a71-d5b3-4bee-960e-3c4e2a1c6c17"]',
+  );
+  const japan = map.locator(
+    '.routing-exit[data-exit="00000000-0000-4000-8000-000000000001"]',
+  );
+  await expect(office).toContainText("Follows Tunnel");
+  await expect(japan).toContainText("Follows Tunnel");
+  await expect(
+    map.locator('.routing-exit[data-exit="tunnel"] .routing-exit-line'),
+  ).toContainText("Used by");
+  await expect(
+    map.locator(
+      '.routing-exit[data-exit="tunnel"] .routing-exit-line .routing-tag',
+    ),
+  ).toHaveText(["Office", "Japan"]);
+
+  // Wire a destination to Office by dragging its dot onto Office's exit.
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Lab");
+  await addEntries(map, "10.20.0.0/16, 10.8.0.1");
+  const lab = map.getByRole("listitem").filter({ hasText: "Lab" });
+  const target = (await office.boundingBox())!;
+  await dragDot(page, lab, {
+    x: target.x + target.width / 2,
+    y: target.y + 20,
+  });
+  await expect(office).toHaveAttribute("data-over", "");
+  await page.mouse.up();
+  await expect(lab.locator(".routing-via")).toHaveText("Office");
+  await expect(office).toContainText("Only what is wired here");
+  await expect(map.locator(".routing-wire[data-path='vpn']")).toHaveCount(2);
+
+  // A Direct destination applies to both; the select does what a drag does.
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Home");
+  await addEntries(map, "192.168.0.0/16");
+  await map.getByLabel("Send through").selectOption({ label: "Direct" });
+  const home = map.getByRole("listitem").filter({ hasText: "Home" });
+  await expect(home.locator(".routing-via")).toHaveText("Direct");
+  await map.getByRole("button", { name: "Save routing" }).click();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
+
+  const outcome = outcomeOf(page);
+  await expect(outcome.locator("[data-kind]")).toHaveText([
+    "10.8.0.1/32",
+    "10.20.0.0/16",
+  ]);
+  await expect(scope(page, "direct")).toHaveText("Everything else");
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  let dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+  await expect(dialog.getByText("From your routing map")).toBeVisible();
+  await expect(dialog.getByText("10.8.0.1/32")).toBeVisible();
+  await expect(dialog.getByText("10.20.0.0/16")).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await outcome.getByLabel("Profile").selectOption({ label: "Japan" });
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  await expect(outcome.locator("[data-kind]")).toHaveText(["192.168.0.0/16"]);
+  await expect(scope(page, "direct")).toHaveCount(0);
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  dialog = page.getByRole("dialog", { name: "Connect Japan" });
+  await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  // Tunnel's part: everything, minus the Direct network; not Office's Lab.
+  expect(call.destinations).toHaveLength(17);
+  expect(call.destinations).toContain("::/0");
+  expect(call.destinations).not.toContain("192.168.0.0/16");
+  expect(call.destinations).not.toContain("10.20.0.0/16");
+});
+
+test("long entries and profile names stay inside the destinations column", async ({
+  page,
+}) => {
+  await routingFixture(page, [
+    "Server 203.0.113.126 tcp 443",
+    "Relay relay.example.net udp 1194",
+  ]);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await addEntries(map, "192.0.2.90/32");
+  // A URL is read as its hostname, and the hint quotes the whole URL.
+  await addEntries(
+    map,
+    "https://downloads.example.com/releases/stable/latest/notes.html",
+  );
+  await expect(map.locator(".routing-issue").first()).toContainText(
+    "downloads.example.com",
+  );
+
+  const exits = (await map.locator(".routing-column-exits").boundingBox())!;
+  const field = (await map.getByLabel(ENTRIES).boundingBox())!;
+  for (const card of await map.locator(".routing-rule").all()) {
+    const box = (await card.boundingBox())!;
+    expect(box.x + box.width).toBeLessThan(exits.x);
+  }
+  const editor = (await map.locator(".routing-editor").boundingBox())!;
+  const select = (await map.getByLabel("Send through").boundingBox())!;
+  expect(select.x + select.width).toBeLessThanOrEqual(editor.x + editor.width);
+  expect(field.x + field.width).toBeLessThanOrEqual(editor.x + editor.width);
+});
+
+test("an open destination collapses on an outside click or Escape", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const destinations = map
+    .getByRole("list", { name: "Destinations" })
+    .getByRole("listitem");
+  const add = map.getByRole("button", { name: "Add destination" });
+
+  // An added destination left untouched goes away when it collapses,
+  // even when the outside click adds the next one.
+  await add.click();
+  await expect(destinations).toHaveCount(3);
+  await add.click();
+  await expect(destinations).toHaveCount(3);
+  // Typed text is added when the field is left.
+  await map.getByLabel(ENTRIES).fill("10.20.0.0/16");
+  const rule = destinations.filter({ hasText: "Destination 2" });
+  await expect(destinations.filter({ hasText: "Destination 1" })).toHaveCount(
+    0,
+  );
+  const face = rule.locator(".routing-node-face");
+  await expect(face).toHaveAttribute("aria-expanded", "true");
+
+  // Clicks inside the card keep it open.
+  await map.getByLabel("Name", { exact: true }).click();
+  await expect(face).toHaveAttribute("aria-expanded", "true");
+
+  await map.getByRole("heading", { name: "Routing map" }).click();
+  await expect(face).toHaveAttribute("aria-expanded", "false");
+  await expect(destinations).toHaveCount(3);
+
+  // Escape collapses without reverting and returns focus to the card.
+  await face.click();
+  await map.getByLabel(ENTRIES).fill("10.30.0.0/16");
+  await page.keyboard.press("Escape");
+  await expect(face).toHaveAttribute("aria-expanded", "false");
+  await expect(face).toBeFocused();
+  await expect(rule.locator(".routing-node-text")).toContainText(
+    "10.30.0.0/16",
+  );
+
+  // Opening another card closes this one.
+  await face.click();
+  await destinations
+    .filter({ hasText: "Everything else" })
+    .locator(".routing-node-face")
+    .click();
+  await expect(face).toHaveAttribute("aria-expanded", "false");
+});
+
+test("a built-in group attached to a destination is offered on connect", async ({
+  page,
+}) => {
+  const netflix = catalog.groups.find(
+    (group) => group.id === "builtin:netflix",
+  )!.entries;
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("TV");
+  await map.getByLabel(ENTRIES).fill("netf");
+  await page
+    .getByRole("listbox", { name: "Suggestions" })
+    .getByRole("option", { name: "Netflix" })
+    .click();
+  await expect(map.getByLabel(ENTRIES)).toBeFocused();
+  const rule = map.getByRole("listitem").filter({ hasText: "TV" });
+  await expect(rule.locator(".routing-group-chip")).toHaveText(
+    `Netflix${netflix.length}`,
+  );
+  await map.getByRole("radio", { name: "Direct" }).check();
+  await expect(rule.locator(".routing-node-text small")).toHaveText("Netflix");
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  // A long list folds behind a tag that opens it in place.
+  const names = outcomeOf(page).locator('[data-kind="name"]');
+  await expect(names).toHaveCount(6);
+  await outcomeOf(page)
+    .getByRole("button", { name: `Show all ${netflix.length} domains` })
+    .click();
+  await expect(names).toHaveCount(netflix.length);
+  await outcomeOf(page)
+    .getByRole("button", { name: "Show fewer domains" })
+    .click();
+  await expect(names).toHaveCount(6);
+  await map.getByRole("button", { name: "Save routing" }).click();
+  await expect(map.locator(".routing-state")).toHaveText("Saved");
+
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(
+    dialog.getByText(`Domain rules: ${netflix.length} patterns direct.`),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  expect(call.domains).toEqual({ tunnel: [], direct: netflix, fixed: [] });
+});
+
+test("a new destination holding only a group stays after an outside click", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const destinations = map.getByRole("list", { name: "Destinations" });
+  const rules = destinations.locator(".routing-rule");
+  // Left as added, it goes away again.
+  const before = await rules.count();
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await expect(rules).toHaveCount(before + 1);
+  await map.getByRole("heading", { name: "Routing map" }).click();
+  await expect(rules).toHaveCount(before);
+
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await addEntries(map, "Netflix");
+  await map.getByRole("heading", { name: "Routing map" }).click();
+  await expect(rules).toHaveCount(before + 1);
+  const added = rules.filter({ hasText: /Destination \d+/ });
+  await expect(added.locator(".routing-node-text small")).toHaveText("Netflix");
+  await expect(added.locator(".routing-node-face")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+});
+
+test("one field takes a destination's networks, names and groups", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await map.getByRole("button", { name: "Add destination" }).click();
+  const field = map.getByLabel(ENTRIES);
+  const rule = map.locator(".routing-rule[data-open]");
+  const list = page.getByRole("listbox", { name: "Suggestions" });
+  const options = list.getByRole("option");
+  const groups = rule.locator(".routing-group-chip");
+
+  // A name that a group holds suggests the group; Enter adds what was typed.
+  await field.fill("www.netflix.com");
+  await expect(options).toHaveText(["Netflixnetflix.com"]);
+  await field.press("Enter");
+  await expect(rule.locator('[data-kind="name"]')).toHaveText([
+    "www.netflix.com",
+  ]);
+  await expect(groups).toHaveCount(0);
+  await expect(field).toHaveValue("");
+
+  // The arrow keys reach the suggestion instead.
+  await field.fill("netflix.com");
+  await field.press("ArrowDown");
+  await field.press("Enter");
+  await expect(groups).toHaveCount(1);
+  await expect(field).toHaveValue("");
+
+  // A comma adds too, and a group's exact name attaches the group.
+  await field.pressSequentially("10.20.0.0/16,youtube,");
+  await expect(groups).toContainText(["Netflix", "YouTube"]);
+  await expect(rule.locator('[data-kind="network"]')).toHaveText([
+    "10.20.0.0/16",
+  ]);
+
+  // Backspace in the empty input takes the last entry back to change it,
+  // and so does clicking an entry.
+  await field.press("Backspace");
+  await expect(field).toHaveValue("10.20.0.0/16");
+  await field.fill("10.30.0.0/16");
+  await rule.getByRole("button", { name: "Edit www.netflix.com" }).click();
+  await expect(field).toHaveValue("www.netflix.com");
+  await expect(field).toBeFocused();
+  await field.press("Enter");
+  await expect(rule.locator('[data-kind="network"]')).toHaveText([
+    "10.30.0.0/16",
+  ]);
+
+  // Pasted lines each become an entry or a group.
+  await field.evaluate((element, text) => {
+    const data = new DataTransfer();
+    data.setData("text", text);
+    element.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: data,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  }, "192.0.2.0/24\n*.example.com\nZoom");
+  await expect(rule.locator('[data-kind="network"]')).toHaveText([
+    "10.30.0.0/16",
+    "192.0.2.0/24",
+  ]);
+  await expect(rule.locator('[data-kind="name"]')).toHaveText([
+    "www.netflix.com",
+    "*.example.com",
+  ]);
+  await expect(groups).toHaveCount(3);
+
+  // The arrow button lists the groups still free. Escape closes the list
+  // and leaves the card open.
+  await rule.getByRole("button", { name: "Show groups" }).click();
+  await expect(list.getByRole("option", { name: "GitHub" })).toBeVisible();
+  await expect(list.getByRole("option", { name: "Netflix" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(options).toHaveCount(0);
+  await expect(rule).toHaveCount(1);
+  await rule.getByRole("button", { name: "Remove Zoom" }).click();
+  await expect(groups).toHaveCount(2);
+
+  // Text still in the input is kept when a click outside closes the card.
+  const rules = map.locator(".routing-rule");
+  const count = await rules.count();
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await expect(rules).toHaveCount(count + 1);
+  await map.getByLabel(ENTRIES).fill("example.org");
+  await map.getByRole("heading", { name: "Routing map" }).click();
+  await expect(rules).toHaveCount(count + 1);
+  await expect(
+    rules.filter({ hasText: /Destination \d+/ }).last(),
+  ).toContainText("example.org");
+});
+
+test("custom groups are edited in the groups sheet, and overlaps follow map order", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const groupsButton = map.locator(".routing-groups-button");
+  await groupsButton.click();
+  const sheet = page.getByRole("dialog", { name: "Groups" });
+  await sheet.getByRole("button", { name: "Netflix" }).click();
+  await expect(sheet.locator('[data-kind="name"]').first()).toBeVisible();
+  await sheet.getByRole("button", { name: /^Netflix/ }).click();
+  await expect(sheet.locator('[data-kind="name"]')).toHaveCount(0);
+  // A full hostname finds the group whose entry covers it, and opens it.
+  const search = sheet.getByRole("searchbox", { name: "Search groups" });
+  await search.fill("www.netflix.com");
+  await expect(sheet.locator(".routing-group-row")).toHaveCount(1);
+  await expect(sheet.locator('[data-kind="name"]')).toHaveText(["netflix.com"]);
+  await search.fill("no-such-group");
+  await expect(sheet).toContainText("No group has “no-such-group”.");
+  // A new group opens at once, with the search cleared.
+  await sheet.getByRole("button", { name: "New group" }).click();
+  await expect(search).toHaveValue("");
+  await expect(sheet.getByLabel("Name", { exact: true })).toBeFocused();
+  await expect(sheet.locator(".routing-group-row[data-open]")).toHaveCount(1);
+  const entries = sheet.getByLabel("Networks and names");
+  await entries.fill("a.*.test");
+  await expect(sheet).toContainText("A wildcard must be a whole first label");
+  await expect(entries).toHaveAttribute("aria-invalid", "true");
+  // The page behind the open sheet is hidden from the accessibility tree.
+  await expect(page.locator(".routing-groups-button")).toHaveAttribute(
+    "data-issue",
+    "",
+  );
+  await sheet.getByLabel("Name", { exact: true }).fill("Lab");
+  await entries.fill("lab.test, 192.0.2.0/24");
+  await expect(entries).not.toHaveAttribute("aria-invalid");
+  await page.keyboard.press("Escape");
+  await expect(sheet).toBeHidden();
+  await expect(groupsButton).not.toHaveAttribute("data-issue");
+
+  const destinations = map.getByRole("list", { name: "Destinations" });
+  for (const [name, exit] of [
+    ["Home", "Direct"],
+    ["Work", "Tunnel"],
+  ]) {
+    await map.getByRole("button", { name: "Add destination" }).click();
+    await map.getByLabel("Name", { exact: true }).fill(name);
+    await addEntries(map, "lab");
+    await map.getByRole("radio", { name: exit }).check();
+  }
+  const outcome = page.getByRole("region", { name: "When you connect" });
+  const rows = outcome.getByRole("row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(1)).toHaveText(
+    "lab.testHome, DirectWorkHigher on the map",
+  );
+  const work = destinations.getByRole("listitem").filter({ hasText: "Work" });
+  await expect(work).toContainText(
+    "2 entries of “Lab” are also in “Home”, which is applied.",
+  );
+
+  // Work is open: moving it up makes it the one applied.
+  await map.getByRole("button", { name: "Move up" }).click();
+  await expect(destinations.getByRole("listitem").first()).toContainText(
+    "Work",
+  );
+  await expect(rows.nth(1)).toHaveText(
+    "lab.testWork, TunnelHomeHigher on the map",
+  );
+  await expect(map.getByRole("button", { name: "Move up" })).toBeDisabled();
+  await map.getByRole("button", { name: "Move down" }).click();
+  await expect(rows.nth(1)).toHaveText(
+    "lab.testHome, DirectWorkHigher on the map",
+  );
+
+  await map.getByRole("button", { name: "Remove Lab" }).click();
+  await expect(
+    outcome.getByText("Applied where destinations overlap"),
+  ).toBeHidden();
+  await expect(work.locator(".routing-group-chip")).toHaveCount(0);
+
+  await groupsButton.click();
+  await expect(sheet).toContainText("Used by Home");
+  // Groups start closed; one in use asks before it is deleted.
+  await expect(sheet.getByLabel("Networks and names")).toHaveCount(0);
+  await sheet.getByRole("button", { name: "Lab" }).click();
+  await sheet.getByRole("button", { name: "Delete Lab" }).click();
+  await expect(sheet).toContainText("Removes it from Home.");
+  await sheet.getByRole("button", { name: "Keep" }).click();
+  await sheet.getByRole("button", { name: "Delete Lab" }).click();
+  await sheet.getByRole("button", { name: "Delete group" }).click();
+  await expect(sheet.locator('[data-group^="group-"]')).toHaveCount(0);
+
+  // A built-in is read-only; its copy is an ordinary group.
+  await sheet.getByRole("button", { name: "Zoom" }).click();
+  await sheet.getByRole("button", { name: "Copy Zoom to your groups" }).click();
+  await expect(sheet.getByLabel("Name", { exact: true })).toHaveValue(
+    "Zoom copy",
+  );
+  await expect(sheet.getByLabel("Networks and names")).toHaveValue(/zoom/);
+  await sheet.getByRole("button", { name: "Delete Zoom copy" }).click();
+  await expect(sheet.getByLabel("Networks and names")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  const home = destinations.getByRole("listitem").filter({ hasText: "Home" });
+  await expect(home.locator(".routing-node-text small")).toHaveText(
+    "Nothing added yet",
+  );
+});

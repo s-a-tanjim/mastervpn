@@ -41,6 +41,9 @@ pub enum FailureCode {
     UnsupportedConfiguration,
     EngineFailed,
     PolicyVerificationFailed,
+    /// The server assigned no DNS server the tunnel can reach; the profile
+    /// needs DNS servers of its own.
+    DnsMissing,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,
@@ -68,6 +71,15 @@ pub struct HandshakeStatistics {
     pub latest_unix_seconds: Option<String>,
 }
 
+/// Round trip of a probe: through the tunnel to the session's DNS server, or
+/// out of the Direct interface to its gateway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LatencyStatistics {
+    /// Absent when the latest probe got no reply.
+    pub round_trip_micros: Option<u32>,
+}
+
 /// Counters and times are decimal strings so the desktop never rounds u64 values.
 /// These are observations, not a claim that a peer is currently reachable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -83,6 +95,29 @@ pub struct TrafficStatistics {
     pub totals_complete: bool,
     pub current: bool,
     pub handshake: Option<HandshakeStatistics>,
+    /// Present when the session has a tunnel DNS server and a probe finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latency: Option<LatencyStatistics>,
+    /// This computer's own traffic outside the tunnel, the VPN's transport
+    /// excluded, counted by the session's firewall guard in the same sample
+    /// as the tunnel counters. Absent until the guard's counters are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub direct: Option<DirectTrafficStatistics>,
+}
+
+/// Traffic outside the tunnel, with the same rules as the tunnel's figures:
+/// rates cover the same window as the tunnel's and are absent when the
+/// tunnel's are, or when this sample has no reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectTrafficStatistics {
+    pub received_bytes: String,
+    pub sent_bytes: String,
+    pub download_bytes_per_second: Option<String>,
+    pub upload_bytes_per_second: Option<String>,
+    pub totals_complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -107,8 +142,65 @@ pub struct ConnectionHistory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRouting {
+    /// The routing the user chose; with `local_networks_excluded`, minus the
+    /// networks this computer was attached to when it connected.
     pub mode: crate::model::RoutingMode,
     pub destination_count: u32,
+    #[serde(default)]
+    pub local_networks_excluded: bool,
+    /// Present when the session enforces domain rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub domains: Option<DomainActivity>,
+    /// The session's DNS servers, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub dns: Option<SessionDns>,
+}
+
+/// Where the session sends name lookups.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionDns {
+    /// The tunnel's DNS servers: the profile's, or those the server assigned.
+    pub tunnel: Vec<ResolverActivity>,
+    /// This computer's own DNS servers, for names whose traffic goes direct.
+    /// Empty when `split` is off or none were found.
+    pub direct: Vec<ResolverActivity>,
+    /// Names whose traffic goes direct use `direct` (or the tunnel when it
+    /// is empty).
+    pub split: bool,
+    /// Domains the VPN assigned; their names use the tunnel.
+    pub vpn_names: Vec<String>,
+    /// This computer's own search domains; their names go direct.
+    pub network_names: Vec<String>,
+}
+
+/// One DNS server and what the session's forwarder asked it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolverActivity {
+    pub address: String,
+    /// The network interface a direct server is reached through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub interface: Option<String>,
+    pub answered: u32,
+    pub failed: u32,
+}
+
+/// What the controller's domain-rule forwarder has done this session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainActivity {
+    pub patterns: u32,
+    /// Addresses learned from answers and routed through the tunnel.
+    pub tunnel_addresses: u32,
+    /// Addresses learned from answers and sent direct.
+    pub direct_addresses: u32,
+    /// Answer records withheld because their address could not take the
+    /// ruled exit (for example IPv6 when the tunnel has none).
+    pub withheld: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

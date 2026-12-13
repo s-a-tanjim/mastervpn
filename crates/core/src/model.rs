@@ -1,4 +1,4 @@
-use crate::connection::model::ConnectionSnapshot;
+use crate::connection::model::{ConnectionSnapshot, LatencyStatistics};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -13,6 +13,10 @@ pub struct ProfileSummary {
     pub peer_count: u32,
     pub routing: RoutingMode,
     pub warnings: Vec<String>,
+    /// OpenVPN only: the user opted in to non-AEAD data-channel algorithms
+    /// (AES-CBC with HMAC) that this profile requires. Absent in older records.
+    #[serde(default)]
+    pub legacy_crypto: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -29,6 +33,8 @@ pub enum RoutingMode {
     Ipv6Only,
     Split,
     ServerAssigned,
+    /// Most of the Internet uses the tunnel; selected destinations go direct.
+    ExceptSelected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -136,12 +142,47 @@ pub struct WireGuardConnectionOptions {
     pub requires_bootstrap_dns: bool,
 }
 
+/// Domain rules from a saved routing map: hostname patterns per exit and
+/// every network the map wires by hand. Checked with
+/// `domain::DomainRules::compile` before a connection request is sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomainRulesInput {
+    pub tunnel: Vec<String>,
+    pub direct: Vec<String>,
+    pub fixed: Vec<String>,
+}
+
+/// How a connection looks up names (split DNS). Absent, every lookup uses
+/// the tunnel's DNS servers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsChoice {
+    /// Names whose traffic goes direct are looked up through this computer's
+    /// own DNS servers instead of the tunnel's.
+    pub split: bool,
+    /// Answer "no such name" for well-known DNS-over-HTTPS hosts, so browsers
+    /// fall back to system DNS and the routing map's names apply.
+    pub block_app_dns: bool,
+    /// OpenVPN only: DNS servers that replace the ones the server assigns.
+    #[serde(default)]
+    pub servers: Vec<String>,
+}
+
 #[derive(Clone, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireGuardConnectInput {
     pub expected_revision: u32,
     pub allow_bootstrap_dns: bool,
     pub destinations: Option<Vec<String>>,
+    /// Leave the networks this computer is attached to off the tunnel.
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// Only with `destinations` from the same routing map.
+    #[serde(default)]
+    pub domains: Option<DomainRulesInput>,
+    #[serde(default)]
+    pub dns: Option<DnsChoice>,
 }
 
 /// Profile-provided text. Display as untrusted plain text; never log or persist.
@@ -194,6 +235,13 @@ pub struct OpenVpnConnectInput {
     #[serde(default)]
     pub allow_bootstrap_dns: bool,
     pub destinations: Vec<String>,
+    /// Leave the networks this computer is attached to off the tunnel.
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub domains: Option<DomainRulesInput>,
+    #[serde(default)]
+    pub dns: Option<DnsChoice>,
     #[serde(default)]
     #[ts(type = "string")]
     pub username: zeroize::Zeroizing<String>,
@@ -232,13 +280,11 @@ pub enum ImportStep {
         token: String,
         required: Vec<MaterialKind>,
     },
-}
-
-#[derive(Debug, Clone, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct DiagnosticPreview {
-    pub token: String,
-    pub content: String,
+    /// The profile imports only with legacy data-channel algorithms. Nothing
+    /// is kept; preview again with explicit consent to continue.
+    NeedsLegacyCrypto {
+        algorithms: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -262,6 +308,34 @@ pub enum CheckState {
     Unverified,
     Denied,
     Blocked,
+}
+
+/// The computer's ordinary connection, outside any VPN session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectNetwork {
+    pub interface: String,
+    /// This computer's IPv4 address on that interface.
+    pub address: Option<String>,
+    pub gateway: Option<String>,
+}
+
+/// Live measurements of the Direct interface, taken by the desktop from local
+/// kernel counters and a probe to the gateway. The counters cover everything
+/// on the interface, a VPN's own encrypted packets included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectStatistics {
+    pub interface: String,
+    /// Bytes per second since the previous reading, as a decimal string.
+    /// Absent on the first reading, after a gap or a counter reset.
+    pub download_bytes_per_second: Option<String>,
+    pub upload_bytes_per_second: Option<String>,
+    /// Round trip of an ICMP echo to the gateway, sent out of this interface.
+    /// Absent until a probe finishes, or when none can be sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub latency: Option<LatencyStatistics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -485,7 +485,7 @@ fn openvpn_edits_upgrade_legacy_capability_warnings_and_replace_owned_credential
     let mut store =
         ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
     let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
-    let original = parse_import(source.to_owned().into()).unwrap();
+    let original = mastervpn_core::import::parse_import(source.to_owned().into()).unwrap();
     let saved = store.save("Legacy", &original, true).unwrap();
     let mut legacy = saved.summary.clone();
     legacy.warnings.insert(0, "OpenVPN connections and settings editing are not available yet. This profile can be saved for later use.".into());
@@ -552,4 +552,43 @@ fn expired_openvpn_profiles_can_still_be_loaded_renamed_and_deleted() {
         assert!(store.list().unwrap().is_empty());
         assert!(vault.secrets.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn stored_legacy_source_loads_only_with_the_records_consent() {
+    use mastervpn_core::import::parse_import_with;
+    let fixture = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
+    let legacy = format!("cipher AES-256-CBC\n{fixture}");
+    let vault = Vault::default();
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
+    let parsed = parse_import_with(legacy.into(), true).unwrap();
+    let saved = store.save("Legacy", &parsed, true).unwrap();
+    assert!(saved.summary.legacy_crypto);
+    assert!(store.load(&saved.id).is_ok());
+
+    // A record from before the flag existed, or one without consent, refuses
+    // the legacy source instead of silently weakening the data channel.
+    store
+        .db
+        .execute(
+            "UPDATE profiles SET summary = replace(summary, ',\"legacyCrypto\":true', '') WHERE id = ?1",
+            [&saved.id],
+        )
+        .unwrap();
+    assert!(store.load(&saved.id).is_err());
+
+    // A modern record whose stored source gains a legacy cipher is refused too.
+    let modern = store
+        .save(
+            "Modern",
+            &parse_import_with(fixture.to_owned().into(), true).unwrap(),
+            true,
+        )
+        .unwrap();
+    let mut secrets = vault.secrets.lock().unwrap();
+    let source = secrets.get_mut(&modern.id).unwrap();
+    *source = format!("cipher AES-256-CBC\n{}", source.as_str());
+    drop(secrets);
+    assert!(store.load(&modern.id).is_err());
 }

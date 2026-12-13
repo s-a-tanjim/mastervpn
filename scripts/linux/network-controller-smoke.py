@@ -129,14 +129,27 @@ def check_no_resources(snapshot):
             "Failed bootstrap left a VPN link.")
 
 
-def check_dns_blocked(counts_path):
-    before = dns_counts(counts_path)
+def underlay_dns_packets():
+    # wireguard-smoke.sh counts DNS on lan0 after the guard's postrouting hook.
+    document = json.loads(subprocess.check_output(
+        ["nft", "-j", "list", "counter", "inet", "mastervpn_observer", "dns"], timeout=5))
+    records = [item["counter"] for item in document["nftables"] if "counter" in item]
+    require(len(records) == 1, "Missing underlay DNS observer.")
+    return records[0]["packets"]
+
+
+def check_dns_blocked():
+    before = underlay_dns_packets()
     fixture = str(Path(__file__).with_name("dns-fixture.py"))
     for server in ("192.0.2.2", "2001:db8:0::2"):
         for extra in ([], ["--tcp"]):
-            run(sys.executable, fixture, "query", server, "--blocked", *extra)
-    require(dns_counts(counts_path)["probe"] == before["probe"],
-            "A blocked bootstrap-path DNS probe reached the server.")
+            try:
+                run(sys.executable, fixture, "query", server, "--blocked", *extra)
+            except subprocess.CalledProcessError:
+                # Full routing reaches this underlay address through the tunnel, where
+                # the peer may answer. Only DNS observed on the underlay has escaped.
+                pass
+    require(underlay_dns_packets() == before, "Off-tunnel DNS escaped onto the underlay.")
 
 
 def check_retry_policy(before, after):
@@ -145,8 +158,19 @@ def check_retry_policy(before, after):
     require(after.get("interfaceId") != before.get("interfaceId"), "Retry reused its old interface generation.")
 
 
+def routing_scope(snapshot):
+    """The session's routing summary without its DNS activity, which changes as names resolve."""
+    routing = dict(snapshot.get("routing") or {})
+    dns = routing.pop("dns", None)
+    if dns is not None:
+        require([server["address"] for server in dns["tunnel"]] == ["10.200.0.2", "fdc0:200::2"],
+                "Controller reported DNS servers other than the profile's.")
+    return routing
+
+
 def check_selected_policy(snapshot, record, destinations):
-    require(snapshot.get("routing") == {"mode": "split", "destinationCount": len(destinations)},
+    require(routing_scope(snapshot) == {"mode": "split", "destinationCount": len(destinations),
+                                       "localNetworksExcluded": False},
             "Controller did not report the selected session scope.")
     require(record["routing"] is True and record["guard"]["destinations"] == destinations,
             "Selected destinations did not reach the owned routing and guard policy.")
@@ -198,14 +222,14 @@ def bootstrap_sessions(process, connect, counts_path):
             require(record["guard"]["endpoints"] in (["192.0.2.2:51820"], ["[2001:db8::2]:51820"]),
                     "Endpoint resolution did not pin a numeric fixture address and original port.")
             tables.append("mvpn_" + uuid.UUID(record["deviceId"]).hex)
-            check_dns_blocked(counts_path)
+            check_dns_blocked()
             if retry:
                 links = json.loads(subprocess.check_output(["ip", "-j", "link", "show"], timeout=5))
                 expected = "mastervpn:" + (record.get("interfaceId") or record["deviceId"])
                 owned = [link for link in links if link["ifindex"] == record["interfaceIndex"] and link.get("ifalias") == expected]
                 require(len(owned) == 1, "Cannot identify the exact owned interface for retry testing.")
                 run("ip", "link", "del", owned[0]["ifname"])
-                check_dns_blocked(counts_path)
+                check_dns_blocked()
                 connected = wait_phase(process, "connected", minimum_retry=1)
                 require(connected["protection"] == "enforcing", "Retry did not restore verified protection.")
                 check_retry_policy(record, json.loads(JOURNAL.read_text()))
@@ -283,9 +307,10 @@ def isolated_test(binary, profile_path, counts_path):
                     for address, device in ((protected, interface), (bypass, "lan0")):
                         route = json.loads(subprocess.check_output(["ip", "-j", family, "route", "get", address], timeout=5))
                         require(len(route) == 1 and route[0]["dev"] == device, "Unexpected selected/bypassed route.")
-                check_dns_blocked(counts_path)
+                check_dns_blocked()
             else:
-                require(connected.get("routing") == {"mode": "full", "destinationCount": 2},
+                require(routing_scope(connected) == {"mode": "full", "destinationCount": 2,
+                                                     "localNetworksExcluded": False},
                         "Controller omitted the full-session routing summary.")
             require(record["version"] == 6, "Missing session ownership journal.")
             require(record["session"] == {"uid": OWNER, "sessionId": session,

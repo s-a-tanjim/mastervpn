@@ -21,13 +21,14 @@ inline std::string test_tun_source(uint32_t fixture) {
     return source;
 }
 
-inline void configure_test_tun(openvpn::TunBuilderBase &builder, const std::string &source = tun_fixture) {
+// mtu 0 is the real client without tun-mtu: Core then never calls set_mtu.
+inline void configure_test_tun(openvpn::TunBuilderBase &builder, const std::string &source = tun_fixture, unsigned mtu = 1500) {
     openvpn::OptionList options;
     openvpn::OptionList::Limits limits("Test proposal too large", 128 * 1024, 64, 16, 16384, 64);
     options.parse_from_config(source, &limits);
     options.update_map();
     openvpn::TunProp::Config config;
-    config.mtu = 1500;
+    config.mtu = mtu;
     config.mtu_max = 9000;
     config.google_dns_fallback = false;
     if (!builder.tun_builder_new()) throw std::runtime_error("Test negotiation could not start");

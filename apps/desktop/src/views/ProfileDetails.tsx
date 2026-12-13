@@ -1,63 +1,75 @@
-import { LockKeyhole } from "lucide-react";
+import { TriangleAlert } from "lucide-react";
 import type { ProfileRecord } from "../bindings/models";
 import { routingLabel } from "../profile";
+import { Endpoints } from "@/components/app/endpoints";
+import { cn } from "@/lib/utils";
 
+/** What the saved profile fixes; values decided at connection time are left out. */
 export function ProfileDetails({ profile }: { profile: ProfileRecord }) {
+  const { summary } = profile;
   return (
     <>
-      <dl className="profile-details">
-        <div className="detail-item">
-          <dt>Server endpoint</dt>
-          <dd className="network-value">
-            {profile.summary.endpoints.join(", ")}
-          </dd>
-        </div>
-        <div className="detail-item">
-          <dt>Routing</dt>
-          <dd>{routingLabel[profile.summary.routing]}</dd>
-        </div>
-        <div className="detail-item">
-          <dt>Tunnel addresses</dt>
-          <dd
-            className={
-              profile.summary.addresses.length ? "network-value" : undefined
-            }
-          >
-            {profile.summary.addresses.join(", ") || "Assigned on connection"}
-          </dd>
-        </div>
-        <div className="detail-item">
-          <dt>DNS servers</dt>
-          <dd
-            className={
-              profile.summary.dnsServers.length ? "network-value" : undefined
-            }
-          >
-            {profile.summary.dnsServers.join(", ") ||
-              (profile.summary.protocol === "OpenVPN"
-                ? "Proposed by the server"
-                : "Not specified")}
-          </dd>
-        </div>
-        <div className="detail-item">
-          <dt>Credentials</dt>
-          <dd>
-            <LockKeyhole size={14} />
-            {profile.storage === "keychain"
-              ? "System keychain"
-              : "Session only"}
-          </dd>
-        </div>
-        <div className="detail-item">
-          <dt>Saved revision</dt>
-          <dd className="network-value">{profile.revision}</dd>
-        </div>
+      <dl className="flex flex-wrap gap-x-10 gap-y-4">
+        <Detail label="Server">
+          <Endpoints values={summary.endpoints} />
+        </Detail>
+        {summary.routing !== "serverAssigned" && (
+          <Detail label="Routing">{routingLabel[summary.routing]}</Detail>
+        )}
+        {summary.addresses.length > 0 && (
+          <Detail label="Tunnel addresses" mono>
+            {summary.addresses.join(", ")}
+          </Detail>
+        )}
+        {summary.dnsServers.length > 0 && (
+          <Detail label="DNS servers" mono>
+            {summary.dnsServers.join(", ")}
+          </Detail>
+        )}
       </dl>
-      {profile.summary.warnings.map((warning) => (
-        <p key={warning} className="notice warning">
-          {warning}
-        </p>
-      ))}
+      {summary.warnings.length > 0 && (
+        <ul
+          aria-label="Profile notes"
+          className="grid gap-1.5 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]"
+        >
+          {summary.warnings.map((warning, index) => (
+            <li key={warning} className="flex gap-2">
+              <TriangleAlert
+                aria-hidden="true"
+                className={cn(
+                  "mt-0.5 size-4 shrink-0 text-warning",
+                  index > 0 && "invisible",
+                )}
+              />
+              {warning}
+            </li>
+          ))}
+        </ul>
+      )}
     </>
+  );
+}
+
+export function Detail({
+  label,
+  mono = false,
+  children,
+}: {
+  label: string;
+  mono?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="grid min-w-0 content-start gap-1">
+      <dt className="text-sm text-muted-foreground">{label}</dt>
+      <dd
+        className={cn(
+          "text-sm font-medium [overflow-wrap:anywhere]",
+          mono && "network-value",
+        )}
+      >
+        {children}
+      </dd>
+    </div>
   );
 }

@@ -4,7 +4,10 @@ use futures_util::TryStreamExt;
 use rtnetlink::{
     LinkUnspec,
     packet_core::Nla,
-    packet_route::link::{InfoData, InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage},
+    packet_route::link::{
+        AfSpecInet6, AfSpecUnspec, In6AddrGenMode, InfoData, InfoKind, LinkAttribute, LinkFlags,
+        LinkInfo, LinkMessage,
+    },
 };
 use std::{
     fs::OpenOptions,
@@ -220,6 +223,30 @@ impl TunBackend for LinuxBackend {
             true,
         )
         .await?;
+        // A raw-IP TUN otherwise gets a kernel link-local address when it comes up,
+        // which adds fe80::/64 to the shared main table. Disable that before
+        // activation; kernels without IPv6 on the device reject this and also never
+        // generate a link-local address, so only cancellation is propagated.
+        let disabled = self
+            .netlink(
+                self.handle
+                    .link()
+                    .set(
+                        LinkUnspec::new_with_index(index)
+                            .append_extra_attribute(LinkAttribute::AfSpecUnspec(vec![
+                                AfSpecUnspec::Inet6(vec![AfSpecInet6::AddrGenMode(
+                                    In6AddrGenMode::None,
+                                )]),
+                            ]))
+                            .build(),
+                    )
+                    .execute(),
+                true,
+            )
+            .await;
+        if disabled == Err(EngineError::Cancelled) {
+            return Err(EngineError::Cancelled);
+        }
         if self.inspect_tun(id, Some(index), None).await? != Some(index) {
             return Err(EngineError::OwnershipChanged);
         }

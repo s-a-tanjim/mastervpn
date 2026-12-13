@@ -4,6 +4,8 @@ use mastervpn_ipc::{
     Command, ControllerStatus, ErrorCode, PROTOCOL_VERSION, Reply, Request, Response,
 };
 
+pub mod logging;
+
 #[cfg(target_os = "linux")]
 mod clock;
 #[cfg(target_os = "linux")]
@@ -16,75 +18,262 @@ mod network_changes;
 pub mod wireguard;
 #[cfg(target_os = "linux")]
 pub use wireguard::openvpn;
+/// Windows service. UNVERIFIED: never compiled or run; see docs/windows.md.
+#[cfg(windows)]
+pub mod windows;
 
-/// An administrator explicitly selects one ordinary OS user. Identity must come
-/// from the transport's peer credentials, never a request field.
+/// Identity from the transport's peer credentials, never from a request field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub uid: u32,
+    /// Absent when the transport cannot name the process; shared access then
+    /// refuses every command that changes networking.
+    pub pid: Option<u32>,
+}
+
+/// Decides whether a peer may change networking. Status needs no decision.
+pub type Authorize = fn(Peer) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+/// Sessions under shared access belong to this principal rather than to the
+/// requesting user, so any authorized user can disconnect them, as with
+/// NetworkManager's system connections, and a restarted controller recovers
+/// them whoever connected. It is not a real account: 0xFFFFFFFE is (uid_t)-2.
+pub const SHARED_OWNER: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy)]
+enum Access {
+    /// One ordinary OS user, chosen by an administrator (lab and headless use).
+    User(u32),
+    /// Any local user may read status; each change is authorized per request.
+    Shared(Authorize),
+}
+
 pub struct Controller {
-    allowed_uid: u32,
+    access: Access,
     #[cfg(target_os = "linux")]
-    network: Option<Network>,
+    networks: Networks,
     #[cfg(target_os = "linux")]
     last_connect: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
+/// The engines one controller offers. At most one of them holds a session that
+/// owns host networking; the other must be idle before it may connect.
 #[cfg(target_os = "linux")]
-enum Network {
-    WireGuard(executor::Handle<wireguard::Configuration>),
-    OpenVpn(executor::Handle<openvpn::Configuration>),
+#[derive(Default)]
+struct Networks {
+    wireguard: Option<executor::Handle<wireguard::Configuration>>,
+    openvpn: Option<executor::Handle<openvpn::Configuration>>,
+    // Serializes the idle check of one engine with the other's connect acceptance.
+    connect: tokio::sync::Mutex<()>,
+    // Shown while both are idle, so the last outcome (such as a failure) stays visible.
+    last: std::sync::Mutex<Option<mastervpn_core::model::Protocol>>,
 }
 
 #[cfg(target_os = "linux")]
-impl Network {
-    fn snapshots(&self) -> &tokio::sync::watch::Receiver<ConnectionSnapshot> {
-        match self {
-            Self::WireGuard(handle) => &handle.snapshots,
-            Self::OpenVpn(handle) => &handle.snapshots,
-        }
+fn engaged(snapshot: &ConnectionSnapshot) -> bool {
+    use mastervpn_core::connection::model::{ConnectionPhase, ProtectionState};
+    snapshot.cleanup_required
+        || snapshot.protection != ProtectionState::Off
+        || !matches!(
+            snapshot.phase,
+            ConnectionPhase::Disconnected | ConnectionPhase::Failed
+        )
+}
+
+#[cfg(target_os = "linux")]
+impl Networks {
+    fn snapshots(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            mastervpn_core::model::Protocol,
+            &tokio::sync::watch::Receiver<ConnectionSnapshot>,
+        ),
+    > {
+        use mastervpn_core::model::Protocol;
+        let wireguard = self
+            .wireguard
+            .as_ref()
+            .map(|handle| (Protocol::WireGuard, &handle.snapshots));
+        let openvpn = self
+            .openvpn
+            .as_ref()
+            .map(|handle| (Protocol::OpenVPN, &handle.snapshots));
+        wireguard.into_iter().chain(openvpn)
     }
-    fn protocol(&self) -> mastervpn_core::model::Protocol {
-        match self {
-            Self::WireGuard(_) => mastervpn_core::model::Protocol::WireGuard,
-            Self::OpenVpn(_) => mastervpn_core::model::Protocol::OpenVPN,
-        }
+
+    fn protocols(&self) -> Vec<mastervpn_core::model::Protocol> {
+        self.snapshots().map(|(protocol, _)| protocol).collect()
     }
+
+    fn current(&self) -> Result<ConnectionSnapshot, ErrorCode> {
+        let mut chosen = None;
+        for (protocol, snapshots) in self.snapshots() {
+            // A closed sender means the executor stopped: never report it as idle.
+            snapshots
+                .has_changed()
+                .map_err(|_| ErrorCode::NetworkingUnavailable)?;
+            let snapshot = snapshots.borrow().clone();
+            if engaged(&snapshot) {
+                return Ok(snapshot);
+            }
+            let last = self
+                .last
+                .lock()
+                .map_err(|_| ErrorCode::NetworkingUnavailable)?
+                .clone();
+            if chosen.is_none() || last == Some(protocol) {
+                chosen = Some(snapshot);
+            }
+        }
+        chosen.ok_or(ErrorCode::NetworkingUnavailable)
+    }
+
+    /// Hold the returned guard until the chosen engine has accepted or refused.
+    async fn begin_connect(
+        &self,
+        protocol: mastervpn_core::model::Protocol,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, ErrorCode> {
+        let guard = self.connect.lock().await;
+        for (other, snapshots) in self.snapshots() {
+            if other != protocol && engaged(&snapshots.borrow()) {
+                return Err(ErrorCode::Busy);
+            }
+        }
+        *self
+            .last
+            .lock()
+            .map_err(|_| ErrorCode::NetworkingUnavailable)? = Some(protocol);
+        Ok(guard)
+    }
+
     async fn disconnect(
         &self,
         owner: u32,
         session: String,
     ) -> Result<ConnectionSnapshot, executor::Error> {
-        match self {
-            Self::WireGuard(handle) => handle.disconnect(owner, session).await,
-            Self::OpenVpn(handle) => handle.disconnect(owner, session).await,
+        let owns = |snapshots: &tokio::sync::watch::Receiver<ConnectionSnapshot>| {
+            snapshots
+                .borrow()
+                .session
+                .as_ref()
+                .is_some_and(|identity| identity.id == session)
+        };
+        match (&self.wireguard, &self.openvpn) {
+            (_, Some(handle)) if owns(&handle.snapshots) => handle.disconnect(owner, session).await,
+            (Some(handle), _) => handle.disconnect(owner, session).await,
+            (None, Some(handle)) => handle.disconnect(owner, session).await,
+            (None, None) => Err(executor::Error::Unavailable),
         }
     }
 }
 
 impl Controller {
     pub fn new(allowed_uid: u32) -> Result<Self, &'static str> {
-        if allowed_uid == 0 || allowed_uid == u32::MAX {
+        if allowed_uid == 0 || allowed_uid >= SHARED_OWNER {
             return Err("Configure the numeric UID of the ordinary desktop user, not root.");
         }
-        Ok(Self {
-            allowed_uid,
-            #[cfg(target_os = "linux")]
-            network: None,
-            #[cfg(target_os = "linux")]
-            last_connect: std::sync::Mutex::new(None),
-        })
+        Ok(Self::with_access(Access::User(allowed_uid)))
     }
 
+    /// Shared access: see [`SHARED_OWNER`]. Executors must use that owner.
+    pub fn shared(authorize: Authorize) -> Self {
+        Self::with_access(Access::Shared(authorize))
+    }
+
+    /// The owner that executors serving this controller must be created with.
+    pub fn executor_owner(&self) -> u32 {
+        match self.access {
+            Access::User(uid) => uid,
+            Access::Shared(_) => SHARED_OWNER,
+        }
+    }
+
+    fn with_access(access: Access) -> Self {
+        Self {
+            access,
+            #[cfg(target_os = "linux")]
+            networks: Networks::default(),
+            #[cfg(target_os = "linux")]
+            last_connect: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Whether a peer may hold a connection to the controller at all.
     pub fn permits(&self, peer_uid: u32) -> bool {
-        peer_uid == self.allowed_uid
+        match self.access {
+            Access::User(uid) => peer_uid == uid,
+            Access::Shared(_) => true,
+        }
     }
 
     pub async fn handle(&self, peer_uid: u32, request: Request) -> Response {
-        let result = if !self.permits(peer_uid) {
+        self.handle_peer(
+            Peer {
+                uid: peer_uid,
+                pid: None,
+            },
+            request,
+        )
+        .await
+    }
+
+    pub async fn handle_peer(&self, peer: Peer, request: Request) -> Response {
+        let name = command_name(&request.command);
+        let result = if !self.permits(peer.uid) {
+            log_warn!(
+                "request",
+                "Refused a request from UID {}: not the allowed user.",
+                peer.uid
+            );
             Err(ErrorCode::PermissionDenied)
         } else if request.protocol_version != PROTOCOL_VERSION {
+            log_warn!(
+                "request",
+                "Refused a request from UID {}: protocol version {}, this controller speaks {}.",
+                peer.uid,
+                request.protocol_version,
+                PROTOCOL_VERSION
+            );
             Err(ErrorCode::UnsupportedVersion)
         } else {
-            self.command(peer_uid, request.command).await
+            match self.access {
+                Access::User(uid) => self.command(uid, request.command).await,
+                Access::Shared(authorize) => {
+                    if matches!(request.command, Command::Status {}) {
+                        self.command(SHARED_OWNER, request.command).await
+                    } else if authorize(peer).await {
+                        // Log reads repeat every second while someone watches.
+                        if !matches!(request.command, Command::Logs { .. }) {
+                            log_debug!(
+                                "request",
+                                "polkit authorized {} for UID {}.",
+                                command_name(&request.command),
+                                peer.uid
+                            );
+                        }
+                        self.command(SHARED_OWNER, request.command).await
+                    } else {
+                        log_warn!(
+                            "request",
+                            "polkit refused {} for UID {}.",
+                            command_name(&request.command),
+                            peer.uid
+                        );
+                        Err(ErrorCode::PermissionDenied)
+                    }
+                }
+            }
         };
+        // Refusals of who and which version are logged where they happen.
+        if let Err(code) = &result
+            && !matches!(
+                code,
+                ErrorCode::PermissionDenied | ErrorCode::UnsupportedVersion
+            )
+        {
+            log_warn!("request", "The {name} request failed: {code:?}.");
+        }
         Response {
             protocol_version: PROTOCOL_VERSION,
             request_id: request.request_id,
@@ -93,33 +282,66 @@ impl Controller {
     }
 
     async fn command(&self, peer_uid: u32, command: Command) -> Result<Reply, ErrorCode> {
+        if let Command::Logs { after } = command {
+            return Ok(Reply::Logs(logging::read(after)));
+        }
         #[cfg(target_os = "linux")]
-        if let Some(network) = &self.network {
-            use mastervpn_core::connection::{ProfileRef, model::ProtectionMode};
+        if self.networks.wireguard.is_some() || self.networks.openvpn.is_some() {
+            use mastervpn_core::{
+                connection::{ProfileRef, model::ProtectionMode},
+                model::Protocol,
+            };
+            let networks = &self.networks;
             let snapshot = match command {
-                Command::Status {} => {
-                    network
-                        .snapshots()
-                        .has_changed()
-                        .map_err(|_| ErrorCode::NetworkingUnavailable)?;
-                    network.snapshots().borrow().clone()
-                }
+                Command::Status {} => networks.current()?,
                 Command::Connect {
                     profile_id,
                     profile_revision,
                     source,
                     allow_bootstrap_dns,
                     destinations,
+                    allow_lan,
+                    domains,
+                    dns,
                 } => {
-                    let Network::WireGuard(handle) = network else {
+                    let Some(handle) = &networks.wireguard else {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
-                    let config =
-                        wireguard::Configuration::parse(source, allow_bootstrap_dns, destinations)
-                            .map_err(|_| ErrorCode::InvalidProfile)?;
+                    let local = if allow_lan {
+                        local_networks()
+                    } else {
+                        Vec::new()
+                    };
+                    log_info!(
+                        "request",
+                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} name rules.",
+                        destinations
+                            .as_ref()
+                            .map_or("profile routes".into(), |d| format!(
+                                "{} destinations",
+                                d.len()
+                            )),
+                        if allow_lan { "direct" } else { "tunneled" },
+                        domains
+                            .as_ref()
+                            .map_or(0, |d| d.tunnel.len() + d.direct.len()),
+                    );
+                    let config = wireguard::Configuration::parse_excluding(
+                        source,
+                        allow_bootstrap_dns,
+                        destinations,
+                        &local,
+                        domains,
+                    )
+                    .and_then(|config| config.with_dns_choice(dns))
+                    .map_err(|error| {
+                        log_warn!("request", "Refused the WireGuard profile: {error}");
+                        ErrorCode::InvalidProfile
+                    })?;
+                    let _exclusive = networks.begin_connect(Protocol::WireGuard).await?;
                     handle
                         .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
                         .await
@@ -130,25 +352,52 @@ impl Controller {
                     profile_revision,
                     configuration,
                 } => {
-                    let Network::OpenVpn(handle) = network else {
+                    let Some(handle) = &networks.openvpn else {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     self.throttle()?;
                     let profile = ProfileRef::new(&profile_id, profile_revision)
                         .map_err(|_| ErrorCode::InvalidProfile)?;
-                    let config = openvpn::Configuration::parse(configuration)
-                        .map_err(|_| ErrorCode::InvalidProfile)?;
+                    let local = if configuration.allow_lan {
+                        local_networks()
+                    } else {
+                        Vec::new()
+                    };
+                    log_info!(
+                        "request",
+                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} name rules.",
+                        configuration.remote,
+                        configuration.destinations.len(),
+                        if configuration.allow_lan {
+                            "direct"
+                        } else {
+                            "tunneled"
+                        },
+                        configuration
+                            .domains
+                            .as_ref()
+                            .map_or(0, |d| d.tunnel.len() + d.direct.len()),
+                    );
+                    let config = openvpn::Configuration::parse_excluding(configuration, &local)
+                        .map_err(|error| {
+                            log_warn!("request", "Refused the OpenVPN profile: {error}");
+                            ErrorCode::InvalidProfile
+                        })?;
+                    let _exclusive = networks.begin_connect(Protocol::OpenVPN).await?;
                     handle
                         .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
                         .await
                         .map_err(control_error)?
                 }
-                Command::Disconnect { session_id } => network
-                    .disconnect(peer_uid, session_id)
-                    .await
-                    .map_err(control_error)?,
+                Command::Disconnect { session_id } => {
+                    log_info!("request", "Disconnect session {session_id}.");
+                    networks
+                        .disconnect(peer_uid, session_id)
+                        .await
+                        .map_err(control_error)?
+                }
                 Command::Authentication { session_id } => {
-                    let Network::OpenVpn(handle) = network else {
+                    let Some(handle) = &networks.openvpn else {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     let offer = handle
@@ -176,7 +425,7 @@ impl Controller {
                     challenge_id,
                     response,
                 } => {
-                    let Network::OpenVpn(handle) = network else {
+                    let Some(handle) = &networks.openvpn else {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     handle
@@ -184,17 +433,18 @@ impl Controller {
                         .await
                         .map_err(control_error)?
                 }
+                Command::Logs { after } => return Ok(Reply::Logs(logging::read(after))),
             };
             return Ok(Reply::Status(Box::new(status(
                 snapshot,
-                Some(network.protocol()),
+                networks.protocols(),
             ))));
         }
         let _ = peer_uid;
         match command {
             Command::Status {} => Ok(Reply::Status(Box::new(status(
                 ConnectionSnapshot::default(),
-                None,
+                Vec::new(),
             )))),
             _ => Err(ErrorCode::NetworkingUnavailable),
         }
@@ -216,7 +466,7 @@ impl Controller {
 
     #[cfg(target_os = "linux")]
     fn request_limit(&self) -> usize {
-        if self.network.is_some() {
+        if self.networks.wireguard.is_some() || self.networks.openvpn.is_some() {
             mastervpn_ipc::frame::MAX_MESSAGE_BYTES
         } else {
             mastervpn_ipc::frame::MAX_STATUS_BYTES
@@ -224,17 +474,35 @@ impl Controller {
     }
 }
 
+/// A command's name for the log, without any of its fields.
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::Status {} => "status",
+        Command::Connect { .. } => "connect",
+        Command::ConnectOpenVpn { .. } => "connect-openvpn",
+        Command::Disconnect { .. } => "disconnect",
+        Command::Authentication { .. } => "authentication",
+        Command::AnswerAuthentication { .. } => "answer-authentication",
+        Command::Logs { .. } => "logs",
+    }
+}
+
 fn status(
     connection: ConnectionSnapshot,
-    protocol: Option<mastervpn_core::model::Protocol>,
+    protocols: Vec<mastervpn_core::model::Protocol>,
 ) -> ControllerStatus {
     ControllerStatus {
         version: env!("CARGO_PKG_VERSION").into(),
-        tunnel_available: protocol.is_some(),
-        supported_protocols: protocol.into_iter().collect(),
+        tunnel_available: !protocols.is_empty(),
+        supported_protocols: protocols,
         checks: host_checks(),
         connection,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn local_networks() -> Vec<ipnet::IpNet> {
+    mastervpn_core::policy::local_networks(&linux::interface_addresses())
 }
 
 #[cfg(target_os = "linux")]
@@ -261,6 +529,60 @@ mod controller_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn logs(after: Option<u64>) -> Request {
+        Request {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 11,
+            command: Command::Logs { after },
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_is_read_by_authorized_users_only() {
+        let controller = Controller::new(1000).unwrap();
+        // A refused request is itself logged.
+        let refused = controller.handle(1001, logs(None)).await;
+        assert!(matches!(refused.result, Err(ErrorCode::PermissionDenied)));
+        let Ok(Reply::Logs(batch)) = controller.handle(1000, logs(None)).await.result else {
+            panic!("expected log records");
+        };
+        assert!(batch.records.iter().any(|record| record.source == "request"
+            && record.level == mastervpn_core::logs::LogLevel::Warn
+            && record.message.contains("UID 1001")));
+        let next: u64 = batch.next.parse().unwrap();
+        let Ok(Reply::Logs(later)) = controller.handle(1000, logs(Some(next))).await.result else {
+            panic!("expected log records");
+        };
+        assert!(
+            later
+                .records
+                .iter()
+                .all(|record| record.sequence.parse::<u64>().unwrap() > next)
+        );
+
+        // Shared access asks polkit, as for any networking command.
+        let deny: Authorize = |_| Box::pin(async { false });
+        let allow: Authorize = |_| Box::pin(async { true });
+        let peer = Peer {
+            uid: 1000,
+            pid: Some(1),
+        };
+        assert!(matches!(
+            Controller::shared(deny)
+                .handle_peer(peer, logs(None))
+                .await
+                .result,
+            Err(ErrorCode::PermissionDenied)
+        ));
+        assert!(matches!(
+            Controller::shared(allow)
+                .handle_peer(peer, logs(None))
+                .await
+                .result,
+            Ok(Reply::Logs(_))
+        ));
+    }
 
     #[tokio::test]
     async fn denies_other_users_before_inspecting_requests() {
@@ -297,11 +619,14 @@ mod tests {
         ));
         for command in [
             Command::Connect {
+                dns: None,
                 profile_id: "invalid".into(),
                 profile_revision: 0,
                 source: zeroize::Zeroizing::new("secret".into()),
                 allow_bootstrap_dns: false,
                 destinations: None,
+                allow_lan: false,
+                domains: None,
             },
             Command::Disconnect {
                 session_id: "any".into(),

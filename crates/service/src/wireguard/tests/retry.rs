@@ -249,3 +249,37 @@ async fn failed_retry_journal_commit_cannot_create_a_replacement_link() {
     recovered.stop().await.unwrap();
     assert!(recovered.journal.record().is_none());
 }
+
+#[tokio::test]
+async fn retry_keeps_the_domain_forwarder_address_of_the_retained_guard() {
+    let directory = Directory::new();
+    let mut device = Device::new(FakeBackend::default(), directory.open());
+    let config = config();
+    let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
+    let rules =
+        mastervpn_core::domain::DomainRules::compile(&[], &["video.test".into()], &[]).unwrap();
+    device.set_domains(Some(super::super::domains::DomainState::new(
+        rules,
+        routes.clone(),
+        None,
+    )));
+    device
+        .start(&config, &endpoints(), Some(&routes))
+        .await
+        .unwrap();
+    let listen = device.guard.as_ref().unwrap().domains().unwrap().listen();
+    device.reconcile(false).await.unwrap();
+    // Each fresh session draws a new address; a retry must not.
+    device
+        .prepare(&config, &endpoints(), Some(&routes), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        device.guard.as_ref().unwrap().domains().unwrap().listen(),
+        listen
+    );
+    device.arm().await.unwrap();
+    device.start_prepared().await.unwrap();
+    device.stop().await.unwrap();
+    assert!(device.journal.record().is_none());
+}

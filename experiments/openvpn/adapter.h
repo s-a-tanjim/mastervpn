@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* Experimental, process-local C ABI used by the isolated Linux lab.
- * Check ABI version 10 before using the interface. All buffers are borrowed
+ * Check ABI version 11 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
  * The host serializes create/credentials/transport_pin/transport_pin_resolved/start/destroy; cancel and snapshot
@@ -89,6 +89,9 @@ typedef struct {
 #define MVP_TUN_MAX_ADDRESSES 2
 #define MVP_TUN_MAX_ROUTES 256
 #define MVP_TUN_MAX_DNS 16
+/* Search domains the server pushes; more are ignored. Each is NUL-terminated. */
+#define MVP_TUN_MAX_DOMAINS 64
+#define MVP_TUN_DOMAIN_SIZE 256
 enum mvp_tun_state {
     MVP_TUN_EMPTY = 0, MVP_TUN_BUILDING = 1, MVP_TUN_REVIEW = 2,
     MVP_TUN_REJECTED = 3, MVP_TUN_CANCELLED = 4, MVP_TUN_TIMED_OUT = 5,
@@ -161,6 +164,8 @@ typedef struct {
     mvp_tun_address addresses[MVP_TUN_MAX_ADDRESSES];
     mvp_tun_route routes[MVP_TUN_MAX_ROUTES];
     mvp_tun_dns dns[MVP_TUN_MAX_DNS];
+    uint32_t domain_count;
+    char domains[MVP_TUN_MAX_DOMAINS][MVP_TUN_DOMAIN_SIZE];
 } mvp_tun_offer;
 
 MVP_OVPN_API uint32_t mvp_ovpn_abi_version(void);

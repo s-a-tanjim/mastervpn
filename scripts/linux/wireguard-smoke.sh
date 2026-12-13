@@ -11,7 +11,9 @@ if [[ ${1:-} == --help ]]; then
     'Build first with: cargo build -p mastervpn-service --locked' \
     'Run on a disposable Linux VM with wireguard-tools, nftables, systemd-resolved, dbus, iproute2, util-linux, iputils-ping, procps and Python 3.' \
     'Creates private mount/network namespaces before making any network changes.' \
-    'An optional service test executable checks resolver notifications against the private bus.'
+    'An optional service test executable checks resolver notifications against the private bus.' \
+    'Set MASTERVPN_DESKTOP=path/to/linux-lab mastervpn-desktop and MASTERVPN_TAURI_DRIVER=path/to/tauri-driver' \
+    'to run only the native desktop-to-tunnel scenario (needs Xvfb, dbus and WebKitWebDriver; ordinary UID 1000).'
   exit 0
 fi
 
@@ -29,6 +31,15 @@ if [[ ${1:-} != --isolated ]]; then
   if [[ -n ${2:-} ]]; then
     tests_binary=$(readlink -f -- "$2")
     [[ -x $tests_binary ]] || fail 'The supplied service test executable is unavailable.'
+  fi
+  if [[ -n ${MASTERVPN_DESKTOP:-} ]]; then
+    MASTERVPN_DESKTOP=$(readlink -f -- "$MASTERVPN_DESKTOP")
+    MASTERVPN_TAURI_DRIVER=$(readlink -f -- "${MASTERVPN_TAURI_DRIVER:-}")
+    [[ -x $MASTERVPN_DESKTOP && -x $MASTERVPN_TAURI_DRIVER ]] || fail 'The desktop scenario needs MASTERVPN_DESKTOP and MASTERVPN_TAURI_DRIVER executables.'
+    for tool in Xvfb dbus-run-session WebKitWebDriver; do
+      command -v "$tool" >/dev/null || fail "Missing desktop prerequisite: $tool"
+    done
+    export MASTERVPN_DESKTOP MASTERVPN_TAURI_DRIVER
   fi
   script=$(readlink -f -- "${BASH_SOURCE[0]}")
   entry_net=$(readlink /proc/self/ns/net)
@@ -110,13 +121,28 @@ ip -n mvpn-server -6 address add fdc0:200::2/64 dev wg0 nodad
 ip -n mvpn-server link set wg0 up
 ip -n mvpn-server address add 203.0.113.9/32 dev lo
 ip -n mvpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
+# A subdomain only a lookup can reveal, for the domain-rule first-packet check.
+ip -n mvpn-server address add 203.0.113.10/32 dev lo
+ip -n mvpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
 # These ordinary routes make protected destinations reachable without WireGuard,
 # so failure checks can distinguish a working guard from mere lack of a route.
 ip -n mvpn-client route add 203.0.113.9/32 via 192.0.2.2 dev lan0
 ip -n mvpn-client route add 10.200.0.2/32 via 192.0.2.2 dev lan0
 ip -n mvpn-client -6 route add 2001:db8:200::9/128 via 2001:db8:0::2 dev lan0
 ip -n mvpn-client -6 route add fdc0:200::2/128 via 2001:db8:0::2 dev lan0
+ip -n mvpn-client route add 203.0.113.10/32 via 192.0.2.2 dev lan0
+ip -n mvpn-client -6 route add 2001:db8:200::10/128 via 2001:db8:0::2 dev lan0
 ip netns exec mvpn-client nft add table inet unrelated_mastervpn_test
+# Later than the guard (priority 300): DNS that escapes onto the underlay is counted here.
+ip netns exec mvpn-client nft -f - <<'NFT_OBSERVER'
+table inet mastervpn_observer {
+  counter dns {}
+  chain egress {
+    type filter hook postrouting priority 400; policy accept;
+    oifname "lan0" meta l4proto { tcp, udp } th dport { 53, 853, 5353, 5355 } counter name dns
+  }
+}
+NFT_OBSERVER
 
 # A private bus and resolver prevent this test from contacting host services.
 mkdir -p /run/dbus /run/systemd
@@ -126,6 +152,9 @@ touch /run/systemd/resolve/stub-resolv.conf /run/systemd/resolve/resolv.conf
 [[ -f /usr/lib/systemd/resolv.conf ]] || fail 'The VM needs the systemd static stub resolver configuration.'
 # All /etc writes go to the private tmpfs upper layer; failure stops before ln.
 mkdir "$workdir/etc-upper" "$workdir/etc-work"
+# The merged /etc takes its root mode from the upper layer; umask 077 would
+# otherwise hide /etc from systemd-resolved after it drops to its own user.
+chmod 0755 "$workdir/etc-upper"
 mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" mastervpn-etc /etc
 ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
 mkdir "$workdir/systemd" "$workdir/empty"
@@ -216,6 +245,20 @@ Endpoint = 192.0.2.2:51820
 AllowedIPs = 10.200.0.2/32, fdc0:200::2/128
 PersistentKeepalive = 25
 EOF
+if [[ -n ${MASTERVPN_DESKTOP:-} ]]; then
+  # The desktop scenario replaces the adapter checks; it shares this topology only.
+  desktop_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/desktop-smoke.py")
+  ip netns exec mvpn-client python3 "$desktop_fixture" "$binary" "$MASTERVPN_DESKTOP" \
+    "$MASTERVPN_TAURI_DRIVER" "$workdir/client.conf"
+  exit 0
+fi
+# Development shortcut: MASTERVPN_SMOKE_ONLY=domains runs only the domain-rule
+# and exclude-mode checks on this topology. Qualification runs the whole file.
+if [[ ${MASTERVPN_SMOKE_ONLY:-} == domains ]]; then
+  sed -i 's|AllowedIPs = 10.200.0.2/32, fdc0:200::2/128|AllowedIPs = 0.0.0.0/0, ::/0|' "$workdir/client.conf"
+  ip netns exec mvpn-client python3 "$(dirname -- "${BASH_SOURCE[0]}")/domain-rules-smoke.py" "$binary" "$workdir/client.conf"
+  exit 0
+fi
 start_client() {
   local expected_mode=${1:-split}
   local options=()
@@ -228,6 +271,26 @@ start_client() {
   wait_ready "$expected_mode"
 }
 
+# The session log lives in the discarded private /run; show its last state.
+report_session() {
+  python3 - "$workdir/client.log" >&2 <<'PY_REPORT' || true
+import json, sys
+from pathlib import Path
+snapshots = []
+for line in Path(sys.argv[1]).read_text().splitlines():
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if event.get('event') == 'connection':
+        value = event['snapshot']
+        state = (value['phase'], value['protection'], value.get('failure'), value.get('retryCount'))
+        if not snapshots or snapshots[-1] != state:
+            snapshots.append(state)
+for phase, protection, failure, retries in snapshots[-6:]:
+    print(f'Session: {phase}, protection {protection}, failure {failure}, retries {retries}')
+PY_REPORT
+}
 wait_ready() {
   local expected_mode=$1 previous_interface=${2:-}
   interface=
@@ -250,6 +313,7 @@ PY
     [[ -n $interface ]] && break
     if ! kill -0 "$client_pid" 2>/dev/null; then
       cat "$workdir/client.error" >&2
+      report_session
       fail 'MasterVPN device setup failed.'
     fi
     sleep 0.1
@@ -326,11 +390,12 @@ PY_CONNECTION
     fi
     if ! kill -0 "$client_pid" 2>/dev/null; then
       cat "$workdir/client.error" >&2
+      report_session
       fail 'The lifecycle session stopped before the expected state.'
     fi
     sleep 0.1
   done
-  [[ $matched == true ]] || fail 'The lifecycle session did not reach the expected state.'
+  [[ $matched == true ]] || { report_session; fail 'The lifecycle session did not reach the expected state.'; }
 }
 
 blocked_ping() {
@@ -343,7 +408,13 @@ dns_query() {
   timeout 4s ip netns exec mvpn-client python3 "$dns_fixture" query "$@"
 }
 
+underlay_dns_packets() {
+  ip netns exec mvpn-client nft -j list counter inet mastervpn_observer dns \
+    | python3 -c 'import json, sys; print(next(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"] if "counter" in o))'
+}
+
 check_dns() {
+  local mode=$1 before
   dns_query 127.0.0.53 --record A
   dns_query 127.0.0.53 --record AAAA
   timeout 10s ip netns exec mvpn-client python3 - <<'PY_SYSTEM_DNS'
@@ -355,12 +426,21 @@ PY_SYSTEM_DNS
     dns_query "$server"
     dns_query "$server" --tcp
   done
+  before=$(underlay_dns_packets)
   for server in 192.0.2.2 2001:db8:0::2; do
     for port in 53 853 5353 5355; do
-      dns_query "$server" --port "$port" --blocked
-      dns_query "$server" --port "$port" --tcp --blocked
+      if [[ $mode == split ]]; then
+        dns_query "$server" --port "$port" --blocked
+        dns_query "$server" --port "$port" --tcp --blocked
+      else
+        # Full routing carries these underlay addresses through the tunnel, where the
+        # peer may answer; only the underlay counter below decides whether DNS escaped.
+        dns_query "$server" --port "$port" --blocked >/dev/null 2>&1 || true
+        dns_query "$server" --port "$port" --tcp --blocked >/dev/null 2>&1 || true
+      fi
     done
   done
+  [[ $(underlay_dns_packets) == "$before" ]] || fail 'Off-tunnel DNS escaped onto the underlay.'
 }
 
 check_route() {
@@ -423,9 +503,11 @@ case $(< "$workdir/conflict.error") in
 esac
 [[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Conflicting policy created device intent.'
 ip -n mvpn-client rule del priority 9000 table main
-# Competing resolver domains are rejected without replacing ordinary-link DNS.
+# Another link's catch-all routing domain is rejected without replacing its DNS.
+# More specific search/routing domains are accepted: the guard blocks their
+# off-tunnel queries.
 ip netns exec mvpn-client resolvectl dns lan0 192.0.2.2
-ip netns exec mvpn-client resolvectl domain lan0 '~corp.example'
+ip netns exec mvpn-client resolvectl domain lan0 '~.'
 dns_conflict=0
 timeout 15s ip netns exec mvpn-client "$binary" wireguard-lab < "$workdir/client.conf" \
   > "$workdir/conflict.log" 2> "$workdir/conflict.error" || dns_conflict=$?
@@ -453,7 +535,7 @@ check_route -6 fdc0:200::2 "$interface"
 check_route -4 192.0.2.2 lan0
 check_route -6 2001:db8:0::2 lan0
 check_main_routes
-check_dns
+check_dns split
 timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 192.0.2.2
 timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:0::2
 # Let the adapter publish a sample after the ping traffic.
@@ -562,7 +644,7 @@ timeout 15s ip netns exec mvpn-client ping -6 -c 3 -W 2 2001:db8:200::9
 check_route -4 203.0.113.9 "$interface"
 check_route -6 2001:db8:200::9 "$interface"
 check_main_routes
-check_dns
+check_dns full
 ip -n mvpn-client -j -4 route get 192.0.2.2 mark "$routing_table" > "$workdir/transport.json"
 python3 - "$workdir/transport.json" <<'PY_TRANSPORT'
 import json, sys
@@ -640,6 +722,46 @@ check_firewall_removed "$firewall_table"
 ip -n mvpn-client link show mvpn-foreign >/dev/null
 ip -n mvpn-client link del mvpn-foreign
 check_main_routes
+
+# All IPv4 without the IPv6 Internet (an IPv4-only server) must block IPv6
+# rather than let it leave directly; selected IPv6 and the link stay usable.
+cp "$workdir/client.conf" "$workdir/full.conf"
+python3 - "$workdir/client.conf" <<'PY_IPV4'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace('AllowedIPs = 0.0.0.0/0, ::/0', 'AllowedIPs = 0.0.0.0/0, fdc0:200::2/128'))
+PY_IPV4
+start_client split
+timeout 15s ip netns exec mvpn-client ping -4 -c 2 -W 2 203.0.113.9
+check_route -4 203.0.113.9 "$interface"
+timeout 10s ip netns exec mvpn-client ping -6 -c 2 -W 2 fdc0:200::2
+check_route -6 fdc0:200::2 "$interface"
+if ip -n mvpn-client -6 route get 2001:db8:200::9 >/dev/null 2>&1; then
+  fail 'IPv6 Internet was routable beside an IPv4-only tunnel.'
+fi
+# Unreachable, not silently dropped: applications fall back to IPv4 at once.
+started=$(date +%s%N)
+if timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9 >/dev/null 2>&1; then
+  fail 'IPv6 left directly beside an IPv4-only tunnel.'
+fi
+(( ($(date +%s%N) - started) < 1000000000 )) || fail 'Blocked IPv6 timed out instead of failing at once.'
+# A socket bound to the uplink skips policy routing; the guard still drops it.
+if timeout 5s ip netns exec mvpn-client ping -6 -I lan0 -c 1 -W 2 2001:db8:200::9 >/dev/null 2>&1; then
+  fail 'Device-bound IPv6 bypassed the guard beside an IPv4-only tunnel.'
+fi
+timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 ff02::1%lan0 >/dev/null || fail 'IPv6 link-local multicast was blocked.'
+ipv4_table=$routing_table
+ipv4_firewall=$firewall_table
+kill -TERM "$client_pid"
+wait "$client_pid"
+client_pid=
+check_removed_routes "$ipv4_table"
+check_firewall_removed "$ipv4_firewall"
+timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9 >/dev/null || fail 'Disconnect did not restore IPv6.'
+check_main_routes
+mv "$workdir/full.conf" "$workdir/client.conf"
+
 # The same native adapter now runs through ConnectionManager and its executor.
 : > "$workdir/client.log"
 ip netns exec mvpn-client "$binary" wireguard-session-lab --owner 1000 \
@@ -685,6 +807,12 @@ for snapshot in measured:
         assert not stats['current'] and stats['downloadBytesPerSecond'] is None and stats['uploadBytesPerSecond'] is None
     if snapshot['phase'] == 'connected' and snapshot['retryCount'] >= 1:
         assert not stats['totalsComplete']
+    if snapshot['phase'] != 'connected':
+        assert 'latency' not in stats
+# The probe goes to the profile's DNS server through the tunnel; the fixture answers it.
+latencies = [snapshot['statistics']['latency']['roundTripMicros'] for snapshot in measured
+             if 'latency' in snapshot['statistics']]
+assert any(type(value) is int and 0 < value < 2_000_000 for value in latencies), 'No tunnel latency was measured.'
 assert snapshots[-1]['statistics'] is None
 PY_SESSION_CLEANUP
 check_removed_routes "$routing_table"
@@ -694,7 +822,10 @@ check_main_routes
 network_controller_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/network-controller-smoke.py")
 ip netns exec mvpn-client python3 "$network_controller_fixture" "$binary" "$workdir/client.conf" "$workdir/dns.counts"
 check_main_routes
+domain_rules_fixture=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/domain-rules-smoke.py")
+ip netns exec mvpn-client python3 "$domain_rules_fixture" "$binary" "$workdir/client.conf"
+check_main_routes
 ip -n mvpn-server link del wg0
 
-printf '%s\n' 'PASS: isolated WireGuard full/split traffic, system DNS, retained protection, lifecycle verification/retry, explicit release, and journaled SIGKILL recovery.' \
+printf '%s\n' 'PASS: isolated WireGuard full/split/IPv4-only (IPv6 blocked) traffic, system DNS, domain rules, exclude mode, retained protection, lifecycle verification/retry, explicit release, and journaled SIGKILL recovery.' \
   'This does not qualify sleep/wake, DHCP, strict reverse-path filtering, or production connection orchestration.'

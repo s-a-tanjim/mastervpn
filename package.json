@@ -12,6 +12,8 @@
     "check": "npm run check --workspace @mastervpn/desktop",
     "types": "node scripts/types.mjs",
     "types:check": "node scripts/types.mjs --check",
+    "groups": "node scripts/domain-groups.mjs",
+    "groups:check": "node scripts/domain-groups.mjs --check",
     "test": "npm run test --workspace @mastervpn/desktop",
     "test:e2e": "playwright test",
     "format": "prettier --write apps/desktop/src apps/desktop/*.ts apps/desktop/*.json scripts/*.mjs tests/ui/*.ts playwright.config.ts",

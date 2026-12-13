@@ -67,6 +67,7 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
     let mut fields = HashSet::new();
     let mut addresses = Vec::new();
     let mut dns = Vec::new();
+    let mut search: Vec<String> = Vec::new();
     let mut peers: Vec<Peer> = Vec::new();
     let mut private_key = None;
     let mut mtu = None;
@@ -169,9 +170,24 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
                         addresses.push(part.trim().parse::<IpNet>().map_err(|_| bad())?);
                     }
                 }
+                // Like wg-quick, an entry that is not an address is a search
+                // domain: its names are looked up through the tunnel.
                 "DNS" => {
                     for part in value.split(',') {
-                        dns.push(part.trim().parse::<IpAddr>().map_err(|_| bad())?);
+                        let part = part.trim();
+                        match part.parse::<IpAddr>() {
+                            Ok(address) => dns.push(address),
+                            Err(_) => {
+                                let domain = crate::domain::DomainPattern::parse(part)
+                                    .ok()
+                                    .filter(|pattern| !pattern.subdomains_only())
+                                    .ok_or_else(bad)?;
+                                if search.len() >= crate::domain::MAX_AUTOMATIC {
+                                    return Err(bad());
+                                }
+                                search.push(domain.name().to_owned());
+                            }
+                        }
                     }
                 }
                 "MTU" => {
@@ -242,7 +258,7 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
     }
     if routing == RoutingMode::Ipv4Only {
         warnings.push(
-            "Only IPv4 has a default route. IPv6 protection must be configured before connecting."
+            "Only IPv4 has a default route. MasterVPN blocks IPv6 while connected so it cannot bypass the tunnel."
                 .into(),
         );
     }
@@ -269,12 +285,14 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
             peer_count: peers.len() as u32,
             routing,
             warnings,
+            legacy_crypto: false,
         },
         source,
         wireguard: WireGuardConfig {
             private_key: private_key.unwrap(),
             addresses,
             dns_servers: dns,
+            dns_search_domains: search,
             mtu,
             listen_port,
             peers: peers
@@ -411,5 +429,38 @@ mod tests {
         assert_eq!(profile.summary.warnings.len(), 2);
         let text = FIXTURE.replace("0.0.0.0/0, ::/0", "10.10.0.8/16");
         assert_eq!(parse(&text).unwrap().summary.routes, ["10.10.0.0/16"]);
+    }
+
+    #[test]
+    fn dns_names_are_search_domains_like_wg_quick() {
+        let profile = parse(&FIXTURE.replace(
+            "DNS = 10.8.0.1\n",
+            "DNS = 10.8.0.1, corp.example, Lab.Example.\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            profile.wireguard.dns_servers(),
+            &["10.8.0.1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            profile.wireguard.dns_search_domains(),
+            ["corp.example", "lab.example"]
+        );
+        // Editing keeps them on the DNS line.
+        let settings = profile.wireguard.settings();
+        assert_eq!(
+            settings.dns_servers,
+            ["10.8.0.1", "corp.example", "lab.example"]
+        );
+        let edited = profile.wireguard.with_settings(&settings).unwrap();
+        assert_eq!(
+            edited.wireguard.dns_search_domains(),
+            ["corp.example", "lab.example"]
+        );
+        for bad in ["*.corp.example", "corp..example", "10.8.0.1/32"] {
+            assert!(
+                parse(&FIXTURE.replace("DNS = 10.8.0.1\n", &format!("DNS = {bad}\n"))).is_err()
+            );
+        }
     }
 }

@@ -1,16 +1,17 @@
 use super::{SharedState, access, controller_status};
 use mastervpn_core::{
     connection::{ProfileRef, model::ConnectionPhase},
-    model::{RuntimeStatus, WireGuardConnectInput, WireGuardConnectionOptions},
-    policy::{DnsPlan, RoutePlan, RouteSelection},
+    domain::{DomainPattern, DomainRules},
+    model::{DomainRulesInput, RuntimeStatus, WireGuardConnectInput, WireGuardConnectionOptions},
+    policy::{RoutePlan, RouteSelection},
 };
-use mastervpn_ipc::{Command, ControllerStatus, client::ClientError};
+use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientError};
 use std::future::Future;
 use uuid::Uuid;
 pub(super) mod authentication;
 pub(super) mod openvpn;
 
-pub(super) const ENABLED: bool = cfg!(all(target_os = "linux", feature = "linux-lab"));
+pub(super) const ENABLED: bool = cfg!(all(target_os = "linux", feature = "network"));
 
 trait ControllerClient: Sync {
     fn request(
@@ -41,10 +42,7 @@ impl ControllerClient for SystemController {
 
 async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
     if !ENABLED {
-        return Err(
-            "VPN controls are disabled in this build. Use a Linux lab build for isolated testing."
-                .into(),
-        );
+        return Err("VPN controls are disabled in this build.".into());
     }
     let status = client
         .request(Command::Status {})
@@ -151,7 +149,14 @@ async fn connect_with_input(
     let allow_bootstrap_dns = input
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
-    let destinations = input.and_then(|input| input.destinations);
+    let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
+    let (destinations, domains, dns) = input
+        .map(|input| (input.destinations, input.domains, input.dns))
+        .unwrap_or_default();
+    if domains.is_some() && destinations.is_none() {
+        return Err("Domain rules need the destinations of the same routing map.".into());
+    }
+    let domains = domain_selection(domains)?;
     let profile =
         ProfileRef::new(&loaded.record.id, loaded.record.revision).map_err(|e| e.to_string())?;
     let loaded = loaded.profile;
@@ -167,11 +172,14 @@ async fn connect_with_input(
             "Review and allow system DNS lookup before connecting to a hostname endpoint.".into(),
         );
     }
-    let selection =
-        RouteSelection::from_strings(destinations.as_deref()).map_err(|error| error.to_string())?;
-    let routes =
-        RoutePlan::compile(&loaded.wireguard, selection).map_err(|error| error.to_string())?;
-    DnsPlan::compile(&loaded.wireguard, &routes).map_err(|error| error.to_string())?;
+    let selection = RouteSelection::from_request(
+        destinations.as_deref(),
+        DomainSelection::has_tunnel_names(domains.as_ref()),
+    )
+    .map_err(|error| error.to_string())?;
+    RoutePlan::compile(&loaded.wireguard, selection)
+        .and_then(|routes| routes.with_profile_resolvers(&loaded.wireguard))
+        .map_err(|error| error.to_string())?;
     let result = client
         .request(Command::Connect {
             profile_id: profile.id(),
@@ -179,10 +187,26 @@ async fn connect_with_input(
             source: loaded.source.clone(),
             allow_bootstrap_dns,
             destinations,
+            allow_lan,
+            domains,
+            dns,
         })
         .await
         .map_err(|error| error.to_string())?;
     Ok(controller_status(Ok(result)))
+}
+
+/// Normalized rules for the controller, which validates them again.
+fn domain_selection(input: Option<DomainRulesInput>) -> Result<Option<DomainSelection>, String> {
+    let Some(input) = input else { return Ok(None) };
+    let rules = DomainRules::compile(&input.tunnel, &input.direct, &input.fixed)
+        .map_err(|error| error.to_string())?;
+    let text = |values: &[DomainPattern]| values.iter().map(ToString::to_string).collect();
+    Ok(Some(DomainSelection {
+        tunnel: text(rules.tunnel()),
+        direct: text(rules.direct()),
+        fixed: rules.fixed().iter().map(ToString::to_string).collect(),
+    }))
 }
 
 fn same_session(status: &ControllerStatus, id: &str) -> Result<bool, String> {

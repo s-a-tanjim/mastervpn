@@ -5,7 +5,6 @@ import type {
   ImportMaterial,
   ProfileRecord,
   RuntimeStatus,
-  DiagnosticPreview,
   ProfileSettings,
   ProfileEditPreview,
   EditableSettings,
@@ -15,6 +14,9 @@ import type {
   WireGuardConnectionOptions,
   AuthenticationPrompt,
   AuthenticationResponse,
+  DirectNetwork,
+  DirectStatistics,
+  LogBatch,
 } from "./bindings/models";
 
 export const isDesktop = () => isTauri();
@@ -40,12 +42,11 @@ export const backend = {
     isDesktop() ? invoke("profile_storage_status") : Promise.resolve(false),
   cleanupCredentials: (): Promise<void> =>
     isDesktop() ? invoke("cleanup_profile_credentials") : desktopOnly(),
-  previewDiagnostics: (): Promise<DiagnosticPreview> =>
-    isDesktop() ? invoke("preview_diagnostics") : desktopOnly(),
-  discardDiagnostics: (token: string): Promise<void> =>
-    isDesktop() ? invoke("discard_diagnostics", { token }) : desktopOnly(),
-  exportDiagnostics: (token: string): Promise<string> =>
-    isDesktop() ? invoke("export_diagnostics", { token }) : desktopOnly(),
+  /** The controller's log after `after`, a decimal sequence. */
+  controllerLogs: (after: string | null): Promise<LogBatch> =>
+    isDesktop() ? invoke("controller_logs", { after }) : desktopOnly(),
+  diagnosticsReport: (): Promise<string> =>
+    isDesktop() ? invoke("diagnostics_report") : desktopOnly(),
   status: (): Promise<RuntimeStatus> =>
     isDesktop()
       ? invoke("runtime_status")
@@ -60,6 +61,12 @@ export const backend = {
           message:
             "This is a preview. Open the desktop app to import and securely store profiles.",
         }),
+  /** The ordinary connection, read from this computer; null when unknown. */
+  directNetwork: (): Promise<DirectNetwork | null> =>
+    isDesktop() ? invoke("direct_network") : Promise.resolve(null),
+  /** Live rates and gateway latency of that connection; null when unknown. */
+  directStatistics: (): Promise<DirectStatistics | null> =>
+    isDesktop() ? invoke("direct_statistics") : Promise.resolve(null),
   profiles: (): Promise<ProfileRecord[]> =>
     isDesktop() ? invoke("list_profiles") : Promise.resolve([]),
   openVpnOptions: (
@@ -95,8 +102,10 @@ export const backend = {
     input: AuthenticationResponse,
   ): Promise<RuntimeStatus> =>
     isDesktop() ? invoke("answer_authentication", { input }) : desktopOnly(),
-  preview: (content: string): Promise<ImportStep> =>
-    isDesktop() ? invoke("preview_import", { content }) : desktopOnly(),
+  preview: (content: string, allowLegacyCrypto = false): Promise<ImportStep> =>
+    isDesktop()
+      ? invoke("preview_import", { content, allowLegacyCrypto })
+      : desktopOnly(),
   completeImport: (
     token: string,
     materials: ImportMaterial[],

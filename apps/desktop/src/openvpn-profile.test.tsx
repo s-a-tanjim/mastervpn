@@ -18,9 +18,8 @@ const profile: ProfileRecord = {
     dnsServers: [],
     peerCount: 0,
     routing: "serverAssigned",
-    warnings: [
-      "Saving this profile does not verify its certificates or the VPN server.",
-    ],
+    legacyCrypto: false,
+    warnings: ["This profile requires a username and password."],
   },
 };
 const status: RuntimeStatus = {
@@ -47,21 +46,21 @@ const status: RuntimeStatus = {
 const noop = () => {};
 
 describe("saved OpenVPN profile", () => {
-  it("shows server-proposed fields and enables endpoint editing", () => {
+  it("hides values the server decides and enables endpoint editing", () => {
     const html = renderToStaticMarkup(
       <Connections
         profiles={[profile]}
-        selected={profile}
-        onSelect={noop}
+        managed={profile}
+        onManage={noop}
         onImport={noop}
         onRename={noop}
         onDelete={noop}
         onEdit={noop}
       />,
     );
-    expect(html).toContain("Negotiated on connection");
-    expect(html).toContain("Assigned on connection");
-    expect(html).toContain("Proposed by the server");
+    expect(html).not.toContain("Negotiated on connection");
+    expect(html).not.toContain("Assigned on connection");
+    expect(html).not.toContain("Proposed by the server");
     expect(html).toContain("Edit settings");
     expect(html).not.toContain('disabled=""');
     expect(html).toContain("Rename");
@@ -82,11 +81,13 @@ describe("saved OpenVPN profile", () => {
         onConnect={noop}
         onDisconnect={noop}
         onImport={noop}
-        onManage={noop}
       />,
     );
-    expect(html).toContain("Connection controls are unavailable");
-    expect(html).not.toContain("Connect using this profile");
+    expect(html).toContain(
+      "The connected controller does not support OpenVPN.",
+    );
+    // Profile facts and notes live on Connections only.
+    expect(html).not.toContain("Negotiated on connection");
   });
   it("uses protocol capabilities while retaining the build gate", () => {
     const openvpn: RuntimeStatus = {

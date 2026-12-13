@@ -46,9 +46,32 @@ struct Wipe {
     std::string &text;
     ~Wipe() { if (!text.empty()) OPENSSL_cleanse(text.data(), text.size()); }
 };
+bool aead_cipher(const std::string &name) {
+    return name == "AES-128-GCM" || name == "AES-256-GCM" || name == "CHACHA20-POLY1305";
+}
+// Accepted only because Rust admitted the profile with the user's per-profile
+// legacy consent. 64-bit block ciphers, MD5 and `none` never reach Core.
+bool legacy_cipher(const std::string &name) {
+    return name == "AES-128-CBC" || name == "AES-192-CBC" || name == "AES-256-CBC";
+}
+bool allowed_cipher(const std::string &name, bool &legacy) {
+    if (legacy_cipher(name)) legacy = true;
+    return aead_cipher(name) || legacy_cipher(name);
+}
+// Canonical decimal only, as the Rust importer stores it.
+bool decimal(const std::string &text, unsigned low, unsigned high) {
+    if (text.empty() || text.size() > 5 || text[0] == '0') return false;
+    unsigned value = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') return false;
+        value = value * 10 + static_cast<unsigned>(ch - '0');
+    }
+    return value >= low && value <= high;
+}
 // Use upstream tokenization so quoting, inline blocks, and escaped options have
 // the same meaning at the policy gate and in the engine. Never merge file paths.
-bool allowed_profile(const std::string &text, bool &password_only, RemoteSelection &selection) {
+// `legacy` reports a profile-selected AES-CBC or SHA1 data channel.
+bool allowed_profile(const std::string &text, bool &password_only, bool &legacy, RemoteSelection &selection) {
     openvpn::OptionList options;
     openvpn::OptionList::Limits limits("Profile too large", profile_limit * 4, 64, 16, 16384, 64);
     options.parse_from_config(text, &limits);
@@ -57,7 +80,7 @@ bool allowed_profile(const std::string &text, bool &password_only, RemoteSelecti
     const std::set<std::string> allowed = {"client", "dev", "proto", "remote", "nobind",
         "persist-key", "persist-tun", "auth-user-pass", "remote-cert-tls", "remote-cert-eku", "static-challenge",
         "ca", "cert", "key", "tls-auth", "tls-crypt", "key-direction", "cipher", "data-ciphers",
-        "auth", "tls-version-min"};
+        "auth", "tls-version-min", "tun-mtu", "mssfix"};
     const std::set<std::string> inline_only = {"ca", "cert", "key", "tls-auth", "tls-crypt"};
     for (const auto &option : options) {
         const auto &name = option.ref(0);
@@ -71,6 +94,28 @@ bool allowed_profile(const std::string &text, bool &password_only, RemoteSelecti
         }
         if (name == "dev" && (option.size() != 2 || option.ref(1) != "tun")) return false;
         if (name == "auth-user-pass" && option.size() != 1) return false;
+        if (name == "cipher" && (option.size() != 2 || !allowed_cipher(option.ref(1), legacy))) return false;
+        if (name == "data-ciphers") {
+            if (option.size() != 2 || option.ref(1).empty()) return false;
+            size_t start = 0;
+            for (size_t count = 1; ; ++count) {
+                const auto end = option.ref(1).find(':', start);
+                if (count > 6 || !allowed_cipher(option.ref(1).substr(start, end - start), legacy)) return false;
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+        }
+        if (name == "auth") {
+            if (option.size() != 2) return false;
+            const auto &digest = option.ref(1);
+            if (digest == "SHA1") legacy = true;
+            else if (digest != "SHA256" && digest != "SHA384" && digest != "SHA512") return false;
+        }
+        // Same windows as the Rust importer: 1280 keeps an IPv6 tunnel possible,
+        // 576 is Core's mssfix floor, and Core's no-value and `0` forms are refused.
+        if (name == "tun-mtu" && (option.size() != 2 || !decimal(option.ref(1), 1280, 1500))) return false;
+        if (name == "mssfix" && (option.size() < 2 || option.size() > 3 || !decimal(option.ref(1), 576, 1500)
+            || (option.size() == 3 && option.ref(2) != "mtu" && option.ref(2) != "fixed"))) return false;
         if (name == "remote-cert-tls" && (option.size() != 2 || option.ref(1) != "server")) return false;
         if (name == "remote-cert-eku" && (option.size() != 2
             || (option.ref(1) != "TLS Web Server Authentication" && option.ref(1) != "1.3.6.1.5.5.7.3.1"))) return false;
@@ -253,7 +298,7 @@ struct mvp_ovpn : NegotiatingClient {
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 10; }
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 11; }
 extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};
@@ -264,8 +309,15 @@ extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profil
         config.content = copy(profile, length);
         Wipe wipe{config.content};
         auto client = std::make_unique<mvp_ovpn>();
-        if (!allowed_profile(config.content, config.disableClientCert, client->remotes)) return MVP_UNSUPPORTED;
-        config.connTimeout = 5;
+        bool legacy = false;
+        if (!allowed_profile(config.content, config.disableClientCert, legacy, client->remotes)) return MVP_UNSUPPORTED;
+        // Core otherwise permits only AEAD data channels. This widens Core's
+        // process-wide table for this session's ClientOptions; each connection
+        // resets it, and server pushes stay limited to AEAD by PushPolicy.
+        config.enableNonPreferredDCAlgorithms = legacy;
+        // One attempt's budget: TCP/TLS to a distant server plus a delayed push
+        // reply took over 5 s live. The host's bounded retries handle dead peers.
+        config.connTimeout = 30;
         // Avoid Core 3.11.8's convenience-timer destruction after its io_context.
         config.clockTickMS = 0;
         config.googleDnsFallback = false;

@@ -20,7 +20,7 @@ fn files(cert: &str) -> Vec<ImportMaterial> {
     ]
 }
 async fn request(app: &tauri::App<tauri::test::MockRuntime>) -> String {
-    let step = preview_import(source(), app.state()).await.unwrap();
+    let step = preview_import(source(), None, app.state()).await.unwrap();
     let public = serde_json::to_string(&step).unwrap();
     assert!(!public.contains("sentinel") && !public.contains("BEGIN") && !public.contains("MIIB"));
     let ImportStep::NeedsMaterial { token, required } = step else {
@@ -115,7 +115,7 @@ fn discarded_expired_replaced_and_other_process_requests_cannot_accept_files() {
                 .unwrap(),
                 _ => {
                     assert!(
-                        preview_import("invalid replacement".into(), app.state())
+                        preview_import("invalid replacement".into(), None, app.state())
                             .await
                             .is_err()
                     );
@@ -199,5 +199,60 @@ fn unlabeled_files_complete_once_and_require_a_new_review_token() {
         .await
         .unwrap();
         assert_eq!(saved.name, "Selected together");
+    });
+}
+
+#[test]
+fn legacy_encryption_needs_consent_and_the_saved_record_keeps_it() {
+    let app = tests::app();
+    tauri::async_runtime::block_on(async {
+        let legacy = format!("cipher AES-128-CBC\nauth SHA1\nresolv-retry infinite\n{FIXTURE}");
+        let step = preview_import(legacy.clone(), None, app.state())
+            .await
+            .unwrap();
+        let ImportStep::NeedsLegacyCrypto { algorithms } = step else {
+            panic!("Expected a consent step")
+        };
+        assert_eq!(algorithms, ["AES-128-CBC", "SHA1"]);
+        // Nothing is pending, so there is nothing to save.
+        assert!(app.state::<SharedState>().lock().unwrap().pending.is_none());
+
+        // Consent never hides an unrelated refusal.
+        let unchecked = legacy.replace("remote-cert-tls server\n", "");
+        assert!(preview_import(unchecked, None, app.state()).await.is_err());
+
+        let ImportStep::Ready { preview } = preview_import(legacy, Some(true), app.state())
+            .await
+            .unwrap()
+        else {
+            panic!("Expected a review step")
+        };
+        assert!(preview.summary.legacy_crypto);
+        assert!(
+            preview
+                .summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("Legacy encryption"))
+        );
+        let record = save_import(preview.token, "Legacy".into(), false, app.state())
+            .await
+            .unwrap();
+        assert!(record.summary.legacy_crypto);
+        // Stored source reparses with the record's consent.
+        assert!(
+            profile_settings(record.id.clone(), app.state())
+                .await
+                .is_ok()
+        );
+
+        // Consent on a modern profile does not mark it legacy.
+        let ImportStep::Ready { preview } = preview_import(FIXTURE.into(), Some(true), app.state())
+            .await
+            .unwrap()
+        else {
+            panic!("Expected a review step")
+        };
+        assert!(!preview.summary.legacy_crypto);
     });
 }

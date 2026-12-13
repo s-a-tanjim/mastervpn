@@ -19,14 +19,15 @@ CMake and a C/C++ compiler are also used by the AWS-LC dependency for local Open
 
 `npm run desktop` starts the Vite development server and the native Tauri process. Do not start a separate Vite process on port 1420 first. `npm run dev` is for browser-only preview; import is deliberately unavailable there.
 
-For isolated Linux GUI development, the explicit build feature is `linux-lab`:
+Linux desktop builds include connection controls by default (the `network` feature; `linux-lab` is kept as an alias). Connect is still enabled only when the system controller reports an available engine: the installed `serve-network` service, or a lab controller. `--no-default-features` builds a profile-only desktop:
 
 ```sh
-npm run desktop -- --features linux-lab
-cargo test -p mastervpn-desktop --features linux-lab --locked
+npm run desktop
+cargo test -p mastervpn-desktop --locked
+cargo test -p mastervpn-desktop --no-default-features --locked
 ```
 
-This is an experimental build, not a qualified VPN client. The ordinary-user desktop must share the test network namespace and private `/run` view with `serve-lab`; its configured UID must match the desktop user. Do not run the desktop as root. Use synthetic profiles with numeric endpoints and explicit DNS inside their allowed routes. The headless VM harness currently qualifies neither a display session nor a real keychain; interactive namespace/display setup and the complete GUI-to-tunnel flow still need a disposable-VM test. A lab build talking to normal `serve` continues to disable networking commands.
+With a lab controller this is still an experimental setup, not a qualified VPN client. The ordinary-user desktop must share the test network namespace and private `/run` view with `serve-lab`; its configured UID must match the desktop user. Do not run the desktop as root. Use synthetic profiles with numeric endpoints and explicit DNS inside their allowed routes. The headless VM harness currently qualifies neither a display session nor a real keychain; interactive namespace/display setup and the complete GUI-to-tunnel flow still need a disposable-VM test. A lab build talking to normal `serve` continues to disable networking commands.
 
 ## Structure
 
@@ -75,6 +76,56 @@ DNS planner tests reject absent or unreachable resolvers. Tests with an injected
 Lifecycle tests use a test-only fake network to verify ordering, ownership, cancellation, stale callbacks, cleanup failures, verification gates, and retry behavior. No fake adapter is installed in the production controller. Frontend server-rendering tests check that unknown controller status is not reported as Disconnected/Off and that connection/protection states are independent. They do not replace native WebView checks.
 
 The OpenVPN session lab now uses that executor with a serialized native factory, retained-guard cleanup and fresh-handle retry. Its service tests use the actual host implementation with fake native/OS boundaries, including closed native offers on connection loss, cancellation/controller loss, authentication refusal, journal failures and guarded cleanup failures. Nineteen offline live-harness fixture checks pass; the expanded thirty-six-case privileged matrix remains unexecuted locally. Executor tests also run real Tokio futures against a test platform, including delayed mutations after cancellation, disconnect during cleanup, shutdown with a pending Disconnect, pinned input across retries, guard loss during backoff, clean preflight failure before guard installation, and cleanup failure. Native inspection tests cover missing/default policy rules, configured addresses, pending/failed IPv6 address detection, a down link, and route/DNS/guard changes. Handshake aggregation cannot establish a connection until every configured peer has handshaken. The expanded VM harness exercises these through the native executor; no live result is claimed yet.
+
+### Real VPN tests in a disposable VM
+
+The root harnesses change kernel networking, so run them only in a throwaway VM, never on a workstation. Multipass works: `multipass launch 24.04 --name mvpn-lab --cpus 8 --memory 12G --disk 40G`, then install the packages listed in `.github/workflows/check.yml` plus `xvfb webkit2gtk-driver dbus-x11`, Rust and Node 24. Build inside the VM, not from a host `target/` directory. From the repository root in the VM:
+
+```sh
+cargo build -p mastervpn-service --locked
+sudo bash scripts/linux/wireguard-smoke.sh target/debug/mastervpn-service [service-test-binary]
+
+cmake -S experiments/openvpn -B target/openvpn -DCMAKE_BUILD_TYPE=Debug && cmake --build target/openvpn --parallel
+ctest --test-dir target/openvpn --output-on-failure
+python3 scripts/linux/test_openvpn_session.py target/openvpn/libmastervpn_openvpn.so
+sudo bash scripts/linux/openvpn-tun-smoke.sh target/openvpn/openvpn_tun_test
+sudo bash scripts/linux/openvpn-guard-smoke.sh target/openvpn/openvpn_guard_lab
+sudo bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-service
+```
+
+The native desktop scenario drives the `linux-lab` app as UID 1000 under Xvfb through `tauri-driver` and WebKitWebDriver, against `serve-lab` and the WireGuard harness's real peer. It imports a session-only profile through the real file input, connects, checks the controller, routes, guard and tunnel traffic, disconnects, then kills the controller while connected and uses Restore networking after a restart. Each UI state is checked against the controller and kernel:
+
+```sh
+cargo install tauri-driver --locked
+(cd apps/desktop && npm run tauri -- build --debug --no-bundle --features linux-lab)
+sudo env MASTERVPN_DESKTOP=target/debug/mastervpn-desktop MASTERVPN_TAURI_DRIVER=$HOME/.cargo/bin/tauri-driver \
+  MASTERVPN_DESKTOP_ARTIFACTS=/var/tmp/mvpn-desktop bash scripts/linux/wireguard-smoke.sh target/debug/mastervpn-service
+```
+
+`MASTERVPN_DESKTOP_ARTIFACTS` keeps screenshots of each step and the driver log. To trace a bash harness inside its `unshare` child, run it with `sudo env SHELLOPTS=xtrace`.
+
+The live OpenVPN check connects the real controller and embedded engine to an internet server you choose, from a network namespace that NATs through the VM. It verifies DNS and HTTPS through the tunnel, blocks a socket pinned to the uplink, requires that only bootstrap DNS and the server itself leave outside the tunnel, and checks a clean disconnect. The protected destination is `0.0.0.0/0`; add `--dual-stack` only for a server that also assigns IPv6, since routes must match the push exactly:
+
+```sh
+sudo bash scripts/linux/openvpn-live-smoke.sh target/openvpn/openvpn_guard_lab profile.ovpn [--allow-legacy-crypto] [--dual-stack]
+```
+
+Public servers such as VPN Gate answer repeated logins from one address with `AUTH_FAILED` for a few minutes; the stock OpenVPN client is refused the same way, so leave several minutes between runs.
+
+To click through the app yourself, run the `linux-lab` desktop and a lab controller together in the same kind of NAT'd namespace. The controllers refuse to run anywhere else. Start it from a terminal in the VM's graphical session, as your ordinary user; it asks for sudo:
+
+```sh
+bash scripts/linux/desktop-lab.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-desktop   # OpenVPN
+bash scripts/linux/desktop-lab.sh target/debug/mastervpn-service target/debug/mastervpn-desktop     # WireGuard
+```
+
+Closing the app (Quit) disconnects, stops the controller and removes the namespace. Logs are in `/var/tmp/mastervpn-desktop-lab/`.
+
+To try it in a VM running the same Ubuntu release as your workstation without building there, build one archive and copy it over. It holds both lab controllers, the `linux-lab` desktop, the launcher and a README with the VM's runtime packages; inside the VM, unpack it on local disk and run `./run.sh` (OpenVPN) or `./run.sh wireguard`:
+
+```sh
+bash scripts/linux/lab-bundle.sh            # writes target/mastervpn-lab.tar.gz
+```
 
 ## Current workspace constraints
 

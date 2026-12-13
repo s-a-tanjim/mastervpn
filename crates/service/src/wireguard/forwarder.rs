@@ -1,0 +1,1876 @@
+//! The domain-rule DNS forwarder.
+//!
+//! systemd-resolved's only server for the tunnel link is this forwarder, on
+//! the tunnel's own address. It relays every query to the profile's DNS
+//! servers through the tunnel. When the queried name matches a rule, it places
+//! the answer's addresses (host routes and guard sets) *before* relaying the
+//! answer, so an application's first packet already takes the ruled exit.
+//!
+//! The tunnel address is reachable by the VPN server and its other clients, so
+//! queries are served only when they come from this computer: UDP must arrive
+//! on the loopback device and both UDP and TCP must come from the listen
+//! address itself. The kernel drops packets from outside that claim a local
+//! source address.
+use super::{
+    EngineError,
+    domains::{Change, DomainState, LearnedRoutes},
+    firewall::{DomainElements, Firewall, GuardPolicy},
+    routing::LinuxRoutes,
+};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use mastervpn_core::domain::{
+    Admission, DomainExit, DomainRules, FIREFOX_CANARY, Learned, MAX_LEARNED, Placement,
+    expiry_deadline, is_app_dns,
+    message::{
+        AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, inspect_answer,
+        parse_query, reply_with, without_records,
+    },
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    future::Future,
+    io,
+    mem::{size_of, zeroed},
+    net::{IpAddr, SocketAddr, SocketAddrV6},
+    os::fd::AsRawFd,
+    sync::{
+        Arc, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    sync::{Notify, Semaphore, watch},
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior},
+};
+use uuid::Uuid;
+
+const PORT: u16 = 53;
+/// Each upstream server gets this long to answer one query.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+/// A query unanswered this long is also sent to the next server.
+const HEDGE_DELAY: Duration = Duration::from_millis(400);
+/// How often learned direct addresses are checked for expiry.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest an answer waits for its addresses' installation.
+const INSTALL_WAIT: Duration = Duration::from_secs(30);
+const TCP_IDLE: Duration = Duration::from_secs(10);
+const MAX_IN_FLIGHT: usize = 64;
+const MAX_TCP_CONNECTIONS: usize = 16;
+const MAX_UDP: usize = 4096;
+/// Exact names looked up one after another at connect (see [`prime`]).
+const MAX_PRIMED: usize = 256;
+
+pub(super) struct Context {
+    pub state: Arc<DomainState>,
+    /// The profile's DNS servers, reached through the tunnel.
+    pub upstream: Vec<IpAddr>,
+    pub listen: IpAddr,
+    pub index: u32,
+    pub table: u32,
+    pub guard: Uuid,
+    pub policy: GuardPolicy,
+    pub handle: rtnetlink::Handle,
+}
+
+/// What the forwarder's tasks share.
+struct Shared {
+    context: Context,
+    /// The tunnel server that answered last; queries start there.
+    preferred: AtomicUsize,
+    /// The same for this computer's own DNS servers (split DNS).
+    direct_preferred: AtomicUsize,
+    installs: Installs,
+}
+
+/// Owns the listener, installer and expiry tasks; dropping it stops serving.
+pub(super) struct Forwarder {
+    tasks: Vec<JoinHandle<()>>,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        // Answers waiting for a batch nobody will install now fail.
+        self.shared.installs.abandon();
+    }
+}
+
+impl Forwarder {
+    pub async fn start(context: Context) -> Result<Self, EngineError> {
+        if context.upstream.is_empty() || context.index == 0 {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        let address = SocketAddr::new(context.listen, PORT);
+        let udp = UdpSocket::bind(address)
+            .await
+            .map_err(|_| EngineError::DnsUnavailable)?;
+        enable_packet_info(&udp, context.listen).map_err(|_| EngineError::DnsUnavailable)?;
+        let tcp = if context.listen.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }
+        .and_then(|socket| {
+            socket.set_reuseaddr(true)?;
+            socket.bind(address)?;
+            socket.listen(32)
+        })
+        .map_err(|_| EngineError::DnsUnavailable)?;
+        let loopback = loopback_index().map_err(|_| EngineError::DnsUnavailable)?;
+        context.state.set_tunnel_servers(&context.upstream);
+        let shared = Arc::new(Shared {
+            context,
+            preferred: AtomicUsize::new(0),
+            direct_preferred: AtomicUsize::new(0),
+            installs: Installs::default(),
+        });
+        let installer = shared.clone();
+        let sweeper = shared.clone();
+        Ok(Self {
+            tasks: vec![
+                tokio::spawn(serve_udp(Arc::new(udp), shared.clone(), loopback)),
+                tokio::spawn(serve_tcp(tcp, shared.clone())),
+                tokio::spawn(async move {
+                    let kernel = Kernel(&installer.context);
+                    installer.installs.run(&kernel).await;
+                }),
+                tokio::spawn(async move {
+                    let mut ticker =
+                        tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
+                    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                    loop {
+                        ticker.tick().await;
+                        sweep(
+                            &sweeper.context.state,
+                            &sweeper.installs,
+                            Instant::now().into_std(),
+                        )
+                        .await;
+                    }
+                }),
+            ],
+            shared,
+        })
+    }
+}
+
+async fn serve_udp(socket: Arc<UdpSocket>, shared: Arc<Shared>, loopback: u32) {
+    let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+    let mut buffer = vec![0u8; MAX_UDP];
+    loop {
+        let Ok((length, source, arrived)) =
+            receive(&socket, &mut buffer, shared.context.listen).await
+        else {
+            continue;
+        };
+        // Only this computer: resolved's queries come from loopback, and the
+        // kernel drops 127.0.0.0/8 sources arriving from any other device.
+        if !matches!(arrived, Some(index) if index == loopback || index == shared.context.index)
+            || !source.ip().is_loopback()
+        {
+            continue;
+        }
+        // Over capacity: drop, and let the resolver retry.
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let message = buffer[..length].to_vec();
+        let (socket, shared) = (socket.clone(), shared.clone());
+        tokio::spawn(async move {
+            if let Some(reply) = answer(&shared, &message, false).await {
+                let _ = socket.send_to(&reply, source).await;
+            }
+            drop(permit);
+        });
+    }
+}
+
+async fn serve_tcp(listener: TcpListener, shared: Arc<Shared>) {
+    let permits = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            continue;
+        };
+        if !peer.ip().is_loopback() {
+            continue;
+        }
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let _ = serve_stream(stream, &shared).await;
+            drop(permit);
+        });
+    }
+}
+
+async fn serve_stream(mut stream: TcpStream, shared: &Shared) -> io::Result<()> {
+    loop {
+        let mut length = [0u8; 2];
+        match tokio::time::timeout(TCP_IDLE, stream.read_exact(&mut length)).await {
+            Ok(Ok(_)) => {}
+            _ => return Ok(()),
+        }
+        let mut message = vec![0u8; usize::from(u16::from_be_bytes(length))];
+        tokio::time::timeout(TCP_IDLE, stream.read_exact(&mut message))
+            .await
+            .map_err(|_| io::ErrorKind::TimedOut)??;
+        let Some(reply) = answer(shared, &message, true).await else {
+            return Ok(());
+        };
+        let Ok(size) = u16::try_from(reply.len()) else {
+            return Ok(());
+        };
+        stream.write_all(&size.to_be_bytes()).await?;
+        stream.write_all(&reply).await?;
+    }
+}
+
+/// The reply for one query, or `None` to stay silent (malformed input).
+async fn answer(shared: &Shared, message: &[u8], tcp: bool) -> Option<Vec<u8>> {
+    let query = parse_query(message).ok()?;
+    let name = query.name();
+    let state = &shared.context.state;
+    if name.as_deref() == Some(FIREFOX_CANARY)
+        || (state.lookup().block_app_dns && name.as_deref().is_some_and(is_app_dns))
+    {
+        return Some(reply_with(&query, message, RCODE_NXDOMAIN));
+    }
+    let via = state.lookup_exit(name.as_deref()).await;
+    let Some((used, mut reply)) = relay(shared, via, message, tcp).await else {
+        return Some(reply_with(&query, message, RCODE_SERVFAIL));
+    };
+    // An answer from this computer's DNS servers that leads into the tunnel
+    // is asked again through it, so its addresses suit the tunnel's exit.
+    let crossed = used == DomainExit::Direct && leads_into_tunnel(state, &query, &reply);
+    if crossed {
+        match relay(shared, DomainExit::Tunnel, message, tcp).await {
+            Some((_, tunneled)) => reply = tunneled,
+            None => return Some(reply_with(&query, message, RCODE_SERVFAIL)),
+        }
+    }
+    let ruled = name.as_deref().and_then(|name| state.exit_for(name));
+    let Some(exit) = (if crossed {
+        Some(DomainExit::Tunnel)
+    } else {
+        ruled
+    }) else {
+        return Some(reply);
+    };
+    Some(place(shared, &query, &reply, exit).await)
+}
+
+/// Whether a direct answer's CNAME chain reaches a name placed through the
+/// tunnel, or one of its addresses lies in a network wired to the tunnel by
+/// hand (networks win over names, so its traffic would use the tunnel).
+fn leads_into_tunnel(state: &DomainState, query: &Query, reply: &[u8]) -> bool {
+    let Ok(answer) = inspect_answer(query, reply) else {
+        return false;
+    };
+    answer
+        .aliases
+        .iter()
+        .any(|alias| state.exit_for(alias) == Some(DomainExit::Tunnel))
+        || answer.addresses.iter().any(|found| {
+            state
+                .rules()
+                .fixed()
+                .iter()
+                .any(|network| network.contains(&found.address))
+                && state
+                    .routes()
+                    .destinations()
+                    .iter()
+                    .any(|route| route.contains(&found.address))
+        })
+}
+
+/// What one ruled answer requires, decided under the domain lock.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Decision {
+    /// Addresses to install before relaying, with their placement.
+    pub new: Vec<(IpAddr, Placement)>,
+    /// Direct addresses to forget first, to make room for `new`.
+    pub evict: Vec<IpAddr>,
+    /// Answer records to remove from the relayed answer.
+    pub withheld: BTreeSet<usize>,
+    /// Fail the query: a tunnel-ruled address could not be placed.
+    pub fail: bool,
+}
+
+/// `busy` marks addresses whose installation or removal is in flight; they
+/// are never evicted.
+pub(super) fn decide(
+    state: &DomainState,
+    learned: &Learned,
+    exit: DomainExit,
+    addresses: &[AnswerAddress],
+    upstream: &[IpAddr],
+    busy: impl Fn(IpAddr) -> bool,
+) -> Decision {
+    let carriable = state.carriable();
+    let mut decision = Decision::default();
+    let mut room = MAX_LEARNED.saturating_sub(learned.len());
+    let mut full = Vec::new();
+    for found in addresses {
+        // The forwarder's own upstream must keep using the tunnel.
+        if upstream.contains(&found.address) {
+            continue;
+        }
+        let placement = learned.placement_of(found.address).unwrap_or_else(|| {
+            state
+                .rules()
+                .place(exit, found.address, state.routes(), &carriable)
+        });
+        match learned.admit(placement, found.address) {
+            Admission::New | Admission::Full => {
+                let entry = (found.address, placement);
+                if decision.new.contains(&entry) || full.contains(&entry) {
+                } else if room > 0 {
+                    room -= 1;
+                    decision.new.push(entry);
+                } else {
+                    full.push(entry);
+                }
+            }
+            Admission::Known => {}
+        }
+        if matches!(placement, Placement::Held | Placement::Blocked) {
+            decision.withheld.insert(found.record);
+        }
+    }
+    if !full.is_empty() {
+        // Make room by forgetting the least recently answered addresses whose
+        // fallback is the tunnel; tunnel-ruled addresses get room first.
+        full.sort_by_key(|(_, placement)| *placement == Placement::Direct);
+        let named: BTreeSet<_> = addresses.iter().map(|found| found.address).collect();
+        let mut candidates = learned
+            .oldest_expiring(full.len(), |address| {
+                named.contains(&address) || busy(address)
+            })
+            .into_iter();
+        for entry in full {
+            match candidates.next() {
+                Some(old) => {
+                    decision.evict.push(old);
+                    decision.new.push(entry);
+                }
+                // Never let a tunnel-ruled address fall back to direct.
+                None if entry.1 != Placement::Direct => decision.fail = true,
+                // A direct-ruled address that cannot be learned stays tunneled.
+                None => {}
+            }
+        }
+    }
+    decision
+}
+
+/// Places a ruled answer's addresses, then returns what may be relayed.
+async fn place(shared: &Shared, query: &Query, reply: &[u8], exit: DomainExit) -> Vec<u8> {
+    let servfail = || reply_with(query, reply, RCODE_SERVFAIL);
+    let Ok(answer) = inspect_answer(query, reply) else {
+        return servfail();
+    };
+    let state = &shared.context.state;
+    // A resolver that still caches this name's CNAME asks for the target by
+    // name next time. A tunnel-ruled target that cannot be remembered would
+    // then go direct, so fail instead.
+    if !state.remember(exit, &answer.aliases) && exit == DomainExit::Tunnel {
+        return servfail();
+    }
+    let now = Instant::now().into_std();
+    let mut upstream = shared.context.upstream.clone();
+    upstream.extend(state.direct_servers().iter().map(|server| server.address));
+    let Some(admitted) = admit(
+        state,
+        &shared.installs,
+        &upstream,
+        exit,
+        &answer.addresses,
+        |found| expiry_deadline(now, answer.ttl(found.record).unwrap_or(0)),
+    )
+    .await
+    else {
+        return servfail();
+    };
+    // Nothing is relayed before every address in it is installed, including
+    // addresses an earlier answer recorded whose installation is in flight.
+    if !wait(admitted.tickets).await {
+        return servfail();
+    }
+    if admitted.withheld.is_empty() {
+        return reply.to_vec();
+    }
+    without_records(query, reply, &answer, &admitted.withheld).unwrap_or_else(|_| servfail())
+}
+
+struct Admitted {
+    withheld: BTreeSet<usize>,
+    /// Installations the answer must wait for.
+    tickets: Vec<Ticket>,
+}
+
+/// Records a ruled answer's addresses and schedules their installation;
+/// `None` fails the query. The lock is held only for this bookkeeping.
+async fn admit(
+    state: &Arc<DomainState>,
+    installs: &Installs,
+    upstream: &[IpAddr],
+    exit: DomainExit,
+    addresses: &[AnswerAddress],
+    deadline: impl Fn(&AnswerAddress) -> std::time::Instant,
+) -> Option<Admitted> {
+    let mut learned = state.lock_unsettled().await;
+    let decision = decide(state, &learned, exit, addresses, upstream, |address| {
+        installs.busy(address)
+    });
+    if decision.fail {
+        return None;
+    }
+    if !decision.new.is_empty() || !decision.evict.is_empty() {
+        // Learned is the intended state: record before installing, so a
+        // partial failure shows up in verification instead of being hidden.
+        let change = state.begin();
+        for address in &decision.evict {
+            learned.forget(*address);
+        }
+        for (address, placement) in &decision.new {
+            learned.record(*placement, *address);
+        }
+        installs.schedule(
+            change,
+            Work {
+                add: decision.new,
+                expire: decision.evict,
+            },
+        );
+    }
+    for found in addresses {
+        learned.seen(found.address, deadline(found));
+    }
+    for _ in &decision.withheld {
+        learned.note_refused();
+    }
+    state.publish(&learned);
+    let tickets = installs.tickets(addresses.iter().map(|found| found.address));
+    Some(Admitted {
+        withheld: decision.withheld,
+        tickets,
+    })
+}
+
+/// Forgets direct addresses whose answers expired and schedules their
+/// removal. Only placements whose fallback is the tunnel ever expire
+/// ([`Placement::expires`]), and addresses with work in flight are skipped.
+async fn sweep(state: &Arc<DomainState>, installs: &Installs, now: std::time::Instant) {
+    let mut learned = state.lock_unsettled().await;
+    let expired = learned.expired(now, |address| installs.busy(address));
+    if expired.is_empty() {
+        return;
+    }
+    let change = state.begin();
+    for address in &expired {
+        learned.forget(*address);
+    }
+    state.publish(&learned);
+    installs.schedule(
+        change,
+        Work {
+            add: Vec::new(),
+            expire: expired,
+        },
+    );
+}
+
+/// Kernel work for one batch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Work {
+    /// Addresses to protect or allow, then route.
+    pub add: Vec<(IpAddr, Placement)>,
+    /// Direct addresses to forget, before `add`: route first, then guard.
+    pub expire: Vec<IpAddr>,
+}
+
+/// Applies one batch of [`Work`] to the kernel.
+trait Apply {
+    /// `false` when an added address may not be installed.
+    async fn apply(&self, work: &Work) -> bool;
+}
+
+/// Group commit for learned addresses. Answers record under the domain lock
+/// and add their new addresses to the open batch; one installer takes the
+/// whole batch at a time, so every answer that arrived while the previous
+/// batch was installing shares one nft transaction and one route batch.
+#[derive(Default)]
+struct Installs {
+    pending: std::sync::Mutex<Pending>,
+    wake: Notify,
+}
+
+#[derive(Default)]
+struct Pending {
+    next: u64,
+    /// The batch answers still add to.
+    open: Option<Batch>,
+    /// Addresses with work scheduled or running, and the batch doing it.
+    in_flight: HashMap<IpAddr, Ticket>,
+}
+
+struct Batch {
+    id: u64,
+    work: Work,
+    done: watch::Sender<Option<bool>>,
+    /// Keeps the generation odd until the batch is applied.
+    _change: Change,
+}
+
+/// A wait for one batch: `Some(installed)` once applied.
+#[derive(Clone)]
+struct Ticket {
+    batch: u64,
+    done: watch::Receiver<Option<bool>>,
+}
+
+impl Installs {
+    fn pending(&self) -> MutexGuard<'_, Pending> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn busy(&self, address: IpAddr) -> bool {
+        self.pending().in_flight.contains_key(&address)
+    }
+
+    /// Adds `work`, recorded within `change`, to the open batch. Call with
+    /// the domain lock held, so a later answer that finds these addresses
+    /// learned also finds them here.
+    fn schedule(&self, change: Change, work: Work) {
+        let mut pending = self.pending();
+        let Pending {
+            next,
+            open,
+            in_flight,
+        } = &mut *pending;
+        // A batch already open holds a change of its own, so `change` can end
+        // here without the generation settling.
+        let batch = open.get_or_insert_with(|| {
+            *next += 1;
+            Batch {
+                id: *next,
+                work: Work::default(),
+                done: watch::Sender::new(None),
+                _change: change,
+            }
+        });
+        let ticket = Ticket {
+            batch: batch.id,
+            done: batch.done.subscribe(),
+        };
+        for address in work.expire {
+            in_flight.insert(address, ticket.clone());
+            batch.work.expire.push(address);
+        }
+        for (address, placement) in work.add {
+            // Forgotten and named again before its removal ran: it is still
+            // installed as it was, so cancel the removal instead.
+            if placement == Placement::Direct
+                && let Some(position) = batch.work.expire.iter().position(|old| *old == address)
+            {
+                batch.work.expire.swap_remove(position);
+                in_flight.remove(&address);
+                continue;
+            }
+            in_flight.insert(address, ticket.clone());
+            batch.work.add.push((address, placement));
+        }
+        drop(pending);
+        self.wake.notify_one();
+    }
+
+    /// The batches `addresses` wait for. Call with the domain lock held.
+    fn tickets(&self, addresses: impl IntoIterator<Item = IpAddr>) -> Vec<Ticket> {
+        let pending = self.pending();
+        let mut tickets: Vec<Ticket> = Vec::new();
+        for address in addresses {
+            if let Some(ticket) = pending.in_flight.get(&address)
+                && !tickets.iter().any(|known| known.batch == ticket.batch)
+            {
+                tickets.push(ticket.clone());
+            }
+        }
+        tickets
+    }
+
+    /// The single installer: applies one batch at a time, forever.
+    async fn run(&self, apply: &impl Apply) {
+        loop {
+            let batch = self.pending().open.take();
+            let Some(batch) = batch else {
+                self.wake.notified().await;
+                continue;
+            };
+            let installed = apply.apply(&batch.work).await;
+            self.pending()
+                .in_flight
+                .retain(|_, ticket| ticket.batch != batch.id);
+            batch.done.send_replace(Some(installed));
+            // Dropping the batch ends its change.
+        }
+    }
+
+    /// Drops work no installer will take; its answers fail.
+    fn abandon(&self) {
+        let mut pending = self.pending();
+        pending.open = None;
+        pending.in_flight.clear();
+    }
+}
+
+/// `true` once every ticket's batch installed; `false` if one failed, was
+/// abandoned, or took longer than [`INSTALL_WAIT`].
+async fn wait(tickets: Vec<Ticket>) -> bool {
+    for mut ticket in tickets {
+        let outcome =
+            tokio::time::timeout(INSTALL_WAIT, ticket.done.wait_for(Option::is_some)).await;
+        match outcome {
+            Ok(Ok(value)) if *value == Some(true) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+struct Kernel<'a>(&'a Context);
+
+impl Apply for Kernel<'_> {
+    async fn apply(&self, work: &Work) -> bool {
+        if !work.expire.is_empty() {
+            // A failed removal leaves the kernel ahead of the learned sets;
+            // verification reports it. It does not fail the answers.
+            let _ = remove_expired(self.0, &work.expire).await;
+        }
+        work.add.is_empty() || install(self.0, &work.add).await.is_ok()
+    }
+}
+
+async fn install(context: &Context, new: &[(IpAddr, Placement)]) -> Result<(), EngineError> {
+    let pick = |wanted: &[Placement]| {
+        new.iter()
+            .filter(|(_, placement)| wanted.contains(placement))
+            .map(|(address, _)| *address)
+            .collect::<Vec<_>>()
+    };
+    // Guard first: a tunnel-ruled address is protected before it is routed,
+    // and a direct one is allowed before its route leaves the tunnel.
+    let (_sender, never) = watch::channel(false);
+    Firewall::new(never.clone())
+        .add_elements(
+            context.guard,
+            &context.policy,
+            &DomainElements {
+                tunnel: pick(&[Placement::Tunnel, Placement::Held]),
+                direct: pick(&[Placement::Direct]),
+                ..Default::default()
+            },
+        )
+        .await?;
+    LinuxRoutes::new(context.handle.clone(), never)
+        .add_learned(
+            context.index,
+            context.table,
+            &LearnedRoutes {
+                tunnel: pick(&[Placement::Tunnel]),
+                direct: pick(&[Placement::Direct]),
+            },
+            false,
+        )
+        .await
+}
+
+/// Removes expired direct addresses: the reverse of [`install`]. The `throw`
+/// route goes first, so the address falls back into the tunnel while the
+/// guard still accepts it direct (no flow is dropped, nothing new may leave
+/// outside the tunnel); only then the guard element.
+async fn remove_expired(context: &Context, addresses: &[IpAddr]) -> Result<(), EngineError> {
+    let (_sender, never) = watch::channel(false);
+    LinuxRoutes::new(context.handle.clone(), never.clone())
+        .remove_learned(
+            context.index,
+            context.table,
+            &LearnedRoutes {
+                tunnel: Vec::new(),
+                direct: addresses.to_vec(),
+            },
+            false,
+        )
+        .await?;
+    Firewall::new(never)
+        .remove_elements(
+            context.guard,
+            &context.policy,
+            &DomainElements {
+                tunnel: Vec::new(),
+                direct: addresses.to_vec(),
+                ..Default::default()
+            },
+        )
+        .await
+}
+
+/// Where one upstream query goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Upstream {
+    target: SocketAddr,
+    /// The interface the socket is bound to.
+    index: u32,
+    /// The session's routing mark, which takes the socket around the
+    /// tunnel's routes; only this computer's own DNS servers use it.
+    mark: Option<u32>,
+}
+
+/// Sends the query to `via`'s DNS servers, starting with the one that
+/// answered last (see [`hedged`]). Direct queries use the tunnel when this
+/// computer has no DNS server of its own. Returns the exit actually used.
+async fn relay(
+    shared: &Shared,
+    via: DomainExit,
+    message: &[u8],
+    tcp: bool,
+) -> Option<(DomainExit, Vec<u8>)> {
+    let context = &shared.context;
+    let direct = match via {
+        DomainExit::Direct => context.state.direct_servers(),
+        DomainExit::Tunnel => Vec::new(),
+    };
+    let (used, upstreams, preferred) = if direct.is_empty() {
+        let upstreams: Vec<_> = context
+            .upstream
+            .iter()
+            .map(|address| Upstream {
+                target: SocketAddr::new(*address, PORT),
+                index: context.index,
+                mark: None,
+            })
+            .collect();
+        (DomainExit::Tunnel, upstreams, &shared.preferred)
+    } else {
+        let upstreams: Vec<_> = direct
+            .iter()
+            .map(|server| Upstream {
+                target: direct_target(server.address, server.index),
+                index: server.index,
+                mark: Some(context.table),
+            })
+            .collect();
+        (DomainExit::Direct, upstreams, &shared.direct_preferred)
+    };
+    if upstreams.is_empty() {
+        return None;
+    }
+    let start = preferred.load(Ordering::Relaxed) % upstreams.len();
+    let state = &context.state;
+    let (server, reply) = hedged(upstreams.len(), start, |position| {
+        let upstream = upstreams[position];
+        async move {
+            let result = if tcp {
+                relay_tcp(upstream, message).await
+            } else {
+                relay_udp(upstream, message).await
+            };
+            state.count(used, upstream.target.ip(), result.is_ok());
+            result
+        }
+    })
+    .await?;
+    preferred.store(server, Ordering::Relaxed);
+    Some((used, reply))
+}
+
+/// A link-local server is only meaningful on its own link.
+fn direct_target(address: IpAddr, index: u32) -> SocketAddr {
+    match address {
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => {
+            SocketAddr::V6(SocketAddrV6::new(v6, PORT, 0, index))
+        }
+        _ => SocketAddr::new(address, PORT),
+    }
+}
+
+/// Asks `count` servers in turn from `start`, returning the first reply and
+/// who sent it. The next server is asked [`HEDGE_DELAY`] after the previous
+/// one, or at once when every server asked so far has failed; earlier ones
+/// keep their chance to answer. Each server gets [`UPSTREAM_TIMEOUT`], so the
+/// whole query is bounded by `(count - 1) * HEDGE_DELAY + UPSTREAM_TIMEOUT`.
+async fn hedged<F, Fut>(count: usize, start: usize, ask: F) -> Option<(usize, Vec<u8>)>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = io::Result<Vec<u8>>>,
+{
+    let mut running = FuturesUnordered::new();
+    let mut asked = 0;
+    let mut hedge_at = Instant::now();
+    loop {
+        if asked < count && (running.is_empty() || Instant::now() >= hedge_at) {
+            let position = (start + asked) % count;
+            asked += 1;
+            running.push(
+                tokio::time::timeout(UPSTREAM_TIMEOUT, ask(position))
+                    .map(move |result| (position, result)),
+            );
+            hedge_at = Instant::now() + HEDGE_DELAY;
+            continue;
+        }
+        if running.is_empty() {
+            return None;
+        }
+        tokio::select! {
+            Some((position, result)) = running.next() => {
+                if let Ok(Ok(reply)) = result {
+                    return Some((position, reply));
+                }
+                // That server failed: ask the next one now.
+                hedge_at = Instant::now();
+            }
+            () = tokio::time::sleep_until(hedge_at), if asked < count => {}
+        }
+    }
+}
+
+async fn relay_udp(upstream: Upstream, message: &[u8]) -> io::Result<Vec<u8>> {
+    let target = upstream.target;
+    let socket = UdpSocket::bind(SocketAddr::new(unspecified(target.ip()), 0)).await?;
+    bind_to_index(socket.as_raw_fd(), upstream.index)?;
+    if let Some(mark) = upstream.mark {
+        set_mark(socket.as_raw_fd(), mark)?;
+    }
+    socket.connect(target).await?;
+    socket.send(message).await?;
+    let mut buffer = vec![0u8; MAX_UDP];
+    let length = socket.recv(&mut buffer).await?;
+    buffer.truncate(length);
+    Ok(buffer)
+}
+
+async fn relay_tcp(upstream: Upstream, message: &[u8]) -> io::Result<Vec<u8>> {
+    let target = upstream.target;
+    let socket = if target.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    bind_to_index(socket.as_raw_fd(), upstream.index)?;
+    if let Some(mark) = upstream.mark {
+        set_mark(socket.as_raw_fd(), mark)?;
+    }
+    let mut stream = socket.connect(target).await?;
+    let length = u16::try_from(message.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    stream.write_all(&length.to_be_bytes()).await?;
+    stream.write_all(message).await?;
+    let mut size = [0u8; 2];
+    stream.read_exact(&mut size).await?;
+    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(size))];
+    stream.read_exact(&mut reply).await?;
+    if reply.len() > MAX_MESSAGE {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(reply)
+}
+
+pub(super) fn unspecified(address: IpAddr) -> IpAddr {
+    if address.is_ipv4() {
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    }
+}
+
+/// Upstream sockets leave through the tunnel even if routes change.
+pub(super) fn bind_to_index(fd: i32, index: u32) -> io::Result<()> {
+    let value = index as libc::c_int;
+    // SAFETY: a valid descriptor and a live c_int of the given size.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTOIFINDEX,
+            (&value as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The routing mark that takes a socket around the session's tunnel routes
+/// (the owned rule skips marked packets) and that the guard's split-DNS
+/// exception requires.
+fn set_mark(fd: i32, mark: u32) -> io::Result<()> {
+    // SAFETY: a valid descriptor and a live u32 of the given size.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&mark as *const u32).cast(),
+            size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn loopback_index() -> io::Result<u32> {
+    // SAFETY: a NUL-terminated static name.
+    let index = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    if index == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(index)
+    }
+}
+
+fn enable_packet_info(socket: &UdpSocket, listen: IpAddr) -> io::Result<()> {
+    let enable: libc::c_int = 1;
+    let (level, option) = if listen.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_PKTINFO)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO)
+    };
+    // SAFETY: a valid descriptor and a live c_int of the given size.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            option,
+            (&enable as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// One datagram with its source and the interface it arrived on.
+async fn receive(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+    listen: IpAddr,
+) -> io::Result<(usize, SocketAddr, Option<u32>)> {
+    socket
+        .async_io(tokio::io::Interest::READABLE, || {
+            receive_now(socket.as_raw_fd(), buffer, listen)
+        })
+        .await
+}
+
+fn receive_now(
+    fd: i32,
+    buffer: &mut [u8],
+    listen: IpAddr,
+) -> io::Result<(usize, SocketAddr, Option<u32>)> {
+    // SAFETY: every pointer below refers to a live, correctly sized local
+    // buffer for the duration of recvmsg, and the control data is walked
+    // only with the libc CMSG macros within `msg_controllen`.
+    unsafe {
+        let mut source: libc::sockaddr_storage = zeroed();
+        let mut control = [0u8; 128];
+        let mut vector = libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
+        };
+        let mut header: libc::msghdr = zeroed();
+        header.msg_name = (&mut source as *mut libc::sockaddr_storage).cast();
+        header.msg_namelen = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        header.msg_iov = &mut vector;
+        header.msg_iovlen = 1;
+        header.msg_control = control.as_mut_ptr().cast();
+        header.msg_controllen = control.len();
+        let length = libc::recvmsg(fd, &mut header, libc::MSG_DONTWAIT);
+        if length < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut arrived = None;
+        let mut message = libc::CMSG_FIRSTHDR(&header);
+        while !message.is_null() {
+            let item = &*message;
+            if item.cmsg_level == libc::IPPROTO_IP && item.cmsg_type == libc::IP_PKTINFO {
+                let info: libc::in_pktinfo =
+                    std::ptr::read_unaligned(libc::CMSG_DATA(message).cast());
+                arrived = Some(info.ipi_ifindex as u32);
+            } else if item.cmsg_level == libc::IPPROTO_IPV6 && item.cmsg_type == libc::IPV6_PKTINFO
+            {
+                let info: libc::in6_pktinfo =
+                    std::ptr::read_unaligned(libc::CMSG_DATA(message).cast());
+                arrived = Some(info.ipi6_ifindex);
+            }
+            message = libc::CMSG_NXTHDR(&header, message);
+        }
+        let source = match i32::from(source.ss_family) {
+            libc::AF_INET if listen.is_ipv4() => {
+                let address: libc::sockaddr_in =
+                    std::ptr::read_unaligned((&source as *const libc::sockaddr_storage).cast());
+                SocketAddr::new(
+                    IpAddr::V4(u32::from_be(address.sin_addr.s_addr).into()),
+                    u16::from_be(address.sin_port),
+                )
+            }
+            libc::AF_INET6 if listen.is_ipv6() => {
+                let address: libc::sockaddr_in6 =
+                    std::ptr::read_unaligned((&source as *const libc::sockaddr_storage).cast());
+                SocketAddr::new(
+                    IpAddr::V6(address.sin6_addr.s6_addr.into()),
+                    u16::from_be(address.sin6_port),
+                )
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        Ok((length as usize, source, arrived))
+    }
+}
+
+/// Clears the system resolver's cache and looks up exact ruled names, so
+/// answers cached before the session are replaced by ruled ones.
+pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(resolver) = super::dns::Resolved::connect().await else {
+            return;
+        };
+        if resolver.flush_caches().await.is_err() {
+            return;
+        }
+        for name in primed_names(state.rules()) {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(3), resolver.resolve_hostname(name)).await;
+        }
+    })
+}
+
+/// The names [`prime`] looks up: at most [`MAX_PRIMED`], shortest first, then
+/// alphabetical. Each answer is learned, so a map of bundled service lists
+/// must not resolve all of its names at connect; the flush already makes the
+/// rest go through the forwarder on their next lookup.
+fn primed_names(rules: &DomainRules) -> Vec<&str> {
+    let mut names: Vec<&str> = rules.exact_names().collect();
+    names.sort_unstable_by(|one, other| one.len().cmp(&other.len()).then(one.cmp(other)));
+    names.truncate(MAX_PRIMED);
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::domains::{DirectServer, LookupPolicy};
+    use super::*;
+    use mastervpn_core::domain::{Carriable, DomainRules};
+    use mastervpn_core::policy::RoutePlan;
+    use std::sync::atomic::AtomicBool;
+
+    /// `fixed`: networks wired by hand; `destinations`: what the map tunnels.
+    fn state(
+        tunnel: &[&str],
+        direct: &[&str],
+        fixed: &[&str],
+        destinations: &[&str],
+        v6: bool,
+    ) -> Arc<DomainState> {
+        let strings = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let rules =
+            DomainRules::compile(&strings(tunnel), &strings(direct), &strings(fixed)).unwrap();
+        let routes = RoutePlan::from_destinations(
+            &destinations
+                .iter()
+                .map(|prefix| prefix.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut addresses = vec!["10.8.0.2/32".parse().unwrap()];
+        if v6 {
+            addresses.push("fd00::2/128".parse().unwrap());
+        }
+        DomainState::new(rules, routes, Some(Carriable::new(&addresses, None)))
+    }
+
+    #[test]
+    fn priming_looks_up_a_bounded_number_of_the_shortest_exact_names() {
+        let strings = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let small = DomainRules::compile(
+            &strings(&["b.test", "*.wild.test", "a.example"]),
+            &strings(&["cdn.a.example", "aa.test"]),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            primed_names(&small),
+            ["b.test", "aa.test", "a.example", "cdn.a.example"]
+        );
+
+        let (mut tunnel, mut direct) = (Vec::new(), Vec::new());
+        for index in 0..600 {
+            let name = format!("host{index}.example");
+            if index % 2 == 0 {
+                tunnel.push(name);
+            } else {
+                direct.push(name);
+            }
+        }
+        tunnel.push("a.much.longer.name.example".into());
+        let large = DomainRules::compile(&tunnel, &direct, &[]).unwrap();
+        // Unpadded numbers sort by length, then text, in numeric order.
+        let expected: Vec<String> = (0..MAX_PRIMED)
+            .map(|index| format!("host{index}.example"))
+            .collect();
+        assert_eq!(primed_names(&large), expected);
+    }
+
+    fn found(values: &[(&str, usize)]) -> Vec<AnswerAddress> {
+        values
+            .iter()
+            .map(|(address, record)| AnswerAddress {
+                address: address.parse().unwrap(),
+                record: *record,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tunnel_rules_route_new_addresses_and_withhold_what_the_tunnel_cannot_carry() {
+        // Everything else direct; the DNS server's network is tunneled by hand.
+        let state = state(
+            &["example.com"],
+            &[],
+            &["10.8.0.0/24"],
+            &["10.8.0.0/24"],
+            false,
+        );
+        let learned = Learned::default();
+        let answer = found(&[
+            ("203.0.113.5", 0),
+            ("2001:db8::5", 1),
+            ("10.8.0.9", 2),
+            ("10.8.0.1", 3),
+        ]);
+        let upstream = ["10.8.0.1".parse().unwrap()];
+        let decision = decide(
+            &state,
+            &learned,
+            DomainExit::Tunnel,
+            &answer,
+            &upstream,
+            |_| false,
+        );
+        assert_eq!(
+            decision.new,
+            [
+                ("203.0.113.5".parse().unwrap(), Placement::Tunnel),
+                ("2001:db8::5".parse().unwrap(), Placement::Held),
+            ]
+        );
+        // The IPv6 record is withheld; the fixed and upstream addresses are left alone.
+        assert_eq!(decision.withheld, BTreeSet::from([1]));
+        assert!(!decision.fail);
+    }
+
+    #[test]
+    fn direct_rules_carve_learned_addresses_out_of_the_tunnel() {
+        let state = state(&[], &["video.test"], &[], &["0.0.0.0/0", "::/0"], true);
+        let mut learned = Learned::default();
+        let answer = found(&[("198.51.100.7", 0), ("2001:db8::7", 1)]);
+        let decision = decide(&state, &learned, DomainExit::Direct, &answer, &[], |_| {
+            false
+        });
+        assert_eq!(decision.new.len(), 2);
+        assert!(
+            decision
+                .new
+                .iter()
+                .all(|(_, placement)| *placement == Placement::Direct)
+        );
+        assert!(decision.withheld.is_empty());
+        for (address, placement) in &decision.new {
+            learned.record(*placement, *address);
+        }
+        // Known addresses keep their first placement, even for a tunnel rule.
+        let again = decide(&state, &learned, DomainExit::Tunnel, &answer, &[], |_| {
+            false
+        });
+        assert!(again.new.is_empty() && again.withheld.is_empty() && !again.fail);
+    }
+
+    #[test]
+    fn a_full_session_fails_tunnel_answers_but_not_direct_ones() {
+        let state = state(
+            &["example.com"],
+            &["video.test"],
+            &["10.8.0.0/24"],
+            &["10.8.0.0/24"],
+            false,
+        );
+        let mut learned = Learned::default();
+        for index in 0..MAX_LEARNED as u32 {
+            learned.record(Placement::Tunnel, IpAddr::V4((0x0b00_0000 + index).into()));
+        }
+        let answer = found(&[("203.0.113.5", 0)]);
+        assert!(
+            decide(&state, &learned, DomainExit::Tunnel, &answer, &[], |_| {
+                false
+            },)
+            .fail
+        );
+        // Direct-ruled addresses outside the tunnel are already direct.
+        let direct = decide(&state, &learned, DomainExit::Direct, &answer, &[], |_| {
+            false
+        });
+        assert!(!direct.fail && direct.new.is_empty());
+    }
+
+    #[test]
+    fn a_ruled_names_cname_target_keeps_its_exit() {
+        let state = state(
+            &["intranet.test"],
+            &["video.test"],
+            &[],
+            &["0.0.0.0/0", "::/0"],
+            true,
+        );
+        let target = "lb-1.cloud.example".to_string();
+        assert_eq!(state.exit_for("api.video.test"), Some(DomainExit::Direct));
+        assert_eq!(state.exit_for(&target), None);
+        // The resolver later asks for the target itself, not `api.video.test`.
+        assert!(state.remember(DomainExit::Direct, std::slice::from_ref(&target)));
+        assert_eq!(state.exit_for(&target), Some(DomainExit::Direct));
+        // A pattern still decides its own names.
+        assert!(state.remember(DomainExit::Direct, &["www.intranet.test".to_string()]));
+        assert_eq!(
+            state.exit_for("www.intranet.test"),
+            Some(DomainExit::Tunnel)
+        );
+    }
+
+    #[test]
+    fn until_openvpn_negotiates_nothing_is_carriable() {
+        let rules = DomainRules::compile(&["example.com".into()], &[], &[]).unwrap();
+        let routes = RoutePlan::from_destinations(&["10.8.0.0/24".parse().unwrap()]).unwrap();
+        let state = DomainState::new(rules, routes, None);
+        let answer = found(&[("203.0.113.5", 0)]);
+        let decision = decide(
+            &state,
+            &Learned::default(),
+            DomainExit::Tunnel,
+            &answer,
+            &[],
+            |_| false,
+        );
+        assert_eq!(
+            decision.new,
+            [("203.0.113.5".parse().unwrap(), Placement::Held)]
+        );
+        state.set_carriable(Carriable::new(&["10.8.0.2/32".parse().unwrap()], None));
+        let decision = decide(
+            &state,
+            &Learned::default(),
+            DomainExit::Tunnel,
+            &answer,
+            &[],
+            |_| false,
+        );
+        assert_eq!(
+            decision.new,
+            [("203.0.113.5".parse().unwrap(), Placement::Tunnel)]
+        );
+    }
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    /// Applies batches only when the test releases them, one at a time.
+    struct Gated {
+        applied: std::sync::Mutex<Vec<Work>>,
+        started: Notify,
+        release: Semaphore,
+        fail: AtomicBool,
+    }
+
+    impl Gated {
+        fn new(released: usize) -> Arc<Self> {
+            Arc::new(Self {
+                applied: std::sync::Mutex::default(),
+                started: Notify::new(),
+                release: Semaphore::new(released),
+                fail: AtomicBool::new(false),
+            })
+        }
+
+        fn applied(&self) -> Vec<Work> {
+            self.applied.lock().unwrap().clone()
+        }
+    }
+
+    impl Apply for Gated {
+        async fn apply(&self, work: &Work) -> bool {
+            self.applied.lock().unwrap().push(work.clone());
+            self.started.notify_one();
+            self.release.acquire().await.unwrap().forget();
+            !self.fail.load(Ordering::Relaxed)
+        }
+    }
+
+    fn installer(installs: &Arc<Installs>, gate: &Arc<Gated>) -> JoinHandle<()> {
+        let (installs, gate) = (installs.clone(), gate.clone());
+        tokio::spawn(async move { installs.run(&*gate).await })
+    }
+
+    fn soon(_: &AnswerAddress) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    async fn settle() {
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_answers_share_one_install_and_wait_for_addresses_in_flight() {
+        let state = state(
+            &["example.com"],
+            &[],
+            &["10.8.0.0/24"],
+            &["10.8.0.0/24"],
+            false,
+        );
+        let installs = Arc::new(Installs::default());
+        let gate = Gated::new(0);
+        let task = installer(&installs, &gate);
+        let generation = state.generation();
+        assert_eq!(generation % 2, 0);
+        let tunnel = DomainExit::Tunnel;
+
+        let first = admit(
+            &state,
+            &installs,
+            &[],
+            tunnel,
+            &found(&[("203.0.113.1", 0)]),
+            soon,
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.generation(), generation + 1);
+        gate.started.notified().await;
+        let first = tokio::spawn(wait(first.tickets));
+        // `.1` is recorded but still installing; `.2` and `.3` are new.
+        let second = admit(
+            &state,
+            &installs,
+            &[],
+            tunnel,
+            &found(&[("203.0.113.1", 0), ("203.0.113.2", 1)]),
+            soon,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.tickets.len(), 2);
+        let third = admit(
+            &state,
+            &installs,
+            &[],
+            tunnel,
+            &found(&[("203.0.113.3", 0)]),
+            soon,
+        )
+        .await
+        .unwrap();
+        let (second, third) = (
+            tokio::spawn(wait(second.tickets)),
+            tokio::spawn(wait(third.tickets)),
+        );
+        settle().await;
+        assert!(!first.is_finished() && !second.is_finished() && !third.is_finished());
+
+        gate.release.add_permits(1);
+        assert!(first.await.unwrap());
+        // The second answer still waits for `.2`, in the next batch.
+        gate.started.notified().await;
+        settle().await;
+        assert!(!second.is_finished() && !third.is_finished());
+        assert_eq!(state.generation() % 2, 1);
+
+        gate.release.add_permits(1);
+        assert!(second.await.unwrap() && third.await.unwrap());
+        let applied = gate.applied();
+        assert_eq!(applied.len(), 2, "one install per batch: {applied:?}");
+        assert_eq!(applied[0].add, [(ip("203.0.113.1"), Placement::Tunnel)]);
+        assert_eq!(
+            applied[1].add,
+            [
+                (ip("203.0.113.2"), Placement::Tunnel),
+                (ip("203.0.113.3"), Placement::Tunnel)
+            ]
+        );
+        assert_eq!(state.generation(), generation + 2);
+        assert!(!installs.busy(ip("203.0.113.1")));
+        assert_eq!(state.lock().await.tunnel().len(), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_fails_its_waiters_and_stays_recorded_for_verification() {
+        let state = state(
+            &["example.com"],
+            &[],
+            &["10.8.0.0/24"],
+            &["10.8.0.0/24"],
+            false,
+        );
+        let installs = Arc::new(Installs::default());
+        let gate = Gated::new(1);
+        gate.fail.store(true, Ordering::Relaxed);
+        let task = installer(&installs, &gate);
+        let answer = found(&[("203.0.113.1", 0)]);
+        let admitted = admit(&state, &installs, &[], DomainExit::Tunnel, &answer, soon)
+            .await
+            .unwrap();
+        assert!(!wait(admitted.tickets).await);
+        assert_eq!(
+            state.lock().await.placement_of(ip("203.0.113.1")),
+            Some(Placement::Tunnel)
+        );
+        assert_eq!(state.generation() % 2, 0);
+        task.abort();
+
+        // Work nobody will install (the forwarder stopped) fails too.
+        let installs = Installs::default();
+        let answer = found(&[("203.0.113.2", 0)]);
+        let admitted = admit(&state, &installs, &[], DomainExit::Tunnel, &answer, soon)
+            .await
+            .unwrap();
+        assert_eq!(state.generation() % 2, 1);
+        installs.abandon();
+        assert_eq!(state.generation() % 2, 0);
+        assert!(!wait(admitted.tickets).await);
+    }
+
+    #[tokio::test]
+    async fn generation_is_odd_while_any_change_is_in_flight_and_lock_waits_for_it() {
+        let state = state(&["example.com"], &[], &[], &["10.8.0.0/24"], false);
+        assert_eq!(state.generation(), 0);
+        let first = state.begin();
+        assert_eq!(state.generation(), 1);
+        let second = state.begin();
+        assert_eq!(state.generation(), 1);
+        drop(first);
+        assert_eq!(state.generation(), 1);
+        drop(second);
+        assert_eq!(state.generation(), 2);
+        state.settled().await;
+
+        let change = state.begin();
+        assert_eq!(state.generation(), 3);
+        // The forwarder's own lock does not wait for changes in flight.
+        drop(state.lock_unsettled().await);
+        let locker = tokio::spawn({
+            let state = state.clone();
+            async move { state.lock().await.len() }
+        });
+        let waiter = tokio::spawn({
+            let state = state.clone();
+            async move { state.settled().await }
+        });
+        settle().await;
+        assert!(!locker.is_finished() && !waiter.is_finished());
+        drop(change);
+        assert_eq!(state.generation(), 4);
+        assert_eq!(locker.await.unwrap(), 0);
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expiry_forgets_only_direct_addresses_and_a_new_answer_cancels_it() {
+        let state = state(
+            &["intranet.test"],
+            &["video.test"],
+            &[],
+            &["0.0.0.0/0", "::/0"],
+            true,
+        );
+        let installs = Arc::new(Installs::default());
+        let start = std::time::Instant::now();
+        let (tunnel, held, old, fresh) = (
+            ip("203.0.113.5"),
+            ip("2001:db8::5"),
+            ip("198.51.100.7"),
+            ip("198.51.100.8"),
+        );
+        {
+            let mut learned = state.lock_unsettled().await;
+            learned.record(Placement::Tunnel, tunnel);
+            learned.record(Placement::Held, held);
+            learned.record(Placement::Direct, old);
+            learned.record(Placement::Direct, fresh);
+            for address in [tunnel, held, old] {
+                learned.seen(address, start + Duration::from_secs(1));
+            }
+            learned.seen(fresh, start + Duration::from_secs(3600));
+        }
+        let generation = state.generation();
+        sweep(&state, &installs, start + Duration::from_secs(10)).await;
+        {
+            let learned = state.lock_unsettled().await;
+            assert_eq!(learned.placement_of(old), None);
+            for address in [tunnel, held, fresh] {
+                assert!(learned.placement_of(address).is_some(), "{address}");
+            }
+        }
+        assert_eq!(state.generation(), generation + 1);
+        assert!(installs.busy(old));
+        // Nothing more to expire, and in-flight work is never expired twice.
+        sweep(&state, &installs, start + Duration::from_secs(10)).await;
+        assert_eq!(installs.pending().open.as_ref().unwrap().work.expire, [old]);
+
+        let gate = Gated::new(1);
+        let task = installer(&installs, &gate);
+        gate.started.notified().await;
+        state.settled().await;
+        assert_eq!(
+            gate.applied(),
+            [Work {
+                add: Vec::new(),
+                expire: vec![old]
+            }]
+        );
+        assert_eq!(state.generation(), generation + 2);
+        task.abort();
+
+        // Forgotten, then named again before the installer ran: the removal
+        // is cancelled and the answer relays at once.
+        let installs = Installs::default();
+        sweep(&state, &installs, start + Duration::from_secs(7200)).await;
+        assert!(installs.busy(fresh));
+        let answer = found(&[("198.51.100.8", 0)]);
+        let admitted = admit(&state, &installs, &[], DomainExit::Direct, &answer, soon)
+            .await
+            .unwrap();
+        assert!(admitted.tickets.is_empty());
+        assert!(!installs.busy(fresh));
+        assert_eq!(
+            installs.pending().open.as_ref().unwrap().work,
+            Work::default()
+        );
+        assert_eq!(
+            state.lock_unsettled().await.placement_of(fresh),
+            Some(Placement::Direct)
+        );
+    }
+
+    #[test]
+    fn a_full_session_evicts_the_least_recent_direct_address_before_failing() {
+        let state = state(
+            &["example.com"],
+            &["video.test"],
+            &["10.8.0.0/24"],
+            &["10.8.0.0/24"],
+            false,
+        );
+        let start = std::time::Instant::now();
+        let mut learned = Learned::default();
+        for index in 0..MAX_LEARNED as u32 {
+            let address = IpAddr::V4((0x0b00_0000 + index).into());
+            learned.record(Placement::Direct, address);
+            learned.seen(address, start + Duration::from_secs(u64::from(index)));
+        }
+        let answer = found(&[("203.0.113.5", 0)]);
+        let oldest = ip("11.0.0.0");
+        let decision = decide(&state, &learned, DomainExit::Tunnel, &answer, &[], |_| {
+            false
+        });
+        assert!(!decision.fail);
+        assert_eq!(decision.new, [(ip("203.0.113.5"), Placement::Tunnel)]);
+        assert_eq!(decision.evict, [oldest]);
+        // Work in flight is never evicted.
+        let decision = decide(
+            &state,
+            &learned,
+            DomainExit::Tunnel,
+            &answer,
+            &[],
+            |address| address == oldest,
+        );
+        assert_eq!(decision.evict, [ip("11.0.0.1")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedged_relay_takes_the_first_reply_and_skips_a_dead_server() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let begun = Instant::now();
+        let ask = |position: usize| {
+            asked.lock().unwrap().push((position, begun.elapsed()));
+            async move {
+                match position {
+                    // A dead primary never answers.
+                    0 => tokio::time::sleep(Duration::from_secs(3600)).await,
+                    1 => tokio::time::sleep(Duration::from_millis(50)).await,
+                    _ => {}
+                }
+                Ok(vec![position as u8])
+            }
+        };
+        assert_eq!(hedged(3, 0, ask).await, Some((1, vec![1])));
+        let elapsed = begun.elapsed();
+        let fast = HEDGE_DELAY + Duration::from_millis(50);
+        assert!(
+            elapsed >= fast && elapsed < fast + Duration::from_millis(10),
+            "{elapsed:?}"
+        );
+        {
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 2);
+            assert_eq!(asked[1].0, 1);
+            assert!(
+                asked[1].1 >= HEDGE_DELAY && asked[1].1 < HEDGE_DELAY + Duration::from_millis(5)
+            );
+        }
+
+        // Starting with the server that answered last costs no hedge delay.
+        let begun = Instant::now();
+        let reply = hedged(3, 1, |position: usize| async move {
+            if position == 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(vec![position as u8])
+        })
+        .await;
+        assert_eq!(reply, Some((1, vec![1])));
+        assert!(begun.elapsed() < Duration::from_millis(60));
+
+        // A server that fails at once hands over at once.
+        let begun = Instant::now();
+        let reply = hedged(2, 0, |position: usize| async move {
+            if position == 0 {
+                Err(io::ErrorKind::ConnectionRefused.into())
+            } else {
+                Ok(vec![1])
+            }
+        })
+        .await;
+        assert_eq!(reply, Some((1, vec![1])));
+        assert!(begun.elapsed() < Duration::from_millis(5));
+
+        // Nobody answers: each server keeps its own bound, overlapping.
+        let begun = Instant::now();
+        let reply = hedged(3, 0, |_| async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok(Vec::new())
+        })
+        .await;
+        assert_eq!(reply, None);
+        let bound = 2 * HEDGE_DELAY + UPSTREAM_TIMEOUT;
+        let elapsed = begun.elapsed();
+        assert!(
+            elapsed >= bound && elapsed < bound + Duration::from_millis(10),
+            "{elapsed:?}"
+        );
+        assert_eq!(hedged(0, 0, ask).await, None);
+    }
+
+    fn split_state(destinations: &[&str], split: bool) -> Arc<DomainState> {
+        let rules =
+            DomainRules::compile(&["example.com".into()], &["video.test".into()], &[]).unwrap();
+        let routes = RoutePlan::from_destinations(
+            &destinations
+                .iter()
+                .map(|prefix| prefix.parse().unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let state = DomainState::with_lookup(
+            rules,
+            routes,
+            None,
+            LookupPolicy {
+                split,
+                block_app_dns: false,
+            },
+        );
+        state.set_vpn_names(vec!["corp.example".into()]);
+        state
+    }
+
+    #[tokio::test]
+    async fn each_lookup_goes_to_its_exits_dns_servers() {
+        // Without split DNS every lookup uses the tunnel.
+        let off = split_state(&["10.8.0.0/24"], false);
+        for name in ["video.test", "other.org", "1.1.168.192.in-addr.arpa"] {
+            assert_eq!(off.lookup_exit(Some(name)).await, DomainExit::Tunnel);
+        }
+        assert!(!off.set_network_names(vec!["lan".into()]));
+
+        // Everything else direct.
+        let split = split_state(&["10.8.0.0/24"], true);
+        for (name, exit) in [
+            ("www.example.com", DomainExit::Tunnel),
+            ("api.video.test", DomainExit::Direct),
+            ("other.org", DomainExit::Direct),
+            ("intranet.corp.example", DomainExit::Tunnel),
+            ("5.0.8.10.in-addr.arpa", DomainExit::Tunnel),
+            ("8.10.in-addr.arpa", DomainExit::Tunnel),
+            ("1.1.168.192.in-addr.arpa", DomainExit::Direct),
+        ] {
+            assert_eq!(split.lookup_exit(Some(name)).await, exit, "{name}");
+        }
+        assert_eq!(split.lookup_exit(None).await, DomainExit::Direct);
+        // A placed tunnel address makes its reverse name use the tunnel too.
+        assert!(split.remember(DomainExit::Tunnel, &["cdn.other.org".into()]));
+        assert_eq!(
+            split.lookup_exit(Some("cdn.other.org")).await,
+            DomainExit::Tunnel
+        );
+
+        // Everything else tunneled: this computer's search domains go direct,
+        // and the VPN's win a tie with them.
+        let full = split_state(&["0.0.0.0/0", "::/0"], true);
+        assert!(full.set_network_names(vec!["lan".into(), "corp.example".into()]));
+        assert!(!full.set_network_names(vec!["lan".into(), "corp.example".into()]));
+        for (name, exit) in [
+            ("other.org", DomainExit::Tunnel),
+            ("printer.lan", DomainExit::Direct),
+            ("intranet.corp.example", DomainExit::Tunnel),
+            ("api.video.test", DomainExit::Direct),
+        ] {
+            assert_eq!(full.lookup_exit(Some(name)).await, exit, "{name}");
+        }
+        // Automatic network names choose a path only; they place nothing.
+        assert_eq!(full.exit_for("printer.lan"), None);
+        assert_eq!(
+            full.exit_for("intranet.corp.example"),
+            Some(DomainExit::Tunnel)
+        );
+    }
+
+    #[test]
+    fn link_local_servers_keep_their_link() {
+        assert_eq!(
+            direct_target("fe80::1".parse().unwrap(), 3),
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 53, 0, 3))
+        );
+        assert_eq!(
+            direct_target("192.168.1.1".parse().unwrap(), 3),
+            "192.168.1.1:53".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn status_counts_each_servers_answers_and_failures() {
+        let state = split_state(&["10.8.0.0/24"], true);
+        state.set_tunnel_servers(&["10.8.0.1".parse().unwrap()]);
+        state.set_direct_servers(vec![DirectServer {
+            address: "192.168.1.1".parse().unwrap(),
+            index: 2,
+            interface: "eth0".into(),
+        }]);
+        let direct: IpAddr = "192.168.1.1".parse().unwrap();
+        state.count(DomainExit::Direct, direct, true);
+        state.count(DomainExit::Direct, direct, true);
+        state.count(DomainExit::Direct, direct, false);
+        state.count(DomainExit::Tunnel, "10.8.0.1".parse().unwrap(), true);
+        let summary = state.dns_summary();
+        assert!(summary.split);
+        assert_eq!(summary.tunnel[0].answered, 1);
+        assert_eq!(
+            (
+                summary.direct[0].interface.as_deref(),
+                summary.direct[0].answered,
+                summary.direct[0].failed
+            ),
+            (Some("eth0"), 2, 1)
+        );
+        assert_eq!(summary.vpn_names, ["corp.example"]);
+    }
+
+    fn wire_name(text: &str) -> Vec<u8> {
+        let mut output = Vec::new();
+        for label in text.split('.') {
+            output.push(label.len() as u8);
+            output.extend_from_slice(label.as_bytes());
+        }
+        output.push(0);
+        output
+    }
+
+    /// A query for `name`'s A record and a reply carrying `records`
+    /// (owner, type, rdata).
+    fn exchange(name: &str, records: &[(&str, u16, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend(wire_name(name));
+        query.extend_from_slice(&[0, 1, 0, 1]);
+        let mut reply = query.clone();
+        reply[2] = 0x81;
+        reply[3] = 0x80;
+        reply[7] = records.len() as u8;
+        for (owner, kind, rdata) in records {
+            reply.extend(wire_name(owner));
+            reply.extend_from_slice(&kind.to_be_bytes());
+            reply.extend_from_slice(&[0, 1, 0, 0, 1, 44]);
+            reply.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            reply.extend_from_slice(rdata);
+        }
+        (query, reply)
+    }
+
+    #[test]
+    fn a_direct_answer_leading_into_the_tunnel_is_asked_again_through_it() {
+        let state = state(
+            &["example.com"],
+            &[],
+            &["10.20.0.0/16"],
+            &["10.20.0.0/16"],
+            false,
+        );
+        let a = |address: [u8; 4]| address.to_vec();
+        let crosses = |records: &[(&str, u16, Vec<u8>)]| {
+            let (query, reply) = exchange("www.other.org", records);
+            leads_into_tunnel(&state, &parse_query(&query).unwrap(), &reply)
+        };
+        // A CNAME chain into a tunnel-ruled name.
+        assert!(crosses(&[
+            ("www.other.org", 5, wire_name("edge.example.com")),
+            ("edge.example.com", 1, a([198, 51, 100, 7])),
+        ]));
+        // An address in a network wired to the tunnel by hand.
+        assert!(crosses(&[("www.other.org", 1, a([10, 20, 0, 5]))]));
+        // Anything else stays with the direct answer.
+        assert!(!crosses(&[("www.other.org", 1, a([198, 51, 100, 9]))]));
+        assert!(!crosses(&[
+            ("www.other.org", 5, wire_name("edge.cdn.test")),
+            ("edge.cdn.test", 1, a([198, 51, 100, 9])),
+        ]));
+    }
+}

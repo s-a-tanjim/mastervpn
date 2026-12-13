@@ -66,12 +66,15 @@ done
 ip netns exec mvovpn-client sysctl -qw net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.lan0.rp_filter=0
 ip -n mvovpn-server address add 203.0.113.9/32 dev lo
 ip -n mvovpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
+# Learned only by looking up deep.ruled.mastervpn.test (domain-rule cases).
+ip -n mvovpn-server address add 203.0.113.10/32 dev lo
+ip -n mvovpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
 # Plaintext fallback routes make the retained-guard checks distinguish blocking
 # from mere lack of a route after the nonpersistent TUN disappears.
-for address in 10.200.0.1 203.0.113.9; do
+for address in 10.200.0.1 203.0.113.9 203.0.113.10; do
   ip -n mvovpn-client route add "$address/32" via 192.0.2.2 dev lan0
 done
-for address in fdc0:200::1 2001:db8:200::9; do
+for address in fdc0:200::1 2001:db8:200::9 2001:db8:200::10; do
   ip -n mvovpn-client -6 route add "$address/128" via 2001:db8:0::2 dev lan0
 done
 # A private bus and resolver prevent this test from contacting host services.
@@ -82,6 +85,9 @@ touch /run/systemd/resolve/stub-resolv.conf /run/systemd/resolve/resolv.conf
 [[ -f /usr/lib/systemd/resolv.conf ]] || fail 'The VM needs the systemd static stub resolver configuration.'
 # All /etc writes go to the private tmpfs upper layer; failure stops before ln.
 mkdir "$workdir/etc-upper" "$workdir/etc-work"
+# The merged /etc takes its root mode from the upper layer; umask 077 would
+# otherwise hide /etc from systemd-resolved after it drops to its own user.
+chmod 0755 "$workdir/etc-upper"
 mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" mastervpn-etc /etc
 ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
 mkdir "$workdir/systemd" "$workdir/empty"

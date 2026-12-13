@@ -1,0 +1,54 @@
+[Unit]
+Description=MasterVPN connection controller
+Documentation=file:/usr/share/doc/mastervpn-controller/README
+Wants=systemd-resolved.service
+After=network.target systemd-resolved.service dbus.service polkit.service
+
+[Service]
+Type=simple
+User=root
+# polkit (app.mastervpn.network-control) authorizes each networking command.
+ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network
+# Holds the socket, startup lock and the per-boot recovery journals. A crash
+# must not erase journals that still describe owned routes and firewall rules.
+RuntimeDirectory=mastervpn
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+# A crashed controller leaves its blocking guard in place. Restart it so the
+# user can still Disconnect, which releases protection after verified cleanup.
+Restart=on-failure
+RestartSec=2
+# SIGTERM reaches only the controller; it joins its own nft/wg helpers. Stop
+# reconciles the tunnel and keeps the guard, which a restart then reports.
+KillMode=mixed
+TimeoutStopSec=45
+NoNewPrivileges=yes
+# NET_ADMIN: links, addresses, routes, rules, nftables, TUN and socket marks.
+# SYS_PTRACE: read the resolver's and bus daemon's namespace links in /proc,
+# which belong to other users, to prove they serve this network namespace.
+# NET_BIND_SERVICE: domain rules' DNS forwarder listens on port 53 of a
+# per-session loopback address (127.77.x.y), the tunnel link's only resolver.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE
+AmbientCapabilities=
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=256M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

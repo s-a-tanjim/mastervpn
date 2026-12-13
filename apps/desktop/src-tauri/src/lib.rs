@@ -1,4 +1,5 @@
 mod diagnostics;
+mod direct;
 #[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
@@ -11,10 +12,13 @@ mod tray;
 #[cfg(test)]
 use mastervpn_core::import::parse_import;
 use mastervpn_core::{
-    import::{ImportDraft, ImportMaterial, ImportedProfile, ProfileSource, start_import},
+    import::{
+        ImportDraft, ImportMaterial, ImportedProfile, ProfileSource, legacy_requirement,
+        start_import_with,
+    },
     model::{
-        CheckState, EditableSettings, ImportPreview, ImportStep, ProfileEditPreview, ProfileRecord,
-        ProfileSettings, RuntimeStatus,
+        CheckState, DirectNetwork, DirectStatistics, EditableSettings, ImportPreview, ImportStep,
+        ProfileEditPreview, ProfileRecord, ProfileSettings, RuntimeStatus,
     },
     readiness::{check, host_checks},
 };
@@ -65,12 +69,26 @@ async fn access<T: Send + 'static>(
 #[tauri::command]
 async fn preview_import(
     content: String,
+    allow_legacy_crypto: Option<bool>,
     state: State<'_, SharedState>,
 ) -> Result<ImportStep, String> {
     let content = Zeroizing::new(content);
+    let allow_legacy = allow_legacy_crypto.unwrap_or(false);
     access(state.inner().clone(), move |s| {
         s.pending = None;
-        match start_import(content).map_err(|e| e.to_string())? {
+        let draft = match start_import_with(content.clone(), allow_legacy) {
+            Ok(draft) => draft,
+            // Offer consent only when it is the one remaining obstacle.
+            Err(refused) if !allow_legacy => {
+                let algorithms = legacy_requirement(content).map_err(|e| e.to_string())?;
+                if algorithms.is_empty() {
+                    return Err(refused.to_string());
+                }
+                return Ok(ImportStep::NeedsLegacyCrypto { algorithms });
+            }
+            Err(refused) => return Err(refused.to_string()),
+        };
+        match draft {
             ImportDraft::Ready(profile) => {
                 review_import(s, profile).map(|preview| ImportStep::Ready { preview })
             }
@@ -311,6 +329,16 @@ async fn rename_profile(
 }
 
 #[tauri::command]
+fn direct_network() -> Option<DirectNetwork> {
+    direct::read()
+}
+
+#[tauri::command]
+fn direct_statistics(meter: State<'_, direct::SharedMeter>) -> Option<DirectStatistics> {
+    direct::statistics(meter.inner())
+}
+
+#[tauri::command]
 async fn runtime_status(app: tauri::AppHandle) -> RuntimeStatus {
     let result = mastervpn_ipc::client::status().await;
     let mut status = controller_status(result);
@@ -363,6 +391,26 @@ async fn disconnect_session(session_id: String) -> Result<RuntimeStatus, String>
     network::disconnect(session_id).await
 }
 
+/// The controller's log after the cursor `after`, a decimal sequence.
+#[tauri::command]
+async fn controller_logs(after: Option<String>) -> Result<mastervpn_core::logs::LogBatch, String> {
+    let after = after
+        .map(|after| {
+            after
+                .parse::<u64>()
+                .map_err(|_| "Invalid log cursor.".to_string())
+        })
+        .transpose()?;
+    mastervpn_ipc::client::logs(after)
+        .await
+        .map_err(|error| match error {
+            mastervpn_ipc::client::ClientError::PermissionDenied => {
+                "Only users allowed to connect can read the controller log.".to_string()
+            }
+            error => error.to_string(),
+        })
+}
+
 #[tauri::command]
 async fn authentication_prompt(
     session_id: String,
@@ -398,7 +446,7 @@ fn controller_status(
                     "Connected to system controller {}. {}",
                     status.version,
                     if available {
-                        "Experimental Linux lab controls are enabled."
+                        "Connection controls are enabled."
                     } else {
                         "Connection controls are unavailable."
                     }
@@ -430,16 +478,16 @@ fn controller_status(
         supported_protocols,
         connection,
         checks,
-        message: if available { "Experimental Linux lab mode. Use test profiles inside the isolated VM; live traffic protection is not yet qualified." }
-            else { "VPN connections are not available in this build or controller. You can securely prepare your profiles." }.into(),
+        message: if available { "MasterVPN can connect through the system controller." }
+            else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
     }
 }
 
 pub fn run() {
     tauri::Builder::default()
-        .manage(diagnostics::ExportState::default())
         .manage(quit::QuitState::default())
         .manage(tray::TrayState::default())
+        .manage(direct::SharedMeter::default())
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
             std::fs::create_dir_all(&directory)?;
@@ -463,9 +511,7 @@ pub fn run() {
             quit::pending_desktop_quit,
             quit::cancel_desktop_quit,
             quit::confirm_desktop_quit,
-            diagnostics::preview_diagnostics,
-            diagnostics::discard_diagnostics,
-            diagnostics::export_diagnostics,
+            diagnostics::diagnostics_report,
             preview_import,
             complete_import,
             complete_import_files,
@@ -480,6 +526,9 @@ pub fn run() {
             delete_profile,
             rename_profile,
             runtime_status,
+            direct_network,
+            direct_statistics,
+            controller_logs,
             connect_profile,
             wireguard_connection_options,
             openvpn_connection_options,
@@ -500,10 +549,13 @@ mod tests {
         content: String,
         state: tauri::State<'_, super::SharedState>,
     ) -> Result<mastervpn_core::model::ImportPreview, String> {
-        match super::preview_import(content, state).await? {
+        match super::preview_import(content, None, state).await? {
             mastervpn_core::model::ImportStep::Ready { preview } => Ok(preview),
             mastervpn_core::model::ImportStep::NeedsMaterial { .. } => {
                 Err("Select missing certificate/key files.".into())
+            }
+            mastervpn_core::model::ImportStep::NeedsLegacyCrypto { .. } => {
+                Err("Allow legacy encryption for this profile.".into())
             }
         }
     }
@@ -516,8 +568,11 @@ mod tests {
         };
         let reported = ConnectionSnapshot {
             routing: Some(mastervpn_core::connection::model::SessionRouting {
+                dns: None,
                 mode: mastervpn_core::model::RoutingMode::Split,
                 destination_count: 2,
+                local_networks_excluded: false,
+                domains: None,
             }),
             history: Default::default(),
             statistics: None,

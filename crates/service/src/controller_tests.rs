@@ -6,9 +6,14 @@ use mastervpn_core::connection::{
 };
 use tokio::sync::watch;
 
-struct Fake;
-impl Platform for Fake {
-    type Configuration = wireguard::Configuration;
+struct Fake<C = wireguard::Configuration>(std::marker::PhantomData<C>);
+impl<C> Default for Fake<C> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+impl<C> Platform for Fake<C> {
+    type Configuration = C;
     async fn execute(
         &mut self,
         effect: &Effect,
@@ -46,6 +51,7 @@ impl Platform for Fake {
     async fn inspect(
         &mut self,
         _: bool,
+        _: crate::executor::Depth,
         _: Option<&Self::Configuration>,
         _: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
@@ -54,9 +60,9 @@ impl Platform for Fake {
 }
 
 fn start(manager: ConnectionManager) -> (Controller, tokio::task::JoinHandle<ConnectionSnapshot>) {
-    let (handle, executor) = Executor::with_manager(1000, Fake, manager).unwrap();
+    let (handle, executor) = Executor::with_manager(1000, Fake::default(), manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
-    controller.network = Some(Network::WireGuard(handle));
+    controller.networks.wireguard = Some(handle);
     (controller, tokio::spawn(executor.run()))
 }
 
@@ -70,10 +76,13 @@ fn request(command: Command) -> Request {
 
 fn connect() -> Request {
     request(Command::Connect {
+        dns: None,
+        domains: None,
         profile_id: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17".into(),
         profile_revision: 1,
         allow_bootstrap_dns: false,
         destinations: None,
+        allow_lan: false,
         source: zeroize::Zeroizing::new(
             include_str!("../../../tests/fixtures/wireguard-test.conf")
                 .replace("vpn.example.com", "192.0.2.2"),
@@ -93,6 +102,7 @@ async fn wireguard_destinations_are_validated_before_executor_session_creation()
         let (controller, worker) = start(ConnectionManager::default());
         let mut input = connect();
         if let Command::Connect {
+            dns: None,
             source,
             destinations: selected,
             ..
@@ -225,7 +235,9 @@ async fn rejects_invalid_and_unsupported_profiles_before_creating_sessions() {
         let (controller, worker) = start(ConnectionManager::default());
         let mut request = connect();
         if let Command::Connect {
-            source: original, ..
+            dns: None,
+            source: original,
+            ..
         } = &mut request.command
         {
             **original = source;
@@ -286,4 +298,227 @@ async fn authenticates_recovery_without_requiring_profile_resubmission() {
     );
     drop(controller);
     assert_eq!(worker.await.unwrap().phase, ConnectionPhase::Disconnected);
+}
+
+fn connect_openvpn() -> Request {
+    request(Command::ConnectOpenVpn {
+        profile_id: "5b0f3c1e-9a43-4f7e-8f5e-2d7f0c6a9e11".into(),
+        profile_revision: 1,
+        configuration: mastervpn_ipc::OpenVpnInput {
+            dns: None,
+            domains: None,
+            source: include_str!("../../../experiments/openvpn/fixture.ovpn")
+                .to_owned()
+                .into(),
+            remote: 0,
+            allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
+            destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            allow_lan: false,
+            username: "synthetic-user".to_owned().into(),
+            password: "synthetic-password".to_owned().into(),
+            response: Default::default(),
+        },
+    })
+}
+
+async fn status(controller: &Controller) -> mastervpn_ipc::ControllerStatus {
+    controller
+        .handle(1000, Request::status(1))
+        .await
+        .result
+        .unwrap()
+        .into_status()
+        .unwrap()
+}
+
+async fn settled(controller: &Controller, phase: ConnectionPhase) -> ConnectionSnapshot {
+    for _ in 0..200 {
+        let snapshot = status(controller).await.connection;
+        if snapshot.phase == phase {
+            return snapshot;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("controller never reached {phase:?}");
+}
+
+async fn disconnect(controller: &Controller, session: String) {
+    *controller.last_connect.lock().unwrap() = None;
+    let request = request(Command::Disconnect {
+        session_id: session,
+    });
+    assert!(controller.handle(1000, request).await.result.is_ok());
+    settled(controller, ConnectionPhase::Disconnected).await;
+}
+
+#[tokio::test]
+async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
+    use mastervpn_core::model::Protocol;
+    let (wireguard, wireguard_executor) =
+        Executor::with_manager(1000, Fake::default(), ConnectionManager::default()).unwrap();
+    let (openvpn, openvpn_executor) = Executor::with_manager(
+        1000,
+        Fake::<openvpn::Configuration>::default(),
+        ConnectionManager::default(),
+    )
+    .unwrap();
+    let workers = (
+        tokio::spawn(wireguard_executor.run()),
+        tokio::spawn(openvpn_executor.run()),
+    );
+    let mut controller = Controller::new(1000).unwrap();
+    controller.networks.wireguard = Some(wireguard);
+    controller.networks.openvpn = Some(openvpn);
+
+    let idle = status(&controller).await;
+    assert!(idle.tunnel_available);
+    assert_eq!(
+        idle.supported_protocols,
+        [Protocol::WireGuard, Protocol::OpenVPN]
+    );
+
+    assert!(controller.handle(1000, connect()).await.result.is_ok());
+    let wireguard_session = settled(&controller, ConnectionPhase::Connected)
+        .await
+        .session
+        .unwrap();
+    *controller.last_connect.lock().unwrap() = None;
+    assert!(matches!(
+        controller.handle(1000, connect_openvpn()).await.result,
+        Err(ErrorCode::Busy)
+    ));
+    // The refused attempt must not hide the active session.
+    let shown = status(&controller).await.connection;
+    assert_eq!(shown.session.unwrap().id, wireguard_session.id);
+    disconnect(&controller, wireguard_session.id).await;
+
+    *controller.last_connect.lock().unwrap() = None;
+    assert!(
+        controller
+            .handle(1000, connect_openvpn())
+            .await
+            .result
+            .is_ok()
+    );
+    let openvpn_session = settled(&controller, ConnectionPhase::Connected)
+        .await
+        .session
+        .unwrap();
+    assert_eq!(
+        openvpn_session.profile_id,
+        "5b0f3c1e-9a43-4f7e-8f5e-2d7f0c6a9e11"
+    );
+    *controller.last_connect.lock().unwrap() = None;
+    assert!(matches!(
+        controller.handle(1000, connect()).await.result,
+        Err(ErrorCode::Busy)
+    ));
+    // Disconnect reaches the engine that owns the session.
+    disconnect(&controller, openvpn_session.id).await;
+
+    drop(controller);
+    let (wireguard, openvpn) = (workers.0.await.unwrap(), workers.1.await.unwrap());
+    for stopped in [wireguard, openvpn] {
+        assert_eq!(stopped.phase, ConnectionPhase::Disconnected);
+        assert_eq!(stopped.protection, ProtectionState::Off);
+    }
+}
+
+/// Fake polkit: UID 1000 and 1001 are at the active session; 2000 is remote.
+fn local_session(peer: Peer) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+    Box::pin(async move { peer.pid.is_some() && matches!(peer.uid, 0 | 1000 | 1001) })
+}
+
+#[tokio::test]
+async fn shared_access_authorizes_each_change_and_lets_any_authorized_user_disconnect() {
+    let mut controller = Controller::shared(local_session);
+    assert_eq!(controller.executor_owner(), SHARED_OWNER);
+    let (wireguard, executor) = Executor::with_manager(
+        controller.executor_owner(),
+        Fake::default(),
+        ConnectionManager::default(),
+    )
+    .unwrap();
+    let worker = tokio::spawn(executor.run());
+    controller.networks.wireguard = Some(wireguard);
+    let peer = |uid, pid| Peer { uid, pid };
+
+    // Anyone local may read status, including users polkit would refuse.
+    for uid in [2000, 1000] {
+        assert!(controller.permits(uid));
+        let reply = controller
+            .handle_peer(peer(uid, None), Request::status(1))
+            .await;
+        assert!(
+            reply
+                .result
+                .unwrap()
+                .into_status()
+                .unwrap()
+                .tunnel_available
+        );
+    }
+    // Changes need the authorizer's yes, and a process identity to ask about.
+    for refused in [peer(2000, Some(7)), peer(1000, None)] {
+        assert!(matches!(
+            controller.handle_peer(refused, connect()).await.result,
+            Err(ErrorCode::PermissionDenied)
+        ));
+        assert_eq!(status(&controller).await.connection.session, None);
+    }
+    assert!(
+        controller
+            .handle_peer(peer(1000, Some(7)), connect())
+            .await
+            .result
+            .is_ok()
+    );
+    let session = settled(&controller, ConnectionPhase::Connected)
+        .await
+        .session
+        .unwrap();
+
+    // A refused user cannot disconnect it; another authorized user can.
+    let disconnect = || {
+        request(Command::Disconnect {
+            session_id: session.id.clone(),
+        })
+    };
+    assert!(matches!(
+        controller
+            .handle_peer(peer(2000, Some(8)), disconnect())
+            .await
+            .result,
+        Err(ErrorCode::PermissionDenied)
+    ));
+    assert_eq!(
+        settled(&controller, ConnectionPhase::Connected)
+            .await
+            .session
+            .unwrap()
+            .id,
+        session.id
+    );
+    assert!(
+        controller
+            .handle_peer(peer(1001, Some(9)), disconnect())
+            .await
+            .result
+            .is_ok()
+    );
+    settled(&controller, ConnectionPhase::Disconnected).await;
+
+    drop(controller);
+    worker.await.unwrap();
+}
+
+#[test]
+fn a_single_user_controller_never_accepts_root_or_the_shared_principal() {
+    for uid in [0, SHARED_OWNER, u32::MAX] {
+        assert!(Controller::new(uid).is_err());
+    }
+    let controller = Controller::new(1000).unwrap();
+    assert_eq!(controller.executor_owner(), 1000);
+    assert!(controller.permits(1000) && !controller.permits(1001) && !controller.permits(0));
 }

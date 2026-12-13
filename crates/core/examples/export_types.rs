@@ -1,5 +1,6 @@
 use mastervpn_core::connection::model::*;
 use mastervpn_core::import::ImportMaterial;
+use mastervpn_core::logs::{LogBatch, LogLevel, LogRecord};
 use mastervpn_core::model::*;
 use ts_rs::TS;
 
@@ -21,6 +22,8 @@ fn main() {
         ProfileEditPreview::decl(),
         OpenVpnRemoteChoice::decl(),
         WireGuardConnectionOptions::decl(),
+        DomainRulesInput::decl(),
+        DnsChoice::decl(),
         WireGuardConnectInput::decl(),
         OpenVpnConnectionOptions::decl(),
         StaticChallengePrompt::decl(),
@@ -31,20 +34,29 @@ fn main() {
         MaterialKind::decl(),
         ImportStep::decl(),
         ImportMaterial::decl(),
-        DiagnosticPreview::decl(),
         CheckState::decl(),
+        DirectNetwork::decl(),
+        DirectStatistics::decl(),
         ReadinessCheck::decl(),
         ConnectionPhase::decl(),
         ProtectionState::decl(),
         FailureCode::decl(),
         SessionIdentity::decl(),
         HandshakeStatistics::decl(),
+        LatencyStatistics::decl(),
+        DirectTrafficStatistics::decl(),
         TrafficStatistics::decl(),
         ConnectionTransition::decl(),
         ConnectionHistory::decl(),
+        DomainActivity::decl(),
+        ResolverActivity::decl(),
+        SessionDns::decl(),
         SessionRouting::decl(),
         ConnectionSnapshot::decl(),
         RuntimeStatus::decl(),
+        LogLevel::decl(),
+        LogRecord::decl(),
+        LogBatch::decl(),
     ] {
         println!("export {declaration}\n");
     }

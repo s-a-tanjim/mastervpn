@@ -8,10 +8,21 @@ use std::{
 
 pub(crate) const MAINTENANCE_PROTOCOL: u32 = 1;
 const LOCK: &str = "startup.lock";
+const LISTENER: &str = "control.lock";
 const MARKER: &str = "package-maintenance";
 
-pub(super) fn acquire(directory: &Path, owner: u32) -> io::Result<File> {
-    let lock_path = directory.join(LOCK);
+/// Exclusive for the listener's lifetime. The kernel releases it when its owner
+/// exits, even after SIGKILL, so its holder knows any existing socket is stale.
+pub(super) fn acquire_listener(directory: &Path, owner: u32) -> io::Result<File> {
+    let path = directory.join(LISTENER);
+    let lock = open_lock(&path, owner)?;
+    lock.try_lock()
+        .map_err(|_| io::Error::other("Another MasterVPN controller is already running."))?;
+    unchanged(&path, &lock)?;
+    Ok(lock)
+}
+
+fn open_lock(lock_path: &Path, owner: u32) -> io::Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -19,7 +30,7 @@ pub(super) fn acquire(directory: &Path, owner: u32) -> io::Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(&lock_path)?;
+        .open(lock_path)?;
     let metadata = lock.metadata()?;
     if !metadata.is_file()
         || metadata.uid() != owner
@@ -29,16 +40,28 @@ pub(super) fn acquire(directory: &Path, owner: u32) -> io::Result<File> {
     {
         return Err(io::Error::other("Unsafe controller startup lock."));
     }
+    Ok(lock)
+}
+
+/// Checked after locking: every contender must lock the same inode, so a
+/// coordination file is never unlinked or replaced.
+fn unchanged(lock_path: &Path, lock: &File) -> io::Result<()> {
+    let (current, locked) = (fs::symlink_metadata(lock_path)?, lock.metadata()?);
+    if current.dev() != locked.dev() || current.ino() != locked.ino() {
+        return Err(io::Error::other("The controller startup lock changed."));
+    }
+    Ok(())
+}
+
+pub(super) fn acquire(directory: &Path, owner: u32) -> io::Result<File> {
+    let path = directory.join(LOCK);
+    let lock = open_lock(&path, owner)?;
     lock.try_lock_shared().map_err(|_| {
         io::Error::other(
             "Controller package maintenance is in progress; finish it before starting.",
         )
     })?;
-    // Never unlink a coordination file: every contender must lock the same inode.
-    let current = fs::symlink_metadata(lock_path)?;
-    if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
-        return Err(io::Error::other("The controller startup lock changed."));
-    }
+    unchanged(&path, &lock)?;
     match fs::symlink_metadata(directory.join(MARKER)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(lock),
         _ => Err(io::Error::other(
@@ -81,6 +104,30 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn one_listener_at_a_time_and_a_dead_owner_releases_it() {
+        let directory = Directory::new();
+        let owner = fs::metadata(&directory.0).unwrap().uid();
+        let first = acquire_listener(&directory.0, owner).unwrap();
+        let refused = acquire_listener(&directory.0, owner).unwrap_err();
+        assert!(refused.to_string().contains("already running"));
+        // Listening does not hold the shared startup lease exclusively.
+        let lease = directory.acquire().unwrap();
+        drop(first);
+        eventually(|| acquire_listener(&directory.0, owner).is_ok());
+        drop(lease);
+        let path = directory.0.join(LISTENER);
+        fs::remove_file(&path).unwrap();
+        symlink("elsewhere", &path).unwrap();
+        assert!(acquire_listener(&directory.0, owner).is_err());
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

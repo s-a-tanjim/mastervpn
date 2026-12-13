@@ -35,6 +35,7 @@ impl ControllerClient for Fake {
         let mut snapshot = self.state.lock().unwrap();
         match command {
             Command::Status {} => self.calls.lock().unwrap().push("status"),
+            Command::Logs { .. } => panic!("log reads do not go through request"),
             Command::ConnectOpenVpn {
                 profile_id,
                 profile_revision,
@@ -95,10 +96,13 @@ fn profile(source: &str) -> (SharedState, String) {
 }
 fn input() -> OpenVpnConnectInput {
     OpenVpnConnectInput {
+        dns: None,
         expected_revision: 1,
         remote: 0,
         allow_bootstrap_dns: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan: false,
+        domains: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -116,9 +120,9 @@ fn connection_entry_accepts_only_declared_fields_without_profile_text_or_native_
     }
 }
 
-#[cfg(not(all(target_os = "linux", feature = "linux-lab")))]
+#[cfg(not(all(target_os = "linux", feature = "network")))]
 #[test]
-fn default_build_refuses_options_and_connect_without_contacting_a_controller() {
+fn build_without_network_refuses_options_and_connect_without_contacting_a_controller() {
     tauri::async_runtime::block_on(async {
         let (state, id) = profile(FIXTURE);
         let client = Fake::new();
@@ -140,7 +144,7 @@ fn default_build_refuses_options_and_connect_without_contacting_a_controller() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "linux-lab"))]
+#[cfg(all(target_os = "linux", feature = "network"))]
 mod lab {
     use super::*;
 
@@ -334,6 +338,47 @@ mod lab {
                 assert!(!error.contains("private-sentinel"));
             }
             assert!(client.received.lock().unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn domain_rules_are_validated_before_submission_and_sent_normalized() {
+        tauri::async_runtime::block_on(async {
+            let (state, id) = profile(FIXTURE);
+            let client = Fake::new();
+            let rules = |tunnel: &str, direct: &str| {
+                Some(mastervpn_core::model::DomainRulesInput {
+                    tunnel: vec![tunnel.into()],
+                    direct: vec![direct.into()],
+                    fixed: vec!["192.0.2.7/24".into()],
+                })
+            };
+            for (domains, expected) in [
+                (rules("www.*.example.com", "a.test"), "whole first label"),
+                (
+                    rules("example.com", "example.com"),
+                    "both the tunnel and Direct",
+                ),
+            ] {
+                let mut value = input();
+                value.domains = domains;
+                let error = connect_using(state.clone(), id.clone(), value, &client)
+                    .await
+                    .unwrap_err();
+                assert!(error.contains(expected), "{error}");
+            }
+            assert!(client.received.lock().unwrap().is_empty());
+            let mut value = input();
+            value.domains = rules("*.Example.COM", "video.test.");
+            connect_using(state, id, value, &client).await.unwrap();
+            assert_eq!(
+                client.received.lock().unwrap()[0].domains,
+                Some(mastervpn_ipc::DomainSelection {
+                    tunnel: vec!["*.example.com".into()],
+                    direct: vec!["video.test".into()],
+                    fixed: vec!["192.0.2.0/24".into()],
+                })
+            );
         });
     }
 

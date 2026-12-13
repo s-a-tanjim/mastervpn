@@ -1,0 +1,43 @@
+import { domainSentence, type ConnectRouting } from "./routing-plan";
+import { Chips } from "@/components/app/chips";
+import { FormWarning, HelpText } from "@/components/app/form-field";
+
+const SHOWN = 8;
+
+/** Shows what the saved routing map sends for this profile, or why it is not offered. */
+export function RoutingMapReview({
+  routing,
+  active,
+}: {
+  routing: ConnectRouting | null;
+  active: boolean;
+}) {
+  if (!routing) return null;
+  const destinations = routing.destinations;
+  if (!destinations)
+    return (
+      <FormWarning>
+        Your routing map does not fit this profile, so it is not offered here.
+        Open Routing to fix it.
+      </FormWarning>
+    );
+  if (!active) return null;
+  const domains = domainSentence(routing.domains);
+  return (
+    <div className="grid gap-2 rounded-lg border bg-muted/50 p-3">
+      {destinations.length > 0 && (
+        <Chips
+          values={destinations.slice(0, SHOWN)}
+          more={
+            destinations.length > SHOWN &&
+            `and ${destinations.length - SHOWN} more`
+          }
+        />
+      )}
+      {domains && <p className="text-sm">{domains}</p>}
+      <HelpText className="text-xs">
+        From your routing map. Everything else goes direct.
+      </HelpText>
+    </div>
+  );
+}

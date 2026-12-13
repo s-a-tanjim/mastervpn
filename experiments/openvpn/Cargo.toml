@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 mastervpn-core = { path = "../../crates/core" }
-mastervpn-service = { path = "../../crates/service" }
+mastervpn-service = { path = "../../crates/service", features = ["openvpn-native"] }
 mastervpn-ipc = { path = "../../crates/ipc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,129 +1,113 @@
-import {
-  Check,
-  KeyRound,
-  LogOut,
-  Monitor,
-  Moon,
-  SlidersHorizontal,
-  Sun,
-} from "lucide-react";
+import { LogOut, Monitor, Moon, Sun } from "lucide-react";
+import { useId } from "react";
 import { isDesktop } from "../bridge";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { cn } from "@/lib/utils";
 export type Theme = "light" | "dark" | "system";
+
+const themes = [
+  { id: "light", label: "Light", icon: Sun },
+  { id: "dark", label: "Dark", icon: Moon },
+  { id: "system", label: "System", icon: Monitor },
+] as const;
 
 export function Settings({
   theme,
   setTheme,
+  blockAppDns,
+  onBlockAppDns,
   onQuit,
 }: {
   theme: Theme;
   setTheme: (theme: Theme) => void;
+  /** Sent with every connection; only names on the routing map need it. */
+  blockAppDns: boolean;
+  onBlockAppDns: (value: boolean) => void;
   onQuit?: () => void;
 }) {
+  const blockId = useId();
   return (
-    <div className="settings-stack">
-      <section className="details-panel settings-panel">
-        <div className="section-heading">
-          <div>
-            <h2>Appearance</h2>
-            <p className="section-description">
-              Choose a theme, or follow your system preference.
-            </p>
-          </div>
-        </div>
-        <div className="theme-options">
-          {(
-            [
-              { id: "light", label: "Light", icon: Sun },
-              { id: "dark", label: "Dark", icon: Moon },
-              { id: "system", label: "System", icon: Monitor },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              className={`theme-option ${theme === id ? "selected" : ""}`}
-              aria-pressed={theme === id}
-              onClick={() => setTheme(id)}
+    <div className="grid gap-4">
+      {/* One list of rows: each names its own setting, so no section titles. */}
+      <Card>
+        <CardContent className="grid gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <p className="text-sm font-medium">Theme</p>
+            <div
+              role="group"
+              aria-label="Theme"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
             >
-              {id === "system" ? (
-                <span
-                  className="theme-preview theme-preview-system"
-                  aria-hidden="true"
+              {themes.map(({ id, label, icon: Icon }) => (
+                <Button
+                  key={id}
+                  variant="ghost"
+                  size="sm"
+                  aria-pressed={theme === id}
+                  onClick={() => setTheme(id)}
+                  className={cn(
+                    "h-7 px-2.5 text-muted-foreground hover:bg-transparent",
+                    theme === id &&
+                      "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input/30",
+                  )}
                 >
-                  <span className="preview-half preview-half-light">
-                    <span className="preview-rail" />
-                    <span className="preview-body">
-                      <span className="preview-bar" />
-                      <span className="preview-card" />
-                    </span>
-                  </span>
-                  <span className="preview-half preview-half-dark">
-                    <span className="preview-body">
-                      <span className="preview-bar" />
-                      <span className="preview-card" />
-                    </span>
-                  </span>
-                </span>
-              ) : (
-                <span
-                  className={`theme-preview theme-preview-${id}`}
-                  aria-hidden="true"
-                >
-                  <span className="preview-rail" />
-                  <span className="preview-body">
-                    <span className="preview-bar" />
-                    <span className="preview-card" />
-                  </span>
-                </span>
-              )}
-              <span className="theme-option-footer">
-                <Icon size={15} />
-                <span>{label}</span>
-                {theme === id && <Check size={15} className="theme-check" />}
-              </span>
-            </button>
-          ))}
-        </div>
-      </section>
-
-      <div className="settings-info-grid">
-        <section className="details-panel settings-card">
-          <div className="settings-card-head">
-            <KeyRound size={16} />
-            <h3>Credentials belong on your device</h3>
+                  <Icon />
+                  {label}
+                </Button>
+              ))}
+            </div>
           </div>
-          <p>
-            Choose system-keychain or session-only storage when you import a
-            profile. Session-only profiles are removed when you quit MasterVPN.
-          </p>
-        </section>
-
-        <section className="details-panel settings-card">
-          <div className="settings-card-head">
-            <SlidersHorizontal size={16} />
-            <h3>Connection preferences</h3>
+          <Separator />
+          <div className="flex items-center justify-between gap-4">
+            <div className="grid gap-1">
+              <Label htmlFor={blockId}>Block app DNS</Label>
+              <p
+                id={`${blockId}-hint`}
+                className="text-xs text-muted-foreground"
+              >
+                Keeps browsers on system DNS, so domain rules apply.
+              </p>
+            </div>
+            <Switch
+              id={blockId}
+              aria-describedby={`${blockId}-hint`}
+              checked={blockAppDns}
+              onCheckedChange={onBlockAppDns}
+            />
           </div>
-          <p>
-            Auto-connect, kill switch, and split-tunneling controls will become
-            available with verified VPN-engine support.
-          </p>
-        </section>
-      </div>
+          <Separator />
+          <PlannedRow title="Auto-connect" />
+          <Separator />
+          <PlannedRow title="Kill switch" />
+        </CardContent>
+      </Card>
 
       {isDesktop() && onQuit && (
-        <section className="details-panel settings-quit">
-          <div>
-            <h3>Quit the desktop</h3>
-            <p>
-              The controller manages VPN sessions independently. Review the
-              connection state before closing MasterVPN.
-            </p>
-          </div>
-          <button className="button secondary small" onClick={onQuit}>
-            <LogOut size={15} />
-            Quit MasterVPN…
-          </button>
-        </section>
+        <Button
+          variant="outline"
+          size="sm"
+          className="justify-self-start"
+          onClick={onQuit}
+        >
+          <LogOut />
+          Quit MasterVPN…
+        </Button>
       )}
+    </div>
+  );
+}
+
+/** Not yet supported: named with a tag, without a control that cannot be used. */
+function PlannedRow({ title }: { title: string }) {
+  return (
+    <div className="flex items-center justify-between gap-4 text-sm font-medium text-muted-foreground">
+      {title}
+      <Badge variant="secondary">Soon</Badge>
     </div>
   );
 }

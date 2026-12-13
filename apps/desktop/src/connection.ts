@@ -19,10 +19,10 @@ const phases: Record<ConnectionPhase, string> = {
 };
 
 const protection: Record<ProtectionState, string> = {
-  off: "Traffic protection is off",
-  enforcing: "Traffic protection is active",
-  blocking: "Traffic protection is blocking",
-  degraded: "Traffic protection needs attention",
+  off: "Protection off",
+  enforcing: "Protection on",
+  blocking: "Blocking traffic",
+  degraded: "Protection needs attention",
 };
 
 const sessionControls: Record<ConnectionPhase, string> = {
@@ -36,18 +36,16 @@ const sessionControls: Record<ConnectionPhase, string> = {
   failed: "Restore networking",
 };
 
+/** Guidance for phases where the user has something to wait for or do. */
 const sessionDescriptions: Record<ConnectionPhase, string> = {
   disconnected: "Restore networking to remove the saved session.",
   preparing: "Preparing the tunnel and its traffic protection.",
   authenticating: "Establishing the tunnel and checking its network policy.",
   awaitingAuthentication:
     "Answer the VPN server's challenge to continue, or cancel the connection.",
-  connected:
-    "The controller manages this VPN session independently of the desktop.",
-  reconnecting:
-    "The controller is retrying the connection. Check traffic protection below.",
-  disconnecting:
-    "Cleaning up the session's network settings. Check traffic protection below.",
+  connected: "",
+  reconnecting: "The controller is retrying the connection.",
+  disconnecting: "Cleaning up the session's network settings.",
   failed: "Restore networking to finish cleanup and clear the saved session.",
 };
 
@@ -66,6 +64,8 @@ const failures: Record<FailureCode, string> = {
     "The VPN engine or profile settings are unavailable. Check Diagnostics.",
   policyVerificationFailed:
     "Routing, DNS, IPv6, or traffic protection could not be verified.",
+  dnsMissing:
+    "The server assigned no DNS server. Add DNS servers for this profile.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:
     "Networking cleanup is incomplete. Restore networking before reconnecting.",
@@ -76,7 +76,7 @@ const failures: Record<FailureCode, string> = {
 export function connectionLabel(
   snapshot?: Pick<ConnectionSnapshot, "phase"> | null,
 ): string {
-  return snapshot ? phases[snapshot.phase] : "Status unavailable";
+  return snapshot ? phases[snapshot.phase] : "Controller unavailable";
 }
 
 export function authenticationSession(
@@ -96,9 +96,20 @@ export function authenticationSession(
 export function protectionLabel(
   snapshot?: Pick<ConnectionSnapshot, "protection"> | null,
 ): string {
-  return snapshot
-    ? protection[snapshot.protection]
-    : "Traffic protection is unverified";
+  return snapshot ? protection[snapshot.protection] : "Protection unverified";
+}
+
+/** The state alone, for a row already titled "Traffic protection". */
+export function protectionState(
+  snapshot?: Pick<ConnectionSnapshot, "protection"> | null,
+): string {
+  if (!snapshot) return "No controller report";
+  return {
+    off: "Off",
+    enforcing: "On",
+    blocking: "Blocking traffic",
+    degraded: "Needs attention",
+  }[snapshot.protection];
 }
 
 export function failureLabel(code: FailureCode): string {
@@ -126,23 +137,14 @@ function cleanFailedAttempt(snapshot?: ConnectionSnapshot | null): boolean {
   );
 }
 
-export function connectionDescription(
-  status: RuntimeStatus | null,
-  hasProfile: boolean,
-  protocol: Protocol = "WireGuard",
-): string {
+/** Empty while idle or connected: the status line already says it. */
+export function connectionDescription(status: RuntimeStatus | null): string {
   if (cleanFailedAttempt(status?.connection)) {
     return "The controller confirmed that no tunnel or traffic guard remains. Clear this attempt before trying again.";
   }
-  if (status?.connection?.session)
-    return sessionDescriptions[status.connection.phase];
-  if (!hasProfile) return "Import a VPN profile to get your workspace ready.";
-  return status?.controllerAvailable &&
-    status.supportedProtocols.includes(protocol)
-    ? protocol === "OpenVPN"
-      ? "Choose a server, protected destinations, and any required credentials before connecting."
-      : "Connect using this profile. The controller verifies network policy before reporting Connected."
-    : "Your profile is saved. Connection controls are unavailable.";
+  return status?.connection?.session
+    ? sessionDescriptions[status.connection.phase]
+    : "";
 }
 
 export function connectionControl(
@@ -159,7 +161,7 @@ export function connectionControl(
       ? sessionControls[snapshot.phase]
       : "Connect";
   const reason = !snapshot
-    ? "Refresh controller status before connecting or restoring networking."
+    ? "Controller status is unavailable."
     : !status?.controllerAvailable
       ? "Connection controls are unavailable in this build or controller."
       : !active && hasProfile && !status.supportedProtocols.includes(protocol)

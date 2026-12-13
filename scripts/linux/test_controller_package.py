@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,74 @@ def archive(path, flag):
     with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as source:
         return {member.name.removeprefix('./'): (member, source.extractfile(member).read() if member.isfile() else None)
                 for member in source}
+
+
+@unittest.skipUnless('MASTERVPN_NETWORK_CONTROLLER_BINARY' in os.environ
+                     and 'MASTERVPN_OPENVPN_LIBRARY' in os.environ,
+                     'Set MASTERVPN_NETWORK_CONTROLLER_BINARY and MASTERVPN_OPENVPN_LIBRARY.')
+class NetworkArchive(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory(prefix='mastervpn-network-package-tests-')
+        cls.directory = Path(cls.temporary.name)
+        cls.binary = Path(os.environ['MASTERVPN_NETWORK_CONTROLLER_BINARY']).resolve(strict=True)
+        cls.library = Path(os.environ['MASTERVPN_OPENVPN_LIBRARY']).resolve(strict=True)
+        cls.output = cls.directory / 'network.deb'
+        cls.info = package.build(cls.binary, cls.output, 1795046400, cls.library)
+        cls.control = archive(cls.output, '--ctrl-tarfile')
+        cls.files = archive(cls.output, '--fsys-tarfile')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def test_controller_library_and_networking_unit_are_installed_together(self):
+        self.assertEqual(self.info['networkProtocols'], ['WireGuard', 'OpenVPN'])
+        library, contents = self.files['usr/lib/mastervpn/libmastervpn_openvpn.so']
+        self.assertEqual((library.mode, library.uid, library.gid), (0o644, 0, 0))
+        self.assertEqual(hashlib.sha256(contents).hexdigest(), self.info['openvpnLibrarySha256'])
+        unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
+        self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
+        self.assertNotIn('EnvironmentFile', unit)
+        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE', unit)
+        self.assertIn('DeviceAllow=/dev/net/tun rw', unit)
+        control = self.control['control'][1].decode()
+        self.assertIn('Package: mastervpn-controller\n', control)
+        self.assertIn('Conflicts: mastervpn-controller-dev\n', control)
+        for dependency in ('wireguard-tools', 'nftables', 'systemd-resolved', 'polkitd', 'liblz4'):
+            self.assertIn(dependency, control)
+
+    def test_polkit_decides_access_with_no_uid_to_configure(self):
+        policy = self.files[f'usr/share/polkit-1/actions/{package.POLICY}']
+        self.assertEqual(policy[0].mode, 0o644)
+        text = policy[1].decode()
+        self.assertIn('<action id="app.mastervpn.network-control">', text)
+        self.assertIn('<allow_active>yes</allow_active>', text)
+        self.assertIn('<allow_any>auth_admin_keep</allow_any>', text)
+        # The policy id must be the one the controller asks polkit about.
+        source = (package.ROOT / 'crates/service/src/linux/polkit.rs').read_text()
+        self.assertIn('pub const ACTION: &str = "app.mastervpn.network-control";', source)
+        self.assertNotIn('etc/mastervpn/controller.env', self.files)
+        self.assertNotIn('conffiles', self.control)
+
+    def test_maintainer_scripts_start_the_service_and_stop_it_only_when_idle(self):
+        for name in package.SCRIPTS:
+            subprocess.run(['sh', '-n'], input=self.control[name][1], check=True, timeout=3)
+        postinst = self.control['postinst'][1].decode()
+        self.assertIn('deb-systemd-helper --quiet was-enabled mastervpn.service', postinst)
+        self.assertIn('\n        start_service\n', postinst)
+        prerm = self.control['prerm'][1].decode()
+        body = prerm[prerm.index('case "${1:-}" in'):]
+        self.assertLess(body.index('stop_idle_service /run'), body.index('begin_maintenance /run'))
+
+    def test_controller_without_origin_runpath_is_refused(self):
+        copied = self.directory / 'relinked'
+        shutil.copyfile(self.binary, copied)
+        copied.chmod(0o755)
+        subprocess.run(['patchelf', '--set-rpath', '/opt/elsewhere', str(copied)], check=True)
+        with self.assertRaisesRegex(ValueError, 'MASTERVPN_OPENVPN_RPATH'):
+            package.build(copied, self.directory / 'refused.deb', 1795046400, self.library)
+        self.assertFalse((self.directory / 'refused.deb').exists())
 
 
 class Archive(unittest.TestCase):
@@ -146,7 +215,9 @@ class Maintenance(unittest.TestCase):
         for name in ('systemctl', 'deb-systemd-helper'):
             command = self.commands / name
             command.write_text('#!/bin/sh\nprintf "%s %s\\n" "${0##*/}" "$*" >> "$TEST_LOG"\n'
-                               'if [ "$1" = show ]; then printf "%s\\n" "$TEST_STATE"; exit "$TEST_RESULT"; fi\n')
+                               'if [ "$1" = show ]; then printf "%s\\n" "$TEST_STATE"; exit "$TEST_RESULT"; fi\n'
+                               # A connection that starts while the controller is being stopped.
+                               'if [ "$1" = stop ] && [ -n "${TEST_ON_STOP:-}" ]; then printf x > "$TEST_ON_STOP"; fi\n')
             command.chmod(0o755)
         self.env = {**os.environ, 'PATH': str(self.commands) + ':' + os.environ['PATH'],
                     'TEST_LOG': str(self.log), 'TEST_STATE': 'inactive', 'TEST_RESULT': '0'}
@@ -178,6 +249,52 @@ class Maintenance(unittest.TestCase):
                         (path / 'device.json').unlink()
                         path.rmdir()
         self.assertFalse(self.log.exists())
+
+    def test_idle_system_journals_pass_but_owned_networking_refuses(self):
+        runtime = self.root / 'mastervpn'
+        runtime.mkdir()
+        for journal in ('wireguard', 'openvpn'):
+            path = runtime / journal
+            path.mkdir(mode=0o700)
+            (path / 'device.lock').write_text('')
+        self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+        for journal in ('wireguard', 'openvpn'):
+            for evidence in ('device.json', 'device.pending', 'unexpected'):
+                with self.subTest(journal=journal, evidence=evidence):
+                    record = runtime / journal / evidence
+                    record.write_text('preserve recovery evidence')
+                    result = self.shell('require_stopped "$1"', self.root)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('still owns networking', result.stderr)
+                    self.assertEqual(record.read_text(), 'preserve recovery evidence')
+                    record.unlink()
+        moved = runtime / 'openvpn'
+        moved.rename(runtime / 'elsewhere')
+        moved.symlink_to('elsewhere')
+        self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+        self.assertTrue(moved.is_symlink())
+
+    def test_upgrades_stop_only_an_idle_controller_and_restart_it_if_a_connection_raced(self):
+        (self.root / 'systemd/system').mkdir(parents=True)
+        journal = self.root / 'mastervpn/openvpn'
+        journal.mkdir(parents=True, mode=0o700)
+        (journal / 'device.lock').write_text('')
+        calls = lambda: self.log.read_text().splitlines() if self.log.exists() else []
+        self.assertEqual(self.shell('stop_idle_service "$1"', self.root).returncode, 0)
+        self.assertEqual(calls(), ['systemctl stop mastervpn.service'])
+        self.log.unlink()
+        # Connected: refuse without stopping, which would leave the Internet blocked.
+        (journal / 'device.json').write_text('owned')
+        result = self.shell('stop_idle_service "$1"', self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('still owns networking', result.stderr)
+        self.assertEqual(calls(), [])
+        (journal / 'device.json').unlink()
+        # A connection started during the stop: refuse and start the controller again.
+        self.env['TEST_ON_STOP'] = str(journal / 'device.json')
+        result = self.shell('stop_idle_service "$1"', self.root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls(), ['systemctl stop mastervpn.service', 'systemctl start mastervpn.service'])
 
     def test_live_manager_must_confirm_stopped_including_failed_queries(self):
         (self.root / 'systemd/system').mkdir(parents=True)

@@ -11,11 +11,14 @@ struct Log {
     guard: bool,
     fail_prepare: Option<FailureCode>,
     inspections: Vec<bool>,
+    depths: Vec<Depth>,
     fail_start: u32,
     fail_cleanup: bool,
     lose_guard: bool,
     statistics: Option<CounterSample>,
     inspection_gate: Option<Arc<Semaphore>>,
+    // Like the Linux adapters, report a cancelled guard read as lost protection.
+    cancelled_inspection_fails: bool,
     challenge: bool,
     answers: usize,
     answer_failure: Option<FailureCode>,
@@ -31,8 +34,11 @@ impl Platform for Fake {
     type Configuration = u32;
     fn routing(config: &u32) -> Option<mastervpn_core::connection::model::SessionRouting> {
         Some(mastervpn_core::connection::model::SessionRouting {
+            dns: None,
+            domains: None,
             mode: mastervpn_core::model::RoutingMode::Split,
             destination_count: *config,
+            local_networks_excluded: false,
         })
     }
     async fn execute(
@@ -158,8 +164,9 @@ impl Platform for Fake {
     async fn inspect(
         &mut self,
         connected: bool,
+        depth: Depth,
         _: Option<&u32>,
-        _: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
         let gate = self.log.lock().unwrap().inspection_gate.clone();
         if let Some(gate) = gate {
@@ -169,7 +176,12 @@ impl Platform for Fake {
             gate.acquire().await.unwrap().forget();
         }
         let mut log = self.log.lock().unwrap();
+        if log.cancelled_inspection_fails && *cancel.borrow() {
+            log.events.push("inspection-interrupted");
+            return Err(FailureCode::ProtectionLost);
+        }
         log.inspections.push(connected);
+        log.depths.push(depth);
         if log.lose_guard || (!connected && !log.guard) {
             Err(FailureCode::ProtectionLost)
         } else {
@@ -197,6 +209,8 @@ async fn publishes_samples_and_marks_a_slow_inspection_stale_without_losing_comm
             received_bytes: 100,
             sent_bytes: 20,
             handshake: None,
+            latency: None,
+            direct: None,
         }),
         inspection_gate: Some(gate.clone()),
         ..Log::default()

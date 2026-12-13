@@ -2,15 +2,20 @@
 //! isolated labs until native qualification and production IPC integration.
 mod backend;
 mod bootstrap;
-mod dns;
+mod deployment;
+pub(crate) mod dns;
+pub(crate) mod domains;
 mod firewall;
+mod forwarder;
 mod journal;
 mod lab;
+mod latency;
 pub mod openvpn;
 mod process;
 mod routing;
 mod session;
 mod stats;
+pub use deployment::Deployment;
 pub(crate) use dns::changes::Monitor as ResolverMonitor;
 pub(crate) use lab::require_isolation;
 pub use lab::{recover_lab, run_lab};
@@ -42,6 +47,8 @@ pub enum EngineError {
     OpenVpnAuthenticationPending,
     #[error("The OpenVPN engine reported a connection failure.")]
     OpenVpnFailure(mastervpn_core::connection::model::FailureCode),
+    #[error("The OpenVPN engine closed its established tunnel; the connection ended.")]
+    OpenVpnTunnelClosed,
     #[error("The WireGuard helper is missing or fails ownership/permissions checks.")]
     HelperUnavailable,
     #[error("The Linux networking operation failed. Check kernel support and CAP_NET_ADMIN.")]
@@ -125,6 +132,8 @@ struct LinkIdentity {
     alias: String,
     wireguard: bool,
     up: bool,
+    /// Kernel byte counters (received, sent) of the tunnel's inner traffic.
+    counters: Option<(u64, u64)>,
 }
 
 trait Backend {
@@ -185,11 +194,46 @@ trait Backend {
         index: Option<u32>,
     ) -> Result<(), EngineError>;
     async fn release_guard(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError>;
+    /// This computer's traffic outside the tunnel as the guard counts it;
+    /// `None` when it has no counters or they could not be read. A failed
+    /// read never fails the session: that sample just has no such figures.
+    async fn direct_counters(
+        &mut self,
+        _id: Uuid,
+    ) -> Option<mastervpn_core::connection::DirectSample> {
+        None
+    }
     async fn dns_available(&mut self) -> Result<(), EngineError>;
     async fn apply_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn verify_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError>;
+    /// Domain rules: the session state the Linux backend's route and guard
+    /// operations include. Test backends ignore it.
+    fn set_domains(&mut self, _state: Option<std::sync::Arc<domains::DomainState>>) {}
+    /// Serves the domain-rule forwarder on the tunnel at `index`.
+    async fn start_forwarder(
+        &mut self,
+        _id: Uuid,
+        _policy: &GuardPolicy,
+        _index: u32,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+    fn stop_forwarder(&mut self) {}
+    /// After the link's DNS points at the forwarder: refresh cached answers.
+    fn prime_domains(&mut self) {}
+    /// Measures latency through the tunnel at `index` until stopped.
+    fn start_latency(&mut self, _policy: &GuardPolicy, _index: u32) {}
+    fn stop_latency(&mut self) {}
+    /// The latest probe result, once there is one.
+    fn latency(&self) -> Option<mastervpn_core::connection::LatencySample> {
+        None
+    }
+    /// OpenVPN: the negotiated tunnel addresses decide what can be carried.
+    fn tunnel_addresses(&mut self, _addresses: &[ipnet::IpNet]) {}
+    /// Domains an OpenVPN server names as its own, once negotiated.
+    fn vpn_names(&mut self, _names: &[String]) {}
 }
 
 #[must_use = "Explicitly stop the device and verify cleanup before dropping it."]
@@ -209,6 +253,7 @@ struct Device<B: Backend> {
     dns_uncertain: bool,
     prepared: Option<Prepared>,
     peers: Vec<String>,
+    domains: Option<std::sync::Arc<domains::DomainState>>,
 }
 
 struct Prepared {
@@ -244,7 +289,14 @@ impl<B: Backend> Device<B> {
             dns_uncertain: false,
             prepared: None,
             peers: vec![],
+            domains: None,
         }
+    }
+
+    /// Domain rules for the next connection; `None` for none.
+    fn set_domains(&mut self, state: Option<std::sync::Arc<domains::DomainState>>) {
+        self.backend.set_domains(state.clone());
+        self.domains = state;
     }
 
     async fn start(
@@ -302,11 +354,24 @@ impl<B: Backend> Device<B> {
             return Err(EngineError::InvalidConfiguration);
         }
         let table = routing::table_id(self.id);
+        // A guarded retry keeps the session's forwarder address: the retained
+        // guard and the journal name it.
+        let listen = retry
+            .then(|| self.guard.as_ref().and_then(GuardPolicy::domains))
+            .flatten()
+            .map(|domains| domains.listen())
+            .unwrap_or_else(domains::forwarder_address);
         let guard = routes
             .map(|plan| {
                 let dns = DnsPlan::compile(config, plan)
                     .map_err(|_| EngineError::InvalidConfiguration)?;
-                GuardPolicy::compile(plan, endpoints)?.with_dns(dns)
+                let guard = GuardPolicy::compile(plan, endpoints)?.with_dns(dns)?;
+                match &self.domains {
+                    Some(state) => guard
+                        .with_domains(state.rules().clone(), listen)?
+                        .with_split_dns(state.lookup().split),
+                    None => Ok(guard),
+                }
             })
             .transpose()?;
         let payload = config
@@ -408,8 +473,18 @@ impl<B: Backend> Device<B> {
                     .await?;
             }
             self.owned().await?.ok_or(EngineError::NotRunning)?;
-            if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::dns) {
-                self.backend.apply_dns(identity.index, dns).await?;
+            // The forwarder must be listening before resolved is pointed at it.
+            if let Some(guard) = self
+                .guard
+                .as_ref()
+                .filter(|guard| guard.domains().is_some())
+            {
+                self.backend
+                    .start_forwarder(self.id, guard, identity.index)
+                    .await?;
+            }
+            if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns) {
+                self.backend.apply_dns(identity.index, &dns).await?;
                 self.owned().await?.ok_or(EngineError::NotRunning)?;
             }
             self.backend.activate(identity.index).await?;
@@ -424,7 +499,9 @@ impl<B: Backend> Device<B> {
                 self.backend
                     .permit_guard(self.id, guard, identity.index)
                     .await?;
+                self.backend.start_latency(guard, identity.index);
             }
+            self.backend.prime_domains();
             Ok(())
         }
         .await;
@@ -458,6 +535,9 @@ impl<B: Backend> Device<B> {
         if self.dns_uncertain && !release_protection {
             return Err(EngineError::DnsUncertain);
         }
+        // No more answers are placed once cleanup starts.
+        self.backend.stop_forwarder();
+        self.backend.stop_latency();
         if !self.creation_attempted {
             return Ok(());
         }
@@ -468,9 +548,9 @@ impl<B: Backend> Device<B> {
         }
         let identity = self.owned().await?;
         if let Some(identity) = &identity
-            && let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::dns)
+            && let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns)
         {
-            let result = self.backend.clear_dns(identity.index, dns).await;
+            let result = self.backend.clear_dns(identity.index, &dns).await;
             self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
             result?;
         }
@@ -525,6 +605,16 @@ impl<B: Backend> Device<B> {
         Ok(())
     }
 
+    /// The owned link's byte counters, from one netlink request: cheap
+    /// enough for every second, and it also proves the link is still ours and up.
+    async fn counters(&mut self) -> Result<(u64, u64), EngineError> {
+        let identity = self.owned().await?.ok_or(EngineError::NotRunning)?;
+        if !identity.up {
+            return Err(EngineError::NotRunning);
+        }
+        identity.counters.ok_or(EngineError::InvalidStatistics)
+    }
+
     async fn statistics(&mut self) -> Result<DeviceStats, EngineError> {
         self.owned().await?.ok_or(EngineError::NotRunning)?;
         if let Some(guard) = &self.guard {
@@ -532,15 +622,32 @@ impl<B: Backend> Device<B> {
                 .verify_guard(self.id, guard, self.index)
                 .await?;
         }
-        if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::dns)
+        if let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns)
             && let Some(index) = self.index
         {
-            self.backend.verify_dns(index, dns).await?;
+            self.backend.verify_dns(index, &dns).await?;
         }
         self.backend.stats(&self.name, &self.peers).await
     }
 
+    /// A link deleted while it is being checked takes its routes and DNS with
+    /// it; report that as tunnel loss, which the guarded retry handles, rather
+    /// than as a policy fault that ends the session.
     async fn verify(
+        &mut self,
+        config: &WireGuardConfig,
+        routes: &RoutePlan,
+    ) -> Result<DeviceStats, EngineError> {
+        let result = self.verify_policy(config, routes).await;
+        if matches!(&result, Err(error) if !matches!(error, EngineError::NotRunning | EngineError::Cancelled))
+            && !matches!(self.owned().await, Ok(Some(identity)) if identity.up)
+        {
+            return Err(EngineError::NotRunning);
+        }
+        result
+    }
+
+    async fn verify_policy(
         &mut self,
         config: &WireGuardConfig,
         routes: &RoutePlan,

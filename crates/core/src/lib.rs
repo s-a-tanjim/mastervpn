@@ -1,7 +1,9 @@
 pub mod authentication;
 pub mod config;
 pub mod connection;
+pub mod domain;
 pub mod import;
+pub mod logs;
 pub mod model;
 pub mod openvpn;
 pub mod policy;

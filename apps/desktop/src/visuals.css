@@ -1,0 +1,1021 @@
+/*
+ * Visuals that are not shadcn/ui components: phase dots, native dialogs and
+ * the routing board. Layout and controls elsewhere use Tailwind utilities and
+ * components/ui.
+ */
+
+/* Phase dots ------------------------------------------------------------- */
+.status-dot {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-strong);
+  background: transparent;
+}
+.status-dot[data-phase="preparing"],
+.status-dot[data-phase="authenticating"],
+.status-dot[data-phase="reconnecting"],
+.status-dot[data-phase="disconnecting"] {
+  border-color: var(--brand);
+  background: var(--brand);
+}
+.status-dot[data-phase="awaitingAuthentication"] {
+  border-color: var(--guard);
+  background: var(--guard);
+}
+.status-dot[data-phase="connected"] {
+  border-color: var(--signal);
+  background: var(--signal);
+}
+.status-dot[data-phase="failed"] {
+  border-color: var(--danger);
+  background: var(--danger);
+}
+
+/* Dialogs use the native <dialog> top layer. ----------------------------- */
+dialog.modal::backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(2px);
+}
+dialog.modal[open] {
+  animation: modal-in 0.16s ease-out;
+}
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Routing board ----------------------------------------------------------- */
+/*
+ * A schematic read left to right: this device, a destination, an exit.
+ * Wires are circuit traces that share a lane per exit. A solid trace is a
+ * VPN tunnel; a hollow trace is the open, ordinary connection.
+ */
+.routing-canvas {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background-color: var(--well);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 18px 18px;
+  overflow: hidden;
+}
+
+.routing-scroll {
+  overflow-x: auto;
+}
+
+.routing-board {
+  position: relative;
+  min-width: 700px;
+  padding: 18px 26px 28px;
+}
+
+.routing-wires {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.routing-wires path {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.routing-feed {
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.routing-wire,
+.routing-wire-core {
+  animation: routing-plug 0.3s ease-out;
+}
+
+.routing-wire[data-path="vpn"] {
+  stroke: var(--brand);
+  stroke-width: 3;
+}
+
+.routing-wire[data-path="direct"] {
+  stroke: var(--ink-muted);
+  stroke-width: 4.5;
+}
+
+.routing-wire-core {
+  stroke: var(--well);
+  stroke-width: 1.8;
+}
+
+.routing-wire-held {
+  stroke: var(--brand);
+  stroke-width: 2.5;
+  stroke-dasharray: 2 7;
+}
+
+@keyframes routing-plug {
+  from {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 0;
+  }
+}
+
+.routing-columns {
+  position: relative;
+  display: grid;
+  grid-template-columns:
+    minmax(150px, 0.7fr) minmax(36px, 0.25fr) minmax(230px, 1.25fr)
+    minmax(88px, 0.55fr) minmax(190px, 1fr);
+  align-items: start;
+}
+
+.routing-column {
+  min-width: 0;
+}
+
+.routing-column-source {
+  grid-column: 1;
+}
+
+.routing-column-rules {
+  grid-column: 3;
+}
+
+/* One track no wider than the column, as for the destinations: a long
+   profile name in a tag must not widen the exits past the board. */
+.routing-column-exits {
+  grid-column: 5;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+
+.routing-column-exits .routing-exit + .routing-exit {
+  margin-top: 22px;
+}
+
+.routing-column-exits .routing-more {
+  margin-top: 8px;
+}
+
+.routing-column-exits .routing-more + .routing-exit {
+  margin-top: 8px;
+}
+
+.routing-column-title {
+  margin-bottom: 10px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 640;
+}
+
+/* One track no wider than the column: an entry that cannot wrap must not
+   widen every card into the exits beside them. */
+.routing-rules {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.routing-node {
+  position: relative;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.routing-node-face {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 52px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+}
+
+button.routing-node-face:hover {
+  background: var(--hover-surface);
+}
+
+.routing-node-face > svg {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+
+.routing-exit[data-path="vpn"] .routing-node-face > svg {
+  color: var(--brand);
+}
+
+.routing-node-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.routing-node-text strong {
+  overflow: hidden;
+  font-size: 13.5px;
+  font-weight: 640;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-node-text small {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-terminal .routing-node-text small,
+.routing-exit .routing-node-text small {
+  white-space: normal;
+}
+
+/* One tag shape across the board: a destination's exit, an exit's state,
+   a fact's qualifier. */
+.routing-via,
+.routing-tag {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.routing-tag {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.routing-rule[data-path="vpn"] .routing-via,
+.routing-tag[data-tone="brand"] {
+  border-color: transparent;
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+
+.routing-tag[data-tone="danger"] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.routing-rule[data-path="none"] {
+  border-style: dashed;
+}
+
+.routing-rule[data-open] {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.routing-fallback {
+  background: var(--surface-subtle);
+}
+
+/* Rows the session adds: read-only, so their dots cannot be dragged. */
+.routing-automatic {
+  border-style: dashed;
+  background: var(--surface-subtle);
+}
+
+.routing-rule.routing-automatic .routing-port-out,
+.routing-rule.routing-automatic .routing-port-out:hover {
+  cursor: default;
+  transform: none;
+}
+
+.routing-node[data-issue] {
+  border-color: var(--danger);
+}
+
+/* Ports sit on the node's edge, level with its first row, so a wire to a
+   neighbour on the same row runs straight. */
+.routing-port {
+  position: absolute;
+  top: 27px;
+  z-index: 1;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border: 2px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--surface);
+}
+
+.routing-port-in {
+  left: -6px;
+}
+
+.routing-port-out {
+  right: -6px;
+}
+
+.routing-rule .routing-port-out {
+  right: -8px;
+  width: 14px;
+  height: 14px;
+  margin-top: -7px;
+  cursor: grab;
+  touch-action: none;
+  transition: transform 0.12s;
+}
+
+.routing-rule .routing-port-out::before {
+  content: "";
+  position: absolute;
+  inset: -11px;
+  border-radius: 50%;
+}
+
+.routing-rule .routing-port-out:hover,
+.routing-rule .routing-port-out[data-held] {
+  transform: scale(1.3);
+}
+
+.routing-rule .routing-port-out[data-held] {
+  cursor: grabbing;
+  border-color: var(--brand);
+  background: var(--surface);
+}
+
+.routing-rule[data-path="vpn"] .routing-port-out,
+.routing-exit[data-path="vpn"] .routing-port-in {
+  border-color: var(--brand);
+  background: var(--brand);
+}
+
+.routing-rule[data-path="direct"] .routing-port-out,
+.routing-exit[data-path="direct"] .routing-port-in {
+  border-color: var(--ink-muted);
+}
+
+.routing-board[data-dragging] {
+  cursor: grabbing;
+}
+
+.routing-board[data-dragging] .routing-exit {
+  border-style: dashed;
+  border-color: var(--brand);
+}
+
+.routing-board[data-dragging] .routing-exit[data-over] {
+  border-style: solid;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.routing-add-button {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 10px 16px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-secondary);
+  text-align: left;
+  transition:
+    background-color 0.12s,
+    border-color 0.12s,
+    color 0.12s;
+}
+
+.routing-add-button svg {
+  margin-top: 3px;
+}
+
+.routing-add-button strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.routing-add-button small {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.routing-add-button:hover:not(:disabled) {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  color: var(--brand-ink);
+}
+
+.routing-add-button:disabled {
+  color: var(--faint);
+}
+
+.routing-issue {
+  display: flex;
+  gap: 7px;
+  padding: 8px 16px 10px;
+  border-top: 1px solid var(--line-subtle);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.routing-issue[data-inline] {
+  padding: 0;
+  border-top: 0;
+}
+
+.routing-issue[data-blocking] {
+  color: var(--danger);
+}
+
+/* A select is as wide as its longest option, a profile name here. */
+.routing-editor {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.routing-issue > :not(svg) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.routing-issue svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.routing-facts {
+  display: grid;
+  gap: 7px;
+  margin: 0;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.routing-facts dt {
+  color: var(--faint);
+  font-size: 11.5px;
+}
+
+.routing-speed {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.routing-speed span {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.routing-speed svg {
+  color: var(--faint);
+}
+
+.routing-exit-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+  padding: 8px 16px 10px;
+  border-top: 1px solid var(--line-subtle);
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+/* A value with its qualifier beside it: an endpoint's transport, an
+   address's interface. */
+.routing-tagged,
+.routing-tagged > span {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.routing-tagged .routing-tag {
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.routing-misfit .routing-issue:first-child {
+  border-top: 0;
+}
+
+.routing-facts dd {
+  margin: 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.routing-dns dd + dd {
+  margin-top: 4px;
+}
+
+.routing-fact-action {
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.routing-fact-action:hover {
+  background: var(--hover-surface);
+  color: var(--ink);
+}
+
+/* Groups: chips on a destination, and built-ins in the groups sheet. */
+.routing-group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 4px 2px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+  font-weight: 560;
+}
+
+.routing-group-chip > svg {
+  flex: none;
+  margin-left: -2px;
+  color: var(--ink-muted);
+}
+
+.routing-group-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-group-chip small {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.routing-group-chip[data-missing] {
+  border-style: dashed;
+  color: var(--ink-muted);
+}
+
+.routing-group-chip button {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.routing-group-chip button:hover {
+  background: var(--hover-surface);
+  color: var(--ink);
+}
+
+/* One field for a destination's networks, names and groups. */
+.routing-entries {
+  position: relative;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: transparent;
+  cursor: text;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+.routing-entries:focus-within {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.routing-entries[data-invalid] {
+  border-color: var(--danger);
+}
+
+.routing-entries-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 38px;
+  max-height: 176px;
+  padding: 6px 32px 6px 8px;
+  overflow-y: auto;
+}
+
+.routing-entries input {
+  flex: 1 1 96px;
+  min-width: 96px;
+  height: 24px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  font-size: 13px;
+  outline: none;
+}
+
+.routing-entries input::placeholder {
+  color: var(--ink-muted);
+}
+
+.routing-entries-toggle {
+  position: absolute;
+  top: 7px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-muted);
+}
+
+.routing-entries-toggle:hover:not(:disabled) {
+  background: var(--hover-surface);
+  color: var(--ink);
+}
+
+.routing-entries-toggle:disabled {
+  opacity: 0.4;
+}
+
+.routing-entry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 1px 3px 1px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+}
+
+.routing-entry-chip[data-kind="name"] {
+  border-style: dashed;
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+.routing-entry-chip[data-kind="invalid"] {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.routing-entry-chip button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+
+.routing-entry-chip button:first-child {
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: text;
+}
+
+.routing-entry-chip button:last-child {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--ink-muted);
+}
+
+.routing-entry-chip button:last-child:hover {
+  background: var(--hover-surface);
+  color: var(--ink);
+}
+
+.routing-options {
+  z-index: 50;
+  width: var(--radix-popover-trigger-width);
+  max-height: min(264px, var(--radix-popover-content-available-height));
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow-dialog);
+  overflow-y: auto;
+}
+
+.routing-options-title {
+  padding: 8px 8px 3px;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 560;
+}
+
+.routing-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: default;
+}
+
+.routing-option[aria-selected="true"] {
+  background: var(--hover-surface);
+}
+
+.routing-option > svg {
+  flex: none;
+  color: var(--ink-muted);
+}
+
+.routing-option > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-option > small {
+  flex: none;
+  margin-left: auto;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+}
+
+.routing-groups-search {
+  position: relative;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.routing-groups-search svg {
+  position: absolute;
+  top: 50%;
+  left: 27px;
+  width: 15px;
+  height: 15px;
+  color: var(--ink-muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.routing-groups-list {
+  display: grid;
+  flex: 1;
+  align-content: start;
+  gap: 20px;
+  min-height: 0;
+  padding: 16px;
+  overflow-y: auto;
+}
+
+.routing-group-row {
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.routing-group-row[data-open] {
+  border-color: var(--line-strong);
+}
+
+.routing-group-row[data-issue] {
+  border-color: var(--danger);
+}
+
+.routing-group-face {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 13px;
+  text-align: left;
+}
+
+.routing-group-face:hover {
+  background: var(--hover-surface);
+}
+
+.routing-group-face > svg:first-child {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  transition: transform 0.12s ease-out;
+}
+
+.routing-group-face[aria-expanded="true"] > svg:first-child {
+  transform: rotate(90deg);
+}
+
+.routing-group-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.routing-group-text strong {
+  overflow: hidden;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-group-text small {
+  overflow: hidden;
+  color: var(--ink-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-group-alert {
+  flex-shrink: 0;
+  color: var(--danger);
+}
+
+.routing-group-count {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.routing-group-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.routing-group-more {
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.routing-groups-button[data-issue] {
+  border-color: var(--danger);
+}
+
+.routing-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 9px 26px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.routing-legend > p:first-child {
+  margin-right: auto;
+}
+
+.routing-order {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.routing-order .routing-tag:first-of-type {
+  margin-left: 4px;
+}
+
+.routing-legend .routing-tag {
+  background: var(--surface);
+  font-weight: 500;
+}
+
+@media (max-width: 1040px) {
+  .routing-board {
+    min-width: 560px;
+    padding: 16px 20px 24px;
+  }
+  .routing-columns {
+    grid-template-columns:
+      minmax(220px, 1.3fr) minmax(88px, 0.5fr)
+      minmax(180px, 1fr);
+  }
+  .routing-column-source,
+  .routing-rule .routing-port-in {
+    display: none;
+  }
+  .routing-column-rules {
+    grid-column: 1;
+  }
+  .routing-column-exits {
+    grid-column: 3;
+  }
+}
+
+/* The controller's log: one record per row, newest last. */
+.controller-log {
+  max-height: 24rem;
+  margin: 0;
+  padding: 6px 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  list-style: none;
+}
+
+.controller-log li {
+  display: grid;
+  grid-template-columns: max-content 4.5rem 5.5rem minmax(0, 1fr);
+  gap: 10px;
+  padding: 1px 12px;
+}
+
+.controller-log time,
+.controller-log-source {
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.controller-log-level {
+  font-weight: 600;
+}
+
+.controller-log li[data-level="error"] .controller-log-level,
+.controller-log li[data-level="error"] .controller-log-message {
+  color: var(--destructive);
+}
+
+.controller-log li[data-level="warn"] .controller-log-level {
+  color: var(--warning-foreground);
+}
+
+.controller-log li[data-level="debug"] {
+  color: var(--muted-foreground);
+}
+
+.controller-log-message {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.controller-log .controller-log-marker {
+  display: block;
+  color: var(--muted-foreground);
+  font-family: var(--font-sans);
+  font-style: italic;
+}

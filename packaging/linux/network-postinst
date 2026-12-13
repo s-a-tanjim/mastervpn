@@ -1,0 +1,21 @@
+case "${1:-}" in
+    configure)
+        deb-systemd-helper unmask mastervpn.service
+        # was-enabled is true on first installation, so new installs are enabled;
+        # an administrator's later disable survives upgrades.
+        if deb-systemd-helper --quiet was-enabled mastervpn.service; then
+            deb-systemd-helper enable mastervpn.service
+        else
+            deb-systemd-helper update-state mastervpn.service
+        fi
+        reload_manager
+        finish_maintenance /run
+        start_service
+        printf '%s\n' 'MasterVPN controller installed. Users signed in at this computer can connect from the MasterVPN app.'
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        finish_maintenance /run
+        start_service
+        ;;
+    *) exit 1 ;;
+esac

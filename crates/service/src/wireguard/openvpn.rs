@@ -18,24 +18,23 @@ use mastervpn_core::{
     },
     policy::RoutePlan,
 };
-use std::{
-    os::fd::{AsFd, BorrowedFd},
-    path::Path,
-};
+use std::os::fd::{AsFd, BorrowedFd};
 
 mod configuration;
 mod controller;
+#[cfg(feature = "openvpn-native")]
+pub mod native;
 mod session;
 pub(super) mod tun;
 pub use configuration::Configuration;
+#[cfg(feature = "openvpn-native")]
+pub(crate) use controller::executor;
 pub use controller::serve_lab;
 pub use session::run_session_lab;
 use tokio::sync::watch;
 pub(super) use tun::name as tun_name;
 use tun::{TunBackend, TunDevice};
 use uuid::Uuid;
-
-const JOURNAL: &str = "/run/mastervpn-openvpn-transport-lab";
 
 pub fn require_isolation() -> Result<(), EngineError> {
     lab::require_isolation().map_err(|_| EngineError::IsolationRequired)
@@ -92,6 +91,8 @@ pub trait ObservedEngine: TunnelEngine {
 struct Tunnel {
     device: TunDevice,
     plan: TunPlan,
+    /// The selection narrowed to the families this tunnel carries.
+    routes: RoutePlan,
 }
 
 /// Owns engine shutdown and a locked recovery journal. Dropping joins the
@@ -107,12 +108,45 @@ struct Protected<S: TransportEngine, B: TunBackend> {
     id: Uuid,
     target: TransportTarget,
     routes: RoutePlan,
+    /// DNS servers that replace the server's; empty keeps them.
+    dns_servers: Vec<std::net::IpAddr>,
     policy: GuardPolicy,
     cancellation: watch::Receiver<bool>,
     tunnel: Option<Tunnel>,
     retry_ready: bool,
     dns_uncertain: bool,
     guard_armed: bool,
+    freshness: Freshness,
+}
+
+/// When the full host check last passed, so polling the engine does not
+/// repeat it many times a second. Anything that approves or changes host
+/// state checks afresh; so does any change of the tunnel device.
+#[derive(Debug)]
+pub(super) struct Freshness {
+    checked: Option<(tokio::time::Instant, Option<u32>)>,
+    /// How old a passed check may be and still count.
+    pub max_age: std::time::Duration,
+}
+
+impl Default for Freshness {
+    fn default() -> Self {
+        Self {
+            checked: None,
+            max_age: std::time::Duration::ZERO,
+        }
+    }
+}
+
+impl Freshness {
+    fn valid(&self, index: Option<u32>) -> bool {
+        self.checked
+            .is_some_and(|(at, checked)| checked == index && at.elapsed() < self.max_age)
+    }
+    /// The next cached check runs in full.
+    pub fn expire(&mut self) {
+        self.checked = None;
+    }
 }
 
 impl<S: TransportEngine, B: TunBackend> Drop for Protected<S, B> {
@@ -209,7 +243,26 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             .start()?;
         Ok(())
     }
+    /// The full host check, or the last one if it is still fresh.
+    async fn verify_cached(&mut self) -> Result<(), EngineError> {
+        if self
+            .freshness
+            .valid(self.tunnel.as_ref().map(|t| t.device.index))
+        {
+            return self.current();
+        }
+        self.verify().await
+    }
     async fn verify(&mut self) -> Result<(), EngineError> {
+        self.freshness.expire();
+        self.verify_host().await?;
+        self.freshness.checked = Some((
+            tokio::time::Instant::now(),
+            self.tunnel.as_ref().map(|t| t.device.index),
+        ));
+        Ok(())
+    }
+    async fn verify_host(&mut self) -> Result<(), EngineError> {
         self.current()?;
         if let Some(tunnel) = &self.tunnel {
             let index = tunnel.device.index;
@@ -224,9 +277,10 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             let addresses: Vec<_> = tunnel.plan.addresses().iter().map(|a| a.address).collect();
             self.backend.verify_addresses(index, &addresses).await?;
             self.backend
-                .verify_routes(index, routing::table_id(self.id).get(), &self.routes)
+                .verify_routes(index, routing::table_id(self.id).get(), &tunnel.routes)
                 .await?;
-            self.backend.verify_dns(index, tunnel.plan.dns()).await?;
+            let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
+            self.backend.verify_dns(index, &dns).await?;
         } else {
             self.backend
                 .routes_available(routing::table_id(self.id).get(), &self.routes)
@@ -242,7 +296,10 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
         self.current()
     }
     async fn failed(&mut self) -> Result<(), EngineError> {
+        self.freshness.expire();
         self.stop();
+        self.backend.stop_forwarder();
+        self.backend.stop_latency();
         self.journal.verify_scope()?;
         self.backend
             .block_guard(
@@ -288,11 +345,17 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             .ok_or(EngineError::NotRunning)?
             .transport_offer()?;
         // Even while Core waits or uses an approved socket, observe guard loss.
-        self.verify().await?;
+        // Releasing a socket always follows a fresh check.
+        let pending = !matches!(offer.state, 0 | 2 | 3);
+        if pending {
+            self.verify().await?;
+        } else {
+            self.verify_cached().await?;
+        }
         // The worker can fail during awaited policy inspection and close the
         // copied offer. Preserve its typed cause before treating that as bad metadata.
         self.engine_failure()?;
-        if matches!(offer.state, 0 | 2 | 3) {
+        if !pending {
             return Ok(false);
         }
         let review = TransportReview::compile(
@@ -355,7 +418,7 @@ impl<S: TransportEngine> GuardedTransport<S> {
         cancellation: watch::Receiver<bool>,
     ) -> Result<Self, EngineError> {
         require_isolation()?;
-        let journal = Journal::open_transport(Path::new(JOURNAL))?;
+        let journal = Journal::open_transport(super::Deployment::Lab.openvpn_journal())?;
         let policy = GuardPolicy::openvpn(&routes, &target)?;
         let backend = LinuxBackend::for_recovery(cancellation.clone())?;
         let inner = Protected {
@@ -365,12 +428,14 @@ impl<S: TransportEngine> GuardedTransport<S> {
             id: Uuid::new_v4(),
             target,
             routes,
+            dns_servers: Vec::new(),
             policy,
             cancellation,
             tunnel: None,
             retry_ready: false,
             dns_uncertain: false,
             guard_armed: false,
+            freshness: Default::default(),
         };
         Ok(Self {
             inner: inner.begin(owner, profile).await?,
@@ -403,7 +468,7 @@ impl<S: ObservedEngine, B: TunBackend> Protected<S, B> {
         result
     }
     async fn observe_inner(&mut self) -> Result<EngineObservation, EngineError> {
-        self.verify().await?;
+        self.verify_cached().await?;
         self.engine_failure()?;
         let engine = self.engine.as_mut().ok_or(EngineError::NotRunning)?;
         let value =
@@ -418,6 +483,9 @@ impl<S: ObservedEngine, B: TunBackend> Protected<S, B> {
             let offer = engine.tun_offer()?;
             self.engine_failure()?;
             let tunnel = self.tunnel.as_ref().ok_or(EngineError::OpenVpn)?;
+            if tunnel_closed(&offer, tunnel) {
+                return Err(EngineError::OpenVpnTunnelClosed);
+            }
             if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.plan.generation()
             {
                 return Err(EngineError::OpenVpn);
@@ -426,6 +494,23 @@ impl<S: ObservedEngine, B: TunBackend> Protected<S, B> {
         self.current()?;
         Ok(value)
     }
+}
+
+/// Core closes the TUN it was handed (state 7, same generation) when its
+/// connection ends, for example on a keepalive timeout, before it publishes
+/// why. That is the end of this connection, not a renegotiation attempt.
+fn tunnel_closed(offer: &TunOffer, tunnel: &Tunnel) -> bool {
+    offer.state == 7 && offer.error == 0 && offer.generation == tunnel.plan.generation()
+}
+
+/// The system log's only record of why a server's settings were turned down; the
+/// messages name the rule, never an address.
+fn refused(error: impl std::fmt::Display) -> EngineError {
+    crate::log_error!(
+        "engine",
+        "The server's tunnel settings were refused: {error}"
+    );
+    EngineError::OpenVpn
 }
 
 impl<S: TunnelEngine> GuardedTransport<S> {
@@ -459,9 +544,25 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             .as_mut()
             .ok_or(EngineError::NotRunning)?
             .tun_offer()?;
-        self.verify().await?;
+        // Building or replacing a tunnel always follows a fresh check.
+        let settled = match &self.tunnel {
+            Some(tunnel) => {
+                matches!(offer.state, 8 | 9)
+                    && offer.generation == tunnel.plan.generation()
+                    && !tunnel_closed(&offer, tunnel)
+            }
+            None => matches!(offer.state, 0 | 1),
+        };
+        if settled {
+            self.verify_cached().await?;
+        } else {
+            self.verify().await?;
+        }
         self.engine_failure()?;
         if let Some(tunnel) = &self.tunnel {
+            if tunnel_closed(&offer, tunnel) {
+                return Err(EngineError::OpenVpnTunnelClosed);
+            }
             if !matches!(offer.state, 8 | 9) || offer.generation != tunnel.plan.generation() {
                 return Err(EngineError::OpenVpn);
             }
@@ -470,18 +571,44 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         if matches!(offer.state, 0 | 1) {
             return Ok(false);
         }
-        let plan = TunPlan::compile(
+        let plan = TunPlan::compile_with_dns(
             &offer,
             self.routes.destinations(),
             self.target.address().ip(),
+            &self.dns_servers,
         )
-        .map_err(|_| EngineError::OpenVpn)?;
+        .map_err(|error| match error {
+            // Without a DNS server the tunnel carries, no name could be
+            // looked up; the profile needs servers of its own.
+            mastervpn_core::openvpn::TunPolicyError::Policy(
+                mastervpn_core::policy::PolicyError::DnsRequired,
+            ) => {
+                crate::log_error!(
+                    "engine",
+                    "The server assigned no DNS server the tunnel carries."
+                );
+                EngineError::OpenVpnFailure(
+                    mastervpn_core::connection::model::FailureCode::DnsMissing,
+                )
+            }
+            error => refused(error),
+        })?;
+        let routes = self
+            .routes
+            .clone()
+            .carried_by(plan.carries(true), plan.carries(false))
+            .and_then(|routes| routes.with_resolvers(plan.dns().servers()))
+            .map_err(refused)?;
         self.backend.dns_available().await?;
         self.current()?;
         self.policy = self.journal.prepare_tun(plan.dns().clone())?;
         let device = self.backend.create_tun(self.id, plan.mtu()).await?;
         let index = device.index;
-        self.tunnel = Some(Tunnel { device, plan });
+        self.tunnel = Some(Tunnel {
+            device,
+            plan,
+            routes,
+        });
         self.journal.record_index(index)?;
         let addresses: Vec<_> = self
             .tunnel
@@ -513,18 +640,28 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
                 }
             }
         }
+        self.backend.tunnel_addresses(&addresses);
+        let names = self.tunnel.as_ref().unwrap().plan.domains().to_vec();
+        self.backend.vpn_names(&names);
         self.owned_tun(index).await?;
-        self.backend
-            .apply_dns(index, self.policy.dns().ok_or(EngineError::JournalInvalid)?)
-            .await?;
+        if self.policy.domains().is_some() {
+            self.backend
+                .start_forwarder(self.id, &self.policy, index)
+                .await?;
+        }
+        let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
+        self.backend.apply_dns(index, &dns).await?;
         self.owned_tun(index).await?;
+        let routes = &self.tunnel.as_ref().unwrap().routes;
         self.backend
-            .apply_routes(index, routing::table_id(self.id).get(), &self.routes)
+            .apply_routes(index, routing::table_id(self.id).get(), routes)
             .await?;
         self.owned_tun(index).await?;
         self.backend
             .permit_guard(self.id, &self.policy, index)
             .await?;
+        self.backend.start_latency(&self.policy, index);
+        self.backend.prime_domains();
         self.verify().await?;
         self.engine_failure()?;
         let tunnel = self.tunnel.as_ref().unwrap();
@@ -548,6 +685,8 @@ async fn cleanup<B: TunBackend>(
     release: bool,
 ) -> Result<(), EngineError> {
     journal.verify_scope()?;
+    backend.stop_forwarder();
+    backend.stop_latency();
     let Some(record) = journal.record().cloned() else {
         return if tunnel.is_none() {
             Ok(())
@@ -561,13 +700,13 @@ async fn cleanup<B: TunBackend>(
     if policy.dns().is_some() || !release {
         backend.block_guard(id, &policy, index).await?;
     }
-    if let Some(dns) = policy.dns() {
+    if let Some(dns) = policy.link_dns() {
         let found = backend.inspect_tun(id, index, None).await?;
         if let Some(found) = found {
             if tunnel.as_ref().map(|t| t.device.index) != Some(found) {
                 return Err(EngineError::ProtectionRetained);
             }
-            backend.clear_dns(found, dns).await?;
+            backend.clear_dns(found, &dns).await?;
         }
         backend.remove_rules(routing::table_id(id).get()).await?;
         if let Some(tunnel) = tunnel.take() {
@@ -596,7 +735,7 @@ async fn cleanup<B: TunBackend>(
 /// lock prevents recovery while a live guarded engine owns this session.
 pub async fn recover_lab(owner: u32) -> Result<(), EngineError> {
     require_isolation()?;
-    let mut journal = Journal::open_transport(Path::new(JOURNAL))?;
+    let mut journal = Journal::open_transport(super::Deployment::Lab.openvpn_journal())?;
     let Some(record) = journal.record() else {
         return Ok(());
     };

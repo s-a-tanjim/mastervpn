@@ -28,10 +28,18 @@ pub enum ImportDraft {
 }
 
 pub fn start_import(source: Zeroizing<String>) -> Result<ImportDraft, ImportError> {
+    start_import_with(source, false)
+}
+
+/// `allow_legacy` is the user's explicit consent for this one profile.
+pub fn start_import_with(
+    source: Zeroizing<String>,
+    allow_legacy: bool,
+) -> Result<ImportDraft, ImportError> {
     if is_wireguard(&source) {
         return parse_profile(source).map(|p| ImportDraft::Ready(p.into()));
     }
-    let draft = OpenVpnDraft::prepare(source)?;
+    let draft = OpenVpnDraft::prepare_with(source, allow_legacy)?;
     if draft.required().is_empty() {
         draft
             .complete(vec![])
@@ -39,6 +47,18 @@ pub fn start_import(source: Zeroizing<String>) -> Result<ImportDraft, ImportErro
     } else {
         Ok(ImportDraft::NeedsMaterial(draft))
     }
+}
+
+/// After a refused import without consent: the legacy algorithms that consent
+/// would allow, or the error that would remain even with it.
+pub fn legacy_requirement(source: Zeroizing<String>) -> Result<Vec<String>, ImportError> {
+    let draft = start_import_with(source, true)?;
+    let algorithms = match &draft {
+        ImportDraft::Ready(ImportedProfile::OpenVpn(profile)) => profile.legacy_algorithms(),
+        ImportDraft::NeedsMaterial(draft) => draft.legacy_algorithms(),
+        ImportDraft::Ready(ImportedProfile::WireGuard(_)) => &[],
+    };
+    Ok(algorithms.iter().map(|&name| name.to_owned()).collect())
 }
 
 /// Storage needs only metadata and protected source, never engine internals.
@@ -126,10 +146,19 @@ impl From<ValidatedProfile> for ImportedProfile {
 /// Parse and check static properties. Call `validate_at` before admitting a new
 /// import or starting a connection; successful parsing does not establish trust.
 pub fn parse_import(source: Zeroizing<String>) -> Result<ImportedProfile, ImportError> {
+    parse_import_with(source, false)
+}
+
+/// Reparse stored source. `allow_legacy` comes from the stored record, whose
+/// summary must then still match, so source edits cannot add legacy algorithms.
+pub fn parse_import_with(
+    source: Zeroizing<String>,
+    allow_legacy: bool,
+) -> Result<ImportedProfile, ImportError> {
     if is_wireguard(&source) {
         parse_profile(source).map(ImportedProfile::WireGuard)
     } else {
-        OpenVpnProfile::parse(source).map(ImportedProfile::OpenVpn)
+        OpenVpnProfile::parse_with(source, allow_legacy).map(ImportedProfile::OpenVpn)
     }
 }
 

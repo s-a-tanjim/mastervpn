@@ -3,7 +3,12 @@
 export type Protocol = "WireGuard" | "OpenVPN";
 
 export type RoutingMode =
-  "full" | "ipv4Only" | "ipv6Only" | "split" | "serverAssigned";
+  | "full"
+  | "ipv4Only"
+  | "ipv6Only"
+  | "split"
+  | "serverAssigned"
+  | "exceptSelected";
 
 export type StorageMode = "keychain" | "session";
 
@@ -16,6 +21,11 @@ export type ProfileSummary = {
   peerCount: number;
   routing: RoutingMode;
   warnings: Array<string>;
+  /**
+   * OpenVPN only: the user opted in to non-AEAD data-channel algorithms
+   * (AES-CBC with HMAC) that this profile requires. Absent in older records.
+   */
+  legacyCrypto: boolean;
 };
 
 export type ProfileRecord = {
@@ -75,10 +85,42 @@ export type WireGuardConnectionOptions = {
   requiresBootstrapDns: boolean;
 };
 
+export type DomainRulesInput = {
+  tunnel: Array<string>;
+  direct: Array<string>;
+  fixed: Array<string>;
+};
+
+export type DnsChoice = {
+  /**
+   * Names whose traffic goes direct are looked up through this computer's
+   * own DNS servers instead of the tunnel's.
+   */
+  split: boolean;
+  /**
+   * Answer "no such name" for well-known DNS-over-HTTPS hosts, so browsers
+   * fall back to system DNS and the routing map's names apply.
+   */
+  blockAppDns: boolean;
+  /**
+   * OpenVPN only: DNS servers that replace the ones the server assigns.
+   */
+  servers: Array<string>;
+};
+
 export type WireGuardConnectInput = {
   expectedRevision: number;
   allowBootstrapDns: boolean;
   destinations: Array<string> | null;
+  /**
+   * Leave the networks this computer is attached to off the tunnel.
+   */
+  allowLan: boolean;
+  /**
+   * Only with `destinations` from the same routing map.
+   */
+  domains: DomainRulesInput | null;
+  dns: DnsChoice | null;
 };
 
 export type OpenVpnConnectionOptions = {
@@ -110,6 +152,12 @@ export type OpenVpnConnectInput = {
   remote: number;
   allowBootstrapDns: boolean;
   destinations: Array<string>;
+  /**
+   * Leave the networks this computer is attached to off the tunnel.
+   */
+  allowLan: boolean;
+  domains: DomainRulesInput | null;
+  dns: DnsChoice | null;
   username: string;
   password: string;
   response: string;
@@ -122,14 +170,37 @@ export type MaterialKind =
 
 export type ImportStep =
   | { kind: "ready"; preview: ImportPreview }
-  | { kind: "needsMaterial"; token: string; required: Array<MaterialKind> };
+  | { kind: "needsMaterial"; token: string; required: Array<MaterialKind> }
+  | { kind: "needsLegacyCrypto"; algorithms: Array<string> };
 
 export type ImportMaterial = { kind: MaterialKind; content: string };
 
-export type DiagnosticPreview = { token: string; content: string };
-
 export type CheckState =
   "detected" | "missing" | "unverified" | "denied" | "blocked";
+
+export type DirectNetwork = {
+  interface: string;
+  /**
+   * This computer's IPv4 address on that interface.
+   */
+  address: string | null;
+  gateway: string | null;
+};
+
+export type DirectStatistics = {
+  interface: string;
+  /**
+   * Bytes per second since the previous reading, as a decimal string.
+   * Absent on the first reading, after a gap or a counter reset.
+   */
+  downloadBytesPerSecond: string | null;
+  uploadBytesPerSecond: string | null;
+  /**
+   * Round trip of an ICMP echo to the gateway, sent out of this interface.
+   * Absent until a probe finishes, or when none can be sent.
+   */
+  latency?: LatencyStatistics;
+};
 
 export type ReadinessCheck = {
   id: string;
@@ -160,6 +231,7 @@ export type FailureCode =
   | "unsupportedConfiguration"
   | "engineFailed"
   | "policyVerificationFailed"
+  | "dnsMissing"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -176,6 +248,21 @@ export type HandshakeStatistics = {
   latestUnixSeconds: string | null;
 };
 
+export type LatencyStatistics = {
+  /**
+   * Absent when the latest probe got no reply.
+   */
+  roundTripMicros: number | null;
+};
+
+export type DirectTrafficStatistics = {
+  receivedBytes: string;
+  sentBytes: string;
+  downloadBytesPerSecond: string | null;
+  uploadBytesPerSecond: string | null;
+  totalsComplete: boolean;
+};
+
 export type TrafficStatistics = {
   sequence: string;
   elapsedMillis: string;
@@ -187,6 +274,16 @@ export type TrafficStatistics = {
   totalsComplete: boolean;
   current: boolean;
   handshake: HandshakeStatistics | null;
+  /**
+   * Present when the session has a tunnel DNS server and a probe finished.
+   */
+  latency?: LatencyStatistics;
+  /**
+   * This computer's own traffic outside the tunnel, the VPN's transport
+   * excluded, counted by the session's firewall guard in the same sample
+   * as the tunnel counters. Absent until the guard's counters are read.
+   */
+  direct?: DirectTrafficStatistics;
 };
 
 export type ConnectionTransition = {
@@ -204,7 +301,75 @@ export type ConnectionHistory = {
   events: Array<ConnectionTransition>;
 };
 
-export type SessionRouting = { mode: RoutingMode; destinationCount: number };
+export type DomainActivity = {
+  patterns: number;
+  /**
+   * Addresses learned from answers and routed through the tunnel.
+   */
+  tunnelAddresses: number;
+  /**
+   * Addresses learned from answers and sent direct.
+   */
+  directAddresses: number;
+  /**
+   * Answer records withheld because their address could not take the
+   * ruled exit (for example IPv6 when the tunnel has none).
+   */
+  withheld: number;
+};
+
+export type ResolverActivity = {
+  address: string;
+  /**
+   * The network interface a direct server is reached through.
+   */
+  interface?: string;
+  answered: number;
+  failed: number;
+};
+
+export type SessionDns = {
+  /**
+   * The tunnel's DNS servers: the profile's, or those the server assigned.
+   */
+  tunnel: Array<ResolverActivity>;
+  /**
+   * This computer's own DNS servers, for names whose traffic goes direct.
+   * Empty when `split` is off or none were found.
+   */
+  direct: Array<ResolverActivity>;
+  /**
+   * Names whose traffic goes direct use `direct` (or the tunnel when it
+   * is empty).
+   */
+  split: boolean;
+  /**
+   * Domains the VPN assigned; their names use the tunnel.
+   */
+  vpnNames: Array<string>;
+  /**
+   * This computer's own search domains; their names go direct.
+   */
+  networkNames: Array<string>;
+};
+
+export type SessionRouting = {
+  /**
+   * The routing the user chose; with `local_networks_excluded`, minus the
+   * networks this computer was attached to when it connected.
+   */
+  mode: RoutingMode;
+  destinationCount: number;
+  localNetworksExcluded: boolean;
+  /**
+   * Present when the session enforces domain rules.
+   */
+  domains?: DomainActivity;
+  /**
+   * The session's DNS servers, once known.
+   */
+  dns?: SessionDns;
+};
 
 export type ConnectionSnapshot = {
   session: SessionIdentity | null;
@@ -228,4 +393,36 @@ export type RuntimeStatus = {
   connection: ConnectionSnapshot | null;
   checks: Array<ReadinessCheck>;
   message: string;
+};
+
+export type LogLevel = "error" | "warn" | "info" | "debug";
+
+export type LogRecord = {
+  /**
+   * Increases by one per record for the controller's lifetime.
+   */
+  sequence: string;
+  unixMillis: string;
+  level: LogLevel;
+  /**
+   * The part of the controller that wrote it, such as `request` or `engine`.
+   */
+  source: string;
+  message: string;
+};
+
+export type LogBatch = {
+  records: Array<LogRecord>;
+  /**
+   * The cursor for the next read: the last sequence this reply covers.
+   */
+  next: string;
+  /**
+   * Records after the cursor were dropped before this read.
+   */
+  missed: boolean;
+  /**
+   * More records are waiting after `next`.
+   */
+  more: boolean;
 };

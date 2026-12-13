@@ -242,3 +242,64 @@ async fn network_changes_do_not_resume_or_replay_a_waiting_authentication_exchan
     drop(handle);
     worker.await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn counters_every_second_and_a_full_check_on_the_heartbeat_or_any_change() {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let (handle, changes, worker) = observed(log.clone());
+    handle
+        .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+        .await
+        .unwrap();
+    phase(&handle, ConnectionPhase::Connected).await;
+    flush().await;
+    let before = log.lock().unwrap().depths.len();
+    for _ in 0..4 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        flush().await;
+    }
+    // Verification just checked everything, so the first seconds stay cheap.
+    assert!(
+        log.lock().unwrap().depths[before..]
+            .iter()
+            .all(|depth| *depth == Depth::Counters)
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    flush().await;
+    assert_eq!(log.lock().unwrap().depths.last(), Some(&Depth::Full));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    flush().await;
+    assert_eq!(log.lock().unwrap().depths.last(), Some(&Depth::Counters));
+    changes.send_replace(());
+    flush().await;
+    assert_eq!(log.lock().unwrap().depths.last(), Some(&Depth::Full));
+    drop(handle);
+    worker.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retained_guard_without_a_session_is_read_on_the_heartbeat_only() {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let (handle, _changes, worker) = observed(log.clone());
+    handle
+        .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+        .await
+        .unwrap();
+    phase(&handle, ConnectionPhase::Connected).await;
+    log.lock().unwrap().fail_cleanup = false;
+    log.lock().unwrap().lose_guard = true;
+    tokio::time::advance(HEARTBEAT).await;
+    let failed = phase(&handle, ConnectionPhase::Failed).await;
+    assert_eq!(failed.protection, ProtectionState::Blocking);
+    log.lock().unwrap().lose_guard = false;
+    flush().await;
+    let before = log.lock().unwrap().inspections.len();
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        flush().await;
+    }
+    let reads = log.lock().unwrap().inspections.len() - before;
+    assert!((1..=3).contains(&reads), "{reads} guard reads in 10 s");
+    drop(handle);
+    worker.await.unwrap();
+}

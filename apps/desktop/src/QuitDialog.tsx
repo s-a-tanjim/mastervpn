@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import type { RuntimeStatus } from "./bindings/models";
 import { errorMessage } from "./bridge";
-import { Modal } from "./Modal";
+import { Modal, ModalDescription, ModalFooter } from "./Modal";
+import { Button } from "@/components/ui/button";
+import { FormError, FormWarning } from "@/components/app/form-field";
 import { desktopQuit, quitMessage, watchQuit } from "./quit";
 
 export function QuitManager({
@@ -146,42 +148,33 @@ export function QuitContents({
 }) {
   return (
     <>
-      <p className="modal-intro" role="status">
+      <p className="text-sm leading-relaxed" role="status">
         {quitMessage(status)}
       </p>
-      <p className="modal-description">
-        Session-only profiles and unsaved changes will be removed from this app.
-        Saved profiles remain on this device. Reopen MasterVPN to manage a
-        session left with the controller.
-      </p>
+      <ModalDescription>
+        Session-only profiles and unsaved changes will be removed. Reopen
+        MasterVPN to manage a session left with the controller.
+      </ModalDescription>
       {blocked && (
-        <p className="notice warning" role="status">
+        <FormWarning role="status">
           An operation is still running. You can choose Stay or wait for it to
           finish before quitting.
-        </p>
+        </FormWarning>
       )}
-      {error && (
-        <p className="form-error" role="alert">
-          {error}
-        </p>
-      )}
-      <div className="modal-actions" data-quit-actions>
-        <button
-          className="button secondary"
+      {error && <FormError>{error}</FormError>}
+      <ModalFooter data-quit-actions>
+        <Button
+          variant="outline"
           data-autofocus
           disabled={submitting}
           onClick={onStay}
         >
           Stay
-        </button>
-        <button
-          className="button primary"
-          disabled={blocked || submitting}
-          onClick={onQuit}
-        >
+        </Button>
+        <Button disabled={blocked || submitting} onClick={onQuit}>
           {submitting ? "Please wait…" : "Quit desktop"}
-        </button>
-      </div>
+        </Button>
+      </ModalFooter>
     </>
   );
 }

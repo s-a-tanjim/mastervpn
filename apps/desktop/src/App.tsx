@@ -1,13 +1,26 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { Info, Plus, LockKeyhole } from "lucide-react";
-import { backend, errorMessage } from "./bridge";
+import { CircleAlert, Info, KeyRound, Plus, TriangleAlert } from "lucide-react";
+import { Alert } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
 import {
-  authenticationSession,
-  connectionControl,
-  connectionLabel,
-} from "./connection";
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbList,
+  BreadcrumbPage,
+} from "@/components/ui/breadcrumb";
+import {
+  SidebarInset,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar";
+import { FormError, FormField } from "@/components/app/form-field";
+import { Input } from "@/components/ui/input";
+import { backend, errorMessage } from "./bridge";
+import { authenticationSession, connectionControl } from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
 import { ControllerState } from "./controller";
+import { directMonitor } from "./direct-statistics";
 import type {
   OpenVpnConnectionOptions,
   WireGuardConnectionOptions,
@@ -18,7 +31,7 @@ import { OpenVpnConnect } from "./OpenVpnConnect";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { ProfileEditor } from "./ProfileEditor";
 import { ImportDialog } from "./ImportDialog";
-import { Modal } from "./Modal";
+import { Modal, ModalDescription, ModalFooter } from "./Modal";
 import { QuitManager } from "./QuitDialog";
 import { desktopQuit } from "./quit";
 import { watchTray, validateTrayAction } from "./tray";
@@ -29,6 +42,24 @@ import type { ProfileLoadState } from "./views/FirstRun";
 import { Connections } from "./views/Connections";
 import { Diagnostics } from "./views/Diagnostics";
 import { Settings, type Theme } from "./views/Settings";
+import { Routing } from "./views/Routing";
+import {
+  connectRouting,
+  loadApplied,
+  type ConnectRouting,
+  storeApplied,
+  loadMap,
+  storeMap,
+  withoutProfile,
+  type RoutingMap,
+} from "./routing-plan";
+import {
+  dnsChoice,
+  loadDns,
+  storeDns,
+  withServers,
+  type DnsSettings,
+} from "./dns-settings";
 
 function initialTheme(): Theme {
   try {
@@ -39,10 +70,20 @@ function initialTheme(): Theme {
   }
 }
 
+const SELECTED_KEY = "mastervpn-selected-profile";
+function loadSelected(): string | null {
+  try {
+    return localStorage.getItem(SELECTED_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   const [page, setPage] = useState<Page>("overview");
   const [profiles, setProfiles] = useState<ProfileRecord[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(loadSelected);
+  const [managedId, setManagedId] = useState<string | null>(null);
   const [controller] = useState(() => new ControllerState(backend));
   const {
     status,
@@ -76,7 +117,26 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [quitToken, setQuitToken] = useState<string | null>(null);
+  const [routingMap, setRoutingMap] = useState(loadMap);
+  const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
+  const [appliedRouting, setAppliedRouting] = useState(loadApplied);
+  const [dnsSettings, setDnsSettings] = useState(loadDns);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
+  // Connections manages a profile without changing what Connect starts.
+  const managed = profiles.find((p) => p.id === managedId) ?? selected;
+  useEffect(() => {
+    try {
+      if (selectedId) localStorage.setItem(SELECTED_KEY, selectedId);
+    } catch {
+      /* The choice is a convenience; losing it is harmless. */
+    }
+  }, [selectedId]);
+  // The traffic chart keeps its Direct samples while another page shows.
+  const measured = Boolean(status?.connection?.statistics);
+  useEffect(
+    () => (measured ? directMonitor.subscribe(() => {}) : undefined),
+    [measured],
+  );
   const waitingSession = authenticationSession(status);
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
   useEffect(
@@ -218,12 +278,22 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    const media = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const apply = () =>
+      root.classList.toggle(
+        "dark",
+        theme === "dark" || (theme === "system" && Boolean(media?.matches)),
+      );
+    apply();
+    media?.addEventListener("change", apply);
     try {
       localStorage.setItem("mastervpn-theme", theme);
     } catch {
       /* Appearance can remain session-only. */
     }
+    return () => media?.removeEventListener("change", apply);
   }, [theme]);
 
   function saved(profile: ProfileRecord) {
@@ -236,6 +306,40 @@ export function App() {
     setPage("overview");
     setMessage(`${profile.name} added.`);
     void refreshStorage();
+  }
+
+  /** The saved map lives beside the theme preference; it holds no profile secrets. */
+  function storeRouting(map: RoutingMap | null) {
+    setRoutingMap(map);
+    if (!storeMap(map))
+      setError(
+        "The routing map could not be stored on this device. It applies until you quit MasterVPN.",
+      );
+  }
+
+  /** DNS choices apply from the next connection, without saving the map. */
+  function changeDns(next: DnsSettings) {
+    setDnsSettings(next);
+    if (!storeDns(next))
+      setError(
+        "DNS settings could not be stored on this device. They apply until you quit MasterVPN.",
+      );
+  }
+
+  /** Remembers what a new session was started with, for the Routing page. */
+  function noteRouting(session: string, input: ConnectRouting) {
+    const applied = {
+      session,
+      destinations: input.destinations,
+      domains: input.domains,
+    };
+    setAppliedRouting(applied);
+    storeApplied(applied);
+  }
+
+  function saveRouting(map: RoutingMap | null) {
+    storeRouting(map);
+    setRoutingDraft(null);
   }
 
   async function refreshStorage() {
@@ -257,12 +361,12 @@ export function App() {
     await refreshStorage();
   }
 
-  async function openSettings() {
-    if (!selected || busy) return;
+  async function openSettings(profile = managed) {
+    if (!profile || busy) return;
     setBusy(true);
     setError("");
     try {
-      setSettings(await backend.settings(selected.id));
+      setSettings(await backend.settings(profile.id));
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -286,20 +390,27 @@ export function App() {
   }
 
   async function editProfile() {
-    if (!selected || busy) return;
+    if (!managed || busy) return;
     setBusy(true);
     setError("");
     try {
       if (editing === "delete") {
-        await backend.delete(selected.id);
-        setProfiles((current) => current.filter((p) => p.id !== selected.id));
-        setSelectedId(null);
+        const id = managed.id;
+        await backend.delete(id);
+        setProfiles((current) => current.filter((p) => p.id !== id));
+        if (selectedId === id) setSelectedId(null);
+        setManagedId(null);
+        setRoutingDraft((draft) => draft && withoutProfile(draft, id));
+        if (routingMap && withoutProfile(routingMap, id) !== routingMap)
+          storeRouting(withoutProfile(routingMap, id));
+        if (dnsSettings.servers[id])
+          changeDns(withServers(dnsSettings, id, []));
         setMessage("Local profile and stored credentials removed.");
       } else {
-        await backend.rename(selected.id, name.trim());
+        await backend.rename(managed.id, name.trim());
         setProfiles((current) =>
           current.map((p) =>
-            p.id === selected.id ? { ...p, name: name.trim() } : p,
+            p.id === managed.id ? { ...p, name: name.trim() } : p,
           ),
         );
         setMessage("Connection renamed.");
@@ -343,8 +454,13 @@ export function App() {
     }
   }
 
+  const pageInfo = navigation.find((item) => item.id === page);
+  const activeProfile = profiles.find(
+    (profile) => profile.id === status?.connection?.session?.profileId,
+  );
+
   return (
-    <div className="app-shell">
+    <SidebarProvider className="h-svh overflow-hidden">
       <QuitManager
         token={quitToken}
         onRequest={setQuitToken}
@@ -354,190 +470,226 @@ export function App() {
         busy={busy || connecting}
         refresh={controller.refresh}
       />
-      <Sidebar
-        page={page}
-        profiles={profiles}
-        selected={selected}
-        status={status}
-        onNavigate={setPage}
-        onSelect={setSelectedId}
-        onImport={() => setImporting(true)}
-      />
+      <Sidebar page={page} version={status?.version} onNavigate={setPage} />
 
-      <main className="main-content">
-        <header className="page-header">
-          <div className="page-heading">
-            <h1>{navigation.find((item) => item.id === page)?.label}</h1>
-            <p className="page-subtitle">
-              {page === "overview"
-                ? "Tunnel state, traffic protection, and live session telemetry."
-                : page === "profiles"
-                  ? "Profiles you have imported, and where their keys are kept."
-                  : page === "diagnostics"
-                    ? "What this computer has ready for VPN connections."
-                    : "Appearance, privacy boundaries, and quitting the desktop app."}
-            </p>
-          </div>
-          <div className="page-header-actions">
-            <button
-              className="button secondary small"
+      <SidebarInset className="min-w-0 overflow-hidden">
+        <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4 lg:px-6">
+          <SidebarTrigger className="-ml-1" />
+          <Separator
+            orientation="vertical"
+            className="mx-2 data-[orientation=vertical]:h-4"
+          />
+          <h1 className="sr-only">{pageInfo?.label}</h1>
+          <Breadcrumb className="min-w-0 flex-1">
+            <BreadcrumbList>
+              <BreadcrumbItem>
+                <BreadcrumbPage>{pageInfo?.label}</BreadcrumbPage>
+              </BreadcrumbItem>
+            </BreadcrumbList>
+          </Breadcrumb>
+          {page === "profiles" && profiles.length > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
               onClick={() => setImporting(true)}
             >
-              <Plus size={16} />
+              <Plus />
               Import profile
-            </button>
-          </div>
+            </Button>
+          )}
         </header>
-        <div className="page-body">
-          <div className="build-notice">
-            <Info size={15} />
-            <p>
-              {status?.message ??
-                (profileLoadState === "loading" || statusLoading
-                  ? "Checking app status…"
-                  : "App status is unavailable. Open Diagnostics to retry.")}
+
+        <main className="@container/main flex-1 overflow-y-auto">
+          <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 lg:p-6">
+            {!status && (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Info className="size-3.5 shrink-0" />
+                <p>
+                  {profileLoadState === "loading" || statusLoading
+                    ? "Checking app status…"
+                    : "App status is unavailable. Open Diagnostics to retry."}
+                </p>
+              </div>
+            )}
+            {(error || connectionError) && !editing && (
+              <Alert
+                variant="destructive"
+                role="alert"
+                className="flex items-center gap-3"
+              >
+                <CircleAlert className="size-4 shrink-0" />
+                <span className="flex-1">{error || connectionError}</span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="-my-1 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  onClick={() => {
+                    setError("");
+                    controller.clearError();
+                  }}
+                >
+                  Dismiss
+                </Button>
+              </Alert>
+            )}
+            <p className="sr-only" role="status">
+              {message}
             </p>
-          </div>
-          {(error || connectionError) && !editing && (
-            <div className="notice error" role="alert">
-              <span className="notice-text">{error || connectionError}</span>
-              <button
-                className="text-button"
-                onClick={() => {
-                  setError("");
-                  controller.clearError();
+            {waitingSession && (
+              <Alert variant="warning" className="flex items-center gap-3">
+                <KeyRound className="size-4 shrink-0" />
+                <p role="status" className="flex-1">
+                  Your VPN server needs an authentication response. Selected
+                  traffic remains blocked.
+                </p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={
+                    connecting ||
+                    busy ||
+                    importing ||
+                    Boolean(editing || settings || openVpn || wireguard)
+                  }
+                  onClick={() =>
+                    setAuthentication({
+                      sessionId: waitingSession,
+                      sequence: status!.connection!.sequence,
+                    })
+                  }
+                >
+                  Answer challenge
+                </Button>
+              </Alert>
+            )}
+            {credentialCleanup && (
+              <Alert
+                variant="warning"
+                role="status"
+                className="flex items-center gap-3"
+              >
+                <TriangleAlert className="size-4 shrink-0" />
+                <p className="flex-1">
+                  An earlier profile change left unused keychain entries. Unlock
+                  your keychain, then retry cleanup. Current saved credentials
+                  will be kept.
+                </p>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void cleanupCredentials()}
+                >
+                  Retry credential cleanup
+                </Button>
+              </Alert>
+            )}
+
+            {page === "overview" && (
+              <Overview
+                profileLoadState={profileLoadState}
+                onRetryProfiles={() => void refresh()}
+                onDiagnostics={() => setPage("diagnostics")}
+                profiles={profiles}
+                selected={selected}
+                onSelect={setSelectedId}
+                activeProfile={activeProfile}
+                status={status}
+                history={history}
+                pending={connecting || busy}
+                onConnect={() => void connect()}
+                onDisconnect={() => {
+                  const session = status?.connection?.session;
+                  if (session) void controller.disconnect(session.id);
                 }}
-              >
-                Dismiss
-              </button>
-            </div>
-          )}
-          <p className="visually-hidden" role="status">
-            {message}
-          </p>
-          {waitingSession && (
-            <div className="notice warning authentication-notice">
-              <p role="status">
-                Your VPN server needs an authentication response. Selected
-                traffic remains blocked.
-              </p>
-              <button
-                className="button secondary small"
-                disabled={
-                  connecting ||
-                  busy ||
-                  importing ||
-                  Boolean(editing || settings || openVpn || wireguard)
+                onImport={() => setImporting(true)}
+              />
+            )}
+
+            {page === "profiles" && (
+              <Connections
+                busy={busy}
+                onEdit={() => void openSettings()}
+                profiles={profiles}
+                managed={managed}
+                activeId={status?.connection?.session?.profileId}
+                phase={status?.connection?.phase}
+                onManage={setManagedId}
+                onImport={() => setImporting(true)}
+                onRename={() => {
+                  setName(managed?.name ?? "");
+                  setError("");
+                  setEditing("rename");
+                }}
+                onDelete={() => {
+                  setError("");
+                  setEditing("delete");
+                }}
+              />
+            )}
+
+            {page === "routing" && (
+              <Routing
+                profiles={profiles}
+                selected={selected}
+                saved={routingMap ?? undefined}
+                draft={routingDraft ?? undefined}
+                connectedId={status?.connection?.session?.profileId}
+                live={
+                  appliedRouting?.session === status?.connection?.session?.id
+                    ? appliedRouting
+                    : null
                 }
-                onClick={() =>
-                  setAuthentication({
-                    sessionId: waitingSession,
-                    sequence: status!.connection!.sequence,
-                  })
+                onSelect={setSelectedId}
+                onImport={() => setImporting(true)}
+                onDraft={setRoutingDraft}
+                onSave={saveRouting}
+                dns={dnsSettings}
+                onDns={changeDns}
+                session={
+                  status?.connection?.session
+                    ? {
+                        dns: status.connection.routing?.dns,
+                        reconnecting:
+                          status.connection.phase === "reconnecting",
+                        statistics: status.connection.statistics,
+                      }
+                    : undefined
                 }
-              >
-                Answer challenge
-              </button>
-            </div>
-          )}
-          {credentialCleanup && (
-            <div className="notice warning credential-cleanup" role="status">
-              <p>
-                An earlier profile change left unused keychain entries. Unlock
-                your keychain, then retry cleanup. Current saved credentials
-                will be kept.
-              </p>
-              <button
-                className="button secondary small"
-                disabled={busy}
-                onClick={() => void cleanupCredentials()}
-              >
-                Retry credential cleanup
-              </button>
-            </div>
-          )}
+                onEditProfile={(id) => {
+                  const profile = profiles.find((p) => p.id === id);
+                  if (profile) void openSettings(profile);
+                }}
+              />
+            )}
 
-          {page === "overview" && (
-            <Overview
-              profileLoadState={profileLoadState}
-              onRetryProfiles={() => void refresh()}
-              onDiagnostics={() => setPage("diagnostics")}
-              selected={selected}
-              activeProfile={profiles.find(
-                (profile) =>
-                  profile.id === status?.connection?.session?.profileId,
-              )}
-              status={status}
-              history={history}
-              pending={connecting || busy}
-              onConnect={() => void connect()}
-              onDisconnect={() => {
-                const session = status?.connection?.session;
-                if (session) void controller.disconnect(session.id);
-              }}
-              onImport={() => setImporting(true)}
-              onManage={(id) => {
-                setSelectedId(id);
-                setPage("profiles");
-              }}
-            />
-          )}
+            {page === "diagnostics" && (
+              <Diagnostics
+                status={status}
+                busy={busy || connecting}
+                onRefresh={() => void refresh()}
+              />
+            )}
 
-          {page === "profiles" && (
-            <Connections
-              busy={busy}
-              onEdit={() => void openSettings()}
-              profiles={profiles}
-              selected={selected}
-              onSelect={setSelectedId}
-              onImport={() => setImporting(true)}
-              onRename={() => {
-                setName(selected?.name ?? "");
-                setError("");
-                setEditing("rename");
-              }}
-              onDelete={() => {
-                setError("");
-                setEditing("delete");
-              }}
-            />
-          )}
-
-          {page === "diagnostics" && (
-            <Diagnostics
-              status={status}
-              busy={busy || connecting}
-              onRefresh={() => void refresh()}
-            />
-          )}
-
-          {page === "settings" && (
-            <Settings
-              theme={theme}
-              setTheme={setTheme}
-              onQuit={() => {
-                void desktopQuit
-                  .request()
-                  .then(setQuitToken)
-                  .catch((error) => setError(errorMessage(error)));
-              }}
-            />
-          )}
-        </div>
-        <footer className="page-footer">
-          <span className="footer-status">
-            <span
-              className="status-dot"
-              data-phase={status?.connection?.phase ?? "unknown"}
-            />
-            {connectionLabel(status?.connection)}
-          </span>
-          <span className="footer-privacy">
-            <LockKeyhole size={12} />
-            No account required
-          </span>
-        </footer>
-      </main>
+            {page === "settings" && (
+              <Settings
+                theme={theme}
+                setTheme={setTheme}
+                blockAppDns={dnsSettings.blockAppDns}
+                onBlockAppDns={(blockAppDns) =>
+                  changeDns({ ...dnsSettings, blockAppDns })
+                }
+                onQuit={() => {
+                  void desktopQuit
+                    .request()
+                    .then(setQuitToken)
+                    .catch((error) => setError(errorMessage(error)));
+                }}
+              />
+            )}
+          </div>
+        </main>
+      </SidebarInset>
       {importing && (
         <ImportDialog
           onClose={() => {
@@ -545,6 +697,10 @@ export function App() {
             void refreshProfiles();
           }}
           onSave={saved}
+          openVpnAvailable={Boolean(
+            status?.controllerAvailable &&
+            status.supportedProtocols.includes("OpenVPN"),
+          )}
         />
       )}
       {settings && (
@@ -572,6 +728,8 @@ export function App() {
       {wireguard && (
         <WireGuardConnect
           options={wireguard}
+          routing={connectRouting(routingMap, wireguard.profile)}
+          dns={dnsChoice(dnsSettings, wireguard.profile)}
           unavailable={
             connectionControl(status, true, false, "WireGuard").reason
           }
@@ -579,7 +737,11 @@ export function App() {
           onConnect={async (input) => {
             await controller.connect(wireguard.profile.id, input);
             const current = controller.getSnapshot();
-            if (current.status?.connection?.session) return null;
+            const session = current.status?.connection?.session;
+            if (session) {
+              noteRouting(session.id, input);
+              return null;
+            }
             return (
               current.error ||
               "The controller has not confirmed a session. Check its status before trying again."
@@ -590,12 +752,16 @@ export function App() {
       {openVpn && (
         <OpenVpnConnect
           options={openVpn}
+          routing={connectRouting(routingMap, openVpn.profile)}
+          dns={dnsChoice(dnsSettings, openVpn.profile)}
           unavailable={connectionControl(status, true, false, "OpenVPN").reason}
           onClose={() => setOpenVpn(null)}
           onConnect={async (input) => {
             await controller.connect(openVpn.profile.id, input);
             const current = controller.getSnapshot();
-            if (current.status?.connection?.session) {
+            const session = current.status?.connection?.session;
+            if (session) {
+              noteRouting(session.id, input);
               setOpenVpn(null);
               return null;
             }
@@ -617,7 +783,7 @@ export function App() {
             onClose={() => setAuthentication(null)}
           />
         )}
-      {editing && selected && (
+      {editing && managed && (
         <Modal
           title={
             editing === "delete"
@@ -631,56 +797,58 @@ export function App() {
           }}
         >
           <form
+            className="grid gap-4"
             onSubmit={(e) => {
               e.preventDefault();
               void editProfile();
             }}
           >
             {editing === "delete" ? (
-              <p className="modal-intro">
-                Remove <strong>{selected.name}</strong> and its stored
-                credentials from MasterVPN? Your original configuration file is
-                kept.
-                {status?.connection?.session?.profileId === selected.id &&
+              <ModalDescription>
+                Remove{" "}
+                <strong className="font-semibold text-foreground">
+                  {managed.name}
+                </strong>{" "}
+                and its stored credentials from MasterVPN? Your original
+                configuration file is kept.
+                {status?.connection?.session?.profileId === managed.id &&
                   " The active VPN session will continue. Use Disconnect on Overview to end it."}
-              </p>
+              </ModalDescription>
             ) : (
-              <label className="field">
-                Connection name
-                <input
-                  data-autofocus
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  maxLength={80}
-                  required
-                  disabled={busy}
-                />
-              </label>
+              <FormField label="Connection name">
+                {(id) => (
+                  <Input
+                    id={id}
+                    data-autofocus
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    maxLength={80}
+                    required
+                    disabled={busy}
+                  />
+                )}
+              </FormField>
             )}
-            {error && (
-              <p className="notice error" role="alert">
-                {error}
-              </p>
-            )}
-            <footer className="modal-footer">
-              <button
+            {error && <FormError>{error}</FormError>}
+            <ModalFooter>
+              <Button
                 type="button"
-                className="button secondary"
+                variant="outline"
                 onClick={() => setEditing(null)}
                 disabled={busy}
               >
                 Cancel
-              </button>
-              <button
-                className={`button ${editing === "delete" ? "danger" : "primary"}`}
+              </Button>
+              <Button
+                variant={editing === "delete" ? "destructive" : "default"}
                 disabled={busy || (editing === "rename" && !name.trim())}
               >
                 {editing === "delete" ? "Delete connection" : "Save name"}
-              </button>
-            </footer>
+              </Button>
+            </ModalFooter>
           </form>
         </Modal>
       )}
-    </div>
+    </SidebarProvider>
   );
 }

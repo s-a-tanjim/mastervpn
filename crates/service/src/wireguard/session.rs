@@ -1,20 +1,30 @@
 use super::{
     Backend, Device, EngineError,
     backend::LinuxBackend,
+    domains::{DomainState, LookupPolicy},
     journal::{Journal, SessionOwner},
     lab,
 };
-use crate::executor::{Executor, Platform};
+use crate::executor::{Depth, Executor, Platform};
 use mastervpn_core::{
     config::{MAX_PROFILE_BYTES, parse_profile},
     connection::{
         Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, Verification,
         model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
     },
-    policy::{DnsPlan, RoutePlan, RouteSelection},
+    domain::{Carriable, DomainRules},
+    policy::{RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
-use std::{error::Error, io::Read, net::SocketAddr, path::Path, sync::OnceLock, time::Duration};
+use mastervpn_ipc::DomainSelection;
+use std::{
+    error::Error,
+    io::Read,
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     signal::unix::{SignalKind, signal},
     sync::watch,
@@ -25,6 +35,9 @@ pub(crate) struct Configuration {
     wireguard: WireGuardConfig,
     routes: RoutePlan,
     endpoints: OnceLock<Vec<SocketAddr>>,
+    domains: Option<Arc<DomainState>>,
+    /// Networks left off the tunnel (local network access).
+    local: Vec<ipnet::IpNet>,
 }
 
 impl Configuration {
@@ -33,10 +46,43 @@ impl Configuration {
         allow_bootstrap_dns: bool,
         destinations: Option<Vec<String>>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::parse_excluding(source, allow_bootstrap_dns, destinations, &[], None)
+    }
+
+    /// `local` lists networks to leave off the tunnel (local network access).
+    pub(crate) fn parse_excluding(
+        source: Zeroizing<String>,
+        allow_bootstrap_dns: bool,
+        destinations: Option<Vec<String>>,
+        local: &[ipnet::IpNet],
+        domains: Option<DomainSelection>,
+    ) -> Result<Self, Box<dyn Error>> {
         let profile = parse_profile(source)?;
-        let selection = RouteSelection::from_strings(destinations.as_deref())?;
-        let routes = RoutePlan::compile(&profile.wireguard, selection)?;
-        DnsPlan::compile(&profile.wireguard, &routes)?;
+        let selection = RouteSelection::from_request(
+            destinations.as_deref(),
+            DomainSelection::has_tunnel_names(domains.as_ref()),
+        )?;
+        // Resolvers are routed after local networks are left out, so a host
+        // route keeps a resolver inside the local network on the tunnel.
+        let (routes, _) = RoutePlan::compile(&profile.wireguard, selection)?
+            .excluding(local)?
+            .with_profile_resolvers(&profile.wireguard)?;
+        let domains = domains
+            .map(|selection| -> Result<_, Box<dyn Error>> {
+                let rules =
+                    DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)?
+                        .with_fixed(local);
+                // Peers authorize what the tunnel can carry, separately from routes.
+                let authorized = profile
+                    .wireguard
+                    .peers()
+                    .iter()
+                    .flat_map(|peer| peer.allowed_ips().iter().copied())
+                    .collect();
+                let carriable = Carriable::new(profile.wireguard.addresses(), Some(authorized));
+                Ok(DomainState::new(rules, routes.clone(), Some(carriable)))
+            })
+            .transpose()?;
         let endpoints = profile
             .wireguard
             .peers()
@@ -59,7 +105,55 @@ impl Configuration {
             wireguard: profile.wireguard,
             routes,
             endpoints: pinned,
+            domains,
+            local: local.to_vec(),
         })
+    }
+
+    /// How this connection looks up names; absent, every lookup uses the
+    /// tunnel. Split DNS runs the forwarder even without domain rules, so it
+    /// can send each lookup to its exit's DNS servers.
+    pub(crate) fn with_dns_choice(
+        mut self,
+        choice: Option<mastervpn_core::model::DnsChoice>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let Some(choice) = choice else {
+            if let Some(state) = &self.domains {
+                state.set_vpn_names(self.wireguard.dns_search_domains().to_vec());
+            }
+            return Ok(self);
+        };
+        if !choice.servers.is_empty() {
+            // Replacement servers are an OpenVPN option; WireGuard profiles name their own.
+            return Err(EngineError::InvalidConfiguration.into());
+        }
+        let lookup = LookupPolicy {
+            split: choice.split,
+            block_app_dns: choice.block_app_dns,
+        };
+        if self.domains.is_none() && !lookup.split && !lookup.block_app_dns {
+            return Ok(self);
+        }
+        let (rules, carriable) = match &self.domains {
+            Some(state) => (state.rules().clone(), state.carriable()),
+            None => (
+                DomainRules::none(&self.local),
+                Carriable::new(self.wireguard.addresses(), Some(self.authorized())),
+            ),
+        };
+        let state = DomainState::with_lookup(rules, self.routes.clone(), Some(carriable), lookup);
+        state.set_vpn_names(self.wireguard.dns_search_domains().to_vec());
+        self.domains = Some(state);
+        Ok(self)
+    }
+
+    /// Everything the peers accept, which bounds what the tunnel can carry.
+    fn authorized(&self) -> Vec<ipnet::IpNet> {
+        self.wireguard
+            .peers()
+            .iter()
+            .flat_map(|peer| peer.allowed_ips().iter().copied())
+            .collect()
     }
 
     async fn endpoints(
@@ -97,6 +191,50 @@ struct LinuxPlatform {
     device: Device<LinuxBackend>,
     owner: u32,
     emit_ready: bool,
+    liveness: super::stats::Liveness,
+    /// Handshake details from the last full check, shown between full checks.
+    handshake: Option<mastervpn_core::connection::HandshakeSample>,
+}
+
+impl LinuxPlatform {
+    /// What the UI shows: the link's own counters, plus the handshake and
+    /// latency from the last full check.
+    async fn sample(&mut self) -> Result<CounterSample, EngineError> {
+        let (received_bytes, sent_bytes) = self.device.counters().await?;
+        // Read right after the link's counters, so both describe one moment.
+        let direct = match self.device.guard {
+            Some(_) => self.device.backend.direct_counters(self.device.id).await,
+            None => None,
+        };
+        Ok(CounterSample {
+            received_bytes,
+            sent_bytes,
+            handshake: self.handshake,
+            latency: self.device.backend.latency(),
+            direct,
+        })
+    }
+
+    /// One full check. A failure is read once more after a short pause, so a
+    /// transient fault (an interrupted netlink dump, a slow helper) does not
+    /// tear the tunnel down; a real fault fails both reads. The guard stays in
+    /// place throughout, so the retry cannot leak.
+    async fn verify(
+        &mut self,
+        config: &Configuration,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<super::stats::DeviceStats, EngineError> {
+        match self.device.verify(&config.wireguard, &config.routes).await {
+            Err(error) if error != EngineError::Cancelled => {
+                tokio::select! {
+                    _ = super::backend::cancelled(cancel.clone()) => return Err(EngineError::Cancelled),
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+                self.device.verify(&config.wireguard, &config.routes).await
+            }
+            result => result,
+        }
+    }
 }
 
 impl Platform for LinuxPlatform {
@@ -105,7 +243,11 @@ impl Platform for LinuxPlatform {
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(config.routes.summary())
+        Some(DomainState::session_routing(
+            &config.routes,
+            config.domains.as_deref(),
+            config.wireguard.dns_servers(),
+        ))
     }
 
     async fn execute(
@@ -128,6 +270,7 @@ impl Platform for LinuxPlatform {
                     self.device.backend.enable_configuration()?;
                     let endpoints = config.endpoints(self.device.journal.record().is_none() && !self.device.retry_ready && self.device.guard.is_none(), &cancel).await?;
                     self.device.journal.session(SessionOwner::new(self.owner, effect.attempt.session_id(), profile)?)?;
+                    self.device.set_domains(config.domains.clone());
                     self.device.prepare(&config.wireguard, endpoints, Some(&config.routes), self.device.retry_ready).await?;
                     Ok(Event::Prepared)
                 }
@@ -140,12 +283,15 @@ impl Platform for LinuxPlatform {
                 Action::VerifyPolicy => {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
                     loop {
-                        let statistics = match self.device.verify(&config.wireguard, &config.routes).await {
-                            Ok(stats) => stats.established().then(|| stats.sample()),
+                        let established = match self.device.verify(&config.wireguard, &config.routes).await {
+                            Ok(stats) => stats.established().then(|| stats.sample().handshake),
                             Err(EngineError::AddressNotReady) => None,
                             Err(error) => return Err(error),
                         };
-                        if let Some(statistics) = statistics {
+                        if let Some(handshake) = established {
+                            self.liveness = Default::default();
+                            self.handshake = handshake;
+                            let statistics = self.sample().await?;
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true, routes_verified: true, dns_verified: true,
                                 ipv6_verified: true, protection: ProtectionState::Enforcing,
@@ -177,23 +323,32 @@ impl Platform for LinuxPlatform {
     async fn inspect(
         &mut self,
         connected: bool,
+        depth: Depth,
         config: Option<&Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
-        self.device.backend.set_cancellation(cancel);
+        self.device.backend.set_cancellation(cancel.clone());
         if connected {
             let config = config.ok_or(FailureCode::CleanupIncomplete)?;
-            self.device
-                .verify(&config.wireguard, &config.routes)
-                .await
-                .map_err(failure)
-                .and_then(|stats| {
-                    if stats.established() {
-                        Ok(Some(stats.sample()))
-                    } else {
-                        Err(FailureCode::PeerUnreachable)
-                    }
-                })
+            if depth == Depth::Full {
+                let stats = self.verify(config, &cancel).await.map_err(failure)?;
+                if !stats.established() {
+                    return Err(FailureCode::PeerUnreachable);
+                }
+                let probe_failing = self
+                    .device
+                    .backend
+                    .latency()
+                    .is_some_and(|latency| latency.round_trip.is_none());
+                if self
+                    .liveness
+                    .unreachable(std::time::Instant::now(), &stats, probe_failing)
+                {
+                    return Err(FailureCode::PeerUnreachable);
+                }
+                self.handshake = stats.sample().handshake;
+            }
+            self.sample().await.map(Some).map_err(failure)
         } else {
             let guard = self
                 .device
@@ -212,6 +367,7 @@ impl Platform for LinuxPlatform {
 
 pub(crate) fn controller(
     owner: u32,
+    deployment: super::Deployment,
 ) -> Result<
     (
         crate::executor::Handle<Configuration>,
@@ -219,8 +375,10 @@ pub(crate) fn controller(
     ),
     EngineError,
 > {
-    lab::require_isolation().map_err(|_| EngineError::IsolationRequired)?;
-    let journal = Journal::open(Path::new(lab::JOURNAL))?;
+    deployment
+        .require()
+        .map_err(|_| EngineError::IsolationRequired)?;
+    let journal = Journal::open(deployment.wireguard_journal())?;
     let manager = if let Some(record) = journal.record() {
         let session = record
             .session
@@ -238,6 +396,8 @@ pub(crate) fn controller(
         device: Device::new(LinuxBackend::for_recovery(cancelled)?, journal),
         owner,
         emit_ready: false,
+        liveness: Default::default(),
+        handshake: None,
     };
     let (handle, executor) = Executor::with_manager(owner, platform, manager)
         .map_err(|_| EngineError::SessionOwnership)?;
@@ -245,9 +405,13 @@ pub(crate) fn controller(
 }
 
 pub(super) fn failure(error: EngineError) -> FailureCode {
+    // The code alone loses the cause; the message holds no secrets.
+    crate::log_warn!("engine", "{error}");
     match error {
         EngineError::EndpointResolution => FailureCode::EndpointResolutionFailed,
         EngineError::OpenVpnFailure(cause) => cause,
+        // The connection ended; the executor's retry policy decides what next.
+        EngineError::OpenVpnTunnelClosed => FailureCode::Transport,
         EngineError::Netlink
         | EngineError::NotRunning
         | EngineError::HelperFailed
@@ -294,6 +458,8 @@ pub async fn run_session_lab(owner: u32) -> Result<(), Box<dyn Error>> {
         device: Device::new(LinuxBackend::new(cancelled)?, journal),
         owner,
         emit_ready: true,
+        liveness: Default::default(),
+        handshake: None,
     };
     let (handle, executor) = Executor::new(owner, platform)?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -370,25 +536,79 @@ mod tests {
         );
         for values in [
             vec![],
-            vec!["10.9.0.0/24".into()],
             vec!["bad-cidr".into()],
             vec!["10.8.0.0/24".into(); 257],
         ] {
             assert!(Configuration::parse(source.clone().into(), false, Some(values)).is_err());
         }
+        // The profile's resolver gets a host route when the selection leaves it out.
+        let outside = Configuration::parse(
+            source.clone().into(),
+            false,
+            Some(vec!["10.9.0.0/24".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            outside
+                .routes
+                .destinations()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["10.8.0.1/32", "10.9.0.0/24"]
+        );
+        // A map that sends only names through the tunnel routes the resolver alone.
+        let names = DomainSelection {
+            tunnel: vec!["example.com".into()],
+            ..DomainSelection::default()
+        };
+        let names_only = Configuration::parse_excluding(
+            source.clone().into(),
+            false,
+            Some(Vec::new()),
+            &[],
+            Some(names),
+        )
+        .unwrap();
+        assert_eq!(
+            names_only.routes.destinations(),
+            &["10.8.0.1/32".parse::<ipnet::IpNet>().unwrap()]
+        );
+        let direct_names = DomainSelection {
+            direct: vec!["example.com".into()],
+            ..DomainSelection::default()
+        };
+        assert!(
+            Configuration::parse_excluding(
+                source.clone().into(),
+                false,
+                Some(Vec::new()),
+                &[],
+                Some(direct_names),
+            )
+            .is_err()
+        );
         let limited = source.replace("0.0.0.0/0, ::/0", "10.8.0.0/24, fd00::/64");
         assert!(
             Configuration::parse(limited.into(), false, Some(vec!["0.0.0.0/0".into()])).is_err()
         );
+        // Without an IPv6 address the IPv6 part is blocked, not tunneled.
         let ipv4 = source.replace(", fd00::2/128", "");
-        assert!(
-            Configuration::parse(
-                ipv4.into(),
-                false,
-                Some(vec!["10.8.0.0/24".into(), "fd00::/64".into()])
-            )
-            .is_err()
+        let narrowed = Configuration::parse(
+            ipv4.clone().into(),
+            false,
+            Some(vec!["10.8.0.0/24".into(), "fd00::/64".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            narrowed.routes.destinations(),
+            &["10.8.0.0/24".parse::<ipnet::IpNet>().unwrap()]
         );
+        assert_eq!(
+            narrowed.routes.blocked(),
+            &["fd00::/64".parse::<ipnet::IpNet>().unwrap()]
+        );
+        assert!(Configuration::parse(ipv4.into(), false, Some(vec!["fd00::/64".into()])).is_err());
     }
 
     #[tokio::test]
@@ -423,5 +643,45 @@ mod tests {
             resolved.wireguard.peers()[0].endpoint().host(),
             "vpn.example.com"
         );
+    }
+
+    #[test]
+    fn the_dns_choice_runs_the_forwarder_only_when_lookups_need_it() {
+        let source = include_str!("../../../../tests/fixtures/wireguard-test.conf")
+            .replace("vpn.example.com", "192.0.2.2")
+            .replace("DNS = 10.8.0.1\n", "DNS = 10.8.0.1, corp.example\n");
+        let parse = || {
+            Configuration::parse(
+                source.clone().into(),
+                false,
+                Some(vec!["10.8.0.0/24".into()]),
+            )
+            .unwrap()
+        };
+        let choice = |split, block_app_dns| mastervpn_core::model::DnsChoice {
+            split,
+            block_app_dns,
+            servers: Vec::new(),
+        };
+        // Every lookup through the tunnel needs no forwarder.
+        assert!(parse().with_dns_choice(None).unwrap().domains.is_none());
+        assert!(
+            parse()
+                .with_dns_choice(Some(choice(false, false)))
+                .unwrap()
+                .domains
+                .is_none()
+        );
+        for (split, block) in [(true, false), (false, true)] {
+            let config = parse().with_dns_choice(Some(choice(split, block))).unwrap();
+            let state = config.domains.as_ref().unwrap();
+            assert!(state.rules().is_empty());
+            assert_eq!(state.lookup().split, split);
+            assert_eq!(state.dns_summary().vpn_names, ["corp.example"]);
+        }
+        // WireGuard profiles name their own servers.
+        let mut replaced = choice(true, false);
+        replaced.servers = vec!["192.0.2.53".into()];
+        assert!(parse().with_dns_choice(Some(replaced)).is_err());
     }
 }

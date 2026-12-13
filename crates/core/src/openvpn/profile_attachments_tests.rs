@@ -261,13 +261,14 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
     let source = profile.source().as_str();
     assert!(source.contains("remote-cert-eku \"TLS Web Server Authentication\"\n"));
     assert!(!source.contains("remote-cert-tls"));
+    // tun-mtu is kept; a bare mssfix only restates Core's default clamp.
+    assert!(source.contains("tun-mtu \"1500\"\n"));
     for dropped in [
         "verb",
         "mute",
         "float",
         "route-method",
         "explicit-exit-notify",
-        "tun-mtu",
         "mssfix",
         "reneg-sec",
         "redirect-gateway",
@@ -281,7 +282,7 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
     let notes = profile.import_notes();
     assert_eq!(notes.len(), 1);
     assert!(notes[0].starts_with(
-        "Ignored options: tun-mtu, mssfix, float, verb, mute, route-method, reneg-sec, redirect-gateway, explicit-exit-notify."
+        "Ignored options: mssfix, float, verb, mute, route-method, reneg-sec, redirect-gateway, explicit-exit-notify."
     ));
     assert!(
         !profile

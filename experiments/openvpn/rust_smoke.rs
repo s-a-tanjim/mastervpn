@@ -6,8 +6,7 @@ mod auth;
 mod continuation;
 #[path = "rust_import.rs"]
 mod import;
-#[path = "rust_native.rs"]
-mod native;
+use mastervpn_service::openvpn::native;
 #[path = "rust_transport.rs"]
 mod transport;
 #[path = "rust_tun.rs"]

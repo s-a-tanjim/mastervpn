@@ -85,7 +85,7 @@ describe("diagnostic presentation", () => {
     expect(html).toContain("repair the controller package");
     expect(html).toContain("The controller timeline is unavailable.");
     expect(html).not.toContain(">Disconnected<");
-    expect(html).not.toContain("Traffic protection is off");
+    expect(html).not.toContain("Protection off");
   });
 
   it("shows newest transitions first, independent protection, and bounded-history disclosure", () => {
@@ -94,12 +94,11 @@ describe("diagnostic presentation", () => {
     );
     expect(html).toContain("Controller timeline");
     expect(html).toContain("Earlier transitions were omitted");
-    expect(html).toContain("Traffic protection is blocking");
+    expect(html).toContain("Blocking traffic");
     expect(html).toContain("The tunnel connection was interrupted");
     expect(html.indexOf("+9s")).toBeLessThan(html.indexOf("+5s"));
-    expect(html).toContain("Preview support report");
-    expect(html).toContain("Open the desktop app to prepare a report.");
-    expect(html).not.toContain("Support report JSON");
+    expect(html).toContain("Copy diagnostics");
+    expect(html).not.toContain("support report");
   });
 
   it("distinguishes an unavailable timeline from a controller with no recorded changes", () => {
@@ -120,5 +119,53 @@ describe("diagnostic presentation", () => {
     );
     expect(html).toContain("No state changes have been recorded");
     expect(html).not.toContain("The controller timeline is unavailable.");
+  });
+
+  it("counts DNS lookups per server for the current session, and hides the card without any", () => {
+    const connected: RuntimeStatus = {
+      ...runtime,
+      connection: {
+        ...runtime.connection!,
+        session: { id: "s", profileId: "p", profileRevision: 1 },
+        phase: "connected",
+        routing: {
+          mode: "split",
+          destinationCount: 0,
+          localNetworksExcluded: false,
+          dns: {
+            tunnel: [{ address: "10.8.0.1", answered: 40, failed: 2 }],
+            direct: [],
+            split: true,
+            vpnNames: [],
+            networkNames: [],
+          },
+        },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <Diagnostics status={connected} busy={false} onRefresh={() => {}} />,
+    );
+    expect(html).toContain('aria-label="DNS lookups"');
+    expect(html).toContain(
+      '<span class="network-value text-foreground">10.8.0.1</span> 40 answered, 2 failed',
+    );
+    expect(html).not.toContain(">Direct</p>");
+    const quiet = renderToStaticMarkup(
+      <Diagnostics
+        status={{
+          ...connected,
+          connection: {
+            ...connected.connection!,
+            routing: {
+              ...connected.connection!.routing!,
+              dns: { ...connected.connection!.routing!.dns!, tunnel: [] },
+            },
+          },
+        }}
+        busy={false}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(quiet).not.toContain("DNS lookups");
   });
 });

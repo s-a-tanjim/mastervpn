@@ -10,7 +10,13 @@ impl WireGuardConfig {
     pub fn settings(&self) -> WireGuardSettings {
         WireGuardSettings {
             addresses: self.addresses.iter().map(ToString::to_string).collect(),
-            dns_servers: self.dns_servers.iter().map(ToString::to_string).collect(),
+            // Editing keeps search domains: they share the DNS line.
+            dns_servers: self
+                .dns_servers
+                .iter()
+                .map(ToString::to_string)
+                .chain(self.dns_search_domains.iter().cloned())
+                .collect(),
             mtu: self.mtu,
             listen_port: self.listen_port,
             peers: self

@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { buttonTag } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MaterialPicker } from "./MaterialPicker";
 import { readSelectedMaterials } from "./profile";
@@ -20,7 +21,9 @@ it("asks for every requested file in one selection and offers review before save
   expect(html.match(/type="file"/g)).toHaveLength(1);
   expect(html).toContain("multiple");
   expect(html).toContain("Choose each file separately");
-  expect(html).toContain('class="button primary" disabled=""');
+  const review = buttonTag(html, "Review combined profile");
+  expect(review).toContain('data-variant="default"');
+  expect(review).toContain('disabled=""');
   expect(html).toContain("Review combined profile");
   expect(html).toContain('role="alert"');
   expect(html).not.toContain("Save connection");

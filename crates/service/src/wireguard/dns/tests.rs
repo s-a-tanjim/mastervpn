@@ -115,7 +115,13 @@ impl Resolver for FakeResolver {
         let state = guard.as_mut().ok_or(EngineError::DnsUnavailable)?;
         match change {
             Change::Servers(servers) => state.servers = servers,
-            Change::Domains => state.domains = vec![(".".into(), true)],
+            Change::Domains(extra) => {
+                state.domains = super::routing_domains(&extra)
+                    .into_iter()
+                    .rev()
+                    .map(|name| (name.to_owned(), true))
+                    .collect()
+            }
             Change::DefaultRoute => state.default_route = true,
             Change::Llmnr => state.llmnr = "no".into(),
             Change::Mdns => state.mdns = "no".into(),
@@ -132,9 +138,11 @@ impl Resolver for FakeResolver {
 async fn configures_verified_global_tunnel_dns_and_reverts_only_the_owned_link() {
     let resolver = FakeResolver::default();
     let (_sender, cancellation) = watch::channel(false);
-    apply(&resolver, 42, &plan(), &cancellation).await.unwrap();
+    apply(&resolver, 42, &plan(), &[], &cancellation)
+        .await
+        .unwrap();
     assert_eq!(resolver.changes.borrow().len(), 5);
-    verify(&resolver, 42, &plan()).await.unwrap();
+    verify(&resolver, 42, &plan(), &[]).await.unwrap();
     clear(&resolver, 42, &plan()).await.unwrap();
     assert!(resolver.state.borrow().as_ref().unwrap().pristine());
     *resolver.state.borrow_mut() = None;
@@ -149,7 +157,7 @@ async fn partial_dns_setup_can_be_reconciled_without_silencing_failures() {
         resolver.fail_after.set(Some(count));
         let (_sender, cancellation) = watch::channel(false);
         assert_eq!(
-            apply(&resolver, 42, &plan(), &cancellation).await,
+            apply(&resolver, 42, &plan(), &[], &cancellation).await,
             Err(EngineError::DnsConflict)
         );
         resolver.fail_after.set(None);
@@ -164,7 +172,7 @@ async fn refuses_foreign_dns_and_preserves_changes_during_cleanup() {
     resolver.state.borrow_mut().as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
     let (_sender, cancellation) = watch::channel(false);
     assert_eq!(
-        apply(&resolver, 42, &plan(), &cancellation).await,
+        apply(&resolver, 42, &plan(), &[], &cancellation).await,
         Err(EngineError::DnsConflict)
     );
     assert_eq!(
@@ -173,10 +181,12 @@ async fn refuses_foreign_dns_and_preserves_changes_during_cleanup() {
     );
     assert!(resolver.changes.borrow().is_empty());
     *resolver.state.borrow_mut() = Some(empty());
-    apply(&resolver, 42, &plan(), &cancellation).await.unwrap();
+    apply(&resolver, 42, &plan(), &[], &cancellation)
+        .await
+        .unwrap();
     resolver.state.borrow_mut().as_mut().unwrap().domains = vec![("corp.example".into(), true)];
     assert_eq!(
-        verify(&resolver, 42, &plan()).await,
+        verify(&resolver, 42, &plan(), &[]).await,
         Err(EngineError::DnsVerification)
     );
     assert_eq!(
@@ -193,7 +203,7 @@ async fn cancellation_stops_between_acknowledged_mutations() {
         ..Default::default()
     };
     assert_eq!(
-        apply(&resolver, 42, &plan(), &cancellation).await,
+        apply(&resolver, 42, &plan(), &[], &cancellation).await,
         Err(EngineError::Cancelled)
     );
     assert_eq!(resolver.changes.borrow().len(), 1);
@@ -220,7 +230,7 @@ fn rejects_malformed_dbus_dns_records_and_nonstandard_transports() {
 }
 
 #[test]
-fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_domains() {
+fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains() {
     for mode in ["stub", "static"] {
         check_context(mode, "yes", "no", &[], 0).unwrap();
     }
@@ -230,14 +240,30 @@ fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_domains() {
     assert!(check_context("stub", "yes", "yes", &[], 0).is_err());
     assert!(check_context("stub", "yes", "opportunistic", &[], 0).is_err());
     for domains in [
-        vec![(7, "corp.example".into(), false)],
         vec![(7, ".".into(), true)],
+        vec![(7, ".".into(), false)],
         vec![(0, ".".into(), true)],
         vec![(42, ".".into(), false)],
+        vec![(-1, "corp.example".into(), false)],
     ] {
         assert!(check_context("stub", "yes", "no", &domains, 42).is_err());
     }
     check_context("stub", "yes", "no", &[(42, ".".into(), true)], 42).unwrap();
+    // Ordinary DHCP search and split-DNS routing domains on other links, or
+    // global ones, remain: the guard blocks their off-tunnel queries.
+    check_context(
+        "stub",
+        "yes",
+        "no",
+        &[
+            (7, "lan".into(), false),
+            (7, "corp.example".into(), true),
+            (0, "home.arpa".into(), false),
+            (42, ".".into(), true),
+        ],
+        42,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -258,4 +284,154 @@ fn broker_errors_cannot_be_mistaken_for_a_rejected_mutation() {
     ] {
         assert_eq!(mutation_error(name), EngineError::DnsConflict);
     }
+}
+
+#[test]
+fn one_get_all_reply_decodes_every_property_a_check_needs() {
+    use std::collections::HashMap;
+    use zbus::zvariant::{Value, serialized::Context, to_bytes};
+    let context = Context::new_dbus(zbus::zvariant::LE, 0);
+    let mut link: HashMap<&str, Value> = HashMap::new();
+    link.insert(
+        "DNSEx",
+        Value::from(vec![(
+            libc::AF_INET,
+            vec![10u8, 8, 0, 1],
+            0u16,
+            String::new(),
+        )]),
+    );
+    link.insert("Domains", Value::from(vec![(".".to_owned(), true)]));
+    link.insert("DefaultRoute", Value::from(true));
+    link.insert("LLMNR", Value::from("no"));
+    link.insert("MulticastDNS", Value::from("no"));
+    link.insert("DNSOverTLS", Value::from("no"));
+    link.insert("ScopesMask", Value::from(1u64));
+    let (decoded, _): (LinkProperties, _) =
+        to_bytes(context, &link).unwrap().deserialize().unwrap();
+    assert_eq!(
+        decode_servers(decoded.servers).unwrap(),
+        ["10.8.0.1".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(decoded.domains, [(".".to_owned(), true)]);
+    assert!(decoded.default_route);
+    assert_eq!(
+        (
+            decoded.llmnr.as_str(),
+            decoded.mdns.as_str(),
+            decoded.tls.as_str()
+        ),
+        ("no", "no", "no")
+    );
+    let mut manager: HashMap<&str, Value> = HashMap::new();
+    manager.insert("ResolvConfMode", Value::from("stub"));
+    manager.insert("DNSStubListener", Value::from("yes"));
+    manager.insert("DNSOverTLS", Value::from("no"));
+    manager.insert("Domains", Value::from(Vec::<(i32, String, bool)>::new()));
+    let (decoded, _): (ManagerProperties, _) =
+        to_bytes(context, &manager).unwrap().deserialize().unwrap();
+    assert_eq!(decoded.mode, "stub");
+    // A resolver missing a property fails the check rather than passing it.
+    link.remove("DNSEx");
+    assert!(
+        to_bytes(context, &link)
+            .unwrap()
+            .deserialize::<LinkProperties>()
+            .is_err()
+    );
+}
+
+#[test]
+fn ordinary_servers_come_from_every_link_but_the_tunnel() {
+    let v4 = |text: &str| {
+        text.parse::<std::net::Ipv4Addr>()
+            .unwrap()
+            .octets()
+            .to_vec()
+    };
+    let v6 = |text: &str| {
+        text.parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets()
+            .to_vec()
+    };
+    let (servers, domains) = ordinary_from(
+        vec![
+            (2, libc::AF_INET, v4("10.0.2.3"), 53, String::new()),
+            (2, libc::AF_INET6, v6("fe80::1"), 0, String::new()),
+            // The tunnel's own link, a global server and resolved's stub are left out.
+            (9, libc::AF_INET, v4("10.8.0.1"), 53, String::new()),
+            (0, libc::AF_INET, v4("1.1.1.1"), 53, String::new()),
+            (3, libc::AF_INET, v4("127.0.0.53"), 53, String::new()),
+            // DNS over TLS names and other ports cannot be relayed as plain DNS.
+            (3, libc::AF_INET, v4("9.9.9.9"), 853, String::new()),
+            (3, libc::AF_INET, v4("9.9.9.9"), 53, "dns.quad9.net".into()),
+            // A link that vanished has no name to bind to.
+            (7, libc::AF_INET, v4("192.168.1.1"), 53, String::new()),
+            (2, libc::AF_INET, v4("10.0.2.3"), 53, String::new()),
+        ],
+        vec![
+            (2, "lan".into(), false),
+            (2, "corp.example".into(), true),
+            (9, "vpn.example".into(), false),
+            (0, "global.example".into(), false),
+            (2, ".".into(), true),
+        ],
+        9,
+        |index| (index != 7).then(|| format!("eth{index}")),
+    );
+    assert_eq!(
+        servers
+            .iter()
+            .map(|server| (
+                server.address.to_string(),
+                server.index,
+                server.interface.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("10.0.2.3".to_string(), 2, "eth2"),
+            ("fe80::1".to_string(), 2, "eth2"),
+        ]
+    );
+    assert_eq!(domains, ["corp.example", "lan"]);
+}
+
+#[tokio::test]
+async fn this_computers_search_domains_follow_the_link_without_reapplying() {
+    let resolver = FakeResolver::default();
+    let (_sender, cancellation) = watch::channel(false);
+    let lan = vec!["lan".to_owned(), "corp.example".to_owned()];
+    apply(&resolver, 42, &plan(), &lan, &cancellation)
+        .await
+        .unwrap();
+    verify(&resolver, 42, &plan(), &lan).await.unwrap();
+    assert_eq!(resolver.changes.borrow().len(), 5);
+    // The network's names changed: only the domains are set again.
+    let moved = vec!["home.arpa".to_owned()];
+    verify(&resolver, 42, &plan(), &moved).await.unwrap();
+    assert!(matches!(
+        resolver.changes.borrow().last(),
+        Some(Change::Domains(extra)) if *extra == moved
+    ));
+    verify(&resolver, 42, &plan(), &[]).await.unwrap();
+    assert_eq!(resolver.changes.borrow().len(), 7);
+    // Any other difference is not repaired.
+    resolver.state.borrow_mut().as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
+    assert_eq!(
+        verify(&resolver, 42, &plan(), &[]).await,
+        Err(EngineError::DnsVerification)
+    );
+    resolver.state.borrow_mut().as_mut().unwrap().servers = plan().servers().to_vec();
+    resolver.state.borrow_mut().as_mut().unwrap().domains =
+        vec![("lan".into(), false), (".".into(), true)];
+    assert_eq!(
+        verify(&resolver, 42, &plan(), &[]).await,
+        Err(EngineError::DnsVerification)
+    );
+    assert_eq!(resolver.changes.borrow().len(), 7);
+    // Owned route-only domains are still this session's to revert.
+    resolver.state.borrow_mut().as_mut().unwrap().domains =
+        vec![("lan".into(), true), (".".into(), true)];
+    clear(&resolver, 42, &plan()).await.unwrap();
 }

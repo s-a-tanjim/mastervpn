@@ -68,17 +68,43 @@ async function networkFixture(
           ];
       const calls: Array<{ command: string; args: Record<string, unknown> }> =
         [];
+      // The DNS choice every connection carries; `servers` is OpenVPN's alone.
+      const dnsChoice = (value: unknown, servers: boolean) => {
+        if (typeof value !== "object" || value === null) return false;
+        const dns = value as Record<string, unknown>;
+        return (
+          Object.keys(dns).sort().join() === "blockAppDns,servers,split" &&
+          typeof dns.split === "boolean" &&
+          typeof dns.blockAppDns === "boolean" &&
+          Array.isArray(dns.servers) &&
+          (servers || dns.servers.length === 0)
+        );
+      };
       Object.defineProperty(window, "__CONNECTION_CALLS__", { value: calls });
-      const status = () => ({
-        platform: "linux",
-        version: "test",
-        controllerAvailable: true,
-        supportedProtocols: [openvpn ? "OpenVPN" : "WireGuard"],
-        controllerReachable: true,
-        checks: [],
-        connection: structuredClone(snapshot),
-        message: "Experimental Linux lab mode.",
-      });
+      // Each read of a measured session is a new sample at the same rates.
+      let samples = 0;
+      const status = () => {
+        if (snapshot.statistics)
+          snapshot.statistics = {
+            ...snapshot.statistics,
+            sequence: String(++samples),
+            elapsedMillis: String(samples * 1000),
+          };
+        const connection = structuredClone(snapshot);
+        // An older controller, or one whose counter read failed.
+        if (Reflect.get(window, "__NO_CONTROLLER_DIRECT__"))
+          delete connection.statistics?.direct;
+        return {
+          platform: "linux",
+          version: "test",
+          controllerAvailable: true,
+          supportedProtocols: [openvpn ? "OpenVPN" : "WireGuard"],
+          controllerReachable: true,
+          checks: [],
+          connection,
+          message: "Experimental Linux lab mode.",
+        };
+      };
       Object.defineProperty(window, "__TAURI_INTERNALS__", {
         value: {
           transformCallback: (
@@ -97,6 +123,16 @@ async function networkFixture(
                 return;
               case "runtime_status":
                 return status();
+              case "direct_statistics":
+                // The interface carries the tunnel's packets and the rest.
+                return Reflect.get(window, "__NO_DIRECT__")
+                  ? null
+                  : {
+                      interface: "eth0",
+                      downloadBytesPerSecond: "4194304",
+                      uploadBytesPerSecond: "393216",
+                      latency: { roundTripMicros: 3200 },
+                    };
               case "list_profiles":
                 return structuredClone(records);
               case "wireguard_connection_options":
@@ -148,15 +184,21 @@ async function networkFixture(
                     expectedRevision: number;
                     remote: number;
                     allowBootstrapDns: boolean;
+                    allowLan: boolean;
                     destinations: string[];
+                    domains: null;
+                    dns: unknown;
                     username: string;
                     password: string;
                     response: string;
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,destinations,expectedRevision,password,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,password,remote,response,username" ||
+                    typeof input.allowLan !== "boolean" ||
+                    !dnsChoice(input.dns, true) ||
                     input.expectedRevision !== 1 ||
+                    input.domains !== null ||
                     ![0, 1, 2].includes(input.remote) ||
                     typeof input.allowBootstrapDns !== "boolean" ||
                     (input.remote === 2 && !input.allowBootstrapDns) ||
@@ -173,17 +215,23 @@ async function networkFixture(
                   const input = args.input as {
                     expectedRevision: number;
                     allowBootstrapDns: boolean;
+                    allowLan: boolean;
                     destinations: string[] | null;
+                    domains: null;
+                    dns: unknown;
                   };
                   if (
                     Object.keys(args).sort().join() !== "id,input" ||
                     args.id !== id ||
                     input?.expectedRevision !== records[0]?.revision ||
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,destinations,expectedRevision" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision" ||
                     typeof input.allowBootstrapDns !== "boolean" ||
+                    !dnsChoice(input.dns, false) ||
+                    typeof input.allowLan !== "boolean" ||
                     (input.destinations !== null &&
                       !Array.isArray(input.destinations)) ||
+                    input.domains !== null ||
                     (hostname && !input.allowBootstrapDns)
                   )
                     throw "Review the current profile and its DNS lookup first.";
@@ -207,6 +255,7 @@ async function networkFixture(
                       (args.input as { destinations: string[] | null })
                         .destinations ?? records[0].summary.routes
                     ).length,
+                    localNetworksExcluded: false,
                   },
                   history: { events: [], truncated: false },
                   sequence: "1",
@@ -220,6 +269,27 @@ async function networkFixture(
                       cleanupRequired: false,
                       history: { events: [], truncated: false },
                       sequence: "2",
+                      statistics: {
+                        sequence: "0",
+                        elapsedMillis: "0",
+                        connectedMillis: "1000",
+                        receivedBytes: "22544384",
+                        sentBytes: "1258291",
+                        downloadBytesPerSecond: "1048576",
+                        uploadBytesPerSecond: "131072",
+                        totalsComplete: true,
+                        current: true,
+                        handshake: null,
+                        latency: { roundTripMicros: 42000 },
+                        // Counted by the guard in the same sample.
+                        direct: {
+                          receivedBytes: "104857600",
+                          sentBytes: "10485760",
+                          downloadBytesPerSecond: "2097152",
+                          uploadBytesPerSecond: "196608",
+                          totalsComplete: true,
+                        },
+                      },
                     };
                 }, 200);
                 return status();
@@ -253,6 +323,9 @@ async function networkFixture(
   );
 }
 
+/** What a connection sends before any DNS setting is changed. */
+const DEFAULT_DNS_CHOICE = { split: true, blockAppDns: true, servers: [] };
+
 test("WireGuard selected destinations are reviewed, reset on cancel, and shown as the session scope", async ({
   page,
 }) => {
@@ -261,7 +334,11 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect Office" });
   await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("profile");
-  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
+  // Only the local network choice: this profile needs no DNS lookup approval.
+  await expect(dialog.getByRole("checkbox")).toHaveCount(1);
+  await expect(
+    dialog.getByLabel("Allow access to my local network"),
+  ).not.toBeChecked();
   await dialog.getByLabel("Traffic to protect").selectOption("selected");
   await dialog
     .getByLabel("Protected destinations")
@@ -284,9 +361,9 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
     .fill("10.8.0.0/24\nfd00::/64");
   await dialog.getByRole("button", { name: "Connect", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByLabel("Connection status")).toContainText(
-    "Selected destinations, 2 protected routes",
-  );
+  await expect(
+    page.getByLabel("Session routing").locator('[data-slot="badge"]'),
+  ).toHaveText(["Selected destinations", "2 routes"]);
   await expect(page.getByLabel("Connection status")).not.toContainText(
     "Full tunnel",
   );
@@ -301,7 +378,10 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
       input: {
         expectedRevision: 1,
         allowBootstrapDns: false,
+        allowLan: false,
         destinations: ["10.8.0.0/24", "fd00::/64"],
+        domains: null,
+        dns: DEFAULT_DNS_CHOICE,
       },
     },
   });
@@ -323,7 +403,7 @@ test("hostname lookup requires fresh approval before a WireGuard connect request
     dialog.getByRole("button", { name: "Connect", exact: true }),
   ).toBeDisabled();
   await expect(dialog).toContainText(
-    "Traffic protection is off during this step",
+    "traffic protection is off during this step",
   );
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
@@ -349,7 +429,10 @@ test("hostname lookup requires fresh approval before a WireGuard connect request
         input: {
           expectedRevision: 1,
           allowBootstrapDns: true,
+          allowLan: false,
           destinations: null,
+          domains: null,
+          dns: DEFAULT_DNS_CHOICE,
         },
       },
     },
@@ -427,9 +510,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
   ).toEqual([]);
   await dialog.getByRole("button", { name: "Connect", exact: true }).click();
-  await expect(
-    page.getByText("Traffic protection is active", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText("Protection on", { exact: true })).toBeVisible();
   await page.evaluate(() =>
     window.__QUIT__.tray({
       type: "disconnect",
@@ -447,7 +528,10 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
         input: {
           expectedRevision: 1,
           allowBootstrapDns: false,
+          allowLan: false,
           destinations: null,
+          domains: null,
+          dns: DEFAULT_DNS_CHOICE,
         },
       },
     },
@@ -458,9 +542,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
       sessionId: "22222222-2222-4222-8222-222222222222",
     }),
   );
-  await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
-  ).toBeVisible();
+  await expect(page.getByText("Protection off", { exact: true })).toBeVisible();
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
   ).toHaveLength(2);
@@ -481,7 +563,7 @@ test("tray restore networking uses the controller session without a local profil
     }),
   );
   await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
+    page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
@@ -622,6 +704,7 @@ test("OpenVPN hostname approval resets on server changes and reopening", async (
   expect(calls[0].args.input).toMatchObject({
     remote: 2,
     allowBootstrapDns: true,
+    allowLan: false,
   });
 });
 
@@ -686,7 +769,10 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         expectedRevision: 1,
         remote: 1,
         allowBootstrapDns: false,
+        allowLan: false,
         destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
+        domains: null,
+        dns: DEFAULT_DNS_CHOICE,
         username: "synthetic-user",
         password: "synthetic-password",
         response: "fresh-synthetic-code",
@@ -718,12 +804,8 @@ test("connects by profile ID, polls verified state, and can disconnect after del
   await expect(
     page.getByRole("button", { name: "Disconnect", exact: true }),
   ).toBeEnabled();
-  await expect(
-    page.getByText("Traffic protection is active", { exact: true }),
-  ).toBeVisible();
-  await page
-    .getByRole("button", { name: "Manage connection", exact: true })
-    .click();
+  await expect(page.getByText("Protection on", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await expect(page.getByRole("dialog")).toContainText(
     "The active VPN session will continue.",
@@ -737,7 +819,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
   ).toBeVisible();
   await page.getByRole("button", { name: "Disconnect", exact: true }).click();
   await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
+    page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
   const calls = await page.evaluate(
     () =>
@@ -752,7 +834,10 @@ test("connects by profile ID, polls verified state, and can disconnect after del
         input: {
           expectedRevision: 1,
           allowBootstrapDns: false,
+          allowLan: false,
           destinations: null,
+          domains: null,
+          dns: DEFAULT_DNS_CHOICE,
         },
       },
     },
@@ -763,13 +848,93 @@ test("connects by profile ID, polls verified state, and can disconnect after del
   ]);
 });
 
+test("the traffic card shows the controller's Tunnel and Direct figures", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  const traffic = page.getByRole("region", { name: "Traffic", exact: true });
+  await expect(traffic).toHaveCount(0);
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Connect Office" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  const tunnel = traffic.getByRole("region", { name: "Tunnel" });
+  const direct = traffic.getByRole("region", { name: "Direct" });
+  await expect(tunnel).toContainText("1.0 MiB/s");
+  await expect(tunnel).toContainText("128.0 KiB/s");
+  await expect(tunnel).toContainText("Total21.5 MiB1.2 MiB");
+  await expect(tunnel).toContainText("VPN DNS latency42 ms");
+  // The controller's count, not the interface's 4 MiB/s and 384 KiB/s.
+  await expect(direct).toContainText("2.0 MiB/s");
+  await expect(direct).toContainText("192.0 KiB/s");
+  await expect(direct).toContainText("Total100.0 MiB10.0 MiB");
+  await expect(direct).toContainText("eth0");
+  await expect(direct).not.toContainText("Estimated");
+  await expect(direct).toContainText("Gateway latency3.2 ms");
+  await expect(
+    traffic.getByRole("img", {
+      name: "Tunnel 34% and Direct 66% of the traffic now",
+    }),
+  ).toBeVisible();
+  await expect(traffic.locator(".recharts-area-area")).toHaveCount(4);
+});
+
+test("without the controller's Direct figures the card estimates them", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.addInitScript(() =>
+    Reflect.set(window, "__NO_CONTROLLER_DIRECT__", true),
+  );
+  await page.goto("/");
+  const traffic = page.getByRole("region", { name: "Traffic", exact: true });
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Connect Office" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  const tunnel = traffic.getByRole("region", { name: "Tunnel" });
+  const direct = traffic.getByRole("region", { name: "Direct" });
+  await expect(tunnel).toContainText("1.0 MiB/s");
+  // The interface's 4 MiB/s and 384 KiB/s, less the tunnel's.
+  await expect(direct).toContainText("3.0 MiB/s");
+  await expect(direct).toContainText("256.0 KiB/s");
+  await expect(direct).toContainText("eth0");
+  await expect(direct).toContainText("Estimated");
+  await expect(direct).toContainText("Gateway latency3.2 ms");
+  await expect(tunnel).toContainText("26%");
+  await expect(direct).toContainText("74%");
+  await expect(
+    traffic.getByRole("img", {
+      name: "Tunnel 26% and Direct 74% of the traffic now",
+    }),
+  ).toBeVisible();
+  // Download and upload, each with Direct stacked on Tunnel.
+  await expect(traffic.locator(".recharts-area-area")).toHaveCount(4);
+
+  await expect(direct).not.toContainText("Total");
+
+  // Without a reading of the interface only the tunnel shows, and the
+  // share bar's place stays.
+  await page.evaluate(() => Reflect.set(window, "__NO_DIRECT__", true));
+  await expect(direct).toHaveCount(0);
+  await expect(tunnel).toContainText("1.0 MiB/s");
+  await expect(tunnel).not.toContainText("%");
+  await expect(traffic.getByTestId("share-track")).toBeVisible();
+
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(traffic).toHaveCount(0);
+});
+
 test("restores a controller-owned session without importing its missing profile", async ({
   page,
 }) => {
   await networkFixture(page, true);
   await page.goto("/");
   await expect(
-    page.getByText("Traffic protection needs attention", { exact: true }),
+    page.getByText("Protection needs attention", { exact: true }),
   ).toBeVisible();
   await expect(page.getByRole("alert")).toContainText(
     "Networking cleanup is incomplete.",
@@ -780,7 +945,29 @@ test("restores a controller-owned session without importing its missing profile"
   await expect(
     page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
-  await expect(
-    page.getByText("Traffic protection is off", { exact: true }),
-  ).toBeVisible();
+});
+
+test("local network access is sent with the connection and remembered for the profile", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  const connect = page.getByRole("button", { name: "Connect", exact: true });
+  await connect.click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  const lan = dialog.getByLabel("Allow access to my local network");
+  await expect(lan).not.toBeChecked();
+  await expect(dialog).toContainText("Printers, file shares");
+  await lan.check();
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const calls = await page.evaluate(() =>
+    Reflect.get(window, "__CONNECTION_CALLS__"),
+  );
+  expect(calls.at(-1).args.input.allowLan).toBe(true);
+  // The dialog reads the stored choice when it opens again.
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(connect).toBeEnabled();
+  await connect.click();
+  await expect(lan).toBeChecked();
 });

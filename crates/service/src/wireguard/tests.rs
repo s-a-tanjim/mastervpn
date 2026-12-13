@@ -25,7 +25,17 @@ async fn connection_verification_rejects_link_route_address_dns_and_guard_change
         device.backend.fail_at = Some(stage);
         assert!(device.verify(&config, &routes).await.is_err());
     }
+    // The link vanishing mid-check is tunnel loss, not a policy fault.
     device.backend.fail_at = None;
+    for stage in ["verify_routes", "verify_dns", "verify_guard"] {
+        let link = device.backend.link.clone();
+        device.backend.lose_link_at = Some(stage);
+        assert_eq!(
+            device.verify(&config, &routes).await,
+            Err(EngineError::NotRunning)
+        );
+        device.backend.link = link;
+    }
     device.backend.link.as_mut().unwrap().up = false;
     assert_eq!(
         device.verify(&config, &routes).await,
@@ -49,11 +59,21 @@ pub(super) struct FakeBackend {
     dns: Option<DnsPlan>,
     uncertain_dns: bool,
     pub(super) guard_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// Destinations and blocked prefixes of the last applied route plan.
+    pub(super) applied_routes: Option<(Vec<ipnet::IpNet>, Vec<ipnet::IpNet>)>,
+    /// Delete the link when this step runs, then fail it, as a concurrent
+    /// `ip link del` would.
+    lose_link_at: Option<&'static str>,
 }
 
 impl FakeBackend {
     fn step(&mut self, name: &'static str) -> Result<(), EngineError> {
         self.history.push(name);
+        if self.lose_link_at == Some(name) {
+            self.lose_link_at = None;
+            self.link = None;
+            return Err(EngineError::RoutingVerification);
+        }
         if self.fail_at == Some(name) {
             Err(EngineError::Netlink)
         } else {
@@ -72,6 +92,7 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
         self.step("create_tun")?;
         self.configured = true;
         self.link = Some(LinkIdentity {
+            counters: Some((0, 0)),
             index: 42,
             name: super::openvpn::tun_name(id),
             alias: format!("mastervpn:openvpn:{id}"),
@@ -219,6 +240,7 @@ impl Backend for FakeBackend {
     }
     async fn create(&mut self, name: &str, alias: &str, _mtu: u16) -> Result<(), EngineError> {
         self.link = Some(LinkIdentity {
+            counters: Some((0, 0)),
             index: 42,
             name: name.into(),
             alias: alias.into(),
@@ -292,9 +314,10 @@ impl Backend for FakeBackend {
         &mut self,
         index: u32,
         _table: u32,
-        _plan: &RoutePlan,
+        plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         assert_eq!(index, 42);
+        self.applied_routes = Some((plan.destinations().to_vec(), plan.blocked().to_vec()));
         self.owned_routes = true;
         self.owned_rules = true;
         self.step("apply_routes")
@@ -308,9 +331,16 @@ impl Backend for FakeBackend {
         &mut self,
         _index: u32,
         _table: u32,
-        _plan: &RoutePlan,
+        plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         self.step("verify_routes")?;
+        // Verification checks the plan that was applied, never another one.
+        if let Some((destinations, blocked)) = &self.applied_routes {
+            assert_eq!(
+                (plan.destinations(), plan.blocked()),
+                (&destinations[..], &blocked[..])
+            );
+        }
         if self.owned_routes && self.owned_rules {
             Ok(())
         } else {
@@ -703,6 +733,7 @@ async fn preexisting_or_changed_interfaces_are_never_removed() {
     let directory = Directory::new();
     let mut device = Device::new(FakeBackend::default(), directory.open());
     device.backend.link = Some(LinkIdentity {
+        counters: Some((0, 0)),
         index: 42,
         name: device.name.clone(),
         alias: "someone-else".into(),
@@ -817,6 +848,7 @@ async fn recovers_create_intent_before_an_index_was_committed() {
         let mut device = Device::new(FakeBackend::default(), directory.open());
         if exists {
             device.backend.link = Some(LinkIdentity {
+                counters: Some((0, 0)),
                 index: 42,
                 name: device.name.clone(),
                 alias: device.alias.clone(),

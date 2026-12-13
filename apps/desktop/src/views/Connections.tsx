@@ -1,21 +1,40 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import {
   ChevronRight,
   FolderOpen,
-  LockKeyhole,
   Pencil,
   Plus,
   Search,
   Settings2,
   Trash2,
 } from "lucide-react";
-import type { ProfileRecord } from "../bindings/models";
+import type { ConnectionPhase, ProfileRecord } from "../bindings/models";
 import { ProfileDetails } from "./ProfileDetails";
+import { StatusDot } from "@/components/app/status-dot";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import {
+  Empty,
+  EmptyContent,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
+import { Separator } from "@/components/ui/separator";
+import { cn } from "@/lib/utils";
+
+/** Search appears once the list is long enough to need it. */
+const SEARCH_FROM = 8;
 
 export function Connections({
   profiles,
-  selected,
-  onSelect,
+  managed,
+  activeId,
+  phase,
+  onManage,
   onImport,
   onRename,
   onDelete,
@@ -23,8 +42,12 @@ export function Connections({
   busy = false,
 }: {
   profiles: ProfileRecord[];
-  selected?: ProfileRecord;
-  onSelect: (id: string) => void;
+  /** The open row; actions apply to it. */
+  managed?: ProfileRecord;
+  /** The profile holding the session, if any. */
+  activeId?: string;
+  phase?: ConnectionPhase;
+  onManage: (id: string | null) => void;
   onImport: () => void;
   onRename: () => void;
   onDelete: () => void;
@@ -32,115 +55,133 @@ export function Connections({
   busy?: boolean;
 }) {
   const [query, setQuery] = useState("");
+  // Closing the open row is local; reopening any row selects it for actions.
+  const [closed, setClosed] = useState(false);
+  if (profiles.length === 0)
+    return (
+      <section>
+        <EmptyState onImport={onImport} />
+      </section>
+    );
   const filtered = profiles.filter((p) =>
     p.name.toLowerCase().includes(query.toLowerCase()),
   );
+  const openId = closed ? undefined : managed?.id;
   return (
-    <section className="profile-workspace">
-      {profiles.length === 0 ? (
-        <EmptyState onImport={onImport} />
-      ) : (
-        <div className="profiles-layout">
-          <div className="details-panel profile-list-pane">
-            <label className="search-field">
-              <Search size={15} />
-              <input
-                aria-label="Search connections"
-                placeholder="Search connections"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-              <span className="count">{filtered.length}</span>
-            </label>
-            <div className="profile-list">
-              {filtered.map((profile) => (
-                <button
-                  key={profile.id}
-                  className={`profile-row ${selected?.id === profile.id ? "selected" : ""}`}
-                  onClick={() => onSelect(profile.id)}
-                >
-                  <span className="profile-emblem" aria-hidden="true">
-                    {profile.summary.protocol === "WireGuard" ? "WG" : "OVPN"}
-                  </span>
-                  <span className="profile-row-meta">
-                    <strong>{profile.name}</strong>
-                    <small>
-                      {profile.summary.protocol} ·{" "}
-                      {profile.storage === "session"
-                        ? "Session only"
-                        : "System keychain"}
-                    </small>
-                  </span>
-                  <ChevronRight size={15} className="profile-row-chevron" />
-                </button>
-              ))}
-              {filtered.length === 0 && (
-                <p className="no-results">No connections match “{query}”.</p>
-              )}
-            </div>
-          </div>
-          {selected && (
-            <div className="profile-inspector">
-              <div className="inspector-header">
-                <div>
-                  <h2>{selected.name}</h2>
-                  <p className="inspector-subtitle">
-                    <LockKeyhole size={13} />
-                    Stored{" "}
-                    {selected.storage === "session"
-                      ? "for this session only"
-                      : "in the system keychain"}
-                  </p>
-                </div>
-                <span className="protocol-pill">
-                  {selected.summary.protocol}
-                </span>
-              </div>
-              <ProfileDetails profile={selected} />
-              <div className="profile-actions">
-                <button
-                  className="button secondary small"
-                  onClick={onEdit}
-                  disabled={busy}
-                >
-                  <Settings2 size={15} />
-                  Edit settings
-                </button>
-                <button className="button secondary small" onClick={onRename}>
-                  <Pencil size={15} />
-                  Rename
-                </button>
-                <button
-                  className="button danger-subtle small"
-                  onClick={onDelete}
-                >
-                  <Trash2 size={15} />
-                  Delete
-                </button>
-              </div>
-            </div>
-          )}
+    <section className="grid gap-3">
+      {profiles.length >= SEARCH_FROM && (
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            aria-label="Search connections"
+            placeholder="Search connections"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            className="pl-8"
+          />
         </div>
       )}
+      <Card className="gap-0 overflow-hidden py-0">
+        {filtered.map((profile, index) => {
+          const open = profile.id === openId;
+          return (
+            <Fragment key={profile.id}>
+              {index > 0 && <Separator />}
+              <div data-open={open || undefined}>
+                <button
+                  type="button"
+                  aria-expanded={open}
+                  className="flex w-full items-center gap-3 px-4 py-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  onClick={() => {
+                    if (open) setClosed(true);
+                    else {
+                      setClosed(false);
+                      onManage(profile.id);
+                    }
+                  }}
+                >
+                  <StatusDot
+                    phase={profile.id === activeId ? phase : undefined}
+                  />
+                  <span className="min-w-0 flex-1 truncate font-medium">
+                    {profile.name}
+                  </span>
+                  {profile.storage === "session" && (
+                    <Badge variant="secondary">Session only</Badge>
+                  )}
+                  <Badge variant="outline">{profile.summary.protocol}</Badge>
+                  <ChevronRight
+                    aria-hidden="true"
+                    className={cn(
+                      "size-4 shrink-0 text-muted-foreground transition-transform",
+                      open && "rotate-90",
+                    )}
+                  />
+                </button>
+                {open && (
+                  <div className="grid gap-4 px-4 pt-1 pb-4">
+                    <ProfileDetails profile={profile} />
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={onEdit}
+                        disabled={busy}
+                      >
+                        <Settings2 />
+                        Edit settings
+                      </Button>
+                      <Button variant="outline" size="sm" onClick={onRename}>
+                        <Pencil />
+                        Rename
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="ml-auto text-destructive hover:bg-destructive-soft hover:text-destructive"
+                        onClick={onDelete}
+                      >
+                        <Trash2 />
+                        Delete
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </Fragment>
+          );
+        })}
+        {filtered.length === 0 && (
+          <p className="px-4 py-6 text-center text-sm text-muted-foreground">
+            No connections match “{query}”.
+          </p>
+        )}
+      </Card>
     </section>
   );
 }
 
 function EmptyState({ onImport }: { onImport: () => void }) {
   return (
-    <div className="empty-state">
-      <div className="file-emblem">
-        <FolderOpen size={26} />
-      </div>
-      <h2>No connections yet</h2>
-      <p>
-        Import a WireGuard .conf or OpenVPN .ovpn file from your VPN provider or
-        workplace.
-      </p>
-      <button className="button primary" onClick={onImport}>
-        <Plus size={16} />
-        Import your first profile
-      </button>
-    </div>
+    <Empty className="border bg-card">
+      <EmptyHeader>
+        <EmptyMedia variant="icon">
+          <FolderOpen />
+        </EmptyMedia>
+        <EmptyTitle>
+          <h2>No connections yet</h2>
+        </EmptyTitle>
+        <EmptyDescription>
+          Import a WireGuard .conf or OpenVPN .ovpn file from your VPN provider
+          or workplace.
+        </EmptyDescription>
+      </EmptyHeader>
+      <EmptyContent>
+        <Button onClick={onImport}>
+          <Plus />
+          Import your first profile
+        </Button>
+      </EmptyContent>
+    </Empty>
   );
 }

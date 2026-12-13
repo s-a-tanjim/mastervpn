@@ -24,10 +24,13 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
         source.push_str("static-challenge 'Initial code' 0\n");
     }
     Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        dns: None,
         source: source.into(),
         remote,
         allow_bootstrap_dns: false,
+        allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan: false,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: if static_challenge {
@@ -35,6 +38,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
         } else {
             Default::default()
         },
+        domains: None,
     })
     .unwrap()
 }
@@ -59,6 +63,7 @@ fn begin(config: &Configuration, fixture: u32) -> Native {
 }
 pub(super) fn check() {
     let unresolved = Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        dns: None,
         source: format!(
             "{}static-challenge 'Code' 0\n",
             include_str!("fixture.ovpn").replace("198.51.100.1", "vpn.example.com")
@@ -66,10 +71,13 @@ pub(super) fn check() {
         .into(),
         remote: 0,
         allow_bootstrap_dns: true,
+        allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+        allow_lan: false,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: "synthetic-code".to_owned().into(),
+        domains: None,
     })
     .unwrap();
     assert!(Native::configured(&unresolved).is_err());

@@ -2,7 +2,7 @@
 //! The native factory stays on the owning thread; it must return fresh, unstarted
 //! handles, and must reject credentials that cannot safely be used for a retry.
 use super::*;
-use crate::executor::{Executor, Platform};
+use crate::executor::{Depth, Executor, HEARTBEAT, Platform};
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, Verification,
     model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
@@ -72,6 +72,18 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 self.suspend_authentication()
                     .await
                     .map(Progress::Authentication)
+            }
+            Err(EngineError::OpenVpnTunnelClosed) => {
+                // Core closes its tunnel before publishing why. Prefer a cause
+                // published since; otherwise it ended like a transport loss.
+                let cause = self
+                    .host
+                    .engine
+                    .as_mut()
+                    .and_then(|engine| engine.snapshot().ok())
+                    .and_then(|raw| EngineObservation::compile(&raw).ok())
+                    .and_then(|value| value.failure());
+                Err(cause.unwrap_or(FailureCode::Transport))
             }
             Err(error) => Err(failure(error)),
             Ok(value) => Ok(Progress::Observation(value)),
@@ -162,7 +174,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(config.routes.summary())
+        Some(crate::wireguard::domains::DomainState::session_routing(
+            &config.routes,
+            config.domains.as_deref(),
+            &config.dns_servers,
+        ))
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
@@ -192,7 +208,9 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         // A completed session cannot retain an old policy or identity.
                         self.host.target = target;
                         self.host.routes = config.routes.clone();
-                        self.host.policy = GuardPolicy::openvpn(&config.routes, &target).map_err(failure)?;
+                        self.host.dns_servers = config.dns_servers.clone();
+                        self.host.policy = config.guard_policy(&target).map_err(failure)?;
+                        self.host.backend.set_domains(config.domains.clone());
                         self.host.id = Uuid::new_v4();
                         if self.host.engine.is_none() {
                             self.host.engine = Some((self.create)(config).map_err(failure)?);
@@ -216,17 +234,25 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 }
                 Action::VerifyPolicy => {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                    // The engine is polled every 20 ms; the host check need not be.
+                    self.host.freshness.max_age = Duration::from_secs(1);
                     loop {
                         let observation = match self.progress().await? {
                             Progress::Observation(value) => value,
                             Progress::Authentication(event) => return Ok(event),
                         };
                         if observation.connected() {
+                            // Report Connected only after a fresh host check.
+                            self.host.verify().await.map_err(failure)?;
+                            let mut statistics = observation.statistics();
+                            if let Some(sample) = &mut statistics {
+                                sample.direct = self.host.backend.direct_counters(self.host.id).await;
+                            }
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true, routes_verified: true,
                                 dns_verified: true, ipv6_verified: true,
                                 protection: ProtectionState::Enforcing,
-                                statistics: observation.statistics(),
+                                statistics,
                             }));
                         }
                         if tokio::time::Instant::now() >= deadline {
@@ -263,6 +289,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     async fn inspect(
         &mut self,
         connected: bool,
+        _: Depth,
         _: Option<&Configuration>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
@@ -281,13 +308,30 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         }
     }
 
-    async fn observe(&mut self, _: Option<&Configuration>, cancel: watch::Receiver<bool>) -> Event {
+    async fn observe(
+        &mut self,
+        depth: Depth,
+        _: Option<&Configuration>,
+        cancel: watch::Receiver<bool>,
+    ) -> Event {
         self.cancellation(cancel);
+        // Between full checks the engine's own state and counters suffice.
+        self.host.freshness.max_age = HEARTBEAT;
+        if depth == Depth::Full {
+            self.host.freshness.expire();
+        }
         match self.progress().await {
             Ok(Progress::Authentication(event)) => event,
-            Ok(Progress::Observation(value)) if value.connected() => value
-                .statistics()
-                .map_or(Event::StatisticsUnavailable, Event::Observed),
+            Ok(Progress::Observation(value)) if value.connected() => {
+                let latency = self.host.backend.latency();
+                let Some(mut sample) = value.statistics() else {
+                    return Event::StatisticsUnavailable;
+                };
+                sample.latency = latency;
+                // The engine's counters were just read; these join that sample.
+                sample.direct = self.host.backend.direct_counters(self.host.id).await;
+                Event::Observed(sample)
+            }
             Ok(_) => self.failed_event(FailureCode::PeerUnreachable),
             Err(code) => self.failed_event(code),
         }
@@ -330,27 +374,31 @@ pub async fn run_session_lab<
     if owner == 0 || owner == u32::MAX {
         return Err(EngineError::SessionOwnership.into());
     }
-    let journal = Journal::open_transport(Path::new(JOURNAL))?;
+    let journal = Journal::open_transport(crate::wireguard::Deployment::Lab.openvpn_journal())?;
     if journal.record().is_some() {
         return Err(EngineError::ProtectionRetained.into());
     }
     // This standalone entry point remains numeric-only; the controller owns DNS preparation.
     let target = config.target()?;
-    let policy = GuardPolicy::openvpn(&config.routes, &target)?;
+    let policy = config.guard_policy(&target)?;
     let (_cancel, cancellation) = watch::channel(false);
+    let mut backend = LinuxBackend::for_recovery(cancellation.clone())?;
+    backend.set_domains(config.domains.clone());
     let host = Protected {
         engine: Some(create(&config)?),
-        backend: LinuxBackend::for_recovery(cancellation.clone())?,
+        backend,
         journal,
         id: Uuid::new_v4(),
         target,
         routes: config.routes.clone(),
+        dns_servers: config.dns_servers.clone(),
         policy,
         cancellation,
         tunnel: None,
         retry_ready: false,
         dns_uncertain: false,
         guard_armed: false,
+        freshness: Default::default(),
     };
     let (handle, executor) = Executor::new(owner, Session::new(host, owner, create))?;
     let mut terminate = signal(SignalKind::terminate())?;

@@ -3,147 +3,105 @@ import {
   LayoutDashboard,
   Network,
   Settings2,
-  Plus,
-  LockKeyhole,
+  Waypoints,
 } from "lucide-react";
-import type { ProfileRecord, RuntimeStatus } from "../bindings/models";
-export type Page = "overview" | "profiles" | "diagnostics" | "settings";
+import logo from "../../app-icon.svg";
+import { Badge } from "@/components/ui/badge";
+import {
+  Sidebar as SidebarRoot,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarRail,
+} from "@/components/ui/sidebar";
+
+export type Page =
+  "overview" | "profiles" | "routing" | "diagnostics" | "settings";
 export const navigation = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "profiles", label: "Connections", icon: Network },
+  { id: "routing", label: "Routing", icon: Waypoints },
   { id: "diagnostics", label: "Diagnostics", icon: Activity },
   { id: "settings", label: "Settings", icon: Settings2 },
 ] as const;
 
 export function Sidebar({
   page,
-  profiles,
-  selected,
-  status,
+  version,
   onNavigate,
-  onSelect,
-  onImport,
 }: {
   page: Page;
-  profiles: ProfileRecord[];
-  selected?: ProfileRecord;
-  status: RuntimeStatus | null;
+  version?: string;
   onNavigate: (page: Page) => void;
-  onSelect: (id: string) => void;
-  onImport: () => void;
 }) {
   return (
-    <aside className="sidebar">
-      <div className="sidebar-inner">
-        <div className="sidebar-head">
-          <a
-            className="brand"
-            href="#overview"
-            onClick={(e) => {
-              e.preventDefault();
-              onNavigate("overview");
-            }}
-            aria-label="MasterVPN overview"
-          >
-            <span className="brand-badge" aria-hidden="true">
-              <svg
-                className="brand-mark"
-                viewBox="0 0 28 28"
-                width="28"
-                height="28"
+    <SidebarRoot collapsible="icon" variant="inset">
+      <SidebarHeader>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton asChild size="lg">
+              <a
+                href="#overview"
+                onClick={(e) => {
+                  e.preventDefault();
+                  onNavigate("overview");
+                }}
+                aria-label="MasterVPN overview"
               >
-                <rect
-                  className="brand-plate"
-                  x="1"
-                  y="1"
-                  width="26"
-                  height="26"
-                  rx="7"
-                />
-                <circle className="brand-node" cx="8.5" cy="11" r="2.2" />
-                <circle className="brand-node" cx="19.5" cy="11" r="2.2" />
-                <path className="brand-tunnel" d="M10.7 11h6.6" />
-                <path className="brand-guard" d="M7.5 17.5h13" />
-              </svg>
-            </span>
-            <span className="brand-text">
-              <strong>MasterVPN</strong>
-            </span>
-          </a>
-        </div>
-        <nav className="sidebar-nav" aria-label="Main navigation">
-          {navigation.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              onClick={() => onNavigate(id)}
-              className={`nav-item ${page === id ? "active" : ""}`}
-              aria-current={page === id ? "page" : undefined}
-              aria-label={label}
-            >
-              <Icon size={17} />
-              <span className="nav-label">{label}</span>
-              {id === "profiles" && profiles.length > 0 && (
-                <span className="count">{profiles.length}</span>
-              )}
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-connections">
-          <div className="sidebar-label">
-            <span>Your connections</span>
-            <button
-              className="icon-button"
-              aria-label="Add connection"
-              onClick={() => onImport()}
-            >
-              <Plus size={15} />
-            </button>
-          </div>
-          {profiles.length ? (
-            <div className="quick-profiles">
-              {profiles.map((profile) => {
-                const phase =
-                  status?.connection?.session?.profileId === profile.id
-                    ? status.connection.phase
-                    : undefined;
-                return (
-                  <button
-                    className={`quick-profile ${selected?.id === profile.id ? "selected" : ""}`}
-                    key={profile.id}
-                    onClick={() => {
-                      onSelect(profile.id);
-                      onNavigate("overview");
-                    }}
-                  >
-                    <span className="profile-dot" data-phase={phase} />
-                    <span className="quick-profile-name">{profile.name}</span>
-                    <span className="quick-profile-proto">
-                      {profile.summary.protocol === "WireGuard" ? "WG" : "OVPN"}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <p className="sidebar-empty">
-              Imported profiles appear here for quick switching.
-            </p>
+                <img src={logo} alt="" className="size-8 shrink-0" />
+                <span className="grid flex-1 text-left text-sm leading-tight">
+                  <span className="truncate font-medium">MasterVPN</span>
+                  <span className="truncate text-xs text-muted-foreground">
+                    Desktop client
+                  </span>
+                </span>
+              </a>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarHeader>
+
+      <SidebarContent>
+        <SidebarGroup>
+          <SidebarGroupContent>
+            <nav aria-label="Main navigation">
+              <SidebarMenu>
+                {navigation.map(({ id, label, icon: Icon }) => (
+                  <SidebarMenuItem key={id}>
+                    <SidebarMenuButton
+                      isActive={page === id}
+                      tooltip={label}
+                      onClick={() => onNavigate(id)}
+                      aria-current={page === id ? "page" : undefined}
+                      aria-label={label}
+                    >
+                      <Icon />
+                      <span>{label}</span>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                ))}
+              </SidebarMenu>
+            </nav>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+
+      <SidebarFooter className="group-data-[collapsible=icon]:hidden">
+        <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
+          <span className="network-value">v{version ?? "0.1.0"}</span>
+          {import.meta.env.DEV && (
+            <Badge variant="secondary" className="text-[10px]">
+              Development
+            </Badge>
           )}
         </div>
-        <div className="sidebar-footer">
-          <div className="sidebar-privacy">
-            <LockKeyhole size={14} />
-            <div>
-              <strong>Local by design</strong>
-              <p>Your profiles stay on this device.</p>
-            </div>
-          </div>
-          <div className="version">
-            <span>v{status?.version ?? "0.1.0"}</span>
-            <span className="version-tag">Development</span>
-          </div>
-        </div>
-      </div>
-    </aside>
+      </SidebarFooter>
+      <SidebarRail />
+    </SidebarRoot>
   );
 }

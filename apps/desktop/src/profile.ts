@@ -61,6 +61,7 @@ export const routingLabel: Record<RoutingMode, string> = {
   ipv6Only: "IPv6 default route",
   split: "Selected destinations",
   serverAssigned: "Negotiated on connection",
+  exceptSelected: "All except selected destinations",
 };
 
 export function nameFromFile(filename: string): string {
@@ -113,4 +114,26 @@ export function validateFile(file: {
   if (!isProfileFile(file.name))
     return "Choose a WireGuard .conf or OpenVPN .ovpn file.";
   return null;
+}
+
+/**
+ * A profile summary's endpoint: `host:port`, and for OpenVPN the transport
+ * after it in brackets. The transport reads as the editor names it.
+ */
+export function readEndpoint(text: string): {
+  address: string;
+  transport: string | null;
+} {
+  const match = /^(.+) \(([a-z0-9-]+)\)$/.exec(text);
+  return match
+    ? { address: match[1], transport: transportLabel(match[2]) }
+    : { address: text, transport: null };
+}
+
+/** An OpenVPN transport (`udp`, `tcp6-client`, …) as the editor names it. */
+export function transportLabel(transport: string): string {
+  const known = /^(udp|tcp)([46])?(?:-client)?$/.exec(transport);
+  return known
+    ? `${known[1].toUpperCase()}${known[2] ? ` · IPv${known[2]}` : ""}`
+    : transport;
 }

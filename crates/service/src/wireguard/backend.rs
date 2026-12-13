@@ -1,5 +1,7 @@
 use super::{
     Backend, EngineError, LinkIdentity,
+    domains::{self, DomainState},
+    firewall::{Firewall, GuardPolicy},
     stats::{DeviceStats, parse_stats},
 };
 use futures_util::TryStreamExt;
@@ -20,6 +22,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{sync::watch, task::JoinHandle};
@@ -33,10 +36,18 @@ pub(super) struct LinuxBackend {
     helper: Option<PathBuf>,
     cancelled: watch::Receiver<bool>,
     resolver: Option<super::dns::Resolved>,
+    domains: Option<Arc<DomainState>>,
+    forwarder: Option<super::forwarder::Forwarder>,
+    priming: Option<JoinHandle<()>>,
+    latency: Option<super::latency::Probe>,
 }
 
 impl Drop for LinuxBackend {
     fn drop(&mut self) {
+        self.forwarder = None;
+        if let Some(task) = self.priming.take() {
+            task.abort();
+        }
         self.connection.abort();
     }
 }
@@ -72,7 +83,21 @@ impl LinuxBackend {
             helper,
             cancelled,
             resolver: None,
+            domains: None,
+            forwarder: None,
+            priming: None,
+            latency: None,
         })
+    }
+
+    /// A firewall seeded with the live session's learned addresses. The
+    /// caller holds the domain lock for the whole operation.
+    fn firewall(&self, learned: Option<&mastervpn_core::domain::Learned>) -> Firewall {
+        let elements = match (learned, &self.domains) {
+            (Some(learned), Some(state)) => Some(domains::elements(learned, state)),
+            _ => None,
+        };
+        Firewall::new(self.cancelled.clone()).with_elements(elements)
     }
 
     pub(super) async fn netlink<T>(
@@ -83,6 +108,63 @@ impl LinuxBackend {
         tokio::select! {
             result = tokio::time::timeout(DEADLINE, future) => result.map_err(|_| EngineError::Timeout)?.map_err(|_| EngineError::Netlink),
             _ = cancelled(self.cancelled.clone()), if cancellable => Err(EngineError::Cancelled),
+        }
+    }
+
+    /// Split DNS: brings the guard's set and the forwarder's list of this
+    /// computer's own DNS servers, and its search domains, up to date. The
+    /// guard admits new servers before the forwarder uses them and drops old
+    /// ones only after it stopped. A failed read keeps the current list.
+    async fn refresh_direct_dns(
+        &mut self,
+        id: uuid::Uuid,
+        policy: &GuardPolicy,
+        tunnel: u32,
+    ) -> Result<(), EngineError> {
+        let Some(state) = self.domains.clone() else {
+            return Ok(());
+        };
+        if !state.lookup().split || !policy.domains().is_some_and(|domains| domains.split()) {
+            return Ok(());
+        }
+        let Ok((servers, names)) = self.resolver().await?.ordinary(tunnel).await else {
+            return Ok(());
+        };
+        let old = state.direct_servers();
+        if servers != old {
+            let addresses = |list: &[domains::DirectServer]| {
+                list.iter()
+                    .map(|server| server.address)
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let (now, before) = (addresses(&servers), addresses(&old));
+            let elements = |values: Vec<IpAddr>| super::firewall::DomainElements {
+                resolvers: values,
+                ..Default::default()
+            };
+            let firewall = Firewall::new(self.cancelled.clone());
+            let added: Vec<_> = now.difference(&before).copied().collect();
+            if !added.is_empty() {
+                firewall.add_elements(id, policy, &elements(added)).await?;
+            }
+            state.set_direct_servers(servers);
+            let removed: Vec<_> = before.difference(&now).copied().collect();
+            if !removed.is_empty() {
+                firewall
+                    .remove_elements(id, policy, &elements(removed))
+                    .await?;
+            }
+        }
+        state.set_network_names(names);
+        Ok(())
+    }
+
+    /// Routing domains the tunnel link takes beyond the root: this
+    /// computer's own search domains, while the forwarder runs split DNS.
+    fn link_domains(&self) -> Vec<String> {
+        match (&self.domains, &self.forwarder) {
+            (Some(state), Some(_)) => state.link_domains(),
+            _ => Vec::new(),
         }
     }
 
@@ -204,9 +286,27 @@ impl Backend for LinuxBackend {
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
-        super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
-            .verify(index, table, plan)
-            .await
+        let routes = super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone());
+        match &self.domains {
+            Some(state) => {
+                state
+                    .read_consistent(|learned| {
+                        let routes = &routes;
+                        async move {
+                            routes
+                                .verify_with(
+                                    index,
+                                    table,
+                                    plan,
+                                    Some(&domains::learned_routes(&learned)),
+                                )
+                                .await
+                        }
+                    })
+                    .await
+            }
+            None => routes.verify(index, table, plan).await,
+        }
     }
     async fn dns_available(&mut self) -> Result<(), EngineError> {
         super::dns::Resolver::context(self.resolver().await?, 0).await
@@ -217,14 +317,16 @@ impl Backend for LinuxBackend {
         plan: &mastervpn_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
         let cancelled = self.cancelled.clone();
-        super::dns::apply(self.resolver().await?, index, plan, &cancelled).await
+        let extra = self.link_domains();
+        super::dns::apply(self.resolver().await?, index, plan, &extra, &cancelled).await
     }
     async fn verify_dns(
         &mut self,
         index: u32,
         plan: &mastervpn_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
-        super::dns::verify(self.resolver().await?, index, plan).await
+        let extra = self.link_domains();
+        super::dns::verify(self.resolver().await?, index, plan, &extra).await
     }
     async fn clear_dns(
         &mut self,
@@ -236,6 +338,71 @@ impl Backend for LinuxBackend {
     async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError> {
         super::dns::removed(self.resolver().await?, index).await
     }
+    fn set_domains(&mut self, state: Option<Arc<DomainState>>) {
+        self.domains = state;
+    }
+    async fn start_forwarder(
+        &mut self,
+        id: uuid::Uuid,
+        policy: &GuardPolicy,
+        index: u32,
+    ) -> Result<(), EngineError> {
+        self.stop_forwarder();
+        let (Some(state), Some(listen), Some(dns)) = (
+            self.domains.clone(),
+            policy.domains().map(|domains| domains.listen()),
+            policy.dns(),
+        ) else {
+            return Ok(());
+        };
+        self.refresh_direct_dns(id, policy, index).await?;
+        self.forwarder = Some(
+            super::forwarder::Forwarder::start(super::forwarder::Context {
+                state: state.clone(),
+                upstream: dns.servers().to_vec(),
+                listen,
+                index,
+                table: super::routing::table_id(id).get(),
+                guard: id,
+                policy: policy.clone(),
+                handle: self.handle.clone(),
+            })
+            .await?,
+        );
+        Ok(())
+    }
+    fn stop_forwarder(&mut self) {
+        self.forwarder = None;
+        if let Some(task) = self.priming.take() {
+            task.abort();
+        }
+    }
+    fn start_latency(&mut self, policy: &GuardPolicy, index: u32) {
+        self.latency = policy
+            .dns()
+            .and_then(|dns| super::latency::Probe::start(index, dns.servers()));
+    }
+    fn stop_latency(&mut self) {
+        self.latency = None;
+    }
+    fn latency(&self) -> Option<mastervpn_core::connection::LatencySample> {
+        self.latency.as_ref().and_then(|probe| probe.latest())
+    }
+    fn tunnel_addresses(&mut self, addresses: &[ipnet::IpNet]) {
+        if let Some(state) = &self.domains {
+            state.set_carriable(mastervpn_core::domain::Carriable::new(addresses, None));
+        }
+    }
+    fn vpn_names(&mut self, names: &[String]) {
+        if let Some(state) = &self.domains {
+            state.set_vpn_names(names.to_vec());
+        }
+    }
+    fn prime_domains(&mut self) {
+        if let (Some(state), Some(_)) = (&self.domains, &self.forwarder) {
+            self.priming = Some(super::forwarder::prime(state.clone()));
+        }
+    }
     async fn guard_available(&mut self, id: uuid::Uuid) -> Result<(), EngineError> {
         super::firewall::Firewall::new(self.cancelled.clone())
             .available(id)
@@ -246,9 +413,12 @@ impl Backend for LinuxBackend {
         id: uuid::Uuid,
         policy: &super::firewall::GuardPolicy,
     ) -> Result<(), EngineError> {
-        super::firewall::Firewall::new(self.cancelled.clone())
-            .arm(id, policy)
-            .await
+        let state = self.domains.clone();
+        let learned = match &state {
+            Some(state) => Some(state.lock().await),
+            None => None,
+        };
+        self.firewall(learned.as_deref()).arm(id, policy).await
     }
     async fn permit_guard(
         &mut self,
@@ -256,7 +426,12 @@ impl Backend for LinuxBackend {
         policy: &super::firewall::GuardPolicy,
         index: u32,
     ) -> Result<(), EngineError> {
-        super::firewall::Firewall::new(self.cancelled.clone())
+        let state = self.domains.clone();
+        let learned = match &state {
+            Some(state) => Some(state.lock().await),
+            None => None,
+        };
+        self.firewall(learned.as_deref())
             .permit(id, policy, index)
             .await
     }
@@ -266,9 +441,23 @@ impl Backend for LinuxBackend {
         policy: &super::firewall::GuardPolicy,
         index: Option<u32>,
     ) -> Result<(), EngineError> {
-        super::firewall::Firewall::new(self.cancelled.clone())
-            .verify(id, policy, index)
-            .await
+        // Every full check also follows changes to this computer's networks.
+        if let Some(index) = index
+            && self.forwarder.is_some()
+        {
+            self.refresh_direct_dns(id, policy, index).await?;
+        }
+        match self.domains.clone() {
+            Some(state) => {
+                state
+                    .read_consistent(|learned| {
+                        let firewall = self.firewall(Some(&learned));
+                        async move { firewall.verify(id, policy, index).await }
+                    })
+                    .await
+            }
+            None => self.firewall(None).verify(id, policy, index).await,
+        }
     }
     async fn block_guard(
         &mut self,
@@ -276,18 +465,37 @@ impl Backend for LinuxBackend {
         policy: &super::firewall::GuardPolicy,
         index: Option<u32>,
     ) -> Result<(), EngineError> {
-        super::firewall::Firewall::new(self.cancelled.clone())
+        let state = self.domains.clone();
+        let learned = match &state {
+            Some(state) => Some(state.lock().await),
+            None => None,
+        };
+        self.firewall(learned.as_deref())
             .block(id, policy, index)
             .await
     }
     async fn release_guard(
         &mut self,
         id: uuid::Uuid,
-        policy: &super::firewall::GuardPolicy,
+        _: &super::firewall::GuardPolicy,
     ) -> Result<(), EngineError> {
         super::firewall::Firewall::new(self.cancelled.clone())
-            .release(id, policy)
+            .release(id)
             .await
+    }
+    async fn direct_counters(
+        &mut self,
+        id: uuid::Uuid,
+    ) -> Option<mastervpn_core::connection::DirectSample> {
+        let (received_bytes, sent_bytes) = super::firewall::Firewall::new(self.cancelled.clone())
+            .direct_counters(id)
+            .await
+            .ok()
+            .flatten()?;
+        Some(mastervpn_core::connection::DirectSample {
+            received_bytes,
+            sent_bytes,
+        })
     }
     async fn find(
         &mut self,
@@ -315,6 +523,7 @@ impl Backend for LinuxBackend {
                 name: String::new(),
                 alias: String::new(),
                 wireguard: false,
+                counters: None,
                 up: message
                     .header
                     .flags
@@ -324,6 +533,9 @@ impl Backend for LinuxBackend {
                 match attribute {
                     LinkAttribute::IfName(name) => identity.name = name,
                     LinkAttribute::IfAlias(alias) => identity.alias = alias,
+                    LinkAttribute::Stats64(stats) => {
+                        identity.counters = Some((stats.rx_bytes, stats.tx_bytes))
+                    }
                     LinkAttribute::LinkInfo(info) => {
                         identity.wireguard = info
                             .iter()
@@ -349,7 +561,36 @@ impl Backend for LinuxBackend {
                 .execute(),
             true,
         )
-        .await
+        .await?;
+        // Some kernels (for example Ubuntu 24.04's 6.8) ignore IFLA_IFALIAS in an
+        // RTM_NEWLINK create, which would leave the device without its ownership
+        // mark. The exclusive create above makes this link ours, so set the alias
+        // on it by index; if that fails, remove it rather than leave it unowned.
+        let identity = self.find(name, None).await?.ok_or(EngineError::Netlink)?;
+        if !identity.wireguard || identity.name != name {
+            return Err(EngineError::OwnershipChanged);
+        }
+        if identity.alias == alias {
+            return Ok(());
+        }
+        let labelled = self
+            .netlink(
+                self.handle
+                    .link()
+                    .set(
+                        LinkUnspec::new_with_index(identity.index)
+                            .alias(alias)
+                            .build(),
+                    )
+                    .execute(),
+                false,
+            )
+            .await;
+        if let Err(error) = labelled {
+            let _ = self.delete(identity.index).await;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn configure(
@@ -411,9 +652,17 @@ impl Backend for LinuxBackend {
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
-        super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
-            .apply(index, table, plan)
-            .await
+        let routes = super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone());
+        match &self.domains {
+            // Re-adds learned host routes on a guarded retry's new link.
+            Some(state) => {
+                let learned = state.lock().await;
+                routes
+                    .apply_with(index, table, plan, Some(&domains::learned_routes(&learned)))
+                    .await
+            }
+            None => routes.apply(index, table, plan).await,
+        }
     }
 
     async fn remove_rules(&mut self, table: u32) -> Result<(), EngineError> {

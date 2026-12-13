@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buttonTag, roleTags } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { OpenVpnConnect } from "./OpenVpnConnect";
 import type { OpenVpnConnectionOptions } from "./bindings/models";
@@ -17,6 +18,7 @@ const options: OpenVpnConnectionOptions = {
       routes: [],
       routing: "serverAssigned",
       peerCount: 0,
+      legacyCrypto: false,
       warnings: [],
     },
   },
@@ -49,6 +51,7 @@ describe("OpenVPN connection review", () => {
               echo,
             },
           }}
+          dns={{ split: true, blockAppDns: true, servers: [] }}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}
@@ -67,30 +70,34 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={options}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
       />,
     );
     for (const text of [
-      "saved revision 2",
       "Traffic to protect",
       "All IPv4 and IPv6 traffic",
+      "All IPv4 traffic",
+      "If yours assigns only IPv4, choose All IPv4 traffic.",
       "Selected destinations",
       "Session credentials",
       "Username",
       "Password",
       "not saved to the profile",
-      "Restore networking",
+      "restore networking",
     ])
       expect(html).toContain(text);
     expect(html).toContain('value="0" selected=""');
-    expect(html).toContain('type="checkbox"');
-    expect(html).not.toContain('checked=""');
+    const [approval, lan] = roleTags(html, "checkbox");
+    expect(approval).toContain('aria-checked="false"');
+    expect(lan).toContain('aria-checked="false"');
+    expect(roleTags(html, "checkbox")).toHaveLength(2);
     expect(html).toContain("Allow system DNS lookup for this connection");
     expect(html).toContain("traffic protection is off");
     expect(html).toContain("retries and authentication replies");
-    expect(html).toContain('class="button primary" disabled=""');
+    expect(buttonTag(html, "Connect")).toContain('disabled=""');
     expect(html).toContain('type="password"');
     expect(html).not.toContain("BEGIN");
     expect(html).not.toContain('value="synthetic');
@@ -99,18 +106,23 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, remotes: options.remotes.slice(1) }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
       />,
     );
-    expect(html).not.toContain('type="checkbox"');
-    expect(html).not.toContain('class="button primary" disabled=""');
+    expect(roleTags(html, "checkbox")).toHaveLength(1);
+    expect(html).toContain("Allow access to my local network");
+    const connect = buttonTag(html, "Connect");
+    expect(connect).toContain('data-variant="default"');
+    expect(connect).not.toContain('disabled=""');
   });
   it("omits unused credential entry and disables submit when controller availability changes", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, requiresPassword: false }}
+        dns={{ split: true, blockAppDns: true, servers: [] }}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}
@@ -119,7 +131,30 @@ describe("OpenVPN connection review", () => {
     expect(html).toContain("stored client certificate and private key");
     expect(html).not.toContain('type="password"');
     expect(html).not.toContain("Session credentials");
-    expect(html).toContain('class="button primary" disabled=""');
+    expect(buttonTag(html, "Connect")).toContain('disabled=""');
     expect(html).toContain('role="alert">Controller unavailable');
+  });
+});
+
+describe("OpenVPN legacy encryption reminder", () => {
+  it("appears only for a profile whose user allowed legacy encryption", () => {
+    const render = (legacyCrypto: boolean) =>
+      renderToStaticMarkup(
+        <OpenVpnConnect
+          options={{
+            ...options,
+            profile: {
+              ...options.profile,
+              summary: { ...options.profile.summary, legacyCrypto },
+            },
+          }}
+          dns={{ split: true, blockAppDns: true, servers: [] }}
+          unavailable=""
+          onClose={() => {}}
+          onConnect={async () => null}
+        />,
+      );
+    expect(render(true)).toContain("Legacy encryption is allowed");
+    expect(render(false)).not.toContain("Legacy encryption");
   });
 });

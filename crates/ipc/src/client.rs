@@ -10,7 +10,7 @@ pub enum ClientError {
     )]
     NotRunning,
     #[error(
-        "Access to the controller was denied. Check the configured OS user and local socket permissions."
+        "You don't have permission to change VPN connections. Users signed in at this computer can connect; otherwise ask an administrator to allow your account."
     )]
     PermissionDenied,
     #[error("The controller did not respond in time.")]
@@ -20,7 +20,7 @@ pub enum ClientError {
     #[error("Desktop and controller protocol versions differ. Install matching versions.")]
     IncompatibleVersion,
     #[error(
-        "The controller connection was rejected or interrupted. Check the administrator-configured UID and matching app/controller versions."
+        "The controller connection was rejected or interrupted. Check that the app and controller versions match and that your account may use MasterVPN."
     )]
     InvalidResponse,
     #[error("The native controller for this operating system is not implemented yet.")]
@@ -74,7 +74,10 @@ pub async fn status() -> Result<ControllerStatus, ClientError> {
 
 pub async fn request(command: Command) -> Result<ControllerStatus, ClientError> {
     // Reject an accidental private query through the status/diagnostics interface.
-    if matches!(command, Command::Authentication { .. }) {
+    if matches!(
+        command,
+        Command::Authentication { .. } | Command::Logs { .. }
+    ) {
         return Err(ClientError::InvalidResponse);
     }
     exchange(command)
@@ -93,6 +96,14 @@ pub async fn authentication(
     validate_authentication(reply, &session_id)
 }
 
+/// The controller's log records after `after`.
+pub async fn logs(after: Option<u64>) -> Result<mastervpn_core::logs::LogBatch, ClientError> {
+    match exchange(Command::Logs { after }).await? {
+        Reply::Logs(batch) => Ok(batch),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
 fn validate_authentication(
     reply: Reply,
     session_id: &str,
@@ -104,7 +115,7 @@ fn validate_authentication(
                 .map_err(|_| ClientError::InvalidResponse)?;
             Ok(prompt)
         }
-        Reply::Status(_) => Err(ClientError::InvalidResponse),
+        Reply::Status(_) | Reply::Logs(_) => Err(ClientError::InvalidResponse),
     }
 }
 
@@ -113,6 +124,11 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     {
         use crate::{Request, SOCKET_PATH, frame};
         use tokio::net::UnixStream;
+        let limit = if matches!(command, Command::Logs { .. }) {
+            frame::MAX_LOG_BYTES
+        } else {
+            frame::MAX_STATUS_BYTES
+        };
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let mut stream =
                 UnixStream::connect(SOCKET_PATH)
@@ -140,7 +156,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
             frame::write(&mut stream, &request)
                 .await
                 .map_err(|_| ClientError::InvalidResponse)?;
-            let response = frame::read_bounded(&mut stream, frame::MAX_STATUS_BYTES)
+            let response = frame::read_bounded(&mut stream, limit)
                 .await
                 .map_err(|_| ClientError::InvalidResponse)?;
             validate_response(response, request.request_id)

@@ -9,7 +9,8 @@ serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 base64 = "0.22"
-ipnet = "2"
+ipnet = { version = "2", features = ["serde"] }
+idna = "1"
 thiserror = "2"
 ts-rs = { version = "11", features = ["serde-compat"] }
 uuid = { version = "1", features = ["v4"] }

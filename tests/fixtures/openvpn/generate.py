@@ -98,6 +98,26 @@ extensions = split(split(tbs[-1][1])[0][1])
 extensions.append(extensions[0])
 tbs[-1] = (0xa3, tlv(0x30, b''.join(tlv(*part) for part in extensions)))
 outer[0] = (0x30, b''.join(tlv(*part) for part in tbs))
-encoded = b64encode(tlv(0x30, b''.join(tlv(*part) for part in outer)))
-(ROOT / 'duplicate-extension.crt').write_bytes(b'-----BEGIN CERTIFICATE-----\n' + b'\n'.join(encoded[i:i+64] for i in range(0, len(encoded), 64)) + b'\n-----END CERTIFICATE-----\n')
+def write_pem(name, der):
+    encoded = b64encode(der)
+    (ROOT / name).write_bytes(b'-----BEGIN CERTIFICATE-----\n' + b'\n'.join(encoded[i:i+64] for i in range(0, len(encoded), 64)) + b'\n-----END CERTIFICATE-----\n')
+
+
+write_pem('duplicate-extension.crt', tlv(0x30, b''.join(tlv(*part) for part in outer)))
+
+# X.509 v1: no version field and no extensions, as older SoftEther/VPN Gate
+# profiles ship. cryptography always writes v3, so drop the version and re-sign
+# the shorter TBSCertificate; unlike the fixture above, its signature is valid.
+v1_key = ed25519.Ed25519PrivateKey.from_private_bytes(bytes(range(1, 33)))
+v1 = (x509.CertificateBuilder()
+      .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'Public test v1')]))
+      .issuer_name(issuer).public_key(v1_key.public_key())
+      .serial_number(int.from_bytes(sha256(b'v1').digest()[:16], 'big'))
+      .not_valid_before(START).not_valid_after(END)
+      .sign(issuer_key, algorithm=None).public_bytes(ser.Encoding.DER))
+outer = split(split(v1)[0][1])
+tbs = split(outer[0][1])
+assert tbs[0][0] == 0xa0 and all(tag != 0xa3 for tag, _ in tbs)
+body = tlv(0x30, b''.join(tlv(*part) for part in tbs[1:]))
+write_pem('v1.crt', tlv(0x30, body + tlv(*outer[1]) + tlv(0x03, b'\x00' + issuer_key.sign(body))))
 print('Generated public test certificates and intentionally disclosed test keys.')

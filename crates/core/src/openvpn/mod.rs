@@ -42,18 +42,40 @@ pub struct TunPlan {
     mtu: u16,
     addresses: Vec<TunnelAddress>,
     destinations: Vec<IpNet>,
+    /// IPv4, IPv6: whether the server both addresses and routes the family.
+    carried: [bool; 2],
     dns: DnsPlan,
+    /// Domains the server names as its own (search and split domains).
+    domains: Vec<String>,
 }
 
 impl TunPlan {
     /// `selected` and `expected_remote` must come from the user's pinned policy and
     /// independently authorized transport, never from this offer. Full means both /0s.
-    /// shortcut: require exact route coverage and subnet topology until the controller
-    /// can qualify selective route filtering, net30, and blocked address families.
+    /// Like WireGuard's AllowedIPs, the server's routes bound the selection: each
+    /// selected destination must lie inside them, and only the selection is routed
+    /// and guarded. Offered routes outside it stay on the ordinary path, so a user
+    /// can keep, for example, the local network off the tunnel. A selected family
+    /// the server neither addresses nor routes is left out (see `carries`) for
+    /// the caller to block; a selection with nothing carried is refused. Net30 (Core's
+    /// default without `topology`) is an IPv4 /30 whose gateway is the server's
+    /// peer address.
     pub fn compile(
         offer: &TunOffer,
         selected: &[IpNet],
         expected_remote: IpAddr,
+    ) -> Result<Self, TunPolicyError> {
+        Self::compile_with_dns(offer, selected, expected_remote, &[])
+    }
+
+    /// [`compile`](Self::compile), with DNS servers chosen by the user in
+    /// place of the server's when `dns` is not empty. Fails with
+    /// `PolicyError::DnsRequired` when no server the tunnel carries is left.
+    pub fn compile_with_dns(
+        offer: &TunOffer,
+        selected: &[IpNet],
+        expected_remote: IpAddr,
+        dns: &[IpAddr],
     ) -> Result<Self, TunPolicyError> {
         if offer.state != 2 || offer.error != 0 || offer.generation == 0 {
             return Err(TunPolicyError::NotPending);
@@ -61,6 +83,7 @@ impl TunPlan {
         if !(1..=2).contains(&offer.address_count)
             || offer.route_count > 256
             || offer.dns_count > 16
+            || offer.domain_count > 64
             || !(576..=9000).contains(&offer.mtu)
             || !(-1..=1_000_000).contains(&offer.route_metric)
         {
@@ -68,14 +91,17 @@ impl TunPlan {
         }
         let redirects = [flag(offer.redirect_ipv4)?, flag(offer.redirect_ipv6)?];
         let allowed = [flag(offer.allow_ipv4)?, flag(offer.allow_ipv6)?];
-        if flag(offer.allow_local_dns)? {
-            return Err(TunPolicyError::Unsupported);
-        }
+        // Core sets this whenever the server omits block-outside-dns, so most servers
+        // send it. It only permits local resolvers (Windows WFP uses it); the Linux
+        // guard still blocks all off-tunnel DNS, so it is validated and then ignored.
+        flag(offer.allow_local_dns)?;
         let remote = ip(offer.remote)?;
         if !usable_unicast(remote) || remote != expected_remote {
             return Err(TunPolicyError::Endpoint);
         }
-        if selected.is_empty() || selected.len() > MAX_DESTINATIONS {
+        // An empty selection is a map that sends only names through the
+        // tunnel: it routes the assigned resolvers and learned addresses.
+        if selected.len() > MAX_DESTINATIONS {
             return Err(PolicyError::DestinationLimit.into());
         }
         let selected = IpNet::aggregate(&selected.iter().map(IpNet::trunc).collect::<Vec<_>>());
@@ -88,8 +114,14 @@ impl TunPlan {
             if families[family] || !usable_host(address) || local == remote {
                 return Err(PolicyError::InvalidAddress.into());
             }
-            if flag(entry.net30)? {
-                return Err(TunPolicyError::Unsupported);
+            // Pinned Core tunprop.hpp passes net30 as local/30 with the peer as
+            // gateway; the gateway checks below keep both hosts in that /30.
+            if flag(entry.net30)?
+                && (local.is_ipv6()
+                    || entry.prefix != 30
+                    || (entry.gateway.family == 0 && entry.gateway.bytes == [0; 16]))
+            {
+                return Err(TunPolicyError::Malformed);
             }
             let gateway = if entry.gateway.family == 0 && entry.gateway.bytes == [0; 16] {
                 None
@@ -116,12 +148,6 @@ impl TunPlan {
                 return Err(TunPolicyError::Unsupported);
             }
         }
-        if selected
-            .iter()
-            .any(|prefix| !families[usize::from(prefix.addr().is_ipv6())])
-        {
-            return Err(PolicyError::AddressFamily.into());
-        }
         validate_redirects(offer.redirect_flags, redirects, families)?;
         let mut proposed = Vec::new();
         for entry in &offer.routes[..offer.route_count as usize] {
@@ -142,8 +168,28 @@ impl TunPlan {
                 proposed.push(network.parse().expect("constant network"));
             }
         }
-        let destinations = IpNet::aggregate(&proposed);
-        if destinations != selected {
+        let offered = IpNet::aggregate(&proposed);
+        // A family the server neither addresses nor routes is not carried; the
+        // caller blocks its part of the selection (RoutePlan::carried_by).
+        let mut carried = [false; 2];
+        for family in 0..2 {
+            carried[family] = families[family]
+                && offered
+                    .iter()
+                    .any(|route| usize::from(route.addr().is_ipv6()) == family);
+        }
+        let destinations: Vec<IpNet> = selected
+            .iter()
+            .copied()
+            .filter(|prefix| carried[usize::from(prefix.addr().is_ipv6())])
+            .collect();
+        if destinations.len() < selected.len().min(1) || !carried.contains(&true) {
+            return Err(PolicyError::AddressFamily.into());
+        }
+        if !destinations
+            .iter()
+            .all(|wanted| offered.iter().any(|route| route.contains(wanted)))
+        {
             return Err(TunPolicyError::Routes);
         }
         let mut servers = offer.dns[..offer.dns_count as usize].to_vec();
@@ -158,15 +204,45 @@ impl TunPlan {
             .iter()
             .map(|server| ip(server.address))
             .collect::<Result<Vec<_>, _>>()?;
-        let dns = DnsPlan::from_servers(&servers, &destinations)?;
+        let servers = if dns.is_empty() {
+            servers
+        } else {
+            dns.to_vec()
+        };
+        // A resolver the tunnel cannot reach is skipped, never used directly.
+        let servers: Vec<_> = servers
+            .into_iter()
+            .filter(|server| carried[usize::from(server.is_ipv6())])
+            .collect();
+        // Resolvers outside the selection are routed by the caller
+        // (RoutePlan::with_resolvers), never reached directly.
+        let dns = DnsPlan::assigned(&servers)?;
         Ok(Self {
             generation: offer.generation,
             remote,
             mtu: offer.mtu as u16,
             addresses,
             destinations,
+            carried,
             dns,
+            domains: offer.domains[..offer.domain_count as usize]
+                .iter()
+                .map(|name| {
+                    let length = name
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .ok_or(TunPolicyError::Malformed)?;
+                    std::str::from_utf8(&name[..length])
+                        .map(str::to_owned)
+                        .map_err(|_| TunPolicyError::Malformed)
+                })
+                .collect::<Result<_, _>>()?,
         })
+    }
+
+    /// Whether the tunnel carries IPv4 (`true`) or IPv6 (`false`) traffic.
+    pub fn carries(&self, ipv4: bool) -> bool {
+        self.carried[usize::from(!ipv4)]
     }
 
     pub fn generation(&self) -> u64 {
@@ -186,6 +262,10 @@ impl TunPlan {
     }
     pub fn dns(&self) -> &DnsPlan {
         &self.dns
+    }
+    /// Unchecked names: `AutomaticNames` keeps the valid ones.
+    pub fn domains(&self) -> &[String] {
+        &self.domains
     }
 }
 

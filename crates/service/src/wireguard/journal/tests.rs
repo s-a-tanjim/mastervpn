@@ -458,6 +458,55 @@ fn schema_four_requires_consistent_dns_intent_and_preserves_legacy_guards() {
 }
 
 #[test]
+fn a_record_with_the_most_domain_patterns_of_the_longest_names_round_trips() {
+    use mastervpn_core::{
+        config::parse_profile,
+        domain::{DomainRules, MAX_PATTERNS},
+        policy::{DnsPlan, RoutePlan, RouteSelection},
+    };
+    let directory = Directory::new();
+    let profile = parse_profile(zeroize::Zeroizing::new(
+        include_str!("../../../../../tests/fixtures/wireguard-test.conf").into(),
+    ))
+    .unwrap();
+    let routes = RoutePlan::compile(&profile.wireguard, RouteSelection::Full).unwrap();
+    let dns = DnsPlan::compile(&profile.wireguard, &routes).unwrap();
+    // `*.` and a 253-byte name: three 63-byte labels, then 56 bytes and `.test`.
+    let pattern = |index: usize| {
+        format!(
+            "*.{index:05}{}.{}.{}.{}.test",
+            "a".repeat(58),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(56)
+        )
+    };
+    let tunnel: Vec<String> = (0..MAX_PATTERNS / 2).map(pattern).collect();
+    let direct: Vec<String> = (MAX_PATTERNS / 2..MAX_PATTERNS).map(pattern).collect();
+    assert_eq!(tunnel[0].len(), 255);
+    let rules = DomainRules::compile(&tunnel, &direct, &[]).unwrap();
+    let guard = GuardPolicy::compile(&routes, &["192.0.2.2:51820".parse().unwrap()])
+        .unwrap()
+        .with_dns(dns)
+        .unwrap()
+        .with_domains(rules.clone(), "127.77.4.9".parse().unwrap())
+        .unwrap();
+    let mut journal = directory.open();
+    journal
+        .prepare_guarded(Uuid::new_v4(), guard.clone())
+        .unwrap();
+    drop(journal);
+    let size = fs::metadata(directory.path.join("device.json"))
+        .unwrap()
+        .len();
+    assert!(size > mastervpn_ipc::frame::MAX_MESSAGE_BYTES as u64 && size < MAX_RECORD_BYTES);
+    let reopened = directory.open();
+    let saved = reopened.record().unwrap().guard.as_ref().unwrap();
+    assert_eq!(saved, &guard);
+    assert_eq!(saved.domains().unwrap().rules(), &rules);
+}
+
+#[test]
 fn locks_against_other_openers_and_preserves_unfinished_work() {
     let directory = Directory::new();
     let mut journal = directory.open();

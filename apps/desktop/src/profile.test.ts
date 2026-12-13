@@ -3,6 +3,7 @@ import {
   MAX_PROFILE_BYTES,
   MAX_MATERIAL_BYTES,
   nameFromFile,
+  readEndpoint,
   validateFile,
   readUtf8,
   readMaterials,
@@ -68,5 +69,28 @@ describe("explicit material selection", () => {
     await expect(readUtf8(new File(["\uFEFFCA\r\n"], "ca.pem"))).resolves.toBe(
       "CA\r\n",
     );
+  });
+});
+
+describe("endpoint summaries", () => {
+  it("splits an OpenVPN endpoint from its transport", () => {
+    expect(readEndpoint("198.51.100.1:443 (tcp-client)")).toEqual({
+      address: "198.51.100.1:443",
+      transport: "TCP",
+    });
+    expect(readEndpoint("[2001:db8::4]:443 (tcp6-client)")).toEqual({
+      address: "[2001:db8::4]:443",
+      transport: "TCP · IPv6",
+    });
+    expect(readEndpoint("vpn.example.com:1194 (udp4)").transport).toBe(
+      "UDP · IPv4",
+    );
+  });
+
+  it("leaves a WireGuard endpoint whole", () => {
+    expect(readEndpoint("192.0.2.2:51820")).toEqual({
+      address: "192.0.2.2:51820",
+      transport: null,
+    });
   });
 });

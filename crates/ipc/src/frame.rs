@@ -6,6 +6,9 @@ use zeroize::Zeroizing;
 // A 256 KiB profile can expand sixfold when JSON uses Unicode escapes.
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
+/// A reply to `Command::Logs`; the controller keeps each batch under
+/// `mastervpn_core::logs::BATCH_BYTES`.
+pub const MAX_LOG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Error)]
 pub enum FrameError {
@@ -133,7 +136,8 @@ mod tests {
     async fn statistics_preserve_u64_precision_within_the_status_frame_limit() {
         use mastervpn_core::connection::model::{
             ConnectionHistory, ConnectionPhase, ConnectionSnapshot, ConnectionTransition,
-            FailureCode, HandshakeStatistics, ProtectionState, TrafficStatistics,
+            DirectTrafficStatistics, FailureCode, HandshakeStatistics, LatencyStatistics,
+            ProtectionState, TrafficStatistics,
         };
         let statistics = TrafficStatistics {
             sequence: u64::MAX.to_string(),
@@ -149,6 +153,16 @@ mod tests {
                 handshaken_peers: 64,
                 peer_count: 64,
                 latest_unix_seconds: Some(u64::MAX.to_string()),
+            }),
+            latency: Some(LatencyStatistics {
+                round_trip_micros: Some(u32::MAX),
+            }),
+            direct: Some(DirectTrafficStatistics {
+                received_bytes: u64::MAX.to_string(),
+                sent_bytes: u64::MAX.to_string(),
+                download_bytes_per_second: Some(u64::MAX.to_string()),
+                upload_bytes_per_second: Some(u64::MAX.to_string()),
+                totals_complete: false,
             }),
         };
         let history = ConnectionHistory {
@@ -183,8 +197,11 @@ mod tests {
                 checks,
                 connection: ConnectionSnapshot {
                     routing: Some(mastervpn_core::connection::model::SessionRouting {
+                        domains: None,
+                        dns: None,
                         mode: mastervpn_core::model::RoutingMode::Split,
                         destination_count: 256,
+                        local_networks_excluded: false,
                     }),
                     history: history.clone(),
                     statistics: Some(statistics.clone()),
@@ -218,11 +235,14 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             request_id: 9,
             command: crate::Command::Connect {
+                domains: None,
+                dns: None,
                 profile_id: "5be67ac8-94ea-4adf-ade0-86165d7a0c2e".into(),
                 profile_revision: 2,
                 source: Zeroizing::new(source.clone()),
                 allow_bootstrap_dns: false,
                 destinations: None,
+                allow_lan: false,
             },
         };
         let encoded = encode(&request).unwrap();
@@ -326,10 +346,14 @@ mod tests {
                 profile_id: "5be67ac8-94ea-4adf-ade0-86165d7a0c2e".into(),
                 profile_revision: 3,
                 configuration: crate::OpenVpnInput {
+                    domains: None,
+                    dns: None,
                     source: "client\n<key>synthetic-private-key</key>".to_owned().into(),
                     remote: 2,
                     allow_bootstrap_dns: false,
+                    allow_legacy_crypto: false,
                     destinations: vec!["10.0.0.0/8".into(), "fd00::/8".into()],
+                    allow_lan: false,
                     username: "synthetic-user".to_owned().into(),
                     password: "synthetic-password".to_owned().into(),
                     response: "synthetic-code".to_owned().into(),

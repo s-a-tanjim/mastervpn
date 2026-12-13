@@ -110,9 +110,9 @@ mod linux {
             ),
         ];
         result.push(if Path::new("/sys/module/wireguard").is_dir() {
-            check("wireguard-kernel", "WireGuard kernel support", CheckState::Detected, "The WireGuard kernel module is loaded. A real tunnel test is still required.")
+            check("wireguard-kernel", "WireGuard kernel support", CheckState::Detected, "The WireGuard kernel module is loaded.")
         } else {
-            check("wireguard-kernel", "WireGuard kernel support", CheckState::Unverified, "The module is not visible as loaded. This does not prove it is unsupported; run the isolated tunnel test on a qualified Linux machine.")
+            check("wireguard-kernel", "WireGuard kernel support", CheckState::Unverified, "The WireGuard kernel module is not loaded yet. Linux loads it when a WireGuard connection starts.")
         });
         let resolved = fs::metadata("/run/systemd/resolve/io.systemd.Resolve")
             .is_ok_and(|m| m.file_type().is_socket());
@@ -121,7 +121,7 @@ mod linux {
         } else {
             "The systemd-resolved socket was not found. The initial Linux backend requires systemd-resolved."
         }));
-        result.push(check("tunnel", "VPN engine and traffic protection", CheckState::Unverified, "Production VPN support and traffic protection have not been qualified. This readiness check does not test or change networking."));
+        result.push(check("tunnel", "VPN engine and traffic protection", CheckState::Unverified, "Checked for each connection: MasterVPN reports Connected only after it verifies routes, DNS and traffic protection. This check does not change networking."));
         result
     }
 }
