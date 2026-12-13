@@ -71,6 +71,13 @@ const text = (markup: string) =>
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+/** The "When you connect" card. */
+const outcome = (html: string) => html.slice(html.indexOf("When you connect"));
+/** What each exit takes without listing it, as the breakdown's tags say. */
+const scopes = (html: string) =>
+  [...html.matchAll(/data-scope="(tunnel|direct)"[^>]*>([^<]+)</g)].map(
+    ([, exit, tag]) => `${exit}: ${tag}`,
+  );
 /** The header's tags: whether the map is saved, changed or in use. */
 const state = (html: string) =>
   text(html.match(/class="routing-state[^"]*"[^>]*>([^]*?)<\/p>/)?.[1] ?? "");
@@ -92,7 +99,9 @@ describe("routing map", () => {
     expect(html).not.toContain("Whichever VPN is connected");
     expect(html).not.toContain('aria-label="Profile"');
     expect(html).toContain("Everything else");
-    expect(html).toContain("All traffic uses the tunnel.");
+    // Nothing goes direct, so only the tunnel has a column.
+    expect(scopes(html)).toEqual(["tunnel: All traffic"]);
+    expect(outcome(html)).not.toContain(">Direct<");
     expect(buttonTag(html, "Save")).toContain('disabled=""');
     expect(html).not.toContain("Remove saved map");
     expect(html).toContain("Add destination");
@@ -105,9 +114,8 @@ describe("routing map", () => {
     expect(html).not.toContain("<b>Office LAN</b>");
     expect(html).toContain("10.8.0.0/24");
     expect(html).toContain("Not connected, so it has no effect");
-    expect(html).toContain(
-      "1 network uses the tunnel; everything else goes direct.",
-    );
+    expect(outcome(html)).toMatch(/data-kind="network"[^>]*>10\.8\.0\.0\/24</);
+    expect(scopes(html)).toEqual(["direct: Everything else"]);
     const save = buttonTag(html, "Save");
     expect(save).toContain('data-variant="default"');
     expect(save).not.toContain('disabled=""');
@@ -128,11 +136,12 @@ describe("routing map", () => {
         ],
       },
     });
-    expect(html).toContain(
-      "All IPv4 uses the tunnel except 1 network; other IPv6 is blocked.",
-    );
-    expect(html).toContain("Other IPv6 is blocked while connected");
-    expect(html).not.toContain("Every other destination");
+    // One tag stands for the IPv4 networks around the one sent direct.
+    expect(scopes(html)).toEqual(["tunnel: All IPv4"]);
+    const shown = outcome(html);
+    expect(shown.match(/data-kind="network"/g)).toHaveLength(1);
+    expect(shown).toMatch(/data-kind="network"[^>]*>192\.168\.0\.0\/16</);
+    expect(shown).toContain("Other IPv6 blocked");
   });
 
   it("lists names apart from networks and states the limits of domain rules", () => {
@@ -155,18 +164,13 @@ describe("routing map", () => {
         ],
       },
     });
-    expect(html).toContain(
-      "All traffic uses the tunnel except 1 network and 2 domains.",
-    );
-    expect(html).toContain(
-      "All IPv4 and IPv6 traffic, except what goes direct.",
-    );
-    expect(html).toContain(
-      "Only these destinations use your ordinary connection.",
-    );
-    expect(html).toMatch(/data-kind="network"[^>]*>192\.168\.0\.0\/16</);
-    expect(html).toMatch(/data-kind="name"[^>]*>\*\.bank\.test</);
-    expect(html).toMatch(/data-kind="name"[^>]*>video\.test</);
+    expect(scopes(html)).toEqual(["tunnel: All traffic"]);
+    const shown = outcome(html);
+    expect(shown.match(/data-kind="network"/g)).toHaveLength(1);
+    expect(shown.match(/data-kind="name"/g)).toHaveLength(2);
+    expect(shown).toMatch(/data-kind="network"[^>]*>192\.168\.0\.0\/16</);
+    expect(shown).toMatch(/data-kind="name"[^>]*>\*\.bank\.test</);
+    expect(shown).toMatch(/data-kind="name"[^>]*>video\.test</);
     expect(html).toContain("video.test, *.bank.test");
     expect(html).toContain("the path is ignored");
     expect(buttonTag(html, "Save")).not.toContain('disabled=""');
@@ -247,9 +251,10 @@ describe("routing map", () => {
       },
     });
     expect(html).toContain("Unsaved changes");
-    expect(html).toContain(
-      "1 domain uses the tunnel; everything else goes direct.",
-    );
+    const shown = outcome(html);
+    expect(shown.match(/data-kind="[a-z]+"/g)).toHaveLength(1);
+    expect(shown).toMatch(/data-kind="name"[^>]*>example\.com</);
+    expect(scopes(html)).toEqual(["direct: Everything else"]);
     expect(buttonTag(html, "Save")).not.toContain('disabled=""');
   });
 
@@ -350,9 +355,12 @@ describe("one routing map for several profiles", () => {
     expect(buttonTag(html, "Save")).not.toContain('disabled=""');
     expect(html).toMatch(/<span class="routing-via">Work<\/span>/);
     expect(html).toContain('aria-label="Profile"');
-    expect(html).toContain(
-      "2 networks use the tunnel; everything else goes direct.",
-    );
+    expect(
+      [...outcome(html).matchAll(/data-kind="network"[^>]*>([^<]+)</g)].map(
+        ([, network]) => network,
+      ),
+    ).toEqual(["10.8.0.1/32", "10.20.0.0/16"]);
+    expect(scopes(html)).toEqual(["direct: Everything else"]);
   });
 
   it("shows only the wired and selected exits when there are many profiles", () => {
@@ -657,16 +665,28 @@ describe("DNS on the routing map", () => {
     expect(render()).not.toContain("routing-automatic");
   });
 
+  it("tags tunnel destinations an OpenVPN server has yet to route", () => {
+    const tag = "Server must route these";
+    expect(
+      render({ profiles: [openvpn], selected: openvpn, draft: split }),
+    ).toContain(tag);
+    // Everything through the tunnel needs no route of its own.
+    expect(render({ profiles: [openvpn], selected: openvpn })).not.toContain(
+      tag,
+    );
+    expect(render({ draft: split })).not.toContain(tag);
+  });
+
   it("counts lookups per DNS server in the breakdown", () => {
     const html = render({
       connectedId: "profile",
       session: { dns: sessionDns(), reconnecting: false },
     });
-    const outcome = html.slice(html.indexOf("When you connect"));
-    expect(outcome).toContain(
+    const shown = outcome(html);
+    expect(shown).toContain(
       '<span class="network-value text-foreground">10.8.0.1</span> 12 answered, 1 failed',
     );
-    expect(outcome).toContain(
+    expect(shown).toContain(
       '<span class="network-value text-foreground">192.168.1.1 (wlan0)</span> 3 answered<',
     );
     // Another profile's session says nothing about the selected one.
@@ -675,9 +695,7 @@ describe("DNS on the routing map", () => {
       connectedId: "ovpn",
       session: { dns: sessionDns(), reconnecting: false },
     });
-    expect(other.slice(other.indexOf("When you connect"))).not.toContain(
-      "answered",
-    );
+    expect(outcome(other)).not.toContain("answered");
   });
 });
 
@@ -828,9 +846,29 @@ describe("routing groups on the map", () => {
     expect(buttonTag(page, "Groups, has a problem")).toContain("data-issue");
   });
 
+  it("folds a long list in the breakdown behind a tag with its count", () => {
+    const tv = (networks: string, groups?: string[]): RoutingMap => ({
+      fallback: TUNNEL,
+      rules: [{ id: "tv", name: "TV", networks, exit: DIRECT, groups }],
+    });
+    const names = (html: string) =>
+      outcome(html).match(/data-kind="name"/g) ?? [];
+    const long = render({ draft: tv("", ["builtin:netflix"]) });
+    expect(names(long)).toHaveLength(6);
+    expect(outcome(long)).toMatch(
+      new RegExp(
+        `aria-expanded="false" aria-label="Show all ${size("builtin:netflix")} domains">\\+${size("builtin:netflix") - 6}<`,
+      ),
+    );
+    // Folding one name away would save nothing.
+    const seven = render({
+      draft: tv("a.test, b.test, c.test, d.test, e.test, f.test, g.test"),
+    });
+    expect(names(seven)).toHaveLength(7);
+    expect(outcome(seven)).not.toContain("Show all");
+  });
+
   it("says which entry applies where destinations overlap, only when some do", () => {
-    const outcome = (html: string) =>
-      html.slice(html.indexOf("When you connect"));
     const html = render({ draft: grouped });
     const shown = outcome(html);
     expect(shown).toContain("Applied where destinations overlap");

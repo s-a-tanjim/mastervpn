@@ -26,7 +26,6 @@ import {
   normalizeNetwork,
   projectMap,
   readEntry,
-  routingSentence,
   sameMap,
   sameRouting,
   storeApplied,
@@ -871,9 +870,6 @@ describe("domain rules", () => {
         summary,
       ).issues,
     ).toEqual([]);
-    expect(routingSentence(compiled)).toBe(
-      "2 networks and 2 domains use the tunnel; everything else goes direct",
-    );
     expect(domainSentence(compiled.domains)).toBe(
       "Domain rules: 2 patterns through the tunnel, 1 pattern direct.",
     );
@@ -1015,9 +1011,6 @@ describe("domain rules", () => {
         issues: [],
         valid: true,
       });
-      expect(routingSentence(compiled)).toBe(
-        "1 domain uses the tunnel; everything else goes direct",
-      );
     }
     expect(
       connectRouting(
@@ -1036,57 +1029,60 @@ describe("domain rules", () => {
     expect(direct.issues.map((issue) => issue.message)).toContain(
       "Nothing is wired to the tunnel. Connect at least one destination to it.",
     );
-    expect(routingSentence(direct)).toBe("Nothing uses the tunnel");
-    expect(
-      routingSentence(
-        compileRouting(
-          {
-            fallback: "direct",
-            rules: [
-              rule("office", "10.20.0.0/16", "tunnel"),
-              rule("sites", "example.com, *.example.org", "tunnel"),
-            ],
-          },
-          summary,
-        ),
-      ),
-    ).toBe(
-      "1 network and 2 domains use the tunnel; everything else goes direct",
-    );
+    expect(direct).toMatchObject({ destinations: [], valid: false });
+    expect(direct.domains?.tunnel).toEqual([]);
   });
 
   it("presents exclude mode as the tunnel minus its exceptions", () => {
-    const sentence = (rules: RoutingPlan["rules"], profile = summary) =>
-      routingSentence(compileRouting({ fallback: "tunnel", rules }, profile));
+    const shape = (rules: RoutingPlan["rules"], profile = summary) => {
+      const compiled = compileRouting({ fallback: "tunnel", rules }, profile);
+      return {
+        defaults: compiled.defaults,
+        direct: compiled.direct,
+        names: compiled.domains?.direct ?? [],
+        ipv6Blocked: compiled.ipv6Blocked,
+      };
+    };
+    const all = { ipv4: "tunnel", ipv6: "tunnel" };
     const home = rule("home", "192.168.0.0/16, fc00::/7", "direct");
-    const compiled = compileRouting(
-      { fallback: "tunnel", rules: [home] },
-      summary,
-    );
-    expect(compiled.direct).toEqual(["192.168.0.0/16", "fc00::/7"]);
-    expect(compiled.defaults).toEqual({ ipv4: "tunnel", ipv6: "tunnel" });
-    expect(sentence([home])).toBe(
-      "All traffic uses the tunnel except 2 networks",
-    );
+    expect(shape([home])).toEqual({
+      defaults: all,
+      direct: ["192.168.0.0/16", "fc00::/7"],
+      names: [],
+      ipv6Blocked: false,
+    });
     expect(
-      sentence([home, rule("sites", "video.test, *.bank.test", "direct")]),
-    ).toBe("All traffic uses the tunnel except 2 networks and 2 domains");
-    expect(sentence([rule("sites", "video.test", "direct")])).toBe(
-      "All traffic uses the tunnel except 1 domain",
-    );
-    expect(sentence([])).toBe("All traffic uses the tunnel");
+      shape([home, rule("sites", "video.test, *.bank.test", "direct")]),
+    ).toMatchObject({
+      defaults: all,
+      direct: ["192.168.0.0/16", "fc00::/7"],
+      names: ["*.bank.test", "video.test"],
+    });
+    expect(shape([rule("sites", "video.test", "direct")])).toMatchObject({
+      defaults: all,
+      direct: [],
+      names: ["video.test"],
+    });
+    expect(shape([])).toMatchObject({ defaults: all, direct: [], names: [] });
     expect(
-      sentence([
+      shape([
         rule("home", "192.168.0.0/16", "direct"),
         rule("v6", "::/0", "direct"),
       ]),
-    ).toBe("All IPv4 uses the tunnel except 1 network; other IPv6 is blocked");
+    ).toMatchObject({
+      defaults: { ipv4: "tunnel", ipv6: "direct" },
+      direct: ["192.168.0.0/16"],
+      ipv6Blocked: true,
+    });
     expect(
-      sentence([rule("v4", "0.0.0.0/0", "direct")], {
+      shape([rule("v4", "0.0.0.0/0", "direct")], {
         ...summary,
         dnsServers: [],
       }),
-    ).toBe("All IPv6 uses the tunnel; IPv4 goes direct");
+    ).toMatchObject({
+      defaults: { ipv4: "direct", ipv6: "tunnel" },
+      direct: [],
+    });
     // Nested inside a tunnel network, a direct network is still an exception.
     expect(
       compileRouting(

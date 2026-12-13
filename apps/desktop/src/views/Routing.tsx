@@ -26,13 +26,13 @@ import {
 } from "lucide-react";
 import type {
   DirectNetwork,
-  DirectStatistics,
   LatencyStatistics,
   ProfileRecord,
   SessionDns,
   TrafficStatistics,
 } from "../bindings/models";
 import { backend } from "../bridge";
+import { useDirectStatistics } from "../direct-statistics";
 import { formatLatency, formatRate } from "../traffic";
 import {
   MAX_DNS_SERVERS,
@@ -57,7 +57,6 @@ import {
   networkList,
   newRule,
   readEntry,
-  routingSentence,
   sameMap,
   sameRouting,
   type CompiledRouting,
@@ -96,19 +95,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Chips } from "@/components/app/chips";
 import { ResolverLookups, resolverName } from "@/components/app/resolvers";
-import {
-  FormError,
-  FormField,
-  FormWarning,
-  HelpText,
-} from "@/components/app/form-field";
+import { cn } from "@/lib/utils";
+import { FormError, FormField, FormWarning } from "@/components/app/form-field";
 import { Issues } from "./RoutingIssues";
 import { RuleEntries } from "./RoutingEntries";
 import { GroupsSheet, Overlaps, groupProblem } from "./RoutingGroups";
 
-const SHOWN_DESTINATIONS = 14;
-/** How often the Direct card reads its interface while the page shows. */
-const DIRECT_POLL_MILLIS = 1000;
+/** Networks or names listed in the breakdown before the rest fold away. */
+const SHOWN_CHIPS = 6;
 
 /** What the routing page reads from the active session. */
 type LiveSession = {
@@ -411,6 +405,15 @@ function Outcome({
     (!several && !compiled?.valid);
   const result = !marked && compiled?.valid ? compiled : null;
   const general = check.issues.filter((issue) => issue.target === "plan");
+  // The breakdown says what a fitting map sends; a sentence only says why
+  // there is none.
+  const note = marked
+    ? "Fix the marked parts of the map to see what it sends."
+    : !compiled
+      ? `${selected.name} is not on the map. It connects with the profile's own routing.`
+      : !compiled.valid
+        ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
+        : null;
   return (
     <Card
       className="routing-outcome gap-4"
@@ -438,15 +441,7 @@ function Outcome({
             </NativeSelect>
           </CardAction>
         )}
-        <CardDescription>
-          {marked
-            ? "Fix the marked parts of the map to see what it sends."
-            : !compiled
-              ? `${selected.name} is not on the map. It connects with the profile's own routing.`
-              : !compiled.valid
-                ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
-                : `${routingSentence(compiled)}.`}
-        </CardDescription>
+        {note && <CardDescription>{note}</CardDescription>}
       </CardHeader>
       <CardContent className="grid gap-4">
         {general.map((issue) => (
@@ -459,14 +454,17 @@ function Outcome({
             />
           </div>
         )}
-        {result && <Breakdown compiled={result} lookups={lookups} />}
-        {result && <Overlaps map={map} compiled={result} />}
-        {selected.summary.protocol === "OpenVPN" && !result?.full && (
-          <HelpText className="text-xs">
-            The server must route the tunnel destinations, which is checked when
-            you connect.
-          </HelpText>
+        {result && (
+          <Breakdown
+            key={selected.id}
+            compiled={result}
+            lookups={lookups}
+            serverRoutes={
+              selected.summary.protocol === "OpenVPN" && !result.full
+            }
+          />
         )}
+        {result && <Overlaps map={map} compiled={result} />}
         <DomainLimits
           wireguard={selected.summary.protocol === "WireGuard"}
           blockAppDns={blockAppDns}
@@ -476,98 +474,207 @@ function Outcome({
   );
 }
 
+/**
+ * What each exit takes, as lists and tags. A family the tunnel takes whole
+ * is one tag, and so is whatever goes direct without being listed.
+ */
 function Breakdown({
   compiled,
   lookups,
+  serverRoutes,
 }: {
   compiled: CompiledRouting;
   lookups?: SessionDns;
+  /** The server decides which routes exist, so the tunnel's are not certain. */
+  serverRoutes: boolean;
 }) {
-  const shown = compiled.destinations.slice(0, SHOWN_DESTINATIONS);
   const { ipv4, ipv6 } = compiled.defaults;
-  // Exclude mode: everything uses the tunnel apart from what is sent direct.
-  const except = ipv4 === "tunnel" && ipv6 === "tunnel";
-  const carved = ipv4 === "tunnel" || ipv6 === "tunnel" ? compiled.direct : [];
+  const all = compiled.full || (ipv4 === "tunnel" && ipv6 === "tunnel");
+  const whole = all
+    ? "All traffic"
+    : ipv4 === "tunnel"
+      ? "All IPv4"
+      : ipv6 === "tunnel"
+        ? "All IPv6"
+        : null;
+  const networks = all
+    ? []
+    : compiled.destinations.filter(
+        (network) => (network.includes(":") ? ipv6 : ipv4) === "direct",
+      );
+  const carved = whole ? compiled.direct : [];
   const tunnelNames = compiled.domains?.tunnel ?? [];
   const directNames = compiled.domains?.direct ?? [];
+  const blocked = compiled.ipv6Blocked && !all;
+  const rest = all
+    ? null
+    : ipv4 === "direct"
+      ? ipv6 === "direct" && !blocked
+        ? "Everything else"
+        : "Other IPv4"
+      : blocked
+        ? null
+        : "Other IPv6";
+  const direct =
+    carved.length > 0 ||
+    directNames.length > 0 ||
+    rest !== null ||
+    blocked ||
+    Boolean(lookups?.direct.length);
   return (
-    <div className="grid gap-px overflow-hidden rounded-lg border bg-border md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-      <div className="grid content-start gap-2 bg-card p-4">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
-          <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+    <div
+      className={cn(
+        "grid gap-px overflow-hidden rounded-lg border bg-border",
+        direct && "md:grid-cols-2",
+      )}
+    >
+      <div className="flex flex-col items-start gap-2.5 bg-card p-4">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 self-stretch">
+          {/* As tall as a tag, so both headings stay level when tags wrap. */}
+          <h3 className="flex min-h-5.5 items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <ShieldCheck className="size-3.5 text-primary" />
             Through the tunnel
           </h3>
-          {(compiled.destinations.length > 0 || tunnelNames.length > 0) && (
+          <div className="flex flex-wrap gap-1.5">
             <Badge variant="outline" className="font-normal">
               Blocked if the tunnel fails
             </Badge>
-          )}
-        </div>
-        {compiled.destinations.length === 0 ? null : compiled.full ? (
-          <p className="text-sm">All IPv4 and IPv6 traffic.</p>
-        ) : except ? (
-          <p className="text-sm">
-            All IPv4 and IPv6 traffic, except what goes direct.
-          </p>
-        ) : (
-          <>
-            <Chips className="routing-destinations" values={shown} />
-            {compiled.destinations.length > shown.length && (
-              <p className="text-xs text-muted-foreground">
-                and {compiled.destinations.length - shown.length} more networks.
-              </p>
+            {serverRoutes && (
+              <Badge
+                variant="outline"
+                className="font-normal"
+                title="Checked when you connect"
+              >
+                Server must route these
+              </Badge>
             )}
-          </>
+          </div>
+        </div>
+        {whole && (
+          <Badge variant="secondary" data-scope="tunnel">
+            {whole}
+          </Badge>
         )}
-        <Names values={tunnelNames} />
-        <ResolverLookups resolvers={lookups?.tunnel} />
+        <Listed
+          className="routing-destinations"
+          values={networks}
+          noun="networks"
+        />
+        <Listed
+          kind="name"
+          className="routing-names"
+          values={tunnelNames}
+          noun="domains"
+        />
+        <Lookups resolvers={lookups?.tunnel} />
       </div>
-      <div className="grid content-start gap-2 bg-card p-4">
-        <h3 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-          <Globe className="size-3.5" />
-          Direct
-        </h3>
-        {carved.length > 0 && (
-          <Chips
-            className="routing-direct"
-            values={carved.slice(0, SHOWN_DESTINATIONS)}
-            more={
-              carved.length > SHOWN_DESTINATIONS &&
-              `and ${carved.length - SHOWN_DESTINATIONS} more`
-            }
+      {direct && (
+        <div className="flex flex-col items-start gap-2.5 bg-card p-4">
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 self-stretch">
+            <h3 className="flex min-h-5.5 items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <Globe className="size-3.5" />
+              Direct
+            </h3>
+            {blocked && (
+              <Badge variant="outline" className="font-normal">
+                Other IPv6 blocked
+              </Badge>
+            )}
+          </div>
+          <Listed className="routing-direct" values={carved} noun="networks" />
+          <Listed
+            kind="name"
+            className="routing-names"
+            values={directNames}
+            noun="domains"
           />
-        )}
-        <Names values={directNames} />
-        <p className="text-sm">
-          {compiled.full
-            ? directNames.length > 0
-              ? "Only the addresses these names resolve to."
-              : "Nothing. No destination bypasses the tunnel."
-            : except
-              ? "Only these destinations use your ordinary connection."
-              : compiled.ipv6Blocked
-                ? "Other IPv4 destinations, including your local network, use your ordinary connection. Other IPv6 is blocked while connected, so it cannot bypass the tunnel."
-                : "Every other destination, including your local network, uses your ordinary connection."}
-        </p>
-        <ResolverLookups resolvers={lookups?.direct} />
-      </div>
+          {rest && (
+            <Badge
+              variant="secondary"
+              data-scope="direct"
+              title={
+                rest === "Everything else"
+                  ? "Including your local network"
+                  : undefined
+              }
+            >
+              {rest}
+            </Badge>
+          )}
+          <Lookups resolvers={lookups?.direct} />
+        </div>
+      )}
     </div>
   );
 }
 
-function Names({ values }: { values: string[] }) {
+/** A few chips; a tag opens the whole list, which scrolls in place. */
+function Listed({
+  values,
+  noun,
+  kind,
+  className,
+}: {
+  values: string[];
+  /** What the values are, in the plural, for the tag's accessible name. */
+  noun: string;
+  kind?: "network" | "name";
+  className?: string;
+}) {
+  const [open, setOpen] = useState(false);
   if (values.length === 0) return null;
-  return (
-    <Chips
-      kind="name"
-      className="routing-names"
-      values={values.slice(0, SHOWN_DESTINATIONS)}
-      more={
-        values.length > SHOWN_DESTINATIONS &&
-        `and ${values.length - SHOWN_DESTINATIONS} more names`
+  // Folding a single value away would save nothing.
+  const folds = values.length > SHOWN_CHIPS + 1;
+  const toggle = folds && (
+    <button
+      type="button"
+      className="routing-more inline-flex cursor-pointer items-center gap-0.5 rounded-full border px-2 py-0.5 text-xs font-medium text-foreground outline-none hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/50"
+      aria-expanded={open}
+      aria-label={
+        open ? `Show fewer ${noun}` : `Show all ${values.length} ${noun}`
       }
-    />
+      onClick={() => setOpen(!open)}
+    >
+      {open ? "Show fewer" : `+${values.length - SHOWN_CHIPS}`}
+      <ChevronDown
+        aria-hidden="true"
+        className={cn(
+          "size-3.5 text-muted-foreground transition-transform",
+          open && "rotate-180",
+        )}
+      />
+    </button>
+  );
+  if (!open)
+    return (
+      <Chips
+        kind={kind}
+        className={className}
+        values={folds ? values.slice(0, SHOWN_CHIPS) : values}
+        more={toggle}
+      />
+    );
+  return (
+    <>
+      <div
+        className="max-h-40 self-stretch overflow-y-auto rounded-md outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        tabIndex={0}
+      >
+        <Chips kind={kind} className={className} values={values} />
+      </div>
+      {toggle}
+    </>
+  );
+}
+
+/** A session's lookups per DNS server, at the foot of an exit's column. */
+function Lookups({ resolvers }: { resolvers?: SessionDns["tunnel"] }) {
+  if (!resolvers?.length) return null;
+  return (
+    <div className="mt-auto flex gap-3 self-stretch border-t pt-2.5">
+      <h4 className="text-xs font-medium text-muted-foreground">DNS</h4>
+      <ResolverLookups resolvers={resolvers} />
+    </div>
   );
 }
 
@@ -1613,38 +1720,6 @@ function DirectFacts({
       </div>
     </dl>
   );
-}
-
-/** Reads the Direct interface every second while the window shows. */
-function useDirectStatistics(): DirectStatistics | null {
-  const [statistics, setStatistics] = useState<DirectStatistics | null>(null);
-  useEffect(() => {
-    let current = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = () => {
-      if (document.visibilityState === "hidden") {
-        timer = setTimeout(read, DIRECT_POLL_MILLIS);
-        return;
-      }
-      backend
-        .directStatistics()
-        .then((value) => {
-          if (current) setStatistics(value);
-        })
-        .catch(() => {
-          if (current) setStatistics(null);
-        })
-        .finally(() => {
-          if (current) timer = setTimeout(read, DIRECT_POLL_MILLIS);
-        });
-    };
-    read();
-    return () => {
-      current = false;
-      clearTimeout(timer);
-    };
-  }, []);
-  return statistics;
 }
 
 /**

@@ -1292,50 +1292,6 @@ export function sameMap(a: RoutingMap, b: RoutingMap): boolean {
 
 const counted = (count: number, noun: string) =>
   `${count} ${noun}${count === 1 ? "" : "s"}`;
-const listed = (networks: number, domains: number) =>
-  [
-    networks > 0 && counted(networks, "network"),
-    domains > 0 && counted(domains, "domain"),
-  ]
-    .filter(Boolean)
-    .join(" and ");
-
-/** One line for toolbars and reviews. */
-export function routingSentence(compiled: CompiledRouting): string {
-  if (
-    compiled.destinations.length === 0 &&
-    (compiled.domains?.tunnel.length ?? 0) === 0
-  )
-    return "Nothing uses the tunnel";
-  const { ipv4, ipv6 } = compiled.defaults;
-  const domains = compiled.domains;
-  if (ipv4 === "tunnel" || ipv6 === "tunnel") {
-    // Exclude mode: the tunnel is the default and chosen destinations bypass it.
-    const scope =
-      ipv4 === ipv6
-        ? "All traffic"
-        : ipv4 === "tunnel"
-          ? "All IPv4"
-          : "All IPv6";
-    const except = listed(compiled.direct.length, domains?.direct.length ?? 0);
-    const rest =
-      ipv4 === ipv6
-        ? ""
-        : ipv4 === "direct"
-          ? "; IPv4 goes direct"
-          : compiled.ipv6Blocked
-            ? "; other IPv6 is blocked"
-            : "; IPv6 goes direct";
-    return `${scope} uses the tunnel${except && ` except ${except}`}${rest}`;
-  }
-  const count = compiled.destinations.length;
-  const tunneled = domains?.tunnel.length ?? 0;
-  const rest = compiled.ipv6Blocked
-    ? "other IPv4 goes direct and other IPv6 is blocked"
-    : "everything else goes direct";
-  return `${listed(count, tunneled)} ${count + tunneled === 1 ? "uses" : "use"} the tunnel; ${rest}`;
-}
-
 /** The connection review's line about domain rules, or null without any. */
 export function domainSentence(
   domains: DomainRulesInput | null,

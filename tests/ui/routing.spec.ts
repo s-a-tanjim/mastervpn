@@ -183,6 +183,12 @@ async function routingFixture(page: Page, others: string[] = []) {
   }, others);
 }
 
+/** The "When you connect" card and the tag for what an exit takes unlisted. */
+const outcomeOf = (page: Page) =>
+  page.getByRole("region", { name: "When you connect" });
+const scope = (page: Page, exit: "tunnel" | "direct") =>
+  outcomeOf(page).locator(`[data-scope="${exit}"]`);
+
 /** Drag a destination's dot the way a person does: press, travel, release. */
 async function dragDot(
   page: Page,
@@ -233,9 +239,10 @@ test("a destination wired to Direct is carved out of the tunnel and offered on c
   await expect(rule.locator(".routing-via")).toHaveText("Direct");
   await expect(map.locator('.routing-wire[data-exit="direct"]')).toHaveCount(1);
   await expect(map.getByText("Unsaved changes")).toBeVisible();
-  await expect(
-    map.getByText("All traffic uses the tunnel except 1 network."),
-  ).toBeVisible();
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  await expect(outcomeOf(page).locator("[data-kind]")).toHaveText([
+    "192.168.0.0/16",
+  ]);
 
   await save.click();
   await expect(map.locator(".routing-state")).toHaveText("Saved");
@@ -365,11 +372,12 @@ test("names in a destination become domain rules and are offered on connect", as
     "192.0.2.0/24",
   ]);
   await map.getByRole("radio", { name: "Direct" }).check();
-  await expect(
-    map.getByText(
-      "All traffic uses the tunnel except 1 network and 2 domains.",
-    ),
-  ).toBeVisible();
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  await expect(outcomeOf(page).locator("[data-kind]")).toHaveText([
+    "192.0.2.0/24",
+    "*.cdn.test",
+    "video.test",
+  ]);
   await map.getByRole("button", { name: "Save routing" }).click();
   await expect(map.locator(".routing-state")).toHaveText("Saved");
 
@@ -448,10 +456,12 @@ test("one map serves several profiles: a profile's own wires, else Tunnel's", as
   await map.getByRole("button", { name: "Save routing" }).click();
   await expect(map.locator(".routing-state")).toHaveText("Saved");
 
-  const outcome = page.getByRole("region", { name: "When you connect" });
-  await expect(outcome).toContainText(
-    "2 networks use the tunnel; everything else goes direct.",
-  );
+  const outcome = outcomeOf(page);
+  await expect(outcome.locator("[data-kind]")).toHaveText([
+    "10.8.0.1/32",
+    "10.20.0.0/16",
+  ]);
+  await expect(scope(page, "direct")).toHaveText("Everything else");
   await page.getByRole("button", { name: "Overview", exact: true }).click();
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   let dialog = page.getByRole("dialog", { name: "Connect Office" });
@@ -463,9 +473,9 @@ test("one map serves several profiles: a profile's own wires, else Tunnel's", as
 
   await page.getByRole("button", { name: "Routing", exact: true }).click();
   await outcome.getByLabel("Profile").selectOption({ label: "Japan" });
-  await expect(outcome).toContainText(
-    "All traffic uses the tunnel except 1 network.",
-  );
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  await expect(outcome.locator("[data-kind]")).toHaveText(["192.168.0.0/16"]);
+  await expect(scope(page, "direct")).toHaveCount(0);
   await page.getByRole("button", { name: "Overview", exact: true }).click();
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   dialog = page.getByRole("dialog", { name: "Connect Japan" });
@@ -591,11 +601,18 @@ test("a built-in group attached to a destination is offered on connect", async (
   );
   await map.getByRole("radio", { name: "Direct" }).check();
   await expect(rule.locator(".routing-node-text small")).toHaveText("Netflix");
-  await expect(
-    map.getByText(
-      `All traffic uses the tunnel except ${netflix.length} domains.`,
-    ),
-  ).toBeVisible();
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  // A long list folds behind a tag that opens it in place.
+  const names = outcomeOf(page).locator('[data-kind="name"]');
+  await expect(names).toHaveCount(6);
+  await outcomeOf(page)
+    .getByRole("button", { name: `Show all ${netflix.length} domains` })
+    .click();
+  await expect(names).toHaveCount(netflix.length);
+  await outcomeOf(page)
+    .getByRole("button", { name: "Show fewer domains" })
+    .click();
+  await expect(names).toHaveCount(6);
   await map.getByRole("button", { name: "Save routing" }).click();
   await expect(map.locator(".routing-state")).toHaveText("Saved");
 
