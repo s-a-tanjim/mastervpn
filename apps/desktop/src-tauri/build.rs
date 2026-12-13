@@ -16,6 +16,8 @@ fn main() {
             "rename_profile",
             "runtime_status",
             "direct_network",
+            "direct_statistics",
+            "controller_logs",
             "connect_profile",
             "wireguard_connection_options",
             "openvpn_connection_options",

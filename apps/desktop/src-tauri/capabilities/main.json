@@ -21,6 +21,8 @@
     "allow-rename-profile",
     "allow-runtime-status",
     "allow-direct-network",
+    "allow-direct-statistics",
+    "allow-controller-logs",
     "allow-connect-profile",
     "allow-wireguard-connection-options",
     "allow-openvpn-connection-options",
