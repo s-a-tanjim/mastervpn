@@ -35,7 +35,15 @@ jobs:
       - run: npm run build
       - run: npm run types:check
       - run: npm test
-      - run: cargo test --workspace --locked
+      # The desktop crate's lib unit-test executable cannot load on Windows
+      # (STATUS_ENTRYPOINT_NOT_FOUND: tauri-build embeds the Common Controls v6
+      # manifest in binaries only), so there only its integration tests run.
+      - if: runner.os != 'Windows'
+        run: cargo test --workspace --locked
+      - if: runner.os == 'Windows'
+        run: |
+          cargo test --workspace --locked --exclude mastervpn-desktop
+          cargo test -p mastervpn-desktop --tests --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check offline dependency inventories
         if: runner.os == 'Linux'
