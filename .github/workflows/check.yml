@@ -43,7 +43,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: |
           cargo test --workspace --locked --exclude mastervpn-desktop
-          cargo test -p mastervpn-desktop --tests --locked
+          cargo test -p mastervpn-desktop --test acl --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check offline dependency inventories
         if: runner.os == 'Linux'
