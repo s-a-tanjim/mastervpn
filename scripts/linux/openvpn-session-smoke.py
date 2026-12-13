@@ -2,6 +2,7 @@
 """Live OpenVPN qualification; launched only by the isolated shell harness."""
 import ctypes
 import ipaddress
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -567,7 +568,9 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
     counts_path = directory / 'dns.counts'
     require(not SOCKET.exists() and not JOURNAL.exists(), 'Previous controller state remains.')
     if authentication:
-        directory = directory / label
+        # OpenVPN refuses configuration lines over 256 characters, and this path
+        # is embedded in one, so the directory gets a short name.
+        directory = directory / hashlib.sha256(label.encode()).hexdigest()[:10]
         directory.mkdir(mode=0o700)
         for name in ('ca.crt', 'client.crt', 'client.key', 'server.crt', 'server.key'):
             (directory / name).write_bytes((directory.parent / name).read_bytes())
