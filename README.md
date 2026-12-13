@@ -18,6 +18,22 @@ Linux:
 
 Not yet qualified: live OpenVPN servers, split DNS in a VM, the complete GUI-to-tunnel flow in a desktop session, and real sleep/wake or MFA prompts. Windows ([notes](docs/windows.md)) and macOS ([notes](docs/macos.md)) exist as unverified code.
 
+## Install or update
+
+Linux (apt-based) and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.sh | sh
+```
+
+Windows (x64, PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.ps1 | iex
+```
+
+Rerun the same command to update. The scripts download the latest GitHub release, verify it against `SHA256SUMS`, and leave a newer installed version alone. They expect these assets: `mastervpn-<codename>-<arch>.deb`, `mastervpn-<version>-macos-<arch>.dmg` and `mastervpn-<version>-windows-x64.msi`. Pushing a `v*` tag publishes the Linux packages; the macOS and Windows packages are unbuilt outlines, so those scripts find nothing yet.
+
 ## Run
 
 Install Node.js from `.nvmrc`, Rust stable, and the native prerequisites in [the development guide](docs/development.md).
