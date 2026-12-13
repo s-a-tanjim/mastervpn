@@ -5,7 +5,8 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* Stock shadcn/ui "neutral" theme. Status colors are the only additions. */
+/* Stock shadcn/ui "neutral" theme. Status colors are the only additions, and
+   the dark chart colors are changed. */
 :root {
   --radius: 0.625rem;
   --background: oklch(1 0 0);
@@ -73,8 +74,10 @@
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.556 0 0);
-  --chart-1: oklch(0.488 0.243 264.376);
-  --chart-2: oklch(0.696 0.17 162.48);
+  /* Only the Traffic card uses these: Direct and Tunnel keep their light
+     hues, lightened to stay above 3:1 against the dark card (6.3 and 7.1). */
+  --chart-1: oklch(0.7 0.18 45);
+  --chart-2: oklch(0.7 0.12 184.7);
   --chart-3: oklch(0.769 0.188 70.08);
   --chart-4: oklch(0.627 0.265 303.9);
   --chart-5: oklch(0.645 0.246 16.439);

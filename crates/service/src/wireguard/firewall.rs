@@ -18,6 +18,20 @@ const MAX_OBJECTS: usize = 4096;
 const CHAIN: &str = "egress";
 /// Answers this host's own off-tunnel DNS at once (see `reject_local_dns`).
 const LOCAL_CHAIN: &str = "local_dns";
+/// Count this computer's traffic outside the tunnel (see `accounting`).
+const SENT_CHAIN: &str = "count_sent";
+const RECEIVED_CHAIN: &str = "count_received";
+/// Named counters, so one short listing reads them all.
+const DIRECT_SENT: &str = "direct_sent";
+const DIRECT_RECEIVED: &str = "direct_received";
+const TRANSPORT_SENT: &str = "transport_sent";
+const TRANSPORT_RECEIVED: &str = "transport_received";
+const COUNTERS: [&str; 4] = [
+    DIRECT_SENT,
+    DIRECT_RECEIVED,
+    TRANSPORT_SENT,
+    TRANSPORT_RECEIVED,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -46,6 +60,12 @@ pub(super) struct GuardPolicy {
     /// whose guards hold the rules.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     prefix_sets: bool,
+    /// Counting chains measure this computer's traffic outside the tunnel,
+    /// split into the VPN's transport and everything else. They only count:
+    /// their one verdict, return, ends counting. Absent in older journals,
+    /// whose guards lack them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    accounting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +155,7 @@ impl GuardPolicy {
             domains: None,
             reject_local_dns: true,
             prefix_sets: true,
+            accounting: true,
         };
         policy.validate()?;
         Ok(policy)
@@ -150,6 +171,7 @@ impl GuardPolicy {
             domains: None,
             reject_local_dns: true,
             prefix_sets: true,
+            accounting: true,
         };
         policy.validate()?;
         Ok(policy)
@@ -458,7 +480,96 @@ impl GuardPolicy {
         if blocks_dns && self.reject_local_dns {
             self.local_dns(&mut objects, id, index);
         }
+        if self.accounting {
+            self.accounting(&mut objects, id, index);
+        }
         objects
+    }
+
+    /// Counters of this computer's own traffic on every interface but the
+    /// tunnel and loopback, split into the VPN's transport and the rest.
+    ///
+    /// Sent traffic is counted in postrouting after the egress chain (a later
+    /// priority), so a packet the guard drops is never counted: only what
+    /// leaves. Forwarded packets carry their input interface there and are
+    /// left out, as received ones are by counting in the input hook: a routed
+    /// packet would otherwise count once on each side. Received traffic is
+    /// counted early in input, before any filter: it crossed the link either
+    /// way. The transport rules come first: WireGuard's encrypted packets
+    /// still name the tunnel as their input interface.
+    fn accounting(&self, objects: &mut Vec<Value>, id: Uuid, index: Option<u32>) {
+        let table = table_name(id);
+        for name in COUNTERS {
+            objects.push(json!({"counter": {"family": "inet", "table": table, "name": name}}));
+        }
+        let transport = if self.transport == Some(TransportProtocol::Tcp) {
+            "tcp"
+        } else {
+            "udp"
+        };
+        for (chain, hook, prio, sent) in [
+            (SENT_CHAIN, "postrouting", 301, true),
+            (RECEIVED_CHAIN, "input", -300, false),
+        ] {
+            objects.push(
+                json!({"chain": {"family": "inet", "table": table, "name": chain,
+                    "type": "filter", "hook": hook, "prio": prio, "policy": "accept"}}),
+            );
+            let mut rule = |tag: &str, expr: Vec<Value>| {
+                objects.push(json!({"rule": {
+                    "family": "inet", "table": table, "chain": chain,
+                    "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
+                }}))
+            };
+            let (interface, name, address, port) = if sent {
+                ("oif", "oifname", "daddr", "dport")
+            } else {
+                ("iif", "iifname", "saddr", "sport")
+            };
+            rule(
+                "loopback",
+                vec![equal(meta(name), json!("lo")), json!({"return": null})],
+            );
+            if let Some(index) = index {
+                rule(
+                    "tunnel",
+                    vec![
+                        equal(meta(interface), json!(index)),
+                        json!({"return": null}),
+                    ],
+                );
+            }
+            for endpoint in &self.endpoints {
+                let family = if endpoint.is_ipv4() { "ip" } else { "ip6" };
+                let mut expressions = Vec::new();
+                if sent {
+                    // Only the session's own sockets carry its mark.
+                    expressions.push(equal(meta("mark"), json!(routing::table_id(id).get())));
+                }
+                expressions.extend([
+                    equal(payload(family, address), json!(endpoint.ip().to_string())),
+                    equal(payload(transport, port), json!(endpoint.port())),
+                    json!({"counter": if sent { TRANSPORT_SENT } else { TRANSPORT_RECEIVED }}),
+                    json!({"return": null}),
+                ]);
+                rule("transport", expressions);
+            }
+            if sent {
+                // Locally made packets have no input interface, so the match
+                // fails for them; 0 is never an interface's index.
+                rule(
+                    "forwarded",
+                    vec![
+                        json!({"match": {"op": "!=", "left": meta("iif"), "right": 0}}),
+                        json!({"return": null}),
+                    ],
+                );
+            }
+            rule(
+                "direct",
+                vec![json!({"counter": if sent { DIRECT_SENT } else { DIRECT_RECEIVED }})],
+            );
+        }
     }
 
     /// Split DNS: the forwarder's sockets carry the session's routing mark,
@@ -692,6 +803,8 @@ pub(super) enum Listing<'a> {
     Flowtables,
     /// One inet table with everything in it.
     Table(&'a str),
+    /// The named counters of one inet table, and nothing else.
+    Counters(&'a str),
 }
 
 pub(super) trait Nft {
@@ -759,6 +872,7 @@ impl Nft for LinuxNft {
             Listing::Tables => &["-j", "-n", "list", "tables"],
             Listing::Flowtables => &["-j", "-n", "list", "flowtables"],
             Listing::Table(name) => &["-j", "-n", "list", "table", "inet", name],
+            Listing::Counters(name) => &["-j", "-n", "list", "counters", "table", "inet", name],
         };
         self.helper(args, None, cancellable).await
     }
@@ -828,6 +942,35 @@ impl<N: Nft> Firewall<N> {
             return Err(EngineError::FirewallConflict);
         }
         Ok(())
+    }
+
+    /// This computer's traffic outside the tunnel since the guard was
+    /// installed, (received, sent) bytes, from one short listing. `None` for
+    /// a guard without counters. Never part of a verification.
+    pub async fn direct_counters(&self, id: Uuid) -> Result<Option<(u64, u64)>, EngineError> {
+        let name = table_name(id);
+        let snapshot = Snapshot::read(&self.nft.list(Listing::Counters(&name), true).await?)?;
+        let bytes = |counter: &str| -> Result<Option<u64>, EngineError> {
+            let mut found = snapshot.objects.iter().filter_map(|object| {
+                object.get("counter").filter(|value| {
+                    value["family"] == "inet" && value["table"] == name && value["name"] == counter
+                })
+            });
+            let Some(value) = found.next() else {
+                return Ok(None);
+            };
+            if found.next().is_some() {
+                return Err(EngineError::FirewallVerification);
+            }
+            value["bytes"]
+                .as_u64()
+                .map(Some)
+                .ok_or(EngineError::FirewallVerification)
+        };
+        Ok(match (bytes(DIRECT_RECEIVED)?, bytes(DIRECT_SENT)?) {
+            (Some(received), Some(sent)) => Some((received, sent)),
+            _ => None,
+        })
     }
 
     pub async fn arm(&self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
@@ -1123,7 +1266,10 @@ impl Snapshot {
             if value.get(if kind == "table" { "name" } else { "table" }) != Some(&json!(name)) {
                 continue;
             }
-            if !matches!(kind.as_str(), "table" | "chain" | "rule" | "set") {
+            if !matches!(
+                kind.as_str(),
+                "table" | "chain" | "rule" | "set" | "counter"
+            ) {
                 return Err(EngineError::FirewallConflict);
             }
             result.push(object.clone());
@@ -1161,6 +1307,7 @@ impl Snapshot {
             .ok_or(EngineError::FirewallVerification)?;
         for object in &mut actual {
             let is_set = object.get("set").is_some();
+            let is_counter = object.get("counter").is_some();
             let value = object
                 .as_object_mut()
                 .unwrap()
@@ -1172,6 +1319,17 @@ impl Snapshot {
             value.remove("handle");
             if value.get("flags") == Some(&json!([])) {
                 value.remove("flags");
+            }
+            // A counter's values change with every packet; only its presence
+            // and identity are compared.
+            if is_counter {
+                for field in ["packets", "bytes"] {
+                    value
+                        .remove(field)
+                        .as_ref()
+                        .and_then(Value::as_u64)
+                        .ok_or(EngineError::FirewallVerification)?;
+                }
             }
             if is_set && PREFIX_SETS.contains(&value["name"].as_str().unwrap_or_default()) {
                 let ipv4 = value["type"] == "ipv4_addr";
@@ -1213,7 +1371,7 @@ impl Snapshot {
                     }
                     normalize_interface_index(expression, |name| {
                         let name = std::ffi::CString::new(name).ok()?;
-                        // nft 1.0.x renders oif indices as names even with -n.
+                        // nft 1.0.x renders oif/iif indices as names even with -n.
                         // SAFETY: the CString is live and NUL terminated.
                         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
                         (index != 0).then_some(index)
@@ -1276,13 +1434,16 @@ fn normalize_interface_index(
     let Some(condition) = expression.get_mut("match") else {
         return Ok(());
     };
-    if condition["left"] != meta("oif") {
+    if condition["left"] != meta("oif") && condition["left"] != meta("iif") {
         return Ok(());
     }
+    // nft 1.0.9 lists `iif != 0`, which no interface's index can equal, as
+    // "0": the one place an index of 0 is expected.
+    let unset = condition["left"] == meta("iif") && condition["op"] == "!=";
     if let Some(name) = condition["right"].as_str() {
         let index = resolve(name)
             .or_else(|| name.parse::<u32>().ok())
-            .filter(|index| *index > 0)
+            .filter(|index| *index > 0 || unset)
             .ok_or(EngineError::FirewallVerification)?;
         condition["right"] = json!(index);
     }

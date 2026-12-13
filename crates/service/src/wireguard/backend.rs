@@ -483,6 +483,20 @@ impl Backend for LinuxBackend {
             .release(id)
             .await
     }
+    async fn direct_counters(
+        &mut self,
+        id: uuid::Uuid,
+    ) -> Option<mastervpn_core::connection::DirectSample> {
+        let (received_bytes, sent_bytes) = super::firewall::Firewall::new(self.cancelled.clone())
+            .direct_counters(id)
+            .await
+            .ok()
+            .flatten()?;
+        Some(mastervpn_core::connection::DirectSample {
+            received_bytes,
+            sent_bytes,
+        })
+    }
     async fn find(
         &mut self,
         name: &str,

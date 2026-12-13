@@ -255,6 +255,14 @@ export type LatencyStatistics = {
   roundTripMicros: number | null;
 };
 
+export type DirectTrafficStatistics = {
+  receivedBytes: string;
+  sentBytes: string;
+  downloadBytesPerSecond: string | null;
+  uploadBytesPerSecond: string | null;
+  totalsComplete: boolean;
+};
+
 export type TrafficStatistics = {
   sequence: string;
   elapsedMillis: string;
@@ -270,6 +278,12 @@ export type TrafficStatistics = {
    * Present when the session has a tunnel DNS server and a probe finished.
    */
   latency?: LatencyStatistics;
+  /**
+   * This computer's own traffic outside the tunnel, the VPN's transport
+   * excluded, counted by the session's firewall guard in the same sample
+   * as the tunnel counters. Absent until the guard's counters are read.
+   */
+  direct?: DirectTrafficStatistics;
 };
 
 export type ConnectionTransition = {

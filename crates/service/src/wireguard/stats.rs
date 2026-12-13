@@ -94,6 +94,7 @@ impl DeviceStats {
                 latest_unix_seconds: self.latest_handshake,
             }),
             latency: None,
+            direct: None,
         }
     }
 

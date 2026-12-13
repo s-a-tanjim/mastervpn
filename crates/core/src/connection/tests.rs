@@ -146,6 +146,7 @@ fn counters(received_bytes: u64, sent_bytes: u64) -> CounterSample {
         sent_bytes,
         handshake: None,
         latency: None,
+        direct: None,
     }
 }
 

@@ -244,11 +244,15 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         if observation.connected() {
                             // Report Connected only after a fresh host check.
                             self.host.verify().await.map_err(failure)?;
+                            let mut statistics = observation.statistics();
+                            if let Some(sample) = &mut statistics {
+                                sample.direct = self.host.backend.direct_counters(self.host.id).await;
+                            }
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true, routes_verified: true,
                                 dns_verified: true, ipv6_verified: true,
                                 protection: ProtectionState::Enforcing,
-                                statistics: observation.statistics(),
+                                statistics,
                             }));
                         }
                         if tokio::time::Instant::now() >= deadline {
@@ -320,12 +324,13 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             Ok(Progress::Authentication(event)) => event,
             Ok(Progress::Observation(value)) if value.connected() => {
                 let latency = self.host.backend.latency();
-                value
-                    .statistics()
-                    .map_or(Event::StatisticsUnavailable, |mut sample| {
-                        sample.latency = latency;
-                        Event::Observed(sample)
-                    })
+                let Some(mut sample) = value.statistics() else {
+                    return Event::StatisticsUnavailable;
+                };
+                sample.latency = latency;
+                // The engine's counters were just read; these join that sample.
+                sample.direct = self.host.backend.direct_counters(self.host.id).await;
+                Event::Observed(sample)
             }
             Ok(_) => self.failed_event(FailureCode::PeerUnreachable),
             Err(code) => self.failed_event(code),

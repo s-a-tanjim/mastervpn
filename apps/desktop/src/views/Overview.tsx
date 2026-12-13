@@ -12,6 +12,7 @@ import {
   connectionLabel,
   protectionLabel,
 } from "../connection";
+import { useDirectTraffic } from "../direct-statistics";
 import { routingLabel } from "../profile";
 import { formatDuration, type TrafficHistory } from "../traffic";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
@@ -57,6 +58,8 @@ export function Overview({
 }) {
   const connection = status?.connection;
   const active = Boolean(connection?.session);
+  // Read only while the traffic card shows.
+  const direct = useDirectTraffic(Boolean(connection?.statistics));
   const needsAttention = Boolean(
     connection &&
     (active ||
@@ -262,7 +265,11 @@ export function Overview({
         </Card>
       </section>
       {failure && <FormWarning role="alert">{failure}</FormWarning>}
-      <Traffic statistics={connection?.statistics ?? null} history={history} />
+      <Traffic
+        statistics={connection?.statistics ?? null}
+        history={history}
+        direct={direct}
+      />
       {newerSettings && (
         <FormWarning>
           Connected with older settings. Reconnect to apply the saved ones.

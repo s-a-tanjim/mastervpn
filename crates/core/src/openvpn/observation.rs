@@ -71,6 +71,7 @@ impl EngineObservation {
                 sent_bytes: value.tun_bytes_out,
                 handshake: None,
                 latency: None,
+                direct: None,
             }),
         })
     }
@@ -166,6 +167,7 @@ mod tests {
                 sent_bytes: 42,
                 handshake: None,
                 latency: None,
+                direct: None,
             }
         );
         let without_stats = EngineObservation::compile(&Snapshot {

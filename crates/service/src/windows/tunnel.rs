@@ -388,6 +388,7 @@ impl WindowsTunnel {
                 latest_unix_seconds: peers.iter().filter_map(|p| p.last_handshake).max(),
             }),
             latency: None,
+            direct: None,
         })
     }
 

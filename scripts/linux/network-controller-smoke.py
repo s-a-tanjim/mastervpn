@@ -158,8 +158,18 @@ def check_retry_policy(before, after):
     require(after.get("interfaceId") != before.get("interfaceId"), "Retry reused its old interface generation.")
 
 
+def routing_scope(snapshot):
+    """The session's routing summary without its DNS activity, which changes as names resolve."""
+    routing = dict(snapshot.get("routing") or {})
+    dns = routing.pop("dns", None)
+    if dns is not None:
+        require([server["address"] for server in dns["tunnel"]] == ["10.200.0.2", "fdc0:200::2"],
+                "Controller reported DNS servers other than the profile's.")
+    return routing
+
+
 def check_selected_policy(snapshot, record, destinations):
-    require(snapshot.get("routing") == {"mode": "split", "destinationCount": len(destinations),
+    require(routing_scope(snapshot) == {"mode": "split", "destinationCount": len(destinations),
                                        "localNetworksExcluded": False},
             "Controller did not report the selected session scope.")
     require(record["routing"] is True and record["guard"]["destinations"] == destinations,
@@ -299,7 +309,7 @@ def isolated_test(binary, profile_path, counts_path):
                         require(len(route) == 1 and route[0]["dev"] == device, "Unexpected selected/bypassed route.")
                 check_dns_blocked()
             else:
-                require(connected.get("routing") == {"mode": "full", "destinationCount": 2,
+                require(routing_scope(connected) == {"mode": "full", "destinationCount": 2,
                                                      "localNetworksExcluded": False},
                         "Controller omitted the full-session routing summary.")
             require(record["version"] == 6, "Missing session ownership journal.")

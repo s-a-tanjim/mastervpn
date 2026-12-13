@@ -210,6 +210,7 @@ async fn publishes_samples_and_marks_a_slow_inspection_stale_without_losing_comm
             sent_bytes: 20,
             handshake: None,
             latency: None,
+            direct: None,
         }),
         inspection_gate: Some(gate.clone()),
         ..Log::default()

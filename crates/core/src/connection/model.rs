@@ -99,6 +99,25 @@ pub struct TrafficStatistics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub latency: Option<LatencyStatistics>,
+    /// This computer's own traffic outside the tunnel, the VPN's transport
+    /// excluded, counted by the session's firewall guard in the same sample
+    /// as the tunnel counters. Absent until the guard's counters are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub direct: Option<DirectTrafficStatistics>,
+}
+
+/// Traffic outside the tunnel, with the same rules as the tunnel's figures:
+/// rates cover the same window as the tunnel's and are absent when the
+/// tunnel's are, or when this sample has no reading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectTrafficStatistics {
+    pub received_bytes: String,
+    pub sent_bytes: String,
+    pub download_bytes_per_second: Option<String>,
+    pub upload_bytes_per_second: Option<String>,
+    pub totals_complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

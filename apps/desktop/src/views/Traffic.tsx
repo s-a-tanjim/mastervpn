@@ -1,48 +1,95 @@
 import type { ReactNode } from "react";
-import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
-import type { TrafficStatistics } from "../bindings/models";
+import { ArrowDown, ArrowUp, Globe, ShieldCheck } from "lucide-react";
 import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ReferenceLine,
+  XAxis,
+  YAxis,
+} from "recharts";
+import type { TrafficStatistics } from "../bindings/models";
+import type { DirectTraffic } from "../direct-statistics";
+import {
+  decimal,
   formatBytes,
   formatLatency,
   formatRate,
   handshakeTime,
   HISTORY_MILLIS,
+  measuredDirect,
+  outsideTunnel,
+  splitHistory,
+  tunnelShare,
+  type SplitPoint,
   type TrafficHistory,
 } from "../traffic";
-import { Card, CardContent, CardFooter } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   ChartContainer,
   ChartTooltip,
-  ChartTooltipContent,
   type ChartConfig,
 } from "@/components/ui/chart";
 
+const TUNNEL = "var(--chart-2)";
+const DIRECT = "var(--chart-1)";
 const chartConfig = {
-  download: { label: "Download", color: "var(--chart-2)" },
-  upload: { label: "Upload", color: "var(--chart-1)" },
+  tunnel: { label: "Tunnel", color: TUNNEL },
+  direct: { label: "Direct", color: DIRECT },
 } satisfies ChartConfig;
 
+/** Download counts up from the baseline and upload down, on one scale. */
 type ChartPoint = {
   seconds: number;
-  download: number | null;
-  upload: number | null;
+  tunnelDown: number | null;
+  directDown: number | null;
+  tunnelUp: number | null;
+  directUp: number | null;
 };
+const GAP = {
+  tunnelDown: null,
+  directDown: null,
+  tunnelUp: null,
+  directUp: null,
+};
+const up = (value: bigint | null) => (value === null ? null : -Number(value));
+const down = (value: bigint | null) => (value === null ? null : Number(value));
 
 /** Seconds before now; a null point breaks the line across missing samples. */
-function chartData(history: TrafficHistory): ChartPoint[] {
+function chartData(points: readonly SplitPoint[], now: number): ChartPoint[] {
   const data: ChartPoint[] = [];
-  for (const point of history.points) {
-    const seconds = -(history.now - point.at) / 1000;
+  for (const point of points) {
+    const seconds = -(now - point.at) / 1000;
     if (point.breakBefore && data.length > 0)
-      data.push({ seconds: seconds - 0.001, download: null, upload: null });
+      data.push({ seconds: seconds - 0.001, ...GAP });
     data.push({
       seconds,
-      download: point.download === null ? null : Number(point.download),
-      upload: point.upload === null ? null : Number(point.upload),
+      tunnelDown: down(point.download),
+      directDown: down(point.directDownload),
+      tunnelUp: up(point.upload),
+      directUp: up(point.directUpload),
     });
   }
   return data;
 }
+
+/** The tallest stack each way, in bytes per second. */
+function peaks(data: readonly ChartPoint[]) {
+  let download = 0;
+  let upload = 0;
+  for (const point of data) {
+    download = Math.max(
+      download,
+      (point.tunnelDown ?? 0) + (point.directDown ?? 0),
+    );
+    upload = Math.max(upload, -(point.tunnelUp ?? 0) - (point.directUp ?? 0));
+  }
+  return { download, upload };
+}
+
+/** The smaller direction keeps this much of the larger one's room. */
+const MIN_SIDE = 0.25;
 
 const WINDOW = HISTORY_MILLIS / 1000;
 const TICKS = [-300, -240, -180, -120, -60, 0];
@@ -74,205 +121,447 @@ function EdgeTick({
     </text>
   );
 }
-function sampleLabel(payload: unknown) {
-  const point = (payload as Array<{ payload?: ChartPoint }> | undefined)?.[0]
-    ?.payload;
-  const ago = -(point?.seconds ?? 0);
-  return ago < 1 ? "Now" : `${Math.round(ago)} s ago`;
+
+const rate = (value: number) => formatRate(BigInt(Math.round(Math.abs(value))));
+
+/** One sample: each path's download and upload, and nothing for a gap. */
+function SampleTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: ReadonlyArray<{ payload?: ChartPoint }>;
+}) {
+  const point = payload?.[0]?.payload;
+  if (!active || !point) return null;
+  const rows = (
+    [
+      ["tunnel", point.tunnelDown, point.tunnelUp],
+      ["direct", point.directDown, point.directUp],
+    ] as const
+  ).filter(([, download, upload]) => download !== null || upload !== null);
+  if (rows.length === 0) return null;
+  const ago = -point.seconds;
+  return (
+    <div className="grid gap-1.5 rounded-lg border border-border/50 bg-background px-2.5 py-1.5 text-xs shadow-xl">
+      <div className="font-medium">
+        {ago < 1 ? "Now" : `${Math.round(ago)} s ago`}
+      </div>
+      <div className="grid grid-cols-[auto_auto_auto] items-center gap-x-4 gap-y-1.5">
+        <span />
+        <ArrowDown
+          aria-label="Download"
+          className="size-3 justify-self-end text-muted-foreground"
+        />
+        <ArrowUp
+          aria-label="Upload"
+          className="size-3 justify-self-end text-muted-foreground"
+        />
+        {rows.map(([key, download, upload]) => (
+          <div key={key} className="contents">
+            <span className="flex items-center gap-1.5 text-muted-foreground">
+              <span
+                aria-hidden="true"
+                className="size-2.5 rounded-[2px]"
+                style={{ background: chartConfig[key].color }}
+              />
+              {chartConfig[key].label}
+            </span>
+            {[download, upload].map((value, index) => (
+              <span
+                key={index}
+                className="justify-self-end font-mono font-medium tabular-nums"
+              >
+                {value === null ? "" : rate(value)}
+              </span>
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 }
 
-/** One card for a session's measurements; absent when nothing is measured. */
+/** The tunnel's share and the rest, as labels that add up. */
+function shares(share: number): { tunnel: string; direct: string } {
+  const rounded = Math.round(share);
+  if (share > 0 && rounded === 0) return { tunnel: "<1%", direct: ">99%" };
+  if (share < 100 && rounded === 100) return { tunnel: ">99%", direct: "<1%" };
+  return { tunnel: `${rounded}%`, direct: `${100 - rounded}%` };
+}
+
+/**
+ * WebKit does not resolve var() in SVG presentation attributes, so the
+ * areas and the baseline take their colours from CSS properties instead.
+ */
+const AREA_COLORS = {
+  tunnel:
+    "[&_.recharts-area-area]:fill-(--color-tunnel) [&_.recharts-area-curve]:stroke-(--color-tunnel)",
+  direct:
+    "[&_.recharts-area-area]:fill-(--color-direct) [&_.recharts-area-curve]:stroke-(--color-direct)",
+};
+/** The hovered point's dot; it is drawn outside the area's own layer. */
+const DOT_COLORS = {
+  tunnel: "fill-(--color-tunnel)",
+  direct: "fill-(--color-direct)",
+};
+
+/**
+ * One card for a session's measurements; absent when nothing is measured.
+ * The controller counts traffic outside the tunnel in the same sample as the
+ * tunnel's. Without its figures (an older controller, or a failed read),
+ * Direct is estimated: `direct` is the physical interface, which also carries
+ * the tunnel, less the tunnel's own rate. The interface also names Direct
+ * and gives its gateway latency.
+ */
 export function Traffic({
   statistics,
   history,
+  direct,
 }: {
   statistics: TrafficStatistics | null;
   history: TrafficHistory;
+  direct?: DirectTraffic;
 }) {
   if (!statistics) return null;
   const current = statistics.current;
   const handshake = statistics.handshake;
-  const hasRates = history.points.some(
-    (point) => point.download !== null || point.upload !== null,
+  const tunnel = {
+    download: current ? decimal(statistics.downloadBytesPerSecond) : null,
+    upload: current ? decimal(statistics.uploadBytesPerSecond) : null,
+  };
+  const network = direct?.statistics ?? null;
+  const counted = statistics.direct;
+  const measured = {
+    download: current ? decimal(counted?.downloadBytesPerSecond ?? null) : null,
+    upload: current ? decimal(counted?.uploadBytesPerSecond ?? null) : null,
+  };
+  const estimated = !measuredDirect({
+    directDownload: measured.download,
+    directUpload: measured.upload,
+  });
+  const outside = estimated
+    ? {
+        download: outsideTunnel(
+          decimal(network?.downloadBytesPerSecond ?? null),
+          tunnel.download,
+        ),
+        upload: outsideTunnel(
+          decimal(network?.uploadBytesPerSecond ?? null),
+          tunnel.upload,
+        ),
+      }
+    : measured;
+  const hasOutside = outside.download !== null || outside.upload !== null;
+  const showDirect = counted !== undefined || (network !== null && hasOutside);
+  const share = tunnelShare(
+    [tunnel.download, tunnel.upload],
+    [outside.download, outside.upload],
   );
+  const labels = share === null ? null : shares(share);
+  const data = chartData(
+    splitHistory(history, direct?.samples ?? []),
+    history.now,
+  );
+  const hasRates = data.some(
+    (point) => point.tunnelDown !== null || point.tunnelUp !== null,
+  );
+  const hasDirect = data.some(
+    (point) => point.directDown !== null || point.directUp !== null,
+  );
+  const peak = peaks(data);
   return (
-    <Card aria-label="Traffic history" role="region">
+    <Card aria-label="Traffic" role="region">
       <h2 className="sr-only">Traffic</h2>
       <CardContent className="grid gap-5">
-        <div className="flex flex-wrap items-end justify-between gap-x-10 gap-y-3">
-          <dl className="flex flex-wrap gap-x-10 gap-y-3">
-            <Metric
-              label="Download"
-              swatch="var(--chart-2)"
-              value={formatRate(
-                current ? statistics.downloadBytesPerSecond : null,
-              )}
-              detail={`${formatBytes(statistics.receivedBytes)} total`}
-            />
-            <Metric
-              label="Upload"
-              swatch="var(--chart-1)"
-              value={formatRate(
-                current ? statistics.uploadBytesPerSecond : null,
-              )}
-              detail={`${formatBytes(statistics.sentBytes)} total`}
-            />
-          </dl>
-          {(statistics.latency || handshake) && (
-            <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm">
-              {statistics.latency && (
-                <Fact
-                  label="Latency"
-                  title="Round trip to the tunnel's DNS server"
+        <div
+          className={`grid gap-x-10 gap-y-5 ${showDirect ? "sm:grid-cols-2" : ""}`}
+        >
+          <Path
+            name="Tunnel"
+            icon={<ShieldCheck />}
+            color={TUNNEL}
+            share={labels?.tunnel}
+            download={tunnel.download}
+            upload={tunnel.upload}
+            tags={
+              !current && (
+                <Badge
+                  variant="secondary"
+                  title="Totals show the last observation"
                 >
-                  {formatLatency(statistics.latency.roundTripMicros)}
+                  Paused
+                </Badge>
+              )
+            }
+          >
+            <Fact label="Total">
+              <Amount direction="Download">
+                {formatBytes(statistics.receivedBytes)}
+              </Amount>
+              <Amount direction="Upload">
+                {formatBytes(statistics.sentBytes)}
+              </Amount>
+              {!statistics.totalsComplete && (
+                <Badge
+                  variant="outline"
+                  className="font-normal"
+                  title="An interruption or counter reset hid some traffic"
+                >
+                  Incomplete
+                </Badge>
+              )}
+            </Fact>
+            {statistics.latency && (
+              <Fact
+                label="VPN DNS latency"
+                title="Round trip to the tunnel's DNS server"
+              >
+                {formatLatency(statistics.latency.roundTripMicros)}
+              </Fact>
+            )}
+            {handshake && (
+              <Fact label="Last handshake">
+                <HandshakeTime seconds={handshake.latestUnixSeconds} />
+                {handshake.peerCount > 1 &&
+                  ` · ${handshake.handshakenPeers} of ${handshake.peerCount} peers`}
+              </Fact>
+            )}
+          </Path>
+          {showDirect && (
+            <Path
+              name="Direct"
+              icon={<Globe />}
+              color={DIRECT}
+              share={labels?.direct}
+              download={outside.download}
+              upload={outside.upload}
+              tags={
+                <>
+                  {network && (
+                    <Badge variant="outline" className="font-mono font-normal">
+                      {network.interface}
+                    </Badge>
+                  )}
+                  {estimated && hasOutside && network && (
+                    <Badge
+                      variant="outline"
+                      className="font-normal"
+                      title={`Traffic on ${network.interface} less the tunnel's`}
+                    >
+                      Estimated
+                    </Badge>
+                  )}
+                </>
+              }
+            >
+              {counted && (
+                <Fact label="Total">
+                  <Amount direction="Download">
+                    {formatBytes(counted.receivedBytes)}
+                  </Amount>
+                  <Amount direction="Upload">
+                    {formatBytes(counted.sentBytes)}
+                  </Amount>
+                  {!counted.totalsComplete && (
+                    <Badge
+                      variant="outline"
+                      className="font-normal"
+                      title="An interruption or counter reset hid some traffic"
+                    >
+                      Incomplete
+                    </Badge>
+                  )}
                 </Fact>
               )}
-              {handshake && (
-                <Fact label="Last handshake">
-                  <HandshakeTime seconds={handshake.latestUnixSeconds} />
-                  {handshake.peerCount > 1 &&
-                    ` · ${handshake.handshakenPeers} of ${handshake.peerCount} peers`}
+              {network?.latency && (
+                <Fact
+                  label="Gateway latency"
+                  title="Round trip to this network's gateway"
+                >
+                  {formatLatency(network.latency.roundTripMicros)}
                 </Fact>
               )}
-            </dl>
+            </Path>
           )}
         </div>
-        {hasRates ? (
-          <ChartContainer
-            config={chartConfig}
-            className="aspect-auto h-40 w-full"
+        {/* Always there, so the chart below never moves; idle or unknown
+            traffic leaves a plain track. */}
+        {share !== null && labels ? (
+          <div
             role="img"
-            aria-label="Download and upload rates collected in this window over the last five minutes. Gaps indicate unavailable measurements."
+            aria-label={`Tunnel ${labels.tunnel} and Direct ${labels.direct} of the traffic now`}
+            className="flex h-1.5 gap-0.5"
           >
-            <AreaChart data={chartData(history)} margin={{ left: 0, right: 0 }}>
-              <defs>
-                {(["download", "upload"] as const).map((key) => (
-                  <linearGradient
-                    key={key}
-                    id={`fill-${key}`}
-                    x1="0"
-                    y1="0"
-                    x2="0"
-                    y2="1"
-                  >
-                    <stop
-                      offset="5%"
-                      stopColor={`var(--color-${key})`}
-                      stopOpacity={0.6}
-                    />
-                    <stop
-                      offset="95%"
-                      stopColor={`var(--color-${key})`}
-                      stopOpacity={0.05}
-                    />
-                  </linearGradient>
-                ))}
-              </defs>
-              <CartesianGrid vertical={false} strokeDasharray="3 3" />
-              <XAxis
-                dataKey="seconds"
-                type="number"
-                domain={[-WINDOW, 0]}
-                ticks={TICKS}
-                interval={0}
-                tick={EdgeTick}
-                tickLine={false}
-                axisLine={false}
-                tickMargin={8}
-              />
-              <YAxis hide domain={[0, "auto"]} />
-              <ChartTooltip
-                cursor={false}
-                content={
-                  <ChartTooltipContent
-                    indicator="dot"
-                    labelFormatter={(_, payload) => sampleLabel(payload)}
-                    formatter={(value, name) => (
-                      <div className="flex w-full items-center justify-between gap-4">
-                        <span className="text-muted-foreground">
-                          {chartConfig[name as keyof typeof chartConfig]
-                            ?.label ?? name}
-                        </span>
-                        <span className="font-mono font-medium tabular-nums">
-                          {formatRate(BigInt(Math.round(Number(value))))}
-                        </span>
-                      </div>
-                    )}
-                  />
-                }
-              />
-              {(["download", "upload"] as const).map((key) => (
-                <Area
-                  key={key}
-                  dataKey={key}
-                  type="monotone"
-                  fill={`url(#fill-${key})`}
-                  stroke={`var(--color-${key})`}
-                  strokeWidth={2}
-                  connectNulls={false}
-                  isAnimationActive={false}
-                />
-              ))}
-            </AreaChart>
-          </ChartContainer>
+            <span
+              className="min-w-0 rounded-full transition-[width] duration-500"
+              style={{ width: `${share}%`, background: TUNNEL }}
+            />
+            <span
+              className="min-w-0 flex-1 rounded-full opacity-40"
+              style={{ background: DIRECT }}
+            />
+          </div>
         ) : (
-          <p className="rounded-lg border border-dashed px-4 py-8 text-center text-sm text-muted-foreground">
-            {current
-              ? "Collecting samples for the chart…"
-              : "No recent rate samples."}
-          </p>
+          <div
+            aria-hidden="true"
+            data-testid="share-track"
+            className="h-1.5 rounded-full bg-muted"
+          />
+        )}
+        {hasRates && (
+          <div className="relative">
+            <ChartContainer
+              config={chartConfig}
+              className="aspect-auto h-44 w-full [&_.recharts-tooltip-wrapper]:z-10"
+              role="img"
+              aria-label={`Download above the line and upload below it over the last five minutes${hasDirect ? ", Direct stacked on Tunnel" : ""}. Gaps are unavailable measurements.`}
+            >
+              <AreaChart data={data} margin={{ left: 0, right: 0 }}>
+                <CartesianGrid vertical={false} strokeDasharray="3 3" />
+                <XAxis
+                  dataKey="seconds"
+                  type="number"
+                  domain={[-WINDOW, 0]}
+                  ticks={TICKS}
+                  interval={0}
+                  tick={EdgeTick}
+                  tickLine={false}
+                  axisLine={false}
+                  tickMargin={8}
+                />
+                <YAxis
+                  hide
+                  domain={[
+                    -Math.max(peak.upload, peak.download * MIN_SIDE, 1),
+                    Math.max(peak.download, peak.upload * MIN_SIDE, 1),
+                  ]}
+                />
+                <ChartTooltip cursor={false} content={<SampleTooltip />} />
+                {(
+                  [
+                    ["tunnelDown", "tunnel", "down"],
+                    ["directDown", "direct", "down"],
+                    ["tunnelUp", "tunnel", "up"],
+                    ["directUp", "direct", "up"],
+                  ] as const
+                ).map(([key, path, stack]) => (
+                  <Area
+                    key={key}
+                    dataKey={key}
+                    stackId={stack}
+                    type="monotone"
+                    className={AREA_COLORS[path]}
+                    activeDot={{ className: DOT_COLORS[path] }}
+                    fillOpacity={path === "tunnel" ? 0.6 : 0.18}
+                    strokeWidth={1.5}
+                    connectNulls={false}
+                    isAnimationActive={false}
+                  />
+                ))}
+                <ReferenceLine y={0} className="[&_line]:stroke-border" />
+              </AreaChart>
+            </ChartContainer>
+            <Scale side="top" direction="Download" peak={peak.download} />
+            <Scale side="bottom" direction="Upload" peak={peak.upload} />
+          </div>
         )}
       </CardContent>
-      {(!current || !statistics.totalsComplete) && (
-        <CardFooter className="flex-col items-start gap-1 text-xs leading-relaxed text-muted-foreground">
-          {!current && (
-            <p>
-              Measurements are paused or unavailable. Totals show the last
-              observation.
-            </p>
-          )}
-          {!statistics.totalsComplete && (
-            <p>
-              Totals may omit traffic during an interruption or counter reset.
-            </p>
-          )}
-        </CardFooter>
-      )}
     </Card>
   );
 }
 
-function Metric({
-  label,
-  value,
-  detail,
-  swatch,
+/** One way out: its name and tags, its speed now, then its facts. */
+function Path({
+  name,
+  icon,
+  color,
+  share,
+  tags,
+  download,
+  upload,
+  children,
 }: {
-  label: string;
-  value: ReactNode;
-  detail?: string;
-  swatch?: string;
+  name: string;
+  icon: ReactNode;
+  color: string;
+  share?: string;
+  tags?: ReactNode;
+  download: bigint | null;
+  upload: bigint | null;
+  children?: ReactNode;
 }) {
   return (
-    <div className="grid min-w-28 content-start gap-1">
-      <dt className="flex items-center gap-1.5 text-sm text-muted-foreground">
-        {swatch && (
+    <section aria-label={name} className="grid content-start gap-2">
+      <div className="flex min-h-6 flex-wrap items-center gap-x-2 gap-y-1">
+        <h3 className="flex items-center gap-1.5 text-sm font-medium [&>svg]:size-4 [&>svg]:text-muted-foreground">
           <span
             aria-hidden="true"
             className="size-2 rounded-[2px]"
-            style={{ background: swatch }}
+            style={{ background: color }}
           />
+          {icon}
+          {name}
+        </h3>
+        {share && (
+          <span
+            className="text-sm text-muted-foreground tabular-nums"
+            title="Share of the traffic now"
+          >
+            {share}
+          </span>
         )}
-        {label}
-      </dt>
-      <dd className="text-2xl leading-tight font-semibold tabular-nums">
-        {value}
-      </dd>
-      {detail && (
-        <dd className="text-xs text-muted-foreground tabular-nums">{detail}</dd>
+        {tags}
+      </div>
+      {(download !== null || upload !== null) && (
+        <p className="flex flex-wrap gap-x-6 gap-y-1 text-2xl leading-tight font-semibold tabular-nums">
+          <Amount direction="Download">{formatRate(download)}</Amount>
+          <Amount direction="Upload">{formatRate(upload)}</Amount>
+        </p>
       )}
-    </div>
+      <dl className="flex flex-wrap gap-x-6 gap-y-1 text-sm empty:hidden">
+        {children}
+      </dl>
+    </section>
+  );
+}
+
+/** A figure with the arrow of its direction. */
+function Amount({
+  direction,
+  children,
+}: {
+  direction: "Download" | "Upload";
+  children: ReactNode;
+}) {
+  const Arrow = direction === "Download" ? ArrowDown : ArrowUp;
+  return (
+    <span className="inline-flex items-center gap-1">
+      <Arrow
+        aria-label={direction}
+        className="size-[0.7em] shrink-0 text-muted-foreground"
+      />
+      {children}
+    </span>
+  );
+}
+
+/** Names a side of the chart and gives its scale. */
+function Scale({
+  side,
+  direction,
+  peak,
+}: {
+  side: "top" | "bottom";
+  direction: "Download" | "Upload";
+  peak: number;
+}) {
+  return (
+    <span
+      className={`pointer-events-none absolute left-0 flex items-center gap-1.5 rounded-sm bg-card/80 pr-1 text-xs text-muted-foreground tabular-nums ${side === "top" ? "top-0" : "bottom-8"}`}
+    >
+      <Amount direction={direction}>Peak {rate(peak)}</Amount>
+    </span>
   );
 }
 
@@ -286,9 +575,11 @@ function Fact({
   children: ReactNode;
 }) {
   return (
-    <div className="flex items-baseline gap-1.5" title={title}>
+    <div className="flex items-center gap-1.5" title={title}>
       <dt className="text-muted-foreground">{label}</dt>
-      <dd className="font-medium tabular-nums">{children}</dd>
+      <dd className="flex items-center gap-2 font-medium tabular-nums">
+        {children}
+      </dd>
     </div>
   );
 }

@@ -201,11 +201,17 @@ impl LinuxPlatform {
     /// latency from the last full check.
     async fn sample(&mut self) -> Result<CounterSample, EngineError> {
         let (received_bytes, sent_bytes) = self.device.counters().await?;
+        // Read right after the link's counters, so both describe one moment.
+        let direct = match self.device.guard {
+            Some(_) => self.device.backend.direct_counters(self.device.id).await,
+            None => None,
+        };
         Ok(CounterSample {
             received_bytes,
             sent_bytes,
             handshake: self.handshake,
             latency: self.device.backend.latency(),
+            direct,
         })
     }
 

@@ -61,6 +61,13 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
         totals_complete: true,
         handshake: None,
         latency: None,
+        direct: Some(mastervpn_core::connection::model::DirectTrafficStatistics {
+            received_bytes: secret.into(),
+            sent_bytes: secret.into(),
+            download_bytes_per_second: Some(secret.into()),
+            upload_bytes_per_second: Some(secret.into()),
+            totals_complete: true,
+        }),
     });
     let event = ConnectionTransition {
         sequence: "1".into(),

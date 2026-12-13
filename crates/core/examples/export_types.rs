@@ -44,6 +44,7 @@ fn main() {
         SessionIdentity::decl(),
         HandshakeStatistics::decl(),
         LatencyStatistics::decl(),
+        DirectTrafficStatistics::decl(),
         TrafficStatistics::decl(),
         ConnectionTransition::decl(),
         ConnectionHistory::decl(),

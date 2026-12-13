@@ -20,6 +20,7 @@ import { backend, errorMessage } from "./bridge";
 import { authenticationSession, connectionControl } from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
 import { ControllerState } from "./controller";
+import { directMonitor } from "./direct-statistics";
 import type {
   OpenVpnConnectionOptions,
   WireGuardConnectionOptions,
@@ -130,6 +131,12 @@ export function App() {
       /* The choice is a convenience; losing it is harmless. */
     }
   }, [selectedId]);
+  // The traffic chart keeps its Direct samples while another page shows.
+  const measured = Boolean(status?.connection?.statistics);
+  useEffect(
+    () => (measured ? directMonitor.subscribe(() => {}) : undefined),
+    [measured],
+  );
   const waitingSession = authenticationSession(status);
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
   useEffect(

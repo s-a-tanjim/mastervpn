@@ -194,6 +194,15 @@ trait Backend {
         index: Option<u32>,
     ) -> Result<(), EngineError>;
     async fn release_guard(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError>;
+    /// This computer's traffic outside the tunnel as the guard counts it;
+    /// `None` when it has no counters or they could not be read. A failed
+    /// read never fails the session: that sample just has no such figures.
+    async fn direct_counters(
+        &mut self,
+        _id: Uuid,
+    ) -> Option<mastervpn_core::connection::DirectSample> {
+        None
+    }
     async fn dns_available(&mut self) -> Result<(), EngineError>;
     async fn apply_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn verify_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;

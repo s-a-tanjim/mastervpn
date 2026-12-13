@@ -81,16 +81,30 @@ async function networkFixture(
         );
       };
       Object.defineProperty(window, "__CONNECTION_CALLS__", { value: calls });
-      const status = () => ({
-        platform: "linux",
-        version: "test",
-        controllerAvailable: true,
-        supportedProtocols: [openvpn ? "OpenVPN" : "WireGuard"],
-        controllerReachable: true,
-        checks: [],
-        connection: structuredClone(snapshot),
-        message: "Experimental Linux lab mode.",
-      });
+      // Each read of a measured session is a new sample at the same rates.
+      let samples = 0;
+      const status = () => {
+        if (snapshot.statistics)
+          snapshot.statistics = {
+            ...snapshot.statistics,
+            sequence: String(++samples),
+            elapsedMillis: String(samples * 1000),
+          };
+        const connection = structuredClone(snapshot);
+        // An older controller, or one whose counter read failed.
+        if (Reflect.get(window, "__NO_CONTROLLER_DIRECT__"))
+          delete connection.statistics?.direct;
+        return {
+          platform: "linux",
+          version: "test",
+          controllerAvailable: true,
+          supportedProtocols: [openvpn ? "OpenVPN" : "WireGuard"],
+          controllerReachable: true,
+          checks: [],
+          connection,
+          message: "Experimental Linux lab mode.",
+        };
+      };
       Object.defineProperty(window, "__TAURI_INTERNALS__", {
         value: {
           transformCallback: (
@@ -109,6 +123,16 @@ async function networkFixture(
                 return;
               case "runtime_status":
                 return status();
+              case "direct_statistics":
+                // The interface carries the tunnel's packets and the rest.
+                return Reflect.get(window, "__NO_DIRECT__")
+                  ? null
+                  : {
+                      interface: "eth0",
+                      downloadBytesPerSecond: "4194304",
+                      uploadBytesPerSecond: "393216",
+                      latency: { roundTripMicros: 3200 },
+                    };
               case "list_profiles":
                 return structuredClone(records);
               case "wireguard_connection_options":
@@ -245,6 +269,27 @@ async function networkFixture(
                       cleanupRequired: false,
                       history: { events: [], truncated: false },
                       sequence: "2",
+                      statistics: {
+                        sequence: "0",
+                        elapsedMillis: "0",
+                        connectedMillis: "1000",
+                        receivedBytes: "22544384",
+                        sentBytes: "1258291",
+                        downloadBytesPerSecond: "1048576",
+                        uploadBytesPerSecond: "131072",
+                        totalsComplete: true,
+                        current: true,
+                        handshake: null,
+                        latency: { roundTripMicros: 42000 },
+                        // Counted by the guard in the same sample.
+                        direct: {
+                          receivedBytes: "104857600",
+                          sentBytes: "10485760",
+                          downloadBytesPerSecond: "2097152",
+                          uploadBytesPerSecond: "196608",
+                          totalsComplete: true,
+                        },
+                      },
                     };
                 }, 200);
                 return status();
@@ -801,6 +846,86 @@ test("connects by profile ID, polls verified state, and can disconnect after del
       args: { sessionId: "22222222-2222-4222-8222-222222222222" },
     },
   ]);
+});
+
+test("the traffic card shows the controller's Tunnel and Direct figures", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  const traffic = page.getByRole("region", { name: "Traffic", exact: true });
+  await expect(traffic).toHaveCount(0);
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Connect Office" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  const tunnel = traffic.getByRole("region", { name: "Tunnel" });
+  const direct = traffic.getByRole("region", { name: "Direct" });
+  await expect(tunnel).toContainText("1.0 MiB/s");
+  await expect(tunnel).toContainText("128.0 KiB/s");
+  await expect(tunnel).toContainText("Total21.5 MiB1.2 MiB");
+  await expect(tunnel).toContainText("VPN DNS latency42 ms");
+  // The controller's count, not the interface's 4 MiB/s and 384 KiB/s.
+  await expect(direct).toContainText("2.0 MiB/s");
+  await expect(direct).toContainText("192.0 KiB/s");
+  await expect(direct).toContainText("Total100.0 MiB10.0 MiB");
+  await expect(direct).toContainText("eth0");
+  await expect(direct).not.toContainText("Estimated");
+  await expect(direct).toContainText("Gateway latency3.2 ms");
+  await expect(
+    traffic.getByRole("img", {
+      name: "Tunnel 34% and Direct 66% of the traffic now",
+    }),
+  ).toBeVisible();
+  await expect(traffic.locator(".recharts-area-area")).toHaveCount(4);
+});
+
+test("without the controller's Direct figures the card estimates them", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.addInitScript(() =>
+    Reflect.set(window, "__NO_CONTROLLER_DIRECT__", true),
+  );
+  await page.goto("/");
+  const traffic = page.getByRole("region", { name: "Traffic", exact: true });
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Connect Office" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  const tunnel = traffic.getByRole("region", { name: "Tunnel" });
+  const direct = traffic.getByRole("region", { name: "Direct" });
+  await expect(tunnel).toContainText("1.0 MiB/s");
+  // The interface's 4 MiB/s and 384 KiB/s, less the tunnel's.
+  await expect(direct).toContainText("3.0 MiB/s");
+  await expect(direct).toContainText("256.0 KiB/s");
+  await expect(direct).toContainText("eth0");
+  await expect(direct).toContainText("Estimated");
+  await expect(direct).toContainText("Gateway latency3.2 ms");
+  await expect(tunnel).toContainText("26%");
+  await expect(direct).toContainText("74%");
+  await expect(
+    traffic.getByRole("img", {
+      name: "Tunnel 26% and Direct 74% of the traffic now",
+    }),
+  ).toBeVisible();
+  // Download and upload, each with Direct stacked on Tunnel.
+  await expect(traffic.locator(".recharts-area-area")).toHaveCount(4);
+
+  await expect(direct).not.toContainText("Total");
+
+  // Without a reading of the interface only the tunnel shows, and the
+  // share bar's place stays.
+  await page.evaluate(() => Reflect.set(window, "__NO_DIRECT__", true));
+  await expect(direct).toHaveCount(0);
+  await expect(tunnel).toContainText("1.0 MiB/s");
+  await expect(tunnel).not.toContainText("%");
+  await expect(traffic.getByTestId("share-track")).toBeVisible();
+
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(traffic).toHaveCount(0);
 });
 
 test("restores a controller-owned session without importing its missing profile", async ({

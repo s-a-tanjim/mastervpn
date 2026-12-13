@@ -10,7 +10,7 @@ mod telemetry;
 use history::History;
 pub use history::MAX_TRANSITIONS;
 use telemetry::Meter;
-pub use telemetry::{CounterSample, HandshakeSample, LatencySample};
+pub use telemetry::{CounterSample, DirectSample, HandshakeSample, LatencySample};
 
 use model::{
     ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionMode, ProtectionState,
