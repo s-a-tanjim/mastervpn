@@ -24,6 +24,8 @@ mod network_changes;
 mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_journal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_socket;
 #[cfg(target_os = "linux")]
 pub mod wireguard;
 #[cfg(target_os = "linux")]
