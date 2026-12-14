@@ -1,80 +1,119 @@
-# macOS integration (unverified)
+# macOS controller (unverified on a real Mac)
 
-## Status: unverified — never compiled, signed or run
+## Status
 
-The Swift sources, plists and scripts described here were written on Linux, where no Swift toolchain, Xcode, Apple Developer account or Mac was available. **None of it has been compiled, signed, notarized, activated or connected.** The property lists and entitlements parse as XML property lists, and the XcodeGen spec parses as YAML; nothing else was checked.
+A root LaunchDaemon carries WireGuard on macOS. CI on `macos-latest` compiles it, runs its unit tests and runs [`scripts/macos/smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1`. The smoke test is the qualification gate; it has not passed yet. A loopback peer never needs an endpoint host route, so that path does not run in CI.
 
-### What must be proven
+It has never run on a real Mac. Unqualified: sleep and wake, Wi-Fi and network switching, the endpoint route repair, the console-session and code-signature checks for ordinary users, Gatekeeper and notarization, upgrades and reboot.
 
-1. **Signing and entitlements.** A Developer ID team with the `packet-tunnel-provider-systemextension` Network Extension entitlement and the System Extension entitlement. Provisioning profiles must match `App/MasterVPN.entitlements` and `Extension/MasterVPNTunnel.entitlements`. Check whether the extension needs the app sandbox entitlements as written.
-2. **Build.** WireGuardKit's Go bridge (`libwg-go.a`) through the external build target in `project.yml`, the system-extension target, and embedding the extension in the Tauri-built app.
-3. **Activation.** `OSSystemExtensionRequest` approval UX on macOS 14 and 15, replacement during upgrade (refused while connected), deactivation on uninstall, and the "Add VPN Configurations" prompt.
-4. **`includeAllNetworks` with WireGuardKit.** Whether wireguard-go's UDP socket inside the provider is exempt, plus Apple's system exceptions, `excludeLocalNetworks`, and behaviour across sleep/wake, network changes and provider crashes. Packet-capture every state for IPv4, IPv6 and DNS. Upstream WireGuard does not ship this setting on macOS, which is itself a warning sign.
-5. **Provider messaging.** `startVPNTunnel(options:)` delivery, `sendProviderMessage` while connecting and reasserting, and Status when the provider is not running.
-6. **Every routing/protection combination.** Only full tunnel with protection is admitted, and even that is unqualified. Split with protection is refused (see below) until evidence exists.
+OpenVPN is not available on macOS. The desktop refuses it up front ("OpenVPN is not available on this platform.").
 
 ## Design
 
-On macOS the NetworkExtension system extension is the networking controller. There is no root daemon. The desktop app activates the extension, saves one `NETunnelProviderManager`, and speaks the same request/response JSON as the Linux socket and the Windows pipe:
+`mastervpn-service macos-service` runs as the launchd daemon `com.mastervpn.controller` (`/Library/PrivilegedHelperTools/mastervpn-service`). It serves the same request/response JSON as the Linux controller and the Windows service.
 
-- **Connect** carries the request, including the secret profile text, only in the transient `startVPNTunnel(options:)` payload under `app.mastervpn.request`. Nothing secret is written to saved preferences. Starts without that payload (on demand, system initiated) are refused; "always block" is a later mode.
-- **Status** and **Disconnect** use `sendProviderMessage`. Disconnect checks the session ID (`staleSession` otherwise). When the provider is not running, the app answers Status itself with Disconnected/Off.
-- OpenVPN and authentication commands decode as unsupported and answer `networkingUnavailable`. Unknown fields and commands are refused, mirroring `deny_unknown_fields`.
+| Concern | Mechanism |
+| --- | --- |
+| Tunnel | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace WireGuard, MPL-2.0) on a `utun` device |
+| Addresses and routes | `/sbin/ifconfig`, `/sbin/route` |
+| DNS | One dynamic-store entry, see [DNS](#dns) |
+| Guard | A pf anchor, see [Guard](#guard) |
+| Network changes | An `AF_ROUTE` socket nudges the executor; sleep and wake are detected by comparing the monotonic and wall clocks |
+| Socket | `/var/run/mastervpn/control.sock`, mode 0666, in a root-owned 0755 directory |
+| State | `/Library/Application Support/MasterVPN` (root, 0700): session journal, guard files, endpoint routes |
 
-Only the configuration's owning app can start the provider or message it; the system enforces that. No custom XPC interface exists. If one is added, it must verify the caller's code signature.
+Split routing with protection uses the same rules as on Linux and Windows; on macOS it is unqualified. Not built: OpenVPN, domain rules and split DNS; requests that need them are refused.
 
-### Routing and protection rule
+Per-user connection slots apply on Linux and macOS: 4 per ordinary UID, 4 reserved for root, 16 in total.
 
-`TunnelPolicy.plan` maps a request to `includeAllNetworks`, `excludeLocalNetworks`, `enforceRoutes` and route lists, or refuses it with a reason and alternatives:
+### Decision: daemon instead of NetworkExtension
 
-| Routing | Protection | Result |
-| --- | --- | --- |
-| Full | While active | `includeAllNetworks = true`; "allow LAN" maps to `excludeLocalNetworks` |
-| Include selected | While active | Refused: `includeAllNetworks` captures everything, and without it nothing keeps protected destinations blocked when the tunnel fails |
-| Exclude selected | While active | Refused until `excludedRoutes` under `includeAllNetworks` is qualified |
-| Any | Off | Refused: unprotected connections are not offered on macOS yet |
+The first plan was a signed NetworkExtension packet-tunnel system extension with `includeAllNetworks`. A root daemon replaced it because:
 
-Refusal is never a silent downgrade to ordinary routing. The app saves the plan **before** starting the tunnel, so the system enforces it before provider setup. The provider recomputes the plan and refuses to start if the saved configuration differs.
+- It can be built and smoke-tested on CI without an Apple Developer account or the Network Extension entitlement.
+- pf blocks without the system exceptions `includeAllNetworks` carries.
+- Split routing with protection can use the same rules as Linux and Windows. The extension design had to refuse those combinations.
 
-WireGuardKit derives OS routes from the peers' `AllowedIPs`. A destination selection narrower than `AllowedIPs` would need a custom settings generator, so the provider refuses it rather than routing more than requested.
+Cost: a root daemon, which is attack surface the extension design avoided; Apple discourages direct pf and route manipulation; and pf and `route` behaviour across OS updates must be watched.
 
-### Files
+## Authorization
+
+- Status: any local user who can open the socket.
+- Connect, Disconnect and prompt answers: root, or a caller whose audit token (`LOCAL_PEERTOKEN`) has the audit session marked on console in `State:/Users/ConsoleUser` `SessionInfo`, for the same UID. At the login window the console belongs to root, which grants no one.
+- SSH logins have their own audit session and are refused. This is policy, not a boundary against the same user, who can start a process inside their screen session.
+- A build with `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set to a code requirement also checks every non-root caller's code signature, and the client must use the hardened runtime. Without it the startup log says so and the console session alone decides.
+
+## Guard
+
+The anchor `com.apple/250.mastervpn` is loaded with `pfctl`. The stock `anchor "com.apple/*"` rule in `/etc/pf.conf` evaluates it, so `pf.conf` is never edited. pf is enabled by reference token (`pfctl -E`, token kept in the data directory and returned with `-X`), so a Mac that had pf off gets it off again.
+
+The guard is armed before the tunnel. It blocks everything except:
+
+- the tunnel interface;
+- peer endpoints;
+- DHCP and neighbour discovery;
+- loopback;
+- local networks the user allowed.
+
+When the tunnel has DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355, ahead of the local-network pass.
+
+After loading, the controller checks the anchor against pf's own listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
+
+Endpoint host routes are recorded in the data directory and re-pointed at the current default route after a network change.
+
+## DNS
+
+The tunnel's servers are published as `State:/Network/Service/com.mastervpn.tunnel/DNS` in the SCDynamicStore (through the `system-configuration` crate) with `SupplementalMatchDomains` `[""]`, so every name resolves there. The entry is removed on disconnect and by `macos-restore-networking`.
+
+## Recovery
+
+A session journal and the retained guard survive SIGKILL. After a restart the controller reports `failed`, `degraded` or `cleanupIncomplete` and keeps protection until the user disconnects. `mastervpn-service macos-restore-networking` (root) removes the anchor, the pf reference, the recorded endpoint routes and the DNS entry, and clears the journal. `macos-session-active` (root) exits 0 when idle, 1 when the guard has rules or the journal names a session, and another code when it cannot tell.
+
+## Packaging
+
+[`packaging/macos/build-pkg.sh`](../packaging/macos/build-pkg.sh) builds one product package with the app (`/Applications/MasterVPN.app`, non-relocatable) and the controller (binary, `uninstall.sh`, LaunchDaemon plist). Signing and notarization are optional through `MASTERVPN_INSTALLER_IDENTITY` and `MASTERVPN_NOTARY_PROFILE`; without them the package is unsigned and Gatekeeper rejects it from the Finder.
+
+- **preinstall** runs `macos-session-active`. It refuses on active or unknown, stops the daemon, and checks again, restarting the daemon if the second check refuses. A first install skips it.
+- **postinstall** sets ownership and modes and bootstraps the daemon, retrying while the old job is torn down. If macOS 13 or later has MasterVPN switched off under Login Items, it says so.
+- **uninstall.sh** (sudo) stops the daemon and runs `macos-restore-networking`. If that fails it restarts the daemon and deletes nothing. Otherwise it removes the plist, binary, socket directory, data directory, logs and the app, and forgets the package receipts. Profiles in the user's account remain.
+
+CI job `package` installs the unsigned package with the system installer, checks that launchd runs the controller, updates over it and uninstalls ([`package-smoke.sh`](../scripts/macos/package-smoke.sh)).
+
+Logs are in `/Library/Logs/MasterVPN` (root:admin, 0750). `service.log` rotates; launchd's `service.stderr.log` holds only what happens before it opens.
+
+## Files
 
 | Path | Role |
 | --- | --- |
-| `native/macos/Package.swift` | SwiftPM package: `MasterVPNShared`, `MasterVPNApp` (static), `MasterVPNTunnel`, tests. WireGuardKit pin is a placeholder |
-| `native/macos/project.yml` | XcodeGen spec for the system-extension target and WireGuardKit's Go bridge |
-| `Sources/MasterVPNShared/ControlMessages.swift` | Swift mirror of the IPC envelope, strict decoding, serde-style `Ok`/`Err` result |
-| `Sources/MasterVPNShared/TunnelPolicy.swift` | Routing/protection plan and refusals; shared routing derivation for app and provider |
-| `Sources/MasterVPNShared/WireGuardProfile.swift` | Temporary strict reader for the WireGuard subset (see gaps below) |
-| `Sources/MasterVPNApp/ExtensionActivator.swift` | `OSSystemExtensionRequest` delegate; refuses replacement while connected |
-| `Sources/MasterVPNApp/TunnelManager.swift` | `NETunnelProviderManager` load/save/start and provider messages |
-| `Sources/MasterVPNApp/DesktopBridge.swift` | `@_cdecl` entry points for the Tauri host (the Rust half is not written) |
-| `Sources/MasterVPNTunnel/PacketTunnelProvider.swift` | `NEPacketTunnelProvider` using `WireGuardAdapter` |
-| `Sources/MasterVPNTunnel/main.swift` | `NEProvider.startSystemExtensionMode()` |
-| `Extension/Info.plist`, `Extension/MasterVPNTunnel.entitlements` | System extension bundle metadata and entitlements |
-| `App/MasterVPN.entitlements`, `App/Info.additions.plist` | Entitlements and Info.plist keys for the Tauri app bundle |
-| `Tests/MasterVPNSharedTests/` | Wire-shape and policy tests |
-| `packaging/macos/build-dmg.sh` | Build, inside-out signing, DMG, notarization and stapling outline |
+| `crates/service/src/macos/mod.rs` | Module map and status |
+| `.../service.rs` | Daemon entry, runtime directory, `macos-restore-networking`, `macos-session-active` |
+| `.../authorization.rs` | Console-session and code-signature checks |
+| `.../tunnel.rs` | gotatun device, routes, guard, journal, endpoint route repair |
+| `.../net.rs`, `.../commands.rs` | `ifconfig`/`route` calls, local addresses, command execution |
+| `.../guard.rs` | pf anchor text, load, verify, release |
+| `.../dynamic_store.rs` | SCDynamicStore reads and DNS entry |
+| `.../changes.rs` | Network-change and wake hints |
+| `.../store.rs` | Data directory |
+| `crates/service/src/unix_socket.rs` | Socket binding and connection slots shared with Linux |
+| `packaging/macos/` | `build-pkg.sh`, LaunchDaemon plist, `preinstall`, `postinstall`, `uninstall.sh` |
+| `scripts/macos/smoke.py`, `package-smoke.sh`, `probe.py` | CI smoke, package and mechanism probes |
+| `.github/workflows/macos-smoke.yml` | The `smoke` and `package` jobs |
 
-Identifiers are `app.mastervpn.desktop` (the existing Tauri identifier) and `app.mastervpn.desktop.tunnel`. Team IDs, signing identities, provisioning profiles and the notary profile are environment placeholders, and the script refuses to run without them.
+## Known gaps
 
-### Known gaps
+- Hostname endpoints are looked up only when the user approved it, before any guard exists.
+- Name rules, split DNS and replacement DNS servers are refused.
+- The installer package is unsigned unless the identity variables are set.
 
-- `WireGuardProfile` is less strict than core. It does not check key validity or non-zero keys, CIDR syntax, DNS address classes, DNS coverage by routes, or the IPv6 MTU minimum. WireGuardKit's typed initializers catch malformed keys, ranges and endpoints only.
-- Status reports Connected once the adapter starts. Linux requires a verified handshake; the provider should read `last_handshake_time_sec` from `getRuntimeConfiguration` first.
-- Statistics, history, retries and recovery are not produced. They belong to the shared Rust connection manager (next section).
-- Hostname endpoints are refused, and domain rules are refused.
-- The upgrade-while-connected check in the installer and the Rust half of `DesktopBridge` are not written.
+## Must still be proven on a real Mac
 
-## Rust and Swift
+1. Sleep and wake, and Wi-Fi changes, with the guard held and the endpoint route repaired.
+2. Packet captures of every state for IPv4, IPv6 and DNS leaks.
+3. The console-session check for an ordinary user, with fast user switching, and the code-signature requirement with a signed client.
+4. A signed, notarized package passing Gatekeeper; upgrade while idle and refusal while connected.
+5. Behaviour across a reboot with a retained guard, and across macOS updates.
+6. Interaction with other software that loads pf rules or changes routes.
 
-Shared today: the **message shapes** (by convention, pinned by Swift tests against the Rust examples) and the **policy rules**, written twice.
+## Parked NetworkExtension sources
 
-Intended (future work, not built): link `mastervpn-core` into the extension as a static library behind a narrow C ABI, as the OpenVPN 3 bridge already does for C++:
-
-- `mvpn_profile_validate(source, len) -> handle | error`: the authoritative WireGuard validation. This replaces `WireGuardProfile`.
-- `mvpn_route_plan(handle, destinations_json) -> plan_json`: `RoutePlan`/`DnsPlan`, including the IPv6-blocking rule.
-- `mvpn_connection_*`: the `ConnectionManager` state machine, with Swift executing its effects, as `Platform` does on Linux and Windows. Snapshots, history, retries and statistics would then match other platforms exactly.
-
-Rules for that ABI: caller-owned buffers, no Rust panics across the boundary, secrets passed as zeroized byte buffers and never as C strings that outlive the call, and a version function checked at extension start.
+`native/macos` holds the unfinished Swift packet-tunnel extension (`Package.swift`, `project.yml`, `Sources`, `Extension`, `App`, `Tests`) and `build-dmg.sh`. They were never compiled, signed or run, are not part of the product, and the `native-unverified` workflow only builds and tests the shared Swift target. Resuming that path needs the Apple entitlements and signing the daemon avoids.

@@ -69,3 +69,16 @@ Linux CI now runs the tests and generates controller/desktop/frontend inventorie
 Before distribution, validate with the official schema and intended consumer, bind inventories to the exact source revision/toolchain and final artifact digests, reconcile linked and packaged contents, collect license/notice texts, choose the project license and finish the Rust/native vulnerability review. The unsigned read-only controller development package has not been rebuilt or relabeled as having a complete SBOM by this change. M5's release gate remains open.
 
 Format/tool references: [Cargo metadata](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html), [npm SBOM](https://docs.npmjs.com/cli/v11/commands/npm-sbom/), [CycloneDX lifecycle phases](https://cyclonedx.org/guides/sbom/lifecycle_phases), and the [CycloneDX 1.5 schema](https://github.com/CycloneDX/specification/blob/1.5/schema/bom-1.5.schema.json).
+
+## macOS controller dependencies
+
+Declared for `cfg(target_os = "macos")` in `crates/service/Cargo.toml`. The inventories above were generated on Linux and do not include them; regenerate on macOS (`--target aarch64-apple-darwin` or `x86_64-apple-darwin`) to list the closure.
+
+| Crate | Version | Declared license | Use |
+| --- | --- | --- | --- |
+| `gotatun` | `=0.11.0` (exact) | MPL-2.0 | Userspace WireGuard on a utun device |
+| `system-configuration` | 0.8 | MIT OR Apache-2.0 | SCDynamicStore: DNS entry, console session list |
+| `core-foundation` | 0.10 | MIT OR Apache-2.0 | Property-list values and audit-token data for the above |
+| `security-framework` | 3 | MIT OR Apache-2.0 | Caller code-signature check |
+
+MPL-2.0 is file-level copyleft; its obligations for a distributed binary are not yet reviewed, and the project license remains undecided.
