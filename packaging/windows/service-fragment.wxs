@@ -11,8 +11,8 @@
       "componentGroupRefs": ["MasterVPNServiceComponents"]
     } } }
 
-  Inputs staged by packaging/windows/build-installer.ps1 into the directory named by the
-  MASTERVPN_STAGE_DIR environment variable:
+  Inputs staged by packaging/windows/build-installer.ps1 into target\windows-stage (found
+  relative to this file; Tauri's WiX step does not pass our environment on):
     mastervpn-service.exe  - built with cargo, Authenticode-signed by us
     wireguard.dll          - from the official WireGuardNT release, signed by
                              WireGuard LLC; never re-signed. It carries the
@@ -31,7 +31,7 @@
     <ComponentGroup Id="MasterVPNServiceComponents" Directory="MasterVPNServiceDir">
       <!-- Component GUIDs are fixed: never change them, or upgrades leave files behind. -->
       <Component Id="MasterVPNServiceExe" Guid="1ECB22CB-D72C-4C6F-A794-3AFF6877E33B" Win64="yes">
-        <File Id="MasterVPNServiceExeFile" Source="$(env.MASTERVPN_STAGE_DIR)\mastervpn-service.exe" KeyPath="yes" />
+        <File Id="MasterVPNServiceExeFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\mastervpn-service.exe" KeyPath="yes" />
         <ServiceInstall Id="MasterVPNServiceInstall"
                         Name="MasterVPN"
                         DisplayName="MasterVPN networking controller"
@@ -61,7 +61,7 @@
                         Start="install" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
       <Component Id="WireGuardNtDll" Guid="5A5AF6F6-B88C-45C3-8BEB-86EC7FC8B5B6" Win64="yes">
-        <File Id="WireGuardNtDllFile" Source="$(env.MASTERVPN_STAGE_DIR)\wireguard.dll" KeyPath="yes" />
+        <File Id="WireGuardNtDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\wireguard.dll" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

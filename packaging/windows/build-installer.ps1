@@ -74,8 +74,7 @@ Sign-File (Join-Path $stage 'mastervpn-service.exe')
 
 # 3. Desktop app + MSI through Tauri, which includes service-fragment.wxs
 #    (bundle.windows.wix in tauri.conf.json). The fragment reads the staged files
-#    from MASTERVPN_STAGE_DIR.
-$env:MASTERVPN_STAGE_DIR = $stage
+#    from target\windows-stage, relative to itself.
 Push-Location $root
 try {
     npm ci

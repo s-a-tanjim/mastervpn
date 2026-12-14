@@ -438,13 +438,24 @@ impl WindowsTunnel {
                 // A restarted service has no guard object, only filters.
                 None => wfp::remove_owned()?,
             }
-            if let Some(journal) = &self.journal {
-                journal.clear()?;
-            }
-            super::store::set_session_flag(false)?;
+            self.forget_session()?;
             return Ok(ProtectionState::Off);
         }
-        Ok(ProtectionState::Blocking)
+        // Without a guard object, filters may still be retained from an earlier run.
+        if self.guard.is_some() || wfp::retained().unwrap_or(true) {
+            return Ok(ProtectionState::Blocking);
+        }
+        self.forget_session()?;
+        Ok(ProtectionState::Off)
+    }
+
+    /// No filters and no adapter remain: nothing is left to recover or to block
+    /// an upgrade.
+    fn forget_session(&self) -> std::io::Result<()> {
+        if let Some(journal) = &self.journal {
+            journal.clear()?;
+        }
+        super::store::set_session_flag(false)
     }
 }
 
@@ -499,6 +510,13 @@ impl crate::executor::Platform for WindowsTunnel {
             // The executor owns timers and response dispatch; WireGuard has no prompts.
             _ => Err(FailureCode::UnsupportedConfiguration),
         };
+        if let (Err(_), Action::Prepare { .. }) = (&result, &effect.action)
+            && self.guard.is_none()
+            && !wfp::retained().unwrap_or(true)
+        {
+            // Failed before anything was installed: leave no trace of the session.
+            let _ = self.forget_session();
+        }
         result.unwrap_or_else(Event::Failed)
     }
 
