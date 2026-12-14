@@ -55,22 +55,30 @@ fn validate_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The parent of the runtime directory. macOS's `/var/run` is root:daemon
-/// with the sticky bit and group write (mode 1775), so group members cannot
-/// remove or rename our directory; anyone able to do that would defeat the
-/// check on the directory itself.
+/// The parent of the runtime directory. macOS's `/var/run` is owned by root
+/// and group-writable by the `daemon` group, whose members are system accounts
+/// rather than people. Anyone else able to rename entries there could swap our
+/// directory, so refuse a parent that is not root-owned, is world-writable
+/// without the sticky bit, or is writable by any other group.
 fn validate_parent(path: &Path) -> io::Result<()> {
     let metadata = fs::metadata(path)?;
     let mode = metadata.mode();
     let sticky = mode & 0o1000 != 0;
+    let system_group = matches!(metadata.gid(), 0 | 1);
     if !metadata.is_dir()
         || metadata.uid() != 0
-        || mode & 0o002 != 0 && !sticky
-        || mode & 0o020 != 0 && !sticky
+        || (mode & 0o002 != 0 && !sticky)
+        || (mode & 0o020 != 0 && !sticky && !system_group)
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "The parent of the controller runtime directory must be a root-owned directory that others cannot rename entries in.",
+            format!(
+                "{} must be a root-owned directory that only root and system groups can rename entries in (found owner {}, group {}, mode {:o}).",
+                path.display(),
+                metadata.uid(),
+                metadata.gid(),
+                mode & 0o7777
+            ),
         ));
     }
     Ok(())
