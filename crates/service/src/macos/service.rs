@@ -55,6 +55,27 @@ fn validate_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The parent of the runtime directory. macOS's `/var/run` is root:daemon
+/// with the sticky bit and group write (mode 1775), so group members cannot
+/// remove or rename our directory; anyone able to do that would defeat the
+/// check on the directory itself.
+fn validate_parent(path: &Path) -> io::Result<()> {
+    let metadata = fs::metadata(path)?;
+    let mode = metadata.mode();
+    let sticky = mode & 0o1000 != 0;
+    if !metadata.is_dir()
+        || metadata.uid() != 0
+        || mode & 0o002 != 0 && !sticky
+        || mode & 0o020 != 0 && !sticky
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "The parent of the controller runtime directory must be a root-owned directory that others cannot rename entries in.",
+        ));
+    }
+    Ok(())
+}
+
 /// One controller per machine: a second start must not replace the live socket.
 fn lock_instance() -> io::Result<fs::File> {
     let file = fs::OpenOptions::new()
@@ -212,7 +233,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error.into()),
     }
-    validate_directory(Path::new("/var/run"))?;
+    validate_parent(Path::new("/var/run"))?;
     validate_directory(Path::new(RUN_DIRECTORY))?;
     let _instance = lock_instance()?;
     let runtime = tokio::runtime::Builder::new_current_thread()

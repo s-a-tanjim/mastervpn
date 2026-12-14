@@ -33,8 +33,15 @@ app="$root/target/release/bundle/macos/MasterVPN.app"
 # 3. Component packages, then one product package.
 pkgbuild --root "$stage/controller" --identifier com.mastervpn.controller --version "$version" \
   --scripts "$root/packaging/macos/scripts" --install-location / "$stage/controller.pkg"
-pkgbuild --component "$app" --identifier app.mastervpn.desktop --version "$version" \
-  --install-location /Applications --ownership recommended "$stage/app.pkg"
+# A bundle package is relocatable by default: the installer would treat the copy
+# in the build tree as the installed app and skip /Applications. Stage the app
+# under a payload root and turn relocation off.
+mkdir -p "$stage/app/Applications"
+ditto "$app" "$stage/app/Applications/MasterVPN.app"
+pkgbuild --analyze --root "$stage/app" "$stage/app.plist"
+/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$stage/app.plist"
+pkgbuild --root "$stage/app" --component-plist "$stage/app.plist" --identifier app.mastervpn.desktop \
+  --version "$version" --install-location / "$stage/app.pkg"
 cat > "$stage/distribution.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
