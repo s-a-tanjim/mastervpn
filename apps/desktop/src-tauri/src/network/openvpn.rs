@@ -11,7 +11,18 @@ use mastervpn_core::{
 };
 use mastervpn_ipc::OpenVpnInput;
 
+/// Only the Linux controller has an OpenVPN engine.
+pub(super) const OPENVPN_ENABLED: bool = cfg!(all(target_os = "linux", feature = "network"));
+
 pub(super) async fn capable(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
+    if !OPENVPN_ENABLED {
+        return Err(if super::ENABLED {
+            "OpenVPN is not available on this platform."
+        } else {
+            "VPN controls are disabled in this build."
+        }
+        .into());
+    }
     let status = available(client).await?;
     if !status.supported_protocols.contains(&Protocol::OpenVPN) {
         return Err(

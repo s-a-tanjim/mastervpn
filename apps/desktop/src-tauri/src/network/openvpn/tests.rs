@@ -127,19 +127,24 @@ fn build_without_network_refuses_options_and_connect_without_contacting_a_contro
     tauri::async_runtime::block_on(async {
         let (state, id) = profile(FIXTURE);
         let client = Fake::new();
+        let refusal = if crate::network::ENABLED {
+            "not available"
+        } else {
+            "disabled"
+        };
         assert!(
             options_using(state.clone(), id.clone(), 1, &client)
                 .await
                 .err()
                 .unwrap()
-                .contains("disabled")
+                .contains(refusal)
         );
         assert!(
             connect_using(state, id, input(), &client)
                 .await
                 .err()
                 .unwrap()
-                .contains("disabled")
+                .contains(refusal)
         );
         assert!(client.calls.lock().unwrap().is_empty());
     });
