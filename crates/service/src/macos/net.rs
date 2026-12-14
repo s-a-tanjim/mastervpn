@@ -1,8 +1,12 @@
-//! Addresses, routes and DNS through the system tools. UNVERIFIED on a real
-//! Mac: see the module root.
-use super::commands::{self, IFCONFIG, ROUTE, SCUTIL, is_utun, run, run_with_input};
+//! Addresses and routes through `ifconfig` and `route`, DNS through the
+//! dynamic store. UNVERIFIED on a real Mac: see the module root.
+use super::{
+    commands::{self, IFCONFIG, ROUTE, is_utun, run},
+    dynamic_store::{self, Value},
+    store::write_private,
+};
 use ipnet::IpNet;
-use std::{io, net::IpAddr};
+use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
 
 /// The service ID under which DNS is published. A fixed name means a restart
 /// or "restore networking" removes exactly our entry and no one else's.
@@ -116,7 +120,9 @@ pub(super) async fn add_endpoint_route(endpoint: IpAddr, via: &DefaultRoute) -> 
         "-inet6"
     };
     let host = endpoint.to_string();
-    let gateway = via.gateway.map(|g| g.to_string());
+    let gateway = via
+        .gateway
+        .map(|gateway| gateway_argument(gateway, &via.interface));
     let target: Vec<&str> = match &gateway {
         Some(gateway) => vec![gateway],
         None => vec!["-interface", &via.interface],
@@ -131,6 +137,15 @@ pub(super) async fn add_endpoint_route(endpoint: IpAddr, via: &DefaultRoute) -> 
         }
     }
     Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
+}
+
+/// A link-local IPv6 gateway is only meaningful on its interface, so `route`
+/// needs it scoped (`fe80::1%en0`); `route get` prints it that way too.
+fn gateway_argument(gateway: IpAddr, interface: &str) -> String {
+    match gateway {
+        IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80 => format!("{v6}%{interface}"),
+        _ => gateway.to_string(),
+    }
 }
 
 /// Removing what is already gone is success.
@@ -149,6 +164,40 @@ pub(super) async fn delete_endpoint_route(endpoint: IpAddr) -> io::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Endpoint host routes are recorded beside the journal, so a restarted
+/// controller or "restore networking" can remove those a killed one left.
+const ENDPOINT_ROUTES: &str = "endpoint-routes";
+
+pub(super) fn recorded_endpoint_routes(directory: &Path) -> Vec<IpAddr> {
+    std::fs::read_to_string(directory.join(ENDPOINT_ROUTES))
+        .map(|text| {
+            text.lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn record_endpoint_routes(directory: &Path, routes: &[IpAddr]) -> io::Result<()> {
+    let path = directory.join(ENDPOINT_ROUTES);
+    if routes.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    let text: String = routes.iter().map(|route| format!("{route}\n")).collect();
+    write_private(&path, &text)
+}
+
+/// Removes every recorded endpoint route, then the record.
+pub(super) async fn delete_recorded_endpoint_routes(directory: &Path) -> io::Result<()> {
+    for endpoint in recorded_endpoint_routes(directory) {
+        delete_endpoint_route(endpoint).await?;
+    }
+    record_endpoint_routes(directory, &[])
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +224,17 @@ pub(super) fn parse_default(text: &str) -> Option<DefaultRoute> {
 pub(super) async fn default_route(ipv6: bool) -> io::Result<Option<DefaultRoute>> {
     let flag = if ipv6 { "-inet6" } else { "-inet" };
     let output = run(ROUTE, &["-n", "get", flag, "default"]).await?;
+    Ok(output
+        .success
+        .then(|| parse_default(&output.stdout))
+        .flatten())
+}
+
+/// The route the kernel uses for one host: the endpoint route, or whatever
+/// carries the endpoint once that route is gone.
+pub(super) async fn route_to(host: IpAddr) -> io::Result<Option<DefaultRoute>> {
+    let flag = if host.is_ipv4() { "-inet" } else { "-inet6" };
+    let output = run(ROUTE, &["-n", "get", flag, "-host", &host.to_string()]).await?;
     Ok(output
         .success
         .then(|| parse_default(&output.stdout))
@@ -266,37 +326,43 @@ fn dns_key() -> String {
     format!("State:/Network/Service/{DNS_SERVICE}/DNS")
 }
 
-/// Publishes the tunnel's resolvers. The empty supplemental match domain
-/// makes them answer every name.
-pub(super) async fn set_dns(servers: &[IpAddr], search: &[String]) -> io::Result<()> {
+fn texts(items: impl IntoIterator<Item = String>) -> Value {
+    Value::List(items.into_iter().map(Value::Text).collect())
+}
+
+/// The DNS entry for the tunnel's resolvers. The empty supplemental match
+/// domain makes them answer every name.
+pub(super) fn dns_entry(servers: &[IpAddr], search: &[String]) -> BTreeMap<String, Value> {
+    let mut entry = BTreeMap::from([
+        (
+            "ServerAddresses".to_owned(),
+            texts(servers.iter().map(IpAddr::to_string)),
+        ),
+        (
+            "SupplementalMatchDomains".to_owned(),
+            texts([String::new()]),
+        ),
+    ]);
+    let names: Vec<String> = search
+        .iter()
+        .filter(|name| plain_name(name))
+        .cloned()
+        .collect();
+    if !names.is_empty() {
+        entry.insert("SearchDomains".to_owned(), texts(names));
+    }
+    entry
+}
+
+/// Publishes the tunnel's resolvers under our fixed key.
+pub(super) fn set_dns(servers: &[IpAddr], search: &[String]) -> io::Result<()> {
     if servers.is_empty() {
         return Ok(());
     }
-    let mut script = String::from("d.init\n");
-    script.push_str("d.add ServerAddresses *");
-    for server in servers {
-        script.push_str(&format!(" {server}"));
-    }
-    script.push('\n');
-    script.push_str("d.add SupplementalMatchDomains * \"\"\n");
-    // Search names come from a profile; only plain DNS labels may reach the script.
-    let names: Vec<&String> = search.iter().filter(|name| plain_name(name)).collect();
-    if !names.is_empty() {
-        script.push_str("d.add SearchDomains *");
-        for name in names {
-            script.push_str(&format!(" {name}"));
-        }
-        script.push('\n');
-    }
-    script.push_str(&format!("set {}\nquit\n", dns_key()));
-    let output = run_with_input(SCUTIL, &[], Some(&script)).await?;
-    if output.success {
-        Ok(())
-    } else {
-        Err(commands::failed("scutil", &output))
-    }
+    dynamic_store::set(&dns_key(), &dns_entry(servers, search))
 }
 
+/// Search names come from a profile; only plain DNS labels are published.
 fn plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
@@ -306,45 +372,27 @@ fn plain_name(name: &str) -> bool {
 }
 
 /// Removing what is already gone is success.
-pub(super) async fn remove_dns() -> io::Result<()> {
-    let script = format!("remove {}\nquit\n", dns_key());
-    let output = run_with_input(SCUTIL, &[], Some(&script)).await?;
-    if output.success {
-        Ok(())
-    } else {
-        Err(commands::failed("scutil", &output))
-    }
+pub(super) fn remove_dns() -> io::Result<()> {
+    dynamic_store::remove(&dns_key())
 }
 
 /// The nameservers published under our key; empty when there is none.
-pub(super) async fn published_dns() -> io::Result<Vec<IpAddr>> {
-    let script = format!("show {}\nquit\n", dns_key());
-    let output = run_with_input(SCUTIL, &[], Some(&script)).await?;
-    Ok(parse_servers(&output.stdout))
+pub(super) fn published_dns() -> io::Result<Vec<IpAddr>> {
+    Ok(dynamic_store::get(&dns_key())?
+        .as_ref()
+        .and_then(|entry| entry.get("ServerAddresses"))
+        .map(servers_in)
+        .unwrap_or_default())
 }
 
-/// Reads the `ServerAddresses : <array> { 0 : a  1 : b }` block of `scutil show`.
-pub(super) fn parse_servers(text: &str) -> Vec<IpAddr> {
-    let mut servers = Vec::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("ServerAddresses") {
-            inside = true;
-            continue;
-        }
-        if inside {
-            if line.starts_with('}') {
-                break;
-            }
-            if let Some((_, value)) = line.split_once(" : ")
-                && let Ok(address) = value.trim().parse()
-            {
-                servers.push(address);
-            }
-        }
-    }
-    servers
+fn servers_in(list: &Value) -> Vec<IpAddr> {
+    list.items()
+        .iter()
+        .filter_map(|item| match item {
+            Value::Text(text) => text.parse().ok(),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -391,16 +439,49 @@ mod tests {
     }
 
     #[test]
-    fn scutil_dns_output_yields_the_server_addresses() {
-        let text = "<dictionary> {\n  ServerAddresses : <array> {\n    0 : 192.0.2.53\n    1 : 2001:db8::53\n  }\n  SupplementalMatchDomains : <array> {\n    0 :\n  }\n}\n";
+    fn link_local_gateways_keep_their_interface() {
         assert_eq!(
-            parse_servers(text),
-            [
-                "192.0.2.53".parse::<IpAddr>().unwrap(),
-                "2001:db8::53".parse().unwrap()
-            ]
+            gateway_argument("fe80::1".parse().unwrap(), "en0"),
+            "fe80::1%en0"
         );
-        assert!(parse_servers("No such key\n").is_empty());
+        assert_eq!(
+            gateway_argument("2001:db8::1".parse().unwrap(), "en0"),
+            "2001:db8::1"
+        );
+        assert_eq!(
+            gateway_argument("192.0.2.1".parse().unwrap(), "en0"),
+            "192.0.2.1"
+        );
+    }
+
+    #[test]
+    fn the_dns_entry_answers_every_name_and_reads_back() {
+        let servers: [IpAddr; 2] = [
+            "192.0.2.53".parse().unwrap(),
+            "2001:db8::53".parse().unwrap(),
+        ];
+        let entry = dns_entry(&servers, &["corp.example.com".into(), "bad name".into()]);
+        assert_eq!(servers_in(&entry["ServerAddresses"]), servers);
+        assert_eq!(entry["SupplementalMatchDomains"], texts([String::new()]));
+        assert_eq!(
+            entry["SearchDomains"],
+            texts(["corp.example.com".to_owned()])
+        );
+        assert!(!dns_entry(&servers, &[]).contains_key("SearchDomains"));
+    }
+
+    #[test]
+    fn endpoint_routes_are_recorded_and_forgotten() {
+        let directory =
+            std::env::temp_dir().join(format!("mastervpn-routes-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let routes: [IpAddr; 2] = ["192.0.2.2".parse().unwrap(), "2001:db8::2".parse().unwrap()];
+        record_endpoint_routes(&directory, &routes).unwrap();
+        assert_eq!(recorded_endpoint_routes(&directory), routes);
+        record_endpoint_routes(&directory, &[]).unwrap();
+        assert!(recorded_endpoint_routes(&directory).is_empty());
+        record_endpoint_routes(&directory, &[]).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -416,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_dns_names_reach_the_scutil_script() {
+    fn only_plain_dns_names_are_published() {
         assert!(plain_name("corp.example.com") && plain_name("a-b.c"));
         for name in ["", "a b", "x\nquit", "a;b", "é.com"] {
             assert!(!plain_name(name), "{name:?}");

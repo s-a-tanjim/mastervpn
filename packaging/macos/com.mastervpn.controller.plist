@@ -15,9 +15,9 @@
   <true/>
   <key>ThrottleInterval</key>
   <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>/var/log/mastervpn-service.log</string>
+  <!-- Records go to /Library/Logs/MasterVPN/service.log; this file only
+       catches what happens before that opens, such as a panic. -->
   <key>StandardErrorPath</key>
-  <string>/var/log/mastervpn-service.log</string>
+  <string>/Library/Logs/MasterVPN/service.stderr.log</string>
 </dict>
 </plist>

@@ -19,6 +19,9 @@ TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "de
 SERVICE, PEER = TARGET / "mastervpn-service", TARGET / "examples" / "macos_peer"
 SOCKET = pathlib.Path("/var/run/mastervpn/control.sock")
 ANCHOR = "com.apple/250.mastervpn"
+# A public, always-reachable host is needed because documentation ranges are unroutable.
+INTERNET_PROBE = "1.1.1.1"
+ROUTE_PROBE = "8.8.8.8"
 DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-smoke-"))
 report = []
@@ -48,6 +51,12 @@ def sudo(*argv, **kw):
 def cli(*args, stdin=None, check=True):
     out = sudo(str(SERVICE), *args, stdin=stdin, check=check)
     return json.loads(out) if out.startswith("{") else out
+
+
+def session_active():
+    """The installer's check: 0 idle, 1 a session holds networking, else unknown."""
+    return subprocess.run(["sudo", "-n", str(SERVICE), "macos-session-active"],
+                          capture_output=True, timeout=30).returncode
 
 
 def snapshot():
@@ -156,7 +165,7 @@ def main():
     baseline_pf = pf_status()
     baseline_dns = sh("scutil", "--dns")
     interface, local = physical_address()
-    leak_before = reachable("1.1.1.1", 80, bind=local)
+    leak_before = reachable(INTERNET_PROBE, 80, bind=local)
     note("baseline", f"{interface} {local}; pf {baseline_pf}; outbound reachable before: {leak_before}")
 
     global peer
@@ -171,6 +180,15 @@ def main():
     status = cli("status")
     require("WireGuard" in status.get("supportedProtocols", []), f"Protocols: {status.get('supportedProtocols')}")
     note("serve", "the daemon answers status over the Unix socket")
+    require(session_active() == 0, "The installer check reports a session before any connect.")
+    # An ordinary user may read Status. Whether the runner's shell counts as
+    # the console session is recorded, not required: a hosted runner may have none.
+    sh(str(SERVICE), "status")
+    console = sudo("scutil", stdin="show State:/Users/ConsoleUser\nquit\n", check=False)
+    attempt = sh(str(SERVICE), "disconnect", "--session", str(uuid.uuid4()), check=False)
+    note("ordinary user", "status allowed; a disconnect was "
+         + ("refused" if "permission" in attempt.lower() else f"answered: {attempt[:120]}"))
+    print("--- console sessions ---\n" + console[:1500], flush=True)
 
     profile_id = str(uuid.uuid4())
     for cycle in ("connect", "reconnect"):
@@ -183,12 +201,20 @@ def main():
         stats = state.get("statistics") or {}
         note(f"{cycle}: connected", f"handshake {stats.get('handshake')}")
 
-        tunnel = interface_for("8.8.8.8")
+        tunnel = interface_for(ROUTE_PROBE)
         require(tunnel and tunnel.startswith("utun"), f"Internet traffic leaves by {tunnel}, not a utun.")
-        note(f"{cycle}: routes", f"8.8.8.8 via {tunnel}")
+        note(f"{cycle}: routes", f"{ROUTE_PROBE} via {tunnel}")
         rules = anchor_rules()
         require("block drop out quick all" in rules and f"on {tunnel}" in rules, f"Guard rules:\n{rules}")
         note(f"{cycle}: pf guard", f"{len(rules.splitlines())} rules; {pf_status()}")
+        require(session_active() == 1, "The installer check does not see the connected session.")
+        # A sibling anchor sorting before ours that passes with quick would win.
+        siblings = [line.strip() for line in sudo("pfctl", "-a", "com.apple", "-sA", check=False).splitlines()
+                    if line.strip().startswith("com.apple/") and line.strip() != ANCHOR]
+        passing = [name for name in siblings
+                   if any("pass" in rule and "quick" in rule
+                          for rule in sudo("pfctl", "-a", name, "-sr", check=False).splitlines())]
+        note(f"{cycle}: other com.apple anchors", f"{len(siblings)}; quick pass rules in: {', '.join(passing) or 'none'}")
         require(dns_published(), "The tunnel DNS entry is not published.")
         dns = sh("scutil", "--dns")
         first = dns.split("resolver #2")[0]
@@ -204,7 +230,7 @@ def main():
         note(f"{cycle}: dns via tunnel", f"{sent} packets went into {tunnel} during a lookup" if sent > 0
              else "NO packets went into the tunnel during a lookup")
         if leak_before:
-            require(not reachable("1.1.1.1", 80, bind=local), "A connection bypassed the tunnel and the guard.")
+            require(not reachable(INTERNET_PROBE, 80, bind=local), "A connection bypassed the tunnel and the guard.")
             note(f"{cycle}: leak attempt", "a connection bound to the physical interface was blocked")
 
         if cycle == "connect":
@@ -212,11 +238,13 @@ def main():
             stop_daemon(pid, "KILL")
             require("block drop out quick all" in anchor_rules(), "SIGKILL discarded the guard.")
             if leak_before:
-                require(not reachable("1.1.1.1", 80, bind=local), "Traffic leaked after the daemon was killed.")
+                require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic leaked after the daemon was killed.")
+            require(session_active() == 1, "The installer check does not see the retained guard.")
             note("sigkill", "the guard survives and still blocks")
             pid = start_daemon()
             state = snapshot()
-            require(state["cleanupRequired"] and state["protection"] == "blocking", f"After restart: {state}")
+            require(state["cleanupRequired"] and state["phase"] == "failed" and state["protection"] == "degraded"
+                    and state.get("failure") == "cleanupIncomplete", f"After restart: {state}")
             require(state["session"]["id"] == session, "The restarted daemon lost the session identity.")
             note("recovery", "the restarted daemon offers the retained session")
 
@@ -227,10 +255,11 @@ def main():
         require(pf_status() == baseline_pf, f"pf is {pf_status()}, was {baseline_pf}.")
         require("No such key" in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False), "The DNS entry remains.")
         require(sh("scutil", "--dns").count("198.51.100.1") == 0, "The tunnel resolver remains.")
-        require(not (interface_for("8.8.8.8") or "").startswith("utun"), "A tunnel route remains.")
+        require(not (interface_for(ROUTE_PROBE) or "").startswith("utun"), "A tunnel route remains.")
+        require(session_active() == 0, "The installer check still reports a session after disconnect.")
         note(f"{cycle}: disconnect", "protection off, rules/DNS/routes removed, pf restored")
         if leak_before:
-            require(reachable("1.1.1.1", 80, bind=local), "Connectivity did not return after disconnect.")
+            require(reachable(INTERNET_PROBE, 80, bind=local), "Connectivity did not return after disconnect.")
 
     stop_daemon(pid, "TERM")
     require(not SOCKET.exists(), "The socket was left behind.")
@@ -255,9 +284,8 @@ finally:
     log = WORK / "daemon.log"
     if log.exists():
         print("--- daemon output ---\n" + log.read_text()[-4000:], flush=True)
-    service_log = pathlib.Path("/Library/Application Support/MasterVPN/service.log")
-    if code and service_log.exists():
-        print("--- service.log ---\n" + sudo("tail", "-n", "60", str(service_log), check=False), flush=True)
+    service_log = "/Library/Logs/MasterVPN/service.log"
+    print("--- service.log ---\n" + sudo("tail", "-n", "80" if code else "30", service_log, check=False), flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as out:

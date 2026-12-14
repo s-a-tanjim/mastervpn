@@ -58,6 +58,11 @@ gotatun = { version = "=0.11.0", features = ["device", "tun"] }
 ipnetwork = "0.21"
 libc = "0.2"
 socket2 = "0.6"
+# DNS through SCDynamicStore and the console session list (MIT OR Apache-2.0).
+system-configuration = "0.8"
+core-foundation = "0.10"
+# The caller's code signature, checked against a build-time requirement.
+security-framework = "3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

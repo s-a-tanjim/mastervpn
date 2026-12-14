@@ -8,7 +8,7 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 pkg="$(ls "$root"/target/release-artifacts/mastervpn-*-macos-*.pkg | head -n 1)"
 bin=/Library/PrivilegedHelperTools/mastervpn-service
 label=com.mastervpn.controller
-fail() { echo "[FAILED] $*" >&2; sudo -n tail -n 40 /var/log/mastervpn-service.log 2>/dev/null || true; exit 1; }
+fail() { echo "[FAILED] $*" >&2; sudo -n tail -n 40 /Library/Logs/MasterVPN/service.log 2>/dev/null || true; exit 1; }
 
 echo "Installing $pkg"
 sudo -n installer -pkg "$pkg" -target / >/dev/null || fail "installer failed"
@@ -21,6 +21,7 @@ until [ -S /var/run/mastervpn/control.sock ]; do
 done
 status="$(sudo -n "$bin" status)" || fail "status failed"
 echo "$status" | grep -q '"phase": "disconnected"' || fail "unexpected status: $status"
+sudo -n "$bin" macos-session-active || fail "the installer check reports a session while idle"
 echo "[ok] installed; launchd runs the controller and it answers"
 
 echo "Reinstalling over the running controller"
@@ -33,5 +34,6 @@ sudo -n /Library/PrivilegedHelperTools/mastervpn-uninstall.sh
 [ ! -e /Applications/MasterVPN.app ] || fail "the app remains"
 [ ! -e /Library/LaunchDaemons/$label.plist ] || fail "the launch daemon plist remains"
 [ ! -S /var/run/mastervpn/control.sock ] || fail "the socket remains"
+[ ! -e /Library/Logs/MasterVPN ] || fail "the log directory remains"
 if sudo -n launchctl print "system/$label" >/dev/null 2>&1; then fail "launchd still has $label"; fi
 echo "[ok] uninstall left nothing behind"

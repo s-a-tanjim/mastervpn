@@ -10,7 +10,10 @@
 //!
 //! The anchor sits under `com.apple/`, which the system's default ruleset
 //! already evaluates, so `/etc/pf.conf` is never edited.
-use super::commands::{self, PFCTL, run};
+use super::{
+    commands::{self, PFCTL, run},
+    store::write_private,
+};
 use ipnet::IpNet;
 use std::{
     fmt::Write as _,
@@ -39,7 +42,13 @@ pub(super) struct Policy {
     pub endpoints: Vec<SocketAddr>,
     /// Local networks the user left off the tunnel.
     pub local: Vec<IpNet>,
+    /// Resolver ports are blocked off the tunnel, before the local networks
+    /// are passed, so a LAN resolver cannot answer: the tunnel has DNS.
+    pub block_dns: bool,
 }
+
+/// Classic DNS, DNS over TLS, multicast DNS and LLMNR, as on Linux and Windows.
+const DNS_PORTS: &str = "{ 53 853 5353 5355 }";
 
 #[derive(Debug)]
 pub(super) enum GuardError {
@@ -95,6 +104,12 @@ pub(super) fn render(policy: &Policy, tunnel: Option<&str>) -> String {
     if let Some(tunnel) = tunnel {
         let _ = writeln!(rules, "pass out quick on {tunnel} all");
     }
+    if policy.block_dns {
+        let _ = writeln!(
+            rules,
+            "block drop out quick proto {{ udp tcp }} to any port {DNS_PORTS}"
+        );
+    }
     for network in &policy.local {
         let _ = writeln!(rules, "pass out quick {} to {network}", family(network));
     }
@@ -119,6 +134,26 @@ pub(super) fn render(policy: &Policy, tunnel: Option<&str>) -> String {
 pub(super) async fn retained() -> io::Result<bool> {
     let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
     Ok(shown.success && !shown.stdout.trim().is_empty())
+}
+
+/// The main ruleset still evaluates `com.apple/*`, and no earlier rule decides
+/// with `quick`. Someone loading a `pf.conf` without that line would turn the
+/// guard off while its own rules still list correctly.
+pub(super) async fn anchor_evaluated() -> io::Result<bool> {
+    let shown = run(PFCTL, &["-sr"]).await?;
+    Ok(shown.success && evaluates_anchor(&shown.stdout))
+}
+
+fn evaluates_anchor(listing: &str) -> bool {
+    for line in listing.lines().map(str::trim) {
+        if line.starts_with("anchor \"com.apple/*\"") {
+            return true;
+        }
+        if line.split_whitespace().any(|word| word == "quick") {
+            return false;
+        }
+    }
+    false
 }
 
 async fn pf_enabled() -> io::Result<bool> {
@@ -150,6 +185,11 @@ impl Guard {
             tunnel: None,
             loaded: String::new(),
         };
+        if !anchor_evaluated().await? {
+            return Err(GuardError::Platform(io::Error::other(
+                "pf's main ruleset does not evaluate the com.apple anchors",
+            )));
+        }
         guard.enable().await?;
         if let Err(error) = guard.load().await {
             let _ = guard.release().await;
@@ -207,8 +247,8 @@ impl Guard {
         Ok(())
     }
 
-    /// The anchor still lists exactly what pf reported when we loaded it, and
-    /// pf is enforcing it.
+    /// The anchor still lists exactly what pf reported when we loaded it, pf
+    /// is enforcing it, and the main ruleset still reaches it.
     pub(super) async fn verify(&self) -> bool {
         let Ok(shown) = run(PFCTL, &["-a", ANCHOR, "-sr"]).await else {
             return false;
@@ -217,6 +257,7 @@ impl Guard {
             && !self.loaded.is_empty()
             && normalise(&shown.stdout) == self.loaded
             && pf_enabled().await.unwrap_or(false)
+            && anchor_evaluated().await.unwrap_or(false)
     }
 
     pub(super) async fn release(self) -> io::Result<()> {
@@ -252,17 +293,6 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_private(path: &Path, text: &str) -> io::Result<()> {
-    use std::{io::Write as _, os::unix::fs::OpenOptionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(text.as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +302,7 @@ mod tests {
             scope,
             endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
             local: vec!["198.51.100.0/24".parse().unwrap()],
+            block_dns: true,
         }
     }
 
@@ -287,6 +318,29 @@ mod tests {
         assert!(text.contains("port 68 to any port 67"));
         // The tunnel is permitted only once it exists.
         assert!(!render(&policy(Scope::Full), None).contains("utun"));
+    }
+
+    #[test]
+    fn off_tunnel_dns_is_blocked_before_local_networks_pass() {
+        let text = render(&policy(Scope::Full), Some("utun4"));
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("pass out quick on utun4 all") < at("port { 53 853 5353 5355 }"));
+        assert!(at("port { 53 853 5353 5355 }") < at("pass out quick inet to 198.51.100.0/24"));
+        let mut without = policy(Scope::Full);
+        without.block_dns = false;
+        assert!(!render(&without, None).contains("port { 53"));
+    }
+
+    #[test]
+    fn the_main_ruleset_must_reach_the_anchor_before_any_quick_rule() {
+        let stock =
+            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
+        assert!(evaluates_anchor(stock));
+        assert!(!evaluates_anchor(
+            "pass out quick all\nanchor \"com.apple/*\" all\n"
+        ));
+        assert!(!evaluates_anchor("block drop all\n"));
+        assert!(!evaluates_anchor(""));
     }
 
     #[test]

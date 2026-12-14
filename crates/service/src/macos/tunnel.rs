@@ -56,6 +56,8 @@ pub type Configuration = Session;
 /// 1500 less the WireGuard header and IPv6 outer header.
 const DEFAULT_MTU: u16 = 1420;
 const HANDSHAKE_WAIT: Duration = Duration::from_secs(45);
+/// How often the first handshake is looked for.
+const HANDSHAKE_POLL: Duration = Duration::from_millis(500);
 
 impl Configuration {
     fn policy(&self) -> Policy {
@@ -74,6 +76,7 @@ impl Configuration {
             },
             endpoints: self.endpoints().map(<[_]>::to_vec).unwrap_or_default(),
             local: self.local.clone(),
+            block_dns: !self.dns.is_empty(),
         }
     }
 
@@ -217,8 +220,19 @@ impl MacTunnel {
             let via = net::default_route(ip.is_ipv6())
                 .await
                 .map_err(|_| FailureCode::PeerUnreachable)?
+                .filter(|via| !is_utun(&via.interface))
                 .ok_or(FailureCode::PeerUnreachable)?;
+            // Recorded before it exists, so a controller killed in between
+            // still removes it. Earlier records are kept until reconciled.
+            let mut record = net::recorded_endpoint_routes(&self.directory);
+            for known in self.endpoint_routes.iter().chain([&ip]) {
+                if !record.contains(known) {
+                    record.push(*known);
+                }
+            }
+            net::record_endpoint_routes(&self.directory, &record).map_err(failed)?;
             net::add_endpoint_route(ip, &via).await.map_err(failed)?;
+            // Listed only once it exists, so a retry tries a failed one again.
             self.endpoint_routes.push(ip);
         }
 
@@ -258,9 +272,7 @@ impl MacTunnel {
                 .await
                 .map_err(failed)?;
         }
-        net::set_dns(&config.dns, config.wireguard.dns_search_domains())
-            .await
-            .map_err(failed)?;
+        net::set_dns(&config.dns, config.wireguard.dns_search_domains()).map_err(failed)?;
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
@@ -288,10 +300,10 @@ impl MacTunnel {
             }
             tokio::select! {
                 _ = cancel.changed() => return Event::Failed(FailureCode::ControllerStopped),
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = tokio::time::sleep(HANDSHAKE_POLL) => {}
             }
         };
-        if let Err(code) = self.check_policy(config).await {
+        if let Err(code) = self.check(config).await {
             return Event::Failed(code);
         }
         self.liveness = Liveness::default();
@@ -318,7 +330,7 @@ impl MacTunnel {
     }
 
     /// Guard, routes and DNS, as asked of the live session.
-    async fn check_policy(&self, config: &Configuration) -> Result<(), FailureCode> {
+    async fn check(&self, config: &Configuration) -> Result<(), FailureCode> {
         let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
         if !self.guard_intact().await {
             crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
@@ -339,9 +351,8 @@ impl MacTunnel {
             return Err(FailureCode::PolicyVerificationFailed);
         }
         if !config.dns.is_empty() {
-            let published = net::published_dns()
-                .await
-                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            let published =
+                net::published_dns().map_err(|_| FailureCode::PolicyVerificationFailed)?;
             if published != config.dns {
                 crate::log_error!(
                     "tunnel",
@@ -383,6 +394,40 @@ impl MacTunnel {
         })
     }
 
+    /// A network change can take the endpoint's host route away with its
+    /// interface, or leave it pointing at the old gateway. WireGuard would then
+    /// send into its own tunnel, so each endpoint is pointed at the current
+    /// physical default route again. With no default route there is nothing
+    /// to point at; the liveness check reports the peer unreachable.
+    async fn keep_endpoint_routes(&self) -> Result<(), FailureCode> {
+        let failed = |error: std::io::Error| {
+            crate::log_error!("tunnel", "Repairing an endpoint route failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        };
+        for &endpoint in &self.endpoint_routes {
+            // No default route, or only another tunnel's: nothing physical to
+            // point at, and the liveness check reports the peer unreachable.
+            let Some(physical) = net::default_route(endpoint.is_ipv6())
+                .await
+                .map_err(failed)?
+                .filter(|physical| !is_utun(&physical.interface))
+            else {
+                continue;
+            };
+            if net::route_to(endpoint).await.map_err(failed)?.as_ref() != Some(&physical) {
+                crate::log_info!(
+                    "tunnel",
+                    "The network changed; routing {endpoint} through {} again.",
+                    physical.interface
+                );
+                net::add_endpoint_route(endpoint, &physical)
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stops WireGuard. The kernel then removes the utun and every route on it.
     async fn stop_tunnel(&mut self) {
         if let Some(running) = self.running.take() {
@@ -394,10 +439,10 @@ impl MacTunnel {
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
         self.stop_tunnel().await;
         self.handshake = None;
-        for endpoint in std::mem::take(&mut self.endpoint_routes) {
-            net::delete_endpoint_route(endpoint).await?;
-        }
-        net::remove_dns().await?;
+        // Includes routes a killed controller recorded before this one started.
+        self.endpoint_routes.clear();
+        net::delete_recorded_endpoint_routes(&self.directory).await?;
+        net::remove_dns()?;
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel().await?;
         }
@@ -505,7 +550,8 @@ impl crate::executor::Platform for MacTunnel {
             sample.handshake = self.handshake;
             return Ok(Some(sample));
         }
-        self.check_policy(config).await?;
+        self.keep_endpoint_routes().await?;
+        self.check(config).await?;
         let handshake = sample.handshake.ok_or(FailureCode::PeerUnreachable)?;
         if handshake.handshaken_peers == 0
             || self.liveness.unreachable(

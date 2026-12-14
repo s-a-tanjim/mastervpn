@@ -5,6 +5,9 @@ runner); it creates a utun device, a route, a pf anchor and a DNS entry, and
 removes them again. Every step is recorded and none stops the others."""
 import fcntl, json, os, platform, socket, struct, subprocess, sys, tempfile
 
+# A public, always-reachable host is needed because documentation ranges are unroutable.
+INTERNET_PROBE = "1.1.1.1"
+
 results = []
 
 
@@ -98,7 +101,7 @@ def _():
     # below it needs no change to /etc/pf.conf. A custom top-level anchor is
     # not evaluated unless the main ruleset names it.
     nested, top = "com.apple/250.mastervpn-probe", "mastervpn-probe-top"
-    target = "1.1.1.1"
+    target = INTERNET_PROBE
     before = reachable(target, 80)
     outcome = {"reachable_before": before}
     with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as handle:

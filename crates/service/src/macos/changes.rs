@@ -17,6 +17,11 @@ use tokio::{
     time::Instant,
 };
 
+/// How often the two clocks are compared.
+const WAKE_CHECK: Duration = Duration::from_secs(2);
+/// A gap between the clocks larger than this was a sleep, not scheduling delay.
+const SLEPT_AT_LEAST: Duration = Duration::from_secs(5);
+
 pub struct Monitor {
     changes: watch::Receiver<()>,
     tasks: Vec<JoinHandle<()>>,
@@ -60,7 +65,7 @@ impl Monitor {
             })
         };
         let wake = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            let mut tick = tokio::time::interval(WAKE_CHECK);
             let (mut monotonic, mut wall) = (Instant::now(), std::time::SystemTime::now());
             loop {
                 tick.tick().await;
@@ -69,7 +74,7 @@ impl Monitor {
                     .duration_since(wall)
                     .unwrap_or_default()
                     .saturating_sub(now_monotonic.duration_since(monotonic));
-                if slept > Duration::from_secs(5) {
+                if slept > SLEPT_AT_LEAST {
                     sender.send_replace(());
                 }
                 (monotonic, wall) = (now_monotonic, now_wall);

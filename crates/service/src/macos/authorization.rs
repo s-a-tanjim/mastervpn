@@ -1,50 +1,239 @@
 //! Who may change networking on macOS. UNVERIFIED on a real Mac.
 //!
-//! The reading of the Linux polkit rule (`allow_active`) and the Windows
-//! console-session rule:
+//! Any local user who can open the socket may read Status. Connect,
+//! Disconnect and prompt answers are allowed to:
 //!
-//! - any local user who can open the socket may read Status;
-//! - root, and the user who owns `/dev/console` (the user at the login
-//!   session on the screen), may Connect, Disconnect and answer prompts;
-//! - everyone else is refused. The daemon never prompts.
+//! - root (the CLI under `sudo`, the installer);
+//! - a process in the login session on the screen: the caller's audit session
+//!   must be the one the system lists as on console, for the same user.
 //!
-//! Known gap: the console user is also allowed from an SSH session, where
-//! Windows refuses Remote Desktop. The daemon cannot tell the two apart from a
-//! UID alone.
+//! The caller is identified by the audit token the kernel attaches to the
+//! socket, never by a request field or a process ID that could be reused.
+//! An SSH login gets an audit session of its own and is refused, as Windows
+//! refuses Remote Desktop. That is policy, not a boundary against the same
+//! user, who can start a process inside their screen session from SSH.
+//!
+//! A build with `MASTERVPN_MACOS_CLIENT_REQUIREMENT` set to a code requirement
+//! (for a release: `anchor apple generic and identifier "app.mastervpn.desktop"
+//! and certificate leaf[subject.OU] = "<team>"`) also requires every caller but
+//! root to satisfy it. The client must then use the hardened runtime, or
+//! injected libraries could act in its name.
+use super::dynamic_store::{self, Value};
 use crate::Peer;
-use std::{os::unix::fs::MetadataExt, pin::Pin};
+use core_foundation::{base::TCFType, data::CFData};
+use security_framework::os::macos::code_signing::{
+    Flags, GuestAttributes, SecCode, SecRequirement,
+};
+use std::{future::Future, io, os::fd::AsRawFd, pin::Pin};
 
-const CONSOLE: &str = "/dev/console";
+const CONSOLE_USER: &str = "State:/Users/ConsoleUser";
+const CLIENT_REQUIREMENT: Option<&str> = option_env!("MASTERVPN_MACOS_CLIENT_REQUIREMENT");
 
-/// At the login window the console is owned by root, which grants no one.
-pub(super) fn decide(caller_uid: u32, console_uid: Option<u32>) -> bool {
-    caller_uid == 0 || console_uid.is_some_and(|uid| uid != 0 && uid == caller_uid)
+tokio::task_local! {
+    /// This connection's decision, made before its request is read.
+    static ALLOWED: bool;
 }
 
-fn console_owner() -> Option<u32> {
-    std::fs::metadata(CONSOLE).ok().map(|m| m.uid())
+/// `audit_token_t`: eight 32-bit words, of which this uses the effective UID
+/// (1) and the audit session ID (6).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AuditToken([u32; 8]);
+
+impl AuditToken {
+    pub(super) fn of(socket: &impl AsRawFd) -> io::Result<Self> {
+        let mut token = Self::default();
+        let mut length = size_of::<Self>() as libc::socklen_t;
+        // SAFETY: `token` is a writable buffer of exactly `length` bytes.
+        let result = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERTOKEN,
+                (&raw mut token).cast(),
+                &mut length,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length as usize != size_of::<Self>() {
+            return Err(io::Error::other("The kernel returned a short audit token."));
+        }
+        Ok(token)
+    }
+
+    fn euid(&self) -> u32 {
+        self.0[1]
+    }
+
+    fn audit_session(&self) -> u32 {
+        self.0[6]
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        self.0.iter().flat_map(|word| word.to_ne_bytes()).collect()
+    }
 }
 
-pub(super) fn authorize(peer: Peer) -> Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
-    Box::pin(async move { decide(peer.uid, console_owner()) })
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ConsoleSession {
+    pub uid: u32,
+    pub audit_session: u32,
+}
+
+/// The `SessionInfo` entries of `State:/Users/ConsoleUser` marked on console.
+/// With fast user switching, only the session on the screen qualifies.
+pub(super) fn on_console(console_user: &Value) -> Vec<ConsoleSession> {
+    let Some(sessions) = console_user.get("SessionInfo") else {
+        return Vec::new();
+    };
+    sessions
+        .items()
+        .iter()
+        .filter(|session| session.get("kCGSSessionOnConsoleKey") == Some(&Value::Bool(true)))
+        .filter_map(|session| {
+            let number = |key| match session.get(key) {
+                Some(Value::Number(number)) => u32::try_from(*number).ok(),
+                _ => None,
+            };
+            Some(ConsoleSession {
+                uid: number("kCGSSessionUserIDKey")?,
+                audit_session: number("kCGSSessionAuditIDKey")?,
+            })
+        })
+        .collect()
+}
+
+/// At the login window the console belongs to root, which grants no one.
+pub(super) fn decide(euid: u32, audit_session: u32, console: &[ConsoleSession]) -> bool {
+    euid == 0
+        || console.iter().any(|session| {
+            session.uid != 0 && session.uid == euid && session.audit_session == audit_session
+        })
+}
+
+fn console_sessions() -> Vec<ConsoleSession> {
+    match dynamic_store::get(CONSOLE_USER) {
+        Ok(Some(value)) => on_console(&value),
+        _ => Vec::new(),
+    }
+}
+
+fn signed_as_required(token: &AuditToken) -> bool {
+    let Some(text) = CLIENT_REQUIREMENT else {
+        return true;
+    };
+    let Ok(requirement) = text.parse::<SecRequirement>() else {
+        return false;
+    };
+    let data = CFData::from_buffer(&token.bytes());
+    let mut attributes = GuestAttributes::new();
+    attributes.set_audit_token(data.as_concrete_TypeRef());
+    SecCode::copy_guest_with_attribues(None, &attributes, Flags::NONE)
+        .and_then(|code| code.check_validity(Flags::NONE, &requirement))
+        .is_ok()
+}
+
+/// Whether this caller may change networking. Blocking: it asks `configd`
+/// and the code-signing service, so run it off the async thread.
+pub(super) fn may_control(peer_uid: u32, token: &AuditToken) -> bool {
+    if token.euid() != peer_uid {
+        return false;
+    }
+    token.euid() == 0
+        || (decide(token.euid(), token.audit_session(), &console_sessions())
+            && signed_as_required(token))
+}
+
+/// One startup line on how callers are checked.
+pub(super) fn log_policy() {
+    match CLIENT_REQUIREMENT {
+        Some(text) if text.parse::<SecRequirement>().is_err() => crate::log_error!(
+            "authorization",
+            "The built-in client requirement does not parse; only root may change networking."
+        ),
+        Some(_) => crate::log_info!(
+            "authorization",
+            "Callers other than root must be in the console session and satisfy the built-in code requirement."
+        ),
+        None => crate::log_warn!(
+            "authorization",
+            "No client code requirement was built in; the console session alone decides."
+        ),
+    }
+}
+
+/// Runs `work` with this connection's decision available to [`authorize`].
+pub(super) async fn scoped<F: Future>(allowed: bool, work: F) -> F::Output {
+    ALLOWED.scope(allowed, work).await
+}
+
+pub(super) fn authorize(_peer: Peer) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+    let allowed = ALLOWED.try_with(|allowed| *allowed).unwrap_or(false);
+    Box::pin(async move { allowed })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
-    #[test]
-    fn root_and_the_console_user_may_control_networking() {
-        assert!(decide(0, None));
-        assert!(decide(0, Some(501)));
-        assert!(decide(501, Some(501)));
+    fn session(uid: i64, audit: i64, on_console: bool) -> Value {
+        Value::Map(BTreeMap::from([
+            ("kCGSSessionUserIDKey".into(), Value::Number(uid)),
+            ("kCGSSessionAuditIDKey".into(), Value::Number(audit)),
+            ("kCGSSessionOnConsoleKey".into(), Value::Bool(on_console)),
+        ]))
     }
 
     #[test]
-    fn other_users_and_the_login_window_grant_nothing() {
-        assert!(!decide(502, Some(501)));
-        assert!(!decide(501, None));
-        // At the login window /dev/console belongs to root: no ordinary user qualifies.
-        assert!(!decide(501, Some(0)));
+    fn only_the_session_on_the_screen_is_read() {
+        let value = Value::Map(BTreeMap::from([(
+            "SessionInfo".into(),
+            Value::List(vec![
+                session(501, 100_008, true),
+                session(502, 100_020, false),
+            ]),
+        )]));
+        assert_eq!(
+            on_console(&value),
+            [ConsoleSession {
+                uid: 501,
+                audit_session: 100_008
+            }]
+        );
+        assert!(on_console(&Value::Map(BTreeMap::new())).is_empty());
+    }
+
+    #[test]
+    fn root_and_the_console_session_may_control_networking() {
+        let console = [ConsoleSession {
+            uid: 501,
+            audit_session: 100_008,
+        }];
+        assert!(decide(0, 7, &[]));
+        assert!(decide(501, 100_008, &console));
+        // The same user from SSH has another audit session.
+        assert!(!decide(501, 100_100, &console));
+        assert!(!decide(502, 100_008, &console));
+        // At the login window the console session belongs to root.
+        let login_window = [ConsoleSession {
+            uid: 0,
+            audit_session: 100_000,
+        }];
+        assert!(!decide(501, 100_000, &login_window));
+    }
+
+    #[tokio::test]
+    async fn the_connection_decision_reaches_authorize() {
+        let peer = || Peer {
+            uid: 501,
+            pid: None,
+        };
+        assert!(!authorize(peer()).await);
+        // The controller calls `authorize` while handling the request, inside the scope.
+        assert!(scoped(true, async { authorize(peer()).await }).await);
+        assert!(!scoped(false, async { authorize(peer()).await }).await);
     }
 }

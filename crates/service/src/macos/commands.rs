@@ -5,12 +5,11 @@
 //! typed values (addresses, networks, validated interface names), never from
 //! request text, and nothing here goes through a shell.
 use std::{io, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command};
+use tokio::process::Command;
 
 pub(super) const IFCONFIG: &str = "/sbin/ifconfig";
 pub(super) const ROUTE: &str = "/sbin/route";
 pub(super) const PFCTL: &str = "/sbin/pfctl";
-pub(super) const SCUTIL: &str = "/usr/sbin/scutil";
 
 const LIMIT: Duration = Duration::from_secs(5);
 
@@ -21,38 +20,20 @@ pub(super) struct Output {
 }
 
 pub(super) async fn run(program: &'static str, args: &[&str]) -> io::Result<Output> {
-    run_with_input(program, args, None).await
-}
-
-pub(super) async fn run_with_input(
-    program: &'static str,
-    args: &[&str],
-    input: Option<&str>,
-) -> io::Result<Output> {
     let mut command = Command::new(program);
     command
         .args(args)
         .env_clear()
         .env("LANG", "C")
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let work = async {
-        let mut child = command.spawn()?;
-        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin.write_all(text.as_bytes()).await?;
-            // Dropping closes the pipe so the tool sees end of input.
-        }
-        child.wait_with_output().await
-    };
-    let output = tokio::time::timeout(LIMIT, work).await.map_err(|_| {
-        io::Error::new(io::ErrorKind::TimedOut, format!("{program} did not finish"))
-    })??;
+    let output = tokio::time::timeout(LIMIT, command.output())
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, format!("{program} did not finish"))
+        })??;
     Ok(Output {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

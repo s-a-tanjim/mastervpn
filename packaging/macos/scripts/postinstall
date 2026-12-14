@@ -8,5 +8,23 @@ chown root:wheel "$PLIST" /Library/PrivilegedHelperTools/mastervpn-service
 chmod 644 "$PLIST"
 chmod 755 /Library/PrivilegedHelperTools/mastervpn-service
 launchctl bootout "system/$LABEL" 2>/dev/null || true
-launchctl bootstrap system "$PLIST"
+# launchd opens StandardErrorPath before the daemon runs, so its directory
+# must exist first (an uninstall removes it).
+install -d -m 750 -o root -g admin /Library/Logs/MasterVPN
+# Bootstrapping while the old job is still being torn down fails with an I/O error.
+i=0
+while launchctl print "system/$LABEL" >/dev/null 2>&1 && [ "$i" -lt 20 ]; do
+  sleep 0.5
+  i=$((i + 1))
+done
+attempt=1
+until launchctl bootstrap system "$PLIST"; do
+  if [ "$attempt" -ge 3 ]; then
+    # macOS 13 and later let users turn background items off.
+    echo "The MasterVPN controller did not start. If MasterVPN is switched off in System Settings > General > Login Items, switch it on and install again." >&2
+    exit 1
+  fi
+  attempt=$((attempt + 1))
+  sleep 1
+done
 exit 0

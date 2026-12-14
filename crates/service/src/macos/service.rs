@@ -1,19 +1,20 @@
 //! The LaunchDaemon: serves the controller on a Unix socket and drives the
 //! shared executor with the [`MacTunnel`] adapter. UNVERIFIED on a real Mac.
-use super::{authorization, guard, store, tunnel::MacTunnel};
+use super::{authorization, guard, net, store, tunnel::MacTunnel};
 use crate::{
     Controller, SHARED_OWNER,
     executor::Executor,
     session_journal::{Journal, Record, Startup},
+    unix_socket::{Slots, bind, require_root, validate_directory},
 };
 use mastervpn_core::connection::ConnectionManager;
-use mastervpn_ipc::{SOCKET_PATH, frame};
+use mastervpn_ipc::frame;
 use std::{
     error::Error,
     fs, io,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::Path,
     sync::Arc,
@@ -26,34 +27,8 @@ use tokio::{
 };
 
 const RUN_DIRECTORY: &str = "/var/run/mastervpn";
-const MAX_CLIENTS: usize = 16;
-
-fn require_root() -> io::Result<()> {
-    // SAFETY: geteuid has no arguments or pointer access.
-    if unsafe { libc::geteuid() } != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Only an administrator can start the system controller. The desktop must run as an ordinary user.",
-        ));
-    }
-    Ok(())
-}
-
-/// Root-owned, searchable by desktop users, writable by no one else.
-fn validate_directory(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir()
-        || metadata.uid() != 0
-        || metadata.mode() & 0o022 != 0
-        || metadata.mode() & 0o001 == 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "The controller runtime directory must be root-owned, searchable by desktop users, and have no group/other write access or symlink. Use mode 0755.",
-        ));
-    }
-    Ok(())
-}
+/// One request per connection, answered within this or dropped.
+const REQUEST_LIMIT: Duration = Duration::from_secs(5);
 
 /// The parent of the runtime directory. macOS's `/var/run` is owned by root
 /// and group-writable by the `daemon` group, whose members are system accounts
@@ -112,52 +87,9 @@ impl PrivateMode for fs::OpenOptions {
     }
 }
 
-struct SocketFile {
-    device: u64,
-    inode: u64,
-}
-
-impl Drop for SocketFile {
-    fn drop(&mut self) {
-        if let Ok(metadata) = fs::symlink_metadata(SOCKET_PATH)
-            && metadata.file_type().is_socket()
-            && metadata.dev() == self.device
-            && metadata.ino() == self.inode
-        {
-            let _ = fs::remove_file(SOCKET_PATH);
-        }
-    }
-}
-
-fn bind() -> io::Result<(UnixListener, SocketFile)> {
-    match fs::symlink_metadata(SOCKET_PATH) {
-        // The instance lock proves no live controller owns it.
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(SOCKET_PATH)?,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "The controller socket path is occupied by something other than a socket.",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let listener = UnixListener::bind(SOCKET_PATH)?;
-    let metadata = fs::symlink_metadata(SOCKET_PATH)?;
-    // Traversal is public, authorization is by kernel peer UID before any reads.
-    // The root-owned parent prevents a desktop user replacing the listener.
-    fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o666))?;
-    Ok((
-        listener,
-        SocketFile {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        },
-    ))
-}
-
 async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()> {
     let controller = Arc::new(controller);
+    let slots = Slots::default();
     let mut tasks = JoinSet::new();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -169,24 +101,34 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
             accepted = listener.accept() => {
                 let (mut stream, _) = accepted?;
                 let Ok(credentials) = stream.peer_cred() else { continue };
+                // The audit token names the process that connected; a caller
+                // without one is dropped, like one without credentials.
+                let Ok(token) = authorization::AuditToken::of(&stream) else { continue };
                 let peer = crate::Peer {
                     uid: credentials.uid(),
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
-                if !controller.permits(peer.uid) || tasks.len() >= MAX_CLIENTS { continue; }
+                if !controller.permits(peer.uid) { continue; }
+                let Some(slot) = slots.take(peer.uid) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
+                    let _slot = slot;
                     // One bounded request per connection. No request bodies enter logs.
-                    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+                    let outcome = tokio::time::timeout(REQUEST_LIMIT, async {
+                        let uid = peer.uid;
+                        let allowed = tokio::task::spawn_blocking(move || authorization::may_control(uid, &token))
+                            .await
+                            .unwrap_or(false);
                         let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;
-                        frame::write(&mut stream, &controller.handle_peer(peer, request).await).await
+                        let response = authorization::scoped(allowed, controller.handle_peer(peer, request)).await;
+                        frame::write(&mut stream, &response).await
                     }).await;
                     match outcome {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => crate::log_warn!(
                             "request", "A request from UID {} was not answered: {error}", peer.uid),
                         Err(_) => crate::log_warn!(
-                            "request", "A request from UID {} timed out after 5 s.", peer.uid),
+                            "request", "A request from UID {} timed out after {} s.", peer.uid, REQUEST_LIMIT.as_secs()),
                     }
                 });
             }
@@ -197,10 +139,14 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
     Ok(())
 }
 
-async fn recover(journal: &Journal) -> Result<ConnectionManager, Box<dyn Error>> {
+async fn recover(journal: &Journal, directory: &Path) -> Result<ConnectionManager, Box<dyn Error>> {
     let retained = guard::retained().await?;
     match Startup::decide(retained, journal.read()) {
         Startup::Idle => {
+            // No guard: whatever an earlier session left is no longer protected
+            // traffic, only clutter. Remove it before forgetting the session.
+            net::delete_recorded_endpoint_routes(directory).await?;
+            net::remove_dns()?;
             journal.clear()?;
             Ok(ConnectionManager::default())
         }
@@ -227,8 +173,13 @@ async fn recover(journal: &Journal) -> Result<ConnectionManager, Box<dyn Error>>
 pub fn run() -> Result<(), Box<dyn Error>> {
     require_root()?;
     let directory = store::ensure_directory()?;
-    if let Err(error) = crate::logging::log_to_file(&directory.join("service.log")) {
-        crate::log_warn!("service", "The log file is unavailable: {error}");
+    match store::log_directory() {
+        Ok(logs) => {
+            if let Err(error) = crate::logging::log_to_file(&logs.join("service.log")) {
+                crate::log_warn!("service", "The log file is unavailable: {error}");
+            }
+        }
+        Err(error) => crate::log_warn!("service", "The log directory is unavailable: {error}"),
     }
     crate::log_info!(
         "service",
@@ -236,6 +187,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         env!("CARGO_PKG_VERSION"),
         mastervpn_ipc::PROTOCOL_VERSION
     );
+    authorization::log_policy();
     match fs::DirBuilder::new().mode(0o755).create(RUN_DIRECTORY) {
         Ok(()) => fs::set_permissions(RUN_DIRECTORY, fs::Permissions::from_mode(0o755))?,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -249,7 +201,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .build()?;
     runtime.block_on(async {
         let journal = Journal::in_directory(&directory);
-        let manager = recover(&journal).await?;
+        let manager = recover(&journal, &directory).await?;
         let (handle, executor) = Executor::with_manager(
             SHARED_OWNER,
             MacTunnel::new(directory.clone(), Some(journal)),
@@ -273,8 +225,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })
 }
 
-/// "Restore networking": removes the MasterVPN pf anchor, our DNS entry and
-/// the journal. For administrators and the uninstaller; touches nothing else.
+/// "Restore networking": removes the MasterVPN pf anchor, the endpoint
+/// routes and DNS entry a session left, and the journal. For administrators and
+/// the uninstaller; touches nothing else.
 pub fn restore_networking() -> io::Result<()> {
     require_root()?;
     let directory = store::ensure_directory()?;
@@ -283,7 +236,23 @@ pub fn restore_networking() -> io::Result<()> {
         .build()?;
     runtime.block_on(async {
         guard::remove_owned(&directory).await?;
-        super::net::remove_dns().await
+        net::delete_recorded_endpoint_routes(&directory).await
     })?;
+    net::remove_dns()?;
     Journal::in_directory(&directory).clear()
+}
+
+/// Whether a session holds, or may still hold, this Mac's networking: the pf
+/// guard has rules or the journal names a session. Read directly, without the
+/// daemon, so an installer can ask even when the daemon is stuck.
+pub fn session_active() -> io::Result<bool> {
+    require_root()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let retained = runtime.block_on(guard::retained())?;
+    let journaled = Journal::in_directory(&store::directory_path())
+        .read()?
+        .is_some();
+    Ok(retained || journaled)
 }
