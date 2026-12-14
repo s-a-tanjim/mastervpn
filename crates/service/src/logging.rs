@@ -6,9 +6,100 @@
 //! the OpenVPN engine's display text.
 use mastervpn_core::logs::{LogBatch, LogBuffer, LogLevel, Pushed};
 use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// The service log is rotated to `<name>.1` (replacing an older one) once it
+/// reaches this size, so two files hold at most about twice this much.
+const FILE_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// A plain append-only log file, for platforms whose service has no stderr
+/// (Windows). Created by [`log_to_file`].
+struct FileSink {
+    path: PathBuf,
+    file: File,
+    written: u64,
+}
+
+impl FileSink {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let written = file.metadata()?.len();
+        let mut sink = Self {
+            path: path.to_owned(),
+            file,
+            written,
+        };
+        if sink.written >= FILE_LIMIT {
+            sink.rotate()?;
+        }
+        Ok(sink)
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        let mut older = self.path.clone().into_os_string();
+        older.push(".1");
+        // Replaces an existing `.1` on every platform std supports.
+        fs::rename(&self.path, older)?;
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        self.written = 0;
+        Ok(())
+    }
+
+    fn write_line(&mut self, line: &str) {
+        if self.written >= FILE_LIMIT && self.rotate().is_err() {
+            return;
+        }
+        // A full disk must never stop the controller.
+        if writeln!(self.file, "{line}").is_ok() {
+            self.written += line.len() as u64 + 1;
+        }
+    }
+}
+
+fn file_sink() -> &'static Mutex<Option<FileSink>> {
+    static SINK: OnceLock<Mutex<Option<FileSink>>> = OnceLock::new();
+    SINK.get_or_init(Default::default)
+}
+
+/// Also appends every record to `path`, one line each with a UTC timestamp.
+/// The caller owns the file's permissions (see `windows::store`).
+pub fn log_to_file(path: &Path) -> io::Result<()> {
+    let sink = FileSink::open(path)?;
+    if let Ok(mut slot) = file_sink().lock() {
+        *slot = Some(sink);
+    }
+    Ok(())
+}
+
+/// `YYYY-MM-DD HH:MM:SS.mmm` in UTC, the journal's own clock-free form.
+pub fn utc_time(unix_millis: u64) -> String {
+    let (days, millis) = (unix_millis / 86_400_000, unix_millis % 86_400_000);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}.{:03}",
+        millis / 3_600_000,
+        millis / 60_000 % 60,
+        millis / 1000 % 60,
+        millis % 1000
+    )
+}
 
 fn buffer() -> &'static Mutex<LogBuffer> {
     static BUFFER: OnceLock<Mutex<LogBuffer>> = OnceLock::new();
@@ -42,6 +133,15 @@ pub fn record(level: LogLevel, source: &'static str, message: &str) {
                 eprintln!("<{}>{source}: {message}", level.syslog_priority());
             } else {
                 eprintln!("{} {source}: {message}", level.label());
+            }
+            if let Ok(mut slot) = file_sink().lock()
+                && let Some(sink) = slot.as_mut()
+            {
+                sink.write_line(&format!(
+                    "{} {:<5} {source}: {message}",
+                    utc_time(now.as_millis() as u64),
+                    level.label()
+                ));
             }
         }
     }
@@ -92,6 +192,35 @@ macro_rules! log_debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_utc_times() {
+        assert_eq!(utc_time(0), "1970-01-01 00:00:00.000");
+        assert_eq!(utc_time(951_782_400_123), "2000-02-29 00:00:00.123");
+        assert_eq!(utc_time(1_796_342_399_999), "2026-12-03 23:59:59.999");
+    }
+
+    #[test]
+    fn the_file_sink_appends_and_rotates_at_the_limit() {
+        let directory = std::env::temp_dir().join(format!("mvpn-log-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("service.log");
+        let mut sink = FileSink::open(&path).unwrap();
+        sink.write_line("first");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
+        sink.written = FILE_LIMIT;
+        sink.write_line("second");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+        assert_eq!(
+            fs::read_to_string(directory.join("service.log.1")).unwrap(),
+            "first\n"
+        );
+        // Reopening an oversized file rotates it before the first write.
+        fs::write(&path, vec![b'x'; FILE_LIMIT as usize]).unwrap();
+        let reopened = FileSink::open(&path).unwrap();
+        assert_eq!(reopened.written, 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn records_reach_the_shared_buffer_in_order() {

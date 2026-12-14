@@ -6,6 +6,14 @@
 use std::env;
 
 fn main() {
+    // Platforms with a networking controller (executor, shared session state).
+    println!("cargo:rustc-check-cfg=cfg(networked)");
+    if matches!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("linux" | "windows")
+    ) {
+        println!("cargo:rustc-cfg=networked");
+    }
     println!("cargo:rerun-if-env-changed=MASTERVPN_OPENVPN_LIB_DIR");
     println!("cargo:rerun-if-env-changed=MASTERVPN_OPENVPN_RPATH");
     if env::var_os("CARGO_FEATURE_OPENVPN_NATIVE").is_none() {

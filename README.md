@@ -2,17 +2,23 @@
 
 A desktop VPN client for WireGuard and OpenVPN, with a routing map that decides which networks and sites use the tunnel.
 
-**Early development.** Linux works today. Windows and macOS code exists but has never been built or run ([Windows](docs/windows.md), [macOS](docs/macos.md)). Live OpenVPN servers, MFA prompts and sleep/wake are not yet qualified.
+**Early development.** Linux works today. The Windows service can connect WireGuard in code, and CI builds its installer, but it has never been installed or run on Windows ([Windows](docs/windows.md)). macOS code has never been built or run ([macOS](docs/macos.md)). Live OpenVPN servers, MFA prompts and sleep/wake are not yet qualified.
 
 ## Install or update
 
-Linux (apt-based):
+**Linux (apt-based) and macOS**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.sh | sh
 ```
 
-Rerun it to update. It installs the latest GitHub release after checking it against `SHA256SUMS`. The package contains the desktop app and the `mastervpn` system service, which owns routes, DNS and the firewall while you are connected. Users at the local desktop session can connect without a password prompt (polkit).
+**Windows x64 (PowerShell)**
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.ps1')))
+```
+
+Rerun the same command to update. It installs the latest GitHub release after checking it against `SHA256SUMS`, and says so if that release has no installer for your system. Windows and macOS installers are not published yet. The package contains the desktop app and the `mastervpn` system service, which owns routes, DNS and the firewall while you are connected. Users at the local desktop session can connect without a password prompt (polkit).
 
 ## Use it
 

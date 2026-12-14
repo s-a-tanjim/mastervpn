@@ -180,7 +180,7 @@ def isolated_test(source):
                 stream.settimeout(3)
                 require(stream.recv(1) == b"", "Client sent data to a non-root controller.")
             _, stderr = result.communicate(timeout=5)
-            require(result.returncode != 0 and b"not running as root" in stderr, "Controller impersonation was not rejected.")
+            require(result.returncode != 0 and b"not the installed MasterVPN service" in stderr, "Controller impersonation was not rejected.")
 
     as_user(ALLOWED_UID, impersonate)
     print("PASS: OS peer authorization, malformed frames, version mismatch, listener ownership, package maintenance, shutdown, and impersonation rejection.")

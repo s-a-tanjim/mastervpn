@@ -1,22 +1,40 @@
 # Windows controller (unverified)
 
-## Status: unverified — never compiled by the project build, never run
+## Status: unverified — compiled and unit-tested by CI, never installed or run
 
-Everything on this page describes code written on a Linux machine with no Windows toolchain, no Windows host, no signing certificate and no WireGuardNT binaries. **Nothing here has been installed, started, connected or leak-tested.** Treat each statement about Windows behaviour as an assumption.
+Everything on this page was written on a Linux machine with no Windows host, no signing certificate and no driver test. **Nothing here has been installed, started, connected or leak-tested on Windows.** Treat each statement about Windows behaviour as an assumption.
 
-What has actually been checked, on Linux, on 2026-12-11:
+What has been checked:
 
-- `cargo build --workspace` and `cargo test -p mastervpn-service` pass on Linux after the change; the Windows code is `cfg(windows)` and is not compiled there. The lockfile gained only `windows-service` 0.8.1 and `widestring` 1.2.1.
-- The new module was **type-checked once** with `cargo check` and `cargo clippy` (no warnings) for `x86_64-pc-windows-gnu`, in a throwaway harness that used the real `mastervpn-ipc` crate, the real service `lib.rs`/`main.rs`, `windows-sys` 0.61.2, `windows-service` 0.8.1 and tokio 1.54.1, with `mastervpn-core` replaced by a stub of the same signatures. The real core could not be checked because `aws-lc-sys` needs a MinGW C compiler. Type-checking proves API names, signatures and the compile-time struct-layout assertions. It proves nothing about behaviour, linking or the MSVC target.
-- The pure authorization rules (`authorization.rs`) ran their three unit tests on the Linux host.
+- The Windows service module compiles for `x86_64-pc-windows-msvc` and its unit tests run in the `windows-latest` leg of `.github/workflows/check.yml`; clippy runs with `-D warnings`. Locally on Linux, `cargo clippy --target x86_64-pc-windows-gnu` type-checks the same code with a stub C compiler (see below). That proves names, signatures and compile-time struct layouts, nothing about behaviour.
+- The `WIREGUARD_*` struct layouts in `wireguard_nt.rs` were compared field by field with the `wireguard.h` shipped in wireguard-nt 1.1 on 2026-12-14.
+- The `windows-installer` job in `check.yml` builds the unsigned MSI on every change. A green job proves the MSI builds, not that it installs.
 
-The existing `.github/workflows/check.yml` matrix already includes `windows-latest`, so the first remote CI run will compile this module with MSVC and run its unit tests under `-D warnings`. No remote run has happened yet.
+Local type-check on Linux:
+
+```sh
+printf '#!/bin/sh\nexit 0\n' > /tmp/fakecc && chmod +x /tmp/fakecc
+CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
+  cargo clippy --workspace --exclude mastervpn-desktop --target x86_64-pc-windows-gnu --locked --all-targets -- -D warnings
+```
+
+## What works in the code, and what is refused
+
+The service accepts Status, Connect, Disconnect and Logs over the pipe for **WireGuard**. Connect refuses (as `invalidProfile`, with the reason in the controller log) a request that needs a feature the Windows controller does not build:
+
+- OpenVPN (no engine is linked on Windows; `supportedProtocols` lists WireGuard only),
+- name rules (domain routing) and split DNS or replacement DNS servers,
+- hostname endpoints unless the user approved the lookup (the lookup uses the system resolver before any guard exists, as on Linux).
+
+The desktop's Routing page still offers name rules; a Windows connection that uses them fails with that refusal. The controller does not yet report its features to the UI.
+
+Not built: Event Log reporting (the service writes `%ProgramData%\MasterVPN\service.log`, rotated at 4 MiB, readable by SYSTEM and Administrators only), sleep/wake handling beyond the periodic check, and tunnel latency statistics.
 
 ### What must be proven
 
 In order of risk:
 
-1. **WireGuardNT packaging on a clean Windows 11 machine.** The signed `wireguard.dll` installs its driver when the service first creates an adapter, and `WireGuardCloseAdapter` removes the adapter. The hand-transcribed `wireguard.h` struct layouts in `wireguard_nt.rs` must be compared with the pinned header. Verify the DLL's Authenticode signer at load time.
+1. **WireGuardNT packaging on a clean Windows 11 machine.** The signed `wireguard.dll` installs its driver when the service first creates an adapter, and `WireGuardCloseAdapter` removes the adapter. The struct layouts were compared with the pinned header (see Status). Still open: verify the DLL's Authenticode signer at load time, and the first adapter creation with the driver install.
 2. **Endpoint routing loop.** Full tunnel adds `0.0.0.0/0` and `::/0` on the tunnel with interface metric 0 and relies on WireGuardNT keeping its own UDP socket on the physical route. If it does not, add explicit endpoint host routes through the best non-tunnel route.
 3. **WFP enforcement and lifetime.** Capture packets on the physical interface during connect, steady state, tunnel loss, service crash (`taskkill /f`), guarded retry and disconnect, for IPv4, IPv6 and DNS. Check that the endpoint permit matches WireGuardNT's kernel (WSK) socket at the ALE layers. Decide between `Persistence::UntilReboot` (the current default, which mirrors the Linux guard surviving SIGKILL) and `Persistence::Dynamic`, which drops protection with the service.
 4. **DNS.** Check that `SetInterfaceDnsSettings` applies on the supported Windows 11 builds, that smart multi-homed name resolution and LLMNR/mDNS do not leak past the port-53/853/5353/5355 blocks, and that DoH configured in the OS is understood. The WFP guard, not resolver ordering, is the leak barrier.
@@ -52,7 +70,10 @@ The Windows service mirrors the [Linux controller](linux-controller.md). It uses
 | `crates/service/src/windows/wireguard_nt.rs` | `wireguard.dll` loader and configuration encoding |
 | `crates/service/src/windows/net.rs` | Addresses, routes, interface metric, DNS |
 | `crates/service/src/windows/wfp.rs` | Traffic guard |
-| `crates/service/src/windows/tunnel.rs` | Session adapter with the executor's `Platform` method shapes |
+| `crates/service/src/windows/tunnel.rs` | Session adapter; `impl Platform` for the shared executor |
+| `crates/service/src/windows/bootstrap.rs` | Approved hostname endpoint lookup before protection |
+| `crates/service/src/windows/changes.rs` | Interface, address and route change notices for the executor |
+| `crates/service/src/windows/store.rs` | Protected data directory, session journal, startup decision, session flag for the installer |
 | `crates/service/src/main.rs` | `windows-service` subcommand under `cfg(windows)` only |
 | `crates/service/Cargo.toml` | `[target.'cfg(windows)'.dependencies]` only |
 | `packaging/windows/service-fragment.wxs` | WiX v3 fragment for Tauri's MSI: service, failure actions, `wireguard.dll` |
@@ -87,17 +108,28 @@ All objects carry provider key `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994` and live i
 
 Unlike the Linux guard, DHCP is permitted, as the brief for this work required; Linux leaves DHCP unqualified. The guard is armed before the adapter exists. A guarded retry swaps the tunnel permit for the new LUID in one transaction. Reconcile withdraws only the tunnel permit, and only an explicit Disconnect releases the whole guard. If filters from an earlier session are found at arm time, Connect fails (`cleanupIncomplete`) instead of stacking guards. `wfp::remove_owned` is the "Restore networking" primitive. No authenticated command exposes it yet.
 
-## Integration steps (not done)
+## Lifetime and recovery
 
-The service currently serves authenticated **Status only**. Connect returns `networkingUnavailable`, as the Linux read-only `serve` does. To wire the tunnel:
+Decided 2026-12-14 (reviewed against the Linux behaviour): the guard uses `Persistence::UntilReboot` everywhere, so it survives a service stop, a service crash and an upgrade, and is cleared by a reboot (or a Base Filtering Engine restart). A user is never silently moved to cleartext; the cost is that they are offline until Disconnect, "Restore networking" or a restart.
 
-1. Make `crate::executor` portable. Today it is `cfg(target_os = "linux")` because `run_with_network_changes` uses netlink and resolver monitors, and the authentication clock uses `CLOCK_BOOTTIME`. Split those hooks per OS, using `NotifyRouteChange2`/`NotifyIpInterfaceChange` and `QueryUnbiasedInterruptTime` or `QueryInterruptTime` on Windows. Then `impl Platform for WindowsTunnel`. Its methods already have the trait's signatures.
-2. Give `Controller` a Windows `Networks` entry and request limit, and a Windows `local_networks()` (`GetUnicastIpAddressTable`).
-3. Add a recovery journal under `%ProgramData%\MasterVPN` (SYSTEM-only ACL), equivalent to the Linux schema 6 journal, so a restarted service recovers or releases a retained guard.
-4. Port bootstrap DNS for hostname endpoints (currently refused).
-5. Event Log reporting. A service has no stderr.
-6. The desktop's Windows IPC client in `crates/ipc/src/client.rs`: open the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`, then verify the server PID belongs to the `MasterVPN` service before sending.
+- **Stop and pre-shutdown** cancel the executor, close the adapter and keep the filters.
+- **Start** compares the retained filters with `%ProgramData%\MasterVPN\session.json`: filters and journal recover that session (status shows `failed`, cleanup required, and Disconnect releases it); filters without a journal get a fresh session ID; a journal without filters (after a reboot) is deleted.
+- **Crash** restarts the service after 5 seconds, every time (the installer sets all three failure actions to restart).
+- **Install and upgrade** are refused while a session or its retained protection exists: the service publishes the volatile value `HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive`, and the MSI's launch condition reads it. Disconnect first.
+- **Uninstall** runs `mastervpn-service.exe windows-restore-networking` (deferred, as LocalSystem, after the service stops and before files are removed; not during a major upgrade). If it fails, the uninstall rolls back. Administrators can run the same command from an elevated prompt at any time.
+- **Qualify:** with Fast Startup, "Shut down" may preserve Base Filtering Engine state across the next boot, so "a reboot clears the filters" may hold only for Restart.
+
+## Remaining integration work
+
+1. Event Log reporting, if support needs it.
+2. Windows `Networks` for OpenVPN (the C++ engine would need a Windows build and a TUN adapter).
+3. Name rules and split DNS: an NRPT rule for `.` plus the shared forwarder, with `IP_UNICAST_IF` sockets.
+4. Report controller features in `ControllerStatus`, so the UI can hide what a platform refuses.
 
 ## Packaging
 
-`packaging/windows/service-fragment.wxs` adds `mastervpn-service.exe` (run as `windows-service`, LocalSystem, auto start, restart on failure, depends on BFE and NSI) and `wireguard.dll` to Tauri's WiX v3 MSI through `bundle.windows.wix.fragmentPaths` and `componentGroupRefs`. The repository's `tauri.conf.json` has not been changed. `build-installer.ps1` checks the pinned WireGuardNT archive hash and the WireGuard LLC signature, never re-signs that DLL, signs our binaries and the MSI with a placeholder certificate thumbprint and timestamp URL, and refuses to run while any placeholder is unset. Component GUIDs are placeholders. The upgrade-while-connected guard is not written.
+`packaging/windows/service-fragment.wxs` adds `mastervpn-service.exe` (run as `windows-service`, LocalSystem, auto start, restart on every failure, depends on BFE and NSI), `wireguard.dll`, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI through `bundle.windows.wix` in `tauri.conf.json`. Component GUIDs are fixed; never change them.
+
+`packaging/windows/build-installer.ps1` pins WireGuardNT 1.1 (SHA-256 `dceb30a9…8dace`), downloads it, checks the hash and the WireGuard LLC Authenticode signature (it never re-signs that DLL), builds the service and the MSI, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs our binaries and the MSI only when `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL` are set; otherwise the MSI is unsigned, `UNSIGNED.txt` is written beside it, and `release.yml` keeps it as a workflow artifact and never attaches it to a release.
+
+`scripts/install.ps1` installs the latest release's MSI after checking `SHA256SUMS`; it finds none until a signed MSI is published.

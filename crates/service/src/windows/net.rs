@@ -17,13 +17,14 @@ use windows_sys::{
         Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR},
         NetworkManagement::{
             IpHelper::{
-                ConvertInterfaceLuidToGuid, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
-                DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-                DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2,
-                GetIpInterfaceEntry, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+                ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
+                CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
+                DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
+                DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
+                GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
                 InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
-                MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, SetInterfaceDnsSettings,
-                SetIpInterfaceEntry,
+                MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+                SetInterfaceDnsSettings, SetIpInterfaceEntry,
             },
             Ndis::NET_LUID_LH,
         },
@@ -40,13 +41,6 @@ fn check(code: WIN32_ERROR) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(code as i32))
-    }
-}
-
-pub fn family(address: IpAddr) -> ADDRESS_FAMILY {
-    match address {
-        IpAddr::V4(_) => AF_INET,
-        IpAddr::V6(_) => AF_INET6,
     }
 }
 
@@ -123,6 +117,7 @@ pub fn add_route(luid: NET_LUID_LH, destination: IpNet) -> io::Result<()> {
     }
 }
 
+#[allow(dead_code)] // Closing the adapter removes routes; kept for repair tooling.
 pub fn delete_route(luid: NET_LUID_LH, destination: IpNet) -> io::Result<()> {
     // SAFETY: fully initialized row.
     match unsafe { DeleteIpForwardEntry2(&route_row(luid, destination, 0)) } {
@@ -207,4 +202,35 @@ pub fn set_dns(luid: NET_LUID_LH, servers: &[IpAddr]) -> io::Result<()> {
         check(unsafe { SetInterfaceDnsSettings(guid, &settings) })?;
     }
     Ok(())
+}
+
+/// Addresses (with prefix lengths) on this computer's interfaces, other than
+/// the adapter with `own` as its GUID, for "allow local network access". Read
+/// when a connection is requested; later changes do not widen the exemption.
+pub fn interface_addresses(own: &GUID) -> Vec<(IpAddr, u8)> {
+    let mut mine: NET_LUID_LH = unsafe { mem::zeroed() };
+    // SAFETY: valid pointers; failure only means the adapter does not exist yet.
+    let own_luid = (unsafe { ConvertInterfaceGuidToLuid(own, &mut mine) } == NO_ERROR)
+        .then_some(unsafe { mine.Value });
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
+    // SAFETY: the OS allocates `table`; freed below.
+    if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) } != NO_ERROR {
+        return Vec::new();
+    }
+    let mut addresses = Vec::new();
+    // SAFETY: `NumEntries` rows follow the header.
+    unsafe {
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for row in rows {
+            if Some(row.InterfaceLuid.Value) == own_luid {
+                continue;
+            }
+            if let Some(address) = from_sockaddr(&row.Address) {
+                addresses.push((address, row.OnLinkPrefixLength));
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    addresses
 }

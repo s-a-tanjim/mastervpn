@@ -64,7 +64,7 @@ Darwin)
     NF == 2 && $2 ~ /^mastervpn-[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z._+-]*-macos-/ &&
       substr($2, length($2) - length(suffix) + 1) == suffix { print $2; n++ }
     END { if (n != 1) exit 1 }' SHA256SUMS)" ||
-    { echo "Expected one macOS $arch package in the latest release." >&2; exit 1; }
+    { echo "The latest MasterVPN release has no macOS $arch installer yet." >&2; exit 1; }
   version=${file#mastervpn-}
   version=${version%"-macos-$arch.dmg"}
   app=/Applications/MasterVPN.app

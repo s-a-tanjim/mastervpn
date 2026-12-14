@@ -1,5 +1,8 @@
 # Install or update MasterVPN from the latest GitHub release on x64 Windows.
 #
+# One command:
+#   & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.ps1')))
+#
 # Expects an asset named mastervpn-<version>-windows-x64.msi, listed in SHA256SUMS.
 $ErrorActionPreference = 'Stop'
 $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
@@ -14,7 +17,7 @@ try {
     Invoke-WebRequest -UseBasicParsing -Uri "$downloads/SHA256SUMS" -OutFile $sums
     $pattern = '^(?<hash>[0-9a-fA-F]{64})  (?<name>mastervpn-(?<version>\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?)-windows-x64\.msi)$'
     $entry = @(Select-String -LiteralPath $sums -Pattern $pattern)
-    if ($entry.Count -ne 1) { throw 'Expected one Windows x64 MSI in the latest release checksums.' }
+    if ($entry.Count -ne 1) { throw 'The latest MasterVPN release has no Windows x64 installer yet.' }
     $groups = $entry[0].Matches[0].Groups
     $name = $groups['name'].Value
     $version = $groups['version'].Value
