@@ -101,6 +101,12 @@ def pf_status():
     return next((l for l in sudo("pfctl", "-s", "info", check=False).splitlines() if l.startswith("Status:")), "Status: ?")
 
 
+def tunnel_packets_out(interface):
+    """Packets the host has sent into the tunnel: the first (link) row of netstat."""
+    rows = sh("netstat", "-I", interface, "-b", "-n").splitlines()[1:]
+    return int(rows[0].split()[-5])
+
+
 def interface_for(address):
     out = sh("route", "-n", "get", address, check=False)
     return next((l.split(":")[1].strip() for l in out.splitlines() if l.strip().startswith("interface:")), None)
@@ -117,14 +123,24 @@ peer = None
 
 
 def start_daemon():
-    global daemon
-    pid_file = WORK / "daemon.pid"
+    global daemon, daemon_pid
+    # A fresh PID file and a real answer: after SIGKILL the old socket file and
+    # PID file are still there, and say nothing about the new process.
+    pid_file = WORK / f"daemon-{time.time_ns()}.pid"
     log = open(WORK / "daemon.log", "ab")
     daemon = subprocess.Popen(
         ["sudo", "-n", "sh", "-c", f'echo $$ > {pid_file}; exec {SERVICE} macos-service'],
         stdout=log, stderr=log)
-    wait_for(lambda: SOCKET.exists() and pid_file.exists(), "the controller socket", 30)
-    global daemon_pid
+
+    def answers():
+        if daemon.poll() is not None:
+            raise RuntimeError("The daemon exited during start.")
+        try:
+            return pid_file.exists() and cli("status")
+        except RuntimeError:
+            return False
+
+    wait_for(answers, "the controller to answer", 30)
     daemon_pid = int(pid_file.read_text())
     return daemon_pid
 
@@ -178,6 +194,15 @@ def main():
         first = dns.split("resolver #2")[0]
         note(f"{cycle}: dns", "tunnel resolver is #1" if "198.51.100.1" in first else "published, but NOT resolver #1")
         print(dns[:1500], flush=True)
+        # A name lookup should go to the tunnel's resolver, through the tunnel.
+        before = tunnel_packets_out(tunnel)
+        try:
+            sh("dscacheutil", "-q", "host", "-a", "name", "dns-probe.invalid", check=False, timeout=25)
+        except subprocess.TimeoutExpired:
+            pass
+        sent = tunnel_packets_out(tunnel) - before
+        note(f"{cycle}: dns via tunnel", f"{sent} packets went into {tunnel} during a lookup" if sent > 0
+             else "NO packets went into the tunnel during a lookup")
         if leak_before:
             require(not reachable("1.1.1.1", 80, bind=local), "A connection bypassed the tunnel and the guard.")
             note(f"{cycle}: leak attempt", "a connection bound to the physical interface was blocked")
