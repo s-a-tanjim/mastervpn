@@ -25,6 +25,17 @@ async fn check(program: &'static str, args: &[&str]) -> io::Result<()> {
     }
 }
 
+/// `route` exits 0 even when the kernel refuses a change ("File exists",
+/// "not in table"); the refusal is printed on stderr, success on stdout.
+async fn check_route(args: &[&str]) -> io::Result<()> {
+    let output = run(ROUTE, args).await?;
+    if output.success && output.stderr.trim().is_empty() {
+        Ok(())
+    } else {
+        Err(commands::failed(ROUTE, &output))
+    }
+}
+
 pub(super) async fn configure_interface(
     interface: &str,
     addresses: &[IpNet],
@@ -75,18 +86,15 @@ pub(super) fn kernel_routes(destination: IpNet) -> Vec<IpNet> {
 pub(super) async fn add_route(interface: &str, destination: IpNet) -> io::Result<()> {
     require_utun(interface)?;
     for route in kernel_routes(destination) {
-        check(
-            ROUTE,
-            &[
-                "-n",
-                "add",
-                family_flag(&route),
-                "-net",
-                &route.to_string(),
-                "-interface",
-                interface,
-            ],
-        )
+        check_route(&[
+            "-n",
+            "add",
+            family_flag(&route),
+            "-net",
+            &route.to_string(),
+            "-interface",
+            interface,
+        ])
         .await?;
     }
     Ok(())
@@ -117,11 +125,10 @@ pub(super) async fn add_endpoint_route(endpoint: IpAddr, via: &DefaultRoute) -> 
     for verb in ["add", "change"] {
         let mut args = vec!["-n", verb, flag, "-host", &host];
         args.extend(&target);
-        let output = run(ROUTE, &args).await?;
-        if output.success {
-            return Ok(());
+        match check_route(&args).await {
+            Ok(()) => return Ok(()),
+            Err(error) => failure = Some(error),
         }
-        failure = Some(commands::failed(ROUTE, &output));
     }
     Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
 }
@@ -174,10 +181,16 @@ pub(super) async fn default_route(ipv6: bool) -> io::Result<Option<DefaultRoute>
         .flatten())
 }
 
-/// The interface the kernel would use for packets to `address`.
-pub(super) async fn interface_for(address: IpAddr) -> io::Result<Option<String>> {
-    let flag = if address.is_ipv4() { "-inet" } else { "-inet6" };
-    let output = run(ROUTE, &["-n", "get", flag, &address.to_string()]).await?;
+/// The interface of the route for exactly this prefix. A bare network address
+/// would be looked up as a classful network (`128.0.0.0` as 128.0.0.0/8, `::`
+/// as the default route), so the prefix length is always given, as wg-quick does.
+pub(super) async fn interface_for_route(route: IpNet) -> io::Result<Option<String>> {
+    interface_for_target(&route.to_string(), route.addr().is_ipv4()).await
+}
+
+async fn interface_for_target(target: &str, ipv4: bool) -> io::Result<Option<String>> {
+    let flag = if ipv4 { "-inet" } else { "-inet6" };
+    let output = run(ROUTE, &["-n", "get", flag, target]).await?;
     Ok(output
         .success
         .then(|| field(&output.stdout, "interface").map(str::to_owned))
@@ -185,11 +198,11 @@ pub(super) async fn interface_for(address: IpAddr) -> io::Result<Option<String>>
 }
 
 /// Whether every destination is carried by `interface`, by asking the kernel
-/// about the first address of each installed prefix.
+/// for the route of each installed prefix.
 pub(super) async fn routes_on(interface: &str, destinations: &[IpNet]) -> io::Result<bool> {
     for destination in destinations {
         for route in kernel_routes(*destination) {
-            if interface_for(route.network()).await?.as_deref() != Some(interface) {
+            if interface_for_route(route).await?.as_deref() != Some(interface) {
                 return Ok(false);
             }
         }
