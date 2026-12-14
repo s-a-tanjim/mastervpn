@@ -103,7 +103,11 @@ def physical_address():
 
 
 def anchor_rules():
-    return sudo("pfctl", "-a", ANCHOR, "-sr", check=False)
+    """The anchor's rules as pf lists them. stdout only: pfctl writes notices
+    (such as missing ALTQ support) to stderr even for an empty anchor."""
+    done = subprocess.run(["sudo", "-n", "pfctl", "-a", ANCHOR, "-sr"],
+                          capture_output=True, text=True, timeout=30)
+    return done.stdout.strip()
 
 
 def pf_status():
@@ -207,6 +211,10 @@ def main():
         rules = anchor_rules()
         require("block drop out quick all" in rules and f"on {tunnel}" in rules, f"Guard rules:\n{rules}")
         note(f"{cycle}: pf guard", f"{len(rules.splitlines())} rules; {pf_status()}")
+        print(f"--- {cycle}: guard rules ---\n{rules}", flush=True)
+        # pfctl may print the port as a number or a service name.
+        require(any(line.startswith("block") and ("= 53" in line or "= domain" in line)
+                    for line in rules.splitlines()), f"Off-tunnel DNS is not blocked:\n{rules}")
         require(session_active() == 1, "The installer check does not see the connected session.")
         # A sibling anchor sorting before ours that passes with quick would win.
         siblings = [line.strip() for line in sudo("pfctl", "-a", "com.apple", "-sA", check=False).splitlines()
@@ -251,7 +259,8 @@ def main():
         cli("disconnect", "--session", session)
         state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)
         require(state["protection"] == "off" and not state["cleanupRequired"], f"After disconnect: {state}")
-        require(not anchor_rules().strip(), "The pf anchor still holds rules.")
+        left = anchor_rules()
+        require(not left, f"The pf anchor still holds rules:\n{left}")
         require(pf_status() == baseline_pf, f"pf is {pf_status()}, was {baseline_pf}.")
         require("No such key" in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False), "The DNS entry remains.")
         require(sh("scutil", "--dns").count("198.51.100.1") == 0, "The tunnel resolver remains.")
