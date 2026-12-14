@@ -34,7 +34,6 @@
 //! `docs/windows.md`.
 
 pub mod authorization;
-mod bootstrap;
 pub(crate) mod changes;
 mod identity;
 mod net;

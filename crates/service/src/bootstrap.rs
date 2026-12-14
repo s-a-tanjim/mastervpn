@@ -1,10 +1,12 @@
 //! Endpoint lookup before protection, for profiles that name their server.
-//! UNVERIFIED: see the module root.
+//! Shared by the Windows and macOS controllers. UNVERIFIED on both.
 //!
 //! Runs only when the user approved it for this connection and only while no
 //! guard or tunnel exists, through the system resolver, like the Linux
 //! bootstrap path. Answers are pinned for the whole session; a later retry
 //! never looks a name up again.
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+
 use mastervpn_core::{connection::model::FailureCode, wireguard::WireGuardConfig};
 use std::{
     net::{IpAddr, SocketAddr},

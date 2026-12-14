@@ -8,7 +8,13 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u16 = 21;
+#[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
+/// macOS has no /run. The directory is root-owned, as on Linux.
+#[cfg(target_os = "macos")]
+pub const SOCKET_PATH: &str = "/var/run/mastervpn/control.sock";
+/// The macOS LaunchDaemon label (`packaging/macos`).
+pub const LAUNCHD_LABEL: &str = "com.mastervpn.controller";
 /// The Windows controller's pipe and service name (`crates/service/src/windows`).
 pub const PIPE_NAME: &str = r"\\.\pipe\mastervpn-control";
 pub const SERVICE_NAME: &str = "MasterVPN";

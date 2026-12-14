@@ -1,5 +1,5 @@
 use crate::{Command, ControllerStatus, Reply};
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use crate::{ErrorCode, PROTOCOL_VERSION, Response};
 use thiserror::Error;
 
@@ -45,7 +45,7 @@ pub enum ClientError {
     RateLimited,
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn validate_response(response: Response, request_id: u64) -> Result<Reply, ClientError> {
     if response.protocol_version != PROTOCOL_VERSION {
         return Err(ClientError::IncompatibleVersion);
@@ -120,7 +120,7 @@ fn validate_authentication(
 }
 
 async fn exchange(command: Command) -> Result<Reply, ClientError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use crate::{Request, SOCKET_PATH, frame};
         use tokio::net::UnixStream;
@@ -168,7 +168,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
     {
         windows::exchange(command).await
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = command;
         Err(ClientError::UnsupportedPlatform)

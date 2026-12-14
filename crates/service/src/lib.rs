@@ -17,6 +17,10 @@ pub mod linux;
 #[cfg(networked)]
 mod liveness;
 #[cfg(any(windows, target_os = "macos", test))]
+mod bootstrap;
+#[cfg(any(windows, target_os = "macos", test))]
+mod session_config;
+#[cfg(any(windows, target_os = "macos", test))]
 mod session_journal;
 #[cfg(target_os = "linux")]
 mod network_changes;
