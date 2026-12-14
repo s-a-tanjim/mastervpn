@@ -203,7 +203,10 @@ impl MacTunnel {
         self.stop_tunnel().await;
         self.liveness = Liveness::default();
         self.handshake = None;
-        let failed = |_| FailureCode::PolicyVerificationFailed;
+        let failed = |error: std::io::Error| {
+            crate::log_error!("tunnel", "Setting up the tunnel failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        };
 
         // The endpoints must keep using the physical route once ours exist.
         for endpoint in config.endpoints()? {
@@ -263,7 +266,10 @@ impl MacTunnel {
             .ok_or(FailureCode::ProtectionLost)?
             .permit_tunnel(&interface)
             .await
-            .map_err(|_| FailureCode::ProtectionLost)?;
+            .map_err(|error| {
+                crate::log_error!("guard", "The guard could not permit the tunnel: {error}");
+                FailureCode::ProtectionLost
+            })?;
         Ok(Event::TunnelStarted)
     }
 
@@ -315,12 +321,21 @@ impl MacTunnel {
     async fn check_policy(&self, config: &Configuration) -> Result<(), FailureCode> {
         let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
         if !self.guard_intact().await {
+            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
             return Err(FailureCode::ProtectionLost);
         }
         let routed = net::routes_on(&running.interface, config.routes.destinations())
             .await
-            .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            .map_err(|error| {
+                crate::log_error!("tunnel", "Reading routes failed: {error}");
+                FailureCode::PolicyVerificationFailed
+            })?;
         if !routed {
+            crate::log_error!(
+                "tunnel",
+                "Traffic is not routed through {}.",
+                running.interface
+            );
             return Err(FailureCode::PolicyVerificationFailed);
         }
         if !config.dns.is_empty() {
@@ -328,6 +343,10 @@ impl MacTunnel {
                 .await
                 .map_err(|_| FailureCode::PolicyVerificationFailed)?;
             if published != config.dns {
+                crate::log_error!(
+                    "tunnel",
+                    "Published DNS {published:?} differs from the session's."
+                );
                 return Err(FailureCode::PolicyVerificationFailed);
             }
         }
