@@ -1,0 +1,19 @@
+#!/bin/sh
+# Runs as root before the payload is copied. An update must not take the
+# controller down while a connection holds the Mac's routes, DNS and firewall.
+set -u
+BIN=/Library/PrivilegedHelperTools/mastervpn-service
+LABEL=com.mastervpn.controller
+
+if [ -x "$BIN" ] && launchctl print "system/$LABEL" >/dev/null 2>&1; then
+  status="$("$BIN" status 2>/dev/null || true)"
+  case "$status" in
+    *'"protection": "off"'*) ;;
+    *'"protection"'*)
+      echo "MasterVPN is connected, or still holds traffic protection. Disconnect, then install again." >&2
+      exit 1
+      ;;
+  esac
+  launchctl bootout "system/$LABEL" 2>/dev/null || true
+fi
+exit 0

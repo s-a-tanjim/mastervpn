@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs as root after the payload is copied: start the controller.
+set -eu
+LABEL=com.mastervpn.controller
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+
+chown root:wheel "$PLIST" /Library/PrivilegedHelperTools/mastervpn-service
+chmod 644 "$PLIST"
+chmod 755 /Library/PrivilegedHelperTools/mastervpn-service
+launchctl bootout "system/$LABEL" 2>/dev/null || true
+launchctl bootstrap system "$PLIST"
+exit 0

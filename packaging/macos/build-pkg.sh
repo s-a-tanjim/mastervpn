@@ -1,0 +1,64 @@
+#!/bin/sh
+# Builds the macOS installer package: the desktop app and the controller, which
+# runs as a LaunchDaemon. UNVERIFIED on a real Mac: see docs/macos.md.
+#
+# Signing is optional. With MASTERVPN_INSTALLER_IDENTITY ("Developer ID
+# Installer: <Name> (<TEAMID>)") the package is signed; with
+# MASTERVPN_NOTARY_PROFILE (a keychain profile from `xcrun notarytool
+# store-credentials`) it is also notarized and stapled. Without them the output
+# is marked UNSIGNED and must not be released: Gatekeeper rejects it when it is
+# opened from the Finder. `sudo installer -pkg` installs it regardless.
+set -eu
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+out="$root/target/release-artifacts"
+stage="$root/target/macos-pkg"
+case "$(uname -m)" in arm64) arch=arm64 ;; x86_64) arch=x86_64 ;; *) echo "Unsupported architecture." >&2; exit 1 ;; esac
+version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$root/apps/desktop/src-tauri/tauri.conf.json")"
+
+rm -rf "$stage"
+mkdir -p "$stage/controller/Library/PrivilegedHelperTools" "$stage/controller/Library/LaunchDaemons" "$out"
+
+# 1. The controller.
+(cd "$root" && cargo build --release --locked -p mastervpn-service)
+install -m 755 "$root/target/release/mastervpn-service" "$stage/controller/Library/PrivilegedHelperTools/mastervpn-service"
+install -m 755 "$root/packaging/macos/uninstall.sh" "$stage/controller/Library/PrivilegedHelperTools/mastervpn-uninstall.sh"
+install -m 644 "$root/packaging/macos/com.mastervpn.controller.plist" "$stage/controller/Library/LaunchDaemons/com.mastervpn.controller.plist"
+
+# 2. The desktop app.
+(cd "$root" && npm ci && npm run tauri --workspace '@mastervpn/desktop' -- build --bundles app)
+app="$root/target/release/bundle/macos/MasterVPN.app"
+[ -d "$app" ] || { echo "Tauri did not produce $app." >&2; exit 1; }
+
+# 3. Component packages, then one product package.
+pkgbuild --root "$stage/controller" --identifier com.mastervpn.controller --version "$version" \
+  --scripts "$root/packaging/macos/scripts" --install-location / "$stage/controller.pkg"
+pkgbuild --component "$app" --identifier app.mastervpn.desktop --version "$version" \
+  --install-location /Applications --ownership recommended "$stage/app.pkg"
+cat > "$stage/distribution.xml" <<XML
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>MasterVPN</title>
+  <options customize="never" require-scripts="true" hostArchitectures="$arch"/>
+  <choices-outline><line choice="default"><line choice="app.mastervpn.desktop"/><line choice="com.mastervpn.controller"/></line></choices-outline>
+  <choice id="default"/>
+  <choice id="app.mastervpn.desktop" visible="false"><pkg-ref id="app.mastervpn.desktop"/></choice>
+  <choice id="com.mastervpn.controller" visible="false"><pkg-ref id="com.mastervpn.controller"/></choice>
+  <pkg-ref id="app.mastervpn.desktop" version="$version">app.pkg</pkg-ref>
+  <pkg-ref id="com.mastervpn.controller" version="$version">controller.pkg</pkg-ref>
+</installer-gui-script>
+XML
+name="mastervpn-$version-macos-$arch.pkg"
+if [ -n "${MASTERVPN_INSTALLER_IDENTITY:-}" ]; then
+  productbuild --distribution "$stage/distribution.xml" --package-path "$stage" \
+    --sign "$MASTERVPN_INSTALLER_IDENTITY" "$out/$name"
+  if [ -n "${MASTERVPN_NOTARY_PROFILE:-}" ]; then
+    xcrun notarytool submit "$out/$name" --keychain-profile "$MASTERVPN_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$out/$name"
+  fi
+  rm -f "$out/UNSIGNED-macos.txt"
+else
+  productbuild --distribution "$stage/distribution.xml" --package-path "$stage" "$out/$name"
+  echo "UNSIGNED: set MASTERVPN_INSTALLER_IDENTITY to sign. Not for release." > "$out/UNSIGNED-macos.txt"
+fi
+echo "Built $out/$name"

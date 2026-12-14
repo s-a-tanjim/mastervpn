@@ -12,6 +12,9 @@ on:
       - crates/ipc/**
       - crates/core/**
       - scripts/macos/smoke.py
+      - packaging/macos/**
+      - scripts/macos/package-smoke.sh
+      - scripts/install.sh
       - .github/workflows/macos-smoke.yml
 
 permissions:
@@ -28,3 +31,25 @@ jobs:
         run: cargo build -p mastervpn-service --examples --locked
       - name: Run the smoke test
         run: python3 scripts/macos/smoke.py
+
+  # Builds the unsigned package, installs it with the system installer, checks
+  # that launchd runs the controller, updates over it and uninstalls.
+  package:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build the package
+        run: ./packaging/macos/build-pkg.sh
+      - name: Install, update and uninstall it
+        run: ./scripts/macos/package-smoke.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mastervpn-macos-unsigned
+          path: target/release-artifacts
+          if-no-files-found: error
