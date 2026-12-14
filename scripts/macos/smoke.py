@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end smoke test of the macOS LaunchDaemon on a disposable Mac.
 
-Run from the repository root after `cargo build -p mastervpn-service --examples`,
+Run from the repository root after `cargo build -p mastervpn-service --bins --examples`,
 as an ordinary user with passwordless sudo (a hosted CI runner). It changes the
 machine's real routes, DNS and pf rules, and puts them back; do not run it on a
 Mac you use. A local WireGuard peer on 127.0.0.1 stands in for a server, so no
@@ -136,7 +136,7 @@ def stop_daemon(pid, sig):
 
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
-    require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p mastervpn-service --examples")
+    require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p mastervpn-service --bins --examples")
     baseline_pf = pf_status()
     baseline_dns = sh("scutil", "--dns")
     interface, local = physical_address()
