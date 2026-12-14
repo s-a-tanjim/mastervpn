@@ -110,6 +110,13 @@ def anchor_rules():
     return done.stdout.strip()
 
 
+def pf_state():
+    """Enabled or Disabled. The status line also carries how long pf has been
+    in that state once it has changed since boot, so it is not compared whole."""
+    words = pf_status().split()
+    return words[1] if len(words) > 1 else "?"
+
+
 def pf_status():
     return next((l for l in sudo("pfctl", "-s", "info", check=False).splitlines() if l.startswith("Status:")), "Status: ?")
 
@@ -167,6 +174,7 @@ def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
     require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p mastervpn-service --bins --examples")
     baseline_pf = pf_status()
+    baseline_state = pf_state()
     baseline_dns = sh("scutil", "--dns")
     interface, local = physical_address()
     leak_before = reachable(INTERNET_PROBE, 80, bind=local)
@@ -260,7 +268,7 @@ def main():
         require(state["protection"] == "off" and not state["cleanupRequired"], f"After disconnect: {state}")
         left = anchor_rules()
         require(not left, f"The pf anchor still holds rules:\n{left}")
-        require(pf_status() == baseline_pf, f"pf is {pf_status()}, was {baseline_pf}.")
+        require(pf_state() == baseline_state, f"pf is {pf_status()}, was {baseline_pf}.")
         require("No such key" in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False), "The DNS entry remains.")
         require(sh("scutil", "--dns").count("198.51.100.1") == 0, "The tunnel resolver remains.")
         require(not (interface_for(ROUTE_PROBE) or "").startswith("utun"), "A tunnel route remains.")
