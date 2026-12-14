@@ -84,30 +84,34 @@ def _():
     return {"enable": enabled[1][:200], "listed": listed[1], "flushed": flushed[0]}
 
 
-@step("pf anchor blocks a destination")
+def reachable(host, port, wait=4):
+    try:
+        socket.create_connection((host, port), timeout=wait).close()
+        return True
+    except OSError:
+        return False
+
+
+@step("pf anchor under com.apple blocks an outbound connection")
 def _():
-    anchor = "mastervpn-probe2"
+    # The default main ruleset evaluates `anchor "com.apple/*"`, so an anchor
+    # below it needs no change to /etc/pf.conf. A custom top-level anchor is
+    # not evaluated unless the main ruleset names it.
+    nested, top = "com.apple/250.mastervpn-probe", "mastervpn-probe-top"
+    target = "1.1.1.1"
+    before = reachable(target, 80)
+    outcome = {"reachable_before": before}
     with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as handle:
-        handle.write("block drop out quick inet proto tcp to 127.0.0.1 port 9\n")
+        handle.write(f"block drop out quick inet proto tcp to {target}\n")
     enabled = run(["pfctl", "-E"])
     token = next((line.split()[-1] for line in enabled[1].splitlines() if "Token" in line), None)
-    run(["pfctl", "-a", anchor, "-f", handle.name])
-    # Port 9 is closed; a block shows as a timeout, a closed port as an immediate reset.
-    server = socket.socket()
-    server.bind(("127.0.0.1", 9))
-    server.listen(1)
-    client = socket.socket()
-    client.settimeout(3)
     try:
-        client.connect(("127.0.0.1", 9))
-        outcome = "connected (not blocked: loopback may be skipped by pf)"
-    except socket.timeout:
-        outcome = "timed out (blocked)"
-    except OSError as error:
-        outcome = f"error {error!r}"
+        for name in (nested, top):
+            loaded = run(["pfctl", "-a", name, "-f", handle.name])
+            outcome[name] = {"loaded": loaded[0] == 0, "reachable_while_loaded": reachable(target, 80)}
+            run(["pfctl", "-a", name, "-F", "all"])
+        outcome["reachable_after_flush"] = reachable(target, 80)
     finally:
-        client.close(); server.close()
-        run(["pfctl", "-a", anchor, "-F", "all"])
         if token:
             run(["pfctl", "-X", token])
         os.unlink(handle.name)
