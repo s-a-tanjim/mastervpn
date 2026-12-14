@@ -11,6 +11,21 @@ pub(crate) fn boot_time() -> Option<Duration> {
     Some(Duration::from_nanos(value.checked_mul(100)?))
 }
 
+/// macOS: `CLOCK_MONOTONIC_RAW` is the continuous clock, which keeps counting
+/// while the Mac sleeps (`CLOCK_UPTIME_RAW` is the one that stops).
+#[cfg(target_os = "macos")]
+pub(crate) fn boot_time() -> Option<Duration> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one initialized timespec through a valid pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut value) } != 0 {
+        return None;
+    }
+    duration(value)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn boot_time() -> Option<Duration> {
     let mut value = libc::timespec {
@@ -24,7 +39,7 @@ pub(crate) fn boot_time() -> Option<Duration> {
     duration(value)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn duration(value: libc::timespec) -> Option<Duration> {
     if value.tv_sec < 0 || !(0..1_000_000_000).contains(&value.tv_nsec) {
         return None;
@@ -39,6 +54,18 @@ mod windows_tests {
     #[test]
     fn the_interrupt_clock_is_monotonic() {
         let first = boot_time().expect("QueryInterruptTime always succeeds");
+        assert!(first > Duration::ZERO);
+        assert!(boot_time().unwrap() >= first);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    #[test]
+    fn the_continuous_clock_is_monotonic() {
+        let first = boot_time().expect("CLOCK_MONOTONIC_RAW is always available");
         assert!(first > Duration::ZERO);
         assert!(boot_time().unwrap() >= first);
     }

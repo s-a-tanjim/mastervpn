@@ -34,12 +34,9 @@ use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
 };
-use base64::Engine as _;
-use mastervpn_core::{
-    connection::{
-        Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
-        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
-    },
+use mastervpn_core::connection::{
+    Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
+    model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
 };
 use std::{
     sync::Arc,
@@ -50,7 +47,6 @@ use windows_sys::{
     Win32::Networking::WinSock::{AF_INET, AF_INET6},
     core::GUID,
 };
-use zeroize::Zeroizing;
 
 /// Fixed adapter identity so a guarded retry reuses the same interface GUID.
 pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x07a7f650_7053_4106_a947_f39c4b1c94f2);
@@ -79,37 +75,19 @@ impl Configuration {
         }
     }
 
-    /// WireGuardNT wants raw keys. Core exposes the secret only through the
-    /// upstream device format, so decode that rather than widening core.
+    /// WireGuardNT wants raw keys.
     fn interface(&self) -> Result<wireguard_nt::Interface, FailureCode> {
         let endpoints = self.endpoints()?;
-        let text = self
-            .wireguard
-            .device_config(endpoints, None)
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
-        let mut private_key = None;
-        let mut preshared = Vec::new();
-        for line in text.lines() {
-            match line.split_once(" = ") {
-                Some(("PrivateKey", value)) => private_key = Some(key(value)?),
-                Some(("PublicKey", _)) => preshared.push(None),
-                Some(("PresharedKey", value)) => {
-                    *preshared
-                        .last_mut()
-                        .ok_or(FailureCode::UnsupportedConfiguration)? = Some(key(value)?)
-                }
-                _ => {}
-            }
-        }
+        let keys = self.keys()?;
         let peers = self
             .wireguard
             .peers()
             .iter()
             .zip(endpoints)
-            .zip(preshared)
+            .zip(keys.preshared)
             .map(|((peer, endpoint), preshared_key)| {
                 Ok(wireguard_nt::Peer {
-                    public_key: *key(peer.public_key())?,
+                    public_key: *crate::session_config::key(peer.public_key())?,
                     preshared_key,
                     endpoint: *endpoint,
                     persistent_keepalive: peer.persistent_keepalive(),
@@ -118,25 +96,11 @@ impl Configuration {
             })
             .collect::<Result<Vec<_>, FailureCode>>()?;
         Ok(wireguard_nt::Interface {
-            private_key: private_key.ok_or(FailureCode::UnsupportedConfiguration)?,
+            private_key: keys.private,
             listen_port: self.wireguard.listen_port(),
             peers,
         })
     }
-}
-
-fn key(text: &str) -> Result<Zeroizing<[u8; 32]>, FailureCode> {
-    let decoded = Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
-            .decode(text.trim())
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?,
-    );
-    let mut key = Zeroizing::new([0u8; 32]);
-    if decoded.len() != 32 {
-        return Err(FailureCode::UnsupportedConfiguration);
-    }
-    key.copy_from_slice(&decoded);
-    Ok(key)
 }
 
 pub struct WindowsTunnel {
@@ -496,6 +460,7 @@ impl crate::executor::Platform for WindowsTunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroizing;
 
     fn source(endpoint: &str) -> Zeroizing<String> {
         include_str!("../../../../tests/fixtures/wireguard-test.conf")

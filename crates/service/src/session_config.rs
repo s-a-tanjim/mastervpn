@@ -51,7 +51,10 @@ impl Session {
         if dns.as_ref().is_some_and(|choice| {
             choice.split || choice.block_app_dns || !choice.servers.is_empty()
         }) {
-            return Err("Split DNS and replacement DNS servers are not supported by this controller yet.".into());
+            return Err(
+                "Split DNS and replacement DNS servers are not supported by this controller yet."
+                    .into(),
+            );
         }
         let profile = parse_profile(source)?;
         let selection = RouteSelection::from_request(destinations.as_deref(), false)?;
@@ -93,6 +96,55 @@ impl Session {
             .map(Vec::as_slice)
             .ok_or(FailureCode::EndpointResolutionFailed)
     }
+
+    /// Raw keys. Core exposes the secret only through the upstream device
+    /// format, so decode that rather than widening core.
+    pub(crate) fn keys(&self) -> Result<Keys, FailureCode> {
+        let endpoints = self.endpoints()?;
+        let text = self
+            .wireguard
+            .device_config(endpoints, None)
+            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        let mut private = None;
+        let mut preshared = Vec::new();
+        for line in text.lines() {
+            match line.split_once(" = ") {
+                Some(("PrivateKey", value)) => private = Some(key(value)?),
+                Some(("PublicKey", _)) => preshared.push(None),
+                Some(("PresharedKey", value)) => {
+                    *preshared
+                        .last_mut()
+                        .ok_or(FailureCode::UnsupportedConfiguration)? = Some(key(value)?)
+                }
+                _ => {}
+            }
+        }
+        Ok(Keys {
+            private: private.ok_or(FailureCode::UnsupportedConfiguration)?,
+            preshared,
+        })
+    }
+}
+
+/// The session's secrets, one preshared slot per peer in profile order.
+pub(crate) struct Keys {
+    pub(crate) private: Zeroizing<[u8; 32]>,
+    pub(crate) preshared: Vec<Option<Zeroizing<[u8; 32]>>>,
+}
+
+pub(crate) fn key(text: &str) -> Result<Zeroizing<[u8; 32]>, FailureCode> {
+    use base64::Engine as _;
+    let decoded = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(|_| FailureCode::UnsupportedConfiguration)?,
+    );
+    let mut key = Zeroizing::new([0u8; 32]);
+    if decoded.len() != 32 {
+        return Err(FailureCode::UnsupportedConfiguration);
+    }
+    key.copy_from_slice(&decoded);
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -108,8 +160,7 @@ mod tests {
     #[test]
     fn numeric_endpoints_are_pinned_and_hostnames_need_approval() {
         let numeric =
-            Session::parse_excluding(source("192.0.2.2"), false, None, &[], None, None)
-                .unwrap();
+            Session::parse_excluding(source("192.0.2.2"), false, None, &[], None, None).unwrap();
         assert_eq!(numeric.endpoints().unwrap().len(), 1);
         assert!(
             Session::parse_excluding(source("vpn.example.com"), false, None, &[], None, None)
@@ -156,15 +207,8 @@ mod tests {
             },
         ] {
             assert!(
-                Session::parse_excluding(
-                    source("192.0.2.2"),
-                    false,
-                    None,
-                    &[],
-                    None,
-                    Some(choice)
-                )
-                .is_err()
+                Session::parse_excluding(source("192.0.2.2"), false, None, &[], None, Some(choice))
+                    .is_err()
             );
         }
         // Empty rule lists and a neutral DNS choice are what the desktop sends by default.
