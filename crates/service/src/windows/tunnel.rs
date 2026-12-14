@@ -1,16 +1,15 @@
 //! WireGuard session adapter for Windows. UNVERIFIED: see the module root.
 //!
-//! [`WindowsTunnel`] has the exact method shapes of the executor's
-//! `Platform` trait (`crates/service/src/executor.rs`), so the shared
+//! [`WindowsTunnel`] implements the executor's `Platform` trait, so the shared
 //! connection state machine in `mastervpn_core::connection` drives it the same
 //! way it drives `LinuxPlatform` (`crates/service/src/wireguard/session.rs`).
-//! It does not `impl Platform` yet, because `crate::executor` is compiled only
-//! on Linux; see docs/windows.md, "Integration steps".
 //!
 //! Sequence per attempt, as on Linux:
 //!
-//! 1. `Prepare`: load the signed `wireguard.dll`, refuse if filters from an
-//!    earlier session remain (`recoveryRequired`).
+//! 1. `Prepare`: refuse if filters from an earlier session remain
+//!    (`cleanupIncomplete`), look up hostname endpoints through the system
+//!    resolver when the user approved it (no guard exists yet, exactly as on
+//!    Linux), journal the session, load the signed `wireguard.dll`.
 //! 2. `ArmProtection`: install the WFP guard **before** any adapter exists.
 //! 3. `StartTunnel`: create the adapter, set keys/peers, addresses, metric,
 //!    routes and DNS, bring it up, then permit its LUID in the guard.
@@ -19,26 +18,29 @@
 //!    and routes), withdraw the tunnel permit, and release the guard only when
 //!    the state machine asks (explicit Disconnect).
 //!
-//! Endpoints must be numeric. Hostname endpoints need the Linux
-//! bootstrap-resolution path (session-pinned, explicitly approved) to be
-//! ported first; until then they are refused as unsupported, never resolved
-//! silently.
+//! Name rules (domain routing), split DNS and replacement DNS servers are not
+//! built on Windows; a request that needs them is refused, never ignored.
 //!
 //! The Win32 calls are short and synchronous; they run on the executor task.
 //! A WFP transaction can wait up to five seconds for another holder.
 
 use super::{
     net,
-    wfp::{Guard, GuardError, Persistence, Policy, Scope},
+    store::{Journal, Record},
+    wfp::{self, Guard, GuardError, Persistence, Policy, Scope},
     wireguard_nt::{self, Adapter, Library},
+};
+use crate::{
+    executor::Depth,
+    liveness::{Counters, Liveness},
 };
 use base64::Engine as _;
 use ipnet::IpNet;
 use mastervpn_core::{
     config::parse_profile,
     connection::{
-        Action, CounterSample, Effect, Event, HandshakeSample, Verification,
-        model::{FailureCode, ProtectionState},
+        Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
+        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
     },
     policy::{RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
@@ -46,8 +48,8 @@ use mastervpn_core::{
 use std::{
     error::Error,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 use windows_sys::{
@@ -57,7 +59,7 @@ use windows_sys::{
 use zeroize::Zeroizing;
 
 /// Fixed adapter identity so a guarded retry reuses the same interface GUID.
-const ADAPTER_GUID: GUID = GUID::from_u128(0x07a7f650_7053_4106_a947_f39c4b1c94f2);
+pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x07a7f650_7053_4106_a947_f39c4b1c94f2);
 const ADAPTER_NAME: &str = "MasterVPN";
 
 /// Validated, pinned input for one session. Secret-bearing; no Debug.
@@ -65,30 +67,59 @@ pub struct Configuration {
     wireguard: WireGuardConfig,
     routes: RoutePlan,
     dns: Vec<IpAddr>,
-    endpoints: Vec<SocketAddr>,
+    /// Numeric endpoints. Set at parse time, or by the approved lookup in
+    /// `Prepare`; never replaced afterwards.
+    endpoints: OnceLock<Vec<SocketAddr>>,
     local: Vec<IpNet>,
 }
 
 impl Configuration {
-    /// Same validation as the Linux `Configuration::parse_excluding`.
-    pub fn parse(
+    /// Same validation as the Linux `Configuration::parse_excluding`, minus the
+    /// features this controller does not build.
+    pub fn parse_excluding(
         source: Zeroizing<String>,
+        allow_bootstrap_dns: bool,
         destinations: Option<Vec<String>>,
         local: &[IpNet],
+        domains: Option<mastervpn_ipc::DomainSelection>,
+        dns: Option<mastervpn_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
+        if domains
+            .as_ref()
+            .is_some_and(|names| !names.tunnel.is_empty() || !names.direct.is_empty())
+        {
+            return Err("Name rules are not supported by the Windows controller yet.".into());
+        }
+        if dns.as_ref().is_some_and(|choice| {
+            choice.split || choice.block_app_dns || !choice.servers.is_empty()
+        }) {
+            return Err("Split DNS and replacement DNS servers are not supported by the Windows controller yet.".into());
+        }
         let profile = parse_profile(source)?;
-        let selection = RouteSelection::from_strings(destinations.as_deref())?;
-        let (routes, dns) = RoutePlan::compile(&profile.wireguard, selection)?
+        let selection = RouteSelection::from_request(destinations.as_deref(), false)?;
+        let (routes, resolvers) = RoutePlan::compile(&profile.wireguard, selection)?
             .excluding(local)?
             .with_profile_resolvers(&profile.wireguard)?;
-        let dns = dns.servers().to_vec();
-        let endpoints = profile
+        let dns = resolvers.servers().to_vec();
+        let numeric = profile
             .wireguard
             .peers()
             .iter()
             .map(|peer| peer.endpoint().socket_addr())
-            .collect::<Option<Vec<_>>>()
-            .ok_or("Hostname endpoints are not supported on Windows yet.")?;
+            .collect::<Option<Vec<_>>>();
+        let endpoints = OnceLock::new();
+        match numeric {
+            Some(numeric) => {
+                let _ = endpoints.set(numeric);
+            }
+            None if !allow_bootstrap_dns => {
+                return Err(
+                    "The profile names its server by hostname, and looking it up was not approved."
+                        .into(),
+                );
+            }
+            None => {}
+        }
         Ok(Self {
             wireguard: profile.wireguard,
             routes,
@@ -96,6 +127,13 @@ impl Configuration {
             endpoints,
             local: local.to_vec(),
         })
+    }
+
+    fn endpoints(&self) -> Result<&[SocketAddr], FailureCode> {
+        self.endpoints
+            .get()
+            .map(Vec::as_slice)
+            .ok_or(FailureCode::EndpointResolutionFailed)
     }
 
     fn policy(&self) -> Policy {
@@ -112,7 +150,7 @@ impl Configuration {
                         .collect(),
                 )
             },
-            endpoints: self.endpoints.clone(),
+            endpoints: self.endpoints().map(<[_]>::to_vec).unwrap_or_default(),
             local: self.local.clone(),
         }
     }
@@ -120,9 +158,10 @@ impl Configuration {
     /// WireGuardNT wants raw keys. Core exposes the secret only through the
     /// upstream device format, so decode that rather than widening core.
     fn interface(&self) -> Result<wireguard_nt::Interface, FailureCode> {
+        let endpoints = self.endpoints()?;
         let text = self
             .wireguard
-            .device_config(&self.endpoints, None)
+            .device_config(endpoints, None)
             .map_err(|_| FailureCode::UnsupportedConfiguration)?;
         let mut private_key = None;
         let mut preshared = Vec::new();
@@ -142,7 +181,7 @@ impl Configuration {
             .wireguard
             .peers()
             .iter()
-            .zip(&self.endpoints)
+            .zip(endpoints)
             .zip(preshared)
             .map(|((peer, endpoint), preshared_key)| {
                 Ok(wireguard_nt::Peer {
@@ -181,92 +220,73 @@ pub struct WindowsTunnel {
     library: Option<Arc<Library>>,
     adapter: Option<Adapter>,
     guard: Option<Guard>,
+    journal: Option<Journal>,
+    /// Handshake details from the last full check, shown between full checks.
+    handshake: Option<HandshakeSample>,
+    liveness: Liveness,
 }
 
-impl Default for WindowsTunnel {
-    fn default() -> Self {
+impl WindowsTunnel {
+    /// `journal` is absent only in tests that have no data directory.
+    pub fn new(journal: Option<Journal>) -> Self {
         Self {
             // Mirrors the Linux guard surviving a controller crash. See wfp.rs.
             persistence: Persistence::UntilReboot,
             library: None,
             adapter: None,
             guard: None,
+            journal,
+            handshake: None,
+            liveness: Liveness::default(),
         }
     }
-}
 
-impl WindowsTunnel {
-    /// Same signature as `executor::Platform::routing`.
-    pub fn routing(
+    fn prepare(
+        &mut self,
+        session: uuid::Uuid,
+        profile: &ProfileRef,
         config: &Configuration,
-    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(config.routes.summary())
-    }
-
-    /// Same signature as `executor::Platform::execute`.
-    pub async fn execute(
-        &mut self,
-        effect: &Effect,
-        config: Option<&Configuration>,
-        cancel: watch::Receiver<bool>,
-    ) -> Event {
-        if let Action::CancelAndReconcile { release_protection } = effect.action {
-            return match self.reconcile(release_protection) {
-                Ok(protection) => Event::Reconciled {
-                    resources_removed: true,
-                    protection,
-                },
-                Err(_) => Event::Failed(FailureCode::CleanupIncomplete),
-            };
-        }
-        let Some(config) = config else {
-            return Event::Failed(FailureCode::UnsupportedConfiguration);
-        };
-        let result = match &effect.action {
-            Action::Prepare { .. } => self.prepare(),
-            Action::ArmProtection => self.arm(config),
-            Action::StartTunnel => self.start(config),
-            Action::VerifyPolicy => return self.verify(config, cancel).await,
-            // The executor owns timers and response dispatch; WireGuard has no prompts.
-            _ => Err(FailureCode::UnsupportedConfiguration),
-        };
-        result.unwrap_or_else(Event::Failed)
-    }
-
-    /// Same signature as `executor::Platform::inspect`.
-    pub async fn inspect(
-        &mut self,
-        connected: bool,
-        config: Option<&Configuration>,
-        _cancel: watch::Receiver<bool>,
-    ) -> Result<Option<CounterSample>, FailureCode> {
-        let guard = self.guard.as_ref().ok_or(FailureCode::ProtectionLost)?;
-        if !guard.verify() {
-            return Err(FailureCode::ProtectionLost);
-        }
-        if !connected {
-            return Ok(None);
-        }
-        let config = config.ok_or(FailureCode::CleanupIncomplete)?;
-        let sample = self.sample(config)?;
-        match sample.handshake {
-            Some(handshake) if handshake.handshaken_peers > 0 => Ok(Some(sample)),
-            _ => Err(FailureCode::PeerUnreachable),
-        }
-    }
-
-    fn prepare(&mut self) -> Result<Event, FailureCode> {
-        if self.guard.is_none() && super::wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
-            // An earlier session's guard is still installed: authenticated
-            // recovery must release it first, as on Linux.
+    ) -> Result<(), FailureCode> {
+        if self.guard.is_none() && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
+            // An earlier session's guard is still installed: an explicit
+            // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
+        }
+        if let Some(journal) = &self.journal {
+            let record =
+                Record::new(session, profile).map_err(|_| FailureCode::CleanupIncomplete)?;
+            journal
+                .write(&record)
+                .map_err(|_| FailureCode::CleanupIncomplete)?;
         }
         if self.library.is_none() {
             let library =
                 Library::load_beside_executable().map_err(|_| FailureCode::EngineFailed)?;
             self.library = Some(library);
         }
-        Ok(Event::Prepared)
+        let _ = config;
+        Ok(())
+    }
+
+    /// Looks hostnames up before any guard exists, as Linux does, and only when
+    /// the user approved it for this session.
+    async fn resolve(
+        &self,
+        config: &Configuration,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<(), FailureCode> {
+        if config.endpoints.get().is_some() {
+            return Ok(());
+        }
+        if self.guard.is_some() {
+            // Never resolve through, or weaken, a retained policy.
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        let resolved = super::bootstrap::resolve(&config.wireguard, cancel).await?;
+        config
+            .endpoints
+            .set(resolved)
+            .map_err(|_| FailureCode::EndpointResolutionFailed)
     }
 
     fn arm(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
@@ -286,6 +306,8 @@ impl WindowsTunnel {
         let library = self.library.clone().ok_or(FailureCode::EngineFailed)?;
         // A retained adapter from a failed attempt is replaced, never reused.
         self.adapter = None;
+        self.liveness = Liveness::default();
+        self.handshake = None;
         let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID)
             .map_err(|_| FailureCode::EngineFailed)?;
         adapter
@@ -324,6 +346,8 @@ impl WindowsTunnel {
         loop {
             match self.check(config) {
                 Ok(Some(statistics)) => {
+                    self.liveness = Liveness::default();
+                    self.handshake = statistics.handshake;
                     return Event::Verified(Verification {
                         tunnel_established: true,
                         routes_verified: true,
@@ -349,11 +373,19 @@ impl WindowsTunnel {
         }
     }
 
+    /// Every filter we installed is still there. After a service restart the
+    /// guard object is gone, so only the presence of our filters can be read.
+    fn guard_intact(&self) -> bool {
+        match &self.guard {
+            Some(guard) => guard.verify(),
+            None => wfp::retained().unwrap_or(false),
+        }
+    }
+
     /// `Ok(None)` until the first handshake.
     fn check(&self, config: &Configuration) -> Result<Option<CounterSample>, FailureCode> {
         let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let guard = self.guard.as_ref().ok_or(FailureCode::ProtectionLost)?;
-        if !guard.verify() {
+        if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
         let routes =
@@ -396,19 +428,232 @@ impl WindowsTunnel {
     fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
         // Closing the adapter removes its addresses, routes and DNS settings.
         self.adapter = None;
+        self.handshake = None;
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel()?;
         }
         if release_protection {
-            if let Some(guard) = self.guard.take() {
-                guard.release()?;
+            match self.guard.take() {
+                Some(guard) => guard.release()?,
+                // A restarted service has no guard object, only filters.
+                None => wfp::remove_owned()?,
             }
+            if let Some(journal) = &self.journal {
+                journal.clear()?;
+            }
+            super::store::set_session_flag(false)?;
             return Ok(ProtectionState::Off);
         }
-        Ok(if self.guard.is_some() {
-            ProtectionState::Blocking
-        } else {
-            ProtectionState::Off
-        })
+        Ok(ProtectionState::Blocking)
+    }
+}
+
+impl crate::executor::Platform for WindowsTunnel {
+    type Configuration = Configuration;
+
+    fn routing(config: &Configuration) -> Option<SessionRouting> {
+        let mut routing = config.routes.summary();
+        routing.dns = Some(SessionDns {
+            tunnel: config
+                .dns
+                .iter()
+                .map(|address| ResolverActivity {
+                    address: address.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            vpn_names: config.wireguard.dns_search_domains().to_vec(),
+            ..Default::default()
+        });
+        Some(routing)
+    }
+
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        config: Option<&Configuration>,
+        cancel: watch::Receiver<bool>,
+    ) -> Event {
+        if let Action::CancelAndReconcile { release_protection } = effect.action {
+            return match self.reconcile(release_protection) {
+                Ok(protection) => Event::Reconciled {
+                    resources_removed: true,
+                    protection,
+                },
+                Err(_) => Event::Failed(FailureCode::CleanupIncomplete),
+            };
+        }
+        let Some(config) = config else {
+            return Event::Failed(FailureCode::UnsupportedConfiguration);
+        };
+        let result = match &effect.action {
+            Action::Prepare { profile } => match self.resolve(config, &cancel).await {
+                Ok(()) => self
+                    .prepare(effect.attempt.session_id(), profile, config)
+                    .map(|()| Event::Prepared),
+                Err(code) => Err(code),
+            },
+            Action::ArmProtection => self.arm(config),
+            Action::StartTunnel => self.start(config),
+            Action::VerifyPolicy => return self.verify(config, cancel).await,
+            // The executor owns timers and response dispatch; WireGuard has no prompts.
+            _ => Err(FailureCode::UnsupportedConfiguration),
+        };
+        result.unwrap_or_else(Event::Failed)
+    }
+
+    async fn inspect(
+        &mut self,
+        connected: bool,
+        depth: Depth,
+        config: Option<&Configuration>,
+        _cancel: watch::Receiver<bool>,
+    ) -> Result<Option<CounterSample>, FailureCode> {
+        if (depth == Depth::Full || !connected) && !self.guard_intact() {
+            return Err(FailureCode::ProtectionLost);
+        }
+        if !connected {
+            return Ok(None);
+        }
+        let config = config.ok_or(FailureCode::CleanupIncomplete)?;
+        let mut sample = self.sample(config)?;
+        if depth == Depth::Counters {
+            sample.handshake = self.handshake;
+            return Ok(Some(sample));
+        }
+        let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let routes =
+            net::routes_on(adapter.luid()).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if !config
+            .routes
+            .destinations()
+            .iter()
+            .all(|destination| routes.contains(destination))
+        {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        let handshake = sample.handshake.ok_or(FailureCode::PeerUnreachable)?;
+        if handshake.handshaken_peers == 0
+            || self.liveness.unreachable(
+                Instant::now(),
+                Counters {
+                    received_bytes: sample.received_bytes,
+                    sent_bytes: sample.sent_bytes,
+                    latest_handshake: handshake.latest_unix_seconds,
+                },
+                false,
+            )
+        {
+            return Err(FailureCode::PeerUnreachable);
+        }
+        self.handshake = sample.handshake;
+        Ok(Some(sample))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(endpoint: &str) -> Zeroizing<String> {
+        include_str!("../../../../tests/fixtures/wireguard-test.conf")
+            .replace("vpn.example.com", endpoint)
+            .into()
+    }
+
+    #[test]
+    fn numeric_endpoints_are_pinned_and_hostnames_need_approval() {
+        let numeric =
+            Configuration::parse_excluding(source("192.0.2.2"), false, None, &[], None, None)
+                .unwrap();
+        assert_eq!(numeric.endpoints().unwrap().len(), 1);
+        assert!(
+            Configuration::parse_excluding(source("vpn.example.com"), false, None, &[], None, None)
+                .is_err()
+        );
+        let named =
+            Configuration::parse_excluding(source("vpn.example.com"), true, None, &[], None, None)
+                .unwrap();
+        assert_eq!(
+            named.endpoints(),
+            Err(FailureCode::EndpointResolutionFailed)
+        );
+        assert_eq!(named.policy().endpoints, Vec::<SocketAddr>::new());
+    }
+
+    #[test]
+    fn requests_that_need_unbuilt_features_are_refused() {
+        let names = mastervpn_ipc::DomainSelection {
+            tunnel: vec!["example.com".into()],
+            ..Default::default()
+        };
+        assert!(
+            Configuration::parse_excluding(
+                source("192.0.2.2"),
+                false,
+                Some(vec!["10.8.0.0/24".into()]),
+                &[],
+                Some(names),
+                None
+            )
+            .is_err()
+        );
+        for choice in [
+            mastervpn_core::model::DnsChoice {
+                split: true,
+                ..Default::default()
+            },
+            mastervpn_core::model::DnsChoice {
+                block_app_dns: true,
+                ..Default::default()
+            },
+            mastervpn_core::model::DnsChoice {
+                servers: vec!["192.0.2.53".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                Configuration::parse_excluding(
+                    source("192.0.2.2"),
+                    false,
+                    None,
+                    &[],
+                    None,
+                    Some(choice)
+                )
+                .is_err()
+            );
+        }
+        // Empty rule lists and a neutral DNS choice are what the desktop sends by default.
+        assert!(
+            Configuration::parse_excluding(
+                source("192.0.2.2"),
+                false,
+                None,
+                &[],
+                Some(Default::default()),
+                Some(Default::default())
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn selected_destinations_become_protected_and_full_tunnel_is_detected() {
+        let full =
+            Configuration::parse_excluding(source("192.0.2.2"), false, None, &[], None, None)
+                .unwrap();
+        assert!(matches!(full.policy().scope, Scope::Full) == full.routes.is_full_tunnel());
+        let split = Configuration::parse_excluding(
+            source("192.0.2.2"),
+            false,
+            Some(vec!["10.8.0.0/24".into()]),
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(split.policy().scope, Scope::Protected(_)));
+        assert_eq!(split.policy().endpoints.len(), 1);
     }
 }

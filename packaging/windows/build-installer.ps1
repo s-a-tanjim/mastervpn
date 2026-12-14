@@ -1,61 +1,97 @@
-# UNVERIFIED: never run. Outline of the Windows release build. See docs/windows.md.
+# UNVERIFIED on a real Windows machine: built by CI (release.yml), never installed.
+# See docs/windows.md.
 #
-# Required environment (placeholders; never commit real values):
-#   MASTERVPN_SIGN_CERT_SHA1      Thumbprint of the EV/OV code-signing certificate
-#                                 in the build machine's certificate store or HSM.
-#   MASTERVPN_TIMESTAMP_URL       RFC 3161 timestamp server of the certificate vendor.
-#   MASTERVPN_WIREGUARD_NT_ZIP    Path to the official wireguard-nt-<version>.zip.
-#   MASTERVPN_WIREGUARD_NT_SHA256 Expected SHA-256 of that zip, recorded with the pin.
+# Builds the Windows x64 MSI: the desktop app (Tauri), the networking service and
+# the pinned WireGuardNT driver library, into
+#   target\release-artifacts\mastervpn-<version>-windows-x64.msi
+# (the name scripts\install.ps1 looks for).
+#
+# Signing is optional so CI can build a test installer. Set both to sign our
+# binaries and the MSI (never the upstream wireguard.dll):
+#   MASTERVPN_SIGN_CERT_SHA1   Thumbprint of the code-signing certificate in the
+#                              build machine's store or HSM.
+#   MASTERVPN_TIMESTAMP_URL    RFC 3161 timestamp server of the certificate vendor.
+# Without them the MSI is built UNSIGNED and the script writes UNSIGNED.txt beside it.
+#
+# WireGuardNT is pinned below. Set MASTERVPN_WIREGUARD_NT_ZIP to use a local copy
+# of the same archive instead of downloading it; the hash and the upstream
+# Authenticode signature are checked either way.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-foreach ($name in 'MASTERVPN_SIGN_CERT_SHA1', 'MASTERVPN_TIMESTAMP_URL',
-                  'MASTERVPN_WIREGUARD_NT_ZIP', 'MASTERVPN_WIREGUARD_NT_SHA256') {
-    if (-not (Get-Item "env:$name" -ErrorAction SilentlyContinue)) {
-        throw "Set $name (see the header of this script)."
-    }
+$WireGuardNtVersion = '1.1'
+$WireGuardNtSha256 = 'dceb30a9bc4be48cce0f74160fc88a585a2c2627366e8f846fc6658f9038dace'
+$WireGuardNtUrl = "https://download.wireguard.com/wireguard-nt/wireguard-nt-$WireGuardNtVersion.zip"
+
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+$stage = Join-Path $root 'target\windows-stage'
+$out = Join-Path $root 'target\release-artifacts'
+Remove-Item -Recurse -Force $stage, $out -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $stage, $out | Out-Null
+
+$sign = [bool]$env:MASTERVPN_SIGN_CERT_SHA1
+if ($sign -and -not $env:MASTERVPN_TIMESTAMP_URL) {
+    throw 'Set MASTERVPN_TIMESTAMP_URL together with MASTERVPN_SIGN_CERT_SHA1.'
+}
+if (-not $sign) {
+    Write-Warning 'No signing certificate configured: building an UNSIGNED installer for testing only.'
 }
 
-$root = Resolve-Path "$PSScriptRoot\..\.."
-$stage = Join-Path $root 'target\windows-stage'
-New-Item -ItemType Directory -Force $stage | Out-Null
-
 function Sign-File([string] $path) {
+    if (-not $sign) { return }
     & signtool sign /fd sha256 /td sha256 /tr $env:MASTERVPN_TIMESTAMP_URL `
         /sha1 $env:MASTERVPN_SIGN_CERT_SHA1 $path
     if ($LASTEXITCODE -ne 0) { throw "signtool failed for $path" }
 }
 
 # 1. WireGuardNT: verify the pinned archive, then the upstream signature.
-$hash = (Get-FileHash $env:MASTERVPN_WIREGUARD_NT_ZIP -Algorithm SHA256).Hash
-if ($hash -ne $env:MASTERVPN_WIREGUARD_NT_SHA256.ToUpperInvariant()) {
-    throw 'wireguard-nt archive does not match the pinned SHA-256.'
+$zip = $env:MASTERVPN_WIREGUARD_NT_ZIP
+if (-not $zip) {
+    $zip = Join-Path $stage "wireguard-nt-$WireGuardNtVersion.zip"
+    Invoke-WebRequest -UseBasicParsing -Uri $WireGuardNtUrl -OutFile $zip
+}
+$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+if ($hash -ne $WireGuardNtSha256.ToUpperInvariant()) {
+    throw "wireguard-nt archive does not match the pinned SHA-256 (got $hash)."
 }
 $extract = Join-Path $stage 'wireguard-nt'
-Expand-Archive -Force $env:MASTERVPN_WIREGUARD_NT_ZIP $extract
+Expand-Archive -Force $zip $extract
 $dll = Join-Path $extract 'wireguard-nt\bin\amd64\wireguard.dll'
 $signature = Get-AuthenticodeSignature $dll
 if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'WireGuard LLC') {
-    throw 'wireguard.dll is not validly signed by WireGuard LLC.'
+    throw "wireguard.dll is not validly signed by WireGuard LLC (status $($signature.Status))."
 }
 Copy-Item $dll $stage
 
 # 2. Controller service.
 Push-Location $root
-cargo build --release --locked -p mastervpn-service
-Pop-Location
+try {
+    cargo build --release --locked -p mastervpn-service
+    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed for mastervpn-service.' }
+} finally { Pop-Location }
 Copy-Item (Join-Path $root 'target\release\mastervpn-service.exe') $stage
 Sign-File (Join-Path $stage 'mastervpn-service.exe')
 
-# 3. Desktop app + MSI through Tauri, which includes service-fragment.wxs.
-#    Tauri signs its own binaries when bundle.windows.signCommand (or
-#    certificateThumbprint) is configured; set it to the same certificate.
-$env:MASTERVPN_STAGE_DIR = $stage   # read by service-fragment.wxs as $(env.MASTERVPN_STAGE_DIR)
-Push-Location (Join-Path $root 'apps\desktop')
-npm run tauri build -- --bundles msi
-Pop-Location
+# 3. Desktop app + MSI through Tauri, which includes service-fragment.wxs
+#    (bundle.windows.wix in tauri.conf.json). The fragment reads the staged files
+#    from MASTERVPN_STAGE_DIR.
+$env:MASTERVPN_STAGE_DIR = $stage
+Push-Location $root
+try {
+    npm ci
+    if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
+    npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi
+    if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
+} finally { Pop-Location }
 
-# 4. Sign the MSI last.
-Get-ChildItem (Join-Path $root 'target\release\bundle\msi\*.msi') | ForEach-Object {
-    Sign-File $_.FullName
+# 4. Name, sign and record the MSI.
+$version = (Get-Content (Join-Path $root 'apps\desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
+$built = @(Get-ChildItem (Join-Path $root 'target\release\bundle\msi\*.msi'))
+if ($built.Count -ne 1) { throw "Expected one MSI, found $($built.Count)." }
+$msi = Join-Path $out "mastervpn-$version-windows-x64.msi"
+Copy-Item $built[0].FullName $msi
+Sign-File $msi
+if (-not $sign) {
+    Set-Content (Join-Path $out 'UNSIGNED.txt') 'Built without a code-signing certificate. For testing only.'
 }
+Write-Host "Built $msi"

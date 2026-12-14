@@ -1,12 +1,12 @@
 use crate::{Command, ControllerStatus, Reply};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use crate::{ErrorCode, PROTOCOL_VERSION, Response};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ClientError {
     #[error(
-        "The VPN controller is not running. Install and start the Linux controller on the test machine."
+        "The VPN controller is not running. Start the MasterVPN service, or reinstall the app."
     )]
     NotRunning,
     #[error(
@@ -15,7 +15,7 @@ pub enum ClientError {
     PermissionDenied,
     #[error("The controller did not respond in time.")]
     Timeout,
-    #[error("The controller is not running as root. The connection was rejected.")]
+    #[error("The controller is not the installed MasterVPN service. The connection was rejected.")]
     UntrustedController,
     #[error("Desktop and controller protocol versions differ. Install matching versions.")]
     IncompatibleVersion,
@@ -45,7 +45,7 @@ pub enum ClientError {
     RateLimited,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 fn validate_response(response: Response, request_id: u64) -> Result<Reply, ClientError> {
     if response.protocol_version != PROTOCOL_VERSION {
         return Err(ClientError::IncompatibleVersion);
@@ -164,10 +164,126 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
         .await
         .map_err(|_| ClientError::Timeout)?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::exchange(command).await
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = command;
         Err(ClientError::UnsupportedPlatform)
+    }
+}
+
+/// UNVERIFIED: never run on Windows; see docs/windows.md.
+///
+/// Opens the controller's named pipe at identification level (the server may
+/// learn who we are but cannot act as us), then checks that the server end is
+/// the process the Service Control Manager reports for the `MasterVPN` service
+/// before sending anything, as the Linux client checks for a root peer.
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use crate::{PIPE_NAME, Request, SERVICE_NAME, frame};
+    use std::{os::windows::io::AsRawHandle, ptr, time::Duration};
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_PIPE_BUSY, HANDLE},
+        Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT},
+        System::{
+            Pipes::GetNamedPipeServerProcessId,
+            Services::{
+                CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+                SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+                SERVICE_STATUS_PROCESS,
+            },
+        },
+    };
+
+    /// The process ID of the running service, from the Service Control Manager.
+    fn service_process() -> Option<u32> {
+        let name: Vec<u16> = SERVICE_NAME.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: plain SCM calls; every opened handle is closed below.
+        unsafe {
+            let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if manager.is_null() {
+                return None;
+            }
+            let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+            let mut status: SERVICE_STATUS_PROCESS = std::mem::zeroed();
+            let mut needed = 0u32;
+            let read = !service.is_null()
+                && QueryServiceStatusEx(
+                    service,
+                    SC_STATUS_PROCESS_INFO,
+                    (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+                    std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                    &mut needed,
+                ) != 0;
+            if !service.is_null() {
+                CloseServiceHandle(service);
+            }
+            CloseServiceHandle(manager);
+            (read && status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId != 0)
+                .then_some(status.dwProcessId)
+        }
+    }
+
+    fn server_is_the_service(pipe: HANDLE) -> bool {
+        let mut server = 0u32;
+        // SAFETY: `pipe` is a live client handle and `server` a valid out-pointer.
+        let known = unsafe { GetNamedPipeServerProcessId(pipe, &mut server) } != 0;
+        known && service_process() == Some(server)
+    }
+
+    async fn open() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, ClientError> {
+        // Every instance can be busy for a moment while the server replaces one.
+        for _ in 0..20 {
+            let mut options = ClientOptions::new();
+            options.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+            match options.open(PIPE_NAME) {
+                Ok(client) => return Ok(client),
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => {
+                    return Err(match error.kind() {
+                        std::io::ErrorKind::PermissionDenied => ClientError::PermissionDenied,
+                        std::io::ErrorKind::NotFound => ClientError::NotRunning,
+                        _ => ClientError::InvalidResponse,
+                    });
+                }
+            }
+        }
+        Err(ClientError::Timeout)
+    }
+
+    pub(super) async fn exchange(command: Command) -> Result<Reply, ClientError> {
+        let limit = if matches!(command, Command::Logs { .. }) {
+            frame::MAX_LOG_BYTES
+        } else {
+            frame::MAX_STATUS_BYTES
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut pipe = open().await?;
+            if !server_is_the_service(pipe.as_raw_handle()) {
+                return Err(ClientError::UntrustedController);
+            }
+            let request = Request {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 1,
+                command,
+            };
+            frame::write(&mut pipe, &request)
+                .await
+                .map_err(|_| ClientError::InvalidResponse)?;
+            let response = frame::read_bounded(&mut pipe, limit)
+                .await
+                .map_err(|_| ClientError::InvalidResponse)?;
+            validate_response(response, request.request_id)
+        })
+        .await
+        .map_err(|_| ClientError::Timeout)?
     }
 }
 

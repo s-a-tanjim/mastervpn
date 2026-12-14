@@ -22,29 +22,49 @@
 //! | owned nftables guard | WFP provider + sublayer ([`wfp`]) |
 //! | systemd unit | `windows-service` dispatcher ([`service`]) |
 //!
-//! What is wired today: the service entry point serves authenticated Status
-//! over the pipe through the shared [`crate::Controller`], exactly like the
-//! Linux read-only `serve`. Connect/Disconnect return `networkingUnavailable`,
-//! because the shared executor (`crate::executor`) is still `cfg(linux)`. The
-//! tunnel adapter in [`tunnel`] has the executor's `Platform` shape so it can
-//! be attached once that executor is made portable; see `docs/windows.md`
-//! ("Integration steps").
+//! What is wired: the service entry point serves authenticated Status, Connect
+//! and Disconnect for WireGuard over the pipe through the shared
+//! [`crate::Controller`] and [`crate::executor`], with the [`tunnel`] adapter as
+//! the executor's platform. A small journal ([`store`]) lets a restarted
+//! service offer the same session to Disconnect while the WFP guard is retained.
+//!
+//! Not built: OpenVPN, name rules and split DNS (requests that need them are
+//! refused), Event Log reporting (the service writes `service.log` in its data
+//! directory instead), and the upgrade-while-connected refusal. See
+//! `docs/windows.md`.
 
 pub mod authorization;
+mod bootstrap;
+pub(crate) mod changes;
 mod identity;
+mod net;
 mod pipe;
 pub mod service;
-
-// The networking adapters below are complete enough to review but are not yet
-// reachable from the service; see the module documentation.
-#[allow(dead_code)]
-mod net;
-#[allow(dead_code)]
+pub mod store;
 mod tunnel;
-#[allow(dead_code)]
 mod wfp;
-#[allow(dead_code)]
 mod wireguard_nt;
+
+pub use tunnel::Configuration;
+
+/// Addresses on this computer's interfaces other than MasterVPN's own adapter.
+pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
+    net::interface_addresses(&tunnel::ADAPTER_GUID)
+}
+
+/// "Restore networking": removes every MasterVPN filter and the journal. For
+/// administrators and the uninstaller; touches nothing else.
+pub fn restore_networking() -> std::io::Result<()> {
+    match wfp::remove_owned() {
+        Ok(()) => {}
+        // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the
+        // Base Filtering Engine no filter exists, so there is nothing to release.
+        Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => {}
+        Err(error) => return Err(error),
+    }
+    store::Journal::in_directory(&store::directory_path()).clear()?;
+    store::set_session_flag(false)
+}
 
 /// The control pipe. The desktop must verify that the server end belongs to
 /// the MasterVPN service (`GetNamedPipeServerProcessId` + the service SID)

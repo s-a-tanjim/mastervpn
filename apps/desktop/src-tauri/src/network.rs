@@ -11,7 +11,7 @@ use uuid::Uuid;
 pub(super) mod authentication;
 pub(super) mod openvpn;
 
-pub(super) const ENABLED: bool = cfg!(all(target_os = "linux", feature = "network"));
+pub(super) const ENABLED: bool = cfg!(all(any(target_os = "linux", windows), feature = "network"));
 
 trait ControllerClient: Sync {
     fn request(

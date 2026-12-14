@@ -6,21 +6,36 @@ use mastervpn_ipc::{
 
 pub mod logging;
 
-#[cfg(target_os = "linux")]
+#[cfg(networked)]
+mod changes;
+#[cfg(networked)]
 mod clock;
-#[cfg(target_os = "linux")]
+#[cfg(networked)]
 mod executor;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(networked)]
+mod liveness;
 #[cfg(target_os = "linux")]
 mod network_changes;
 #[cfg(target_os = "linux")]
 pub mod wireguard;
 #[cfg(target_os = "linux")]
 pub use wireguard::openvpn;
-/// Windows service. UNVERIFIED: never compiled or run; see docs/windows.md.
+/// Windows service. UNVERIFIED: never run on Windows; see docs/windows.md.
 #[cfg(windows)]
 pub mod windows;
+
+/// What each platform's executor carries for a WireGuard connection.
+#[cfg(target_os = "linux")]
+type WireGuardConfiguration = wireguard::Configuration;
+#[cfg(windows)]
+type WireGuardConfiguration = windows::Configuration;
+/// OpenVPN is linked on Linux only; Windows has no such executor.
+#[cfg(target_os = "linux")]
+type OpenVpnConfiguration = openvpn::Configuration;
+#[cfg(windows)]
+type OpenVpnConfiguration = std::convert::Infallible;
 
 /// Identity from the transport's peer credentials, never from a request field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,26 +65,26 @@ enum Access {
 
 pub struct Controller {
     access: Access,
-    #[cfg(target_os = "linux")]
+    #[cfg(networked)]
     networks: Networks,
-    #[cfg(target_os = "linux")]
+    #[cfg(networked)]
     last_connect: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// The engines one controller offers. At most one of them holds a session that
 /// owns host networking; the other must be idle before it may connect.
-#[cfg(target_os = "linux")]
+#[cfg(networked)]
 #[derive(Default)]
 struct Networks {
-    wireguard: Option<executor::Handle<wireguard::Configuration>>,
-    openvpn: Option<executor::Handle<openvpn::Configuration>>,
+    wireguard: Option<executor::Handle<WireGuardConfiguration>>,
+    openvpn: Option<executor::Handle<OpenVpnConfiguration>>,
     // Serializes the idle check of one engine with the other's connect acceptance.
     connect: tokio::sync::Mutex<()>,
     // Shown while both are idle, so the last outcome (such as a failure) stays visible.
     last: std::sync::Mutex<Option<mastervpn_core::model::Protocol>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(networked)]
 fn engaged(snapshot: &ConnectionSnapshot) -> bool {
     use mastervpn_core::connection::model::{ConnectionPhase, ProtectionState};
     snapshot.cleanup_required
@@ -80,7 +95,7 @@ fn engaged(snapshot: &ConnectionSnapshot) -> bool {
         )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(networked)]
 impl Networks {
     fn snapshots(
         &self,
@@ -192,9 +207,9 @@ impl Controller {
     fn with_access(access: Access) -> Self {
         Self {
             access,
-            #[cfg(target_os = "linux")]
+            #[cfg(networked)]
             networks: Networks::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(networked)]
             last_connect: std::sync::Mutex::new(None),
         }
     }
@@ -285,7 +300,7 @@ impl Controller {
         if let Command::Logs { after } = command {
             return Ok(Reply::Logs(logging::read(after)));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(networked)]
         if self.networks.wireguard.is_some() || self.networks.openvpn.is_some() {
             use mastervpn_core::{
                 connection::{ProfileRef, model::ProtectionMode},
@@ -329,14 +344,14 @@ impl Controller {
                             .as_ref()
                             .map_or(0, |d| d.tunnel.len() + d.direct.len()),
                     );
-                    let config = wireguard::Configuration::parse_excluding(
+                    let config = parse_wireguard(
                         source,
                         allow_bootstrap_dns,
                         destinations,
                         &local,
                         domains,
+                        dns,
                     )
-                    .and_then(|config| config.with_dns_choice(dns))
                     .map_err(|error| {
                         log_warn!("request", "Refused the WireGuard profile: {error}");
                         ErrorCode::InvalidProfile
@@ -347,6 +362,7 @@ impl Controller {
                         .await
                         .map_err(control_error)?
                 }
+                #[cfg(target_os = "linux")]
                 Command::ConnectOpenVpn {
                     profile_id,
                     profile_revision,
@@ -389,6 +405,9 @@ impl Controller {
                         .await
                         .map_err(control_error)?
                 }
+                // Only the Linux controller links OpenVPN.
+                #[cfg(not(target_os = "linux"))]
+                Command::ConnectOpenVpn { .. } => return Err(ErrorCode::NetworkingUnavailable),
                 Command::Disconnect { session_id } => {
                     log_info!("request", "Disconnect session {session_id}.");
                     networks
@@ -450,7 +469,7 @@ impl Controller {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(networked)]
     fn throttle(&self) -> Result<(), ErrorCode> {
         // Bound parsing independently of the socket's byte/time limits.
         let mut last = self
@@ -464,7 +483,7 @@ impl Controller {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(networked)]
     fn request_limit(&self) -> usize {
         if self.networks.wireguard.is_some() || self.networks.openvpn.is_some() {
             mastervpn_ipc::frame::MAX_MESSAGE_BYTES
@@ -505,7 +524,50 @@ fn local_networks() -> Vec<ipnet::IpNet> {
     mastervpn_core::policy::local_networks(&linux::interface_addresses())
 }
 
+#[cfg(windows)]
+fn local_networks() -> Vec<ipnet::IpNet> {
+    mastervpn_core::policy::local_networks(&windows::interface_addresses())
+}
+
 #[cfg(target_os = "linux")]
+fn parse_wireguard(
+    source: zeroize::Zeroizing<String>,
+    allow_bootstrap_dns: bool,
+    destinations: Option<Vec<String>>,
+    local: &[ipnet::IpNet],
+    domains: Option<mastervpn_ipc::DomainSelection>,
+    dns: Option<mastervpn_core::model::DnsChoice>,
+) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
+    wireguard::Configuration::parse_excluding(
+        source,
+        allow_bootstrap_dns,
+        destinations,
+        local,
+        domains,
+    )
+    .and_then(|config| config.with_dns_choice(dns))
+}
+
+#[cfg(windows)]
+fn parse_wireguard(
+    source: zeroize::Zeroizing<String>,
+    allow_bootstrap_dns: bool,
+    destinations: Option<Vec<String>>,
+    local: &[ipnet::IpNet],
+    domains: Option<mastervpn_ipc::DomainSelection>,
+    dns: Option<mastervpn_core::model::DnsChoice>,
+) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
+    windows::Configuration::parse_excluding(
+        source,
+        allow_bootstrap_dns,
+        destinations,
+        local,
+        domains,
+        dns,
+    )
+}
+
+#[cfg(networked)]
 fn control_error(error: executor::Error) -> ErrorCode {
     use mastervpn_core::connection::ControlError;
     match error {

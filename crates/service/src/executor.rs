@@ -355,6 +355,7 @@ impl<C> State<C> {
 }
 
 impl<P: Platform> Executor<P> {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn new(owner: u32, platform: P) -> Result<(Handle<P::Configuration>, Self), Error> {
         Self::with_manager(owner, platform, ConnectionManager::default())
     }
@@ -395,6 +396,7 @@ impl<P: Platform> Executor<P> {
     }
 
     /// Notifications are optional hints; failures retain ordinary policy polling.
+    #[cfg(target_os = "linux")]
     pub async fn run_with_network_changes(mut self) -> ConnectionSnapshot {
         let monitor = crate::network_changes::Monitor::start().ok();
         self.changes = monitor
@@ -407,6 +409,17 @@ impl<P: Platform> Executor<P> {
             .map(crate::network_changes::Monitor::changes);
         let resolver = crate::wireguard::ResolverMonitor::start();
         self.resolver_changes = Some(resolver.changes());
+        self.run().await
+    }
+
+    /// Interface, address and route changes request an immediate full check;
+    /// the heartbeat covers everything else (including filter edits).
+    #[cfg(windows)]
+    pub async fn run_with_network_changes(mut self) -> ConnectionSnapshot {
+        let monitor = crate::windows::changes::Monitor::start().ok();
+        self.changes = monitor
+            .as_ref()
+            .map(crate::windows::changes::Monitor::changes);
         self.run().await
     }
 
@@ -448,13 +461,13 @@ impl<P: Platform> Executor<P> {
                     _ = observation.tick(), if inspect => {
                         (state.attempt.unwrap(), None, false)
                     }
-                    _ = crate::network_changes::changed(&mut changes), if inspect => {
+                    _ = crate::changes::changed(&mut changes), if inspect => {
                         (state.attempt.unwrap(), None, true)
                     }
-                    _ = crate::network_changes::changed(&mut resolver_changes), if inspect => {
+                    _ = crate::changes::changed(&mut resolver_changes), if inspect => {
                         (state.attempt.unwrap(), None, true)
                     }
-                    _ = crate::network_changes::changed(&mut firewall_changes), if inspect => {
+                    _ = crate::changes::changed(&mut firewall_changes), if inspect => {
                         (state.attempt.unwrap(), None, true)
                     }
                 }

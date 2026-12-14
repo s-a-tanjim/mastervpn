@@ -1,6 +1,17 @@
 //! Authentication deadlines include suspended time and ignore wall-clock changes.
 use std::time::Duration;
 
+/// Windows: the interrupt-time count, in 100 ns units, includes time spent
+/// asleep and ignores wall-clock changes.
+#[cfg(windows)]
+pub(crate) fn boot_time() -> Option<Duration> {
+    let mut value = 0u64;
+    // SAFETY: QueryInterruptTime writes one u64 through a valid pointer.
+    unsafe { windows_sys::Win32::System::WindowsProgramming::QueryInterruptTime(&mut value) };
+    Some(Duration::from_nanos(value.checked_mul(100)?))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn boot_time() -> Option<Duration> {
     let mut value = libc::timespec {
         tv_sec: 0,
@@ -13,6 +24,7 @@ pub(crate) fn boot_time() -> Option<Duration> {
     duration(value)
 }
 
+#[cfg(target_os = "linux")]
 fn duration(value: libc::timespec) -> Option<Duration> {
     if value.tv_sec < 0 || !(0..1_000_000_000).contains(&value.tv_nsec) {
         return None;
@@ -20,7 +32,19 @@ fn duration(value: libc::timespec) -> Option<Duration> {
     Some(Duration::new(value.tv_sec as u64, value.tv_nsec as u32))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn the_interrupt_clock_is_monotonic() {
+        let first = boot_time().expect("QueryInterruptTime always succeeds");
+        assert!(first > Duration::ZERO);
+        assert!(boot_time().unwrap() >= first);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

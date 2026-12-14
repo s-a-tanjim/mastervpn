@@ -2,9 +2,9 @@
 //!
 //! Same envelope as the Linux socket: one request per connection, a four-byte
 //! big-endian length, then UTF-8 JSON ([`mastervpn_ipc::frame`]). Limits match
-//! the Linux read-only `serve`: 16 KiB requests (raised to the 2 MiB network
-//! limit once Connect is wired), at most 16 requests in flight and a five
-//! second deadline per connection.
+//! the Linux controller: requests are limited by what the controller accepts
+//! (16 KiB for Status-only, 2 MiB with networking), at most 16 requests in
+//! flight and a five second deadline per connection.
 //!
 //! Pipe security:
 //!
@@ -36,6 +36,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions},
     sync::{Semaphore, watch},
+    task::JoinSet,
 };
 use windows_sys::Win32::{
     Foundation::LocalFree,
@@ -67,7 +68,11 @@ pub fn authorize(_peer: Peer) -> Pin<Box<dyn Future<Output = bool> + Send>> {
 pub struct Descriptor(PSECURITY_DESCRIPTOR);
 
 impl Descriptor {
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
+    pub(super) fn raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+
+    pub(super) fn from_sddl(sddl: &str) -> io::Result<Self> {
         let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated; the OS allocates `descriptor`.
@@ -126,19 +131,28 @@ pub fn bind() -> io::Result<(NamedPipeServer, Descriptor)> {
     Ok((server, descriptor))
 }
 
+/// Serves until `shutdown`, then ends every in-flight request and drops the
+/// controller, so the executor behind it can finish and reconcile.
 pub async fn serve(
     controller: Arc<Controller>,
     (mut server, descriptor): (NamedPipeServer, Descriptor),
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let active = Arc::new(Semaphore::new(MAX_ACTIVE));
-    loop {
+    let mut tasks = JoinSet::new();
+    let result = loop {
+        // Reap finished requests so the set stays small.
+        while tasks.try_join_next().is_some() {}
         let connected = tokio::select! {
             connected = server.connect() => connected,
-            _ = shutdown.changed() => return Ok(()),
+            _ = shutdown.changed() => break Ok(()),
         };
         // Replace the listening instance before serving the connected one.
-        let client = std::mem::replace(&mut server, create(&descriptor, false)?);
+        let next = match create(&descriptor, false) {
+            Ok(next) => next,
+            Err(error) => break Err(error),
+        };
+        let client = std::mem::replace(&mut server, next);
         if connected.is_err() {
             // A client that vanished between connect and accept (for example
             // ERROR_NO_DATA) must not stop the server; drop that instance.
@@ -151,11 +165,14 @@ pub async fn serve(
             continue;
         };
         let controller = controller.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
             let _ = tokio::time::timeout(DEADLINE, handle(&controller, client)).await;
         });
-    }
+    };
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    result
 }
 
 async fn handle(
@@ -169,7 +186,7 @@ async fn handle(
     // is dropped, like a Linux peer without credentials.
     let caller = identity::identify(&pipe)?;
     let decision = authorization::decide(&caller.facts, identity::console().as_ref());
-    if length > frame::MAX_STATUS_BYTES {
+    if length > controller.request_limit() {
         return Err(frame::FrameError::TooLarge);
     }
     let mut body = zeroize::Zeroizing::new(vec![0; length]);

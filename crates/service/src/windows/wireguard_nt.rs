@@ -25,8 +25,10 @@
 //! audit or keep in step with the driver. The crate remains a reasonable
 //! alternative if its maintenance and API fit after review.
 //!
-//! The struct layouts below transcribe `wireguard.h` (all `ALIGNED(8)`); they
-//! must be checked against the pinned driver release before use.
+//! The struct layouts below transcribe `wireguard.h` (all `ALIGNED(8)`). They
+//! were compared field by field with the header shipped in wireguard-nt 1.1
+//! (the pinned release) on 2026-12-14; the compile-time assertions below keep
+//! the Rust layout equal to that transcription.
 
 use ipnet::IpNet;
 use std::{
@@ -106,6 +108,8 @@ struct WgAllowedIp {
     address: WgAddress,
     family: u16,
     cidr: u8,
+    /// WIREGUARD_ALLOWED_IP_FLAG; zero (none defined in the pinned release).
+    flags: u32,
 }
 
 // Sizes and offsets transcribed by hand from wireguard.h (ALIGNED(8) structs
@@ -127,6 +131,7 @@ const _: () = {
     assert!(mem::size_of::<WgAllowedIp>() == 24);
     assert!(mem::offset_of!(WgAllowedIp, family) == 16);
     assert!(mem::offset_of!(WgAllowedIp, cidr) == 18);
+    assert!(mem::offset_of!(WgAllowedIp, flags) == 20);
 };
 
 type CreateAdapter = unsafe extern "system" fn(PCWSTR, PCWSTR, *const GUID) -> AdapterHandle;
@@ -146,6 +151,7 @@ pub struct Library {
     set_state: SetAdapterState,
     set_configuration: SetConfiguration,
     get_configuration: GetConfiguration,
+    #[allow(dead_code)]
     driver_version: GetRunningDriverVersion,
 }
 
@@ -213,6 +219,7 @@ impl Library {
     }
 
     /// Zero when the driver is not loaded.
+    #[allow(dead_code)] // Reserved for diagnostics.
     pub fn driver_version(&self) -> u32 {
         // SAFETY: no arguments.
         unsafe { (self.driver_version)() }
@@ -443,6 +450,7 @@ fn encode(interface: &Interface) -> io::Result<Zeroizing<Vec<u64>>> {
                     address,
                     family,
                     cidr: network.prefix_len(),
+                    flags: 0,
                 });
                 offset += mem::size_of::<WgAllowedIp>();
             }

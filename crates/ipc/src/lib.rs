@@ -9,6 +9,9 @@ use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u16 = 21;
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
+/// The Windows controller's pipe and service name (`crates/service/src/windows`).
+pub const PIPE_NAME: &str = r"\\.\pipe\mastervpn-control";
+pub const SERVICE_NAME: &str = "MasterVPN";
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -9,14 +9,20 @@
 //! `FILE_FLAG_FIRST_PIPE_INSTANCE`) **before** the service reports Running, so
 //! a squatted pipe name becomes a start failure visible to the installer.
 //!
-//! Stop and pre-shutdown only stop accepting requests. They do not release
-//! traffic protection: on Linux an explicit Disconnect or "Restore
-//! networking" releases it, never a service stop. Once the tunnel adapter is
-//! wired (see `tunnel.rs`) a stop must also cancel the executor and wait for
-//! it, as the Linux controller does on SIGTERM.
+//! Stop and pre-shutdown stop accepting requests, end in-flight ones, and let
+//! the executor cancel and reconcile its work. They do not release traffic
+//! protection: as on Linux, only an explicit Disconnect or "Restore
+//! networking" does. The retained filters then keep the machine blocked until
+//! the restarted service (or the installer's restore step) releases them.
 
-use super::{SERVICE_NAME, pipe};
-use crate::Controller;
+use super::{
+    SERVICE_NAME, pipe,
+    store::{self, Journal, Record, Startup},
+    tunnel::WindowsTunnel,
+    wfp,
+};
+use crate::{Controller, SHARED_OWNER, executor::Executor};
+use mastervpn_core::connection::ConnectionManager;
 use std::{error::Error, ffi::OsString, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use windows_service::{
@@ -38,9 +44,38 @@ pub fn run_dispatcher() -> windows_service::Result<()> {
 }
 
 fn service_main(_arguments: Vec<OsString>) {
-    // A service has no console; stderr is discarded. Event Log reporting is
-    // future work (docs/windows.md), so failures surface only as the exit code.
-    let _ = run_service();
+    // A service has no console, so records go to `service.log` once the data
+    // directory is ready (see `run_service`) and to the log buffer always.
+    if let Err(error) = run_service() {
+        crate::log_error!("service", "The service stopped with an error: {error}");
+    }
+}
+
+/// Applies the retained-filter policy at start. Returns the manager the
+/// executor starts from.
+fn recover(journal: &Journal) -> Result<ConnectionManager, Box<dyn Error>> {
+    let retained = wfp::retained()?;
+    let startup = Startup::decide(retained, journal.read());
+    let record = match startup {
+        Startup::Idle => {
+            journal.clear()?;
+            store::set_session_flag(false)?;
+            return Ok(ConnectionManager::default());
+        }
+        Startup::Recover(record) => record,
+        Startup::Orphan => {
+            let record = Record::orphan()?;
+            journal.write(&record)?;
+            record
+        }
+    };
+    crate::log_warn!(
+        "service",
+        "MasterVPN traffic protection from an earlier run is still active (session {}). Disconnect to release it.",
+        record.session_id()
+    );
+    store::set_session_flag(true)?;
+    Ok(record.manager(SHARED_OWNER)?)
 }
 
 fn report(
@@ -79,12 +114,31 @@ fn run_service() -> Result<(), Box<dyn Error>> {
     )?;
 
     let result = (|| -> Result<(), Box<dyn Error>> {
+        let directory = store::ensure_directory()?;
+        if let Err(error) = crate::logging::log_to_file(&directory.join("service.log")) {
+            crate::log_warn!("service", "The log file is unavailable: {error}");
+        }
+        crate::log_info!(
+            "service",
+            "Starting version {}, IPC protocol {}.",
+            env!("CARGO_PKG_VERSION"),
+            mastervpn_ipc::PROTOCOL_VERSION
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        // Shared access, like the packaged Linux `serve-network`.
-        let controller = Arc::new(Controller::shared(pipe::authorize));
         runtime.block_on(async {
+            let journal = Journal::in_directory(&directory);
+            let manager = recover(&journal)?;
+            let (handle, executor) = Executor::with_manager(
+                SHARED_OWNER,
+                WindowsTunnel::new(Some(journal)),
+                manager,
+            )
+            .map_err(|_| "The connection executor could not start.")?;
+            // Shared access, like the packaged Linux `serve-network`.
+            let mut controller = Controller::shared(pipe::authorize);
+            controller.networks.wireguard = Some(handle);
             let listener = pipe::bind()?;
             report(
                 &status,
@@ -92,10 +146,26 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
                 0,
             )?;
-            pipe::serve(controller, listener, stopped).await?;
+            // The tunnel's native handles are not Send, so both run on this
+            // task. Serving ends the controller (its last handle to the
+            // executor), which then cancels and reconciles before returning.
+            let (served, stopped_with) = tokio::join!(
+                pipe::serve(Arc::new(controller), listener, stopped),
+                executor.run_with_network_changes()
+            );
+            if stopped_with.cleanup_required {
+                crate::log_warn!(
+                    "service",
+                    "Stopping with traffic protection retained; Disconnect after the service starts again."
+                );
+            }
+            served?;
             Ok::<_, Box<dyn Error>>(())
         })
     })();
+    if let Err(error) = &result {
+        crate::log_error!("service", "Startup or serving failed: {error}");
+    }
 
     // ERROR_SERVICE_SPECIFIC_ERROR would need a ServiceSpecific code; a plain
     // generic failure (ERROR_GEN_FAILURE, 31) is enough for the SCM's
