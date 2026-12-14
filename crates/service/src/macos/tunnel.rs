@@ -208,15 +208,13 @@ impl MacTunnel {
         // The endpoints must keep using the physical route once ours exist.
         for endpoint in config.endpoints()? {
             let ip = endpoint.ip();
-            if self.endpoint_routes.contains(&ip) {
+            if !net::needs_endpoint_route(ip) || self.endpoint_routes.contains(&ip) {
                 continue;
             }
             let via = net::default_route(ip.is_ipv6())
                 .await
                 .map_err(|_| FailureCode::PeerUnreachable)?
                 .ok_or(FailureCode::PeerUnreachable)?;
-            // A leftover from a crashed run would make the add fail.
-            let _ = net::delete_endpoint_route(ip).await;
             net::add_endpoint_route(ip, &via).await.map_err(failed)?;
             self.endpoint_routes.push(ip);
         }

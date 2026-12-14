@@ -92,8 +92,15 @@ pub(super) async fn add_route(interface: &str, destination: IpNet) -> io::Result
     Ok(())
 }
 
+/// Whether the endpoint needs a route around the tunnel. Loopback never uses
+/// the default route, and its own host route must not be touched.
+pub(super) fn needs_endpoint_route(endpoint: IpAddr) -> bool {
+    !endpoint.is_loopback()
+}
+
 /// Keeps the tunnel's own packets off the tunnel: the endpoint is reached
-/// through whatever carried the default route before we added ours.
+/// through whatever carried the default route before we added ours. A route
+/// that already exists (left by a crashed run) is changed, not deleted.
 pub(super) async fn add_endpoint_route(endpoint: IpAddr, via: &DefaultRoute) -> io::Result<()> {
     let flag = if endpoint.is_ipv4() {
         "-inet"
@@ -101,34 +108,29 @@ pub(super) async fn add_endpoint_route(endpoint: IpAddr, via: &DefaultRoute) -> 
         "-inet6"
     };
     let host = endpoint.to_string();
-    match &via.gateway {
-        Some(gateway) => {
-            check(
-                ROUTE,
-                &["-n", "add", flag, "-host", &host, &gateway.to_string()],
-            )
-            .await
+    let gateway = via.gateway.map(|g| g.to_string());
+    let target: Vec<&str> = match &gateway {
+        Some(gateway) => vec![gateway],
+        None => vec!["-interface", &via.interface],
+    };
+    let mut failure = None;
+    for verb in ["add", "change"] {
+        let mut args = vec!["-n", verb, flag, "-host", &host];
+        args.extend(&target);
+        let output = run(ROUTE, &args).await?;
+        if output.success {
+            return Ok(());
         }
-        None => {
-            check(
-                ROUTE,
-                &[
-                    "-n",
-                    "add",
-                    flag,
-                    "-host",
-                    &host,
-                    "-interface",
-                    &via.interface,
-                ],
-            )
-            .await
-        }
+        failure = Some(commands::failed(ROUTE, &output));
     }
+    Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
 }
 
 /// Removing what is already gone is success.
 pub(super) async fn delete_endpoint_route(endpoint: IpAddr) -> io::Result<()> {
+    if !needs_endpoint_route(endpoint) {
+        return Ok(());
+    }
     let flag = if endpoint.is_ipv4() {
         "-inet"
     } else {
@@ -335,6 +337,13 @@ pub(super) fn parse_servers(text: &str) -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_endpoints_never_get_a_route() {
+        assert!(!needs_endpoint_route("127.0.0.1".parse().unwrap()));
+        assert!(!needs_endpoint_route("::1".parse().unwrap()));
+        assert!(needs_endpoint_route("192.0.2.2".parse().unwrap()));
+    }
 
     #[test]
     fn a_default_route_becomes_two_halves_and_others_stay_whole() {

@@ -133,6 +133,10 @@ pub(super) struct Guard {
     directory: PathBuf,
     policy: Policy,
     tunnel: Option<String>,
+    /// What pf reported for the anchor right after we loaded it. pf expands
+    /// and normalises rules, so the listing is compared with itself, never with
+    /// the text we wrote.
+    loaded: String,
 }
 
 impl Guard {
@@ -140,10 +144,11 @@ impl Guard {
         if retained().await? {
             return Err(GuardError::Retained);
         }
-        let guard = Self {
+        let mut guard = Self {
             directory: directory.to_path_buf(),
             policy: policy.clone(),
             tunnel: None,
+            loaded: String::new(),
         };
         guard.enable().await?;
         if let Err(error) = guard.load().await {
@@ -171,16 +176,20 @@ impl Guard {
         }
     }
 
-    async fn load(&self) -> io::Result<()> {
+    async fn load(&mut self) -> io::Result<()> {
         let path = self.directory.join(RULES_FILE);
         write_private(&path, &render(&self.policy, self.tunnel.as_deref()))?;
         let path = path.to_string_lossy().into_owned();
         let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path]).await?;
-        if loaded.success {
-            Ok(())
-        } else {
-            Err(commands::failed("pfctl -f", &loaded))
+        if !loaded.success {
+            return Err(commands::failed("pfctl -f", &loaded));
         }
+        let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
+        if !shown.success || shown.stdout.trim().is_empty() {
+            return Err(io::Error::other("pf did not report the rules it loaded"));
+        }
+        self.loaded = normalise(&shown.stdout);
+        Ok(())
     }
 
     pub(super) async fn permit_tunnel(&mut self, interface: &str) -> io::Result<()> {
@@ -198,13 +207,16 @@ impl Guard {
         Ok(())
     }
 
-    /// The anchor still holds exactly what we loaded and pf is enforcing it.
+    /// The anchor still lists exactly what pf reported when we loaded it, and
+    /// pf is enforcing it.
     pub(super) async fn verify(&self) -> bool {
-        let expected = render(&self.policy, self.tunnel.as_deref());
         let Ok(shown) = run(PFCTL, &["-a", ANCHOR, "-sr"]).await else {
             return false;
         };
-        shown.success && same_rules(&expected, &shown.stdout) && pf_enabled().await.unwrap_or(false)
+        shown.success
+            && !self.loaded.is_empty()
+            && normalise(&shown.stdout) == self.loaded
+            && pf_enabled().await.unwrap_or(false)
     }
 
     pub(super) async fn release(self) -> io::Result<()> {
@@ -212,11 +224,14 @@ impl Guard {
     }
 }
 
-/// Rule listings are normalised by pf, so compare the rules' count and the
-/// addresses and ports they name rather than the exact text.
-fn same_rules(expected: &str, shown: &str) -> bool {
-    let rules = |text: &str| text.lines().filter(|l| !l.trim().is_empty()).count();
-    rules(expected) == rules(shown)
+/// A listing without blank lines or trailing space.
+fn normalise(listing: &str) -> String {
+    listing
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Flush our anchor and return our pf reference. Touches nothing else.
