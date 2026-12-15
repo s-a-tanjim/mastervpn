@@ -44,6 +44,16 @@ function Sign-File([string] $path) {
     if ($LASTEXITCODE -ne 0) { throw "signtool failed for $path" }
 }
 
+# A clean Windows has no Visual C++ Redistributable, so our binaries must link
+# the C runtime statically (.cargo/config.toml). An import of these DLLs means
+# the exe cannot start there.
+function Assert-StaticCrt([string] $path) {
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+    if ($text -match '(?i)(vcruntime140(_1)?|msvcp140)\.dll') {
+        throw "$path imports $($Matches[0]); it would not start without the Visual C++ Redistributable."
+    }
+}
+
 # 1. WireGuardNT: verify the pinned archive, then the upstream signature.
 $zip = $env:MASTERVPN_WIREGUARD_NT_ZIP
 if (-not $zip) {
@@ -69,6 +79,7 @@ try {
     cargo build --release --locked -p mastervpn-service
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed for mastervpn-service.' }
 } finally { Pop-Location }
+Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-service.exe')
 Copy-Item (Join-Path $root 'target\release\mastervpn-service.exe') $stage
 Sign-File (Join-Path $stage 'mastervpn-service.exe')
 
@@ -82,6 +93,7 @@ try {
     npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 } finally { Pop-Location }
+Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-desktop.exe')
 
 # 4. Name, sign and record the MSI.
 $version = (Get-Content (Join-Path $root 'apps\desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
