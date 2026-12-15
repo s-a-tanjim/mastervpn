@@ -2,7 +2,7 @@
 
 ## Status
 
-A root LaunchDaemon carries WireGuard on macOS. CI on `macos-latest` compiles it, runs its unit tests and runs [`scripts/macos/smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1`. The smoke test is the qualification gate; it has not passed yet. A loopback peer never needs an endpoint host route, so that path does not run in CI.
+A root LaunchDaemon carries WireGuard on macOS. CI on `macos-latest` compiles it, runs its unit tests and runs [`scripts/macos/smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1`. The smoke test is the qualification gate. It first passed on 2026-12-14: connect, routes, the guard, a blocked off-tunnel connection, SIGKILL recovery, disconnect cleanup and reconnect. It also records that DNS lookups did not send packets into the tunnel; DNS through the tunnel is unproven. A loopback peer never needs an endpoint host route, so that path does not run in CI.
 
 It has never run on a real Mac. Unqualified: sleep and wake, Wi-Fi and network switching, the endpoint route repair, the console-session and code-signature checks for ordinary users, Gatekeeper and notarization, upgrades and reboot.
 
