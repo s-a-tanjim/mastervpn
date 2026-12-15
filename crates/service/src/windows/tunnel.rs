@@ -34,21 +34,12 @@ use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
 };
-use base64::Engine as _;
-use ipnet::IpNet;
-use mastervpn_core::{
-    config::parse_profile,
-    connection::{
-        Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
-        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
-    },
-    policy::{RoutePlan, RouteSelection},
-    wireguard::WireGuardConfig,
+use mastervpn_core::connection::{
+    Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
+    model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
 };
 use std::{
-    error::Error,
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -56,86 +47,15 @@ use windows_sys::{
     Win32::Networking::WinSock::{AF_INET, AF_INET6},
     core::GUID,
 };
-use zeroize::Zeroizing;
 
 /// Fixed adapter identity so a guarded retry reuses the same interface GUID.
 pub(super) const ADAPTER_GUID: GUID = GUID::from_u128(0x07a7f650_7053_4106_a947_f39c4b1c94f2);
 const ADAPTER_NAME: &str = "MasterVPN";
 
-/// Validated, pinned input for one session. Secret-bearing; no Debug.
-pub struct Configuration {
-    wireguard: WireGuardConfig,
-    routes: RoutePlan,
-    dns: Vec<IpAddr>,
-    /// Numeric endpoints. Set at parse time, or by the approved lookup in
-    /// `Prepare`; never replaced afterwards.
-    endpoints: OnceLock<Vec<SocketAddr>>,
-    local: Vec<IpNet>,
-}
+/// The session input shared with the macOS controller.
+pub type Configuration = crate::session_config::Session;
 
 impl Configuration {
-    /// Same validation as the Linux `Configuration::parse_excluding`, minus the
-    /// features this controller does not build.
-    pub fn parse_excluding(
-        source: Zeroizing<String>,
-        allow_bootstrap_dns: bool,
-        destinations: Option<Vec<String>>,
-        local: &[IpNet],
-        domains: Option<mastervpn_ipc::DomainSelection>,
-        dns: Option<mastervpn_core::model::DnsChoice>,
-    ) -> Result<Self, Box<dyn Error>> {
-        if domains
-            .as_ref()
-            .is_some_and(|names| !names.tunnel.is_empty() || !names.direct.is_empty())
-        {
-            return Err("Name rules are not supported by the Windows controller yet.".into());
-        }
-        if dns.as_ref().is_some_and(|choice| {
-            choice.split || choice.block_app_dns || !choice.servers.is_empty()
-        }) {
-            return Err("Split DNS and replacement DNS servers are not supported by the Windows controller yet.".into());
-        }
-        let profile = parse_profile(source)?;
-        let selection = RouteSelection::from_request(destinations.as_deref(), false)?;
-        let (routes, resolvers) = RoutePlan::compile(&profile.wireguard, selection)?
-            .excluding(local)?
-            .with_profile_resolvers(&profile.wireguard)?;
-        let dns = resolvers.servers().to_vec();
-        let numeric = profile
-            .wireguard
-            .peers()
-            .iter()
-            .map(|peer| peer.endpoint().socket_addr())
-            .collect::<Option<Vec<_>>>();
-        let endpoints = OnceLock::new();
-        match numeric {
-            Some(numeric) => {
-                let _ = endpoints.set(numeric);
-            }
-            None if !allow_bootstrap_dns => {
-                return Err(
-                    "The profile names its server by hostname, and looking it up was not approved."
-                        .into(),
-                );
-            }
-            None => {}
-        }
-        Ok(Self {
-            wireguard: profile.wireguard,
-            routes,
-            dns,
-            endpoints,
-            local: local.to_vec(),
-        })
-    }
-
-    fn endpoints(&self) -> Result<&[SocketAddr], FailureCode> {
-        self.endpoints
-            .get()
-            .map(Vec::as_slice)
-            .ok_or(FailureCode::EndpointResolutionFailed)
-    }
-
     fn policy(&self) -> Policy {
         Policy {
             scope: if self.routes.is_full_tunnel() {
@@ -155,37 +75,19 @@ impl Configuration {
         }
     }
 
-    /// WireGuardNT wants raw keys. Core exposes the secret only through the
-    /// upstream device format, so decode that rather than widening core.
+    /// WireGuardNT wants raw keys.
     fn interface(&self) -> Result<wireguard_nt::Interface, FailureCode> {
         let endpoints = self.endpoints()?;
-        let text = self
-            .wireguard
-            .device_config(endpoints, None)
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
-        let mut private_key = None;
-        let mut preshared = Vec::new();
-        for line in text.lines() {
-            match line.split_once(" = ") {
-                Some(("PrivateKey", value)) => private_key = Some(key(value)?),
-                Some(("PublicKey", _)) => preshared.push(None),
-                Some(("PresharedKey", value)) => {
-                    *preshared
-                        .last_mut()
-                        .ok_or(FailureCode::UnsupportedConfiguration)? = Some(key(value)?)
-                }
-                _ => {}
-            }
-        }
+        let keys = self.keys()?;
         let peers = self
             .wireguard
             .peers()
             .iter()
             .zip(endpoints)
-            .zip(preshared)
+            .zip(keys.preshared)
             .map(|((peer, endpoint), preshared_key)| {
                 Ok(wireguard_nt::Peer {
-                    public_key: *key(peer.public_key())?,
+                    public_key: *crate::session_config::key(peer.public_key())?,
                     preshared_key,
                     endpoint: *endpoint,
                     persistent_keepalive: peer.persistent_keepalive(),
@@ -194,25 +96,11 @@ impl Configuration {
             })
             .collect::<Result<Vec<_>, FailureCode>>()?;
         Ok(wireguard_nt::Interface {
-            private_key: private_key.ok_or(FailureCode::UnsupportedConfiguration)?,
+            private_key: keys.private,
             listen_port: self.wireguard.listen_port(),
             peers,
         })
     }
-}
-
-fn key(text: &str) -> Result<Zeroizing<[u8; 32]>, FailureCode> {
-    let decoded = Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
-            .decode(text.trim())
-            .map_err(|_| FailureCode::UnsupportedConfiguration)?,
-    );
-    let mut key = Zeroizing::new([0u8; 32]);
-    if decoded.len() != 32 {
-        return Err(FailureCode::UnsupportedConfiguration);
-    }
-    key.copy_from_slice(&decoded);
-    Ok(key)
 }
 
 pub struct WindowsTunnel {
@@ -282,7 +170,7 @@ impl WindowsTunnel {
             // Never resolve through, or weaken, a retained policy.
             return Err(FailureCode::CleanupIncomplete);
         }
-        let resolved = super::bootstrap::resolve(&config.wireguard, cancel).await?;
+        let resolved = crate::bootstrap::resolve(&config.wireguard, cancel).await?;
         config
             .endpoints
             .set(resolved)
@@ -572,88 +460,12 @@ impl crate::executor::Platform for WindowsTunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroizing;
 
     fn source(endpoint: &str) -> Zeroizing<String> {
         include_str!("../../../../tests/fixtures/wireguard-test.conf")
             .replace("vpn.example.com", endpoint)
             .into()
-    }
-
-    #[test]
-    fn numeric_endpoints_are_pinned_and_hostnames_need_approval() {
-        let numeric =
-            Configuration::parse_excluding(source("192.0.2.2"), false, None, &[], None, None)
-                .unwrap();
-        assert_eq!(numeric.endpoints().unwrap().len(), 1);
-        assert!(
-            Configuration::parse_excluding(source("vpn.example.com"), false, None, &[], None, None)
-                .is_err()
-        );
-        let named =
-            Configuration::parse_excluding(source("vpn.example.com"), true, None, &[], None, None)
-                .unwrap();
-        assert_eq!(
-            named.endpoints(),
-            Err(FailureCode::EndpointResolutionFailed)
-        );
-        assert_eq!(named.policy().endpoints, Vec::<SocketAddr>::new());
-    }
-
-    #[test]
-    fn requests_that_need_unbuilt_features_are_refused() {
-        let names = mastervpn_ipc::DomainSelection {
-            tunnel: vec!["example.com".into()],
-            ..Default::default()
-        };
-        assert!(
-            Configuration::parse_excluding(
-                source("192.0.2.2"),
-                false,
-                Some(vec!["10.8.0.0/24".into()]),
-                &[],
-                Some(names),
-                None
-            )
-            .is_err()
-        );
-        for choice in [
-            mastervpn_core::model::DnsChoice {
-                split: true,
-                ..Default::default()
-            },
-            mastervpn_core::model::DnsChoice {
-                block_app_dns: true,
-                ..Default::default()
-            },
-            mastervpn_core::model::DnsChoice {
-                servers: vec!["192.0.2.53".into()],
-                ..Default::default()
-            },
-        ] {
-            assert!(
-                Configuration::parse_excluding(
-                    source("192.0.2.2"),
-                    false,
-                    None,
-                    &[],
-                    None,
-                    Some(choice)
-                )
-                .is_err()
-            );
-        }
-        // Empty rule lists and a neutral DNS choice are what the desktop sends by default.
-        assert!(
-            Configuration::parse_excluding(
-                source("192.0.2.2"),
-                false,
-                None,
-                &[],
-                Some(Default::default()),
-                Some(Default::default())
-            )
-            .is_ok()
-        );
     }
 
     #[test]

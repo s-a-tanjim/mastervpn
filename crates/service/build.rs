@@ -10,7 +10,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(networked)");
     if matches!(
         env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("linux" | "windows")
+        Ok("linux" | "windows" | "macos")
     ) {
         println!("cargo:rustc-cfg=networked");
     }

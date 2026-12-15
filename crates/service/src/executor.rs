@@ -423,6 +423,17 @@ impl<P: Platform> Executor<P> {
         self.run().await
     }
 
+    /// Route-socket and wake-up hints request an immediate full check; the
+    /// heartbeat covers everything else (including edits to the guard).
+    #[cfg(target_os = "macos")]
+    pub async fn run_with_network_changes(mut self) -> ConnectionSnapshot {
+        let monitor = crate::macos::changes::Monitor::start().ok();
+        self.changes = monitor
+            .as_ref()
+            .map(crate::macos::changes::Monitor::changes);
+        self.run().await
+    }
+
     /// Dropping all handles stops old work and reconciles without releasing protection.
     /// The caller must await this future; aborting it cannot undo OS mutations.
     pub async fn run(self) -> ConnectionSnapshot {

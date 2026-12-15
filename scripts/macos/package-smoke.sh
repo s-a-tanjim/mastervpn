@@ -1,0 +1,39 @@
+#!/bin/sh
+# Installs the built package on a disposable Mac, checks that launchd runs the
+# controller and it answers over its socket, then uninstalls and checks that
+# nothing is left. Run with passwordless sudo after packaging/macos/build-pkg.sh.
+set -eu
+
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+pkg="$(ls "$root"/target/release-artifacts/mastervpn-*-macos-*.pkg | head -n 1)"
+bin=/Library/PrivilegedHelperTools/mastervpn-service
+label=com.mastervpn.controller
+fail() { echo "[FAILED] $*" >&2; sudo -n tail -n 40 /Library/Logs/MasterVPN/service.log 2>/dev/null || true; exit 1; }
+
+echo "Installing $pkg"
+sudo -n installer -pkg "$pkg" -target / >/dev/null || fail "installer failed"
+[ -x "$bin" ] || fail "the controller binary is missing"
+[ -d /Applications/MasterVPN.app ] || fail "the app is missing"
+sudo -n launchctl print "system/$label" >/dev/null || fail "launchd did not load $label"
+i=0
+until [ -S /var/run/mastervpn/control.sock ]; do
+  i=$((i + 1)); [ "$i" -le 30 ] || fail "the controller socket never appeared"; sleep 1
+done
+status="$(sudo -n "$bin" status)" || fail "status failed"
+echo "$status" | grep -q '"phase": "disconnected"' || fail "unexpected status: $status"
+sudo -n "$bin" macos-session-active || fail "the installer check reports a session while idle"
+echo "[ok] installed; launchd runs the controller and it answers"
+
+echo "Reinstalling over the running controller"
+sudo -n installer -pkg "$pkg" -target / >/dev/null || fail "update failed"
+sudo -n "$bin" status >/dev/null || fail "the updated controller does not answer"
+echo "[ok] update"
+
+sudo -n /Library/PrivilegedHelperTools/mastervpn-uninstall.sh
+[ ! -e "$bin" ] || fail "the controller binary remains"
+[ ! -e /Applications/MasterVPN.app ] || fail "the app remains"
+[ ! -e /Library/LaunchDaemons/$label.plist ] || fail "the launch daemon plist remains"
+[ ! -S /var/run/mastervpn/control.sock ] || fail "the socket remains"
+[ ! -e /Library/Logs/MasterVPN ] || fail "the log directory remains"
+if sudo -n launchctl print "system/$label" >/dev/null 2>&1; then fail "launchd still has $label"; fi
+echo "[ok] uninstall left nothing behind"

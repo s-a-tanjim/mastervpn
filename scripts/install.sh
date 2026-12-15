@@ -3,7 +3,7 @@
 #
 # Release assets this script expects, each listed in SHA256SUMS:
 #   mastervpn-<codename>-<arch>.deb        Linux (apt): ubuntu noble/resolute, debian trixie
-#   mastervpn-<version>-macos-<arch>.dmg   macOS, arch is arm64 or x86_64
+#   mastervpn-<version>-macos-<arch>.pkg   macOS, arch is arm64 or x86_64
 set -eu
 
 downloads=${MASTERVPN_DOWNLOADS:-https://github.com/s-a-tanjim/mastervpn/releases/latest/download}
@@ -11,7 +11,7 @@ os="$(uname -s)"
 arch="$(uname -m)"
 
 work="$(mktemp -d)"
-trap 'if [ -n "${mount:-}" ]; then hdiutil detach -quiet "$mount" || true; fi; rm -rf -- "$work"' EXIT
+trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 
 fetch() { curl -fsSL "$downloads/$1" -o "$1"; }
@@ -60,13 +60,13 @@ Darwin)
   if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then arch=arm64; fi
   case "$arch" in arm64 | x86_64) ;; *) echo "No MasterVPN build for $arch." >&2; exit 1 ;; esac
   fetch SHA256SUMS
-  file="$(awk -v suffix="-macos-$arch.dmg" '
+  file="$(awk -v suffix="-macos-$arch.pkg" '
     NF == 2 && $2 ~ /^mastervpn-[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z._+-]*-macos-/ &&
       substr($2, length($2) - length(suffix) + 1) == suffix { print $2; n++ }
     END { if (n != 1) exit 1 }' SHA256SUMS)" ||
     { echo "The latest MasterVPN release has no macOS $arch installer yet." >&2; exit 1; }
   version=${file#mastervpn-}
-  version=${version%"-macos-$arch.dmg"}
+  version=${version%"-macos-$arch.pkg"}
   app=/Applications/MasterVPN.app
   installed="$(defaults read "$app/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
   if [ "$installed" = "$version" ]; then
@@ -82,15 +82,9 @@ Darwin)
   fi
   fetch "$file"
   verify "$file"
-  mount="$work/mount"
-  mkdir "$mount"
-  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "$file"
-  [ -d "$mount/MasterVPN.app" ] || { echo "$file does not contain MasterVPN.app." >&2; exit 1; }
-  # Copy beside the old app first so an interrupted update leaves it in place.
-  sudo rm -rf "$app.new"
-  sudo ditto "$mount/MasterVPN.app" "$app.new"
-  sudo rm -rf "$app"
-  sudo mv "$app.new" "$app"
+  # The package installs the app and the controller (a LaunchDaemon), and refuses
+  # to replace the controller while a connection is active: disconnect and rerun.
+  sudo installer -pkg "$file" -target /
   echo "Installed MasterVPN $version. Open it from Applications."
   ;;
 *)

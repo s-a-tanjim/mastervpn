@@ -1,6 +1,7 @@
-//! The controller's log. Every record goes to stderr, which systemd sends to
-//! the journal with the record's priority, and into a bounded buffer that
-//! authorized users read over IPC (`Command::Logs`).
+//! The controller's log. Every record goes into a bounded buffer that
+//! authorized users read over IPC (`Command::Logs`), and either to stderr,
+//! which systemd sends to the journal with the record's priority, or, once
+//! [`log_to_file`] has opened one, to a rotated log file instead.
 //!
 //! Never log secrets: keys, passwords, challenge responses, profile text or
 //! the OpenVPN engine's display text.
@@ -17,8 +18,8 @@ use std::{
 /// reaches this size, so two files hold at most about twice this much.
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 
-/// A plain append-only log file, for platforms whose service has no stderr
-/// (Windows). Created by [`log_to_file`].
+/// A plain append-only log file, for platforms whose service has no journal
+/// (Windows, macOS). Created by [`log_to_file`].
 struct FileSink {
     path: PathBuf,
     file: File,
@@ -69,8 +70,9 @@ fn file_sink() -> &'static Mutex<Option<FileSink>> {
     SINK.get_or_init(Default::default)
 }
 
-/// Also appends every record to `path`, one line each with a UTC timestamp.
-/// The caller owns the file's permissions (see `windows::store`).
+/// Appends every later record to `path`, one line each with a UTC timestamp,
+/// in place of stderr. The caller owns the file's permissions (see
+/// `windows::store` and `macos::store`).
 pub fn log_to_file(path: &Path) -> io::Result<()> {
     let sink = FileSink::open(path)?;
     if let Ok(mut slot) = file_sink().lock() {
@@ -129,11 +131,6 @@ pub fn record(level: LogLevel, source: &'static str, message: &str) {
             message,
         } = pushed
         {
-            if journal() {
-                eprintln!("<{}>{source}: {message}", level.syslog_priority());
-            } else {
-                eprintln!("{} {source}: {message}", level.label());
-            }
             if let Ok(mut slot) = file_sink().lock()
                 && let Some(sink) = slot.as_mut()
             {
@@ -142,6 +139,10 @@ pub fn record(level: LogLevel, source: &'static str, message: &str) {
                     utc_time(now.as_millis() as u64),
                     level.label()
                 ));
+            } else if journal() {
+                eprintln!("<{}>{source}: {message}", level.syslog_priority());
+            } else {
+                eprintln!("{} {source}: {message}", level.label());
             }
         }
     }

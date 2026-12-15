@@ -2,7 +2,7 @@
 
 A desktop VPN client for WireGuard and OpenVPN, with a routing map that decides which networks and sites use the tunnel.
 
-**Early development.** Linux works today. The Windows service can connect WireGuard in code, and CI builds its installer, but it has never been installed or run on Windows ([Windows](docs/windows.md)). macOS code has never been built or run ([macOS](docs/macos.md)). Live OpenVPN servers, MFA prompts and sleep/wake are not yet qualified.
+**Early development.** Linux works today. The Windows service can connect WireGuard in code, and CI builds its installer, but it has never been installed or run on Windows ([Windows](docs/windows.md)). The macOS controller is a LaunchDaemon that CI builds and smoke-tests on a hosted Mac; it has never run on a real Mac ([macOS](docs/macos.md)). Live OpenVPN servers, MFA prompts and sleep/wake are not yet qualified.
 
 ## Install or update
 

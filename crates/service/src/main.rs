@@ -199,6 +199,25 @@ fn run() -> Result<(), Box<dyn Error>> {
             mastervpn_service::windows::restore_networking()?;
             println!("MasterVPN traffic protection was released.");
         }
+        // UNVERIFIED macOS entry points; see docs/macos.md. The daemon is
+        // started by launchd; "restore" is for administrators and the uninstaller.
+        #[cfg(target_os = "macos")]
+        ["macos-service"] => mastervpn_service::macos::service::run()?,
+        #[cfg(target_os = "macos")]
+        ["macos-restore-networking"] => {
+            mastervpn_service::macos::service::restore_networking()?;
+            println!("MasterVPN traffic protection was released.");
+        }
+        // For the installer: 0 idle, 1 a session holds networking, 2 unknown.
+        #[cfg(target_os = "macos")]
+        ["macos-session-active"] => match mastervpn_service::macos::service::session_active() {
+            Ok(false) => {}
+            Ok(true) => std::process::exit(1),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        },
         ["--help"] | ["-h"] => println!(
             "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
         ),
@@ -250,7 +269,7 @@ fn network_protocols() -> Vec<&'static str> {
     if cfg!(target_os = "linux") {
         protocols.push("WireGuard");
     }
-    if cfg!(windows) {
+    if cfg!(any(windows, target_os = "macos")) {
         protocols.push("WireGuard");
     }
     if cfg!(all(target_os = "linux", feature = "openvpn-native")) {

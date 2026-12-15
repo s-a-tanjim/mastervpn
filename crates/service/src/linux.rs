@@ -1,67 +1,25 @@
 //! Authenticated Linux transport. Networking is restricted to the isolated lab.
 use crate::Controller;
-use mastervpn_ipc::{SOCKET_PATH, frame};
+use mastervpn_ipc::frame;
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::Path,
     sync::Arc,
     time::Duration,
 };
 use tokio::{
-    net::UnixListener,
     signal::unix::{SignalKind, signal},
     task::JoinSet,
 };
 
 const RUN_DIRECTORY: &str = "/run/mastervpn";
-const MAX_CLIENTS: usize = 16;
 pub mod polkit;
 mod startup;
 pub const MAINTENANCE_PROTOCOL: u32 = startup::MAINTENANCE_PROTOCOL;
 
-pub fn require_root() -> io::Result<()> {
-    // SAFETY: geteuid has no arguments or pointer access.
-    if unsafe { libc::geteuid() } != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Only an administrator can start the system controller. The desktop must run as an ordinary user.",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_directory(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_dir()
-        || metadata.uid() != 0
-        || metadata.mode() & 0o022 != 0
-        || metadata.mode() & 0o001 == 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "The controller runtime directory must be root-owned, searchable by desktop users, and have no group/other write access or symlink. Use mode 0755.",
-        ));
-    }
-    Ok(())
-}
-
-struct SocketFile {
-    device: u64,
-    inode: u64,
-}
-
-impl Drop for SocketFile {
-    fn drop(&mut self) {
-        if let Ok(metadata) = fs::symlink_metadata(SOCKET_PATH)
-            && metadata.file_type().is_socket()
-            && metadata.dev() == self.device
-            && metadata.ino() == self.inode
-        {
-            let _ = fs::remove_file(SOCKET_PATH);
-        }
-    }
-}
+pub use crate::unix_socket::require_root;
+use crate::unix_socket::{Slots, validate_directory};
 
 pub async fn serve(controller: Controller) -> io::Result<()> {
     Runtime::new()?.serve(controller).await
@@ -97,29 +55,10 @@ impl Runtime {
 }
 
 async fn serve_locked(controller: Controller) -> io::Result<()> {
-    // The listener lock proves no live controller owns an existing socket: one
-    // left by a crashed or killed controller is replaced, anything else refused.
-    match fs::symlink_metadata(SOCKET_PATH) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(SOCKET_PATH)?,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "The controller socket path is occupied by something other than a socket.",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let listener = UnixListener::bind(SOCKET_PATH)?;
-    let metadata = fs::symlink_metadata(SOCKET_PATH)?;
-    let _socket_file = SocketFile {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    };
-    // Traversal is public, authorization is by kernel peer UID before any reads.
-    // The root-owned parent prevents a desktop user replacing the listener.
-    fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o666))?;
+    // The listener lock is held: see `unix_socket::bind`.
+    let (listener, _socket_file) = crate::unix_socket::bind()?;
     let controller = Arc::new(controller);
+    let slots = Slots::default();
     let mut tasks = JoinSet::new();
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -136,9 +75,11 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                     uid: credentials.uid(),
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
-                if !controller.permits(peer.uid) || tasks.len() >= MAX_CLIENTS { continue; }
+                if !controller.permits(peer.uid) { continue; }
+                let Some(slot) = slots.take(peer.uid) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
+                    let _slot = slot;
                     // One bounded request per connection. No request bodies enter logs.
                     let outcome = tokio::time::timeout(Duration::from_secs(5), async {
                         let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;

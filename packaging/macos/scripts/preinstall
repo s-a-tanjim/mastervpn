@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs as root before the payload is copied. An update must not take the
+# controller down while a session holds the Mac's routes, DNS and firewall.
+# Fails closed: if the installed controller cannot say, the update stops.
+set -u
+BIN=/Library/PrivilegedHelperTools/mastervpn-service
+LABEL=com.mastervpn.controller
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+RESTORE="sudo $BIN macos-restore-networking"
+
+# 0 idle, 1 a session holds networking, anything else unknown.
+check() {
+  "$BIN" macos-session-active
+  case $? in
+    0) return 0 ;;
+    1) echo "MasterVPN is connected, or still holds traffic protection. Disconnect, then install again." >&2 ;;
+    *) echo "Could not tell whether MasterVPN holds this Mac's networking. To release it: $RESTORE" >&2 ;;
+  esac
+  return 1
+}
+
+# A first install has nothing to protect.
+[ -x "$BIN" ] || exit 0
+check || exit 1
+launchctl bootout "system/$LABEL" 2>/dev/null || true
+# A connection made between the check and the stop must not be cut off.
+if ! check; then
+  launchctl bootstrap system "$PLIST" 2>/dev/null || true
+  exit 1
+fi
+exit 0

@@ -6,6 +6,8 @@ use mastervpn_ipc::{
 
 pub mod logging;
 
+#[cfg(any(windows, target_os = "macos", test))]
+mod bootstrap;
 #[cfg(networked)]
 mod changes;
 #[cfg(networked)]
@@ -18,6 +20,12 @@ pub mod linux;
 mod liveness;
 #[cfg(target_os = "linux")]
 mod network_changes;
+#[cfg(any(windows, target_os = "macos", test))]
+mod session_config;
+#[cfg(any(windows, target_os = "macos", test))]
+mod session_journal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_socket;
 #[cfg(target_os = "linux")]
 pub mod wireguard;
 #[cfg(target_os = "linux")]
@@ -26,15 +34,21 @@ pub use wireguard::openvpn;
 #[cfg(windows)]
 pub mod windows;
 
+/// macOS LaunchDaemon. UNVERIFIED on a real Mac; see docs/macos.md.
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 /// What each platform's executor carries for a WireGuard connection.
 #[cfg(target_os = "linux")]
 type WireGuardConfiguration = wireguard::Configuration;
 #[cfg(windows)]
 type WireGuardConfiguration = windows::Configuration;
-/// OpenVPN is linked on Linux only; Windows has no such executor.
+#[cfg(target_os = "macos")]
+type WireGuardConfiguration = macos::Configuration;
+/// OpenVPN is linked on Linux only; Windows and macOS have no such executor.
 #[cfg(target_os = "linux")]
 type OpenVpnConfiguration = openvpn::Configuration;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 type OpenVpnConfiguration = std::convert::Infallible;
 
 /// Identity from the transport's peer credentials, never from a request field.
@@ -529,6 +543,11 @@ fn local_networks() -> Vec<ipnet::IpNet> {
     mastervpn_core::policy::local_networks(&windows::interface_addresses())
 }
 
+#[cfg(target_os = "macos")]
+fn local_networks() -> Vec<ipnet::IpNet> {
+    mastervpn_core::policy::local_networks(&macos::interface_addresses())
+}
+
 #[cfg(target_os = "linux")]
 fn parse_wireguard(
     source: zeroize::Zeroizing<String>,
@@ -548,7 +567,7 @@ fn parse_wireguard(
     .and_then(|config| config.with_dns_choice(dns))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn parse_wireguard(
     source: zeroize::Zeroizing<String>,
     allow_bootstrap_dns: bool,
@@ -557,7 +576,7 @@ fn parse_wireguard(
     domains: Option<mastervpn_ipc::DomainSelection>,
     dns: Option<mastervpn_core::model::DnsChoice>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
-    windows::Configuration::parse_excluding(
+    WireGuardConfiguration::parse_excluding(
         source,
         allow_bootstrap_dns,
         destinations,
