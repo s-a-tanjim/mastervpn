@@ -81,6 +81,12 @@ A session journal and the retained guard survive SIGKILL. After a restart the co
 
 CI job `package` installs the unsigned package with the system installer, checks that launchd runs the controller, updates over it and uninstalls ([`package-smoke.sh`](../scripts/macos/package-smoke.sh)).
 
+### Release
+
+`.github/workflows/release.yml` builds the package for Apple silicon on `macos-latest` and runs the same package smoke test. Job `install-macos` then assembles the release assets ([`assemble-assets.sh`](../scripts/release/assemble-assets.sh)) and runs [`install.sh`](../scripts/install.sh) against them through [`install-test.sh`](../scripts/release/install-test.sh). It installs, checks that the controller answers, runs again expecting "already up to date", and uninstalls. On a version tag the package is attached as `mastervpn-<version>-macos-arm64.pkg` only if that test passed. If the macOS jobs fail or GitHub has no macOS runner, the release goes out without it, and `install.sh` tells Mac users there is no installer.
+
+The released package is unsigned until a Developer ID Installer certificate is set up. `install.sh` downloads it with curl, which adds no quarantine flag, and installs it with `sudo installer`, which accepts unsigned packages. Gatekeeper blocks it when opened from the Finder. No Intel (x86_64) package is built. None of the CI tests launches the desktop app.
+
 Logs are in `/Library/Logs/MasterVPN` (root:admin, 0750). `service.log` rotates; launchd's `service.stderr.log` holds only what happens before it opens.
 
 ## Files

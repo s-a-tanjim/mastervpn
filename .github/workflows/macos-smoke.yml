@@ -1,5 +1,5 @@
 # Runs the macOS LaunchDaemon against a real macOS kernel on a hosted runner:
-# utun, routes, the pf guard, scutil DNS, SIGKILL recovery and cleanup. The
+# utun, routes, the pf guard, DNS, SIGKILL recovery and cleanup. The
 # runner is disposable; the script restores what it changes. It proves the
 # mechanisms, not behaviour on a user's Mac (sleep, Wi-Fi changes, upgrades).
 name: macOS smoke
@@ -14,7 +14,6 @@ on:
       - scripts/macos/smoke.py
       - packaging/macos/**
       - scripts/macos/package-smoke.sh
-      - scripts/install.sh
       - .github/workflows/macos-smoke.yml
 
 permissions:

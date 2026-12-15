@@ -46,8 +46,12 @@ merges them into `mastervpn_<version>_<arch>.deb`, and writes
 checked with `gpgv` before the build finishes), plus `SHA256SUMS` and
 `release.json`. Without a key, `--unsigned` builds an unsigned repository for
 local testing only. Nothing is uploaded. `.github/workflows/release.yml` runs the
-same build for all three distributions on version tags or on demand and uploads
-the results as workflow artifacts; set the repository secrets
+same build for all three distributions on version tags or on demand, uploads the
+results as workflow artifacts, and installs the Ubuntu 24.04 package with
+`scripts/install.sh` on a runner (`scripts/release/install-test.sh`). On a
+version tag it attaches each `.deb` to the GitHub release as
+`mastervpn-<codename>-<arch>.deb`, which `scripts/install.sh` downloads. Set the
+repository secrets
 `MASTERVPN_SIGNING_PRIVATE_KEY` (armored secret key) and `MASTERVPN_SIGNING_KEY`
 (fingerprint) to sign.
 

@@ -1,8 +1,9 @@
 name: Release
 
-# Builds per-distribution packages and an APT repository for each, signed when
-# the signing secrets exist. Nothing is published: download the artifacts,
-# review them, then upload the repositories to your own hosting.
+# Builds the Linux packages (with an APT repository for each distribution), the
+# macOS installer package and the Windows MSI, then runs scripts/install.sh
+# against the assembled release assets on Linux and macOS. On a version tag it
+# publishes them as a GitHub release; run on demand, it stops before publishing.
 #
 # Signing key slot (repository secrets):
 #   MASTERVPN_SIGNING_PRIVATE_KEY  ASCII-armored secret key (gpg --export-secret-keys --armor KEYID)
@@ -104,17 +105,85 @@ jobs:
           path: target/release-artifacts
           if-no-files-found: error
 
-  # Publishes the .deb packages as GitHub release assets, named as
-  # scripts/install.sh expects, with one SHA256SUMS. Runs on version tags only;
-  # without signing secrets it still publishes the .deb files, with a warning. The Windows
-  # MSI is attached only when it was signed. The macOS installer is not built here yet.
+  # Builds the macOS installer package for Apple silicon and installs, updates
+  # and uninstalls it on the runner. Unsigned unless signing is set up (see
+  # packaging/macos/build-pkg.sh); scripts/install.sh installs it either way.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build the package
+        run: ./packaging/macos/build-pkg.sh
+      - name: Install, update and uninstall it
+        run: ./scripts/macos/package-smoke.sh
+      - name: Name the artifact
+        id: name
+        run: |
+          if [ -f target/release-artifacts/UNSIGNED-macos.txt ]; then echo "value=mastervpn-macos-arm64-unsigned" >> "$GITHUB_OUTPUT"; else echo "value=mastervpn-macos-arm64" >> "$GITHUB_OUTPUT"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.name.outputs.value }}
+          path: target/release-artifacts
+          if-no-files-found: error
+
+  # Assemble the release assets exactly as publish does and run scripts/install.sh
+  # against them: install, check the controller, run again expecting no change,
+  # remove. The Linux test installs the Ubuntu 24.04 package on a real systemd host.
+  install-linux:
+    needs: [linux, macos, windows]
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mastervpn-*
+          path: artifacts
+      - name: Assemble the release assets
+        run: ./scripts/release/assemble-assets.sh artifacts assets
+      - name: Install, check and remove with install.sh
+        run: |
+          sudo apt-get update
+          ./scripts/release/install-test.sh assets
+
+  install-macos:
+    needs: [linux, macos, windows]
+    if: ${{ !cancelled() && needs.macos.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mastervpn-*
+          path: artifacts
+      - name: Assemble the release assets
+        run: ./scripts/release/assemble-assets.sh artifacts assets
+      - name: Install, check and remove with install.sh
+        run: ./scripts/release/install-test.sh assets
+
+  # Publishes the packages as GitHub release assets, named as scripts/install.sh
+  # and scripts/install.ps1 expect, with one SHA256SUMS. Runs on version tags only.
+  # Linux must build and pass its install test, or nothing is published. The macOS
+  # package is attached only when its install test passed; hosted macOS runners
+  # are sometimes not available, and the release then goes out without it. The
+  # Windows MSI is attached only when it was signed. Unsigned packages are
+  # published with a warning; SHA256SUMS is then their only integrity check.
   publish:
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' }}
-    needs: [linux, windows]
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' && needs.install-linux.result == 'success' }}
+    needs: [linux, macos, windows, install-linux, install-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mastervpn-*
@@ -124,22 +193,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          MACOS_TESTED: ${{ needs.install-macos.result }}
         run: |
           set -euo pipefail
+          if [ "$MACOS_TESTED" != success ]; then
+            echo "::warning::The macOS package was not built or did not pass its install test ($MACOS_TESTED); publishing without it."
+            rm -rf artifacts/mastervpn-macos-*
+          fi
           if ls -d artifacts/*-unsigned >/dev/null 2>&1; then
             echo "::warning::Publishing packages built without a signing key. SHA256SUMS is their only integrity check."
           fi
-          mkdir assets
-          for deb in artifacts/*/*/mastervpn_*.deb; do
-            codename=$(basename "$(dirname "$deb")")
-            arch=$(dpkg-deb --field "$deb" Architecture)
-            cp "$deb" "assets/mastervpn-$codename-$arch.deb"
-          done
-          for msi in artifacts/mastervpn-windows-x64/mastervpn-*-windows-x64.msi; do
-            if [ -f "$msi" ]; then cp "$msi" assets/; fi
-          done
-          [ -n "$(ls assets)" ] || { echo "::error::No packages found."; exit 1; }
-          (cd assets && sha256sum -- * > SHA256SUMS)
+          ./scripts/release/assemble-assets.sh artifacts assets
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease --latest=false) ;; esac
           gh release create "$TAG" assets/* --repo "$REPO" --verify-tag \
