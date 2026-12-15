@@ -6,8 +6,8 @@
 # Installer: <Name> (<TEAMID>)") the package is signed; with
 # MASTERVPN_NOTARY_PROFILE (a keychain profile from `xcrun notarytool
 # store-credentials`) it is also notarized and stapled. Without them the output
-# is marked UNSIGNED and must not be released: Gatekeeper rejects it when it is
-# opened from the Finder. `sudo installer -pkg` installs it regardless.
+# is marked UNSIGNED: Gatekeeper rejects it when it is opened from the Finder,
+# but scripts/install.sh and `sudo installer -pkg` install it.
 set -eu
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -66,6 +66,6 @@ if [ -n "${MASTERVPN_INSTALLER_IDENTITY:-}" ]; then
   rm -f "$out/UNSIGNED-macos.txt"
 else
   productbuild --distribution "$stage/distribution.xml" --package-path "$stage" "$out/$name"
-  echo "UNSIGNED: set MASTERVPN_INSTALLER_IDENTITY to sign. Not for release." > "$out/UNSIGNED-macos.txt"
+  echo "UNSIGNED: install with scripts/install.sh or sudo installer -pkg; the Finder refuses it. Set MASTERVPN_INSTALLER_IDENTITY to sign." > "$out/UNSIGNED-macos.txt"
 fi
 echo "Built $out/$name"

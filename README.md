@@ -18,7 +18,13 @@ curl -fsSL https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/i
 & ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.ps1')))
 ```
 
-Rerun the same command to update. It installs the latest GitHub release after checking it against `SHA256SUMS`, and says so if that release has no installer for your system. Windows and macOS installers are not published yet. The package contains the desktop app and the `mastervpn` system service, which owns routes, DNS and the firewall while you are connected. Users at the local desktop session can connect without a password prompt (polkit).
+Rerun the same command to update. It installs the latest GitHub release after checking it against `SHA256SUMS`, and says so if that release has no installer for your system.
+
+- **Linux:** Ubuntu 24.04, Ubuntu 26.04 and Debian 13 on amd64. Users at the local desktop session can connect without a password prompt (polkit).
+- **macOS:** Apple silicon only. The package is unsigned, so macOS blocks it when opened from the Finder; install it with the command above. Only the user logged in at the screen can connect. Remove it with `sudo /Library/PrivilegedHelperTools/mastervpn-uninstall.sh`.
+- **Windows:** no installer is published yet.
+
+The package contains the desktop app and the MasterVPN system service, which owns routes, DNS and the firewall while you are connected.
 
 ## Use it
 
@@ -36,7 +42,7 @@ While you are connected, a firewall guard keeps protected traffic from leaving o
 
 ## When a connection fails
 
-- **Diagnostics → Controller log** shows each step and the reason a connection stopped. From a terminal: `journalctl -u mastervpn`.
+- **Diagnostics → Controller log** shows each step and the reason a connection stopped. From a terminal: `journalctl -u mastervpn` on Linux, `/Library/Logs/MasterVPN/service.log` on macOS.
 - `mastervpn-service doctor` runs read-only system checks.
 - **Diagnostics** can also copy a [support report](docs/diagnostics.md). It contains no keys or passwords.
 
