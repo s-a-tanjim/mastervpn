@@ -57,6 +57,8 @@ The guard is armed before the tunnel. It blocks everything except:
 
 When the tunnel has DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355, ahead of the local-network pass.
 
+With local network access allowed, mDNS to Bonjour's groups (`224.0.0.251`, `ff02::fb`, port 5353) passes ahead of that block, for each address family that has an allowed local network, so AirPlay, AirPrint and `.local` names keep working. Unicast DNS, DNS over TLS and LLMNR stay blocked. Without local network access, mDNS stays blocked. AirDrop uses IPv6 link-local addresses over `awdl0`, which local network access does not cover, so it does not work while connected. Linux and Windows block mDNS off the tunnel in every case. None of this has been checked on a real Mac.
+
 After loading, the controller checks the anchor against pf's own listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
 
 Endpoint host routes are recorded in the data directory and re-pointed at the current default route after a network change.

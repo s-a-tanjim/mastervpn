@@ -47,8 +47,13 @@ pub(super) struct Policy {
     pub block_dns: bool,
 }
 
-/// Classic DNS, DNS over TLS, multicast DNS and LLMNR, as on Linux and Windows.
+/// Classic DNS, DNS over TLS, multicast DNS and LLMNR, as on Linux and
+/// Windows. Only Bonjour's own groups are passed, and only with local access.
 const DNS_PORTS: &str = "{ 53 853 5353 5355 }";
+
+/// Bonjour's link-local multicast groups (mDNS).
+const MDNS_V4: &str = "224.0.0.251";
+const MDNS_V6: &str = "ff02::fb";
 
 #[derive(Debug)]
 pub(super) enum GuardError {
@@ -103,6 +108,23 @@ pub(super) fn render(policy: &Policy, tunnel: Option<&str>) -> String {
     }
     if let Some(tunnel) = tunnel {
         let _ = writeln!(rules, "pass out quick on {tunnel} all");
+    }
+    // With local network access the user wants the LAN, which on a Mac means
+    // Bonjour: AirPlay, AirPrint and `.local` names. Only mDNS to its groups
+    // passes; unicast DNS, DoT and LLMNR stay blocked. Without local access,
+    // discovered services would be unreachable, so mDNS stays blocked.
+    for (ipv4, group) in [(true, MDNS_V4), (false, MDNS_V6)] {
+        if policy
+            .local
+            .iter()
+            .any(|network| network.addr().is_ipv4() == ipv4)
+        {
+            let family = if ipv4 { "inet" } else { "inet6" };
+            let _ = writeln!(
+                rules,
+                "pass out quick {family} proto udp to {group} port 5353 no state"
+            );
+        }
     }
     if policy.block_dns {
         let _ = writeln!(
@@ -329,6 +351,45 @@ mod tests {
         let mut without = policy(Scope::Full);
         without.block_dns = false;
         assert!(!render(&without, None).contains("port { 53"));
+    }
+
+    #[test]
+    fn bonjour_passes_only_to_its_groups_and_only_with_local_access() {
+        let mdns_v4 = "pass out quick inet proto udp to 224.0.0.251 port 5353 no state";
+        let mdns_v6 = "pass out quick inet6 proto udp to ff02::fb port 5353 no state";
+        let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
+
+        // An IPv4 local network: the IPv4 group, after the tunnel and before the DNS block.
+        let text = render(&policy(Scope::Full), Some("utun4"));
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("pass out quick on utun4 all") < at(mdns_v4));
+        assert!(at(mdns_v4) < at(dns_block));
+        assert!(!text.contains("ff02::fb"));
+
+        // An IPv6 local network adds the IPv6 group.
+        let mut both = policy(Scope::Full);
+        both.local.push("fd00:db8::/64".parse().unwrap());
+        assert!(render(&both, None).contains(mdns_v6));
+
+        // No local access: no group, in either scope.
+        for scope in [
+            Scope::Full,
+            Scope::Protected(vec!["10.8.0.0/24".parse().unwrap()]),
+        ] {
+            let mut tunneled = policy(scope);
+            tunneled.local.clear();
+            let text = render(&tunneled, None);
+            assert!(!text.contains("224.0.0.251") && !text.contains("ff02::fb"));
+        }
+
+        // LLMNR never passes, and the DNS block is unchanged.
+        assert!(!text.contains("224.0.0.252") && !text.contains("ff02::1:3"));
+        assert!(text.contains(dns_block));
+
+        // Without tunnel DNS the pass is still there.
+        let mut no_dns = policy(Scope::Full);
+        no_dns.block_dns = false;
+        assert!(render(&no_dns, None).contains(mdns_v4));
     }
 
     #[test]
