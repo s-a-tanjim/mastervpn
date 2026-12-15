@@ -76,8 +76,8 @@ jobs:
 
   # Builds the Windows x64 MSI (unverified: never installed on Windows). It is
   # signed only when MASTERVPN_SIGN_CERT_SHA1 and MASTERVPN_TIMESTAMP_URL are set
-  # as repository secrets and the certificate is on the runner; otherwise it is an
-  # UNSIGNED test artifact and is never attached to a release.
+  # as repository secrets and the certificate is on the runner; otherwise it is
+  # unsigned and the artifact name says so.
   windows:
     runs-on: windows-latest
     continue-on-error: true
@@ -174,7 +174,7 @@ jobs:
   # Linux must build and pass its install test, or nothing is published. The macOS
   # package is attached only when its install test passed; hosted macOS runners
   # are sometimes not available, and the release then goes out without it. The
-  # Windows MSI is attached only when it was signed. Unsigned packages are
+  # Windows MSI is attached when the build succeeded. Unsigned packages are
   # published with a warning; SHA256SUMS is then their only integrity check.
   publish:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' && needs.install-linux.result == 'success' }}

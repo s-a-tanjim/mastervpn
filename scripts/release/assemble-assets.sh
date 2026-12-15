@@ -8,8 +8,8 @@
 #   mastervpn-<image>[-unsigned]/<codename>/mastervpn_<version>_<arch>.deb
 #                                           -> mastervpn-<codename>-<arch>.deb
 #   mastervpn-macos-arm64[-unsigned]/mastervpn-<version>-macos-<arch>.pkg (as is)
-#   mastervpn-windows-x64/mastervpn-<version>-windows-x64.msi            (signed only)
-# Unsigned Windows builds and marker files are never copied.
+#   mastervpn-windows-x64[-unsigned]/mastervpn-<version>-windows-x64.msi (as is)
+# Marker files are never copied.
 set -eu
 
 [ $# -eq 2 ] || { echo "Usage: $0 ARTIFACTS OUTPUT" >&2; exit 2; }
@@ -26,7 +26,7 @@ done
 for pkg in "$artifacts"/mastervpn-macos-*/mastervpn-*-macos-*.pkg; do
   [ -f "$pkg" ] && cp "$pkg" "$out/"
 done
-for msi in "$artifacts"/mastervpn-windows-x64/mastervpn-*-windows-x64.msi; do
+for msi in "$artifacts"/mastervpn-windows-x64*/mastervpn-*-windows-x64.msi; do
   [ -f "$msi" ] && cp "$msi" "$out/"
 done
 

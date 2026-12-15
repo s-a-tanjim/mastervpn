@@ -22,7 +22,7 @@ Rerun the same command to update. It installs the latest GitHub release after ch
 
 - **Linux:** Ubuntu 24.04, Ubuntu 26.04 and Debian 13 on amd64. Users at the local desktop session can connect without a password prompt (polkit).
 - **macOS:** Apple silicon only. The package is unsigned, so macOS blocks it when opened from the Finder; install it with the command above. Only the user logged in at the screen can connect. Remove it with `sudo /Library/PrivilegedHelperTools/mastervpn-uninstall.sh`.
-- **Windows:** no installer is published yet.
+- **Windows:** x64 only. The MSI is unsigned, so SmartScreen may warn; install it with the command above. It has not been run on a real Windows machine yet.
 
 The package contains the desktop app and the MasterVPN system service, which owns routes, DNS and the firewall while you are connected.
 
