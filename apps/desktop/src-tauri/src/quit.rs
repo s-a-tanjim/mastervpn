@@ -190,7 +190,7 @@ mod tests {
         let profiles = std::sync::Arc::new(Mutex::new(super::super::DesktopState {
             profiles: super::super::store::ProfileStore::new(
                 rusqlite::Connection::open_in_memory().unwrap(),
-                super::super::store::SystemKeychain,
+                super::super::store::SystemKeychain::for_tests(),
             )
             .unwrap(),
             pending: None,

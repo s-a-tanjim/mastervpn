@@ -655,3 +655,32 @@ fn keychain_profiles_remember_and_forget_a_login_that_deletion_removes() {
     assert!(store.saved_login(&session.id).is_err());
     assert!(store.vault.logins.lock().unwrap().is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_vault_holds_large_profiles_bound_to_their_slot() {
+    let vault = std::env::temp_dir().join(format!("mastervpn-vault-test-{}", Uuid::new_v4()));
+    let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    // Over Credential Manager's 2560-byte limit, like an .ovpn with inline certificates.
+    let secret = "client\n".repeat(12 * 1024 / 7);
+    windows_vault::save(&vault, &a, &secret).unwrap();
+    assert_eq!(
+        windows_vault::load(&vault, &a).unwrap().unwrap().as_str(),
+        secret
+    );
+    assert!(windows_vault::load(&vault, &b).unwrap().is_none());
+
+    // A blob moved to another slot does not decrypt.
+    std::fs::copy(
+        vault.join(format!("{a}.bin")),
+        vault.join(format!("{b}.bin")),
+    )
+    .unwrap();
+    assert!(windows_vault::load(&vault, &b).is_err());
+
+    windows_vault::delete(&vault, &a).unwrap();
+    windows_vault::delete(&vault, &a).unwrap();
+    assert!(windows_vault::load(&vault, &a).unwrap().is_none());
+    assert!(windows_vault::load(&vault, "../escape").is_err());
+    std::fs::remove_dir_all(&vault).unwrap();
+}

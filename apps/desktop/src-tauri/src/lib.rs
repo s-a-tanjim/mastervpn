@@ -496,8 +496,8 @@ pub fn run() {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
             }
-            let profiles =
-                ProfileStore::open(&directory, SystemKeychain).map_err(std::io::Error::other)?;
+            let profiles = ProfileStore::open(&directory, SystemKeychain::new(&directory))
+                .map_err(std::io::Error::other)?;
             app.manage(Arc::new(Mutex::new(DesktopState {
                 profiles,
                 pending: None,
@@ -609,8 +609,11 @@ mod tests {
 
     pub(super) fn app() -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
-        let profiles =
-            ProfileStore::new(Connection::open_in_memory().unwrap(), SystemKeychain).unwrap();
+        let profiles = ProfileStore::new(
+            Connection::open_in_memory().unwrap(),
+            SystemKeychain::for_tests(),
+        )
+        .unwrap();
         app.manage(Arc::new(Mutex::new(DesktopState {
             profiles,
             pending: None,

@@ -76,7 +76,7 @@ impl ControllerClient for Fake {
 fn profile(source: &str) -> (SharedState, String) {
     let mut profiles = ProfileStore::new(
         rusqlite::Connection::open_in_memory().unwrap(),
-        SystemKeychain,
+        SystemKeychain::for_tests(),
     )
     .unwrap();
     let record = profiles
