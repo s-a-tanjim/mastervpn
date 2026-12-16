@@ -349,10 +349,12 @@ mod tests {
     fn refuses_unsafe_credentials_and_unapproved_lookups() {
         let app = app();
         tauri::async_runtime::block_on(async {
-            let record = save(&app, document("PPTP", "vpn.example.com")).await;
+            // L2TP runs on every platform, so the refusals come from the checks
+            // under test rather than from the platform.
+            let record = save(&app, document("L2TP", "vpn.example.com")).await;
             let state = app.state::<SharedState>().inner().clone();
             let client = Recording {
-                protocols: vec![Protocol::PPTP],
+                protocols: vec![Protocol::L2TP],
                 sent: Mutex::new(vec![]),
             };
             let error = connect_using(
