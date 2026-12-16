@@ -91,7 +91,7 @@ impl DnsPlan {
     /// Resolvers a server assigns while connecting. They need not lie inside
     /// the selection: the caller routes them through the tunnel with
     /// `RoutePlan::with_resolvers`.
-    pub(crate) fn assigned(source: &[IpAddr]) -> Result<Self, PolicyError> {
+    pub fn assigned(source: &[IpAddr]) -> Result<Self, PolicyError> {
         let mut servers = Vec::new();
         for address in source {
             if !servers.contains(address) {

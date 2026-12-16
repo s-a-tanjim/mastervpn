@@ -1,0 +1,16 @@
+#!/bin/sh
+# Runs as root before the strongSwan component's payload is copied, ahead of
+# the controller's own preinstall. Replacing charon under a live IKEv2
+# session is refused, as an update of the controller is. Fails closed.
+set -u
+BIN=/Library/PrivilegedHelperTools/mastervpn-service
+
+# A first install has nothing to protect.
+[ -x "$BIN" ] || exit 0
+"$BIN" macos-session-active
+case $? in
+  0) exit 0 ;;
+  1) echo "MasterVPN is connected, or still holds traffic protection. Disconnect, then install again." >&2 ;;
+  *) echo "Could not tell whether MasterVPN holds this Mac's networking. To release it: sudo $BIN macos-restore-networking" >&2 ;;
+esac
+exit 1

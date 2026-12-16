@@ -129,16 +129,12 @@ impl LinuxRoutes {
             check_reverse_path_filtering()?;
         }
         for (version, family) in families() {
+            let routes = self.routes(family, true).await?;
             let rules = self.rules(version, true).await?;
-            if !standard_rules(rules.iter()) {
+            if !standard_rules(rules.iter(), ipsec_idle(&routes)) {
                 return Err(EngineError::RoutingConflict);
             }
-            if self
-                .routes(family, true)
-                .await?
-                .iter()
-                .any(|route| route_table(route) == table)
-            {
+            if routes.iter().any(|route| route_table(route) == table) {
                 return Err(EngineError::RoutingConflict);
             }
         }
@@ -277,8 +273,12 @@ impl LinuxRoutes {
                 .iter()
                 .filter(|address| address_family(**address) == family)
                 .collect();
+            let all_routes = self.routes(family, true).await?;
             let rules = self.rules(version, true).await?;
-            if !standard_rules(rules.iter().filter(|rule| !owns_rule(rule, table))) {
+            if !standard_rules(
+                rules.iter().filter(|rule| !owns_rule(rule, table)),
+                ipsec_idle(&all_routes),
+            ) {
                 return Err(EngineError::RoutingVerification);
             }
             let relevant: Vec<_> = rules
@@ -290,9 +290,7 @@ impl LinuxRoutes {
             {
                 return Err(EngineError::RoutingVerification);
             }
-            let routes: Vec<_> = self
-                .routes(family, true)
-                .await?
+            let routes: Vec<_> = all_routes
                 .into_iter()
                 .filter(|route| route_table(route) == table)
                 .collect();
@@ -917,13 +915,31 @@ fn matches_route(
     identity_is(tunnel_route_identity(route, index, table), address, prefix)
 }
 
-fn standard_rules<'a>(rules: impl Iterator<Item = &'a RuleMessage>) -> bool {
+/// The table and priority of the rule a system strongSwan daemon adds for
+/// its policy routes (`charon.routing_table`).
+const IPSEC_TABLE: u32 = 220;
+
+/// Whether the system IPsec daemon's table holds no routes, so its rule
+/// sends nothing anywhere and cannot divert this session's traffic.
+fn ipsec_idle(routes: &[RouteMessage]) -> bool {
+    !routes.iter().any(|route| route_table(route) == IPSEC_TABLE)
+}
+
+/// Only the kernel's default rules, plus strongSwan's `220: lookup 220`
+/// while `ipsec_idle` (installing strongSwan starts a daemon that adds it).
+fn standard_rules<'a>(rules: impl Iterator<Item = &'a RuleMessage>, ipsec_idle: bool) -> bool {
     let mut priorities = HashSet::new();
     for rule in rules {
         let Some(view) = RuleView::parse(rule) else {
             return false;
         };
-        if !view.is_default(rule) || !priorities.insert(view.priority) {
+        let ipsec = ipsec_idle
+            && view.priority == IPSEC_TABLE
+            && view.table == IPSEC_TABLE
+            && view.mark.is_none()
+            && view.mask.is_none()
+            && (rule.header.flags.is_empty() || rule.header.flags == RuleFlags::Permanent);
+        if !(view.is_default(rule) || ipsec) || !priorities.insert(view.priority) {
             return false;
         }
     }

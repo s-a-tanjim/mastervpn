@@ -8,6 +8,11 @@
 # store-credentials`) it is also notarized and stapled. Without them the output
 # is marked UNSIGNED: Gatekeeper rejects it when it is opened from the Finder,
 # but scripts/install.sh and `sudo installer -pkg` install it.
+#
+# With MASTERVPN_BUNDLE_STRONGSWAN=1 the package also carries strongSwan's
+# charon for IKEv2 (build-strongswan.sh), as its own component
+# com.mastervpn.strongswan. UNVERIFIED: that path has never been built.
+# Without it the controller offers L2TP but not IKEv2.
 set -eu
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -24,6 +29,20 @@ mkdir -p "$stage/controller/Library/PrivilegedHelperTools" "$stage/controller/Li
 install -m 755 "$root/target/release/mastervpn-service" "$stage/controller/Library/PrivilegedHelperTools/mastervpn-service"
 install -m 755 "$root/packaging/macos/uninstall.sh" "$stage/controller/Library/PrivilegedHelperTools/mastervpn-uninstall.sh"
 install -m 644 "$root/packaging/macos/com.mastervpn.controller.plist" "$stage/controller/Library/LaunchDaemons/com.mastervpn.controller.plist"
+
+# 1b. Optional: strongSwan's charon, a separate GPL program the controller starts.
+strongswan_choice=""
+strongswan_line=""
+strongswan_ref=""
+if [ "${MASTERVPN_BUNDLE_STRONGSWAN:-0}" = 1 ]; then
+  mkdir -p "$stage/strongswan"
+  "$root/packaging/macos/build-strongswan.sh" "$stage/strongswan"
+  pkgbuild --root "$stage/strongswan" --identifier com.mastervpn.strongswan --version "$version" \
+    --scripts "$root/packaging/macos/strongswan-scripts" --install-location / "$stage/strongswan.pkg"
+  strongswan_line='<line choice="com.mastervpn.strongswan"/>'
+  strongswan_choice='<choice id="com.mastervpn.strongswan" visible="false"><pkg-ref id="com.mastervpn.strongswan"/></choice>'
+  strongswan_ref="<pkg-ref id=\"com.mastervpn.strongswan\" version=\"$version\">strongswan.pkg</pkg-ref>"
+fi
 
 # 2. The desktop app.
 (cd "$root" && npm ci && npm run tauri --workspace '@mastervpn/desktop' -- build --bundles app)
@@ -47,11 +66,13 @@ cat > "$stage/distribution.xml" <<XML
 <installer-gui-script minSpecVersion="2">
   <title>MasterVPN</title>
   <options customize="never" require-scripts="true" hostArchitectures="$arch"/>
-  <choices-outline><line choice="default"><line choice="app.mastervpn.desktop"/><line choice="com.mastervpn.controller"/></line></choices-outline>
+  <choices-outline><line choice="default"><line choice="app.mastervpn.desktop"/>$strongswan_line<line choice="com.mastervpn.controller"/></line></choices-outline>
   <choice id="default"/>
   <choice id="app.mastervpn.desktop" visible="false"><pkg-ref id="app.mastervpn.desktop"/></choice>
+  $strongswan_choice
   <choice id="com.mastervpn.controller" visible="false"><pkg-ref id="com.mastervpn.controller"/></choice>
   <pkg-ref id="app.mastervpn.desktop" version="$version">app.pkg</pkg-ref>
+  $strongswan_ref
   <pkg-ref id="com.mastervpn.controller" version="$version">controller.pkg</pkg-ref>
 </installer-gui-script>
 XML

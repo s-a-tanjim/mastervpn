@@ -27,11 +27,14 @@ import { ControllerState } from "./controller";
 import { directMonitor } from "./direct-statistics";
 import type {
   OpenVpnConnectionOptions,
+  RemoteAccessConnectionOptions,
   WireGuardConnectionOptions,
   ProfileRecord,
   ProfileSettings,
 } from "./bindings/models";
 import { OpenVpnConnect } from "./OpenVpnConnect";
+import { RemoteAccessConnect } from "./RemoteAccessConnect";
+import { isRemoteAccess } from "./profile";
 import { WireGuardConnect } from "./WireGuardConnect";
 import { ProfileEditor } from "./ProfileEditor";
 import { ImportDialog } from "./ImportDialog";
@@ -104,6 +107,8 @@ export function App() {
   const [editing, setEditing] = useState<"rename" | "delete" | null>(null);
   const [settings, setSettings] = useState<ProfileSettings | null>(null);
   const [openVpn, setOpenVpn] = useState<OpenVpnConnectionOptions | null>(null);
+  const [remoteAccess, setRemoteAccess] =
+    useState<RemoteAccessConnectionOptions | null>(null);
   const [wireguard, setWireguard] = useState<WireGuardConnectionOptions | null>(
     null,
   );
@@ -161,6 +166,7 @@ export function App() {
     if (status?.connection?.session) {
       setOpenVpn(null);
       setWireguard(null);
+      setRemoteAccess(null);
     }
   }, [status?.connection?.session]);
 
@@ -188,6 +194,15 @@ export function App() {
         );
         if (controller.getSnapshot().status?.connection?.session) return;
         setWireguard(options);
+        return;
+      }
+      if (isRemoteAccess(profile.summary.protocol)) {
+        const options = await backend.remoteAccessOptions(
+          profile.id,
+          profile.revision,
+        );
+        if (!controller.getSnapshot().status?.connection?.session)
+          setRemoteAccess(options);
         return;
       }
       const options = await backend.openVpnOptions(
@@ -633,6 +648,11 @@ export function App() {
               <Connections
                 busy={busy}
                 onEdit={() => void openSettings()}
+                supported={
+                  status?.controllerReachable
+                    ? status.supportedProtocols
+                    : undefined
+                }
                 profiles={profiles}
                 managed={managed}
                 activeId={status?.connection?.session?.profileId}
@@ -808,6 +828,40 @@ export function App() {
             if (session) {
               noteRouting(session.id, input);
               setOpenVpn(null);
+              return null;
+            }
+            return (
+              current.error ||
+              "The controller has not confirmed a session. Check its status before trying again."
+            );
+          }}
+        />
+      )}
+      {remoteAccess && (
+        <RemoteAccessConnect
+          options={remoteAccess}
+          routing={connectRouting(
+            routingMap,
+            remoteAccess.profile,
+            features.includes("nameRules"),
+          )}
+          dns={dnsChoice(dnsSettings, remoteAccess.profile, features)}
+          unavailable={
+            connectionControl(
+              status,
+              true,
+              false,
+              remoteAccess.profile.summary.protocol,
+            ).reason
+          }
+          onClose={() => setRemoteAccess(null)}
+          onConnect={async (input) => {
+            await controller.connect(remoteAccess.profile.id, input);
+            const current = controller.getSnapshot();
+            const session = current.status?.connection?.session;
+            if (session) {
+              noteRouting(session.id, input);
+              setRemoteAccess(null);
               return null;
             }
             return (

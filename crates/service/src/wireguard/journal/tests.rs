@@ -668,3 +668,112 @@ fn keeps_writes_relative_to_the_opened_directory_descriptor() {
     );
     assert!(!moved.join("device.json").exists());
 }
+
+#[test]
+fn schemas_nine_and_ten_track_remote_access_links_helpers_and_dns() {
+    use super::super::firewall::{GuardRemote, HelperTransport};
+    use mastervpn_core::{model::Protocol, policy::RoutePlan};
+    let directory = Directory::new();
+    let routes = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
+    let guard = GuardPolicy::remote_access(
+        &routes,
+        &["203.0.113.10:500".parse().unwrap()],
+        GuardRemote {
+            link: "mvpp0123456789a".into(),
+            reqid: Some(9),
+            helpers: vec![HelperTransport::L2tp("203.0.113.10:1701".parse().unwrap())],
+        },
+    )
+    .unwrap();
+    let remote = RemoteRecord {
+        protocol: Protocol::L2TP,
+        if_id: None,
+        children: Vec::new(),
+    };
+    let owner = SessionOwner::new(
+        1000,
+        Uuid::new_v4(),
+        &ProfileRef::new(&Uuid::new_v4().to_string(), 1).unwrap(),
+    )
+    .unwrap();
+    // Other kinds of journal refuse the schema, and it needs an owner.
+    let mut wireguard = Directory::new().open();
+    assert!(
+        wireguard
+            .prepare_guarded(Uuid::new_v4(), guard.clone())
+            .is_err()
+    );
+    let mut journal = Journal::open_remote(&directory.path).unwrap();
+    assert_eq!(
+        journal.prepare_remote(Uuid::new_v4(), guard.clone(), remote.clone()),
+        Err(EngineError::JournalInvalid)
+    );
+    journal.session(owner).unwrap();
+    journal
+        .prepare_remote(Uuid::new_v4(), guard.clone(), remote.clone())
+        .unwrap();
+    assert_eq!(journal.record_index(7), Err(EngineError::JournalInvalid));
+    let child = ChildRecord {
+        pid: 4242,
+        start_time: 99,
+    };
+    journal.record_child(child).unwrap();
+    drop(journal);
+    assert!(matches!(
+        Journal::open_transport(&directory.path),
+        Err(EngineError::JournalInvalid)
+    ));
+    let mut journal = Journal::open_remote(&directory.path).unwrap();
+    let record = journal.record().unwrap();
+    assert_eq!(record.version, 9);
+    assert_eq!(record.remote.as_ref().unwrap().children, vec![child]);
+    // A retry needs every helper gone first.
+    assert_eq!(
+        journal.prepare_remote_retry(),
+        Err(EngineError::JournalInvalid)
+    );
+    let dns = serde_json::from_value(serde_json::json!({"servers": ["198.51.100.53"]})).unwrap();
+    let linked = journal.prepare_link(dns).unwrap();
+    assert!(linked.dns().is_some());
+    journal.record_index(7).unwrap();
+    let saved = fs::read(directory.path.join("device.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(parsed["version"], 10);
+    assert_eq!(parsed["remote"]["protocol"], "L2TP");
+    drop(journal);
+    for change in 0..5 {
+        let mut value = parsed.clone();
+        match change {
+            0 => value
+                .as_object_mut()
+                .unwrap()
+                .remove("remote")
+                .map(|_| ())
+                .unwrap(),
+            1 => value["remote"]["protocol"] = serde_json::json!("OpenVPN"),
+            2 => value["remote"]["children"] = serde_json::json!([{"pid": 1, "startTime": 5}]),
+            3 => value["guard"]
+                .as_object_mut()
+                .unwrap()
+                .remove("remote")
+                .map(|_| ())
+                .unwrap(),
+            _ => value["version"] = serde_json::json!(8),
+        }
+        directory.write("device.json", &serde_json::to_vec(&value).unwrap());
+        assert!(
+            matches!(
+                Journal::open_remote(&directory.path),
+                Err(EngineError::JournalInvalid)
+            ),
+            "mutation {change}"
+        );
+    }
+    directory.write("device.json", &saved);
+    let mut journal = Journal::open_remote(&directory.path).unwrap();
+    journal.clear_children().unwrap();
+    let retained = journal.prepare_remote_retry().unwrap();
+    assert!(retained.dns().is_none());
+    assert_eq!(journal.record().unwrap().interface_index, None);
+    journal.clear().unwrap();
+}

@@ -21,7 +21,7 @@ CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
 
 ## What works in the code, and what is refused
 
-The service accepts Status, Connect, Disconnect and Logs over the pipe for **WireGuard** and **OpenVPN**. OpenVPN is offered (`supportedProtocols`) only when `mastervpn_openvpn.dll` and `wintun.dll` load beside the service; without them the service runs WireGuard only. Connect refuses (as `invalidProfile`, with the reason in the controller log) a request that needs a feature the Windows controller does not build:
+The service accepts Status, Connect, Disconnect and Logs over the pipe for **WireGuard**, **OpenVPN**, and **IKEv2**, **L2TP** and **PPTP** (through Windows' own client, see [IKEv2, L2TP and PPTP](remote-access.md#windows); always offered). OpenVPN is offered (`supportedProtocols`) only when `mastervpn_openvpn.dll` and `wintun.dll` load beside the service; without them the service runs WireGuard only. Connect refuses (as `invalidProfile`, with the reason in the controller log) a request that needs a feature the Windows controller does not build:
 
 - name rules (domain routing), split DNS, blocking app DNS and replacement DNS servers. Status reports `supportedFeatures: []`, so the desktop hides those controls and does not send them, and does not offer a routing map with names; the refusal is the backstop,
 - OpenVPN dynamic (CRV1) and pending (web) authentication; these fail as `unsupportedConfiguration` when the server asks. Username/password and a profile's static challenge (one attempt) work in the code,
@@ -48,6 +48,7 @@ In order of risk:
    - Wintun installs its driver on first use while the guard is armed, and its adapter disappears when the service is killed;
    - Core 3.11.8 behaves under MSVC as on Linux (only the ABI test runs in CI);
    - guarded retry, disconnect cleanup, and WireGuard still working beside it.
+9. **IKEv2, L2TP and PPTP (RAS).** Against the lab server, per protocol, with a capture on the physical interface (a bridged NIC: NAT does not carry GRE): RAS dials a private phonebook from LocalSystem; the IKEv2 entry signs in with EAP-MSCHAPv2 without an EAP configuration blob; the WFP permits match the traffic of Windows' IKE service and the L2TP and PPTP drivers; the hosts pin is honoured and removed; `taskkill` of the service leaves a connection that the restarted service recovers and Disconnect hangs up; each RAS error maps to the documented code.
 
 ## Design
 
@@ -82,6 +83,9 @@ The Windows service mirrors the [Linux controller](linux-controller.md). It uses
 | `crates/service/src/windows/bootstrap.rs` | Approved hostname endpoint lookup before protection |
 | `crates/service/src/windows/openvpn.rs` | OpenVPN session adapter; `impl Platform` for a second executor |
 | `crates/service/src/windows/openvpn_engine.rs` | `mastervpn_openvpn.dll` loader, ABI check, engine handle |
+| `crates/service/src/windows/remote.rs` | IKEv2, L2TP and PPTP session adapter over RAS; `impl Platform` for a third executor |
+| `crates/service/src/windows/ras.rs` | RAS calls (private phonebook, dial, status, projection, statistics, hang-up), interface lookup, hosts pin |
+| `crates/service/src/remote_access_windows.rs` | The RAS engine's pure decisions, unit-tested on every host |
 | `crates/service/src/windows/wintun.rs` | `wintun.dll` loader, adapter and session lent to the engine |
 | `crates/service/src/windows/dll.rs` | Loading a DLL from beside the service only |
 | `crates/service/src/openvpn_session_config.rs` | Windows OpenVPN request parsing (Linux has its own in `openvpn/`) |
@@ -114,7 +118,7 @@ All objects carry provider key `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994` and live i
 | --- | --- | --- |
 | 15 | permit | local interface = tunnel LUID |
 | 14 | permit | loopback |
-| 13 | permit | UDP to/from each pinned WireGuard endpoint; for OpenVPN, the pinned server's address, port and protocol from `mastervpn-service.exe` only (TCP in the connect layers) |
+| 13 | permit | UDP to/from each pinned WireGuard endpoint; for OpenVPN, the pinned server's address, port and protocol from `mastervpn-service.exe` only (TCP in the connect layers); for IKEv2, L2TP and PPTP, the server's UDP 500, 4500 and 1701, TCP 1723 and GRE, any program |
 | 12 | block | remote port 53, 853, 5353, 5355 (outbound) |
 | 11 | permit | DHCPv4, DHCPv6, ICMPv6 neighbor discovery (types 133–137) |
 | 10 | permit | local networks the user left off the tunnel |
@@ -128,7 +132,7 @@ Unlike the Linux guard, DHCP is permitted, as the brief for this work required; 
 Decided 2026-12-14 (reviewed against the Linux behaviour): the guard uses `Persistence::UntilReboot` everywhere, so it survives a service stop, a service crash and an upgrade, and is cleared by a reboot (or a Base Filtering Engine restart). A user is never silently moved to cleartext; the cost is that they are offline until Disconnect, "Restore networking" or a restart.
 
 - **Stop and pre-shutdown** cancel the executor, close the adapter and keep the filters.
-- **Start** compares the retained filters with `%ProgramData%\MasterVPN\session.json`: filters and journal recover that session (status shows `failed`, cleanup required, and Disconnect releases it); filters without a journal get a fresh session ID; a journal without filters (after a reboot) is deleted.
+- **Start** compares the retained filters with `%ProgramData%\MasterVPN\session.json`: filters and journal recover that session (status shows `failed`, cleanup required, and Disconnect releases it); filters without a journal get a fresh session ID; a journal without filters (after a reboot) is deleted. A RAS connection dialled from the service's phonebook counts as retained and goes to the IKEv2, L2TP and PPTP executor; with nothing to recover, a leftover phonebook and hosts pin are deleted.
 - **Crash** restarts the service after 5 seconds, every time (the installer sets all three failure actions to restart).
 - **Install and upgrade** are refused while a session or its retained protection exists: the service publishes the volatile value `HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive`, and the MSI's launch condition reads it. Disconnect first.
 - **Uninstall** runs `mastervpn-service.exe windows-restore-networking` (deferred, as LocalSystem, after the service stops and before files are removed; not during a major upgrade). If it fails, the uninstall rolls back. Administrators can run the same command from an elevated prompt at any time.
@@ -147,6 +151,10 @@ One attempt (`windows/openvpn.rs`), in executor order:
 5. **Reconcile.** Join the engine, end the session, close the adapter and withdraw the tunnel permit. Only Disconnect releases the guard.
 
 A reconnect inside one engine handle (a new tunnel proposal, or the bound physical interface going down) ends the attempt. The executor's guarded retry then starts a fresh one.
+
+## IKEv2, L2TP and PPTP
+
+UNVERIFIED, written from the RAS documentation. `windows/remote.rs` dials a private phonebook (`%ProgramData%\MasterVPN\ras\session.pbk`) with `RasDialW`, then routes, sets DNS and permits the connection's PPP interface with the same `net.rs` and `wfp.rs` code as the other engines. An IKEv2 server name is pinned in the hosts file for the session. A RAS connection outlives the service, so startup also recovers one dialled from that phonebook. Details: [IKEv2, L2TP and PPTP](remote-access.md#windows).
 
 ## Remaining integration work
 

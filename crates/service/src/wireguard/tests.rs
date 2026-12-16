@@ -64,6 +64,63 @@ pub(super) struct FakeBackend {
     /// Delete the link when this step runs, then fail it, as a concurrent
     /// `ip link del` would.
     lose_link_at: Option<&'static str>,
+    /// The request id and L2TP server of the last IPsec flush.
+    pub(super) flushed: Option<(u32, Option<std::net::Ipv4Addr>)>,
+}
+
+impl FakeBackend {
+    /// A link brought up by a helper, as pppd would.
+    pub(super) fn add_link(&mut self, name: &str) {
+        self.link = Some(LinkIdentity {
+            counters: Some((7, 9)),
+            index: 42,
+            name: name.into(),
+            alias: String::new(),
+            wireguard: false,
+            up: true,
+        });
+    }
+    pub(super) fn has_link(&self) -> bool {
+        self.link.is_some()
+    }
+    pub(super) fn dns(&self) -> Option<&DnsPlan> {
+        self.dns.as_ref()
+    }
+}
+
+impl super::remote::LinkBackend for FakeBackend {
+    fn set_cancellation(&mut self, _: tokio::sync::watch::Receiver<bool>) {}
+    async fn create_xfrm(&mut self, name: &str, _: u32, _: u16) -> Result<u32, EngineError> {
+        self.step("create_xfrm")?;
+        self.configured = true;
+        self.add_link(name);
+        self.link.as_mut().unwrap().up = false;
+        Ok(42)
+    }
+    async fn inspect_link(
+        &mut self,
+        name: &str,
+        index: Option<u32>,
+    ) -> Result<Option<(u32, Option<(u64, u64)>)>, EngineError> {
+        match &self.link {
+            Some(link) if index.map_or(link.name == name, |index| link.index == index) => {
+                if link.name == name && !link.wireguard {
+                    Ok(Some((link.index, link.counters)))
+                } else {
+                    Err(EngineError::OwnershipChanged)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+    async fn flush_ipsec(
+        &mut self,
+        reqid: u32,
+        l2tp: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), EngineError> {
+        self.flushed = Some((reqid, l2tp));
+        self.step("flush_ipsec")
+    }
 }
 
 impl FakeBackend {

@@ -1,0 +1,468 @@
+use super::*;
+use crate::wireguard::{journal::tests::Directory, tests::FakeBackend};
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
+
+const SERVER: &str = "203.0.113.10";
+
+/// Replays scripted polls; the last one repeats.
+struct FakeEngine {
+    polls: VecDeque<Result<Option<Report>, EngineError>>,
+    stopped: Rc<Cell<bool>>,
+}
+
+impl Engine for FakeEngine {
+    async fn start(&mut self, session: &Session<'_>) -> Result<Vec<ChildRecord>, EngineError> {
+        assert!(session.dir.is_dir());
+        // A PID that no process has: recovery must leave it alone.
+        Ok(vec![ChildRecord {
+            pid: 4_194_301,
+            start_time: 1,
+        }])
+    }
+    async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
+        if self.polls.len() > 1 {
+            self.polls.pop_front().unwrap()
+        } else {
+            self.polls.front().cloned().unwrap_or(Ok(None))
+        }
+    }
+    async fn stop(&mut self) {
+        self.stopped.set(true);
+    }
+}
+
+fn report(link: Option<&str>, addresses: &[&str], dns: &[&str]) -> Report {
+    Report {
+        link: link.map(str::to_owned),
+        addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+        dns: dns.iter().map(|a| a.parse().unwrap()).collect(),
+    }
+}
+
+fn host(protocol: RemoteProtocol, directory: &Directory) -> Host<FakeEngine, FakeBackend> {
+    let id = Uuid::new_v4();
+    let routes =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    let server: IpAddr = SERVER.parse().unwrap();
+    let (_cancel, cancellation) = watch::channel(false);
+    Host {
+        engine: None,
+        backend: FakeBackend::default(),
+        journal: Journal::open_remote(&directory.path).unwrap(),
+        root: directory.path.clone(),
+        id,
+        protocol,
+        server,
+        policy: guard_policy(protocol, server, &routes, id, None).unwrap(),
+        routes,
+        dns_servers: Vec::new(),
+        cancellation,
+        link: None,
+        retry_ready: false,
+        dns_uncertain: false,
+        guard_armed: false,
+    }
+}
+
+fn profile() -> ProfileRef {
+    ProfileRef::new(&Uuid::new_v4().to_string(), 1).unwrap()
+}
+
+fn engine(polls: Vec<Result<Option<Report>, EngineError>>) -> (FakeEngine, Rc<Cell<bool>>) {
+    let stopped = Rc::new(Cell::new(false));
+    (
+        FakeEngine {
+            polls: polls.into(),
+            stopped: stopped.clone(),
+        },
+        stopped,
+    )
+}
+
+#[tokio::test]
+async fn l2tp_permits_the_ppp_link_only_after_its_dns_and_routes_and_removes_all_of_it() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::L2tp, &directory);
+    let link = host.link_name();
+    assert!(link.starts_with("mvpp"));
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let up = report(Some(&link), &["10.77.0.2"], &["198.51.100.53"]);
+    let (engine, stopped) = engine(vec![Ok(None), Ok(Some(up))]);
+    host.start(engine).await.unwrap();
+    // PPP links are pppd's: none is created for it.
+    assert!(!host.backend.has_link());
+    let record = host.journal.record().unwrap();
+    assert_eq!(record.remote.as_ref().unwrap().children.len(), 1);
+    assert!(!host.negotiate().await.unwrap());
+    host.backend.add_link(&link);
+    assert!(host.negotiate().await.unwrap());
+    assert_eq!(host.backend.guard_state, Some(Some(42)));
+    assert_eq!(
+        host.backend.dns(),
+        Some(&DnsPlan::assigned(&["198.51.100.53".parse().unwrap()]).unwrap())
+    );
+    // An IPv4-only link blocks the IPv6 selection instead of leaking it.
+    let (_, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert!(blocked.iter().any(|prefix| prefix.addr().is_ipv6()));
+    let order: Vec<_> = host
+        .backend
+        .history
+        .iter()
+        .copied()
+        .filter(|step| ["apply_dns", "apply_routes", "permit_guard"].contains(step))
+        .collect();
+    assert_eq!(order, ["apply_dns", "apply_routes", "permit_guard"]);
+    assert_eq!(host.journal.record().unwrap().routing, Some(true));
+    assert!(host.sample().await.unwrap().received_bytes == 7);
+    host.reconcile(true).await.unwrap();
+    assert!(stopped.get());
+    assert!(!host.backend.has_link());
+    assert_eq!(
+        host.backend.flushed,
+        Some((host.mark(), Some(SERVER.parse().unwrap())))
+    );
+    assert_eq!(host.backend.guard_state, None);
+    assert!(host.journal.record().is_none());
+    assert!(!host.dir().exists());
+}
+
+#[tokio::test]
+async fn ikev2_creates_its_xfrm_link_first_and_assigns_the_virtual_addresses() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::Ikev2, &directory);
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let up = report(None, &["10.77.0.2", "fd77::2"], &["198.51.100.53"]);
+    let (engine, _) = engine(vec![Ok(Some(up))]);
+    host.start(engine).await.unwrap();
+    assert!(host.backend.has_link());
+    assert_eq!(
+        host.journal
+            .record()
+            .unwrap()
+            .remote
+            .as_ref()
+            .unwrap()
+            .if_id,
+        Some(host.mark())
+    );
+    assert!(host.negotiate().await.unwrap());
+    let steps = &host.backend.history;
+    let created = steps.iter().position(|s| *s == "create_xfrm").unwrap();
+    let addressed: Vec<_> = steps.iter().filter(|s| **s == "address").collect();
+    assert_eq!(addressed.len(), 2);
+    assert!(created < steps.iter().position(|s| *s == "activate").unwrap());
+    // Both families are carried: nothing is blocked.
+    let (_, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert!(blocked.is_empty());
+    host.reconcile(true).await.unwrap();
+    assert_eq!(host.backend.flushed, Some((host.mark(), None)));
+}
+
+#[tokio::test]
+async fn a_link_without_reachable_dns_fails_blocked_and_keeps_the_guard_for_a_retry() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::Pptp, &directory);
+    let link = host.link_name();
+    // Retries keep the connection's session and profile.
+    let (session, profile) = (Uuid::new_v4(), profile());
+    host.prepare(1000, session, &profile).await.unwrap();
+    host.arm().await.unwrap();
+    // An IPv6 resolver on an IPv4-only link cannot be reached.
+    let up = report(Some(&link), &["10.77.0.2"], &["2001:db8::53"]);
+    let (engine, stopped) = engine(vec![Ok(Some(up))]);
+    host.start(engine).await.unwrap();
+    host.backend.add_link(&link);
+    assert_eq!(
+        host.negotiate().await,
+        Err(EngineError::RemoteFailure(FailureCode::DnsMissing))
+    );
+    assert!(stopped.get());
+    assert_eq!(host.backend.guard_state, Some(None));
+    assert!(!host.backend.history.contains(&"permit_guard"));
+    // PPTP has no IPsec state to flush.
+    host.reconcile(false).await.unwrap();
+    assert_eq!(host.backend.flushed, None);
+    assert!(host.retry_ready);
+    assert_eq!(host.backend.guard_state, Some(None));
+    host.prepare(1000, session, &profile).await.unwrap();
+    assert_eq!(host.journal.record().unwrap().routing, Some(false));
+    host.reconcile(true).await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
+async fn a_report_for_another_link_or_a_helper_failure_never_permits_anything() {
+    for polls in [
+        vec![Ok(Some(report(
+            Some("mvpp00000000000"),
+            &["10.77.0.2"],
+            &["198.51.100.53"],
+        )))],
+        vec![Err(EngineError::RemoteFailure(
+            FailureCode::AuthenticationRejected,
+        ))],
+    ] {
+        let directory = Directory::new();
+        let mut host = host(RemoteProtocol::L2tp, &directory);
+        host.prepare(1000, Uuid::new_v4(), &profile())
+            .await
+            .unwrap();
+        host.arm().await.unwrap();
+        let (engine, _) = engine(polls);
+        host.start(engine).await.unwrap();
+        let error = host.negotiate().await.unwrap_err();
+        assert!(matches!(
+            error,
+            EngineError::OwnershipChanged
+                | EngineError::RemoteFailure(FailureCode::AuthenticationRejected)
+        ));
+        assert!(!host.backend.history.contains(&"permit_guard"));
+        assert_eq!(host.backend.guard_state, Some(None));
+        host.reconcile(true).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_saved_session_is_recovered_by_a_new_service_run() {
+    let directory = Directory::new();
+    let mut first = host(RemoteProtocol::Ikev2, &directory);
+    first
+        .prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    first.arm().await.unwrap();
+    let (engine, _) = engine(vec![Ok(None)]);
+    first.start(engine).await.unwrap();
+    let Host {
+        backend, journal, ..
+    } = first;
+    // The service restarts: only the journal and the kernel's objects remain.
+    drop(journal);
+    let mut journal = Journal::open_remote(&directory.path).unwrap();
+    let mut backend = backend;
+    cleanup(&mut backend, &mut journal, &directory.path, true)
+        .await
+        .unwrap();
+    assert!(!backend.has_link());
+    assert!(backend.flushed.is_some());
+    assert_eq!(backend.guard_state, None);
+    assert!(journal.record().is_none());
+}
+
+#[test]
+fn guards_name_each_protocols_transports() {
+    let routes = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
+    let id = Uuid::new_v4();
+    let v6: IpAddr = "2001:db8::10".parse().unwrap();
+    assert!(guard_policy(RemoteProtocol::Ikev2, v6, &routes, id, None).is_ok());
+    // L2TP and PPTP run over IPv4 only.
+    assert!(guard_policy(RemoteProtocol::L2tp, v6, &routes, id, None).is_err());
+    assert!(guard_policy(RemoteProtocol::Pptp, v6, &routes, id, None).is_err());
+    let pptp = guard_policy(
+        RemoteProtocol::Pptp,
+        SERVER.parse().unwrap(),
+        &routes,
+        id,
+        None,
+    )
+    .unwrap();
+    let remote = pptp.remote().unwrap();
+    assert_eq!(remote.reqid, None);
+    assert_eq!(remote.helpers.len(), 2);
+    assert_eq!(link_name(RemoteProtocol::Ikev2, id).len(), 15);
+}
+
+#[test]
+fn reports_are_strict() {
+    let up = helpers::Report::parse(
+        "verb=up\nlink=mvpp0123456789a\naddress=10.77.0.2\ndns=198.51.100.53\ndns=\n",
+        "up",
+    )
+    .unwrap();
+    assert_eq!(up.link.as_deref(), Some("mvpp0123456789a"));
+    assert_eq!(
+        up.addresses().unwrap(),
+        vec!["10.77.0.2/32".parse().unwrap()]
+    );
+    for text in [
+        "verb=down\naddress=10.77.0.2\n",
+        "verb=up\nroute=0.0.0.0/0\n",
+        "verb=up\naddress=127.0.0.1\n",
+        "verb=up\nverb=up\n",
+        "address=10.77.0.2\n",
+    ] {
+        assert!(helpers::Report::parse(text, "up").is_err(), "{text}");
+    }
+    let empty = helpers::Report::parse("verb=up\n", "up").unwrap();
+    assert!(empty.addresses().is_err());
+}
+
+#[test]
+fn start_times_are_read_after_the_command_name() {
+    let own = std::process::id();
+    assert!(helpers::start_time(own).is_some_and(|ticks| ticks > 0));
+    assert_eq!(helpers::start_time(4_194_301), None);
+}
+
+#[test]
+fn charon_gets_a_private_socket_marked_sockets_and_no_resolver_plugin() {
+    let dir = Path::new("/run/mastervpn/remote-access/s1");
+    let conf = strongswan::configuration(dir, 0x1234);
+    assert!(conf.contains("socket = unix:///run/mastervpn/remote-access/s1/charon.vici"));
+    assert!(conf.contains("fwmark = 4660\n"));
+    assert!(conf.contains("fwmark = !4660\n"));
+    assert!(conf.contains("install_virtual_ip = no"));
+    assert!(conf.contains("port = 0"));
+    assert!(!conf.contains("resolve"));
+}
+
+fn request(document: serde_json::Value) -> Configuration {
+    Configuration::parse(
+        mastervpn_ipc::RemoteAccessInput {
+            source: zeroize::Zeroizing::new(document.to_string()),
+            allow_bootstrap_dns: true,
+            allow_legacy_crypto: false,
+            allow_lan: false,
+            destinations: vec!["0.0.0.0/0".into()],
+            domains: None,
+            dns: None,
+            username: zeroize::Zeroizing::new("alice".into()),
+            password: zeroize::Zeroizing::new("secret".into()),
+        },
+        &[],
+        mastervpn_core::remote_access::Platform::Linux,
+    )
+    .unwrap()
+}
+
+#[test]
+fn ikev2_connections_bind_their_sa_to_the_link_and_trust_only_the_profiles_authority() {
+    let config = request(serde_json::json!({
+        "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+        "server": "vpn.example.com",
+        "ikev2": {"auth": "eapMschapv2"},
+    }));
+    let dir = Path::new("/run/mastervpn/remote-access/s1");
+    let session = Session {
+        dir,
+        link: "mvpi0123456789a",
+        server: SERVER.parse().unwrap(),
+        mark: 77,
+    };
+    let message = strongswan::connection(&config.profile, session.server, &session, "alice");
+    let conn = message.section_of("mvpn").unwrap();
+    assert_eq!(conn.str("version"), Some("2"));
+    assert_eq!(conn.list_of("remote_addrs"), [SERVER]);
+    assert_eq!(conn.str("mobike"), Some("no"));
+    let local = conn.section_of("local-1").unwrap();
+    assert_eq!(local.str("auth"), Some("eap-mschapv2"));
+    assert_eq!(local.str("eap_id"), Some("alice"));
+    let remote = conn.section_of("remote-1").unwrap();
+    assert_eq!(remote.str("id"), Some("vpn.example.com"));
+    let child = conn
+        .section_of("children")
+        .unwrap()
+        .section_of("mvpn")
+        .unwrap();
+    for key in ["if_id_in", "if_id_out", "reqid", "set_mark_out"] {
+        assert_eq!(child.str(key), Some("77"), "{key}");
+    }
+    assert_eq!(
+        child.str("updown"),
+        Some("/usr/lib/mastervpn/remote-hook /run/mastervpn/remote-access/s1")
+    );
+}
+
+#[test]
+fn l2tp_protects_only_its_own_udp_1701_in_transport_mode() {
+    let config = request(serde_json::json!({
+        "format": "mastervpn-remote-access", "version": 1, "protocol": "L2TP",
+        "server": SERVER, "l2tp": {"psk": "shared"},
+    }));
+    let session = Session {
+        dir: Path::new("/tmp/x"),
+        link: "mvpp0123456789a",
+        server: SERVER.parse().unwrap(),
+        mark: 77,
+    };
+    let message = strongswan::connection(&config.profile, session.server, &session, "alice");
+    let conn = message.section_of("mvpn").unwrap();
+    assert_eq!(conn.str("version"), Some("1"));
+    let child = conn
+        .section_of("children")
+        .unwrap()
+        .section_of("mvpn")
+        .unwrap();
+    assert_eq!(child.str("mode"), Some("transport"));
+    assert_eq!(child.list_of("local_ts"), ["dynamic[udp/1701]"]);
+    assert_eq!(child.str("if_id_in"), None);
+}
+
+#[test]
+fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
+    let options = ppp::options(
+        Path::new("/run/mastervpn/remote-access/s1"),
+        "mvpp0123456789a",
+        "alice",
+        "secret",
+        1400,
+        Some("/usr/sbin/pptp 203.0.113.10 --nolaunchpppd"),
+    );
+    for line in [
+        "ifname mvpp0123456789a",
+        "ipparam /run/mastervpn/remote-access/s1",
+        "nodefaultroute",
+        "refuse-pap",
+        "refuse-chap",
+        "refuse-mschap",
+        "require-mppe-128",
+        "pty \"/usr/sbin/pptp 203.0.113.10 --nolaunchpppd\"",
+        "name \"alice\"",
+        "password \"secret\"",
+    ] {
+        assert!(options.lines().any(|l| l == line), "{line}");
+    }
+    assert!(!options.contains("defaultroute\n") || options.contains("nodefaultroute"));
+    let l2tp = ppp::options(Path::new("/x"), "mvpp0123456789a", "a", "b", 1400, None);
+    assert!(l2tp.contains("noccp") && !l2tp.contains("mppe") && !l2tp.contains("pty"));
+    let conf = ppp::xl2tpd_configuration(SERVER.parse().unwrap(), Path::new("/x/ppp-options"));
+    assert!(conf.contains("lns = 203.0.113.10") && conf.contains("force userspace = yes"));
+}
+
+#[test]
+fn failures_are_classified_from_logs_and_exit_codes() {
+    let log = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        strongswan::classify(&log(&["received AUTHENTICATION_FAILED notify error"])),
+        FailureCode::AuthenticationRejected
+    );
+    assert_eq!(
+        strongswan::classify(&log(&["no trusted RSA public key found for 'vpn'"])),
+        FailureCode::CertificateRejected
+    );
+    assert_eq!(
+        strongswan::classify(&log(&["received NO_PROPOSAL_CHOSEN notify error"])),
+        FailureCode::UnsupportedConfiguration
+    );
+    assert_eq!(
+        strongswan::classify(&log(&["giving up after 3 retransmits"])),
+        FailureCode::PeerUnreachable
+    );
+    assert_eq!(strongswan::classify(&[]), FailureCode::EngineFailed);
+    assert_eq!(
+        ppp::classify_exit(Some(19)),
+        FailureCode::AuthenticationRejected
+    );
+    assert_eq!(ppp::classify_exit(Some(16)), FailureCode::PeerUnreachable);
+    assert_eq!(
+        ppp::classify_log("MS-CHAP authentication failed: E=691"),
+        Some(FailureCode::AuthenticationRejected)
+    );
+}

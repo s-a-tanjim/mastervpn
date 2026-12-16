@@ -50,11 +50,20 @@ class NetworkArchive(unittest.TestCase):
         unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
         self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
         self.assertNotIn('EnvironmentFile', unit)
-        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE', unit)
+        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW', unit)
         self.assertIn('DeviceAllow=/dev/net/tun rw', unit)
+        self.assertIn('DeviceAllow=/dev/ppp rw', unit)
+        hook = self.files['usr/lib/mastervpn/remote-hook'][0]
+        self.assertEqual((hook.mode, hook.uid, hook.gid), (0o755, 0, 0))
+        for name in package.REMOTE_HOOK_LINKS:
+            link = self.files[f'usr/lib/mastervpn/{name}'][0]
+            self.assertTrue(link.issym())
+            self.assertEqual(link.linkname, 'remote-hook')
         control = self.control['control'][1].decode()
         self.assertIn('Package: mastervpn-controller\n', control)
         self.assertIn('Conflicts: mastervpn-controller-dev\n', control)
+        self.assertIn('Recommends: charon-systemd, ', control)
+        self.assertIn('xl2tpd, ppp, pptp-linux\n', control)
         for dependency in ('wireguard-tools', 'nftables', 'systemd-resolved', 'polkitd', 'liblz4'):
             self.assertIn(dependency, control)
 

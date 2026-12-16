@@ -13,6 +13,7 @@ fn policy() -> GuardPolicy {
         reject_local_dns: true,
         prefix_sets: true,
         accounting: true,
+        remote: None,
     }
 }
 
@@ -1799,4 +1800,288 @@ async fn counters_verify_whatever_they_hold_and_are_read_in_one_listing() {
     firewall.arm(id, &legacy).await.unwrap();
     assert_eq!(firewall.direct_counters(id).await, Ok(None));
     firewall.release(id).await.unwrap();
+}
+
+mod remote_access {
+    use super::*;
+
+    const SERVER: &str = "203.0.113.10";
+
+    fn plan() -> RoutePlan {
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap()
+    }
+
+    fn ike() -> Vec<SocketAddr> {
+        vec![
+            format!("{SERVER}:500").parse().unwrap(),
+            format!("{SERVER}:4500").parse().unwrap(),
+        ]
+    }
+
+    fn remote(link: &str, reqid: Option<u32>, helpers: Vec<HelperTransport>) -> GuardRemote {
+        GuardRemote {
+            link: link.into(),
+            reqid,
+            helpers,
+        }
+    }
+
+    fn rules<'a>(objects: &'a [Value], chain: &str) -> Vec<&'a Value> {
+        objects
+            .iter()
+            .filter_map(|object| object.get("rule"))
+            .filter(|rule| rule["chain"] == chain)
+            .collect()
+    }
+
+    fn tagged<'a>(rules: &[&'a Value], tag: &str) -> Vec<&'a Value> {
+        rules
+            .iter()
+            .copied()
+            .filter(|rule| {
+                rule["comment"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(":{tag}"))
+            })
+            .collect()
+    }
+
+    fn position(rules: &[&Value], tag: &str) -> usize {
+        rules
+            .iter()
+            .position(|rule| {
+                rule["comment"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(":{tag}"))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn ikev2_allows_marked_ike_and_our_sa_and_checks_the_link_name() {
+        let id = Uuid::new_v4();
+        let policy = GuardPolicy::remote_access(
+            &plan(),
+            &ike(),
+            remote("mvpi0123456789a", Some(77), vec![]),
+        )
+        .unwrap();
+        let objects = policy.objects(id, Some(9));
+        let egress = rules(&objects, CHAIN);
+        let transports = tagged(&egress, "transport");
+        assert_eq!(transports.len(), 2);
+        for (rule, port) in transports.iter().zip([500, 4500]) {
+            assert_eq!(
+                rule["expr"],
+                json!([
+                    equal(meta("mark"), json!(routing::table_id(id).get())),
+                    equal(payload("ip", "daddr"), json!(SERVER)),
+                    equal(payload("udp", "dport"), json!(port)),
+                    {"accept": null}
+                ])
+            );
+        }
+        let ipsec = tagged(&egress, "ipsec");
+        assert_eq!(
+            ipsec[0]["expr"],
+            json!([
+                {"match": {"op": "==", "left": {"ipsec": {"key": "reqid", "dir": "out"}}, "right": 77}},
+                {"accept": null}
+            ])
+        );
+        // Our SA's plaintext is accepted before off-tunnel DNS is dropped,
+        // and both before the protected drop.
+        assert!(position(&egress, "ipsec") < position(&egress, "dns"));
+        assert!(position(&egress, "dns") < position(&egress, "protected"));
+        let tunnel = tagged(&egress, "tunnel");
+        assert_eq!(
+            tunnel[0]["expr"],
+            json!([
+                equal(meta("oif"), json!(9)),
+                equal(meta("oifname"), json!("mvpi0123456789a")),
+                {"accept": null}
+            ])
+        );
+        // DNS is dropped before the server assigns any.
+        assert_eq!(tagged(&egress, "dns").len(), 8);
+        assert!(rules(&objects, MARK_CHAIN).is_empty());
+        assert!(
+            !objects
+                .iter()
+                .any(|o| o.get("chain").is_some_and(|c| c["name"] == MARK_CHAIN))
+        );
+    }
+
+    #[test]
+    fn l2tp_marks_xl2tpd_but_accepts_its_packets_only_once_encrypted() {
+        let id = Uuid::new_v4();
+        let l2tp: SocketAddrV4 = format!("{SERVER}:1701").parse().unwrap();
+        let policy = GuardPolicy::remote_access(
+            &plan(),
+            &ike(),
+            remote(
+                "mvpp0123456789a",
+                Some(78),
+                vec![HelperTransport::L2tp(l2tp)],
+            ),
+        )
+        .unwrap();
+        let objects = policy.objects(id, None);
+        let egress = rules(&objects, CHAIN);
+        assert!(!egress.iter().any(|rule| {
+            rule["expr"]
+                .as_array()
+                .unwrap()
+                .contains(&equal(payload("udp", "dport"), json!(1701)))
+        }));
+        let marks = rules(&objects, MARK_CHAIN);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(
+            marks[0]["expr"],
+            json!([
+                equal(payload("ip", "daddr"), json!(SERVER)),
+                equal(payload("udp", "dport"), json!(1701)),
+                {"mangle": {"key": meta("mark"), "value": routing::table_id(id).get()}}
+            ])
+        );
+        let chain = objects
+            .iter()
+            .find_map(|o| o.get("chain").filter(|c| c["name"] == MARK_CHAIN))
+            .unwrap();
+        assert_eq!(chain["type"], "route");
+        assert_eq!(chain["hook"], "output");
+        assert_eq!(chain["prio"], -150);
+    }
+
+    #[test]
+    fn pptp_needs_no_udp_endpoint_and_accepts_only_roots_marked_control_and_gre() {
+        let id = Uuid::new_v4();
+        let server: Ipv4Addr = SERVER.parse().unwrap();
+        let policy = GuardPolicy::remote_access(
+            &plan(),
+            &[],
+            remote(
+                "mvpp0123456789a",
+                None,
+                vec![
+                    HelperTransport::PptpControl(SocketAddrV4::new(server, 1723)),
+                    HelperTransport::Gre(server),
+                ],
+            ),
+        )
+        .unwrap();
+        let objects = policy.objects(id, None);
+        let egress = rules(&objects, CHAIN);
+        let transports = tagged(&egress, "transport");
+        assert_eq!(transports.len(), 2);
+        assert_eq!(
+            transports[0]["expr"],
+            json!([
+                equal(meta("mark"), json!(routing::table_id(id).get())),
+                equal(payload("ip", "daddr"), json!(SERVER)),
+                equal(payload("tcp", "dport"), json!(1723)),
+                equal(meta("skuid"), json!(0)),
+                {"accept": null}
+            ])
+        );
+        assert_eq!(transports[1]["expr"][2], equal(meta("l4proto"), json!(GRE)));
+        assert!(tagged(&egress, "ipsec").is_empty());
+        assert_eq!(rules(&objects, MARK_CHAIN).len(), 2);
+        // Both directions of both helpers count as the VPN's transport.
+        assert_eq!(tagged(&rules(&objects, SENT_CHAIN), "transport").len(), 2);
+        let received = rules(&objects, RECEIVED_CHAIN);
+        let received = tagged(&received, "transport");
+        assert_eq!(
+            received[0]["expr"][1],
+            equal(payload("tcp", "sport"), json!(1723))
+        );
+    }
+
+    #[test]
+    fn refuses_bad_links_missing_transports_and_mixing_with_openvpn() {
+        for link in [
+            "mvpn0123456789a",
+            "mvpi0123456789",
+            "mvpi0123456789A",
+            "eth0",
+        ] {
+            assert!(
+                GuardPolicy::remote_access(&plan(), &ike(), remote(link, None, vec![])).is_err(),
+                "{link}"
+            );
+        }
+        assert!(
+            GuardPolicy::remote_access(&plan(), &[], remote("mvpi0123456789a", None, vec![]))
+                .is_err()
+        );
+        let unspecified = HelperTransport::Gre(Ipv4Addr::UNSPECIFIED);
+        assert!(
+            GuardPolicy::remote_access(
+                &plan(),
+                &[],
+                remote("mvpp0123456789a", None, vec![unspecified])
+            )
+            .is_err()
+        );
+        let mut mixed =
+            GuardPolicy::remote_access(&plan(), &ike(), remote("mvpi0123456789a", None, vec![]))
+                .unwrap();
+        mixed.transport = Some(TransportProtocol::Udp);
+        assert!(mixed.validate().is_err());
+    }
+
+    #[test]
+    fn journals_keep_the_remote_part_and_older_ones_read_without_it() {
+        let policy = GuardPolicy::remote_access(
+            &plan(),
+            &ike(),
+            remote(
+                "mvpp0123456789a",
+                Some(5),
+                vec![HelperTransport::L2tp(
+                    format!("{SERVER}:1701").parse().unwrap(),
+                )],
+            ),
+        )
+        .unwrap();
+        let text = serde_json::to_string(&policy).unwrap();
+        assert_eq!(serde_json::from_str::<GuardPolicy>(&text).unwrap(), policy);
+        let older = serde_json::to_string(&super::policy()).unwrap();
+        assert!(!older.contains("remote"));
+        assert!(
+            serde_json::from_str::<GuardPolicy>(&older)
+                .unwrap()
+                .remote
+                .is_none()
+        );
+        // Server-assigned DNS: like OpenVPN, the DNS metadata can be dropped.
+        assert!(policy.transport_only().is_ok());
+    }
+
+    #[tokio::test]
+    async fn arms_and_verifies_against_the_listing() {
+        let id = Uuid::new_v4();
+        let server: Ipv4Addr = SERVER.parse().unwrap();
+        let policy = GuardPolicy::remote_access(
+            &plan(),
+            &[],
+            remote(
+                "mvpp0123456789a",
+                None,
+                vec![
+                    HelperTransport::PptpControl(SocketAddrV4::new(server, 1723)),
+                    HelperTransport::Gre(server),
+                ],
+            ),
+        )
+        .unwrap();
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+            elements: None,
+        };
+        firewall.arm(id, &policy).await.unwrap();
+        firewall.verify(id, &policy, None).await.unwrap();
+    }
 }

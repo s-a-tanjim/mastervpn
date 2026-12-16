@@ -101,6 +101,36 @@ pub async fn resolve_remote(
         .ok_or(FailureCode::EndpointResolutionFailed)
 }
 
+/// The approved lookup for an IKEv2, L2TP or PPTP server name: the first
+/// answer `accept` allows (L2TP and PPTP need IPv4), pinned for the session.
+#[cfg(any(windows, target_os = "macos", test))]
+pub async fn resolve_host(
+    host: &str,
+    accept: impl Fn(IpAddr) -> bool,
+    cancel: &watch::Receiver<bool>,
+) -> Result<IpAddr, FailureCode> {
+    let mut cancel = cancel.clone();
+    let answers = tokio::select! {
+        _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
+        found = tokio::time::timeout(OVERALL, tokio::net::lookup_host((host, 0))) => {
+            found
+                .map_err(|_| FailureCode::EndpointResolutionFailed)?
+                .map_err(|_| FailureCode::EndpointResolutionFailed)?
+                .take(65)
+                .collect::<Vec<_>>()
+        }
+    };
+    if answers.is_empty() || answers.len() > 64 || answers.iter().any(|answer| !usable(answer.ip()))
+    {
+        return Err(FailureCode::EndpointResolutionFailed);
+    }
+    answers
+        .iter()
+        .map(SocketAddr::ip)
+        .find(|address| accept(*address))
+        .ok_or(FailureCode::EndpointResolutionFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

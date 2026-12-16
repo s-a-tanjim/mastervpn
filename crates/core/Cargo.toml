@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 zeroize.workspace = true
 base64 = "0.22"
 ipnet = { version = "2", features = ["serde"] }

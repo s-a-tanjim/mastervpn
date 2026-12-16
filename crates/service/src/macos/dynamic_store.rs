@@ -74,6 +74,12 @@ pub(super) fn remove(key: &str) -> io::Result<()> {
     }
 }
 
+/// A Core Foundation property list, such as a connection's status, as a
+/// plain value.
+pub(super) fn value_of(value: &CFType) -> Option<Value> {
+    from_cf(value)
+}
+
 fn wrap(reference: *const std::ffi::c_void) -> CFType {
     // SAFETY: `reference` is a CF object owned by the collection it was read
     // from, which outlives this call; the get rule retains it for the wrapper.

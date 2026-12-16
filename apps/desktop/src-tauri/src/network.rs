@@ -10,6 +10,7 @@ use std::future::Future;
 use uuid::Uuid;
 pub(super) mod authentication;
 pub(super) mod openvpn;
+pub(super) mod remote_access;
 
 pub(super) const ENABLED: bool = cfg!(all(
     any(target_os = "linux", target_os = "macos", windows),

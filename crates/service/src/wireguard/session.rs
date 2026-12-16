@@ -409,7 +409,7 @@ pub(super) fn failure(error: EngineError) -> FailureCode {
     crate::log_warn!("engine", "{error}");
     match error {
         EngineError::EndpointResolution => FailureCode::EndpointResolutionFailed,
-        EngineError::OpenVpnFailure(cause) => cause,
+        EngineError::OpenVpnFailure(cause) | EngineError::RemoteFailure(cause) => cause,
         // The connection ended; the executor's retry policy decides what next.
         EngineError::OpenVpnTunnelClosed => FailureCode::Transport,
         EngineError::Netlink

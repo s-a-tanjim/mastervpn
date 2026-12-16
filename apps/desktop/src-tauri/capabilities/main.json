@@ -29,6 +29,8 @@
     "allow-wireguard-connection-options",
     "allow-openvpn-connection-options",
     "allow-connect-openvpn-profile",
+    "allow-remote-access-connection-options",
+    "allow-connect-remote-access-profile",
     "allow-disconnect-session",
     "allow-authentication-prompt",
     "allow-answer-authentication",

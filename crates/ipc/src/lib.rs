@@ -8,7 +8,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 22;
+pub const PROTOCOL_VERSION: u16 = 23;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -68,6 +68,12 @@ pub enum Command {
         profile_id: String,
         profile_revision: u32,
         configuration: OpenVpnInput,
+    },
+    /// IKEv2, L2TP or PPTP; the protocol is the profile's.
+    ConnectRemoteAccess {
+        profile_id: String,
+        profile_revision: u32,
+        configuration: RemoteAccessInput,
     },
     Disconnect {
         session_id: String,
@@ -137,6 +143,32 @@ pub struct OpenVpnInput {
     pub password: Zeroizing<String>,
     #[serde(default)]
     pub response: Zeroizing<String>,
+}
+
+/// Secret input only; never derive Debug or echo this in a response or log.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteAccessInput {
+    /// The stored `mastervpn-remote-access` document.
+    pub source: Zeroizing<String>,
+    #[serde(default)]
+    pub allow_bootstrap_dns: bool,
+    /// The user's stored per-profile consent to legacy IPsec algorithms.
+    #[serde(default)]
+    pub allow_legacy_crypto: bool,
+    /// Leave the networks this computer is attached to off the tunnel.
+    #[serde(default)]
+    pub allow_lan: bool,
+    pub destinations: Vec<String>,
+    /// Hostname rules, bound to this request's profile revision.
+    #[serde(default)]
+    pub domains: Option<DomainSelection>,
+    #[serde(default)]
+    pub dns: Option<DnsChoice>,
+    #[serde(default)]
+    pub username: Zeroizing<String>,
+    #[serde(default)]
+    pub password: Zeroizing<String>,
 }
 
 #[derive(Serialize, Deserialize)]

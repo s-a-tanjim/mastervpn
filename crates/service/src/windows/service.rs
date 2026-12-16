@@ -19,6 +19,7 @@ use super::{
     SERVICE_NAME,
     openvpn::{Libraries, WindowsOpenVpn},
     pipe,
+    remote::{self, WindowsRemote},
     store::{self, Journal, Record, Startup},
     tunnel::WindowsTunnel,
     wfp,
@@ -53,13 +54,30 @@ fn service_main(_arguments: Vec<OsString>) {
     }
 }
 
+/// The executor a recovered session goes back to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    WireGuard,
+    OpenVpn,
+    Remote,
+}
+
 /// Applies the retained-filter policy at start. Returns the recovered
 /// session's manager and the engine that owned it.
-fn recover(journal: &Journal) -> Result<Option<(Protocol, ConnectionManager)>, Box<dyn Error>> {
-    let retained = wfp::retained()?;
+fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<dyn Error>> {
+    // An IKEv2, L2TP or PPTP connection lives in Windows' connection manager
+    // and outlives this service, as the filters do.
+    let dialled = remote::dialled();
+    let retained = wfp::retained()? || dialled;
     let startup = Startup::decide(retained, journal.read());
     let record = match startup {
         Startup::Idle => {
+            if let Err(error) = remote::remove_leftovers() {
+                crate::log_warn!(
+                    "service",
+                    "Removing an earlier IKEv2, L2TP or PPTP phonebook or hosts entry failed: {error}"
+                );
+            }
             journal.clear()?;
             store::set_session_flag(false)?;
             return Ok(None);
@@ -77,7 +95,13 @@ fn recover(journal: &Journal) -> Result<Option<(Protocol, ConnectionManager)>, B
         record.session_id()
     );
     store::set_session_flag(true)?;
-    Ok(Some((record.protocol(), record.manager(SHARED_OWNER)?)))
+    let owner = match record.protocol() {
+        _ if dialled => Owner::Remote,
+        Protocol::OpenVPN => Owner::OpenVpn,
+        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => Owner::Remote,
+        Protocol::WireGuard => Owner::WireGuard,
+    };
+    Ok(Some((owner, record.manager(SHARED_OWNER)?)))
 }
 
 fn report(
@@ -147,12 +171,14 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             };
             // A retained session goes back to the engine that owned it; any
             // executor's Disconnect releases the same filters.
-            let (wireguard_manager, openvpn_manager) = match recovered {
-                Some((Protocol::OpenVPN, manager)) if libraries.is_some() => {
-                    (ConnectionManager::default(), manager)
+            let idle = ConnectionManager::default;
+            let (wireguard_manager, openvpn_manager, remote_manager) = match recovered {
+                Some((Owner::OpenVpn, manager)) if libraries.is_some() => {
+                    (idle(), manager, idle())
                 }
-                Some((_, manager)) => (manager, ConnectionManager::default()),
-                None => (ConnectionManager::default(), ConnectionManager::default()),
+                Some((Owner::Remote, manager)) => (idle(), idle(), manager),
+                Some((_, manager)) => (manager, idle(), idle()),
+                None => (idle(), idle(), idle()),
             };
             let (handle, executor) = Executor::with_manager(
                 SHARED_OWNER,
@@ -171,6 +197,13 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 ),
                 None => None,
             };
+            // RAS is part of Windows: IKEv2, L2TP and PPTP are always offered.
+            let (remote_handle, remote_executor) = Executor::with_manager(
+                SHARED_OWNER,
+                WindowsRemote::new(Some(Journal::in_directory(&directory))),
+                remote_manager,
+            )
+            .map_err(|_| "The IKEv2, L2TP and PPTP executor could not start.")?;
             // Shared access, like the packaged Linux `serve-network`.
             let mut controller = Controller::shared(pipe::authorize);
             controller.networks.wireguard = Some(handle);
@@ -178,6 +211,9 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 controller.networks.openvpn = Some(handle);
                 executor
             });
+            controller.networks.remote = Some(remote_handle);
+            controller.networks.remote_protocols =
+                vec![Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP];
             let listener = pipe::bind()?;
             report(
                 &status,
@@ -194,12 +230,14 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                     None => false,
                 }
             };
-            let (served, stopped_with, openvpn_cleanup) = tokio::join!(
+            let (served, stopped_with, openvpn_cleanup, remote_stopped) = tokio::join!(
                 pipe::serve(Arc::new(controller), listener, stopped),
                 executor.run_with_network_changes(),
-                openvpn_stopped
+                openvpn_stopped,
+                remote_executor.run_with_network_changes()
             );
-            if stopped_with.cleanup_required || openvpn_cleanup {
+            if stopped_with.cleanup_required || openvpn_cleanup || remote_stopped.cleanup_required
+            {
                 crate::log_warn!(
                     "service",
                     "Stopping with traffic protection retained; Disconnect after the service starts again."

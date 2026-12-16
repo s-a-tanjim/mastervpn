@@ -34,9 +34,11 @@ import {
   readMaterials,
   readSelectedMaterials,
   isProfileFile,
+  protocolTags,
   type MaterialFiles,
 } from "./profile";
 import { MaterialPicker } from "./MaterialPicker";
+import { RemoteAccessForm } from "./RemoteAccessForm";
 
 export function ImportDialog({
   onClose,
@@ -66,6 +68,8 @@ export function ImportDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
+  // Typing an IKEv2, L2TP or PPTP server instead of choosing a file.
+  const [manual, setManual] = useState(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -83,7 +87,7 @@ export function ImportDialog({
       if (input.current) input.current.value = "";
       setError(
         profiles.length === 0
-          ? "Include one WireGuard .conf or OpenVPN .ovpn file. You can select its certificate and key files with it."
+          ? "Include one WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan file. You can select its certificate and key files with it."
           : "Select one VPN configuration at a time, together with its certificate and key files.",
       );
       return;
@@ -220,6 +224,7 @@ export function ImportDialog({
       setPreview(null);
       setRequired(null);
       setLegacy(null);
+      setManual(false);
       setError("");
     } catch (err) {
       if (mounted.current) setError(errorMessage(err));
@@ -237,7 +242,9 @@ export function ImportDialog({
             ? "Select certificate files"
             : legacy
               ? "Allow legacy encryption?"
-              : "Add a connection"
+              : manual
+                ? "Add a server"
+                : "Add a connection"
       }
       onClose={onClose}
       busy={busy}
@@ -315,6 +322,11 @@ export function ImportDialog({
                 {preview.summary.protocol} configuration
               </strong>
             </div>
+            {protocolTags(preview.summary).map((tag) => (
+              <Badge key={tag} variant="secondary">
+                {tag}
+              </Badge>
+            ))}
             <Badge variant="outline">
               <span
                 aria-hidden="true"
@@ -351,7 +363,7 @@ export function ImportDialog({
             </Detail>
             <Detail label="DNS" mono={preview.summary.dnsServers.length > 0}>
               {preview.summary.dnsServers.join(", ") ||
-                (preview.summary.protocol === "OpenVPN"
+                (preview.summary.protocol !== "WireGuard"
                   ? "Proposed by the server"
                   : "Not specified")}
             </Detail>
@@ -402,13 +414,31 @@ export function ImportDialog({
             </Button>
           </ModalFooter>
         </form>
+      ) : manual ? (
+        <RemoteAccessForm
+          busy={busy}
+          error={error}
+          onBack={() => {
+            setManual(false);
+            setError("");
+          }}
+          onContinue={(document, server) =>
+            void start(
+              new File([document], `${server || "VPN"}.json`, {
+                type: "application/json",
+              }),
+              [],
+              false,
+            )
+          }
+        />
       ) : (
         <>
           <input
             ref={input}
             className="sr-only"
             type="file"
-            accept=".conf,.ovpn,.pem,.crt,.cer,.key,.txt"
+            accept=".conf,.ovpn,.sswan,.pem,.crt,.cer,.key,.txt"
             multiple
             aria-label="Choose VPN configuration"
             onChange={(e) => void readFiles([...(e.target.files ?? [])])}
@@ -440,15 +470,27 @@ export function ImportDialog({
                 : "Drop your VPN configuration here"}
             </h3>
             <p className="max-w-sm text-sm text-muted-foreground">
-              WireGuard .conf or OpenVPN .ovpn. Add the certificate and key
-              files too if your profile came with them.
+              WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan. Add the
+              certificate and key files too if your profile came with them.
             </p>
-            <Button
-              onClick={() => input.current?.click()}
-              disabled={busy || !isDesktop()}
-            >
-              Choose files
-            </Button>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button
+                onClick={() => input.current?.click()}
+                disabled={busy || !isDesktop()}
+              >
+                Choose files
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setError("");
+                  setManual(true);
+                }}
+                disabled={busy || !isDesktop()}
+              >
+                Add IKEv2, L2TP or PPTP
+              </Button>
+            </div>
           </div>
           {!isDesktop() && (
             <p className="rounded-md border bg-muted px-3 py-2 text-xs text-muted-foreground">

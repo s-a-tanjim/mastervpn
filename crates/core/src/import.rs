@@ -3,6 +3,7 @@ use crate::{
     config::{ImportError, ValidatedProfile, parse_profile},
     model::{EditableSettings, MaterialKind, ProfileSummary},
     openvpn::profile::{OpenVpnDraft, OpenVpnProfile},
+    remote_access::{self, RemoteAccessProfile},
 };
 use serde::Deserialize;
 use ts_rs::TS;
@@ -11,6 +12,7 @@ use zeroize::Zeroizing;
 pub enum ImportedProfile {
     WireGuard(ValidatedProfile),
     OpenVpn(OpenVpnProfile),
+    RemoteAccess(Box<RemoteAccessProfile>),
 }
 
 /// Explicitly selected file content. Never contains a filesystem capability.
@@ -39,6 +41,10 @@ pub fn start_import_with(
     if is_wireguard(&source) {
         return parse_profile(source).map(|p| ImportDraft::Ready(p.into()));
     }
+    if remote_access::is_json(&source) {
+        return remote_access_import(&source, allow_legacy)
+            .map(|p| ImportDraft::Ready(ImportedProfile::RemoteAccess(Box::new(p))));
+    }
     let draft = OpenVpnDraft::prepare_with(source, allow_legacy)?;
     if draft.required().is_empty() {
         draft
@@ -56,6 +62,7 @@ pub fn legacy_requirement(source: Zeroizing<String>) -> Result<Vec<String>, Impo
     let algorithms = match &draft {
         ImportDraft::Ready(ImportedProfile::OpenVpn(profile)) => profile.legacy_algorithms(),
         ImportDraft::NeedsMaterial(draft) => draft.legacy_algorithms(),
+        ImportDraft::Ready(ImportedProfile::RemoteAccess(profile)) => profile.legacy_algorithms(),
         ImportDraft::Ready(ImportedProfile::WireGuard(_)) => &[],
     };
     Ok(algorithms.iter().map(|&name| name.to_owned()).collect())
@@ -80,12 +87,14 @@ impl ProfileSource for ImportedProfile {
         match self {
             Self::WireGuard(profile) => &profile.summary,
             Self::OpenVpn(profile) => profile.summary(),
+            Self::RemoteAccess(profile) => profile.summary(),
         }
     }
     fn source(&self) -> &Zeroizing<String> {
         match self {
             Self::WireGuard(profile) => &profile.source,
             Self::OpenVpn(profile) => profile.source(),
+            Self::RemoteAccess(profile) => profile.source(),
         }
     }
 }
@@ -94,6 +103,7 @@ impl ImportedProfile {
         match self {
             Self::WireGuard(profile) => EditableSettings::WireGuard(profile.wireguard.settings()),
             Self::OpenVpn(profile) => EditableSettings::OpenVPN(profile.settings()),
+            Self::RemoteAccess(profile) => EditableSettings::RemoteAccess(profile.settings()),
         }
     }
 
@@ -106,6 +116,9 @@ impl ImportedProfile {
             (Self::OpenVpn(profile), EditableSettings::OpenVPN(settings)) => {
                 profile.with_settings(settings).map(Self::OpenVpn)
             }
+            (Self::RemoteAccess(profile), EditableSettings::RemoteAccess(settings)) => profile
+                .with_settings(settings)
+                .map(|profile| Self::RemoteAccess(Box::new(profile))),
             _ => Err(ImportError {
                 message: "Import a new profile to change its VPN protocol.".into(),
             }),
@@ -117,12 +130,13 @@ impl ImportedProfile {
         match self {
             Self::WireGuard(_) => Ok(()),
             Self::OpenVpn(profile) => profile.validate_at(now),
+            Self::RemoteAccess(profile) => profile.validate_at(now),
         }
     }
 
     pub fn server_checks(&self) -> Vec<crate::model::ServerCheck> {
         match self {
-            Self::WireGuard(_) => vec![],
+            Self::WireGuard(_) | Self::RemoteAccess(_) => vec![],
             Self::OpenVpn(profile) => profile.server_checks(),
         }
     }
@@ -132,6 +146,10 @@ impl ImportedProfile {
         match self {
             Self::WireGuard(_) => vec![],
             Self::OpenVpn(profile) => profile.import_notes(),
+            Self::RemoteAccess(profile) => profile
+                .unsupported_on(remote_access::Platform::current())
+                .map(|reason| vec![reason.to_owned()])
+                .unwrap_or_default(),
         }
     }
 
@@ -140,6 +158,9 @@ impl ImportedProfile {
             Self::WireGuard(profile) => Ok(profile),
             Self::OpenVpn(_) => Err(
                 "These controls require WireGuard. Use the OpenVPN connection options for this profile.",
+            ),
+            Self::RemoteAccess(_) => Err(
+                "These controls require WireGuard. Use the connection options for this profile.",
             ),
         }
     }
@@ -164,6 +185,9 @@ pub fn parse_import_with(
 ) -> Result<ImportedProfile, ImportError> {
     if is_wireguard(&source) {
         parse_profile(source).map(ImportedProfile::WireGuard)
+    } else if remote_access::is_json(&source) {
+        RemoteAccessProfile::parse_with(source, allow_legacy)
+            .map(|profile| ImportedProfile::RemoteAccess(Box::new(profile)))
     } else {
         OpenVpnProfile::parse_with(source, allow_legacy).map(ImportedProfile::OpenVpn)
     }
@@ -176,4 +200,17 @@ fn is_wireguard(source: &str) -> bool {
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with(['#', ';']));
     first.is_some_and(|line| line.starts_with('['))
+}
+
+/// A MasterVPN remote-access document, or a strongSwan `.sswan` file turned into one.
+fn remote_access_import(
+    source: &str,
+    allow_legacy: bool,
+) -> Result<RemoteAccessProfile, ImportError> {
+    let canonical = source.contains(&format!("\"{}\"", remote_access::FORMAT));
+    if canonical {
+        RemoteAccessProfile::parse_with(Zeroizing::new(source.to_owned()), allow_legacy)
+    } else {
+        RemoteAccessProfile::from_document(remote_access::from_sswan(source)?, allow_legacy)
+    }
 }

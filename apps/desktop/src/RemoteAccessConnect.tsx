@@ -1,0 +1,319 @@
+import { useEffect, useId, useRef, useState } from "react";
+import { Eye, EyeOff, Power } from "lucide-react";
+import type {
+  DnsChoice,
+  RemoteAccessConnectInput,
+  RemoteAccessConnectionOptions,
+} from "./bindings/models";
+import { Modal, ModalFooter } from "./Modal";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
+import { Spinner } from "@/components/ui/spinner";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  CheckboxCard,
+  FormError,
+  FormField,
+} from "@/components/app/form-field";
+import { settingsList } from "./ProfileEditor";
+import { errorMessage } from "./bridge";
+import { RoutingMapReview } from "./RoutingMapReview";
+import {
+  LAN_ACCESS_DESCRIPTION,
+  LAN_ACCESS_TITLE,
+  loadAllowLan,
+  storeAllowLan,
+} from "./lan-access";
+import type { ConnectRouting } from "./routing-plan";
+import { protocolTags } from "./profile";
+
+type Mode = "full" | "ipv4" | "split" | "map";
+
+/** The destinations a mode sends. L2TP and PPTP carry IPv4 only. */
+export function remoteDestinations(
+  mode: Mode,
+  ipv6: boolean,
+  mapped: string[] | null,
+  typed: string,
+): string[] {
+  if (mode === "map" && mapped) return mapped;
+  if (mode === "split") return settingsList(typed);
+  return mode === "full" && ipv6 ? ["0.0.0.0/0", "::/0"] : ["0.0.0.0/0"];
+}
+
+export function RemoteAccessConnect({
+  options,
+  routing = null,
+  dns,
+  unavailable,
+  onClose,
+  onConnect,
+}: {
+  options: RemoteAccessConnectionOptions;
+  routing?: ConnectRouting | null;
+  dns: DnsChoice;
+  unavailable: string;
+  onClose: () => void;
+  onConnect: (input: RemoteAccessConnectInput) => Promise<string | null>;
+}) {
+  const summary = options.profile.summary;
+  const ipv6 = summary.protocol === "IKEv2";
+  const blocked = options.unavailable ?? unavailable;
+  const [allowDns, setAllowDns] = useState(false);
+  const needsDns = options.requiresBootstrapDns;
+  const mapped = routing?.destinations ?? null;
+  const [mode, setMode] = useState<Mode>(
+    mapped ? "map" : ipv6 ? "full" : "ipv4",
+  );
+  const [destinations, setDestinations] = useState("");
+  const [allowLan, setAllowLan] = useState(() =>
+    loadAllowLan(options.profile.id),
+  );
+  const savedUsername = options.savedUsername ?? null;
+  const canRemember = options.profile.storage === "keychain";
+  const [remember, setRemember] = useState(savedUsername !== null);
+  const rememberId = useId();
+  const [showPassword, setShowPassword] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const username = useRef<HTMLInputElement>(null);
+  const password = useRef<HTMLInputElement>(null);
+  const working = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  async function submit() {
+    if (working.current || blocked || (needsDns && !allowDns)) return;
+    working.current = true;
+    setBusy(true);
+    setError("");
+    const input: RemoteAccessConnectInput = {
+      expectedRevision: options.profile.revision,
+      allowBootstrapDns: needsDns && allowDns,
+      allowLan,
+      destinations: remoteDestinations(mode, ipv6, mapped, destinations),
+      domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
+      dns: { ...dns, servers: [...dns.servers] },
+      username: username.current?.value ?? "",
+      password: password.current?.value ?? "",
+      rememberCredentials: options.requiresPassword && canRemember && remember,
+    };
+    if (username.current) username.current.value = "";
+    if (password.current) password.current.value = "";
+    setShowPassword(false);
+    try {
+      const result = await onConnect(input);
+      if (mounted.current) {
+        if (result) setError(result);
+        else onClose();
+      }
+    } catch (error) {
+      if (mounted.current) setError(errorMessage(error));
+    } finally {
+      input.username = "";
+      input.password = "";
+      working.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  const tags = protocolTags(summary);
+  return (
+    <Modal
+      title={`Connect ${options.profile.name}`}
+      busy={busy}
+      onClose={onClose}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="outline">{summary.protocol}</Badge>
+        <span className="network-value text-sm">{summary.endpoints[0]}</span>
+        {tags.map((tag) => (
+          <Badge key={tag} variant="secondary">
+            {tag}
+          </Badge>
+        ))}
+      </div>
+      <form
+        className="grid gap-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+      >
+        {needsDns && (
+          <CheckboxCard
+            checked={allowDns}
+            disabled={busy || !!blocked}
+            onCheckedChange={setAllowDns}
+            title="Allow system DNS lookup for this connection"
+            description="The server name is looked up outside the VPN once; the address stays fixed for this session."
+          />
+        )}
+        <FormField label="Traffic to protect">
+          {(id) => (
+            <NativeSelect
+              id={id}
+              className="w-full"
+              value={mode}
+              disabled={busy}
+              onChange={(event) =>
+                setMode(
+                  event.target.value === "map" && mapped
+                    ? "map"
+                    : event.target.value === "split"
+                      ? "split"
+                      : event.target.value === "full" && ipv6
+                        ? "full"
+                        : "ipv4",
+                )
+              }
+            >
+              {mapped && (
+                <NativeSelectOption value="map">
+                  Saved routing map
+                </NativeSelectOption>
+              )}
+              {ipv6 && (
+                <NativeSelectOption value="full">
+                  All IPv4 and IPv6 traffic
+                </NativeSelectOption>
+              )}
+              <NativeSelectOption value="ipv4">
+                {ipv6 ? "All IPv4 traffic" : "All traffic (IPv6 blocked)"}
+              </NativeSelectOption>
+              <NativeSelectOption value="split">
+                Selected destinations
+              </NativeSelectOption>
+            </NativeSelect>
+          )}
+        </FormField>
+        <RoutingMapReview routing={routing} active={mode === "map"} />
+        {mode === "split" && (
+          <FormField
+            label="Protected destinations"
+            description="CIDRs, separated by commas or lines."
+          >
+            {(id) => (
+              <Textarea
+                id={id}
+                className="font-mono text-[13px]"
+                value={destinations}
+                onChange={(event) => setDestinations(event.target.value)}
+                rows={3}
+                maxLength={16384}
+                required
+                disabled={busy}
+                spellCheck={false}
+                placeholder={
+                  ipv6 ? "10.20.0.0/16, 2001:db8:20::/48" : "10.20.0.0/16"
+                }
+              />
+            )}
+          </FormField>
+        )}
+        <CheckboxCard
+          checked={allowLan}
+          disabled={busy || !!blocked}
+          onCheckedChange={(value) => {
+            setAllowLan(value);
+            storeAllowLan(options.profile.id, value);
+          }}
+          title={LAN_ACCESS_TITLE}
+          description={LAN_ACCESS_DESCRIPTION}
+        />
+        {options.requiresPassword && (
+          <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
+            <FieldLegend className="mb-0 px-1 text-sm">Credentials</FieldLegend>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <FormField label="Username">
+                {(id) => (
+                  <Input
+                    id={id}
+                    ref={username}
+                    defaultValue={savedUsername ?? undefined}
+                    autoComplete="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    maxLength={255}
+                    required
+                  />
+                )}
+              </FormField>
+              <FormField label="Password">
+                {(id) => (
+                  <div className="relative">
+                    <Input
+                      id={id}
+                      className="pr-9"
+                      ref={password}
+                      type={showPassword ? "text" : "password"}
+                      autoComplete="off"
+                      maxLength={255}
+                      placeholder={savedUsername !== null ? "Saved" : undefined}
+                      required={savedUsername === null}
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      className="absolute top-1/2 right-0.5 -translate-y-1/2 text-muted-foreground"
+                      aria-label={
+                        showPassword ? "Hide password" : "Show password"
+                      }
+                      aria-pressed={showPassword}
+                      onClick={() => setShowPassword((shown) => !shown)}
+                    >
+                      {showPassword ? <EyeOff /> : <Eye />}
+                    </Button>
+                  </div>
+                )}
+              </FormField>
+            </div>
+            {canRemember && (
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id={rememberId}
+                  checked={remember}
+                  onCheckedChange={(value) => setRemember(value === true)}
+                />
+                <Label htmlFor={rememberId} className="font-normal">
+                  Remember username and password
+                </Label>
+              </div>
+            )}
+          </FieldSet>
+        )}
+        {(error || blocked) && <FormError>{error || blocked}</FormError>}
+        <ModalFooter>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={busy}
+            onClick={onClose}
+          >
+            Cancel
+          </Button>
+          <Button
+            disabled={busy || Boolean(blocked) || (needsDns && !allowDns)}
+          >
+            {busy ? <Spinner /> : <Power />}
+            {busy ? "Sending request…" : "Connect"}
+          </Button>
+        </ModalFooter>
+      </form>
+    </Modal>
+  );
+}

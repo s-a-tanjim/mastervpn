@@ -14,6 +14,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { FormError, FormField, HelpText } from "@/components/app/form-field";
 import { OpenVpnFields } from "./OpenVpnFields";
+import { RemoteAccessFields } from "./RemoteAccessFields";
 import { Detail, ProfileDetails } from "./views/ProfileDetails";
 
 /** Commas or lines separate list values; native validation remains authoritative. */
@@ -43,7 +44,11 @@ export function ProfileEditor({
   const [addresses, setAddresses] = useState(
     wireguard?.addresses.join("\n") ?? "",
   );
-  const [dns, setDns] = useState(wireguard?.dnsServers.join("\n") ?? "");
+  const remote =
+    initial.settings.protocol === "RemoteAccess" ? initial.settings : null;
+  const [dns, setDns] = useState(
+    (wireguard?.dnsServers ?? remote?.dnsServers ?? []).join("\n"),
+  );
   const [routes, setRoutes] = useState(
     wireguard?.peers.map((peer) => peer.allowedIps.join("\n")) ?? [],
   );
@@ -92,7 +97,9 @@ export function ProfileEditor({
                   allowedIps: settingsList(routes[index]),
                 })),
               }
-            : settings,
+            : settings.protocol === "RemoteAccess"
+              ? { ...settings, dnsServers: settingsList(dns) }
+              : settings,
         );
         if (!mounted.current) {
           await backend.discard(result.token);
@@ -124,7 +131,9 @@ export function ProfileEditor({
           : "Changes apply the next time this profile connects."}{" "}
         {settings.protocol === "WireGuard"
           ? "Import a new profile to change keys or add/remove peers."
-          : "Import a new profile to change authentication or TLS settings."}
+          : settings.protocol === "RemoteAccess"
+            ? "Add a new profile to change the type, sign-in or keys."
+            : "Import a new profile to change authentication or TLS settings."}
       </ModalDescription>
       <form
         className="grid gap-4"
@@ -191,6 +200,19 @@ export function ProfileEditor({
               <ArrowLeft /> Back to settings
             </Button>
           </>
+        ) : settings.protocol === "RemoteAccess" ? (
+          <RemoteAccessFields
+            settings={settings}
+            dns={dns}
+            busy={busy}
+            onDns={setDns}
+            onChange={(next) =>
+              setSettings({
+                ...next,
+                protocol: "RemoteAccess",
+              } as typeof settings)
+            }
+          />
         ) : settings.protocol === "OpenVPN" ? (
           <OpenVpnFields
             settings={settings}

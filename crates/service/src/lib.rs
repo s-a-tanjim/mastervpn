@@ -22,10 +22,20 @@ mod liveness;
 mod network_changes;
 #[cfg(any(windows, test))]
 mod openvpn_session_config;
+#[cfg(any(networked, test))]
+pub mod remote_access;
+/// The macOS remote-access engine's pure parts, tested on every Unix host.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod remote_access_macos;
+/// The Windows remote-access engine's pure parts, tested on every host.
+#[cfg(any(windows, test))]
+mod remote_access_windows;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_journal;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod strongswan_vici;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_socket;
 #[cfg(target_os = "linux")]
@@ -54,6 +64,9 @@ type OpenVpnConfiguration = openvpn::Configuration;
 type OpenVpnConfiguration = windows::OpenVpnConfiguration;
 #[cfg(target_os = "macos")]
 type OpenVpnConfiguration = std::convert::Infallible;
+/// IKEv2, L2TP and PPTP share one executor per platform.
+#[cfg(networked)]
+type RemoteAccessConfiguration = remote_access::Request;
 
 /// Identity from the transport's peer credentials, never from a request field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,10 +109,22 @@ pub struct Controller {
 struct Networks {
     wireguard: Option<executor::Handle<WireGuardConfiguration>>,
     openvpn: Option<executor::Handle<OpenVpnConfiguration>>,
+    /// IKEv2, L2TP and PPTP, with the protocols this host can run.
+    remote: Option<executor::Handle<RemoteAccessConfiguration>>,
+    remote_protocols: Vec<mastervpn_core::model::Protocol>,
     // Serializes the idle check of one engine with the other's connect acceptance.
     connect: tokio::sync::Mutex<()>,
-    // Shown while both are idle, so the last outcome (such as a failure) stays visible.
-    last: std::sync::Mutex<Option<mastervpn_core::model::Protocol>>,
+    // Shown while all are idle, so the last outcome (such as a failure) stays visible.
+    last: std::sync::Mutex<Option<Engine>>,
+}
+
+/// One executor; the remote-access one serves three protocols.
+#[cfg(networked)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Engine {
+    WireGuard,
+    OpenVpn,
+    RemoteAccess,
 }
 
 #[cfg(networked)]
@@ -117,31 +142,42 @@ fn engaged(snapshot: &ConnectionSnapshot) -> bool {
 impl Networks {
     fn snapshots(
         &self,
-    ) -> impl Iterator<
-        Item = (
-            mastervpn_core::model::Protocol,
-            &tokio::sync::watch::Receiver<ConnectionSnapshot>,
-        ),
-    > {
-        use mastervpn_core::model::Protocol;
+    ) -> impl Iterator<Item = (Engine, &tokio::sync::watch::Receiver<ConnectionSnapshot>)> {
         let wireguard = self
             .wireguard
             .as_ref()
-            .map(|handle| (Protocol::WireGuard, &handle.snapshots));
+            .map(|handle| (Engine::WireGuard, &handle.snapshots));
         let openvpn = self
             .openvpn
             .as_ref()
-            .map(|handle| (Protocol::OpenVPN, &handle.snapshots));
-        wireguard.into_iter().chain(openvpn)
+            .map(|handle| (Engine::OpenVpn, &handle.snapshots));
+        let remote = self
+            .remote
+            .as_ref()
+            .map(|handle| (Engine::RemoteAccess, &handle.snapshots));
+        wireguard.into_iter().chain(openvpn).chain(remote)
+    }
+
+    fn any(&self) -> bool {
+        self.wireguard.is_some() || self.openvpn.is_some() || self.remote.is_some()
     }
 
     fn protocols(&self) -> Vec<mastervpn_core::model::Protocol> {
-        self.snapshots().map(|(protocol, _)| protocol).collect()
+        use mastervpn_core::model::Protocol;
+        let mut protocols = Vec::new();
+        for (engine, _) in self.snapshots() {
+            match engine {
+                Engine::WireGuard => protocols.push(Protocol::WireGuard),
+                Engine::OpenVpn => protocols.push(Protocol::OpenVPN),
+                Engine::RemoteAccess => protocols.extend(self.remote_protocols.iter().cloned()),
+            }
+        }
+        protocols
     }
 
     fn current(&self) -> Result<ConnectionSnapshot, ErrorCode> {
         let mut chosen = None;
-        for (protocol, snapshots) in self.snapshots() {
+        for (engine, snapshots) in self.snapshots() {
             // A closed sender means the executor stopped: never report it as idle.
             snapshots
                 .has_changed()
@@ -150,12 +186,11 @@ impl Networks {
             if engaged(&snapshot) {
                 return Ok(snapshot);
             }
-            let last = self
+            let last = *self
                 .last
                 .lock()
-                .map_err(|_| ErrorCode::NetworkingUnavailable)?
-                .clone();
-            if chosen.is_none() || last == Some(protocol) {
+                .map_err(|_| ErrorCode::NetworkingUnavailable)?;
+            if chosen.is_none() || last == Some(engine) {
                 chosen = Some(snapshot);
             }
         }
@@ -165,18 +200,18 @@ impl Networks {
     /// Hold the returned guard until the chosen engine has accepted or refused.
     async fn begin_connect(
         &self,
-        protocol: mastervpn_core::model::Protocol,
+        engine: Engine,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, ErrorCode> {
         let guard = self.connect.lock().await;
         for (other, snapshots) in self.snapshots() {
-            if other != protocol && engaged(&snapshots.borrow()) {
+            if other != engine && engaged(&snapshots.borrow()) {
                 return Err(ErrorCode::Busy);
             }
         }
         *self
             .last
             .lock()
-            .map_err(|_| ErrorCode::NetworkingUnavailable)? = Some(protocol);
+            .map_err(|_| ErrorCode::NetworkingUnavailable)? = Some(engine);
         Ok(guard)
     }
 
@@ -192,11 +227,25 @@ impl Networks {
                 .as_ref()
                 .is_some_and(|identity| identity.id == session)
         };
-        match (&self.wireguard, &self.openvpn) {
-            (_, Some(handle)) if owns(&handle.snapshots) => handle.disconnect(owner, session).await,
-            (Some(handle), _) => handle.disconnect(owner, session).await,
-            (None, Some(handle)) => handle.disconnect(owner, session).await,
-            (None, None) => Err(executor::Error::Unavailable),
+        if let Some(handle) = &self.openvpn
+            && owns(&handle.snapshots)
+        {
+            return handle.disconnect(owner, session).await;
+        }
+        if let Some(handle) = &self.remote
+            && owns(&handle.snapshots)
+        {
+            return handle.disconnect(owner, session).await;
+        }
+        // No owner: the first engine answers with its own stale-session error.
+        if let Some(handle) = &self.wireguard {
+            handle.disconnect(owner, session).await
+        } else if let Some(handle) = &self.openvpn {
+            handle.disconnect(owner, session).await
+        } else if let Some(handle) = &self.remote {
+            handle.disconnect(owner, session).await
+        } else {
+            Err(executor::Error::Unavailable)
         }
     }
 }
@@ -319,11 +368,8 @@ impl Controller {
             return Ok(Reply::Logs(logging::read(after)));
         }
         #[cfg(networked)]
-        if self.networks.wireguard.is_some() || self.networks.openvpn.is_some() {
-            use mastervpn_core::{
-                connection::{ProfileRef, model::ProtectionMode},
-                model::Protocol,
-            };
+        if self.networks.any() {
+            use mastervpn_core::connection::{ProfileRef, model::ProtectionMode};
             let networks = &self.networks;
             let snapshot = match command {
                 Command::Status {} => networks.current()?,
@@ -374,7 +420,7 @@ impl Controller {
                         log_warn!("request", "Refused the WireGuard profile: {error}");
                         ErrorCode::InvalidProfile
                     })?;
-                    let _exclusive = networks.begin_connect(Protocol::WireGuard).await?;
+                    let _exclusive = networks.begin_connect(Engine::WireGuard).await?;
                     handle
                         .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
                         .await
@@ -416,7 +462,7 @@ impl Controller {
                         log_warn!("request", "Refused the OpenVPN profile: {error}");
                         ErrorCode::InvalidProfile
                     })?;
-                    let _exclusive = networks.begin_connect(Protocol::OpenVPN).await?;
+                    let _exclusive = networks.begin_connect(Engine::OpenVpn).await?;
                     handle
                         .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
                         .await
@@ -425,6 +471,57 @@ impl Controller {
                 // The macOS controller links no OpenVPN engine.
                 #[cfg(target_os = "macos")]
                 Command::ConnectOpenVpn { .. } => return Err(ErrorCode::NetworkingUnavailable),
+                Command::ConnectRemoteAccess {
+                    profile_id,
+                    profile_revision,
+                    configuration,
+                } => {
+                    let Some(handle) = &networks.remote else {
+                        return Err(ErrorCode::NetworkingUnavailable);
+                    };
+                    self.throttle()?;
+                    let profile = ProfileRef::new(&profile_id, profile_revision)
+                        .map_err(|_| ErrorCode::InvalidProfile)?;
+                    let local = if configuration.allow_lan {
+                        local_networks()
+                    } else {
+                        Vec::new()
+                    };
+                    let request = remote_access::Request::parse(
+                        configuration,
+                        &local,
+                        mastervpn_core::remote_access::Platform::current(),
+                    )
+                    .map_err(|error| {
+                        log_warn!("request", "Refused the remote-access profile: {error}");
+                        ErrorCode::InvalidProfile
+                    })?;
+                    let protocol = request.protocol().model();
+                    if !networks.remote_protocols.contains(&protocol) {
+                        log_warn!(
+                            "request",
+                            "Refused {}: this controller cannot run it.",
+                            request.protocol().label()
+                        );
+                        return Err(ErrorCode::NetworkingUnavailable);
+                    }
+                    log_info!(
+                        "request",
+                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}.",
+                        request.protocol().label(),
+                        request.routes.destinations().len(),
+                        if request.local.is_empty() {
+                            "tunneled"
+                        } else {
+                            "direct"
+                        },
+                    );
+                    let _exclusive = networks.begin_connect(Engine::RemoteAccess).await?;
+                    handle
+                        .connect(peer_uid, profile, ProtectionMode::WhileActive, request)
+                        .await
+                        .map_err(control_error)?
+                }
                 Command::Disconnect { session_id } => {
                     log_info!("request", "Disconnect session {session_id}.");
                     networks
@@ -502,7 +599,7 @@ impl Controller {
 
     #[cfg(networked)]
     fn request_limit(&self) -> usize {
-        if self.networks.wireguard.is_some() || self.networks.openvpn.is_some() {
+        if self.networks.any() {
             mastervpn_ipc::frame::MAX_MESSAGE_BYTES
         } else {
             mastervpn_ipc::frame::MAX_STATUS_BYTES
@@ -516,6 +613,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Status {} => "status",
         Command::Connect { .. } => "connect",
         Command::ConnectOpenVpn { .. } => "connect-openvpn",
+        Command::ConnectRemoteAccess { .. } => "connect-remote-access",
         Command::Disconnect { .. } => "disconnect",
         Command::Authentication { .. } => "authentication",
         Command::AnswerAuthentication { .. } => "answer-authentication",

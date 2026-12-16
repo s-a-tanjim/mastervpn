@@ -1,13 +1,18 @@
 //! The LaunchDaemon: serves the controller on a Unix socket and drives the
 //! shared executor with the [`MacTunnel`] adapter. UNVERIFIED on a real Mac.
-use super::{authorization, guard, net, store, tunnel::MacTunnel};
+use super::{
+    authorization, guard, net,
+    remote::{self, MacRemote},
+    store,
+    tunnel::MacTunnel,
+};
 use crate::{
     Controller, SHARED_OWNER,
     executor::Executor,
     session_journal::{Journal, Record, Startup},
     unix_socket::{Slots, bind, require_root, validate_directory},
 };
-use mastervpn_core::connection::ConnectionManager;
+use mastervpn_core::{connection::ConnectionManager, model::Protocol};
 use mastervpn_ipc::frame;
 use std::{
     error::Error,
@@ -139,7 +144,11 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
     Ok(())
 }
 
-async fn recover(journal: &Journal, directory: &Path) -> Result<ConnectionManager, Box<dyn Error>> {
+/// The recovered session's manager and the protocol whose engine owned it.
+async fn recover(
+    journal: &Journal,
+    directory: &Path,
+) -> Result<(Protocol, ConnectionManager), Box<dyn Error>> {
     let retained = guard::retained().await?;
     match Startup::decide(retained, journal.read()) {
         Startup::Idle => {
@@ -147,8 +156,14 @@ async fn recover(journal: &Journal, directory: &Path) -> Result<ConnectionManage
             // traffic, only clutter. Remove it before forgetting the session.
             net::delete_recorded_endpoint_routes(directory).await?;
             net::remove_dns()?;
+            if let Err(error) = remote::remove_leftovers(directory).await {
+                crate::log_warn!(
+                    "service",
+                    "An earlier IKEv2 or L2TP session's helpers could not be removed: {error}"
+                );
+            }
             journal.clear()?;
-            Ok(ConnectionManager::default())
+            Ok((Protocol::WireGuard, ConnectionManager::default()))
         }
         startup => {
             let record = match startup {
@@ -164,7 +179,7 @@ async fn recover(journal: &Journal, directory: &Path) -> Result<ConnectionManage
                 "MasterVPN traffic protection from an earlier run is still active (session {}). Disconnect to release it.",
                 record.session_id()
             );
-            Ok(record.manager(SHARED_OWNER)?)
+            Ok((record.protocol(), record.manager(SHARED_OWNER)?))
         }
     }
 }
@@ -201,20 +216,39 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .build()?;
     runtime.block_on(async {
         let journal = Journal::in_directory(&directory);
-        let manager = recover(&journal, &directory).await?;
+        let (protocol, manager) = recover(&journal, &directory).await?;
+        // A retained session goes back to the engine that owned it.
+        let (wireguard_manager, remote_manager) = match protocol {
+            Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => {
+                (ConnectionManager::default(), manager)
+            }
+            Protocol::WireGuard | Protocol::OpenVPN => (manager, ConnectionManager::default()),
+        };
         let (handle, executor) = Executor::with_manager(
             SHARED_OWNER,
             MacTunnel::new(directory.clone(), Some(journal)),
-            manager,
+            wireguard_manager,
         )
         .map_err(|_| "The connection executor could not start.")?;
+        let (remote_handle, remote_executor) = Executor::with_manager(
+            SHARED_OWNER,
+            MacRemote::new(directory.clone(), Some(Journal::in_directory(&directory))),
+            remote_manager,
+        )
+        .map_err(|_| "The remote-access executor could not start.")?;
         let mut controller = Controller::shared(authorization::authorize);
         controller.networks.wireguard = Some(handle);
+        controller.networks.remote = Some(remote_handle);
+        controller.networks.remote_protocols = remote::available_protocols();
         let (listener, _socket) = bind()?;
-        // Serving ends the controller (its last handle to the executor), which
-        // then cancels and reconciles before returning.
-        let (served, stopped) = tokio::join!(serve(controller, listener), executor.run_with_network_changes());
-        if stopped.cleanup_required {
+        // Serving ends the controller (its last handle to each executor),
+        // which then cancel and reconcile before returning.
+        let (served, stopped, remote_stopped) = tokio::join!(
+            serve(controller, listener),
+            executor.run_with_network_changes(),
+            remote_executor.run_with_network_changes()
+        );
+        if stopped.cleanup_required || remote_stopped.cleanup_required {
             crate::log_warn!(
                 "service",
                 "Stopping with traffic protection retained; Disconnect after the service starts again."
@@ -225,9 +259,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })
 }
 
-/// "Restore networking": removes the MasterVPN pf anchor, the endpoint
-/// routes and DNS entry a session left, and the journal. For administrators and
-/// the uninstaller; touches nothing else.
+/// "Restore networking": stops a charon and removes the L2TP service a
+/// session left, then removes the MasterVPN pf anchor, the endpoint routes and
+/// DNS entry, and the journal. For administrators and the uninstaller;
+/// touches nothing else.
 pub fn restore_networking() -> io::Result<()> {
     require_root()?;
     let directory = store::ensure_directory()?;
@@ -235,6 +270,7 @@ pub fn restore_networking() -> io::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        remote::remove_leftovers(&directory).await?;
         guard::remove_owned(&directory).await?;
         net::delete_recorded_endpoint_routes(&directory).await
     })?;
@@ -243,8 +279,9 @@ pub fn restore_networking() -> io::Result<()> {
 }
 
 /// Whether a session holds, or may still hold, this Mac's networking: the pf
-/// guard has rules or the journal names a session. Read directly, without the
-/// daemon, so an installer can ask even when the daemon is stuck.
+/// guard has rules, the journal names a session, or an IKEv2 or L2TP
+/// session's helpers are recorded. Read directly, without the daemon, so an
+/// installer can ask even when the daemon is stuck.
 pub fn session_active() -> io::Result<bool> {
     require_root()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -254,5 +291,7 @@ pub fn session_active() -> io::Result<bool> {
     let journaled = Journal::in_directory(&store::directory_path())
         .read()?
         .is_some();
-    Ok(retained || journaled)
+    let helpers =
+        !crate::remote_access_macos::Leftovers::read(&store::directory_path())?.is_empty();
+    Ok(retained || journaled || helpers)
 }

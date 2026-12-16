@@ -206,6 +206,17 @@ fn trusted_helper() -> Result<PathBuf, EngineError> {
 }
 
 pub(super) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineError> {
+    trusted_program_with(candidates, false)
+}
+
+/// Like `trusted_program`, but a set-user-ID root program is accepted too:
+/// distributions install pppd that way. The service runs it as root already.
+pub(super) fn trusted_setuid_program(candidates: &[&str]) -> Result<PathBuf, EngineError> {
+    trusted_program_with(candidates, true)
+}
+
+fn trusted_program_with(candidates: &[&str], set_uid: bool) -> Result<PathBuf, EngineError> {
+    let forbidden = if set_uid { 0o2022 } else { 0o6022 };
     for candidate in candidates {
         let Ok(path) = fs::canonicalize(candidate) else {
             continue;
@@ -220,7 +231,7 @@ pub(super) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineErro
             .map_err(|_| EngineError::HelperUnavailable)?;
         if !metadata.is_file()
             || metadata.uid() != 0
-            || metadata.mode() & 0o6022 != 0
+            || metadata.mode() & forbidden != 0
             || metadata.mode() & 0o111 == 0
         {
             return Err(EngineError::HelperUnavailable);
@@ -254,6 +265,84 @@ pub(super) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineErro
         return Ok(path);
     }
     Err(EngineError::HelperUnavailable)
+}
+
+impl super::remote::LinkBackend for LinuxBackend {
+    fn set_cancellation(&mut self, cancellation: watch::Receiver<bool>) {
+        self.cancelled = cancellation;
+    }
+
+    async fn create_xfrm(&mut self, name: &str, if_id: u32, mtu: u16) -> Result<u32, EngineError> {
+        // No underlying device: the SAs' marks and routes pick the path.
+        let message = rtnetlink::LinkMessageBuilder::<rtnetlink::LinkXfrm>::new(name)
+            .if_id(if_id)
+            .mtu(mtu.into())
+            .build();
+        self.netlink(self.handle.link().add(message).execute(), true)
+            .await?;
+        let identity = self.find(name, None).await?.ok_or(EngineError::Netlink)?;
+        if identity.name != name || identity.wireguard {
+            return Err(EngineError::OwnershipChanged);
+        }
+        Ok(identity.index)
+    }
+
+    async fn inspect_link(
+        &mut self,
+        name: &str,
+        index: Option<u32>,
+    ) -> Result<Option<(u32, Option<(u64, u64)>)>, EngineError> {
+        match self.find(name, index).await? {
+            None => Ok(None),
+            Some(identity) if identity.name == name && !identity.wireguard => {
+                Ok(Some((identity.index, identity.counters)))
+            }
+            Some(_) => Err(EngineError::OwnershipChanged),
+        }
+    }
+
+    async fn flush_ipsec(
+        &mut self,
+        reqid: u32,
+        l2tp: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), EngineError> {
+        let ip = trusted_program(&["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"])?;
+        let reqid = reqid.to_string();
+        let mut commands = vec![vec!["xfrm", "state", "deleteall", "reqid", reqid.as_str()]];
+        let server = l2tp.map(|server| format!("{server}/32"));
+        if let Some(server) = &server {
+            commands.push(vec![
+                "xfrm",
+                "policy",
+                "deleteall",
+                "dst",
+                server,
+                "proto",
+                "udp",
+                "dport",
+                "1701",
+            ]);
+            commands.push(vec![
+                "xfrm",
+                "policy",
+                "deleteall",
+                "src",
+                server,
+                "proto",
+                "udp",
+                "sport",
+                "1701",
+            ]);
+        }
+        // Cancellation never suppresses cleanup.
+        let (_never, uncancelled) = watch::channel(false);
+        for args in commands {
+            super::process::run_helper(&ip, &args, None, uncancelled.clone(), DEADLINE)
+                .await
+                .map_err(|_| EngineError::CleanupIncomplete)?;
+        }
+        Ok(())
+    }
 }
 
 fn suppress_prefix_route(message: &mut AddressMessage) {

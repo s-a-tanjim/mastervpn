@@ -140,9 +140,14 @@ pub async fn serve_network(
     let runtime = Runtime::new()?;
     let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);
+    // Always attached, so a saved session is recovered even when its
+    // helpers have been uninstalled since.
+    let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment)?;
+    controller.networks.remote = Some(handle);
+    controller.networks.remote_protocols = crate::wireguard::remote::available_protocols();
     crate::log_info!(
         "controller",
-        "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}; {}.",
+        "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}, remote access {:?}; {}.",
         env!("CARGO_PKG_VERSION"),
         mastervpn_ipc::PROTOCOL_VERSION,
         deployment,
@@ -151,6 +156,7 @@ pub async fn serve_network(
         } else {
             "not linked"
         },
+        controller.networks.remote_protocols,
         match allowed_uid {
             Some(uid) => format!("only UID {uid} may connect"),
             None => "polkit authorizes each change".into(),
@@ -171,8 +177,11 @@ pub async fn serve_network(
     let stopped = worker
         .await
         .map_err(|_| "The executor stopped unexpectedly; journaled recovery is required.")?;
+    let remote_stopped = remote_worker
+        .await
+        .map_err(|_| "The executor stopped unexpectedly; journaled recovery is required.")?;
     result?;
-    if stopped.cleanup_required || openvpn_retained {
+    if stopped.cleanup_required || remote_stopped.cleanup_required || openvpn_retained {
         return Err(
             "A saved session still requires explicit recovery; its journal was preserved.".into(),
         );
@@ -212,8 +221,12 @@ pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
         }
         // SAFETY: ifa_name is a NUL-terminated interface name.
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
-        // WireGuard devices are mvpn*, OpenVPN TUN devices mvpt*.
-        if name.starts_with("mvpn") || name.starts_with("mvpt") {
+        // WireGuard devices are mvpn*, OpenVPN TUN devices mvpt*, IKEv2
+        // links mvpi* and PPP links mvpp*.
+        if ["mvpn", "mvpt", "mvpi", "mvpp"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
             continue;
         }
         // SAFETY: the address and netmask share the family in sa_family.

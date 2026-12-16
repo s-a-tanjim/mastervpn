@@ -389,6 +389,24 @@ async fn connect_openvpn_profile(
 }
 
 #[tauri::command]
+async fn remote_access_connection_options(
+    id: String,
+    expected_revision: u32,
+    state: State<'_, SharedState>,
+) -> Result<mastervpn_core::model::RemoteAccessConnectionOptions, String> {
+    network::remote_access::options(state.inner().clone(), id, expected_revision).await
+}
+
+#[tauri::command]
+async fn connect_remote_access_profile(
+    id: String,
+    input: mastervpn_core::model::RemoteAccessConnectInput,
+    state: State<'_, SharedState>,
+) -> Result<RuntimeStatus, String> {
+    network::remote_access::connect(state.inner().clone(), id, input).await
+}
+
+#[tauri::command]
 async fn disconnect_session(session_id: String) -> Result<RuntimeStatus, String> {
     network::disconnect(session_id).await
 }
@@ -549,6 +567,8 @@ pub fn run() {
             wireguard_connection_options,
             openvpn_connection_options,
             connect_openvpn_profile,
+            remote_access_connection_options,
+            connect_remote_access_profile,
             disconnect_session,
             authentication_prompt,
             answer_authentication

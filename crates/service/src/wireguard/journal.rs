@@ -63,6 +63,60 @@ pub(super) struct Record {
     pub guard: Option<GuardPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionOwner>,
+    /// IKEv2, L2TP and PPTP sessions (versions 9 and 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteRecord>,
+}
+
+/// What recovery needs to remove an IKEv2, L2TP or PPTP session's own
+/// objects: the link, the IPsec state of its request id, and its helper
+/// processes, each identified by PID and start time so a reused PID is
+/// never signalled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RemoteRecord {
+    pub protocol: mastervpn_core::model::Protocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ChildRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ChildRecord {
+    pub pid: u32,
+    /// Clock ticks after boot, from /proc/<pid>/stat field 22.
+    pub start_time: u64,
+}
+
+impl RemoteRecord {
+    fn valid(&self) -> bool {
+        self.protocol.is_remote_access()
+            && self.children.len() <= 8
+            && self
+                .children
+                .iter()
+                .all(|child| child.pid > 1 && child.start_time > 0)
+            && self.if_id.is_none_or(|id| id != 0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    WireGuard,
+    OpenVpn,
+    Remote,
+}
+
+impl Kind {
+    fn of(version: u32) -> Self {
+        match version {
+            7 | 8 => Self::OpenVpn,
+            9 | 10 => Self::Remote,
+            _ => Self::WireGuard,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +151,7 @@ impl SessionOwner {
 }
 
 pub(super) struct Journal {
-    openvpn: bool,
+    kind: Kind,
     directory: File,
     _lock: Lock,
     scope: Scope,
@@ -117,14 +171,18 @@ impl Drop for Lock {
 
 impl Journal {
     pub fn open(path: &Path) -> Result<Self, EngineError> {
-        Self::open_kind(path, false)
+        Self::open_kind(path, Kind::WireGuard)
     }
 
     pub fn open_transport(path: &Path) -> Result<Self, EngineError> {
-        Self::open_kind(path, true)
+        Self::open_kind(path, Kind::OpenVpn)
     }
 
-    fn open_kind(path: &Path, openvpn: bool) -> Result<Self, EngineError> {
+    pub fn open_remote(path: &Path) -> Result<Self, EngineError> {
+        Self::open_kind(path, Kind::Remote)
+    }
+
+    fn open_kind(path: &Path, kind: Kind) -> Result<Self, EngineError> {
         match fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {
                 // Persist the directory entry as well as later journal entries.
@@ -152,7 +210,7 @@ impl Journal {
         })?;
         let lock = Lock(lock);
         let mut journal = Self {
-            openvpn,
+            kind,
             directory,
             _lock: lock,
             scope: Scope::current()?,
@@ -198,7 +256,7 @@ impl Journal {
 
     /// Must finish durably before creating the interface.
     pub fn prepare(&mut self, device_id: Uuid, routing: bool) -> Result<(), EngineError> {
-        if self.openvpn
+        if self.kind != Kind::WireGuard
             || self.record.is_some()
             || device_id.is_nil()
             || self.pending_session.is_some()
@@ -214,6 +272,7 @@ impl Journal {
             routing: Some(routing),
             guard: None,
             session: None,
+            remote: None,
         });
         // Keep the record in memory even if fsync fails: a rename may already
         // have committed. Explicit reconciliation is required before reuse.
@@ -226,7 +285,7 @@ impl Journal {
         guard: GuardPolicy,
     ) -> Result<(), EngineError> {
         guard.validate()?;
-        if self.openvpn || guard.is_openvpn() {
+        if self.kind != Kind::WireGuard || guard.is_openvpn() || guard.remote().is_some() {
             return Err(EngineError::JournalInvalid);
         }
         if self.pending_session.is_some() && guard.dns().is_none() {
@@ -250,6 +309,7 @@ impl Journal {
             routing: Some(true),
             guard: Some(guard),
             session: self.pending_session.clone(),
+            remote: None,
         });
         self.persist()
     }
@@ -261,7 +321,7 @@ impl Journal {
         guard: GuardPolicy,
     ) -> Result<(), EngineError> {
         guard.validate()?;
-        if !self.openvpn
+        if self.kind != Kind::OpenVpn
             || !guard.is_openvpn()
             || guard.dns().is_some()
             || self.pending_session.is_none()
@@ -280,8 +340,113 @@ impl Journal {
             routing: Some(false),
             guard: Some(guard),
             session: self.pending_session.clone(),
+            remote: None,
         });
         self.persist()
+    }
+
+    /// IKEv2, L2TP or PPTP before any process or link exists: the guard
+    /// and what recovery must look for.
+    pub fn prepare_remote(
+        &mut self,
+        device_id: Uuid,
+        guard: GuardPolicy,
+        remote: RemoteRecord,
+    ) -> Result<(), EngineError> {
+        guard.validate()?;
+        if self.kind != Kind::Remote
+            || guard.remote().is_none()
+            || guard.dns().is_some()
+            || !remote.valid()
+            || !remote.children.is_empty()
+            || self.pending_session.is_none()
+        {
+            return Err(EngineError::JournalInvalid);
+        }
+        if self.record.is_some() || device_id.is_nil() {
+            return Err(EngineError::CleanupIncomplete);
+        }
+        self.record = Some(Record {
+            version: 9,
+            scope: self.scope.clone(),
+            device_id,
+            interface_id: None,
+            interface_index: None,
+            routing: Some(false),
+            guard: Some(guard),
+            session: self.pending_session.clone(),
+            remote: Some(remote),
+        });
+        self.persist()
+    }
+
+    /// Records a helper process before it can change anything.
+    pub fn record_child(&mut self, child: ChildRecord) -> Result<(), EngineError> {
+        let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
+        let remote = record.remote.as_mut().ok_or(EngineError::JournalInvalid)?;
+        remote.children.push(child);
+        if !remote.valid() {
+            remote.children.pop();
+            return Err(EngineError::JournalInvalid);
+        }
+        self.persist()
+    }
+
+    /// Forgets helper processes that are verified gone.
+    pub fn clear_children(&mut self) -> Result<(), EngineError> {
+        let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
+        let remote = record.remote.as_mut().ok_or(EngineError::JournalInvalid)?;
+        if remote.children.is_empty() {
+            return Ok(());
+        }
+        remote.children.clear();
+        self.persist()
+    }
+
+    /// Durably authorize the remote link's DNS and routes before applying them.
+    pub fn prepare_link(
+        &mut self,
+        dns: mastervpn_core::policy::DnsPlan,
+    ) -> Result<GuardPolicy, EngineError> {
+        let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
+        if self.kind != Kind::Remote || record.version != 9 {
+            return Err(EngineError::JournalInvalid);
+        }
+        let guard = record
+            .guard
+            .clone()
+            .ok_or(EngineError::JournalInvalid)?
+            .with_dns(dns)?;
+        record.version = 10;
+        record.routing = Some(true);
+        record.guard = Some(guard.clone());
+        self.persist()?;
+        Ok(guard)
+    }
+
+    /// Call only after the link, its routes and DNS and every helper are gone
+    /// and the retained guard verifies.
+    pub fn prepare_remote_retry(&mut self) -> Result<GuardPolicy, EngineError> {
+        self.verify_scope()?;
+        let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
+        let remote = record.remote.as_ref().ok_or(EngineError::JournalInvalid)?;
+        if self.kind != Kind::Remote
+            || !matches!(record.version, 9 | 10)
+            || !remote.children.is_empty()
+        {
+            return Err(EngineError::JournalInvalid);
+        }
+        let guard = record
+            .guard
+            .clone()
+            .ok_or(EngineError::JournalInvalid)?
+            .transport_only()?;
+        record.version = 9;
+        record.routing = Some(false);
+        record.interface_index = None;
+        record.guard = Some(guard.clone());
+        self.persist()?;
+        Ok(guard)
     }
 
     /// Durably authorize one nonpersistent TUN and its DNS/routes before creation.
@@ -291,7 +456,7 @@ impl Journal {
         dns: mastervpn_core::policy::DnsPlan,
     ) -> Result<GuardPolicy, EngineError> {
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
-        if !self.openvpn || record.version != 7 {
+        if self.kind != Kind::OpenVpn || record.version != 7 {
             return Err(EngineError::JournalInvalid);
         }
         let guard = record
@@ -311,7 +476,7 @@ impl Journal {
     pub fn prepare_transport_retry(&mut self) -> Result<GuardPolicy, EngineError> {
         self.verify_scope()?;
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
-        if !self.openvpn || !matches!(record.version, 7 | 8) {
+        if self.kind != Kind::OpenVpn || !matches!(record.version, 7 | 8) {
             return Err(EngineError::JournalInvalid);
         }
         let guard = record
@@ -328,7 +493,10 @@ impl Journal {
     }
 
     pub fn record_index(&mut self, index: u32) -> Result<(), EngineError> {
-        if self.openvpn && self.record.as_ref().map(|record| record.version) != Some(8) {
+        let version = self.record.as_ref().map(|record| record.version);
+        if (self.kind == Kind::OpenVpn && version != Some(8))
+            || (self.kind == Kind::Remote && version != Some(10))
+        {
             return Err(EngineError::JournalInvalid);
         }
         let index = NonZeroU32::new(index).ok_or(EngineError::JournalInvalid)?;
@@ -341,7 +509,7 @@ impl Journal {
 
     /// Call only after the old link, routes, and DNS are gone and the guard is blocking.
     pub fn prepare_retry(&mut self, interface_id: Uuid) -> Result<(), EngineError> {
-        if self.openvpn {
+        if self.kind != Kind::WireGuard {
             return Err(EngineError::JournalInvalid);
         }
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
@@ -396,11 +564,16 @@ impl Journal {
                 | (3..=6, Some(true), Some(_))
                 | (7, Some(false), Some(_))
                 | (8, Some(true), Some(_))
+                | (9, Some(false), Some(_))
+                | (10, Some(true), Some(_))
         ) || record.device_id.is_nil()
-            || (record.version >= 7) != self.openvpn
-            || (record.version == 7
+            || Kind::of(record.version) != self.kind
+            || (matches!(record.version, 7 | 9)
                 && (record.interface_id.is_some() || record.interface_index.is_some()))
-            || ((record.version <= 4 || record.version == 8) && record.interface_id.is_some())
+            || ((record.version <= 4 || matches!(record.version, 8 | 10))
+                && record.interface_id.is_some())
+            || (Kind::of(record.version) == Kind::Remote)
+                != record.remote.as_ref().is_some_and(RemoteRecord::valid)
             || (record.version == 5 && record.interface_id.is_none())
             || (record.version >= 6) != record.session.is_some()
             || record
@@ -413,8 +586,9 @@ impl Journal {
         }
         if let Some(guard) = &record.guard {
             guard.validate().map_err(|_| EngineError::JournalInvalid)?;
-            if (record.version >= 7) != guard.is_openvpn()
-                || (matches!(record.version, 4..=6 | 8)) != guard.dns().is_some()
+            if (Kind::of(record.version) == Kind::OpenVpn) != guard.is_openvpn()
+                || (Kind::of(record.version) == Kind::Remote) != guard.remote().is_some()
+                || (matches!(record.version, 4..=6 | 8 | 10)) != guard.dns().is_some()
             {
                 return Err(EngineError::JournalInvalid);
             }

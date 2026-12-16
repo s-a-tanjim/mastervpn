@@ -4,6 +4,7 @@ import type {
   ProfileRecord,
 } from "./bindings/models";
 import { normalizeAddress } from "./routing-plan";
+import { serverAssignsDns } from "./profile";
 
 /** Where names whose traffic goes direct are looked up. */
 export type DirectDns = "network" | "tunnel";
@@ -79,7 +80,8 @@ export function dnsChoice(
     split: features.includes("splitDns") && settings.direct === "network",
     blockAppDns: features.includes("blockAppDns") && settings.blockAppDns,
     servers:
-      profile.summary.protocol === "OpenVPN" && features.includes("dnsServers")
+      serverAssignsDns(profile.summary.protocol) &&
+      features.includes("dnsServers")
         ? [...(settings.servers[profile.id] ?? [])]
         : [],
   };

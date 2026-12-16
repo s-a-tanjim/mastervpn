@@ -18,7 +18,7 @@ use ipnet::IpNet;
 use std::{
     fmt::Write as _,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -38,8 +38,10 @@ pub(super) enum Scope {
 #[derive(Clone, Debug)]
 pub(super) struct Policy {
     pub scope: Scope,
-    /// Peer endpoints, reachable on the physical network.
+    /// Peer endpoints, reachable on the physical network over UDP.
     pub endpoints: Vec<SocketAddr>,
+    /// Hosts that ESP may reach unencapsulated (an L2TP server's IPsec).
+    pub esp: Vec<IpAddr>,
     /// Local networks the user left off the tunnel.
     pub local: Vec<IpNet>,
     /// Resolver ports are blocked off the tunnel, before the local networks
@@ -80,7 +82,7 @@ fn family(network: &IpNet) -> &'static str {
 ///
 /// `quick` rules decide at the first match, so order is the policy: what is
 /// always allowed, then the tunnel, then the block.
-pub(super) fn render(policy: &Policy, tunnel: Option<&str>) -> String {
+pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
     let mut rules = String::new();
     let _ = writeln!(rules, "pass quick on lo0 all no state");
     // Without DHCP the lease lapses and the physical link is lost.
@@ -106,7 +108,11 @@ pub(super) fn render(policy: &Policy, tunnel: Option<&str>) -> String {
             endpoint.port()
         );
     }
-    if let Some(tunnel) = tunnel {
+    for host in &policy.esp {
+        let family = if host.is_ipv4() { "inet" } else { "inet6" };
+        let _ = writeln!(rules, "pass out quick {family} proto esp to {host}");
+    }
+    for tunnel in tunnels {
         let _ = writeln!(rules, "pass out quick on {tunnel} all");
     }
     // With local network access the user wants the LAN, which on a Mac means
@@ -189,7 +195,9 @@ async fn pf_enabled() -> io::Result<bool> {
 pub(super) struct Guard {
     directory: PathBuf,
     policy: Policy,
-    tunnel: Option<String>,
+    /// The links permitted: one utun or ppp link, or a utun per address
+    /// family when charon's virtual addresses each have one.
+    tunnels: Vec<String>,
     /// What pf reported for the anchor right after we loaded it. pf expands
     /// and normalises rules, so the listing is compared with itself, never with
     /// the text we wrote.
@@ -204,7 +212,7 @@ impl Guard {
         let mut guard = Self {
             directory: directory.to_path_buf(),
             policy: policy.clone(),
-            tunnel: None,
+            tunnels: Vec::new(),
             loaded: String::new(),
         };
         if !anchor_evaluated().await? {
@@ -240,7 +248,7 @@ impl Guard {
 
     async fn load(&mut self) -> io::Result<()> {
         let path = self.directory.join(RULES_FILE);
-        write_private(&path, &render(&self.policy, self.tunnel.as_deref()))?;
+        write_private(&path, &render(&self.policy, &self.tunnels))?;
         let path = path.to_string_lossy().into_owned();
         let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path]).await?;
         if !loaded.success {
@@ -255,15 +263,21 @@ impl Guard {
     }
 
     pub(super) async fn permit_tunnel(&mut self, interface: &str) -> io::Result<()> {
-        if !commands::is_utun(interface) {
+        self.permit_links(&[interface.to_owned()]).await
+    }
+
+    /// Passes everything out of `interfaces`: utuns, or the ppp link of an
+    /// L2TP service.
+    pub(super) async fn permit_links(&mut self, interfaces: &[String]) -> io::Result<()> {
+        if interfaces.is_empty() || !interfaces.iter().all(|name| commands::is_link(name)) {
             return Err(io::Error::other("not a tunnel interface"));
         }
-        self.tunnel = Some(interface.to_owned());
+        self.tunnels = interfaces.to_vec();
         self.load().await
     }
 
     pub(super) async fn revoke_tunnel(&mut self) -> io::Result<()> {
-        if self.tunnel.take().is_some() {
+        if !std::mem::take(&mut self.tunnels).is_empty() {
             self.load().await?;
         }
         Ok(())
@@ -323,6 +337,7 @@ mod tests {
         Policy {
             scope,
             endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
+            esp: Vec::new(),
             local: vec!["198.51.100.0/24".parse().unwrap()],
             block_dns: true,
         }
@@ -330,7 +345,7 @@ mod tests {
 
     #[test]
     fn a_full_guard_passes_the_basics_then_blocks_everything() {
-        let text = render(&policy(Scope::Full), Some("utun4"));
+        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.last(), Some(&"block drop out quick all"));
         let position = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
@@ -339,18 +354,18 @@ mod tests {
         assert!(text.contains("pass out quick inet to 198.51.100.0/24"));
         assert!(text.contains("port 68 to any port 67"));
         // The tunnel is permitted only once it exists.
-        assert!(!render(&policy(Scope::Full), None).contains("utun"));
+        assert!(!render(&policy(Scope::Full), &[]).contains("utun"));
     }
 
     #[test]
     fn off_tunnel_dns_is_blocked_before_local_networks_pass() {
-        let text = render(&policy(Scope::Full), Some("utun4"));
+        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(at("pass out quick on utun4 all") < at("port { 53 853 5353 5355 }"));
         assert!(at("port { 53 853 5353 5355 }") < at("pass out quick inet to 198.51.100.0/24"));
         let mut without = policy(Scope::Full);
         without.block_dns = false;
-        assert!(!render(&without, None).contains("port { 53"));
+        assert!(!render(&without, &[]).contains("port { 53"));
     }
 
     #[test]
@@ -360,7 +375,7 @@ mod tests {
         let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
 
         // An IPv4 local network: the IPv4 group, after the tunnel and before the DNS block.
-        let text = render(&policy(Scope::Full), Some("utun4"));
+        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(at("pass out quick on utun4 all") < at(mdns_v4));
         assert!(at(mdns_v4) < at(dns_block));
@@ -369,7 +384,7 @@ mod tests {
         // An IPv6 local network adds the IPv6 group.
         let mut both = policy(Scope::Full);
         both.local.push("fd00:db8::/64".parse().unwrap());
-        assert!(render(&both, None).contains(mdns_v6));
+        assert!(render(&both, &[]).contains(mdns_v6));
 
         // No local access: no group, in either scope.
         for scope in [
@@ -378,7 +393,7 @@ mod tests {
         ] {
             let mut tunneled = policy(scope);
             tunneled.local.clear();
-            let text = render(&tunneled, None);
+            let text = render(&tunneled, &[]);
             assert!(!text.contains("224.0.0.251") && !text.contains("ff02::fb"));
         }
 
@@ -389,7 +404,7 @@ mod tests {
         // Without tunnel DNS the pass is still there.
         let mut no_dns = policy(Scope::Full);
         no_dns.block_dns = false;
-        assert!(render(&no_dns, None).contains(mdns_v4));
+        assert!(render(&no_dns, &[]).contains(mdns_v4));
     }
 
     #[test]
@@ -410,17 +425,46 @@ mod tests {
             "10.8.0.0/24".parse().unwrap(),
             "2001:db8::/32".parse().unwrap(),
         ]);
-        let text = render(&policy(scope), Some("utun4"));
+        let text = render(&policy(scope), &["utun4".to_owned()]);
         assert!(text.contains("block drop out quick inet to 10.8.0.0/24"));
         assert!(text.contains("block drop out quick inet6 to 2001:db8::/32"));
         assert!(!text.contains("block drop out quick all"));
     }
 
     #[test]
+    fn an_l2tp_guard_passes_ike_l2tp_and_esp_to_the_server_and_its_ppp_link() {
+        let mut policy = policy(Scope::Full);
+        policy.endpoints = ["192.0.2.1:500", "192.0.2.1:4500", "192.0.2.1:1701"]
+            .iter()
+            .map(|text| text.parse().unwrap())
+            .collect();
+        policy.esp = vec!["192.0.2.1".parse().unwrap()];
+        let text = render(&policy, &["ppp0".to_owned()]);
+        for port in [500, 4500, 1701] {
+            assert!(text.contains(&format!(
+                "pass out quick inet proto udp to 192.0.2.1 port {port}"
+            )));
+        }
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("pass out quick inet proto esp to 192.0.2.1") < at("block drop out quick all"));
+        assert!(at("pass out quick on ppp0 all") < at("block drop out quick all"));
+        assert!(!render(&policy, &[]).contains("ppp0"));
+    }
+
+    #[test]
+    fn a_utun_per_family_is_passed_on_each() {
+        let links = ["utun4".to_owned(), "utun5".to_owned()];
+        let text = render(&policy(Scope::Full), &links);
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("pass out quick on utun4 all") < at("block drop out quick all"));
+        assert!(at("pass out quick on utun5 all") < at("block drop out quick all"));
+    }
+
+    #[test]
     fn endpoints_of_both_families_are_passed_with_their_ports() {
         let mut policy = policy(Scope::Full);
         policy.endpoints.push("[2001:db8::2]:443".parse().unwrap());
-        let text = render(&policy, None);
+        let text = render(&policy, &[]);
         assert!(text.contains("pass out quick inet6 proto udp to 2001:db8::2 port 443"));
     }
 }

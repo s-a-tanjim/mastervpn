@@ -1,0 +1,751 @@
+//! Decisions of the Windows IKEv2, L2TP and PPTP engine
+//! (`windows/remote.rs`) that need no Windows call: the phonebook entry, the
+//! name Windows dials, the guard's server permits, DNS and routes once
+//! connected, the hosts-file pin and the meaning of RAS error codes.
+//!
+//! Compiled on every platform so its tests run on Linux. `windows/ras.rs`
+//! checks the constants below against `windows-sys` at compile time.
+//! UNVERIFIED: the choices are read from the RAS documentation; none has met
+//! a server (docs/remote-access.md).
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use crate::remote_access::Request;
+use ipnet::IpNet;
+use mastervpn_core::{
+    connection::model::FailureCode,
+    remote_access::{RemoteAccessProfile, RemoteProtocol},
+};
+use std::net::IpAddr;
+
+/// The one entry of the service's private phonebook.
+pub const ENTRY: &str = "MasterVPN";
+/// `RAS_MaxPhoneNumber`: the longest name or address an entry can dial.
+pub const MAX_PHONE: usize = 128;
+/// EAP method type of EAP-MSCHAPv2.
+pub const EAP_MSCHAPV2: u32 = 26;
+/// Interface metric RAS gives the link, below any automatic metric, so the
+/// tunnel's routes win over equally long routes elsewhere.
+pub const METRIC: u32 = 1;
+/// Ends every line MasterVPN adds to the hosts file.
+pub const HOSTS_MARKER: &str = "# MasterVPN session";
+
+/// `ras.h` values used by [`entry_plan`].
+pub mod flags {
+    pub const RASEO_REMOTE_DEFAULT_GATEWAY: u32 = 0x10;
+    pub const RASEO_REQUIRE_DATA_ENCRYPTION: u32 = 0x1000;
+    pub const RASEO_REQUIRE_EAP: u32 = 0x2_0000;
+    pub const RASEO_REQUIRE_MSCHAP2: u32 = 0x2000_0000;
+    pub const RASEO2_DONT_NEGOTIATE_MULTILINK: u32 = 0x4;
+    pub const RASEO2_DONT_USE_RAS_CREDENTIALS: u32 = 0x8;
+    pub const RASEO2_USE_PRE_SHARED_KEY: u32 = 0x10;
+    pub const RASEO2_DISABLE_NBT_OVER_IP: u32 = 0x40;
+    pub const RASEO2_IPV6_REMOTE_DEFAULT_GATEWAY: u32 = 0x2000;
+    pub const RASEO2_IPV4_EXPLICIT_METRIC: u32 = 0x1_0000;
+    pub const RASEO2_IPV6_EXPLICIT_METRIC: u32 = 0x2_0000;
+    pub const RASEO2_DISABLE_IKE_NAME_EKU_CHECK: u32 = 0x4_0000;
+    pub const RASEO2_DISABLE_CLASS_BASED_STATIC_ROUTE: u32 = 0x8_0000;
+    pub const RASEO2_DISABLE_MOBILITY: u32 = 0x20_0000;
+    pub const VS_PPTP_ONLY: u32 = 1;
+    pub const VS_L2TP_ONLY: u32 = 3;
+    pub const VS_IKEV2_ONLY: u32 = 7;
+    pub const ET_REQUIRE_MAX: u32 = 2;
+    pub const RASNP_IP: u32 = 0x4;
+    pub const RASNP_IPV6: u32 = 0x8;
+    /// `RASCS_RetryAuthentication` and `RASCS_PasswordExpired`.
+    pub const RASCS_RETRY_AUTHENTICATION: i32 = 0x1001;
+    pub const RASCS_PASSWORD_EXPIRED: i32 = 0x1003;
+}
+
+/// The protocol-specific fields of the phonebook entry (`RASENTRYW`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct EntryPlan {
+    /// `szLocalPhoneNumber`.
+    pub phone: String,
+    /// `dwfOptions`.
+    pub options: u32,
+    /// `dwfOptions2`.
+    pub options2: u32,
+    /// `dwVpnStrategy`.
+    pub strategy: u32,
+    /// `dwEncryptionType`.
+    pub encryption: u32,
+    /// `dwCustomAuthKey`: the EAP type, or 0.
+    pub eap_type: u32,
+    /// `dwfNetProtocols`.
+    pub protocols: u32,
+    /// Part of the WAN Miniport's name that identifies its protocol.
+    pub device_tag: &'static str,
+}
+
+/// The entry for `protocol`. Never routes everything by itself
+/// (`RASEO_RemoteDefaultGateway`, `RASEO2_IPv6RemoteDefaultGateway`) and
+/// never skips the IKEv2 server name check (`RASEO2_DisableIKENameEkuCheck`):
+/// routes come from the user's selection, and the server is always checked.
+pub fn entry_plan(protocol: RemoteProtocol, phone: &str) -> EntryPlan {
+    use flags::*;
+    let common = RASEO2_DONT_NEGOTIATE_MULTILINK
+        | RASEO2_DISABLE_CLASS_BASED_STATIC_ROUTE
+        | RASEO2_DISABLE_NBT_OVER_IP
+        | RASEO2_DONT_USE_RAS_CREDENTIALS
+        | RASEO2_IPV4_EXPLICIT_METRIC;
+    let (options, options2, strategy, eap_type, protocols, device_tag) = match protocol {
+        RemoteProtocol::Ikev2 => (
+            RASEO_REQUIRE_EAP,
+            common | RASEO2_DISABLE_MOBILITY | RASEO2_IPV6_EXPLICIT_METRIC,
+            VS_IKEV2_ONLY,
+            EAP_MSCHAPV2,
+            RASNP_IP | RASNP_IPV6,
+            "(IKEv2)",
+        ),
+        RemoteProtocol::L2tp => (
+            RASEO_REQUIRE_MSCHAP2,
+            common | RASEO2_USE_PRE_SHARED_KEY,
+            VS_L2TP_ONLY,
+            0,
+            RASNP_IP,
+            "(L2TP)",
+        ),
+        RemoteProtocol::Pptp => (
+            RASEO_REQUIRE_MSCHAP2,
+            common,
+            VS_PPTP_ONLY,
+            0,
+            RASNP_IP,
+            "(PPTP)",
+        ),
+    };
+    EntryPlan {
+        phone: phone.to_owned(),
+        options: options | RASEO_REQUIRE_DATA_ENCRYPTION,
+        options2,
+        strategy,
+        encryption: ET_REQUIRE_MAX,
+        eap_type,
+        protocols,
+        device_tag,
+    }
+}
+
+/// The WAN Miniport for the entry, from `RasEnumDevicesW`'s (type, name)
+/// pairs. Names are localised; the protocol in parentheses is not. `None`
+/// leaves the choice to RAS.
+pub fn device_for(plan: &EntryPlan, devices: &[(String, String)]) -> Option<usize> {
+    let tag = plan.device_tag.to_ascii_lowercase();
+    let mut found = devices.iter().enumerate().filter(|(_, (kind, name))| {
+        kind.eq_ignore_ascii_case("vpn") && name.to_ascii_lowercase().contains(&tag)
+    });
+    match (found.next(), found.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
+}
+
+/// What Windows dials, and the hosts-file line that makes a name reach the
+/// pinned address without DNS.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DialTarget {
+    pub phone: String,
+    pub hosts_pin: Option<(IpAddr, String)>,
+}
+
+/// Windows checks an IKEv2 server's certificate against the name or address
+/// it dials, so IKEv2 dials the server's identity: the profile's server ID,
+/// else the server as written. A name is pinned to the looked-up address in
+/// the hosts file for the session. L2TP and PPTP dial the IPv4 address.
+pub fn dial_target(
+    profile: &RemoteAccessProfile,
+    server: IpAddr,
+) -> Result<DialTarget, &'static str> {
+    if profile.protocol() != RemoteProtocol::Ikev2 {
+        if !server.is_ipv4() {
+            return Err("L2TP and PPTP servers need an IPv4 address.");
+        }
+        return Ok(DialTarget {
+            phone: server.to_string(),
+            hosts_pin: None,
+        });
+    }
+    let identity = profile.remote_identity();
+    if let Ok(address) = identity.parse::<IpAddr>() {
+        if address != server {
+            return Err(
+                "Windows checks an IKEv2 server against the address it dials, so the server ID must be the server's address.",
+            );
+        }
+        return Ok(DialTarget {
+            phone: server.to_string(),
+            hosts_pin: None,
+        });
+    }
+    let name = identity.trim_end_matches('.').to_ascii_lowercase();
+    if !dns_name(&name) {
+        return Err(
+            "Windows checks an IKEv2 server against a DNS name of at most 128 characters, or an address.",
+        );
+    }
+    Ok(DialTarget {
+        phone: name.clone(),
+        hosts_pin: Some((server, name)),
+    })
+}
+
+fn dns_name(name: &str) -> bool {
+    name.len() <= MAX_PHONE
+        && name.contains('.')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// A transport the guard lets reach the server outside the tunnel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrier {
+    Udp(u16),
+    Tcp(u16),
+    /// An IP protocol without ports (GRE is 47).
+    Ip(u8),
+}
+
+/// IKE on UDP 500 and 4500 (ESP travels inside UDP 4500 behind NAT); L2TP
+/// adds its UDP 1701, which IPsec protects in transport mode; PPTP is TCP
+/// 1723 and GRE. The Windows sockets that carry them belong to system
+/// services and drivers, so the permits name no program.
+pub fn server_transports(protocol: RemoteProtocol) -> &'static [Carrier] {
+    match protocol {
+        RemoteProtocol::Ikev2 => &[Carrier::Udp(500), Carrier::Udp(4500)],
+        RemoteProtocol::L2tp => &[Carrier::Udp(500), Carrier::Udp(4500), Carrier::Udp(1701)],
+        RemoteProtocol::Pptp => &[Carrier::Tcp(1723), Carrier::Ip(47)],
+    }
+}
+
+/// Why this request cannot run on Windows, which builds none of the
+/// controller features (`session_config::FEATURES`): the backstop for a
+/// desktop that sent them anyway.
+pub fn unsupported_request(request: &Request) -> Option<&'static str> {
+    if request
+        .domains
+        .as_ref()
+        .is_some_and(|rules| !rules.is_empty())
+    {
+        Some("Name rules are not supported by this controller yet.")
+    } else if request.dns.split {
+        Some("Split DNS is not supported by this controller yet.")
+    } else if request.dns.block_app_dns {
+        Some("Blocking app DNS is not supported by this controller yet.")
+    } else if !request.dns_servers.is_empty() {
+        Some("Replacement DNS servers are not supported by this controller yet.")
+    } else {
+        None
+    }
+}
+
+/// The link's DNS servers: the profile's when it names any, else those the
+/// server assigned, keeping only families the tunnel carries. `None` when
+/// nothing reachable is left (`dnsMissing`).
+pub fn dns_servers(
+    replacement: &[IpAddr],
+    assigned: &[IpAddr],
+    ipv4: bool,
+    ipv6: bool,
+) -> Option<Vec<IpAddr>> {
+    let chosen = if replacement.is_empty() {
+        assigned
+    } else {
+        replacement
+    };
+    let mut servers = Vec::new();
+    for server in chosen {
+        if (if server.is_ipv4() { ipv4 } else { ipv6 }) && !servers.contains(server) {
+            servers.push(*server);
+        }
+    }
+    (!servers.is_empty()).then_some(servers)
+}
+
+/// `routes` with the server's own address carved out. RAS traffic to the
+/// server then always takes the physical network, whatever the selection,
+/// without MasterVPN editing routes outside the tunnel.
+pub fn without_host(routes: &[IpNet], host: IpAddr) -> Vec<IpNet> {
+    let full = IpNet::from(host).prefix_len();
+    let mut kept = Vec::new();
+    for prefix in routes {
+        if !prefix.contains(&host) {
+            kept.push(*prefix);
+            continue;
+        }
+        let mut current = *prefix;
+        while current.prefix_len() < full {
+            let mut next = current;
+            for half in current
+                .subnets(current.prefix_len() + 1)
+                .expect("a longer prefix of the same family")
+            {
+                if half.contains(&host) {
+                    next = half;
+                } else {
+                    kept.push(half);
+                }
+            }
+            current = next;
+        }
+    }
+    kept
+}
+
+/// One interface as `GetAdaptersAddresses` lists it.
+#[derive(Debug, Clone)]
+pub struct AdapterView {
+    pub luid: u64,
+    pub ppp: bool,
+    pub up: bool,
+    pub name: String,
+    pub addresses: Vec<IpAddr>,
+}
+
+/// The connection's interface: a PPP interface that is up, named after the
+/// entry, holding every address RAS projected. More than one match is
+/// refused rather than guessed.
+pub fn pick_adapter(adapters: &[AdapterView], projected: &[IpAddr]) -> Option<usize> {
+    if projected.is_empty() {
+        return None;
+    }
+    let mut found = adapters.iter().enumerate().filter(|(_, adapter)| {
+        adapter.ppp
+            && adapter.up
+            && adapter.name == ENTRY
+            && projected
+                .iter()
+                .all(|address| adapter.addresses.contains(address))
+    });
+    match (found.next(), found.next()) {
+        (Some((index, _)), None) => Some(index),
+        _ => None,
+    }
+}
+
+/// A 64-bit running total of a 32-bit counter that wraps
+/// (`RasGetConnectionStatistics` reports bytes as `DWORD`).
+#[derive(Debug, Default)]
+pub struct Total {
+    last: Option<u32>,
+    total: u64,
+}
+
+impl Total {
+    pub fn advance(&mut self, value: u32) -> u64 {
+        let delta = match self.last {
+            Some(last) => value.wrapping_sub(last),
+            None => value,
+        };
+        self.last = Some(value);
+        self.total += u64::from(delta);
+        self.total
+    }
+}
+
+/// What a RAS error code means for the connection. Only `transport` and
+/// `peerUnreachable` are retried.
+pub fn failure(code: u32) -> FailureCode {
+    match code {
+        // The username and password, or L2TP's pre-shared key, were refused.
+        691 | 789 => FailureCode::AuthenticationRejected,
+        // IKE credentials refused, or no certificate IKE accepts.
+        13801 | 13806 => FailureCode::CertificateRejected,
+        // No answer from the server, or negotiation timed out.
+        809 | 718 | 792 => FailureCode::PeerUnreachable,
+        // The connection closed.
+        619 | 628 | 629 => FailureCode::Transport,
+        // No encryption, PPP option or IKE policy both sides accept.
+        734 | 741 | 742 | 13868 => FailureCode::UnsupportedConfiguration,
+        // The server could not be found under the name or address dialled.
+        800 | 868 => FailureCode::EndpointResolutionFailed,
+        _ => FailureCode::EngineFailed,
+    }
+}
+
+/// A dial that paused for input the service cannot give.
+pub fn paused_failure(state: i32) -> FailureCode {
+    match state {
+        flags::RASCS_RETRY_AUTHENTICATION | flags::RASCS_PASSWORD_EXPIRED => {
+            FailureCode::AuthenticationRejected
+        }
+        _ => FailureCode::UnsupportedConfiguration,
+    }
+}
+
+fn is_pin(line: &[u8]) -> bool {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.ends_with(HOSTS_MARKER.as_bytes())
+}
+
+/// The hosts file without MasterVPN's lines; `None` when it has none. Every
+/// other byte is kept.
+pub fn hosts_without_pin(text: &[u8]) -> Option<Vec<u8>> {
+    if !text.split_inclusive(|byte| *byte == b'\n').any(is_pin) {
+        return None;
+    }
+    Some(
+        text.split_inclusive(|byte| *byte == b'\n')
+            .filter(|line| !is_pin(line))
+            .flatten()
+            .copied()
+            .collect(),
+    )
+}
+
+/// The hosts file with one MasterVPN line, `<address> <name> # MasterVPN
+/// session`, replacing any earlier one. The file's own line ending is kept.
+pub fn hosts_with_pin(text: &[u8], address: IpAddr, name: &str) -> Vec<u8> {
+    let mut lines = hosts_without_pin(text).unwrap_or_else(|| text.to_vec());
+    let ending: &[u8] = if lines.contains(&b'\n') && !lines.windows(2).any(|pair| pair == b"\r\n") {
+        b"\n"
+    } else {
+        b"\r\n"
+    };
+    if !lines.is_empty() && !lines.ends_with(b"\n") {
+        lines.extend_from_slice(ending);
+    }
+    lines.extend_from_slice(format!("{address} {name} {HOSTS_MARKER}").as_bytes());
+    lines.extend_from_slice(ending);
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastervpn_core::{model::DnsChoice, remote_access::Platform};
+    use mastervpn_ipc::RemoteAccessInput;
+    use serde_json::json;
+    use zeroize::Zeroizing;
+
+    fn profile(protocol: &str, server: &str, remote_id: Option<&str>) -> RemoteAccessProfile {
+        let mut document = json!({
+            "format": "mastervpn-remote-access",
+            "version": 1,
+            "protocol": protocol,
+            "server": server,
+        });
+        match protocol {
+            "IKEv2" => document["ikev2"] = json!({ "auth": "eapMschapv2", "remoteId": remote_id }),
+            "L2TP" => document["l2tp"] = json!({ "psk": "shared" }),
+            _ => {}
+        }
+        RemoteAccessProfile::parse(Zeroizing::new(document.to_string())).unwrap()
+    }
+
+    fn address(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn entries_require_encryption_and_never_take_the_default_route() {
+        use flags::*;
+        for protocol in [
+            RemoteProtocol::Ikev2,
+            RemoteProtocol::L2tp,
+            RemoteProtocol::Pptp,
+        ] {
+            let plan = entry_plan(protocol, "192.0.2.1");
+            assert_eq!(plan.phone, "192.0.2.1");
+            assert_ne!(plan.options & RASEO_REQUIRE_DATA_ENCRYPTION, 0);
+            assert_eq!(plan.options & RASEO_REMOTE_DEFAULT_GATEWAY, 0);
+            assert_eq!(plan.options2 & RASEO2_IPV6_REMOTE_DEFAULT_GATEWAY, 0);
+            assert_eq!(plan.options2 & RASEO2_DISABLE_IKE_NAME_EKU_CHECK, 0);
+            for flag in [
+                RASEO2_DONT_NEGOTIATE_MULTILINK,
+                RASEO2_DISABLE_CLASS_BASED_STATIC_ROUTE,
+                RASEO2_DISABLE_NBT_OVER_IP,
+                RASEO2_DONT_USE_RAS_CREDENTIALS,
+            ] {
+                assert_ne!(plan.options2 & flag, 0);
+            }
+            assert_eq!(plan.encryption, ET_REQUIRE_MAX);
+        }
+        let ikev2 = entry_plan(RemoteProtocol::Ikev2, "vpn.example.com");
+        assert_eq!(ikev2.strategy, VS_IKEV2_ONLY);
+        assert_eq!(ikev2.options & RASEO_REQUIRE_EAP, RASEO_REQUIRE_EAP);
+        assert_eq!(ikev2.eap_type, EAP_MSCHAPV2);
+        assert_ne!(ikev2.options2 & RASEO2_DISABLE_MOBILITY, 0);
+        assert_eq!(ikev2.protocols, RASNP_IP | RASNP_IPV6);
+        let l2tp = entry_plan(RemoteProtocol::L2tp, "192.0.2.1");
+        assert_eq!(l2tp.strategy, VS_L2TP_ONLY);
+        assert_ne!(l2tp.options & RASEO_REQUIRE_MSCHAP2, 0);
+        assert_ne!(l2tp.options2 & RASEO2_USE_PRE_SHARED_KEY, 0);
+        assert_eq!(l2tp.protocols, RASNP_IP);
+        let pptp = entry_plan(RemoteProtocol::Pptp, "192.0.2.1");
+        assert_eq!(pptp.strategy, VS_PPTP_ONLY);
+        assert_eq!(pptp.options2 & RASEO2_USE_PRE_SHARED_KEY, 0);
+        assert_eq!(pptp.eap_type, 0);
+        assert_eq!(pptp.protocols, RASNP_IP);
+    }
+
+    #[test]
+    fn the_wan_miniport_is_found_by_its_protocol_tag() {
+        let devices = [
+            ("vpn".to_owned(), "WAN Miniport (SSTP)".to_owned()),
+            ("VPN".to_owned(), "WAN-Miniport (IKEv2)".to_owned()),
+            ("vpn".to_owned(), "WAN Miniport (L2TP)".to_owned()),
+            ("modem".to_owned(), "Modem (PPTP)".to_owned()),
+        ];
+        let plan = |protocol| entry_plan(protocol, "192.0.2.1");
+        assert_eq!(device_for(&plan(RemoteProtocol::Ikev2), &devices), Some(1));
+        assert_eq!(device_for(&plan(RemoteProtocol::L2tp), &devices), Some(2));
+        assert_eq!(device_for(&plan(RemoteProtocol::Pptp), &devices), None);
+        let twice = [devices[1].clone(), devices[1].clone()];
+        assert_eq!(device_for(&plan(RemoteProtocol::Ikev2), &twice), None);
+    }
+
+    #[test]
+    fn ikev2_dials_the_identity_its_certificate_must_carry() {
+        let server = address("203.0.113.7");
+        let named = dial_target(&profile("IKEv2", "vpn.example.com", None), server).unwrap();
+        assert_eq!(named.phone, "vpn.example.com");
+        assert_eq!(
+            named.hosts_pin,
+            Some((server, "vpn.example.com".to_owned()))
+        );
+        let numeric = dial_target(&profile("IKEv2", "203.0.113.7", None), server).unwrap();
+        assert_eq!(numeric.phone, "203.0.113.7");
+        assert_eq!(numeric.hosts_pin, None);
+        let by_id = dial_target(
+            &profile("IKEv2", "203.0.113.7", Some("Gateway.Example.NET")),
+            server,
+        )
+        .unwrap();
+        assert_eq!(by_id.phone, "gateway.example.net");
+        assert_eq!(
+            by_id.hosts_pin,
+            Some((server, "gateway.example.net".to_owned()))
+        );
+        for remote_id in ["198.51.100.1", "CN=gateway", "user@example.com"] {
+            assert!(
+                dial_target(&profile("IKEv2", "203.0.113.7", Some(remote_id)), server).is_err(),
+                "{remote_id}"
+            );
+        }
+        let long = format!("{}example.com", "a.".repeat(60));
+        assert!(dial_target(&profile("IKEv2", &long, None), server).is_err());
+    }
+
+    #[test]
+    fn ppp_protocols_dial_an_ipv4_address() {
+        for protocol in ["L2TP", "PPTP"] {
+            let target = dial_target(
+                &profile(protocol, "vpn.example.com", None),
+                address("192.0.2.9"),
+            )
+            .unwrap();
+            assert_eq!(target.phone, "192.0.2.9");
+            assert_eq!(target.hosts_pin, None);
+            assert!(
+                dial_target(
+                    &profile(protocol, "vpn.example.com", None),
+                    address("2001:db8::9")
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn the_guard_admits_each_protocols_transports() {
+        assert_eq!(
+            server_transports(RemoteProtocol::Ikev2),
+            &[Carrier::Udp(500), Carrier::Udp(4500)]
+        );
+        assert!(server_transports(RemoteProtocol::L2tp).contains(&Carrier::Udp(1701)));
+        assert_eq!(
+            server_transports(RemoteProtocol::Pptp),
+            &[Carrier::Tcp(1723), Carrier::Ip(47)]
+        );
+    }
+
+    #[test]
+    fn requests_needing_controller_features_are_refused() {
+        let source = json!({
+            "format": "mastervpn-remote-access",
+            "version": 1,
+            "protocol": "PPTP",
+            "server": "192.0.2.1",
+        })
+        .to_string();
+        let input = |dns: Option<DnsChoice>| RemoteAccessInput {
+            source: Zeroizing::new(source.clone()),
+            allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
+            allow_lan: false,
+            destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            domains: None,
+            dns,
+            username: Zeroizing::new("alice".into()),
+            password: Zeroizing::new("secret".into()),
+        };
+        let parse = |dns| Request::parse(input(dns), &[], Platform::Windows).unwrap();
+        assert_eq!(unsupported_request(&parse(None)), None);
+        for choice in [
+            DnsChoice {
+                split: true,
+                ..Default::default()
+            },
+            DnsChoice {
+                block_app_dns: true,
+                ..Default::default()
+            },
+            DnsChoice {
+                servers: vec!["192.0.2.53".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(unsupported_request(&parse(Some(choice))).is_some());
+        }
+    }
+
+    #[test]
+    fn dns_prefers_the_profile_and_keeps_carried_families() {
+        let assigned = [address("10.0.0.53"), address("2001:db8::53")];
+        let profile = [address("192.0.2.53")];
+        assert_eq!(
+            dns_servers(&[], &assigned, true, false),
+            Some(vec![address("10.0.0.53")])
+        );
+        assert_eq!(
+            dns_servers(&profile, &assigned, true, true),
+            Some(vec![address("192.0.2.53")])
+        );
+        assert_eq!(dns_servers(&[], &assigned[1..], true, false), None);
+        assert_eq!(dns_servers(&[], &[], true, true), None);
+    }
+
+    #[test]
+    fn the_server_is_carved_out_of_the_routes() {
+        let server = address("203.0.113.7");
+        let routes: Vec<IpNet> = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+        let kept = without_host(&routes, server);
+        assert_eq!(kept.len(), 33);
+        assert!(kept.contains(&"::/0".parse().unwrap()));
+        assert!(!kept.iter().any(|prefix| prefix.contains(&server)));
+        for other in ["203.0.113.6", "203.0.113.8", "0.0.0.1", "255.255.255.255"] {
+            let other = address(other);
+            assert_eq!(
+                kept.iter().filter(|prefix| prefix.contains(&other)).count(),
+                1
+            );
+        }
+        let split: Vec<IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        assert_eq!(without_host(&split, server), split);
+        let v6 = without_host(&routes, address("2001:db8::1"));
+        assert_eq!(v6.len(), 1 + 128);
+    }
+
+    #[test]
+    fn the_adapter_must_be_ours_and_unique() {
+        let ours = AdapterView {
+            luid: 7,
+            ppp: true,
+            up: true,
+            name: ENTRY.to_owned(),
+            addresses: vec![address("10.77.0.2")],
+        };
+        let projected = [address("10.77.0.2")];
+        let other = AdapterView {
+            name: "Office".to_owned(),
+            ..ours.clone()
+        };
+        assert_eq!(
+            pick_adapter(&[other.clone(), ours.clone()], &projected),
+            Some(1)
+        );
+        assert_eq!(
+            pick_adapter(&[ours.clone(), ours.clone()], &projected),
+            None
+        );
+        assert_eq!(pick_adapter(std::slice::from_ref(&ours), &[]), None);
+        let down = AdapterView {
+            up: false,
+            ..ours.clone()
+        };
+        assert_eq!(pick_adapter(&[down], &projected), None);
+        assert_eq!(pick_adapter(&[ours], &[address("10.77.0.3")]), None);
+    }
+
+    #[test]
+    fn counters_survive_a_32_bit_wrap() {
+        let mut total = Total::default();
+        assert_eq!(total.advance(100), 100);
+        assert_eq!(total.advance(u32::MAX), u64::from(u32::MAX));
+        assert_eq!(total.advance(9), u64::from(u32::MAX) + 10);
+    }
+
+    #[test]
+    fn ras_errors_map_to_failure_codes() {
+        for (code, expected) in [
+            (691, FailureCode::AuthenticationRejected),
+            (789, FailureCode::AuthenticationRejected),
+            (13801, FailureCode::CertificateRejected),
+            (13806, FailureCode::CertificateRejected),
+            (809, FailureCode::PeerUnreachable),
+            (718, FailureCode::PeerUnreachable),
+            (792, FailureCode::PeerUnreachable),
+            (619, FailureCode::Transport),
+            (628, FailureCode::Transport),
+            (629, FailureCode::Transport),
+            (734, FailureCode::UnsupportedConfiguration),
+            (741, FailureCode::UnsupportedConfiguration),
+            (742, FailureCode::UnsupportedConfiguration),
+            (13868, FailureCode::UnsupportedConfiguration),
+            (800, FailureCode::EndpointResolutionFailed),
+            (868, FailureCode::EndpointResolutionFailed),
+            (623, FailureCode::EngineFailed),
+            (0, FailureCode::EngineFailed),
+        ] {
+            assert_eq!(failure(code), expected, "{code}");
+        }
+        assert_eq!(
+            paused_failure(flags::RASCS_PASSWORD_EXPIRED),
+            FailureCode::AuthenticationRejected
+        );
+        assert_eq!(
+            paused_failure(0x1004),
+            FailureCode::UnsupportedConfiguration
+        );
+    }
+
+    #[test]
+    fn the_hosts_pin_is_added_replaced_and_removed_alone() {
+        let original = b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet";
+        let pinned = hosts_with_pin(original, address("203.0.113.7"), "vpn.example.com");
+        assert_eq!(
+            pinned,
+            b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet\r\n203.0.113.7 vpn.example.com # MasterVPN session\r\n"
+        );
+        let again = hosts_with_pin(&pinned, address("2001:db8::7"), "vpn.example.com");
+        assert_eq!(
+            again,
+            b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet\r\n2001:db8::7 vpn.example.com # MasterVPN session\r\n"
+        );
+        assert_eq!(
+            hosts_without_pin(&again).unwrap(),
+            b"# Copyright\r\n127.0.0.1 localhost\r\n198.51.100.4 intranet\r\n"
+        );
+        assert_eq!(hosts_without_pin(original), None);
+        let unix = hosts_with_pin(b"127.0.0.1 localhost\n", address("192.0.2.1"), "a.example");
+        assert_eq!(
+            unix,
+            b"127.0.0.1 localhost\n192.0.2.1 a.example # MasterVPN session\n"
+        );
+        assert_eq!(
+            hosts_with_pin(b"", address("192.0.2.1"), "a.example"),
+            b"192.0.2.1 a.example # MasterVPN session\r\n"
+        );
+        // A user's line that merely mentions MasterVPN is not ours.
+        let user = b"192.0.2.2 b.example # MasterVPN session notes\r\n";
+        assert_eq!(hosts_without_pin(user), None);
+    }
+}

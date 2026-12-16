@@ -69,7 +69,7 @@ import {
   type MapRule,
   type RoutingMap,
 } from "../routing-plan";
-import { readEndpoint } from "../profile";
+import { readEndpoint, serverAssignsDns } from "../profile";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -1557,7 +1557,7 @@ function DnsFact({
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
-  const openvpn = profile.summary.protocol === "OpenVPN";
+  const openvpn = serverAssignsDns(profile.summary.protocol);
   const values = !openvpn
     ? profile.summary.dnsServers
     : live?.tunnel.length

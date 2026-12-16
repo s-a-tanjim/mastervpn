@@ -2,12 +2,10 @@ import type {
   DnsChoice,
   DomainRulesInput,
   RuntimeStatus,
-  OpenVpnConnectInput,
-  WireGuardConnectInput,
   AuthenticationPrompt,
   AuthenticationResponse,
 } from "./bindings/models";
-import { errorMessage } from "./bridge";
+import { errorMessage, type ConnectInput } from "./bridge";
 import { authenticationSession } from "./connection";
 import { TrafficRecorder, type TrafficHistory } from "./traffic";
 
@@ -19,13 +17,20 @@ const copyDomains = (domains: DomainRulesInput | null) =>
   };
 const copyDns = (dns: DnsChoice | null) =>
   dns && { ...dns, servers: [...dns.servers] };
+/** Drop application references to secrets; strings cannot be reliably wiped. */
+const wipe = (input: {
+  username: string;
+  password: string;
+  response?: string;
+}) => {
+  input.username = "";
+  input.password = "";
+  if ("response" in input) input.response = "";
+};
 
 type Transport = {
   status: () => Promise<RuntimeStatus>;
-  connect: (
-    id: string,
-    input?: OpenVpnConnectInput | WireGuardConnectInput,
-  ) => Promise<RuntimeStatus>;
+  connect: (id: string, input?: ConnectInput) => Promise<RuntimeStatus>;
   disconnect: (id: string) => Promise<RuntimeStatus>;
   authentication: (id: string) => Promise<AuthenticationPrompt>;
   answerAuthentication: (
@@ -190,12 +195,9 @@ export class ControllerState {
     }
   };
 
-  connect = async (
-    id: string,
-    input?: OpenVpnConnectInput | WireGuardConnectInput,
-  ) => {
-    const request = input
-      ? "remote" in input
+  connect = async (id: string, input?: ConnectInput) => {
+    const request: ConnectInput | undefined = input
+      ? "username" in input
         ? {
             ...input,
             destinations: [...input.destinations],
@@ -209,11 +211,7 @@ export class ControllerState {
             dns: copyDns(input.dns),
           }
       : undefined;
-    if (input && "remote" in input) {
-      input.username = "";
-      input.password = "";
-      input.response = "";
-    }
+    if (input && "username" in input) wipe(input);
     try {
       await this.command(() =>
         request
@@ -222,11 +220,7 @@ export class ControllerState {
       );
     } finally {
       // Remove application references; JavaScript strings cannot be reliably wiped.
-      if (request && "remote" in request) {
-        request.username = "";
-        request.password = "";
-        request.response = "";
-      }
+      if (request && "username" in request) wipe(request);
     }
   };
   disconnect = (id: string) =>

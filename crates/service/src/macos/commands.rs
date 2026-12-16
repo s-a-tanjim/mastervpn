@@ -61,9 +61,29 @@ pub(super) fn is_utun(name: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// `ppp` followed by digits: an L2TP service's link.
+pub(super) fn is_ppp(name: &str) -> bool {
+    name.strip_prefix("ppp")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A tunnel link the controller may route into and permit: utun or ppp.
+pub(super) fn is_link(name: &str) -> bool {
+    is_utun(name) || is_ppp(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ppp_links_are_accepted_by_exact_name() {
+        assert!(is_ppp("ppp0") && is_link("ppp12") && is_link("utun3"));
+        for name in ["ppp", "pppx", "ppp0 ", "ppp0;ls", "en0", "utun1"] {
+            assert!(!is_ppp(name), "{name}");
+        }
+        assert!(!is_link("en0") && !is_link("lo0"));
+    }
 
     #[test]
     fn only_utun_names_are_accepted() {

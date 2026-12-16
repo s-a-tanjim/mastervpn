@@ -50,6 +50,16 @@ pub(super) async fn resolve_remote(
         .ok_or(EngineError::DnsUnavailable)
 }
 
+/// One lookup of a server's name, before any guard.
+pub(super) async fn resolve_host(
+    hostname: &str,
+    lookup: &impl Lookup,
+    cancelled: &watch::Receiver<bool>,
+) -> Result<Vec<IpAddr>, EngineError> {
+    let started = crate::clock::boot_time().ok_or(EngineError::DnsUnavailable)?;
+    answers(hostname, lookup, cancelled, started).await
+}
+
 async fn answers(
     hostname: &str,
     lookup: &impl Lookup,

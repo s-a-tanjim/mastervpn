@@ -1,6 +1,8 @@
 import type {
   ImportMaterial,
   MaterialKind,
+  ProfileSummary,
+  Protocol,
   RoutingMode,
 } from "./bindings/models";
 
@@ -67,14 +69,23 @@ export const routingLabel: Record<RoutingMode, string> = {
 export function nameFromFile(filename: string): string {
   return (
     filename
-      .replace(/\.(conf|ovpn)$/i, "")
+      .replace(/\.(conf|ovpn|sswan|json)$/i, "")
       .replace(/[_-]+/g, " ")
       .trim()
       .slice(0, 80) || "New connection"
   );
 }
 
-export const isProfileFile = (name: string) => /\.(conf|ovpn)$/i.test(name);
+export const isProfileFile = (name: string) =>
+  /\.(conf|ovpn|sswan)$/i.test(name);
+
+/** IKEv2, L2TP and PPTP: one engine, one connect dialog. */
+export const isRemoteAccess = (protocol: Protocol) =>
+  protocol === "IKEv2" || protocol === "L2TP" || protocol === "PPTP";
+
+/** Whether the server assigns the tunnel's DNS servers (all but WireGuard). */
+export const serverAssignsDns = (protocol: Protocol) =>
+  protocol !== "WireGuard";
 export const MAX_SELECTED_FILES = 8;
 
 /**
@@ -112,7 +123,7 @@ export function validateFile(file: {
   if (file.size === 0)
     return "This file is empty. Choose a VPN configuration file.";
   if (!isProfileFile(file.name))
-    return "Choose a WireGuard .conf or OpenVPN .ovpn file.";
+    return "Choose a WireGuard .conf, OpenVPN .ovpn or strongSwan .sswan file.";
   return null;
 }
 
@@ -136,4 +147,15 @@ export function transportLabel(transport: string): string {
   return known
     ? `${known[1].toUpperCase()}${known[2] ? ` · IPv${known[2]}` : ""}`
     : transport;
+}
+
+/** Short state tags for a profile's protocol and algorithms. */
+export function protocolTags(
+  summary: Pick<ProfileSummary, "protocol" | "legacyCrypto">,
+): string[] {
+  const tags: string[] = [];
+  if (summary.protocol === "PPTP") tags.push("Insecure");
+  if (summary.legacyCrypto && isRemoteAccess(summary.protocol))
+    tags.push("Legacy crypto");
+  return tags;
 }
