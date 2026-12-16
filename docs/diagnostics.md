@@ -20,7 +20,7 @@ The JSON format has `schemaVersion: 1` and includes:
 - Last observed connection phase, traffic protection state, cleanup requirement, retry count, and failure code.
 - A bounded timeline of those state changes, with decimal sequence numbers and monotonic times relative to controller initialization.
 
-The timeline is recorded by the connection manager, so it includes state changes while no desktop window is open. It survives Disconnect and a subsequent connection in the same controller process. Ordinary counter updates and duplicate states do not add entries. Once full, it drops the oldest entry and sets `truncated: true`. Restart begins a new timeline; journal recovery records only the current unverified recovery state. History is never persisted automatically. An unreachable controller yields no fabricated connection or history.
+The timeline is recorded by the connection manager, so it includes state changes while no desktop window is open. It survives Disconnect and a subsequent connection in the same controller process. Ordinary counter updates and duplicate states do not add entries. Once full, it drops the oldest entry and sets `truncated: true`. Restart begins a new timeline; journal recovery records only the current unconfirmed recovery state. History is never persisted automatically. An unreachable controller yields no fabricated connection or history.
 
 ## Privacy
 

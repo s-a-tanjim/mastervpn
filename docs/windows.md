@@ -1,6 +1,6 @@
-# Windows controller (unverified)
+# Windows controller (in development)
 
-## Status: unverified — compiled and unit-tested by CI, never installed or run
+## Status: in development — compiled and unit-tested by CI, never installed or run
 
 Everything on this page was written on a Linux machine with no Windows host, no signing certificate and no driver test. **Nothing here has been installed, started, connected or leak-tested on Windows.** Treat each statement about Windows behaviour as an assumption.
 
@@ -27,7 +27,7 @@ The service accepts Status, Connect, Disconnect and Logs over the pipe for **Wir
 - OpenVPN dynamic (CRV1) and pending (web) authentication; these fail as `unsupportedConfiguration` when the server asks. Username/password and a profile's static challenge (one attempt) work in the code,
 - hostname endpoints unless the user approved the lookup (the lookup uses the system resolver before any guard exists, as on Linux).
 
-Without split DNS, every name is looked up through the tunnel: the tunnel adapter carries the session's DNS servers and the WFP guard blocks DNS elsewhere. UNVERIFIED beyond the 2026-12-16 VM test.
+Without split DNS, every name is looked up through the tunnel: the tunnel adapter carries the session's DNS servers and the WFP guard blocks DNS elsewhere. Not qualified beyond the 2026-12-16 VM test.
 
 Not built: Event Log reporting (the service writes `%ProgramData%\MasterVPN\service.log`, rotated at 4 MiB, readable by SYSTEM and Administrators only), sleep/wake handling beyond the periodic check, and tunnel latency statistics.
 
@@ -160,7 +160,7 @@ A reconnect inside one engine handle (a new tunnel proposal, or the bound physic
 
 ## IKEv2, L2TP and PPTP
 
-UNVERIFIED, written from the RAS documentation. `windows/remote.rs` dials a private phonebook (`%ProgramData%\MasterVPN\ras\session.pbk`) with `RasDialW`, then routes, sets DNS and permits the connection's PPP interface with the same `net.rs` and `wfp.rs` code as the other engines. The profile's own IKEv2 server name, and no other, is pinned in the hosts file for the session. A RAS connection outlives the service, so startup also recovers one dialled from that phonebook. Details: [IKEv2, L2TP and PPTP](remote-access.md#windows).
+In development, written from the RAS documentation. `windows/remote.rs` dials a private phonebook (`%ProgramData%\MasterVPN\ras\session.pbk`) with `RasDialW`, then routes, sets DNS and permits the connection's PPP interface with the same `net.rs` and `wfp.rs` code as the other engines. The profile's own IKEv2 server name, and no other, is pinned in the hosts file for the session. A RAS connection outlives the service, so startup also recovers one dialled from that phonebook. Details: [IKEv2, L2TP and PPTP](remote-access.md#windows).
 
 ## Remaining integration work
 

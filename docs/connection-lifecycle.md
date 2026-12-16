@@ -138,7 +138,7 @@ The desktop keeps at most 301 observed points for five minutes, using its local 
 
 ## Controller history
 
-Every change to connection phase, protection, cleanup requirement, retry count, or failure code records a typed transition. The manager retains the most recent 32 transitions across Disconnect and later sessions, flags truncation, and skips counter-only updates. It records monotonic elapsed time and an event sequence, with no profile/session identifiers or free-text messages. Restart clears history; journal recovery creates one unverified recovery entry. Snapshots carry this history even when no desktop was present to observe the transitions. The native diagnostics report independently validates and bounds it; see [report contents and evidence](diagnostics.md).
+Every change to connection phase, protection, cleanup requirement, retry count, or failure code records a typed transition. The manager retains the most recent 32 transitions across Disconnect and later sessions, flags truncation, and skips counter-only updates. It records monotonic elapsed time and an event sequence, with no profile/session identifiers or free-text messages. Restart clears history; journal recovery creates one unconfirmed recovery entry. Snapshots carry this history even when no desktop was present to observe the transitions. The native diagnostics report independently validates and bounds it; see [report contents and evidence](diagnostics.md).
 
 ## Presentation and evidence
 
@@ -150,7 +150,7 @@ The opt-in desktop `linux-lab` feature adds Connect, Cancel connection, Disconne
 
 The desktop polls snapshots without overlapping reads. A command invalidates older reads, disables repeated submissions while its response is pending, and fetches current status afterward. A missing response clears connection claims until that refresh completes; it does not imply that the request was rejected. Sequence values are not compared across controller restarts. Confirming desktop quit stops polling without requesting Disconnect. Profile deletion also leaves the controller-owned session active and says so in its confirmation. The overview names the active profile, or a controller session if its local record is missing; recovery uses the session ID and needs no local secret.
 
-A failed attempt whose cleanup is confirmed complete with protection Off offers **Clear failed attempt**. This releases its session identity through the existing Disconnect command. **Restore networking** remains available when cleanup is incomplete or protection is retained or unverified. The UI does not claim that network resources remain merely because preparation failed.
+A failed attempt whose cleanup is confirmed complete with protection Off offers **Clear failed attempt**. This releases its session identity through the existing Disconnect command. **Restore networking** remains available when cleanup is incomplete or protection is retained or unconfirmed. The UI does not claim that network resources remain merely because preparation failed.
 
 The status response carries the authoritative connection/protection snapshot. An unreachable controller produces `connection: null`, not a fabricated Disconnected/Off snapshot. Overview, Diagnostics, and the footer distinguish missing status from a controller-confirmed idle state. Failed cleanup is visible independently of whether the guard is still blocking.
 

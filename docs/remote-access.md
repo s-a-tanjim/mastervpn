@@ -8,7 +8,7 @@ MasterVPN connects to IKEv2/IPsec, L2TP/IPsec and PPTP servers through the same 
 | L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | SystemConfiguration |
 | PPTP | `pppd` + `pptp` | RAS | not offered |
 
-**Evidence.** Every engine on this page is **UNVERIFIED**. The profile format, the IPC command, the Linux guard rules, the recovery journal, the helpers' configuration, the Windows phonebook entry and the macOS charon configuration, VICI messages and L2TP service settings have unit tests. No engine has reached a server yet, on any platform. Each section below says what was checked.
+**Evidence.** Every engine on this page is **in development**. The profile format, the IPC command, the Linux guard rules, the recovery journal, the helpers' configuration, the Windows phonebook entry and the macOS charon configuration, VICI messages and L2TP service settings have unit tests. No engine has reached a server yet, on any platform. Each section below says what was checked.
 
 ## Profiles
 
@@ -35,7 +35,7 @@ A profile is a JSON document. The desktop writes one from **Add IKEv2, L2TP or P
 
 ## Linux
 
-UNVERIFIED: unit tests only (`cargo test -p mastervpn-service remote`, `firewall`, `journal`, `routing`). No server has been reached.
+In development: unit tests only (`cargo test -p mastervpn-service remote`, `firewall`, `journal`, `routing`). No server has been reached.
 
 The controller offers each protocol whose helpers are installed: IKEv2 needs `charon-systemd`; L2TP needs it, `xl2tpd` and `pppd`; PPTP needs `pppd` and `pptp`. The package recommends `charon-systemd`, `libcharon-extauth-plugins`, `libcharon-extra-plugins`, `libstrongswan-extra-plugins`, `xl2tpd`, `ppp` and `pptp-linux`. The controller checks each helper as it does `wg` and `nft`: owned by root and not writable by others. Debian installs `pppd` set-user-ID root, which is accepted.
 
@@ -87,7 +87,7 @@ The journal (`/run/mastervpn/remote-access/device.json`, versions 9 and 10) reco
 
 ## Windows
 
-UNVERIFIED: type-checked for `x86_64-pc-windows-gnu`; the pure parts (`crates/service/src/remote_access_windows.rs`) have unit tests that run on every host. Nothing has been dialled. Code: `windows/remote.rs` (the engine), `windows/ras.rs` (RAS calls and the hosts file).
+In development: type-checked for `x86_64-pc-windows-gnu`; the pure parts (`crates/service/src/remote_access_windows.rs`) have unit tests that run on every host. Nothing has been dialled. Code: `windows/remote.rs` (the engine), `windows/ras.rs` (RAS calls and the hosts file).
 
 Windows' own client, the Remote Access Service (RAS), runs all three protocols, so the service offers them on every Windows. The service writes a private phonebook, `%ProgramData%\MasterVPN\ras\session.pbk`, with one entry, `MasterVPN`, afresh for each attempt (`RasSetEntryPropertiesW`), and dials it with `RasDialW`.
 
@@ -127,7 +127,7 @@ A RAS connection lives in Windows' connection manager and outlives the service. 
 
 ## macOS
 
-UNVERIFIED: type-checked for `aarch64-apple-darwin`; the pure parts (`crates/service/src/remote_access_macos.rs`) have unit tests that run on every Unix host. Nothing has been dialled, the bundled charon has never been built, and [`build-strongswan.sh`](../packaging/macos/build-strongswan.sh) has never run. Code: `macos/remote.rs` (the engine), `macos/remote/charon.rs`, `macos/remote/l2tp.rs`.
+In development: type-checked for `aarch64-apple-darwin`; the pure parts (`crates/service/src/remote_access_macos.rs`) have unit tests that run on every Unix host. Nothing has been dialled, the bundled charon has never been built, and [`build-strongswan.sh`](../packaging/macos/build-strongswan.sh) has never run. Code: `macos/remote.rs` (the engine), `macos/remote/charon.rs`, `macos/remote/l2tp.rs`.
 
 The controller offers L2TP on every Mac and IKEv2 only when the bundled charon and its hook are installed, owned by root and writable by no one else. PPTP is not offered: macOS has no PPTP. Name rules, split DNS, blocking app DNS and replacement DNS servers are refused, as for WireGuard on macOS.
 

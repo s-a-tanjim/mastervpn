@@ -1,4 +1,4 @@
-# macOS controller (unverified on a real Mac)
+# macOS controller (in development)
 
 ## Status
 
@@ -8,7 +8,7 @@ It has never run on a real Mac. Unqualified: sleep and wake, Wi-Fi and network s
 
 OpenVPN is not available on macOS. The desktop refuses it up front ("OpenVPN is not available on this platform.").
 
-IKEv2 and L2TP/IPsec are UNVERIFIED: type-checked and unit-tested on Linux only, never run on a Mac, and not in the smoke test. PPTP is not offered. See [IKEv2, L2TP and PPTP](remote-access.md#macos).
+IKEv2 and L2TP/IPsec are in development: type-checked and unit-tested on Linux only, never run on a Mac, and not in the smoke test. PPTP is not offered. See [IKEv2, L2TP and PPTP](remote-access.md#macos).
 
 ## Design
 
@@ -17,8 +17,8 @@ IKEv2 and L2TP/IPsec are UNVERIFIED: type-checked and unit-tested on Linux only,
 | Concern | Mechanism |
 | --- | --- |
 | Tunnel | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace WireGuard, MPL-2.0) on a `utun` device |
-| IKEv2 (UNVERIFIED) | The optional bundled strongSwan charon (kernel-libipsec) on a `utun` per virtual address, driven over VICI |
-| L2TP/IPsec (UNVERIFIED) | A System Configuration L2TP service on `pppN`, created and removed by the controller |
+| IKEv2 (in development) | The optional bundled strongSwan charon (kernel-libipsec) on a `utun` per virtual address, driven over VICI |
+| L2TP/IPsec (in development) | A System Configuration L2TP service on `pppN`, created and removed by the controller |
 | Addresses and routes | `/sbin/ifconfig`, `/sbin/route` |
 | DNS | One dynamic-store entry, see [DNS](#dns) |
 | Guard | A pf anchor, see [Guard](#guard) |
@@ -75,7 +75,7 @@ The tunnel's servers are published as `State:/Network/Service/com.mastervpn.tunn
 
 A session journal and the retained guard survive SIGKILL. After a restart the controller reports `failed`, `degraded` or `cleanupIncomplete` and keeps protection until the user disconnects. `mastervpn-service macos-restore-networking` (root) removes the anchor, the pf reference, the recorded endpoint routes and the DNS entry, and clears the journal. `macos-session-active` (root) exits 0 when idle, 1 when the guard has rules or the journal names a session, and another code when it cannot tell.
 
-UNVERIFIED: `remote-access.json` in the data directory records a running charon (PID and start time), its run directory and the L2TP service ID. Disconnect, an idle start and `macos-restore-networking` stop and remove them; a record that lists anything counts as a session for `macos-session-active`.
+In development: `remote-access.json` in the data directory records a running charon (PID and start time), its run directory and the L2TP service ID. Disconnect, an idle start and `macos-restore-networking` stop and remove them; a record that lists anything counts as a session for `macos-session-active`.
 
 ## Packaging
 
@@ -85,7 +85,7 @@ UNVERIFIED: `remote-access.json` in the data directory records a running charon 
 - **postinstall** sets ownership and modes and bootstraps the daemon, retrying while the old job is torn down. If macOS 13 or later has MasterVPN switched off under Login Items, it says so.
 - **uninstall.sh** (sudo) stops the daemon and runs `macos-restore-networking`. If that fails it restarts the daemon and deletes nothing. Otherwise it removes the plist, binary, socket directory, data directory, logs and the app, and forgets the package receipts. Profiles in the user's account remain.
 
-With `MASTERVPN_BUNDLE_STRONGSWAN=1`, [`build-strongswan.sh`](../packaging/macos/build-strongswan.sh) builds strongSwan's charon and the package carries it as a third component, `com.mastervpn.strongswan`: `mastervpn-charon`, `mastervpn-remote-hook` and `mastervpn-strongswan/` (libraries, licences, source tarball and source record) in `/Library/PrivilegedHelperTools`. Its preinstall refuses while a session is active, as the controller's does. Without it the controller offers L2TP but not IKEv2. UNVERIFIED: this path has never been built, and CI does not build it. `uninstall.sh` removes those files and forgets that receipt too.
+With `MASTERVPN_BUNDLE_STRONGSWAN=1`, [`build-strongswan.sh`](../packaging/macos/build-strongswan.sh) builds strongSwan's charon and the package carries it as a third component, `com.mastervpn.strongswan`: `mastervpn-charon`, `mastervpn-remote-hook` and `mastervpn-strongswan/` (libraries, licences, source tarball and source record) in `/Library/PrivilegedHelperTools`. Its preinstall refuses while a session is active, as the controller's does. Without it the controller offers L2TP but not IKEv2. In development: this path has never been built, and CI does not build it. `uninstall.sh` removes those files and forgets that receipt too.
 
 CI job `package` installs the unsigned package with the system installer, checks that launchd runs the controller, updates over it and uninstalls ([`package-smoke.sh`](../scripts/macos/package-smoke.sh)).
 
@@ -110,12 +110,12 @@ Logs are in `/Library/Logs/MasterVPN` (root:admin, 0750). `service.log` rotates;
 | `.../dynamic_store.rs` | SCDynamicStore reads and DNS entry |
 | `.../changes.rs` | Network-change and wake hints |
 | `.../store.rs` | Data directory |
-| `.../remote.rs`, `.../remote/charon.rs`, `.../remote/l2tp.rs` | IKEv2 and L2TP executor, charon process and VICI, SC L2TP service (UNVERIFIED) |
+| `.../remote.rs`, `.../remote/charon.rs`, `.../remote/l2tp.rs` | IKEv2 and L2TP executor, charon process and VICI, SC L2TP service (in development) |
 | `crates/service/src/remote_access_macos.rs` | Their pure parts: charon configuration, VICI messages, SC dictionaries, failure mapping, leftovers record |
 | `crates/service/src/strongswan_vici.rs` | VICI client and log classification shared with Linux |
 | `crates/service/src/unix_socket.rs` | Socket binding shared with Linux |
 | `crates/service/src/slots.rs` | Connection slots shared with Linux and Windows |
-| `packaging/macos/` | `build-pkg.sh`, LaunchDaemon plist, `preinstall`, `postinstall`, `uninstall.sh`; `build-strongswan.sh`, `remote-hook`, `strongswan-scripts/preinstall` (UNVERIFIED) |
+| `packaging/macos/` | `build-pkg.sh`, LaunchDaemon plist, `preinstall`, `postinstall`, `uninstall.sh`; `build-strongswan.sh`, `remote-hook`, `strongswan-scripts/preinstall` (in development) |
 | `scripts/macos/smoke.py`, `package-smoke.sh`, `probe.py` | CI smoke, package and mechanism probes |
 | `.github/workflows/macos-smoke.yml` | The `smoke` and `package` jobs |
 
