@@ -33,6 +33,10 @@ pub struct Record {
     /// records stay as they were; releasing filters does not depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protocol: Option<Protocol>,
+    /// The name a Windows IKEv2 session pinned in the hosts file, until
+    /// cleanup removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hosts_pin: Option<String>,
 }
 
 impl Record {
@@ -46,11 +50,12 @@ impl Record {
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
             profile_revision: profile.revision(),
             protocol: None,
+            hosts_pin: None,
         })
     }
 
     /// A record for a session of `protocol`; WireGuard stays unmarked.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn for_protocol(
         session_id: Uuid,
         profile: &ProfileRef,
@@ -63,9 +68,20 @@ impl Record {
         Ok(record)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn protocol(&self) -> Protocol {
         self.protocol.clone().unwrap_or(Protocol::WireGuard)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn with_hosts_pin(mut self, name: Option<String>) -> Self {
+        self.hosts_pin = name;
+        self
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn hosts_pin(&self) -> Option<&str> {
+        self.hosts_pin.as_deref()
     }
 
     /// A record for filters whose journal is gone, so they can still be
@@ -242,6 +258,16 @@ mod tests {
         assert!(text.contains(r#""protocol":"OpenVPN""#));
         let read: Record = serde_json::from_str(&text).unwrap();
         assert_eq!(read.protocol(), Protocol::OpenVPN);
+        assert!(!text.contains("hostsPin"));
+        let ikev2 = Record::for_protocol(Uuid::new_v4(), &profile, Protocol::IKEv2)
+            .unwrap()
+            .with_hosts_pin(Some("vpn.example.com".into()));
+        let text = serde_json::to_string(&ikev2).unwrap();
+        assert!(text.contains(r#""protocol":"IKEv2""#));
+        assert!(text.contains(r#""hostsPin":"vpn.example.com""#));
+        let read: Record = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.hosts_pin(), Some("vpn.example.com"));
+        assert_eq!(read.protocol(), Protocol::IKEv2);
     }
 
     #[test]

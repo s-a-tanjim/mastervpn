@@ -2,9 +2,11 @@
 //! module root.
 //!
 //! Only the absolute path next to `mastervpn-service.exe` and System32 are
-//! searched, never `PATH` or the working directory. The installer verifies
-//! the upstream signatures before packaging; checking Authenticode again at
-//! load time (WinVerifyTrust) is open release work, as for `wireguard.dll`.
+//! searched, never `PATH` or the working directory. The installer build
+//! verifies the upstream signatures. There is no Authenticode check at
+//! load time: the libraries sit beside the service executable in a directory
+//! only Administrators can write, so whoever can replace a library can
+//! replace the executable too.
 use std::{
     ffi::OsStr,
     io,

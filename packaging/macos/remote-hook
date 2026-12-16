@@ -1,0 +1,51 @@
+#!/bin/sh
+# Reports an IKEv2 CHILD_SA's virtual addresses and DNS servers to the
+# MasterVPN controller. UNVERIFIED on a real Mac: see docs/remote-access.md.
+#
+# The bundled charon runs it as its updown script, with the session directory
+# as its argument. It writes report-up or report-down into that directory and
+# nothing else.
+set -eu
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+[ "$#" -ge 1 ] || exit 1
+dir=$1
+case "${PLUTO_VERB:-}" in
+up-client | up-client-v6) verb=up ;;
+down-client | down-client-v6) verb=down ;;
+*) exit 0 ;;
+esac
+
+# Only a session directory the controller made, by its plain name.
+case "$dir" in
+/var/run/mastervpn/remote-access/s*) ;;
+*) exit 1 ;;
+esac
+case "$dir" in
+*/../* | */./* | *[!A-Za-z0-9/_-]*) exit 1 ;;
+esac
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+
+valid() {
+    case "$1" in
+    "" | *[!0-9A-Fa-f.:]*) return 1 ;;
+    esac
+    return 0
+}
+
+temporary="$dir/.report-$verb.$$"
+{
+    printf 'verb=%s\n' "$verb"
+    for family in 4 6; do
+        index=1
+        while [ "$index" -le 8 ]; do
+            eval "value=\${PLUTO_MY_SOURCEIP${family}_${index}:-}"
+            if valid "$value"; then printf 'address=%s\n' "$value"; fi
+            eval "value=\${PLUTO_DNS${family}_${index}:-}"
+            if valid "$value"; then printf 'dns=%s\n' "$value"; fi
+            index=$((index + 1))
+        done
+    done
+} >"$temporary"
+mv -f -- "$temporary" "$dir/report-$verb"

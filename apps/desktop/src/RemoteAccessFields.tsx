@@ -1,0 +1,100 @@
+import type { RemoteAccessSettings } from "./bindings/models";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { FormField } from "@/components/app/form-field";
+
+/** Plain IKEv2, L2TP and PPTP settings; secrets and sign-in stay as added. */
+export function RemoteAccessFields({
+  settings,
+  dns,
+  busy,
+  onChange,
+  onDns,
+}: {
+  settings: RemoteAccessSettings;
+  /** DNS servers as typed, one per line or comma-separated. */
+  dns: string;
+  busy: boolean;
+  onChange: (settings: RemoteAccessSettings) => void;
+  onDns: (dns: string) => void;
+}) {
+  return (
+    <div className="grid gap-4">
+      <div className="grid gap-4 sm:grid-cols-2">
+        <FormField label="Server">
+          {(id) => (
+            <Input
+              id={id}
+              className="font-mono text-[13px]"
+              value={settings.server}
+              maxLength={253}
+              required
+              spellCheck={false}
+              disabled={busy}
+              onChange={(event) =>
+                onChange({ ...settings, server: event.target.value })
+              }
+            />
+          )}
+        </FormField>
+        <FormField label="MTU">
+          {(id) => (
+            <Input
+              id={id}
+              type="number"
+              min={576}
+              max={1500}
+              value={settings.mtu ?? ""}
+              placeholder="Automatic"
+              disabled={busy}
+              onChange={(event) =>
+                onChange({
+                  ...settings,
+                  mtu:
+                    event.target.value === ""
+                      ? null
+                      : Number(event.target.value),
+                })
+              }
+            />
+          )}
+        </FormField>
+      </div>
+      {settings.remoteProtocol === "IKEv2" && (
+        <FormField label="Server identity">
+          {(id) => (
+            <Input
+              id={id}
+              value={settings.remoteId ?? ""}
+              placeholder={settings.server || "Same as server"}
+              maxLength={255}
+              spellCheck={false}
+              disabled={busy}
+              onChange={(event) =>
+                onChange({
+                  ...settings,
+                  remoteId: event.target.value || null,
+                })
+              }
+            />
+          )}
+        </FormField>
+      )}
+      <FormField label="DNS servers">
+        {(id) => (
+          <Textarea
+            id={id}
+            className="min-h-16 font-mono text-[13px]"
+            value={dns}
+            onChange={(event) => onDns(event.target.value)}
+            placeholder="Assigned by the server"
+            maxLength={4096}
+            rows={2}
+            disabled={busy}
+            spellCheck={false}
+          />
+        )}
+      </FormField>
+    </div>
+  );
+}

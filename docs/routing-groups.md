@@ -153,7 +153,7 @@ Checks: `npm run check`, `npm test`, `npm run format:check`, `npx playwright tes
 
 - **Learned addresses.** A session keeps tunnel-ruled addresses until it ends and holds 4096. A large tunnel-ruled group (Google, Meta) on a session that runs for days can reach that; tunnel-ruled lookups then fail. The page already shows the live count. Raising the bound changes the nftables sets and the owned route table and needs a VM soak first.
 - **Coverage.** The source is community-maintained. Names it expresses only as regular expressions are skipped (a handful, mostly cloud load balancer names), and a service can add names before the next app update.
-- **Unverified on a VM.** The matcher and priming changes are covered by unit tests only until the WireGuard and OpenVPN harnesses are rerun in `mvpn-lab`.
+- **Not yet run on a VM.** The matcher and priming changes are covered by unit tests only until the WireGuard and OpenVPN harnesses are rerun in `mvpn-lab`.
 
 ## As built
 

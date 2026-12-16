@@ -22,7 +22,12 @@ PACKAGE = 'mastervpn-controller-dev'
 REVISION = 'dev4'
 NETWORK_PACKAGE = 'mastervpn-controller'
 NETWORK_REVISION = 'net2'
-NETWORK_DEPENDS = 'wireguard-tools, nftables, systemd-resolved, dbus, polkitd'
+NETWORK_DEPENDS = 'wireguard-tools, nftables, systemd-resolved, dbus, polkitd, iproute2'
+# IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp. The
+# controller offers each protocol whose helpers are installed.
+NETWORK_RECOMMENDS = ('charon-systemd, libcharon-extauth-plugins, libcharon-extra-plugins, '
+                      'libstrongswan-extra-plugins, xl2tpd, ppp, pptp-linux')
+REMOTE_HOOK_LINKS = ('remote-ip-up', 'remote-ip-down')
 POLICY = 'app.mastervpn.network-control.policy'
 SCRIPTS = ('preinst', 'prerm', 'postinst', 'postrm')
 
@@ -111,6 +116,10 @@ def build(binary, output, epoch, openvpn_library=None):
         if network:
             # polkit authorizes users; there is no UID to configure.
             write(f'usr/share/polkit-1/actions/{POLICY}', (sources / POLICY).read_text())
+            # Reports IKEv2, L2TP and PPTP links; pppd runs it through two names.
+            write('usr/lib/mastervpn/remote-hook', (sources / 'remote-hook').read_text(), 0o755)
+            for name in REMOTE_HOOK_LINKS:
+                (root / 'usr/lib/mastervpn' / name).symlink_to('remote-hook')
         else:
             write('etc/mastervpn/controller.env', (sources / 'controller.env.example').read_text(), 0o600)
             write('DEBIAN/conffiles', '/etc/mastervpn/controller.env\n')
@@ -140,12 +149,12 @@ def build(binary, output, epoch, openvpn_library=None):
         require(dependencies.startswith('shlibs:Depends=') and '\n' not in dependencies, 'Unexpected dependency metadata.')
         depends = dependencies.removeprefix('shlibs:Depends=')
         require(depends != '', 'Missing native library dependencies.')
-        size = sum(path.stat().st_size for path in root.rglob('*') if path.is_file() and metadata not in path.parents)
+        size = sum(path.stat().st_size for path in root.rglob('*') if path.is_file() and not path.is_symlink() and metadata not in path.parents)
         if network:
             depends += ', ' + NETWORK_DEPENDS
-            relations = f'Conflicts: {PACKAGE}\nReplaces: {PACKAGE}\n'
+            relations = f'Recommends: {NETWORK_RECOMMENDS}\nConflicts: {PACKAGE}\nReplaces: {PACKAGE}\n'
             description = '''MasterVPN connection controller
- Runs the WireGuard and OpenVPN connection controller as a system
+ Runs the WireGuard, OpenVPN, IKEv2, L2TP and PPTP connection controller as a system
  service, enabled and started on installation. Users signed in at this
  computer (polkit action app.mastervpn.network-control) can connect and
  disconnect; connections change this computer's routes, DNS and firewall.
@@ -168,7 +177,7 @@ Depends: {depends}, systemd, init-system-helpers (>= 1.54)
 Pre-Depends: util-linux
 {relations}Installed-Size: {(size + 1023) // 1024}
 Description: {description}''')
-        paths = sorted(path for path in root.rglob('*') if path.is_file() and metadata not in path.parents
+        paths = sorted(path for path in root.rglob('*') if path.is_file() and not path.is_symlink() and metadata not in path.parents
                        and path != root / 'etc/mastervpn/controller.env')
         checksums = []
         for path in paths:
@@ -176,9 +185,9 @@ Description: {description}''')
                 checksums.append(hashlib.file_digest(source, 'md5').hexdigest() + '  ' + str(path.relative_to(root)))
         write('DEBIAN/md5sums', '\n'.join(checksums) + '\n')
         for path in [*root.rglob('*'), root]:
-            if path.is_dir():
+            if path.is_dir() and not path.is_symlink():
                 path.chmod(0o755)
-            os.utime(path, (epoch, epoch))
+            os.utime(path, (epoch, epoch), follow_symlinks=False)
         artifact = work / 'controller.deb'
         subprocess.run(['dpkg-deb', '--root-owner-group', '--uniform-compression', '-Zxz', '-z6',
                         '--threads-max=1', '--build', str(root), str(artifact)], check=True,

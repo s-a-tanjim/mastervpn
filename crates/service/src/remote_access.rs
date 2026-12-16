@@ -1,0 +1,261 @@
+//! IKEv2, L2TP and PPTP connect requests, checked the same way on every
+//! platform before a platform engine sees them.
+use mastervpn_core::{
+    domain::DomainRules,
+    model::DnsChoice,
+    policy::{MAX_DESTINATIONS, RoutePlan},
+    remote_access::{Platform, RemoteAccessProfile, RemoteProtocol, credential_ok},
+};
+use mastervpn_ipc::{DomainSelection, RemoteAccessInput};
+use std::{net::IpAddr, time::SystemTime};
+use zeroize::Zeroizing;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RequestError {
+    #[error("The profile is not a valid IKEv2, L2TP or PPTP profile.")]
+    Profile,
+    #[error("{0}")]
+    Unsupported(&'static str),
+    #[error("The username or password is missing or has characters that cannot be passed on.")]
+    Credentials,
+    #[error("The server is a name and no lookup was allowed.")]
+    BootstrapDns,
+    #[error("The destinations, names or DNS choice are not valid.")]
+    Routing,
+}
+
+/// A validated request. Secrets have no Debug or Serialize surface.
+pub struct Request {
+    pub profile: RemoteAccessProfile,
+    /// The whole selection; families the tunnel cannot carry are blocked by the engine.
+    pub routes: RoutePlan,
+    /// DNS servers that replace the ones the server assigns; empty keeps them.
+    pub dns_servers: Vec<IpAddr>,
+    pub dns: DnsChoice,
+    /// Compiled name rules, with this computer's networks wired direct when allowed.
+    pub domains: Option<DomainRules>,
+    pub local: Vec<ipnet::IpNet>,
+    pub allow_bootstrap_dns: bool,
+    /// The server's address: the profile's, or the one lookup's answer,
+    /// kept for every retry of this connection.
+    pub server: std::sync::OnceLock<IpAddr>,
+    pub username: Zeroizing<String>,
+    pub password: Zeroizing<String>,
+}
+
+impl Request {
+    /// `local` lists the networks to leave off the tunnel when the input
+    /// allows local network access; it is ignored otherwise.
+    pub fn parse(
+        input: RemoteAccessInput,
+        local: &[ipnet::IpNet],
+        platform: Platform,
+    ) -> Result<Self, RequestError> {
+        let profile = RemoteAccessProfile::parse_with(input.source, input.allow_legacy_crypto)
+            .map_err(|_| RequestError::Profile)?;
+        profile
+            .validate_at(SystemTime::now())
+            .map_err(|_| RequestError::Profile)?;
+        if let Some(reason) = profile.unsupported_on(platform) {
+            return Err(RequestError::Unsupported(reason));
+        }
+        if profile.requires_password() {
+            if !credential_ok(&input.username) || !credential_ok(&input.password) {
+                return Err(RequestError::Credentials);
+            }
+        } else if !input.username.is_empty() || !input.password.is_empty() {
+            return Err(RequestError::Credentials);
+        }
+        if profile.server().address().is_none() && !input.allow_bootstrap_dns {
+            return Err(RequestError::BootstrapDns);
+        }
+        let names_only = input.destinations.is_empty();
+        if (names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()))
+            || input.destinations.len() > MAX_DESTINATIONS
+        {
+            return Err(RequestError::Routing);
+        }
+        let destinations = input
+            .destinations
+            .iter()
+            .map(|value| value.parse())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| RequestError::Routing)?;
+        let local = if input.allow_lan {
+            local.to_vec()
+        } else {
+            Vec::new()
+        };
+        let routes = if names_only {
+            Ok(RoutePlan::names_only())
+        } else {
+            RoutePlan::from_destinations(&destinations)
+        }
+        .and_then(|routes| routes.excluding(&local))
+        .map_err(|_| RequestError::Routing)?;
+        let dns = input.dns.unwrap_or_default();
+        let mut dns_servers = Vec::new();
+        for value in &dns.servers {
+            let address: IpAddr = value.trim().parse().map_err(|_| RequestError::Routing)?;
+            if address.is_ipv6() && !profile.protocol().carries_ipv6() {
+                return Err(RequestError::Routing);
+            }
+            if !dns_servers.contains(&address) {
+                dns_servers.push(address);
+            }
+        }
+        if dns_servers.len() > 16 {
+            return Err(RequestError::Routing);
+        }
+        let profile_server = std::sync::OnceLock::new();
+        if let Some(address) = profile.server().address() {
+            let _ = profile_server.set(address);
+        }
+        let domains = match input.domains {
+            Some(selection) => Some(
+                DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
+                    .map_err(|_| RequestError::Routing)?
+                    .with_fixed(&local),
+            ),
+            None if dns.split || dns.block_app_dns => Some(DomainRules::none(&local)),
+            None => None,
+        };
+        Ok(Self {
+            profile,
+            routes,
+            dns_servers,
+            dns,
+            domains,
+            local,
+            allow_bootstrap_dns: input.allow_bootstrap_dns,
+            server: profile_server,
+            username: input.username,
+            password: input.password,
+        })
+    }
+
+    pub fn protocol(&self) -> RemoteProtocol {
+        self.profile.protocol()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn input(document: serde_json::Value) -> RemoteAccessInput {
+        RemoteAccessInput {
+            // PPTP is always legacy: the stored record carries the consent.
+            allow_legacy_crypto: document["protocol"] == "PPTP",
+            source: Zeroizing::new(document.to_string()),
+            allow_bootstrap_dns: false,
+            allow_lan: false,
+            destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            domains: None,
+            dns: None,
+            username: Zeroizing::new("alice".into()),
+            password: Zeroizing::new("secret".into()),
+        }
+    }
+
+    fn document(protocol: &str, server: &str) -> serde_json::Value {
+        let mut value = json!({
+            "format": "mastervpn-remote-access",
+            "version": 1,
+            "protocol": protocol,
+            "server": server,
+        });
+        match protocol {
+            "IKEv2" => value["ikev2"] = json!({ "auth": "eapMschapv2" }),
+            "L2TP" => value["l2tp"] = json!({ "psk": "shared" }),
+            _ => {}
+        }
+        value
+    }
+
+    #[test]
+    fn accepts_numeric_servers_with_credentials() {
+        for protocol in ["IKEv2", "L2TP", "PPTP"] {
+            let request =
+                Request::parse(input(document(protocol, "192.0.2.1")), &[], Platform::Linux)
+                    .unwrap();
+            assert_eq!(request.profile.protocol().label(), protocol);
+        }
+        let mut unconsented = input(document("PPTP", "192.0.2.1"));
+        unconsented.allow_legacy_crypto = false;
+        assert_eq!(
+            Request::parse(unconsented, &[], Platform::Linux).err(),
+            Some(RequestError::Profile)
+        );
+    }
+
+    #[test]
+    fn names_need_an_allowed_lookup() {
+        let mut value = input(document("PPTP", "vpn.example.com"));
+        assert_eq!(
+            Request::parse(value, &[], Platform::Linux).err(),
+            Some(RequestError::BootstrapDns)
+        );
+        value = input(document("PPTP", "vpn.example.com"));
+        value.allow_bootstrap_dns = true;
+        assert!(Request::parse(value, &[], Platform::Linux).is_ok());
+    }
+
+    #[test]
+    fn credentials_follow_the_sign_in_method() {
+        let mut missing = input(document("L2TP", "192.0.2.1"));
+        missing.password = Zeroizing::new(String::new());
+        assert_eq!(
+            Request::parse(missing, &[], Platform::Linux).err(),
+            Some(RequestError::Credentials)
+        );
+        let mut quoted = input(document("PPTP", "192.0.2.1"));
+        quoted.username = Zeroizing::new("a\"b".into());
+        assert!(Request::parse(quoted, &[], Platform::Linux).is_err());
+        let mut psk = document("IKEv2", "192.0.2.1");
+        psk["ikev2"] = json!({ "auth": "psk", "psk": "secret" });
+        assert_eq!(
+            Request::parse(input(psk.clone()), &[], Platform::Linux).err(),
+            Some(RequestError::Credentials)
+        );
+        let mut empty = input(psk);
+        empty.username = Zeroizing::new(String::new());
+        empty.password = Zeroizing::new(String::new());
+        assert!(Request::parse(empty, &[], Platform::Linux).is_ok());
+    }
+
+    #[test]
+    fn platform_limits_are_enforced() {
+        assert!(matches!(
+            Request::parse(input(document("PPTP", "192.0.2.1")), &[], Platform::MacOs),
+            Err(RequestError::Unsupported(_))
+        ));
+        assert!(
+            Request::parse(input(document("PPTP", "192.0.2.1")), &[], Platform::Windows).is_ok()
+        );
+    }
+
+    #[test]
+    fn ipv4_only_tunnels_refuse_ipv6_dns_replacements() {
+        let mut value = input(document("L2TP", "192.0.2.1"));
+        value.dns = Some(DnsChoice {
+            servers: vec!["2001:db8::53".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            Request::parse(value, &[], Platform::Linux).err(),
+            Some(RequestError::Routing)
+        );
+    }
+
+    #[test]
+    fn empty_destinations_need_tunnel_names() {
+        let mut value = input(document("IKEv2", "192.0.2.1"));
+        value.destinations.clear();
+        assert_eq!(
+            Request::parse(value, &[], Platform::Linux).err(),
+            Some(RequestError::Routing)
+        );
+    }
+}

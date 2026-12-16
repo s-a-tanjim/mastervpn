@@ -69,7 +69,7 @@ import {
   type MapRule,
   type RoutingMap,
 } from "../routing-plan";
-import { readEndpoint } from "../profile";
+import { readEndpoint, serverAssignsDns } from "../profile";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -1557,7 +1557,7 @@ function DnsFact({
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
-  const openvpn = profile.summary.protocol === "OpenVPN";
+  const openvpn = serverAssignsDns(profile.summary.protocol);
   const values = !openvpn
     ? profile.summary.dnsServers
     : live?.tunnel.length
@@ -1850,11 +1850,15 @@ function ExitChoice({
         )}
       </FormField>
     );
-  const choices: Array<{ exit: ExitId | null; label: string }> = [
-    { exit: TUNNEL, label: "Tunnel" },
-    { exit: DIRECT, label: "Direct" },
-    ...(optional ? [{ exit: null, label: "Not connected" }] : []),
-  ];
+  // "None" is what fits the narrow editor; the accessible name stays the state's.
+  const choices: Array<{ exit: ExitId | null; label: string; name?: string }> =
+    [
+      { exit: TUNNEL, label: "Tunnel" },
+      { exit: DIRECT, label: "Direct" },
+      ...(optional
+        ? [{ exit: null, label: "None", name: "Not connected" }]
+        : []),
+    ];
   const label = `${name}-label`;
   return (
     <div className="grid gap-2">
@@ -1866,7 +1870,7 @@ function ExitChoice({
         variant="outline"
         size="sm"
         aria-labelledby={label}
-        className="justify-self-start"
+        className="w-full max-w-full"
         value={value ?? "none"}
         // A single toggle group reports "" when its pressed item is clicked
         // again; one exit is always chosen, so that is ignored.
@@ -1874,11 +1878,12 @@ function ExitChoice({
           if (next) onChange(next === "none" ? null : next);
         }}
       >
-        {choices.map(({ exit, label }) => (
+        {choices.map(({ exit, label, name }) => (
           <ToggleGroupItem
             key={label}
             value={exit ?? "none"}
-            className="px-3 data-[state=on]:bg-info-soft data-[state=on]:text-info-foreground"
+            aria-label={name}
+            className="min-w-0 shrink flex-auto px-2 data-[state=on]:bg-info-soft data-[state=on]:text-info-foreground"
           >
             {label}
           </ToggleGroupItem>

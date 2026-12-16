@@ -188,8 +188,8 @@ impl Library {
         if module.is_null() {
             return Err(io::Error::last_os_error());
         }
-        // Authenticode verification of the loaded file (WinVerifyTrust against
-        // the WireGuard LLC signer) is required before release; see docs/windows.md.
+        // No Authenticode check: the DLL sits beside the service executable in
+        // a directory only Administrators can write (see `super::dll`).
         macro_rules! symbol {
             ($name:literal, $type:ty) => {{
                 // SAFETY: `module` is loaded; the name is NUL-terminated.

@@ -14,12 +14,17 @@ The repository is signed when MASTERVPN_SIGNING_KEY names a secret key in the
 GnuPG home (GNUPGHOME). Without one, --unsigned is required and the result is
 for local testing only. Nothing is uploaded or published.
 
+--sign-existing DIR signs the repository of a release built with --unsigned
+(DIR is its <codename> directory) in place, without building anything: the
+release workflow builds without the key and signs in a separate job.
+
 Run on the target distribution: OpenSSL and libc dependencies follow the build host.
 """
 import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -174,15 +179,41 @@ def build_repository(output, packages, codename, architecture, key):
         ('Description', f'{ORIGIN} for {codename}'))]
     release.write_text(run('apt-ftparchive', *options, 'release', release.parent, capture=True))
     if key:
-        base = ['gpg', '--batch', '--yes', '--local-user', key]
-        run(*base, '--clearsign', '--output', release.parent / 'InRelease', release)
-        run(*base, '--armor', '--detach-sign', '--output', release.parent / 'Release.gpg', release)
-        run('gpg', '--batch', '--yes', '--export', '--output', repository / 'mastervpn-archive-keyring.gpg', key)
-        # Prove the signature with only the exported public key, as apt will.
-        with tempfile.TemporaryDirectory(prefix='mastervpn-verify-') as home:
-            run('gpgv', '--keyring', repository / 'mastervpn-archive-keyring.gpg', release.parent / 'InRelease',
-                env={'GNUPGHOME': home})
+        sign_repository(repository, codename, key)
     return repository
+
+
+def sign_repository(repository, codename, key):
+    release = repository / 'dists' / codename / 'Release'
+    base = ['gpg', '--batch', '--yes', '--local-user', key]
+    run(*base, '--clearsign', '--output', release.parent / 'InRelease', release)
+    run(*base, '--armor', '--detach-sign', '--output', release.parent / 'Release.gpg', release)
+    run('gpg', '--batch', '--yes', '--export', '--output', repository / 'mastervpn-archive-keyring.gpg', key)
+    # Prove the signature with only the exported public key, as apt will.
+    with tempfile.TemporaryDirectory(prefix='mastervpn-verify-') as home:
+        run('gpgv', '--keyring', repository / 'mastervpn-archive-keyring.gpg', release.parent / 'InRelease',
+            env={'GNUPGHOME': home})
+
+
+def sign_existing(directory, key):
+    """Sign the repository of an unsigned release in place and record it."""
+    info_path = directory / 'release.json'
+    try:
+        info = json.loads(info_path.read_text())
+    except (OSError, ValueError):
+        raise SystemExit(f'{directory} has no readable release.json.')
+    codename = info.get('codename')
+    repository = directory / 'apt'
+    if not isinstance(codename, str) or not re.fullmatch(r'[a-z0-9]+', codename):
+        raise SystemExit(f'{info_path} names no valid codename.')
+    if info.get('signed') is not False or (repository / 'dists' / codename / 'InRelease').exists():
+        raise SystemExit(f'{directory} is already signed.')
+    if not (repository / 'dists' / codename / 'Release').is_file():
+        raise SystemExit(f'{directory} has no repository for {codename}.')
+    sign_repository(repository, codename, key)
+    info['signed'] = True
+    info_path.write_text(json.dumps(info, sort_keys=True, indent=2) + '\n')
+    checksums(directory)
 
 
 def checksums(output):
@@ -196,11 +227,24 @@ def checksums(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('output', type=Path, help='Release directory; must not exist yet.')
+    parser.add_argument('output', type=Path, nargs='?', help='Release directory; must not exist yet.')
     parser.add_argument('--unsigned', action='store_true',
                         help='Allow an unsigned repository for local testing when no signing key is configured.')
+    parser.add_argument('--sign-existing', type=Path, metavar='DIR',
+                        help='Sign the repository of a release built with --unsigned, in place; builds nothing.')
     args = parser.parse_args()
     key = os.environ.get('MASTERVPN_SIGNING_KEY', '').strip()
+    if args.sign_existing:
+        if args.output or args.unsigned:
+            parser.error('--sign-existing takes no output directory and no --unsigned.')
+        if not key:
+            parser.error('Set MASTERVPN_SIGNING_KEY (and GNUPGHOME) to sign the repository.')
+        require_tools(signed=True, build=False)
+        sign_existing(args.sign_existing.resolve(), key)
+        print(f'Signed the repository in {args.sign_existing}')
+        return
+    if not args.output:
+        parser.error('Name the release directory.')
     if not key and not args.unsigned:
         parser.error('Set MASTERVPN_SIGNING_KEY (and GNUPGHOME) to sign the repository, or pass --unsigned.')
     release = os_release()
@@ -226,7 +270,7 @@ def main():
     print(f'Repository: {final / repository.relative_to(output)}')
 
 
-def require_tools(signed):
+def require_tools(signed, build=True):
     hints = {
         'npm': 'Node.js 24 (see .nvmrc). With nvm, run `nvm use` in this shell first: '
                'a lazily loaded nvm only defines npm as a shell function, which this script cannot run.',
@@ -238,7 +282,8 @@ def require_tools(signed):
         'gpg': 'the gnupg package.',
         'gpgv': 'the gpgv package.',
     }
-    tools = ['cmake', 'cargo', 'npm', 'dpkg-deb', 'apt-ftparchive', 'gzip'] + (['gpg', 'gpgv'] if signed else [])
+    tools = (['cmake', 'cargo', 'npm', 'dpkg-deb', 'apt-ftparchive', 'gzip'] if build else []) \
+        + (['gpg', 'gpgv'] if signed else [])
     missing = [tool for tool in tools if not shutil.which(tool)]
     if missing:
         raise SystemExit('Missing build tools:\n' + '\n'.join(f'  {tool}: install {hints[tool]}' for tool in missing))

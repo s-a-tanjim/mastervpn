@@ -7,6 +7,18 @@ PLIST=/Library/LaunchDaemons/$LABEL.plist
 chown root:wheel "$PLIST" /Library/PrivilegedHelperTools/mastervpn-service
 chmod 644 "$PLIST"
 chmod 755 /Library/PrivilegedHelperTools/mastervpn-service
+# The optional strongSwan component: the controller runs charon and its hook
+# only when root owns them and no one else can write them.
+for helper in mastervpn-charon mastervpn-remote-hook; do
+  if [ -f "/Library/PrivilegedHelperTools/$helper" ]; then
+    chown root:wheel "/Library/PrivilegedHelperTools/$helper"
+    chmod 755 "/Library/PrivilegedHelperTools/$helper"
+  fi
+done
+if [ -d /Library/PrivilegedHelperTools/mastervpn-strongswan ]; then
+  chown -R root:wheel /Library/PrivilegedHelperTools/mastervpn-strongswan
+  chmod -R go-w /Library/PrivilegedHelperTools/mastervpn-strongswan
+fi
 launchctl bootout "system/$LABEL" 2>/dev/null || true
 # launchd opens StandardErrorPath before the daemon runs, so its directory
 # must exist first (an uninstall removes it).

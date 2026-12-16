@@ -16,6 +16,7 @@
     "groups:check": "node scripts/domain-groups.mjs --check",
     "test": "npm run test --workspace @mastervpn/desktop",
     "test:e2e": "playwright test",
+    "demo": "sh scripts/record-demo.sh",
     "format": "prettier --write apps/desktop/src apps/desktop/*.ts apps/desktop/*.json scripts/*.mjs tests/ui/*.ts playwright.config.ts",
     "format:check": "prettier --check apps/desktop/src apps/desktop/*.ts apps/desktop/*.json scripts/*.mjs tests/ui/*.ts playwright.config.ts"
   },

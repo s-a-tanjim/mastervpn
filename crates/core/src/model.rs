@@ -23,6 +23,16 @@ pub struct ProfileSummary {
 pub enum Protocol {
     WireGuard,
     OpenVPN,
+    IKEv2,
+    L2TP,
+    PPTP,
+}
+
+impl Protocol {
+    /// IKEv2, L2TP and PPTP share one engine and one connect command.
+    pub fn is_remote_access(&self) -> bool {
+        matches!(self, Self::IKEv2 | Self::L2TP | Self::PPTP)
+    }
 }
 
 /// Connection options a controller builds beyond plain routing. A controller
@@ -129,11 +139,27 @@ pub struct OpenVpnSettings {
     pub remotes: Vec<OpenVpnRemoteSettings>,
 }
 
+/// IKEv2, L2TP and PPTP settings that can change without a new profile.
+/// Secrets and the sign-in method stay as imported.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteAccessSettings {
+    /// Fixed: shown, never changed by an edit. Not `protocol`, which is
+    /// `EditableSettings`' tag.
+    pub remote_protocol: Protocol,
+    pub server: String,
+    pub dns_servers: Vec<String>,
+    pub mtu: Option<u16>,
+    /// IKEv2: the identity the server must prove; absent uses the server name.
+    pub remote_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "protocol")]
 pub enum EditableSettings {
     WireGuard(WireGuardSettings),
     OpenVPN(OpenVpnSettings),
+    RemoteAccess(RemoteAccessSettings),
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -277,6 +303,46 @@ pub struct OpenVpnConnectInput {
     #[serde(default)]
     #[ts(type = "string")]
     pub response: zeroize::Zeroizing<String>,
+    /// Keep the username and password in the keychain; false forgets a saved one.
+    /// An empty password uses the saved one.
+    #[serde(default)]
+    pub remember_credentials: bool,
+}
+
+#[derive(Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAccessConnectionOptions {
+    pub profile: ProfileRecord,
+    pub requires_bootstrap_dns: bool,
+    pub requires_password: bool,
+    /// Username of the sign-in remembered in the keychain. The password stays there.
+    pub saved_username: Option<String>,
+    /// Why this computer cannot run the profile; absent when it can.
+    pub unavailable: Option<String>,
+}
+
+/// Transient credential entry for IKEv2, L2TP and PPTP. Never log, serialize
+/// back to the UI, or persist.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteAccessConnectInput {
+    pub expected_revision: u32,
+    #[serde(default)]
+    pub allow_bootstrap_dns: bool,
+    pub destinations: Vec<String>,
+    /// Leave the networks this computer is attached to off the tunnel.
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub domains: Option<DomainRulesInput>,
+    #[serde(default)]
+    pub dns: Option<DnsChoice>,
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub username: zeroize::Zeroizing<String>,
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub password: zeroize::Zeroizing<String>,
     /// Keep the username and password in the keychain; false forgets a saved one.
     /// An empty password uses the saved one.
     #[serde(default)]

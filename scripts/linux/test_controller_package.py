@@ -50,11 +50,24 @@ class NetworkArchive(unittest.TestCase):
         unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
         self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
         self.assertNotIn('EnvironmentFile', unit)
-        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE', unit)
+        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW', unit)
         self.assertIn('DeviceAllow=/dev/net/tun rw', unit)
+        self.assertIn('DeviceAllow=/dev/ppp rw', unit)
+        self.assertIn('SystemCallArchitectures=native\n', unit)
+        self.assertIn('SystemCallErrorNumber=EPERM\n', unit)
+        self.assertIn('SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap\n',
+                      unit)
+        hook =self.files['usr/lib/mastervpn/remote-hook'][0]
+        self.assertEqual((hook.mode, hook.uid, hook.gid), (0o755, 0, 0))
+        for name in package.REMOTE_HOOK_LINKS:
+            link = self.files[f'usr/lib/mastervpn/{name}'][0]
+            self.assertTrue(link.issym())
+            self.assertEqual(link.linkname, 'remote-hook')
         control = self.control['control'][1].decode()
         self.assertIn('Package: mastervpn-controller\n', control)
         self.assertIn('Conflicts: mastervpn-controller-dev\n', control)
+        self.assertIn('Recommends: charon-systemd, ', control)
+        self.assertIn('xl2tpd, ppp, pptp-linux\n', control)
         for dependency in ('wireguard-tools', 'nftables', 'systemd-resolved', 'polkitd', 'liblz4'):
             self.assertIn(dependency, control)
 
@@ -229,7 +242,8 @@ class Maintenance(unittest.TestCase):
 
     def test_stopped_policy_refuses_runtime_state_even_dangling_links(self):
         self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
-        for name in ('mastervpn', 'mastervpn-wireguard-lab', 'mastervpn-openvpn-transport-lab'):
+        for name in ('mastervpn', 'mastervpn-wireguard-lab', 'mastervpn-openvpn-transport-lab',
+                     'mastervpn-remote-access-lab'):
             path = self.root / name
             for symlink in (False, True):
                 with self.subTest(name=name, symlink=symlink):
@@ -253,12 +267,12 @@ class Maintenance(unittest.TestCase):
     def test_idle_system_journals_pass_but_owned_networking_refuses(self):
         runtime = self.root / 'mastervpn'
         runtime.mkdir()
-        for journal in ('wireguard', 'openvpn'):
+        for journal in ('wireguard', 'openvpn', 'remote-access'):
             path = runtime / journal
             path.mkdir(mode=0o700)
             (path / 'device.lock').write_text('')
         self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
-        for journal in ('wireguard', 'openvpn'):
+        for journal in ('wireguard', 'openvpn', 'remote-access'):
             for evidence in ('device.json', 'device.pending', 'unexpected'):
                 with self.subTest(journal=journal, evidence=evidence):
                     record = runtime / journal / evidence
@@ -273,6 +287,45 @@ class Maintenance(unittest.TestCase):
         moved.symlink_to('elsewhere')
         self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
         self.assertTrue(moved.is_symlink())
+
+    def test_remote_access_journal_may_keep_session_directories_only(self):
+        # The names the controller uses (deployment.rs, remote.rs).
+        source = package.ROOT / 'crates/service/src/wireguard'
+        self.assertIn('Self::System => "/run/mastervpn/remote-access",', (source / 'deployment.rs').read_text())
+        self.assertIn('root.join(format!("s{}", id.simple()))', (source / 'remote.rs').read_text())
+        journal = self.root / 'mastervpn/remote-access'
+        journal.mkdir(parents=True, mode=0o700)
+        (journal / 'device.lock').write_text('')
+        session = journal / ('s' + '0123456789abcdef' * 2)
+        session.mkdir(mode=0o700)
+        (session / 'charon.conf').write_text('')
+        self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+        evidence = [('device.json', 'file'), ('device.pending', 'file'), ('unexpected', 'file'),
+                    ('s' + 'f' * 32, 'file'), ('s' + 'F' * 32, 'dir'), ('s' + 'f' * 31, 'dir'),
+                    ('s' + 'f' * 33, 'dir'), ('t' + 'f' * 32, 'dir'), ('.s' + 'f' * 32, 'dir'),
+                    ('s' + 'e' * 32, 'link')]
+        for name, kind in evidence:
+            with self.subTest(name=name, kind=kind):
+                path = journal / name
+                if kind == 'file':
+                    path.write_text('preserve recovery evidence')
+                elif kind == 'dir':
+                    path.mkdir()
+                else:
+                    path.symlink_to(session.name, target_is_directory=True)
+                result = self.shell('require_stopped "$1"', self.root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('still owns networking', result.stderr)
+                if kind == 'file':
+                    self.assertEqual(path.read_text(), 'preserve recovery evidence')
+                if kind == 'dir':
+                    path.rmdir()
+                else:
+                    path.unlink()
+        self.assertEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
+        (journal / 'device.lock').unlink()
+        (journal / 'device.lock').symlink_to('elsewhere')
+        self.assertNotEqual(self.shell('require_stopped "$1"', self.root).returncode, 0)
 
     def test_upgrades_stop_only_an_idle_controller_and_restart_it_if_a_connection_raced(self):
         (self.root / 'systemd/system').mkdir(parents=True)

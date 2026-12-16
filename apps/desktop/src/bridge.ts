@@ -10,6 +10,8 @@ import type {
   EditableSettings,
   OpenVpnConnectionOptions,
   OpenVpnConnectInput,
+  RemoteAccessConnectInput,
+  RemoteAccessConnectionOptions,
   WireGuardConnectInput,
   WireGuardConnectionOptions,
   AuthenticationPrompt,
@@ -18,6 +20,10 @@ import type {
   DirectStatistics,
   LogBatch,
 } from "./bindings/models";
+
+/** What Connect sends: OpenVPN has `remote`, IKEv2/L2TP/PPTP `username`. */
+export type ConnectInput =
+  OpenVpnConnectInput | RemoteAccessConnectInput | WireGuardConnectInput;
 
 export const isDesktop = () => isTauri();
 const desktopOnly = () =>
@@ -82,6 +88,13 @@ export const backend = {
     isDesktop()
       ? invoke("openvpn_connection_options", { id, expectedRevision })
       : desktopOnly(),
+  remoteAccessOptions: (
+    id: string,
+    expectedRevision: number,
+  ): Promise<RemoteAccessConnectionOptions> =>
+    isDesktop()
+      ? invoke("remote_access_connection_options", { id, expectedRevision })
+      : desktopOnly(),
   wireguardOptions: (
     id: string,
     expectedRevision: number,
@@ -89,14 +102,13 @@ export const backend = {
     isDesktop()
       ? invoke("wireguard_connection_options", { id, expectedRevision })
       : desktopOnly(),
-  connect: (
-    id: string,
-    input?: OpenVpnConnectInput | WireGuardConnectInput,
-  ): Promise<RuntimeStatus> =>
+  connect: (id: string, input?: ConnectInput): Promise<RuntimeStatus> =>
     isDesktop()
       ? input && "remote" in input
         ? invoke("connect_openvpn_profile", { id, input })
-        : invoke("connect_profile", { id, input })
+        : input && "username" in input
+          ? invoke("connect_remote_access_profile", { id, input })
+          : invoke("connect_profile", { id, input })
       : desktopOnly(),
   disconnect: (sessionId: string): Promise<RuntimeStatus> =>
     isDesktop() ? invoke("disconnect_session", { sessionId }) : desktopOnly(),

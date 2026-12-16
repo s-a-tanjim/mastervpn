@@ -206,6 +206,17 @@ fn trusted_helper() -> Result<PathBuf, EngineError> {
 }
 
 pub(super) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineError> {
+    trusted_program_with(candidates, false)
+}
+
+/// Like `trusted_program`, but a set-user-ID root program is accepted too:
+/// distributions install pppd that way. The service runs it as root already.
+pub(super) fn trusted_setuid_program(candidates: &[&str]) -> Result<PathBuf, EngineError> {
+    trusted_program_with(candidates, true)
+}
+
+fn trusted_program_with(candidates: &[&str], set_uid: bool) -> Result<PathBuf, EngineError> {
+    let forbidden = if set_uid { 0o2022 } else { 0o6022 };
     for candidate in candidates {
         let Ok(path) = fs::canonicalize(candidate) else {
             continue;
@@ -220,7 +231,7 @@ pub(super) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineErro
             .map_err(|_| EngineError::HelperUnavailable)?;
         if !metadata.is_file()
             || metadata.uid() != 0
-            || metadata.mode() & 0o6022 != 0
+            || metadata.mode() & forbidden != 0
             || metadata.mode() & 0o111 == 0
         {
             return Err(EngineError::HelperUnavailable);
@@ -254,6 +265,142 @@ pub(super) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineErro
         return Ok(path);
     }
     Err(EngineError::HelperUnavailable)
+}
+
+impl super::remote::LinkBackend for LinuxBackend {
+    fn set_cancellation(&mut self, cancellation: watch::Receiver<bool>) {
+        self.cancelled = cancellation;
+    }
+
+    async fn create_xfrm(&mut self, name: &str, if_id: u32, mtu: u16) -> Result<u32, EngineError> {
+        // No underlying device: the SAs' marks and routes pick the path.
+        let message = rtnetlink::LinkMessageBuilder::<rtnetlink::LinkXfrm>::new(name)
+            .if_id(if_id)
+            .mtu(mtu.into())
+            .build();
+        self.netlink(self.handle.link().add(message).execute(), true)
+            .await?;
+        let identity = self.find(name, None).await?.ok_or(EngineError::Netlink)?;
+        if identity.name != name || identity.wireguard {
+            return Err(EngineError::OwnershipChanged);
+        }
+        Ok(identity.index)
+    }
+
+    async fn inspect_link(
+        &mut self,
+        name: &str,
+        index: Option<u32>,
+    ) -> Result<Option<(u32, Option<(u64, u64)>)>, EngineError> {
+        match self.find(name, index).await? {
+            None => Ok(None),
+            Some(identity) if identity.name == name && !identity.wireguard => {
+                Ok(Some((identity.index, identity.counters)))
+            }
+            Some(_) => Err(EngineError::OwnershipChanged),
+        }
+    }
+
+    async fn flush_ipsec(
+        &mut self,
+        reqid: u32,
+        l2tp: Option<std::net::Ipv4Addr>,
+    ) -> Result<(), EngineError> {
+        let ip = trusted_program(&["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"])?;
+        let reqid_text = reqid.to_string();
+        run_cleanup(&ip, &["xfrm", "state", "deleteall", "reqid", &reqid_text]).await?;
+        let Some(server) = l2tp else {
+            return Ok(());
+        };
+        // Only the transport-mode policies of our reqid: another program's
+        // L2TP policies for the same server stay.
+        let server = format!("{server}/32");
+        for (end, port) in [("dst", "dport"), ("src", "sport")] {
+            let listing = run_cleanup(
+                &ip,
+                &[
+                    "-o", "xfrm", "policy", "list", end, &server, "proto", "udp", port, "1701",
+                ],
+            )
+            .await?;
+            let listing =
+                std::str::from_utf8(&listing).map_err(|_| EngineError::CleanupIncomplete)?;
+            for delete in owned_l2tp_policies(listing, reqid) {
+                let delete: Vec<&str> = delete.iter().map(String::as_str).collect();
+                run_cleanup(&ip, &delete).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn run_cleanup(
+    ip: &std::path::Path,
+    args: &[&str],
+) -> Result<Zeroizing<Vec<u8>>, EngineError> {
+    // Cancellation never suppresses cleanup.
+    let (_never, uncancelled) = watch::channel(false);
+    super::process::run_helper(ip, args, None, uncancelled, DEADLINE)
+        .await
+        .map_err(|_| EngineError::CleanupIncomplete)
+}
+
+/// `ip xfrm policy delete` arguments for each policy of `ip -o xfrm policy
+/// list` output (a policy a line, `\` between its parts) whose template
+/// carries `reqid`. A policy whose selector cannot be repeated is skipped.
+fn owned_l2tp_policies(listing: &str, reqid: u32) -> Vec<Vec<String>> {
+    const SELECTOR: &[&str] = &["src", "dst", "proto", "sport", "dport", "dev"];
+    let reqid = reqid.to_string();
+    let value = |tokens: &[&str], key: &str| {
+        tokens
+            .windows(2)
+            .find(|pair| pair[0] == key)
+            .map(|pair| pair[1].to_owned())
+    };
+    let mut deletes = Vec::new();
+    for line in listing.lines() {
+        let tokens: Vec<&str> = line
+            .split(['\\', ' ', '\t'])
+            .filter(|token| !token.is_empty())
+            .collect();
+        let (Some(dir), Some(tmpl)) = (
+            tokens.iter().position(|&token| token == "dir"),
+            tokens.iter().position(|&token| token == "tmpl"),
+        ) else {
+            continue;
+        };
+        if tmpl < dir {
+            continue;
+        }
+        let (selector, info, templates) = (&tokens[..dir], &tokens[dir..tmpl], &tokens[tmpl..]);
+        let keys: Vec<&str> = selector.iter().step_by(2).copied().collect();
+        let owned = templates
+            .windows(2)
+            .any(|pair| pair[0] == "reqid" && pair[1] == reqid);
+        let repeatable = selector.len() % 2 == 0
+            && keys.iter().all(|key| SELECTOR.contains(key))
+            && keys.contains(&"src")
+            && keys.contains(&"dst")
+            && selector
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .all(|v| !v.starts_with('-'));
+        let direction =
+            value(info, "dir").filter(|dir| ["in", "out", "fwd"].contains(&dir.as_str()));
+        let (true, true, Some(direction)) = (owned, repeatable, direction) else {
+            continue;
+        };
+        let mut args: Vec<String> = ["xfrm", "policy", "delete", "dir", &direction]
+            .map(str::to_owned)
+            .to_vec();
+        args.extend(selector.iter().map(|&token| token.to_owned()));
+        if let Some(ptype) = value(info, "ptype").filter(|ptype| !ptype.starts_with('-')) {
+            args.extend(["ptype".to_owned(), ptype]);
+        }
+        deletes.push(args);
+    }
+    deletes
 }
 
 fn suppress_prefix_route(message: &mut AddressMessage) {
@@ -694,6 +841,55 @@ mod tests {
                 AddressFlags::Permanent | AddressFlags::Noprefixroute
             )]
         );
+    }
+
+    #[test]
+    fn only_l2tp_policies_of_our_reqid_are_deleted() {
+        // `ip -o xfrm policy list dst 203.0.113.10/32 proto udp dport 1701`
+        // and its `src` counterpart, joined: ours (reqid 4242) out and in,
+        // another program's (reqid 7) for the same server.
+        let listing = concat!(
+            "src 192.0.2.5/32 dst 203.0.113.10/32 proto udp sport 1701 dport 1701 \\",
+            "\tdir out priority 367231 ptype main \\",
+            "\ttmpl src 0.0.0.0 dst 0.0.0.0\\",
+            "\t\tproto esp reqid 4242 mode transport\n",
+            "src 203.0.113.10/32 dst 192.0.2.5/32 proto udp sport 1701 dport 1701 \\",
+            "\tdir in priority 367231 ptype main \\",
+            "\ttmpl src 0.0.0.0 dst 0.0.0.0\\",
+            "\t\tproto esp reqid 4242 mode transport\n",
+            "src 198.51.100.4/32 dst 203.0.113.10/32 proto udp sport 1701 dport 1701 \\",
+            "\tdir out priority 367231 ptype main \\",
+            "\ttmpl src 0.0.0.0 dst 0.0.0.0\\",
+            "\t\tproto esp reqid 7 mode transport\n",
+        );
+        let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            owned_l2tp_policies(listing, 4242),
+            [
+                words(
+                    "xfrm policy delete dir out src 192.0.2.5/32 dst 203.0.113.10/32 \
+                     proto udp sport 1701 dport 1701 ptype main"
+                ),
+                words(
+                    "xfrm policy delete dir in src 203.0.113.10/32 dst 192.0.2.5/32 \
+                     proto udp sport 1701 dport 1701 ptype main"
+                ),
+            ]
+        );
+        assert_eq!(owned_l2tp_policies(listing, 7).len(), 1);
+        // A reqid is matched whole, never as a prefix.
+        assert!(owned_l2tp_policies(listing, 42).is_empty());
+        assert!(owned_l2tp_policies("", 4242).is_empty());
+        // Without a template or a repeatable selector nothing is deleted.
+        for odd in [
+            "src 192.0.2.5/32 dst 203.0.113.10/32 \\\tdir out priority 1 ptype main \\",
+            "src 192.0.2.5/32 dst 203.0.113.10/32 mark 0x1/0xffffffff \\\tdir out \\\ttmpl reqid 4242",
+            "src 192.0.2.5/32 proto udp \\\tdir out \\\ttmpl reqid 4242",
+            "src -x dst 203.0.113.10/32 \\\tdir out \\\ttmpl reqid 4242",
+            "src 192.0.2.5/32 dst 203.0.113.10/32 \\\tdir sideways \\\ttmpl reqid 4242",
+        ] {
+            assert!(owned_l2tp_policies(odd, 4242).is_empty(), "{odd}");
+        }
     }
 
     #[tokio::test]

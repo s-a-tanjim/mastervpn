@@ -13,18 +13,21 @@
 //! source address.
 use super::{
     EngineError,
-    domains::{Change, DomainState, LearnedRoutes},
+    domains::{Change, DomainState, LearnedRoutes, Ruling},
     firewall::{DomainElements, Firewall, GuardPolicy},
     routing::LinuxRoutes,
 };
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
-use mastervpn_core::domain::{
-    Admission, DomainExit, DomainRules, FIREFOX_CANARY, Learned, MAX_LEARNED, Placement,
-    expiry_deadline, is_app_dns,
-    message::{
-        AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, inspect_answer,
-        parse_query, reply_with, without_records,
+use mastervpn_core::{
+    domain::{
+        Admission, DomainExit, DomainRules, FIREFOX_CANARY, Learned, MAX_LEARNED,
+        MAX_NEW_PER_ANSWER, Placement, expiry_deadline, is_app_dns,
+        message::{
+            AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, inspect_answer,
+            parse_query, reply_with, without_records,
+        },
     },
+    policy::is_local_address,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -57,7 +60,8 @@ const HEDGE_DELAY: Duration = Duration::from_millis(400);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// The longest an answer waits for its addresses' installation.
 const INSTALL_WAIT: Duration = Duration::from_secs(30);
-const TCP_IDLE: Duration = Duration::from_secs(10);
+/// Each read of a TCP query, so idle connections free their slot soon.
+const TCP_IDLE: Duration = Duration::from_secs(3);
 const MAX_IN_FLIGHT: usize = 64;
 const MAX_TCP_CONNECTIONS: usize = 16;
 const MAX_UDP: usize = 4096;
@@ -250,47 +254,70 @@ async fn answer(shared: &Shared, message: &[u8], tcp: bool) -> Option<Vec<u8>> {
     };
     // An answer from this computer's DNS servers that leads into the tunnel
     // is asked again through it, so its addresses suit the tunnel's exit.
-    let crossed = used == DomainExit::Direct && leads_into_tunnel(state, &query, &reply);
-    if crossed {
+    let crossed = if used == DomainExit::Direct {
+        leads_into_tunnel(state, &query, &reply)
+    } else {
+        None
+    };
+    if crossed.is_some() {
         match relay(shared, DomainExit::Tunnel, message, tcp).await {
             Some((_, tunneled)) => reply = tunneled,
             None => return Some(reply_with(&query, message, RCODE_SERVFAIL)),
         }
     }
-    let ruled = name.as_deref().and_then(|name| state.exit_for(name));
-    let Some(exit) = (if crossed {
-        Some(DomainExit::Tunnel)
+    let answered_by = if crossed.is_some() {
+        DomainExit::Tunnel
     } else {
-        ruled
-    }) else {
+        used
+    };
+    let ruled = name.as_deref().and_then(|name| state.ruling(name));
+    let Some(ruling) = crossed.or(ruled) else {
         return Some(reply);
     };
-    Some(place(shared, &query, &reply, exit).await)
+    Some(place(shared, &query, message, &reply, ruling, answered_by).await)
 }
 
-/// Whether a direct answer's CNAME chain reaches a name placed through the
-/// tunnel, or one of its addresses lies in a network wired to the tunnel by
-/// hand (networks win over names, so its traffic would use the tunnel).
-fn leads_into_tunnel(state: &DomainState, query: &Query, reply: &[u8]) -> bool {
-    let Ok(answer) = inspect_answer(query, reply) else {
-        return false;
-    };
-    answer
+/// The tunnel ruling a direct answer leads into, if any: its CNAME chain
+/// reaches a name placed through the tunnel, or one of its addresses lies in
+/// a network wired to the tunnel by hand (networks win over names, so its
+/// traffic would use the tunnel). A pushed domain alone keeps its local-only
+/// ruling.
+fn leads_into_tunnel(state: &DomainState, query: &Query, reply: &[u8]) -> Option<Ruling> {
+    let answer = inspect_answer(query, reply).ok()?;
+    let wired = answer.addresses.iter().any(|found| {
+        state
+            .rules()
+            .fixed()
+            .iter()
+            .any(|network| network.contains(&found.address))
+            && state
+                .routes()
+                .destinations()
+                .iter()
+                .any(|route| route.contains(&found.address))
+    });
+    let tunneled: Vec<Ruling> = answer
         .aliases
         .iter()
-        .any(|alias| state.exit_for(alias) == Some(DomainExit::Tunnel))
-        || answer.addresses.iter().any(|found| {
-            state
-                .rules()
-                .fixed()
-                .iter()
-                .any(|network| network.contains(&found.address))
-                && state
-                    .routes()
-                    .destinations()
-                    .iter()
-                    .any(|route| route.contains(&found.address))
-        })
+        .filter_map(|alias| state.ruling(alias))
+        .filter(|ruling| ruling.exit == DomainExit::Tunnel)
+        .collect();
+    if wired || tunneled.iter().any(|ruling| !ruling.local_only) {
+        Some(DomainExit::Tunnel.into())
+    } else {
+        tunneled.first().copied()
+    }
+}
+
+/// The exit a ruled answer's CNAME targets keep, given whose DNS servers
+/// answered. This computer's servers may not tie a name to Direct: their
+/// answer could otherwise carve any name out of the tunnel.
+fn alias_exit(exit: DomainExit, answered_by: DomainExit) -> Option<DomainExit> {
+    match (exit, answered_by) {
+        (DomainExit::Tunnel, _) => Some(DomainExit::Tunnel),
+        (DomainExit::Direct, DomainExit::Tunnel) => Some(DomainExit::Direct),
+        (DomainExit::Direct, DomainExit::Direct) => None,
+    }
 }
 
 /// What one ruled answer requires, decided under the domain lock.
@@ -311,7 +338,7 @@ pub(super) struct Decision {
 pub(super) fn decide(
     state: &DomainState,
     learned: &Learned,
-    exit: DomainExit,
+    ruling: Ruling,
     addresses: &[AnswerAddress],
     upstream: &[IpAddr],
     busy: impl Fn(IpAddr) -> bool,
@@ -320,24 +347,39 @@ pub(super) fn decide(
     let mut decision = Decision::default();
     let mut room = MAX_LEARNED.saturating_sub(learned.len());
     let mut full = Vec::new();
+    let mut fresh = 0;
     for found in addresses {
         // The forwarder's own upstream must keep using the tunnel.
         if upstream.contains(&found.address) {
             continue;
         }
         let placement = learned.placement_of(found.address).unwrap_or_else(|| {
-            state
-                .rules()
-                .place(exit, found.address, state.routes(), &carriable)
+            if ruling.local_only && !is_local_address(found.address) {
+                Placement::Unchanged
+            } else {
+                state
+                    .rules()
+                    .place(ruling.exit, found.address, state.routes(), &carriable)
+            }
         });
         match learned.admit(placement, found.address) {
             Admission::New | Admission::Full => {
                 let entry = (found.address, placement);
                 if decision.new.contains(&entry) || full.contains(&entry) {
+                } else if fresh == MAX_NEW_PER_ANSWER {
+                    // One answer cannot fill the session: past the cap a
+                    // tunnel-ruled address is withheld, a direct one stays
+                    // tunneled.
+                    if placement != Placement::Direct {
+                        decision.withheld.insert(found.record);
+                    }
+                    continue;
                 } else if room > 0 {
+                    fresh += 1;
                     room -= 1;
                     decision.new.push(entry);
                 } else {
+                    fresh += 1;
                     full.push(entry);
                 }
             }
@@ -374,8 +416,17 @@ pub(super) fn decide(
 }
 
 /// Places a ruled answer's addresses, then returns what may be relayed.
-async fn place(shared: &Shared, query: &Query, reply: &[u8], exit: DomainExit) -> Vec<u8> {
-    let servfail = || reply_with(query, reply, RCODE_SERVFAIL);
+/// `message` is the client's query; `answered_by` the exit whose DNS
+/// servers gave `reply`.
+async fn place(
+    shared: &Shared,
+    query: &Query,
+    message: &[u8],
+    reply: &[u8],
+    ruling: Ruling,
+    answered_by: DomainExit,
+) -> Vec<u8> {
+    let servfail = || reply_with(query, message, RCODE_SERVFAIL);
     let Ok(answer) = inspect_answer(query, reply) else {
         return servfail();
     };
@@ -383,7 +434,10 @@ async fn place(shared: &Shared, query: &Query, reply: &[u8], exit: DomainExit) -
     // A resolver that still caches this name's CNAME asks for the target by
     // name next time. A tunnel-ruled target that cannot be remembered would
     // then go direct, so fail instead.
-    if !state.remember(exit, &answer.aliases) && exit == DomainExit::Tunnel {
+    if let Some(exit) = alias_exit(ruling.exit, answered_by)
+        && !state.remember(Ruling { exit, ..ruling }, &answer.aliases)
+        && exit == DomainExit::Tunnel
+    {
         return servfail();
     }
     let now = Instant::now().into_std();
@@ -393,7 +447,7 @@ async fn place(shared: &Shared, query: &Query, reply: &[u8], exit: DomainExit) -
         state,
         &shared.installs,
         &upstream,
-        exit,
+        ruling,
         &answer.addresses,
         |found| expiry_deadline(now, answer.ttl(found.record).unwrap_or(0)),
     )
@@ -424,12 +478,12 @@ async fn admit(
     state: &Arc<DomainState>,
     installs: &Installs,
     upstream: &[IpAddr],
-    exit: DomainExit,
+    ruling: Ruling,
     addresses: &[AnswerAddress],
     deadline: impl Fn(&AnswerAddress) -> std::time::Instant,
 ) -> Option<Admitted> {
     let mut learned = state.lock_unsettled().await;
-    let decision = decide(state, &learned, exit, addresses, upstream, |address| {
+    let decision = decide(state, &learned, ruling, addresses, upstream, |address| {
         installs.busy(address)
     });
     if decision.fail {
@@ -1181,7 +1235,7 @@ mod tests {
         let decision = decide(
             &state,
             &learned,
-            DomainExit::Tunnel,
+            DomainExit::Tunnel.into(),
             &answer,
             &upstream,
             |_| false,
@@ -1203,9 +1257,14 @@ mod tests {
         let state = state(&[], &["video.test"], &[], &["0.0.0.0/0", "::/0"], true);
         let mut learned = Learned::default();
         let answer = found(&[("198.51.100.7", 0), ("2001:db8::7", 1)]);
-        let decision = decide(&state, &learned, DomainExit::Direct, &answer, &[], |_| {
-            false
-        });
+        let decision = decide(
+            &state,
+            &learned,
+            DomainExit::Direct.into(),
+            &answer,
+            &[],
+            |_| false,
+        );
         assert_eq!(decision.new.len(), 2);
         assert!(
             decision
@@ -1218,9 +1277,14 @@ mod tests {
             learned.record(*placement, *address);
         }
         // Known addresses keep their first placement, even for a tunnel rule.
-        let again = decide(&state, &learned, DomainExit::Tunnel, &answer, &[], |_| {
-            false
-        });
+        let again = decide(
+            &state,
+            &learned,
+            DomainExit::Tunnel.into(),
+            &answer,
+            &[],
+            |_| false,
+        );
         assert!(again.new.is_empty() && again.withheld.is_empty() && !again.fail);
     }
 
@@ -1239,15 +1303,25 @@ mod tests {
         }
         let answer = found(&[("203.0.113.5", 0)]);
         assert!(
-            decide(&state, &learned, DomainExit::Tunnel, &answer, &[], |_| {
-                false
-            },)
+            decide(
+                &state,
+                &learned,
+                DomainExit::Tunnel.into(),
+                &answer,
+                &[],
+                |_| { false },
+            )
             .fail
         );
         // Direct-ruled addresses outside the tunnel are already direct.
-        let direct = decide(&state, &learned, DomainExit::Direct, &answer, &[], |_| {
-            false
-        });
+        let direct = decide(
+            &state,
+            &learned,
+            DomainExit::Direct.into(),
+            &answer,
+            &[],
+            |_| false,
+        );
         assert!(!direct.fail && direct.new.is_empty());
     }
 
@@ -1261,15 +1335,24 @@ mod tests {
             true,
         );
         let target = "lb-1.cloud.example".to_string();
-        assert_eq!(state.exit_for("api.video.test"), Some(DomainExit::Direct));
-        assert_eq!(state.exit_for(&target), None);
-        // The resolver later asks for the target itself, not `api.video.test`.
-        assert!(state.remember(DomainExit::Direct, std::slice::from_ref(&target)));
-        assert_eq!(state.exit_for(&target), Some(DomainExit::Direct));
-        // A pattern still decides its own names.
-        assert!(state.remember(DomainExit::Direct, &["www.intranet.test".to_string()]));
         assert_eq!(
-            state.exit_for("www.intranet.test"),
+            state.ruling("api.video.test").map(|ruling| ruling.exit),
+            Some(DomainExit::Direct)
+        );
+        assert_eq!(state.ruling(&target).map(|ruling| ruling.exit), None);
+        // The resolver later asks for the target itself, not `api.video.test`.
+        assert!(state.remember(DomainExit::Direct.into(), std::slice::from_ref(&target)));
+        assert_eq!(
+            state.ruling(&target).map(|ruling| ruling.exit),
+            Some(DomainExit::Direct)
+        );
+        // A pattern still decides its own names.
+        assert!(state.remember(
+            DomainExit::Direct.into(),
+            &["www.intranet.test".to_string()]
+        ));
+        assert_eq!(
+            state.ruling("www.intranet.test").map(|ruling| ruling.exit),
             Some(DomainExit::Tunnel)
         );
     }
@@ -1283,7 +1366,7 @@ mod tests {
         let decision = decide(
             &state,
             &Learned::default(),
-            DomainExit::Tunnel,
+            DomainExit::Tunnel.into(),
             &answer,
             &[],
             |_| false,
@@ -1296,7 +1379,7 @@ mod tests {
         let decision = decide(
             &state,
             &Learned::default(),
-            DomainExit::Tunnel,
+            DomainExit::Tunnel.into(),
             &answer,
             &[],
             |_| false,
@@ -1372,7 +1455,7 @@ mod tests {
         let task = installer(&installs, &gate);
         let generation = state.generation();
         assert_eq!(generation % 2, 0);
-        let tunnel = DomainExit::Tunnel;
+        let tunnel: Ruling = DomainExit::Tunnel.into();
 
         let first = admit(
             &state,
@@ -1456,9 +1539,16 @@ mod tests {
         gate.fail.store(true, Ordering::Relaxed);
         let task = installer(&installs, &gate);
         let answer = found(&[("203.0.113.1", 0)]);
-        let admitted = admit(&state, &installs, &[], DomainExit::Tunnel, &answer, soon)
-            .await
-            .unwrap();
+        let admitted = admit(
+            &state,
+            &installs,
+            &[],
+            DomainExit::Tunnel.into(),
+            &answer,
+            soon,
+        )
+        .await
+        .unwrap();
         assert!(!wait(admitted.tickets).await);
         assert_eq!(
             state.lock().await.placement_of(ip("203.0.113.1")),
@@ -1470,9 +1560,16 @@ mod tests {
         // Work nobody will install (the forwarder stopped) fails too.
         let installs = Installs::default();
         let answer = found(&[("203.0.113.2", 0)]);
-        let admitted = admit(&state, &installs, &[], DomainExit::Tunnel, &answer, soon)
-            .await
-            .unwrap();
+        let admitted = admit(
+            &state,
+            &installs,
+            &[],
+            DomainExit::Tunnel.into(),
+            &answer,
+            soon,
+        )
+        .await
+        .unwrap();
         assert_eq!(state.generation() % 2, 1);
         installs.abandon();
         assert_eq!(state.generation() % 2, 0);
@@ -1576,9 +1673,16 @@ mod tests {
         sweep(&state, &installs, start + Duration::from_secs(7200)).await;
         assert!(installs.busy(fresh));
         let answer = found(&[("198.51.100.8", 0)]);
-        let admitted = admit(&state, &installs, &[], DomainExit::Direct, &answer, soon)
-            .await
-            .unwrap();
+        let admitted = admit(
+            &state,
+            &installs,
+            &[],
+            DomainExit::Direct.into(),
+            &answer,
+            soon,
+        )
+        .await
+        .unwrap();
         assert!(admitted.tickets.is_empty());
         assert!(!installs.busy(fresh));
         assert_eq!(
@@ -1609,9 +1713,14 @@ mod tests {
         }
         let answer = found(&[("203.0.113.5", 0)]);
         let oldest = ip("11.0.0.0");
-        let decision = decide(&state, &learned, DomainExit::Tunnel, &answer, &[], |_| {
-            false
-        });
+        let decision = decide(
+            &state,
+            &learned,
+            DomainExit::Tunnel.into(),
+            &answer,
+            &[],
+            |_| false,
+        );
         assert!(!decision.fail);
         assert_eq!(decision.new, [(ip("203.0.113.5"), Placement::Tunnel)]);
         assert_eq!(decision.evict, [oldest]);
@@ -1619,7 +1728,7 @@ mod tests {
         let decision = decide(
             &state,
             &learned,
-            DomainExit::Tunnel,
+            DomainExit::Tunnel.into(),
             &answer,
             &[],
             |address| address == oldest,
@@ -1748,7 +1857,7 @@ mod tests {
         }
         assert_eq!(split.lookup_exit(None).await, DomainExit::Direct);
         // A placed tunnel address makes its reverse name use the tunnel too.
-        assert!(split.remember(DomainExit::Tunnel, &["cdn.other.org".into()]));
+        assert!(split.remember(DomainExit::Tunnel.into(), &["cdn.other.org".into()]));
         assert_eq!(
             split.lookup_exit(Some("cdn.other.org")).await,
             DomainExit::Tunnel
@@ -1768,9 +1877,10 @@ mod tests {
             assert_eq!(full.lookup_exit(Some(name)).await, exit, "{name}");
         }
         // Automatic network names choose a path only; they place nothing.
-        assert_eq!(full.exit_for("printer.lan"), None);
+        assert_eq!(full.ruling("printer.lan").map(|ruling| ruling.exit), None);
         assert_eq!(
-            full.exit_for("intranet.corp.example"),
+            full.ruling("intranet.corp.example")
+                .map(|ruling| ruling.exit),
             Some(DomainExit::Tunnel)
         );
     }
@@ -1857,7 +1967,7 @@ mod tests {
         let a = |address: [u8; 4]| address.to_vec();
         let crosses = |records: &[(&str, u16, Vec<u8>)]| {
             let (query, reply) = exchange("www.other.org", records);
-            leads_into_tunnel(&state, &parse_query(&query).unwrap(), &reply)
+            leads_into_tunnel(&state, &parse_query(&query).unwrap(), &reply).is_some()
         };
         // A CNAME chain into a tunnel-ruled name.
         assert!(crosses(&[
@@ -1872,5 +1982,134 @@ mod tests {
             ("www.other.org", 5, wire_name("edge.cdn.test")),
             ("edge.cdn.test", 1, a([198, 51, 100, 9])),
         ]));
+    }
+
+    #[test]
+    fn only_the_tunnels_dns_servers_may_tie_a_cname_target_to_direct() {
+        use DomainExit::{Direct, Tunnel};
+        for (exit, answered_by, alias) in [
+            (Tunnel, Tunnel, Some(Tunnel)),
+            (Tunnel, Direct, Some(Tunnel)),
+            (Direct, Tunnel, Some(Direct)),
+            (Direct, Direct, None),
+        ] {
+            assert_eq!(
+                alias_exit(exit, answered_by),
+                alias,
+                "{exit:?} {answered_by:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_answer_learns_a_bounded_number_of_new_addresses() {
+        let split = state(&["example.com"], &[], &[], &["10.8.0.0/24"], false);
+        let full = state(&[], &["video.test"], &[], &["0.0.0.0/0"], false);
+        let answer: Vec<AnswerAddress> = (0..100u32)
+            .map(|index| AnswerAddress {
+                address: IpAddr::V4((0xcb00_7100 + index).into()),
+                record: index as usize,
+            })
+            .collect();
+        let tunnel = decide(
+            &split,
+            &Learned::default(),
+            DomainExit::Tunnel.into(),
+            &answer,
+            &[],
+            |_| false,
+        );
+        assert_eq!(tunnel.new.len(), MAX_NEW_PER_ANSWER);
+        assert_eq!(
+            tunnel.withheld,
+            (MAX_NEW_PER_ANSWER..100).collect::<BTreeSet<_>>()
+        );
+        assert!(!tunnel.fail);
+
+        // Direct-ruled addresses past the cap stay tunneled, never withheld.
+        let direct = decide(
+            &full,
+            &Learned::default(),
+            DomainExit::Direct.into(),
+            &answer,
+            &[],
+            |_| false,
+        );
+        assert_eq!(direct.new.len(), MAX_NEW_PER_ANSWER);
+        assert!(direct.withheld.is_empty() && !direct.fail);
+    }
+
+    #[tokio::test]
+    async fn pushed_domains_place_only_local_addresses() {
+        let state = split_state(&["10.8.0.0/24"], true);
+        state.set_carriable(Carriable::new(&["10.8.0.2/32".parse().unwrap()], None));
+        let pushed = state.ruling("wiki.corp.example").unwrap();
+        assert_eq!(
+            pushed,
+            Ruling {
+                exit: DomainExit::Tunnel,
+                local_only: true
+            }
+        );
+        // Pushed names still choose the tunnel's DNS servers.
+        assert_eq!(
+            state.lookup_exit(Some("wiki.corp.example")).await,
+            DomainExit::Tunnel
+        );
+        let answer = found(&[("192.168.5.5", 0), ("198.51.100.5", 1)]);
+        let decision = decide(&state, &Learned::default(), pushed, &answer, &[], |_| false);
+        assert_eq!(decision.new, [(ip("192.168.5.5"), Placement::Tunnel)]);
+        assert!(decision.withheld.is_empty());
+
+        // The profile's own domains place every address.
+        state.set_profile_names(vec!["corp.example".into()]);
+        let profile = state.ruling("wiki.corp.example").unwrap();
+        assert_eq!(profile, DomainExit::Tunnel.into());
+        let decision = decide(&state, &Learned::default(), profile, &answer, &[], |_| {
+            false
+        });
+        assert_eq!(
+            decision.new,
+            [
+                (ip("192.168.5.5"), Placement::Tunnel),
+                (ip("198.51.100.5"), Placement::Tunnel)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pushed_domains_cname_targets_stay_local_only() {
+        let state = split_state(&["10.8.0.0/24"], true);
+        let local_only = Ruling {
+            exit: DomainExit::Tunnel,
+            local_only: true,
+        };
+        let target = "lb.cloud.example".to_string();
+        assert!(state.remember(local_only, std::slice::from_ref(&target)));
+        assert_eq!(state.ruling(&target), Some(local_only));
+        // A direct tie does not take it out of the tunnel; a ruled one widens it.
+        assert!(state.remember(DomainExit::Direct.into(), std::slice::from_ref(&target)));
+        assert_eq!(state.ruling(&target), Some(local_only));
+        assert!(state.remember(DomainExit::Tunnel.into(), std::slice::from_ref(&target)));
+        assert_eq!(state.ruling(&target), Some(DomainExit::Tunnel.into()));
+
+        // A direct answer leading into a pushed domain keeps its narrow ruling.
+        let a = |address: [u8; 4]| address.to_vec();
+        let crossing = |alias: &str| {
+            let (query, reply) = exchange(
+                "www.other.org",
+                &[
+                    ("www.other.org", 5, wire_name(alias)),
+                    (alias, 1, a([198, 51, 100, 7])),
+                ],
+            );
+            leads_into_tunnel(&state, &parse_query(&query).unwrap(), &reply)
+        };
+        assert_eq!(crossing("edge.corp.example"), Some(local_only));
+        assert_eq!(
+            crossing("edge.example.com"),
+            Some(DomainExit::Tunnel.into())
+        );
+        assert_eq!(crossing("edge.cdn.test"), None);
     }
 }

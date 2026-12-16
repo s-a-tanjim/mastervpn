@@ -36,6 +36,9 @@ impl ControllerClient for Fake {
         match command {
             Command::Status {} => self.calls.lock().unwrap().push("status"),
             Command::Logs { .. } => panic!("log reads do not go through request"),
+            Command::ConnectRemoteAccess { .. } => {
+                panic!("remote-access input reached the OpenVPN test controller")
+            }
             Command::ConnectOpenVpn {
                 profile_id,
                 profile_revision,

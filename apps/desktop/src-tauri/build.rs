@@ -24,6 +24,8 @@ fn main() {
             "wireguard_connection_options",
             "openvpn_connection_options",
             "connect_openvpn_profile",
+            "remote_access_connection_options",
+            "connect_remote_access_profile",
             "disconnect_session",
             "authentication_prompt",
             "answer_authentication",

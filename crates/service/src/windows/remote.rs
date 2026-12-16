@@ -1,0 +1,684 @@
+//! IKEv2, L2TP and PPTP through Windows' own client, the Remote Access
+//! Service. UNVERIFIED: type-checked and unit-tested only, never dialled
+//! (docs/remote-access.md).
+//!
+//! [`WindowsRemote`] implements the executor's `Platform` trait like
+//! [`super::openvpn::WindowsOpenVpn`], with RAS ([`super::ras`]) in place of
+//! an engine DLL. RAS creates and removes its own PPP or IKEv2 interface;
+//! this module adds the routes, DNS and guard permit on it through the same
+//! [`super::net`] and [`super::wfp`] code as the other engines. The decisions
+//! that need no Windows call are in `crate::remote_access_windows`.
+//!
+//! Sequence per attempt:
+//!
+//! 1. `Prepare`: refuse requests that need controller features Windows does
+//!    not build, and filters from an earlier session; look the server's name
+//!    up once, when the user approved it, before any guard exists; work out
+//!    what Windows dials; journal the session, with any hosts pin.
+//! 2. `ArmProtection`: the WFP guard, with permits for the server's
+//!    transports (UDP 500 and 4500, L2TP's UDP 1701, PPTP's TCP 1723 and
+//!    GRE). Those sockets belong to Windows services and drivers, so the
+//!    permits name no program.
+//! 3. `StartTunnel`: hang up and delete anything left from an earlier
+//!    attempt, pin an IKEv2 server name in the hosts file, write the private
+//!    phonebook (and L2TP's pre-shared key), and start `RasDialW`.
+//! 4. `VerifyPolicy`: poll the dial. Once connected, read the negotiated
+//!    addresses, find the connection's interface, choose DNS (the profile's
+//!    servers, else the server's; none reachable fails as `dnsMissing`),
+//!    route the user's selection over it with the server's own address
+//!    carved out, permit the interface in the guard, and check.
+//! 5. `CancelAndReconcile`: hang up, wait for RAS to release the connection,
+//!    delete the phonebook and its key, remove the hosts pin, withdraw the
+//!    tunnel permit, and release the guard only on an explicit Disconnect.
+//!
+//! A connection found at service start (`RasEnumConnectionsW`, by this
+//! service's phonebook) is recovered like retained filters: Disconnect hangs
+//! it up and removes the same pieces.
+use super::{
+    net, ras,
+    store::{Journal, Record},
+    wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope, Transport},
+};
+use crate::{
+    executor::Depth,
+    remote_access_windows::{self as plan, Carrier, DialTarget, Total},
+};
+use ipnet::IpNet;
+use mastervpn_core::{
+    connection::{
+        Action, CounterSample, Effect, Event, ProfileRef, Verification,
+        model::{FailureCode, ProtectionState, SessionRouting},
+    },
+    remote_access::RemoteProtocol,
+};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
+use tokio::sync::watch;
+use windows_sys::Win32::{
+    NetworkManagement::{
+        Ndis::NET_LUID_LH,
+        Rras::{RASCS_Connected, RASCS_Disconnected, RASCS_PAUSED},
+    },
+    Networking::WinSock::{AF_INET, AF_INET6},
+};
+
+pub type RemoteAccessConfiguration = crate::remote_access::Request;
+
+/// How long RAS gets to release a connection after `RasHangUpW`.
+const HANG_UP_WAIT: Duration = Duration::from_secs(5);
+
+/// The guard for one session: as for OpenVPN, with the server's transports
+/// for `protocol` permitted for any program.
+fn policy(config: &RemoteAccessConfiguration, server: IpAddr) -> Policy {
+    Policy {
+        scope: if config.routes.is_full_tunnel() {
+            Scope::Full
+        } else {
+            Scope::Protected(
+                config
+                    .routes
+                    .destinations()
+                    .iter()
+                    .chain(config.routes.blocked())
+                    .copied()
+                    .collect(),
+            )
+        },
+        endpoints: plan::server_transports(config.protocol())
+            .iter()
+            .map(|carrier| {
+                let (port, transport) = match *carrier {
+                    Carrier::Udp(port) => (port, Transport::Udp),
+                    Carrier::Tcp(port) => (port, Transport::Tcp),
+                    Carrier::Ip(protocol) => (0, Transport::Ip(protocol)),
+                };
+                Endpoint {
+                    address: SocketAddr::new(server, port),
+                    transport,
+                    application: None,
+                }
+            })
+            .collect(),
+        local: config.local.clone(),
+    }
+}
+
+/// The connected interface and what was routed over it.
+struct Link {
+    luid: NET_LUID_LH,
+    routes: Vec<IpNet>,
+}
+
+pub struct WindowsRemote {
+    dial: Option<ras::Dial>,
+    link: Option<Link>,
+    guard: Option<Guard>,
+    /// The server's address, kept for every retry of the session.
+    server: Option<IpAddr>,
+    target: Option<DialTarget>,
+    phonebook: PathBuf,
+    journal: Option<Journal>,
+    persistence: Persistence,
+    received: Total,
+    sent: Total,
+}
+
+impl WindowsRemote {
+    pub fn new(journal: Option<Journal>) -> Self {
+        Self {
+            dial: None,
+            link: None,
+            guard: None,
+            server: None,
+            target: None,
+            phonebook: ras::phonebook(),
+            journal,
+            // As for the other engines: protection outlives a crash.
+            persistence: Persistence::UntilReboot,
+            received: Total::default(),
+            sent: Total::default(),
+        }
+    }
+
+    /// The server's address: the profile's, or one approved lookup while
+    /// nothing is installed. L2TP and PPTP take only IPv4 answers.
+    async fn server(
+        &self,
+        config: &RemoteAccessConfiguration,
+        clean: bool,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<IpAddr, FailureCode> {
+        if let Some(address) = config.server.get() {
+            return Ok(*address);
+        }
+        if !clean {
+            // Never look a name up through, or around, a retained guard.
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        if !config.allow_bootstrap_dns {
+            return Err(FailureCode::EndpointResolutionFailed);
+        }
+        let ikev2 = config.protocol() == RemoteProtocol::Ikev2;
+        let address = crate::bootstrap::resolve_host(
+            &config.profile.server().host(),
+            |address| ikev2 || address.is_ipv4(),
+            cancel,
+        )
+        .await?;
+        let _ = config.server.set(address);
+        config
+            .server
+            .get()
+            .copied()
+            .ok_or(FailureCode::EndpointResolutionFailed)
+    }
+
+    async fn prepare(
+        &mut self,
+        session: uuid::Uuid,
+        profile: &ProfileRef,
+        config: &RemoteAccessConfiguration,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        if let Some(reason) = plan::unsupported_request(config) {
+            crate::log_warn!("engine", "{reason}");
+            return Err(FailureCode::UnsupportedConfiguration);
+        }
+        let clean = self.guard.is_none() && self.dial.is_none() && self.link.is_none();
+        if clean && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
+            // An earlier session's guard is still installed: an explicit
+            // Disconnect (or "Restore networking") must release it first.
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        let server = self.server(config, clean, cancel).await?;
+        if self.server.is_some_and(|pinned| pinned != server) {
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        let target = plan::dial_target(&config.profile, server).map_err(|reason| {
+            crate::log_warn!("engine", "{reason}");
+            FailureCode::UnsupportedConfiguration
+        })?;
+        self.server = Some(server);
+        if let Some(journal) = &self.journal {
+            let record = Record::for_protocol(session, profile, config.protocol().model())
+                .map_err(|_| FailureCode::CleanupIncomplete)?
+                .with_hosts_pin(target.hosts_pin.as_ref().map(|(_, name)| name.clone()));
+            journal
+                .write(&record)
+                .map_err(|_| FailureCode::CleanupIncomplete)?;
+        }
+        self.target = Some(target);
+        Ok(Event::Prepared)
+    }
+
+    fn arm(&mut self, config: &RemoteAccessConfiguration) -> Result<Event, FailureCode> {
+        if self.guard.is_none() {
+            let server = self.server.ok_or(FailureCode::CleanupIncomplete)?;
+            let guard =
+                Guard::arm(&policy(config, server), self.persistence).map_err(
+                    |error| match error {
+                        GuardError::Retained => FailureCode::CleanupIncomplete,
+                        GuardError::Platform(_) => FailureCode::ProtectionLost,
+                    },
+                )?;
+            self.guard = Some(guard);
+        }
+        Ok(Event::ProtectionArmed)
+    }
+
+    async fn start(&mut self, config: &RemoteAccessConfiguration) -> Result<Event, FailureCode> {
+        if !self.guard_intact() {
+            return Err(FailureCode::ProtectionLost);
+        }
+        // Every attempt dials from a fresh phonebook.
+        self.remove_connection().await.map_err(|error| {
+            crate::log_error!("engine", "Removing the previous attempt failed: {error}");
+            FailureCode::CleanupIncomplete
+        })?;
+        let target = self.target.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let failed = |what: &'static str| {
+            move |error: std::io::Error| {
+                crate::log_error!("engine", "{what} failed: {error}");
+                FailureCode::EngineFailed
+            }
+        };
+        if let Some((address, name)) = &target.hosts_pin {
+            ras::pin_hosts(*address, name)
+                .map_err(failed("Pinning the server in the hosts file"))?;
+        }
+        let entry = plan::entry_plan(config.protocol(), &target.phone);
+        ras::write_entry(&self.phonebook, &entry).map_err(failed("Writing the phonebook"))?;
+        if let Some(psk) = config.profile.l2tp_psk() {
+            ras::set_psk(&self.phonebook, psk).map_err(failed("Storing the pre-shared key"))?;
+        }
+        let dial = ras::Dial::start(&self.phonebook, &config.username, &config.password).map_err(
+            |code| {
+                crate::log_error!("engine", "RAS refused to dial: error {code}.");
+                plan::failure(code)
+            },
+        )?;
+        self.dial = Some(dial);
+        self.received = Total::default();
+        self.sent = Total::default();
+        Ok(Event::TunnelStarted)
+    }
+
+    fn guard_intact(&self) -> bool {
+        match &self.guard {
+            Some(guard) => guard.verify(),
+            None => wfp::retained().unwrap_or(false),
+        }
+    }
+
+    /// One poll of the dial: `Ok(true)` once connected. Errors are the
+    /// failure to report.
+    fn progress(&self) -> Result<bool, FailureCode> {
+        let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let failed = |code: u32| {
+            crate::log_error!("engine", "RAS reported error {code}.");
+            plan::failure(code)
+        };
+        let status = match dial.status() {
+            Ok(status) => status,
+            Err(code) => {
+                return Err(match dial.reported_error() {
+                    Some(error) => failed(error),
+                    None => {
+                        crate::log_error!("engine", "The connection ended (status {code}).");
+                        FailureCode::Transport
+                    }
+                });
+            }
+        };
+        if status.error != 0 {
+            return Err(failed(status.error));
+        }
+        if let Some(error) = dial.reported_error() {
+            return Err(failed(error));
+        }
+        match status.state {
+            state if state == RASCS_Connected => Ok(true),
+            state if state == RASCS_Disconnected => Err(FailureCode::Transport),
+            state if state as u32 & RASCS_PAUSED != 0 => {
+                crate::log_error!("engine", "The dial stopped for input (state {state}).");
+                Err(plan::paused_failure(state))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Routes, DNS and the guard permit on the connected interface.
+    fn configure(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
+        if self.link.is_some() {
+            return Ok(());
+        }
+        let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let server = self.server.ok_or(FailureCode::EngineFailed)?;
+        let projected = dial.addresses().map_err(|error| {
+            crate::log_error!("engine", "Reading the negotiated addresses failed: {error}");
+            FailureCode::EngineFailed
+        })?;
+        let ipv4 = projected.iter().any(IpAddr::is_ipv4);
+        let ipv6 = config.protocol().carries_ipv6() && projected.iter().any(IpAddr::is_ipv6);
+        let refused = |what: &str| {
+            crate::log_error!("engine", "{what}");
+            FailureCode::PolicyVerificationFailed
+        };
+        let adapters =
+            ras::adapters().map_err(|_| refused("The network interfaces could not be read."))?;
+        let views: Vec<_> = adapters
+            .iter()
+            .map(|adapter| adapter.view.clone())
+            .collect();
+        let adapter = plan::pick_adapter(&views, &projected)
+            .map(|index| &adapters[index])
+            .ok_or_else(|| refused("The connection's network interface was not found."))?;
+        let luid = adapter.luid();
+        let replacement = config.profile.dns_servers();
+        let servers =
+            plan::dns_servers(replacement, &adapter.dns, ipv4, ipv6).ok_or_else(|| {
+                crate::log_error!(
+                    "engine",
+                    "The server assigned no DNS server the tunnel carries."
+                );
+                FailureCode::DnsMissing
+            })?;
+        let routes = config
+            .routes
+            .clone()
+            .carried_by(ipv4, ipv6)
+            .and_then(|routes| routes.with_resolvers(&servers))
+            .map_err(|error| {
+                crate::log_error!("engine", "The negotiated tunnel was refused: {error}");
+                FailureCode::PolicyVerificationFailed
+            })?;
+        let routes = plan::without_host(routes.destinations(), server);
+        if servers.contains(&server) {
+            crate::log_warn!(
+                "engine",
+                "A DNS server is the VPN server's own address, which stays outside the tunnel."
+            );
+        }
+        let failed = |error: std::io::Error| {
+            crate::log_error!("engine", "Configuring the connection failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        };
+        if let Some(mtu) = config.profile.mtu() {
+            for (carried, family) in [(ipv4, AF_INET), (ipv6, AF_INET6)] {
+                if carried {
+                    net::set_mtu(luid, family, u32::from(mtu)).map_err(failed)?;
+                }
+            }
+        }
+        for destination in &routes {
+            net::add_route(luid, *destination).map_err(failed)?;
+        }
+        if !replacement.is_empty() {
+            net::set_dns(luid, &servers).map_err(failed)?;
+        }
+        self.guard
+            .as_mut()
+            .ok_or(FailureCode::ProtectionLost)?
+            .permit_tunnel(luid)
+            .map_err(|_| FailureCode::ProtectionLost)?;
+        self.link = Some(Link { luid, routes });
+        Ok(())
+    }
+
+    /// The guard, and the routes on the connection's interface.
+    fn verify_host(&self) -> Result<(), FailureCode> {
+        if !self.guard_intact() {
+            return Err(FailureCode::ProtectionLost);
+        }
+        let link = self.link.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let present =
+            net::routes_on(link.luid).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if !link.routes.iter().all(|route| present.contains(route)) {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        Ok(())
+    }
+
+    fn sample(&mut self) -> Result<CounterSample, FailureCode> {
+        let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let (received, sent) = dial.statistics().map_err(|_| FailureCode::EngineFailed)?;
+        Ok(CounterSample {
+            received_bytes: self.received.advance(received),
+            sent_bytes: self.sent.advance(sent),
+            handshake: None,
+            latency: None,
+            direct: None,
+        })
+    }
+
+    async fn verify(
+        &mut self,
+        config: &RemoteAccessConfiguration,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        loop {
+            if self.progress()? {
+                self.configure(config)?;
+                self.verify_host()?;
+                return Ok(Event::Verified(Verification {
+                    tunnel_established: true,
+                    routes_verified: true,
+                    // DNS is set on the interface and off-tunnel DNS is
+                    // blocked by the guard; reading resolver state back is
+                    // future work, as for OpenVPN.
+                    dns_verified: true,
+                    ipv6_verified: true,
+                    protection: ProtectionState::Enforcing,
+                    statistics: self.sample().ok(),
+                }));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(FailureCode::PeerUnreachable);
+            }
+            tokio::select! {
+                _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    }
+
+    /// Hangs up this session's connection and any other from the private
+    /// phonebook, waits until RAS has released them, then deletes the
+    /// phonebook, its pre-shared key and the hosts pin.
+    async fn remove_connection(&mut self) -> std::io::Result<()> {
+        self.link = None;
+        let mut handles: Vec<_> = self
+            .dial
+            .take()
+            .map(|dial| dial.handle())
+            .into_iter()
+            .collect();
+        match ras::owned_connections(&self.phonebook) {
+            Ok(found) => handles.extend(found),
+            // Without the connection manager there is no connection to end.
+            Err(error) => crate::log_warn!("engine", "Listing RAS connections failed: {error}"),
+        }
+        for handle in &handles {
+            ras::hang_up(*handle);
+        }
+        let deadline = tokio::time::Instant::now() + HANG_UP_WAIT;
+        while !handles.iter().all(|handle| ras::gone(*handle)) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "RAS did not release the connection",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ras::delete_phonebook(&self.phonebook)?;
+        ras::unpin_hosts()
+    }
+
+    /// Remove owned connection resources; keep the guard unless told to release.
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        self.remove_connection().await?;
+        if let Some(guard) = self.guard.as_mut() {
+            guard.revoke_tunnel()?;
+        }
+        if release_protection {
+            match self.guard.take() {
+                Some(guard) => guard.release()?,
+                None => wfp::remove_owned()?,
+            }
+            self.forget_session()?;
+            return Ok(ProtectionState::Off);
+        }
+        if self.guard.is_some() || wfp::retained().unwrap_or(true) {
+            return Ok(ProtectionState::Blocking);
+        }
+        self.forget_session()?;
+        Ok(ProtectionState::Off)
+    }
+
+    fn forget_session(&mut self) -> std::io::Result<()> {
+        self.server = None;
+        self.target = None;
+        if let Some(journal) = &self.journal {
+            journal.clear()?;
+        }
+        super::store::set_session_flag(false)
+    }
+}
+
+impl crate::executor::Platform for WindowsRemote {
+    type Configuration = RemoteAccessConfiguration;
+
+    fn routing(config: &RemoteAccessConfiguration) -> Option<SessionRouting> {
+        Some(config.routes.summary())
+    }
+
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        config: Option<&RemoteAccessConfiguration>,
+        cancel: watch::Receiver<bool>,
+    ) -> Event {
+        if let Action::CancelAndReconcile { release_protection } = effect.action {
+            return match self.reconcile(release_protection).await {
+                Ok(protection) => Event::Reconciled {
+                    resources_removed: true,
+                    protection,
+                },
+                Err(error) => {
+                    crate::log_error!("engine", "Cleaning up the session failed: {error}");
+                    Event::Failed(FailureCode::CleanupIncomplete)
+                }
+            };
+        }
+        let Some(config) = config else {
+            return Event::Failed(FailureCode::UnsupportedConfiguration);
+        };
+        let result = match &effect.action {
+            Action::Prepare { profile } => {
+                match config.profile.validate_at(std::time::SystemTime::now()) {
+                    Err(_) => Err(FailureCode::CertificateRejected),
+                    Ok(()) => {
+                        self.prepare(effect.attempt.session_id(), profile, config, &cancel)
+                            .await
+                    }
+                }
+            }
+            Action::ArmProtection => self.arm(config),
+            Action::StartTunnel => self.start(config).await,
+            Action::VerifyPolicy => self.verify(config, cancel).await,
+            // The executor owns timers and response dispatch.
+            _ => Err(FailureCode::UnsupportedConfiguration),
+        };
+        if let (Err(_), Action::Prepare { .. }) = (&result, &effect.action)
+            && self.guard.is_none()
+            && self.dial.is_none()
+            && !wfp::retained().unwrap_or(true)
+        {
+            // Failed before anything was installed: leave no trace of the session.
+            let _ = self.forget_session();
+        }
+        result.unwrap_or_else(Event::Failed)
+    }
+
+    async fn inspect(
+        &mut self,
+        connected: bool,
+        depth: Depth,
+        _config: Option<&RemoteAccessConfiguration>,
+        _cancel: watch::Receiver<bool>,
+    ) -> Result<Option<CounterSample>, FailureCode> {
+        if (depth == Depth::Full || !connected) && !self.guard_intact() {
+            return Err(FailureCode::ProtectionLost);
+        }
+        if !connected {
+            return Ok(None);
+        }
+        if !self.progress()? || self.link.is_none() {
+            return Err(FailureCode::Transport);
+        }
+        if depth == Depth::Full {
+            self.verify_host()?;
+        }
+        self.sample().map(Some)
+    }
+}
+
+/// Whether a connection from the service's phonebook is up, as after a
+/// crash: the service then recovers it as it does retained filters.
+pub fn dialled() -> bool {
+    ras::owned_connections(&ras::phonebook()).is_ok_and(|found| !found.is_empty())
+}
+
+/// Hangs up the service's connections and removes the phonebook, its key
+/// and the hosts pin. For startup without a session, and for "Restore
+/// networking"; blocks for at most a few seconds.
+pub fn remove_leftovers() -> std::io::Result<()> {
+    let phonebook = ras::phonebook();
+    let handles = ras::owned_connections(&phonebook).unwrap_or_default();
+    for handle in &handles {
+        ras::hang_up(*handle);
+    }
+    let started = std::time::Instant::now();
+    while !handles.iter().all(|handle| ras::gone(*handle)) {
+        if started.elapsed() >= HANG_UP_WAIT {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "RAS did not release the connection",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ras::delete_phonebook(&phonebook)?;
+    ras::unpin_hosts()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastervpn_core::remote_access::Platform;
+    use mastervpn_ipc::RemoteAccessInput;
+    use zeroize::Zeroizing;
+
+    fn config(protocol: &str, destinations: &[&str]) -> RemoteAccessConfiguration {
+        let mut document = serde_json::json!({
+            "format": "mastervpn-remote-access",
+            "version": 1,
+            "protocol": protocol,
+            "server": "192.0.2.1",
+        });
+        match protocol {
+            "IKEv2" => document["ikev2"] = serde_json::json!({ "auth": "eapMschapv2" }),
+            "L2TP" => document["l2tp"] = serde_json::json!({ "psk": "shared" }),
+            _ => {}
+        }
+        let input = RemoteAccessInput {
+            source: Zeroizing::new(document.to_string()),
+            allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
+            allow_lan: false,
+            destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
+            domains: None,
+            dns: None,
+            username: Zeroizing::new("alice".into()),
+            password: Zeroizing::new("secret".into()),
+        };
+        RemoteAccessConfiguration::parse(input, &[], Platform::Windows).unwrap()
+    }
+
+    #[test]
+    fn the_guard_admits_the_servers_transports_for_any_program() {
+        let server: IpAddr = "192.0.2.1".parse().unwrap();
+        let pptp = policy(&config("PPTP", &["0.0.0.0/0", "::/0"]), server);
+        assert_eq!(pptp.scope, Scope::Full);
+        assert_eq!(
+            pptp.endpoints,
+            vec![
+                Endpoint {
+                    address: "192.0.2.1:1723".parse().unwrap(),
+                    transport: Transport::Tcp,
+                    application: None,
+                },
+                Endpoint {
+                    address: "192.0.2.1:0".parse().unwrap(),
+                    transport: Transport::Ip(47),
+                    application: None,
+                },
+            ]
+        );
+        let l2tp = policy(&config("L2TP", &["10.8.0.0/24", "2001:db8::/32"]), server);
+        assert!(matches!(l2tp.scope, Scope::Protected(ref protected)
+            if protected.contains(&"2001:db8::/32".parse().unwrap())));
+        assert_eq!(l2tp.endpoints.len(), 3);
+        assert!(
+            l2tp.endpoints
+                .iter()
+                .all(|endpoint| endpoint.transport == Transport::Udp
+                    && endpoint.application.is_none())
+        );
+    }
+}

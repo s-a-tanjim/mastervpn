@@ -22,7 +22,7 @@ use std::{
     net::IpAddr,
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -40,6 +40,46 @@ pub(crate) struct LookupPolicy {
     pub split: bool,
     /// Refuse well-known DNS-over-HTTPS hosts.
     pub block_app_dns: bool,
+}
+
+/// The exit ruling a name's answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ruling {
+    pub exit: DomainExit,
+    /// A domain the VPN server pushed, or a name it led to: only local
+    /// addresses are placed; the selection decides public ones.
+    pub local_only: bool,
+}
+
+impl From<DomainExit> for Ruling {
+    fn from(exit: DomainExit) -> Self {
+        Self {
+            exit,
+            local_only: false,
+        }
+    }
+}
+
+/// CNAME targets, by the kind of ruling that led to them.
+#[derive(Default)]
+struct AliasTables {
+    ruled: Aliases,
+    /// Targets of pushed domains: local-only tunnel.
+    pushed: Aliases,
+}
+
+impl AliasTables {
+    /// A name both exits lead to uses the tunnel, however narrowly.
+    fn ruling(&self, name: &str) -> Option<Ruling> {
+        match (self.ruled.exit_for(name), self.pushed.exit_for(name)) {
+            (Some(DomainExit::Tunnel), _) => Some(DomainExit::Tunnel.into()),
+            (_, Some(exit)) => Some(Ruling {
+                exit,
+                local_only: true,
+            }),
+            (exit, None) => exit.map(Ruling::from),
+        }
+    }
 }
 
 /// One of this computer's own DNS servers, reached through `index`.
@@ -62,6 +102,8 @@ pub(crate) struct DomainState {
     routes: RoutePlan,
     lookup: LookupPolicy,
     automatic: RwLock<AutomaticNames>,
+    /// The VPN's domains came from its server, not from the profile.
+    vpn_names_pushed: AtomicBool,
     /// The sources `automatic` is built from: (VPN, this computer).
     automatic_sources: std::sync::Mutex<(Vec<String>, Vec<String>)>,
     /// The tunnel's DNS servers, once known.
@@ -73,7 +115,7 @@ pub(crate) struct DomainState {
     learned: Mutex<Learned>,
     /// Never held across an await, so unruled queries do not wait behind an
     /// address being installed or verified.
-    aliases: std::sync::Mutex<Aliases>,
+    aliases: std::sync::Mutex<AliasTables>,
     /// Odd while `active` > 0; see [`DomainState::generation`].
     generation: watch::Sender<u64>,
     /// Changes recorded but not yet settled (installed or removed).
@@ -132,6 +174,7 @@ impl DomainState {
             routes,
             lookup,
             automatic: RwLock::default(),
+            vpn_names_pushed: AtomicBool::new(false),
             automatic_sources: std::sync::Mutex::default(),
             tunnel_servers: RwLock::default(),
             direct_servers: RwLock::default(),
@@ -159,25 +202,32 @@ impl DomainState {
         &self.routes
     }
 
-    /// The exit whose placement rules `name`'s answers: a user pattern, a
-    /// domain the VPN assigned, or a ruled name's CNAME target. This
-    /// computer's own search domains choose a DNS server but place nothing.
-    pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
+    /// The ruling that places `name`'s answers: a user pattern, a domain the
+    /// VPN assigned, or a ruled name's CNAME target. This computer's own
+    /// search domains choose a DNS server but place nothing.
+    pub fn ruling(&self, name: &str) -> Option<Ruling> {
         self.rules
             .exit_for(name)
+            .map(Ruling::from)
             .or_else(|| {
                 self.automatic
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .exit_for(name)
                     .filter(|exit| *exit == DomainExit::Tunnel)
+                    .map(|exit| Ruling {
+                        exit,
+                        local_only: self.vpn_names_pushed.load(Ordering::Relaxed),
+                    })
             })
-            .or_else(|| {
-                self.aliases
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .exit_for(name)
-            })
+            .or_else(|| self.alias_ruling(name))
+    }
+
+    fn alias_ruling(&self, name: &str) -> Option<Ruling> {
+        self.aliases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ruling(name)
     }
 
     pub fn lookup(&self) -> LookupPolicy {
@@ -200,12 +250,8 @@ impl DomainState {
                     .unwrap_or_else(PoisonError::into_inner)
                     .exit_for(name)
             });
-            if let Some(exit) = ruled.or_else(|| {
-                self.aliases
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .exit_for(name)
-            }) {
+            if let Some(exit) = ruled.or_else(|| self.alias_ruling(name).map(|ruling| ruling.exit))
+            {
                 return exit;
             }
             if let Some(network) = reverse_network(name) {
@@ -242,13 +288,24 @@ impl DomainState {
         }
     }
 
-    /// Domains the VPN assigned; their names use the tunnel.
+    /// Domains the VPN server pushed; their names use the tunnel, which
+    /// carries only their local addresses.
     pub fn set_vpn_names(&self, names: Vec<String>) {
+        self.set_automatic_vpn(names, true);
+    }
+
+    /// Domains the user's own profile names; their names use the tunnel.
+    pub fn set_profile_names(&self, names: Vec<String>) {
+        self.set_automatic_vpn(names, false);
+    }
+
+    fn set_automatic_vpn(&self, names: Vec<String>, pushed: bool) {
         let mut sources = self
             .automatic_sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         sources.0 = names;
+        self.vpn_names_pushed.store(pushed, Ordering::Relaxed);
         *self
             .automatic
             .write()
@@ -414,12 +471,15 @@ impl DomainState {
         summary
     }
 
-    /// Ties an answer's CNAME targets to `exit`; `false` when one did not fit.
-    pub fn remember(&self, exit: DomainExit, names: &[String]) -> bool {
-        self.aliases
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .record(exit, names)
+    /// Ties an answer's CNAME targets to `ruling`; `false` when one did not
+    /// fit.
+    pub fn remember(&self, ruling: Ruling, names: &[String]) -> bool {
+        let mut aliases = self.aliases.lock().unwrap_or_else(PoisonError::into_inner);
+        if ruling.local_only {
+            aliases.pushed.record(ruling.exit, names)
+        } else {
+            aliases.ruled.record(ruling.exit, names)
+        }
     }
 
     pub fn set_carriable(&self, carriable: Carriable) {

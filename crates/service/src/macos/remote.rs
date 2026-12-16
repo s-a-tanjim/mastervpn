@@ -1,0 +1,755 @@
+//! IKEv2 and L2TP/IPsec for the macOS controller. UNVERIFIED: never run on
+//! a Mac, never connected to a server; see the module root and
+//! `docs/remote-access.md`.
+//!
+//! [`MacRemote`] implements the executor's `Platform` trait with the same pf
+//! guard, endpoint routes, routes, DNS entry and journal as WireGuard
+//! ([`super::tunnel`]). IKEv2 runs the bundled strongSwan charon
+//! ([`charon`]); L2TP runs a System Configuration L2TP service ([`l2tp`]).
+//! PPTP is not offered: macOS has no PPTP.
+//!
+//! Sequence per attempt:
+//!
+//! 1. `Prepare`: refuse what this controller does not build (name rules,
+//!    split DNS, replacement DNS servers) and a guard an earlier session left
+//!    (`cleanupIncomplete`); look the server up once when the user approved
+//!    it, before any guard; journal the session with its protocol.
+//! 2. `ArmProtection`: the pf anchor, passing UDP 500 and 4500 to the server,
+//!    and for L2TP also UDP 1701 and ESP.
+//! 3. `StartTunnel`: IKEv2 routes the server through the physical default
+//!    route, starts charon, loads credentials and the connection over VICI
+//!    and initiates. L2TP creates the service and starts it with the
+//!    credentials and shared secret as user options. What starts is recorded
+//!    first ([`Leftovers`]).
+//! 4. `VerifyPolicy`: once the link is up (IKEv2: the hook's report and the
+//!    utun holding each virtual address; L2TP: the service connected and its
+//!    `State:` entities), route the server around it and the selection into
+//!    it (L2TP; for IKEv2 kernel-libipsec routes what was negotiated),
+//!    publish DNS, permit the link in the guard and check the routes.
+//! 5. `CancelAndReconcile`: stop charon or the service and remove the
+//!    service, then the endpoint routes, DNS entry and permit; the guard goes
+//!    only when the state machine asks.
+use super::{
+    commands::is_link,
+    guard::{self, Guard, GuardError, Policy, Scope},
+    net,
+};
+use crate::{
+    executor::Depth,
+    remote_access::Request,
+    remote_access_macos::{self as plan, Leftovers},
+    session_journal::{Journal, Record},
+};
+use mastervpn_core::{
+    connection::{
+        Action, CounterSample, Effect, Event, ProfileRef, Verification,
+        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
+    },
+    model::Protocol,
+    policy::RoutePlan,
+    remote_access::RemoteProtocol,
+};
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+use tokio::sync::watch;
+
+mod charon;
+mod l2tp;
+
+/// How long a link may take to come up.
+const NEGOTIATION: Duration = Duration::from_secs(45);
+const POLL: Duration = Duration::from_millis(250);
+
+/// The protocols this Mac can run: IKEv2 only when the bundled charon and
+/// its hook are installed; L2TP always (System Configuration).
+pub(super) fn available_protocols() -> Vec<Protocol> {
+    let mut protocols = Vec::new();
+    if charon::available() {
+        protocols.push(Protocol::IKEv2);
+    }
+    protocols.push(Protocol::L2TP);
+    protocols
+}
+
+/// Removes what a session left outside the guard: a recorded charon (only
+/// if its PID still has the recorded start time), its session directory,
+/// and our L2TP services. For recovery and "restore networking".
+pub(super) async fn remove_leftovers(directory: &Path) -> std::io::Result<()> {
+    let leftovers = Leftovers::read(directory)?;
+    if let Some(record) = leftovers.charon {
+        charon::terminate(record).await?;
+    }
+    if let Some(dir) = &leftovers.run_directory {
+        charon::remove_dir(dir)?;
+    }
+    // Services with our name go even without a record.
+    l2tp::remove_services(leftovers.l2tp_service.as_slice())?;
+    Leftovers::default().write(directory)
+}
+
+fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
+    let (endpoints, esp) = plan::transport(config.protocol(), server)?;
+    Ok(Policy {
+        scope: if config.routes.is_full_tunnel() {
+            Scope::Full
+        } else {
+            Scope::Protected(
+                config
+                    .routes
+                    .destinations()
+                    .iter()
+                    .chain(config.routes.blocked())
+                    .copied()
+                    .collect(),
+            )
+        },
+        endpoints,
+        esp,
+        local: config.local.clone(),
+        // The tunnel always has DNS: without any, the session fails.
+        block_dns: true,
+    })
+}
+
+enum Engine {
+    Ikev2(Box<charon::Charon>),
+    L2tp(l2tp::L2tp),
+}
+
+/// Each tunnel address with the interface that holds it: one ppp link for
+/// L2TP; for IKEv2 the utun of each virtual address, which kernel-pfroute
+/// may give a utun of its own.
+type Links = Vec<(String, IpAddr)>;
+
+/// The interface carrying one address family.
+fn interface_for(links: &Links, ipv4: bool) -> Option<&str> {
+    links
+        .iter()
+        .find(|(_, address)| address.is_ipv4() == ipv4)
+        .map(|(interface, _)| interface.as_str())
+}
+
+/// The distinct interfaces of `links`.
+fn interfaces(links: &Links) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (interface, _) in links {
+        if !names.contains(interface) {
+            names.push(interface.clone());
+        }
+    }
+    names
+}
+
+/// A link that came up, before the controller has configured it.
+struct Up {
+    links: Links,
+    dns: Vec<IpAddr>,
+}
+
+/// A configured link.
+struct Link {
+    links: Links,
+    /// The selection narrowed to the families the link carries.
+    routes: RoutePlan,
+    dns: Vec<IpAddr>,
+}
+
+pub struct MacRemote {
+    directory: PathBuf,
+    journal: Option<Journal>,
+    guard: Option<Guard>,
+    /// Hosts routed around the tunnel, so they can be removed again.
+    endpoint_routes: Vec<IpAddr>,
+    engine: Option<Engine>,
+    link: Option<Link>,
+}
+
+impl MacRemote {
+    /// `journal` is absent only in tests that have no data directory.
+    pub fn new(directory: PathBuf, journal: Option<Journal>) -> Self {
+        Self {
+            directory,
+            journal,
+            guard: None,
+            endpoint_routes: Vec::new(),
+            engine: None,
+            link: None,
+        }
+    }
+
+    /// The server's address: the profile's, or one approved lookup made
+    /// before any guard exists and kept for every retry.
+    async fn resolve(
+        &self,
+        config: &Request,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<IpAddr, FailureCode> {
+        if let Some(address) = config.server.get() {
+            return Ok(*address);
+        }
+        if self.guard.is_some() {
+            // Never resolve through, or weaken, a retained policy.
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        if !config.allow_bootstrap_dns {
+            return Err(FailureCode::EndpointResolutionFailed);
+        }
+        // L2TP servers must have IPv4 addresses.
+        let carries_ipv6 = config.protocol().carries_ipv6();
+        let address = crate::bootstrap::resolve_host(
+            &config.profile.server().host(),
+            |answer| answer.is_ipv4() || carries_ipv6,
+            cancel,
+        )
+        .await?;
+        Ok(*config.server.get_or_init(|| address))
+    }
+
+    async fn prepare(
+        &mut self,
+        session: uuid::Uuid,
+        profile: &ProfileRef,
+        config: &Request,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        if let Some(reason) = plan::unsupported(config) {
+            crate::log_warn!("engine", "Refused: {reason}");
+            return Err(FailureCode::UnsupportedConfiguration);
+        }
+        config
+            .profile
+            .validate_at(SystemTime::now())
+            .map_err(|_| FailureCode::CertificateRejected)?;
+        if config.protocol() == RemoteProtocol::Ikev2 && !charon::available() {
+            crate::log_error!("engine", "The bundled strongSwan charon is not installed.");
+            return Err(FailureCode::EngineFailed);
+        }
+        if self.guard.is_none()
+            && guard::retained()
+                .await
+                .map_err(|_| FailureCode::EngineFailed)?
+        {
+            // An earlier session's guard is still loaded: an explicit
+            // Disconnect (or "restore networking") must release it first.
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        let server = self.resolve(config, cancel).await?;
+        plan::transport(config.protocol(), server)?;
+        if let Some(journal) = &self.journal {
+            let record = Record::for_protocol(session, profile, config.protocol().model())
+                .map_err(|_| FailureCode::CleanupIncomplete)?;
+            journal
+                .write(&record)
+                .map_err(|_| FailureCode::CleanupIncomplete)?;
+        }
+        Ok(Event::Prepared)
+    }
+
+    async fn arm(&mut self, config: &Request) -> Result<Event, FailureCode> {
+        if self.guard.is_none() {
+            let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
+            let guard = Guard::arm(&policy(config, server)?, &self.directory)
+                .await
+                .map_err(|error| match error {
+                    GuardError::Retained => FailureCode::CleanupIncomplete,
+                    GuardError::Platform(error) => {
+                        crate::log_error!("guard", "The pf guard could not be loaded: {error}");
+                        FailureCode::ProtectionLost
+                    }
+                })?;
+            self.guard = Some(guard);
+        }
+        Ok(Event::ProtectionArmed)
+    }
+
+    /// Routes the server through the current physical default route, so the
+    /// tunnel's own packets never enter the tunnel. Recorded before it exists.
+    async fn route_server(&mut self, server: IpAddr) -> Result<(), FailureCode> {
+        if !net::needs_endpoint_route(server) || self.endpoint_routes.contains(&server) {
+            return Ok(());
+        }
+        let failed = |error: std::io::Error| {
+            crate::log_error!("engine", "Routing the server failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        };
+        let via = net::default_route(server.is_ipv6())
+            .await
+            .map_err(|_| FailureCode::PeerUnreachable)?
+            .filter(|via| !is_link(&via.interface))
+            .ok_or(FailureCode::PeerUnreachable)?;
+        let mut record = net::recorded_endpoint_routes(&self.directory);
+        if !record.contains(&server) {
+            record.push(server);
+        }
+        net::record_endpoint_routes(&self.directory, &record).map_err(failed)?;
+        net::add_endpoint_route(server, &via)
+            .await
+            .map_err(failed)?;
+        self.endpoint_routes.push(server);
+        Ok(())
+    }
+
+    async fn start(&mut self, config: &Request) -> Result<Event, FailureCode> {
+        if self.guard.is_none() {
+            return Err(FailureCode::ProtectionLost);
+        }
+        // A retained engine from a failed attempt is replaced, never reused.
+        self.stop_engine()
+            .await
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        self.link = None;
+        let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
+        let failed = |error: std::io::Error| {
+            crate::log_error!("engine", "Starting the link failed: {error}");
+            FailureCode::EngineFailed
+        };
+        let mut leftovers =
+            Leftovers::read(&self.directory).map_err(|_| FailureCode::CleanupIncomplete)?;
+        match config.protocol() {
+            RemoteProtocol::Ikev2 => {
+                self.route_server(server).await?;
+                let mut charon =
+                    charon::Charon::spawn(&self.directory, &mut leftovers, config.profile.mtu())
+                        .await?;
+                let loaded = charon.load(config, server).await;
+                // Kept even when loading failed, so reconcile stops it.
+                self.engine = Some(Engine::Ikev2(Box::new(charon)));
+                loaded?;
+            }
+            RemoteProtocol::L2tp => {
+                let IpAddr::V4(server) = server else {
+                    return Err(FailureCode::UnsupportedConfiguration);
+                };
+                let psk = config
+                    .profile
+                    .l2tp_psk()
+                    .ok_or(FailureCode::UnsupportedConfiguration)?;
+                let directory = self.directory.clone();
+                let mut service = l2tp::L2tp::create(server, config.profile.mtu(), |id| {
+                    leftovers.l2tp_service = Some(id.to_owned());
+                    leftovers.write(&directory)
+                })
+                .map_err(failed)?;
+                let started = service.start(&config.username, &config.password, psk);
+                self.engine = Some(Engine::L2tp(service));
+                started.map_err(failed)?;
+            }
+            RemoteProtocol::Pptp => return Err(FailureCode::UnsupportedConfiguration),
+        }
+        Ok(Event::TunnelStarted)
+    }
+
+    /// The link once it is up; `None` while negotiating.
+    async fn poll(&mut self) -> Result<Option<Up>, FailureCode> {
+        match self.engine.as_mut().ok_or(FailureCode::EngineFailed)? {
+            Engine::Ikev2(charon) => {
+                let Some(report) = charon.poll()? else {
+                    return Ok(None);
+                };
+                // One virtual address per family.
+                let addresses: Vec<IpAddr> = [true, false]
+                    .into_iter()
+                    .filter_map(|ipv4| {
+                        report
+                            .addresses
+                            .iter()
+                            .copied()
+                            .find(|a| a.is_ipv4() == ipv4)
+                    })
+                    .collect();
+                if addresses.is_empty() {
+                    return Err(FailureCode::UnsupportedConfiguration);
+                }
+                let text = net::all_interfaces()
+                    .await
+                    .map_err(|_| FailureCode::EngineFailed)?;
+                let mut links = Links::new();
+                for address in addresses {
+                    // kernel-pfroute may still be adding the virtual addresses.
+                    let Some(interface) = plan::utun_holding(&text, address) else {
+                        return Ok(None);
+                    };
+                    links.push((interface, address));
+                }
+                Ok(Some(Up {
+                    links,
+                    dns: report.dns,
+                }))
+            }
+            Engine::L2tp(service) => Ok(service.poll()?.map(|up| Up {
+                links: up
+                    .addresses
+                    .iter()
+                    .map(|address| (up.interface.clone(), *address))
+                    .collect(),
+                dns: up.dns,
+            })),
+        }
+    }
+
+    /// Routes, DNS and the guard's permit for a link that came up.
+    async fn configure(&mut self, config: &Request, up: Up) -> Result<(), FailureCode> {
+        let protocol = config.protocol();
+        let carries_v4 = interface_for(&up.links, true).is_some();
+        let carries_v6 = protocol.carries_ipv6() && interface_for(&up.links, false).is_some();
+        // Replacement servers in the request are refused in Prepare; the
+        // profile's own replace the server's.
+        let dns = plan::dns_servers(
+            config.profile.dns_servers(),
+            &up.dns,
+            carries_v4,
+            carries_v6,
+        )
+        .inspect_err(|_| {
+            crate::log_error!(
+                "engine",
+                "The server assigned no DNS server the tunnel carries."
+            )
+        })?;
+        let routes = config
+            .routes
+            .clone()
+            .carried_by(carries_v4, carries_v6)
+            .and_then(|routes| routes.with_resolvers(&dns))
+            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        if protocol == RemoteProtocol::Ikev2 {
+            // charon tunnels and routes only what it proposed: a resolver
+            // outside that is unreachable.
+            let proposed: Vec<ipnet::IpNet> =
+                plan::remote_selectors(&config.routes, config.profile.dns_servers())
+                    .iter()
+                    .filter_map(|selector| selector.parse().ok())
+                    .collect();
+            if let Some(server) = dns
+                .iter()
+                .find(|server| !plan::covered(&proposed, **server))
+            {
+                crate::log_error!(
+                    "engine",
+                    "DNS server {server} is outside the selected destinations; the profile needs DNS servers of its own."
+                );
+                return Err(FailureCode::DnsMissing);
+            }
+        }
+        if protocol == RemoteProtocol::L2tp {
+            // macOS's own host route to the server goes with the link; ours
+            // stays until reconciled.
+            let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
+            self.route_server(server).await?;
+        }
+        let failed = |error: std::io::Error| {
+            crate::log_error!("engine", "Setting up the link failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        };
+        let permitted = interfaces(&up.links);
+        self.link = Some(Link {
+            links: up.links.clone(),
+            routes: routes.clone(),
+            dns: dns.clone(),
+        });
+        // kernel-libipsec routes what was negotiated into each utun; the
+        // check below confirms it. The L2TP service adds no routes.
+        if protocol == RemoteProtocol::L2tp {
+            for destination in routes.destinations() {
+                let interface = interface_for(&up.links, destination.addr().is_ipv4())
+                    .ok_or(FailureCode::PolicyVerificationFailed)?;
+                net::add_route(interface, *destination)
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        net::set_dns(&dns, &[]).map_err(failed)?;
+        self.guard
+            .as_mut()
+            .ok_or(FailureCode::ProtectionLost)?
+            .permit_links(&permitted)
+            .await
+            .map_err(|error| {
+                crate::log_error!("guard", "The guard could not permit the link: {error}");
+                FailureCode::ProtectionLost
+            })
+    }
+
+    async fn verify(&mut self, config: &Request, mut cancel: watch::Receiver<bool>) -> Event {
+        let deadline = tokio::time::Instant::now() + NEGOTIATION;
+        loop {
+            match self.poll().await {
+                Ok(Some(up)) => {
+                    if let Err(code) = self.configure(config, up).await {
+                        return Event::Failed(code);
+                    }
+                    break;
+                }
+                Ok(None) => {}
+                Err(code) => return Event::Failed(code),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Event::Failed(FailureCode::PeerUnreachable);
+            }
+            tokio::select! {
+                _ = cancel.changed() => return Event::Failed(FailureCode::ControllerStopped),
+                _ = tokio::time::sleep(POLL) => {}
+            }
+        }
+        if let Err(code) = self.check().await {
+            return Event::Failed(code);
+        }
+        Event::Verified(Verification {
+            tunnel_established: true,
+            routes_verified: true,
+            // The entry is published and the guard blocks every other
+            // resolver; whether macOS prefers it is qualified separately.
+            dns_verified: true,
+            ipv6_verified: true,
+            protection: ProtectionState::Enforcing,
+            statistics: self.sample().await,
+        })
+    }
+
+    async fn guard_intact(&self) -> bool {
+        match &self.guard {
+            Some(guard) => guard.verify().await,
+            None => guard::retained().await.unwrap_or(false),
+        }
+    }
+
+    /// Guard, link, routes and DNS, as asked of the live session.
+    async fn check(&self) -> Result<(), FailureCode> {
+        if !self.guard_intact().await {
+            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
+            return Err(FailureCode::ProtectionLost);
+        }
+        let link = self.link.as_ref().ok_or(FailureCode::EngineFailed)?;
+        if let Some(Engine::Ikev2(_)) = &self.engine {
+            let text = net::all_interfaces()
+                .await
+                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            for (interface, address) in &link.links {
+                if plan::utun_holding(&text, *address).as_ref() != Some(interface) {
+                    crate::log_error!("engine", "{interface} lost its virtual address.");
+                    return Err(FailureCode::Transport);
+                }
+            }
+        }
+        for ipv4 in [true, false] {
+            let destinations: Vec<ipnet::IpNet> = link
+                .routes
+                .destinations()
+                .iter()
+                .filter(|destination| destination.addr().is_ipv4() == ipv4)
+                .copied()
+                .collect();
+            if destinations.is_empty() {
+                continue;
+            }
+            let interface =
+                interface_for(&link.links, ipv4).ok_or(FailureCode::PolicyVerificationFailed)?;
+            let routed = net::routes_on(interface, &destinations)
+                .await
+                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            if !routed {
+                crate::log_error!("engine", "Traffic is not routed through {interface}.");
+                return Err(FailureCode::PolicyVerificationFailed);
+            }
+        }
+        let published = net::published_dns().map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if published != link.dns {
+            crate::log_error!(
+                "engine",
+                "Published DNS {published:?} differs from the session's."
+            );
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        Ok(())
+    }
+
+    async fn sample(&mut self) -> Option<CounterSample> {
+        let (received_bytes, sent_bytes) = match self.engine.as_mut()? {
+            Engine::Ikev2(charon) => charon.counters().await?,
+            Engine::L2tp(service) => service.counters()?,
+        };
+        Some(CounterSample {
+            received_bytes,
+            sent_bytes,
+            handshake: None,
+            latency: None,
+            direct: None,
+        })
+    }
+
+    /// The link is still the one configured: charon runs and reports no
+    /// `down`, or the service is still connected on the same ppp link.
+    fn alive(&mut self) -> Result<(), FailureCode> {
+        let interface = self
+            .link
+            .as_ref()
+            .and_then(|link| interface_for(&link.links, true))
+            .map(str::to_owned);
+        match self.engine.as_mut().ok_or(FailureCode::Transport)? {
+            Engine::Ikev2(charon) => charon.poll().map(|_| ()),
+            Engine::L2tp(service) => match service.poll()? {
+                Some(up) if Some(&up.interface) == interface.as_ref() => Ok(()),
+                _ => Err(FailureCode::Transport),
+            },
+        }
+    }
+
+    /// Points each endpoint route at the current physical default route
+    /// again after a network change, as WireGuard does.
+    async fn keep_endpoint_routes(&self) -> Result<(), FailureCode> {
+        let failed = |error: std::io::Error| {
+            crate::log_error!("engine", "Repairing the server route failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        };
+        for &endpoint in &self.endpoint_routes {
+            let Some(physical) = net::default_route(endpoint.is_ipv6())
+                .await
+                .map_err(failed)?
+                .filter(|physical| !is_link(&physical.interface))
+            else {
+                continue;
+            };
+            if net::route_to(endpoint).await.map_err(failed)?.as_ref() != Some(&physical) {
+                crate::log_info!(
+                    "engine",
+                    "The network changed; routing {endpoint} through {} again.",
+                    physical.interface
+                );
+                net::add_endpoint_route(endpoint, &physical)
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_engine(&mut self) -> std::io::Result<()> {
+        match self.engine.take() {
+            Some(Engine::Ikev2(mut charon)) => charon.stop().await,
+            Some(Engine::L2tp(mut service)) => service.stop(),
+            None => Ok(()),
+        }
+    }
+
+    /// Remove owned link resources; keep the guard unless told to release.
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        self.link = None;
+        self.stop_engine().await?;
+        // Includes what a killed controller recorded before this one started.
+        remove_leftovers(&self.directory).await?;
+        self.endpoint_routes.clear();
+        net::delete_recorded_endpoint_routes(&self.directory).await?;
+        net::remove_dns()?;
+        if let Some(guard) = self.guard.as_mut() {
+            guard.revoke_tunnel().await?;
+        }
+        if release_protection {
+            match self.guard.take() {
+                Some(guard) => guard.release().await?,
+                // A restarted controller has no guard object, only rules.
+                None => guard::remove_owned(&self.directory).await?,
+            }
+            self.forget_session()?;
+            return Ok(ProtectionState::Off);
+        }
+        if self.guard.is_some() || guard::retained().await.unwrap_or(true) {
+            return Ok(ProtectionState::Blocking);
+        }
+        self.forget_session()?;
+        Ok(ProtectionState::Off)
+    }
+
+    fn forget_session(&self) -> std::io::Result<()> {
+        match &self.journal {
+            Some(journal) => journal.clear(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl crate::executor::Platform for MacRemote {
+    type Configuration = Request;
+
+    fn routing(config: &Request) -> Option<SessionRouting> {
+        let mut routing = config.routes.summary();
+        routing.dns = Some(SessionDns {
+            tunnel: config
+                .profile
+                .dns_servers()
+                .iter()
+                .map(|address| ResolverActivity {
+                    address: address.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        Some(routing)
+    }
+
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        config: Option<&Request>,
+        cancel: watch::Receiver<bool>,
+    ) -> Event {
+        if let Action::CancelAndReconcile { release_protection } = effect.action {
+            return match self.reconcile(release_protection).await {
+                Ok(protection) => Event::Reconciled {
+                    resources_removed: true,
+                    protection,
+                },
+                Err(error) => {
+                    crate::log_error!("engine", "Cleanup failed: {error}");
+                    Event::Failed(FailureCode::CleanupIncomplete)
+                }
+            };
+        }
+        let Some(config) = config else {
+            return Event::Failed(FailureCode::UnsupportedConfiguration);
+        };
+        let result = match &effect.action {
+            Action::Prepare { profile } => {
+                self.prepare(effect.attempt.session_id(), profile, config, &cancel)
+                    .await
+            }
+            Action::ArmProtection => self.arm(config).await,
+            Action::StartTunnel => self.start(config).await,
+            Action::VerifyPolicy => return self.verify(config, cancel).await,
+            // The executor owns timers and response dispatch; there are no prompts.
+            _ => Err(FailureCode::UnsupportedConfiguration),
+        };
+        if let (Err(_), Action::Prepare { .. }) = (&result, &effect.action)
+            && self.guard.is_none()
+            && !guard::retained().await.unwrap_or(true)
+        {
+            // Failed before anything was loaded: leave no trace of the session.
+            let _ = self.forget_session();
+        }
+        result.unwrap_or_else(Event::Failed)
+    }
+
+    async fn inspect(
+        &mut self,
+        connected: bool,
+        depth: Depth,
+        _config: Option<&Request>,
+        _cancel: watch::Receiver<bool>,
+    ) -> Result<Option<CounterSample>, FailureCode> {
+        if (depth == Depth::Full || !connected) && !self.guard_intact().await {
+            return Err(FailureCode::ProtectionLost);
+        }
+        if !connected {
+            return Ok(None);
+        }
+        self.alive()?;
+        if depth == Depth::Full {
+            self.keep_endpoint_routes().await?;
+            self.check().await?;
+        }
+        Ok(self.sample().await)
+    }
+}

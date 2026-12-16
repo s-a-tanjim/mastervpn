@@ -1,0 +1,747 @@
+//! IKEv2/IPsec, L2TP/IPsec and PPTP profiles ("remote access").
+//!
+//! A profile is one JSON document (`format: mastervpn-remote-access`). The
+//! desktop's manual form and the `.sswan` importer both produce it, so every
+//! profile, however it arrived, is checked by the same parser. Usernames and
+//! passwords are never part of it: they are entered at connect time.
+pub mod pem;
+mod sswan;
+#[cfg(test)]
+mod tests;
+pub mod vici;
+
+pub use sswan::from_sswan;
+
+use crate::{
+    config::{ImportError, MAX_PROFILE_BYTES},
+    model::{ProfileSummary, Protocol, RemoteAccessSettings, RoutingMode},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::SystemTime,
+};
+use zeroize::Zeroizing;
+
+pub const FORMAT: &str = "mastervpn-remote-access";
+pub const VERSION: u32 = 1;
+/// The longest username or password accepted for PPP or EAP sign-in.
+pub const MAX_CREDENTIAL_BYTES: usize = 255;
+const MAX_PROPOSALS: usize = 16;
+const MAX_DNS_SERVERS: usize = 8;
+const MAX_IDENTITY_BYTES: usize = 255;
+const MAX_PSK_BYTES: usize = 255;
+
+/// IKE proposals offered for IKEv2 when the profile names none.
+pub const IKEV2_PROPOSALS: &[&str] = &[
+    "aes256gcm16-prfsha384-ecp384",
+    "aes256gcm16-prfsha256-ecp256",
+    "aes128gcm16-prfsha256-x25519",
+    "chacha20poly1305-prfsha256-x25519",
+    "aes256-sha256-modp2048",
+];
+pub const IKEV2_ESP_PROPOSALS: &[&str] = &["aes256gcm16", "aes128gcm16", "aes256-sha256"];
+/// IKEv1 proposals for L2TP/IPsec when the profile names none.
+pub const L2TP_PROPOSALS: &[&str] = &[
+    "aes256-sha256-modp2048",
+    "aes256-sha1-modp2048",
+    "aes128-sha1-modp2048",
+];
+pub const L2TP_ESP_PROPOSALS: &[&str] = &["aes256-sha1", "aes128-sha1"];
+/// Added only with the user's consent for this profile.
+pub const LEGACY_PROPOSALS: &[&str] = &["aes256-sha1-modp1024", "3des-sha1-modp1024"];
+pub const LEGACY_ESP_PROPOSALS: &[&str] = &["3des-sha1"];
+/// Algorithm names that need the user's consent when a profile lists them.
+const LEGACY_ALGORITHMS: &[&str] = &["modp768", "modp1024", "3des", "md5"];
+/// Never accepted, even with consent.
+const REFUSED_ALGORITHMS: &[&str] = &["des", "null", "blowfish", "cast", "modp512"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoteProtocol {
+    #[serde(rename = "IKEv2")]
+    Ikev2,
+    #[serde(rename = "L2TP")]
+    L2tp,
+    #[serde(rename = "PPTP")]
+    Pptp,
+}
+
+impl RemoteProtocol {
+    pub fn model(self) -> Protocol {
+        match self {
+            Self::Ikev2 => Protocol::IKEv2,
+            Self::L2tp => Protocol::L2TP,
+            Self::Pptp => Protocol::PPTP,
+        }
+    }
+    pub fn from_model(protocol: &Protocol) -> Option<Self> {
+        match protocol {
+            Protocol::IKEv2 => Some(Self::Ikev2),
+            Protocol::L2TP => Some(Self::L2tp),
+            Protocol::PPTP => Some(Self::Pptp),
+            Protocol::WireGuard | Protocol::OpenVPN => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ikev2 => "IKEv2",
+            Self::L2tp => "L2TP",
+            Self::Pptp => "PPTP",
+        }
+    }
+    /// L2TP and PPTP carry IPv4 only (pppd runs with `noipv6`).
+    pub fn carries_ipv6(self) -> bool {
+        self == Self::Ikev2
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Ikev2Auth {
+    /// EAP-MSCHAPv2 with a username and password, server by certificate.
+    EapMschapv2,
+    /// A client certificate and key, server by certificate.
+    Certificate,
+    /// A pre-shared key on both sides.
+    Psk,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ikev2Document {
+    pub auth: Ikev2Auth,
+    #[serde(default)]
+    pub remote_id: Option<String>,
+    #[serde(default)]
+    pub local_id: Option<String>,
+    #[serde(default)]
+    pub ca_certificates: Vec<String>,
+    #[serde(default)]
+    pub client_certificate: Option<String>,
+    #[serde(default)]
+    pub client_key: Option<Zeroizing<String>>,
+    #[serde(default)]
+    pub psk: Option<Zeroizing<String>>,
+    #[serde(default)]
+    pub ike_proposals: Vec<String>,
+    #[serde(default)]
+    pub esp_proposals: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct L2tpDocument {
+    pub psk: Zeroizing<String>,
+}
+
+/// The stored profile. Holds secrets: never derive Debug or log it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Document {
+    pub format: String,
+    pub version: u32,
+    pub protocol: RemoteProtocol,
+    pub server: String,
+    #[serde(default)]
+    pub dns_servers: Vec<String>,
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    #[serde(default)]
+    pub legacy_crypto: bool,
+    #[serde(default)]
+    pub ikev2: Option<Ikev2Document>,
+    #[serde(default)]
+    pub l2tp: Option<L2tpDocument>,
+}
+
+/// The server as written: a name, or an address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Server {
+    Name(String),
+    Address(IpAddr),
+}
+
+impl Server {
+    pub fn address(&self) -> Option<IpAddr> {
+        match self {
+            Self::Address(address) => Some(*address),
+            Self::Name(_) => None,
+        }
+    }
+    pub fn host(&self) -> String {
+        match self {
+            Self::Name(name) => name.clone(),
+            Self::Address(address) => address.to_string(),
+        }
+    }
+}
+
+/// Where a profile can run. Decided here so the desktop's tags and the
+/// controller's refusals agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+pub struct RemoteAccessProfile {
+    source: Zeroizing<String>,
+    document: Document,
+    server: Server,
+    dns_servers: Vec<IpAddr>,
+    ca_der: Vec<Vec<u8>>,
+    client_der: Option<Vec<u8>>,
+    client_key: Option<pem::PrivateKey>,
+    certificate_dates: Vec<pem::Dates>,
+    legacy: Vec<&'static str>,
+    summary: ProfileSummary,
+}
+
+fn error(message: impl Into<String>) -> ImportError {
+    ImportError {
+        message: message.into(),
+    }
+}
+
+/// Whether a stored source is a remote-access document (or a `.sswan` file).
+pub fn is_json(source: &str) -> bool {
+    source
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with('{')
+}
+
+impl RemoteAccessProfile {
+    pub fn parse(source: Zeroizing<String>) -> Result<Self, ImportError> {
+        Self::parse_with(source, false)
+    }
+
+    /// `allow_legacy` is the user's stored consent for this profile.
+    pub fn parse_with(source: Zeroizing<String>, allow_legacy: bool) -> Result<Self, ImportError> {
+        if source.len() > MAX_PROFILE_BYTES {
+            return Err(error("The profile is too large."));
+        }
+        let text = source.trim_start_matches('\u{feff}');
+        let document: Document = serde_json::from_str(text)
+            .map_err(|_| error("This is not a MasterVPN IKEv2, L2TP or PPTP profile."))?;
+        Self::from_document(document, allow_legacy)
+    }
+
+    /// Check a document and store it in its canonical form.
+    pub fn from_document(document: Document, allow_legacy: bool) -> Result<Self, ImportError> {
+        if document.format != FORMAT {
+            return Err(error(
+                "This is not a MasterVPN IKEv2, L2TP or PPTP profile.",
+            ));
+        }
+        if document.version != VERSION {
+            return Err(error(
+                "This profile was written by a newer MasterVPN. Update MasterVPN to use it.",
+            ));
+        }
+        let protocol = document.protocol;
+        let server = parse_server(&document.server)?;
+        if let Server::Address(IpAddr::V6(_)) = server
+            && !protocol.carries_ipv6()
+        {
+            return Err(error(format!(
+                "{} servers must have an IPv4 address or a name.",
+                protocol.label()
+            )));
+        }
+        if document.dns_servers.len() > MAX_DNS_SERVERS {
+            return Err(error("Use at most 8 DNS servers."));
+        }
+        let mut dns_servers = Vec::new();
+        for value in &document.dns_servers {
+            let address: IpAddr = value
+                .trim()
+                .parse()
+                .map_err(|_| error(format!("DNS server {value:?} is not an IP address.")))?;
+            if !usable_dns(address) || (address.is_ipv6() && !protocol.carries_ipv6()) {
+                return Err(error(format!("DNS server {address} cannot be used.")));
+            }
+            if !dns_servers.contains(&address) {
+                dns_servers.push(address);
+            }
+        }
+        if let Some(mtu) = document.mtu
+            && !(576..=1500).contains(&mtu)
+        {
+            return Err(error("The MTU must be between 576 and 1500."));
+        }
+        let mut legacy = Vec::new();
+        let mut ca_der = Vec::new();
+        let mut client_der = None;
+        let mut client_key = None;
+        let mut certificate_dates = Vec::new();
+        match protocol {
+            RemoteProtocol::Ikev2 => {
+                if document.l2tp.is_some() {
+                    return Err(error("An IKEv2 profile has no L2TP settings."));
+                }
+                let ikev2 = document
+                    .ikev2
+                    .as_ref()
+                    .ok_or_else(|| error("An IKEv2 profile needs its sign-in settings."))?;
+                for id in [&ikev2.remote_id, &ikev2.local_id].into_iter().flatten() {
+                    check_identity(id)?;
+                }
+                if let Some(id) = &ikev2.remote_id {
+                    check_remote_identity(id)?;
+                }
+                for text in &ikev2.ca_certificates {
+                    for (der, dates) in pem::certificates(text)? {
+                        ca_der.push(der);
+                        certificate_dates.push(dates);
+                    }
+                }
+                if ca_der.len() > 16 {
+                    return Err(error("Use at most 16 CA certificates."));
+                }
+                match ikev2.auth {
+                    Ikev2Auth::EapMschapv2 => {
+                        if ikev2.client_certificate.is_some()
+                            || ikev2.client_key.is_some()
+                            || ikev2.psk.is_some()
+                        {
+                            return Err(error(
+                                "EAP sign-in uses a username and password, not a certificate or pre-shared key.",
+                            ));
+                        }
+                    }
+                    Ikev2Auth::Certificate => {
+                        let (Some(certificate), Some(key)) =
+                            (&ikev2.client_certificate, &ikev2.client_key)
+                        else {
+                            return Err(error(
+                                "Certificate sign-in needs a client certificate and its private key.",
+                            ));
+                        };
+                        if ikev2.psk.is_some() {
+                            return Err(error("Certificate sign-in has no pre-shared key."));
+                        }
+                        let mut certificates = pem::certificates(certificate)?;
+                        if certificates.len() != 1 {
+                            return Err(error("Give exactly one client certificate."));
+                        }
+                        let (der, dates) = certificates.remove(0);
+                        let key = pem::private_key(key)?;
+                        if !key.matches(&der) {
+                            return Err(error(
+                                "The private key does not match the client certificate.",
+                            ));
+                        }
+                        client_der = Some(der);
+                        certificate_dates.push(dates);
+                        client_key = Some(key);
+                    }
+                    Ikev2Auth::Psk => {
+                        if ikev2.client_certificate.is_some() || ikev2.client_key.is_some() {
+                            return Err(error("Pre-shared key sign-in has no certificate."));
+                        }
+                        check_psk(ikev2.psk.as_ref().map(|psk| psk.as_str()))?;
+                    }
+                }
+                check_proposals(&ikev2.ike_proposals, true, &mut legacy)?;
+                check_proposals(&ikev2.esp_proposals, false, &mut legacy)?;
+            }
+            RemoteProtocol::L2tp => {
+                if document.ikev2.is_some() {
+                    return Err(error("An L2TP profile has no IKEv2 settings."));
+                }
+                let l2tp = document
+                    .l2tp
+                    .as_ref()
+                    .ok_or_else(|| error("An L2TP/IPsec profile needs its pre-shared key."))?;
+                check_psk(Some(&l2tp.psk))?;
+            }
+            RemoteProtocol::Pptp => {
+                if document.ikev2.is_some() || document.l2tp.is_some() {
+                    return Err(error("A PPTP profile has no IPsec settings."));
+                }
+                if document.legacy_crypto {
+                    return Err(error("PPTP has no algorithm choice."));
+                }
+                // MS-CHAPv2 and MPPE (RC4) only: always legacy.
+                legacy.push("mppe");
+            }
+        }
+        if document.legacy_crypto {
+            for name in ["modp1024", "3des"] {
+                if !legacy.contains(&name) {
+                    legacy.push(name);
+                }
+            }
+        }
+        if !legacy.is_empty() && !allow_legacy {
+            return Err(error(format!(
+                "This profile uses legacy algorithms ({}). Allow legacy algorithms to import it.",
+                legacy.join(", ")
+            )));
+        }
+        let summary = ProfileSummary {
+            protocol: protocol.model(),
+            addresses: vec![],
+            endpoints: vec![server.host()],
+            dns_servers: dns_servers.iter().map(ToString::to_string).collect(),
+            routes: vec![],
+            peer_count: 1,
+            routing: RoutingMode::ServerAssigned,
+            warnings: vec![],
+            legacy_crypto: !legacy.is_empty(),
+        };
+        let source = Zeroizing::new(
+            serde_json::to_string_pretty(&document)
+                .map_err(|_| error("Profile encoding failed."))?,
+        );
+        Ok(Self {
+            source,
+            document,
+            server,
+            dns_servers,
+            ca_der,
+            client_der,
+            client_key,
+            certificate_dates,
+            legacy,
+            summary,
+        })
+    }
+
+    pub fn summary(&self) -> &ProfileSummary {
+        &self.summary
+    }
+    pub fn source(&self) -> &Zeroizing<String> {
+        &self.source
+    }
+    pub fn protocol(&self) -> RemoteProtocol {
+        self.document.protocol
+    }
+    pub fn server(&self) -> &Server {
+        &self.server
+    }
+    pub fn dns_servers(&self) -> &[IpAddr] {
+        &self.dns_servers
+    }
+    pub fn mtu(&self) -> Option<u16> {
+        self.document.mtu
+    }
+    pub fn legacy_algorithms(&self) -> &[&'static str] {
+        &self.legacy
+    }
+    pub fn ikev2(&self) -> Option<&Ikev2Document> {
+        self.document.ikev2.as_ref()
+    }
+    pub fn l2tp_psk(&self) -> Option<&str> {
+        self.document.l2tp.as_ref().map(|l2tp| l2tp.psk.as_str())
+    }
+    /// DER certificates the server's certificate must chain to. Empty means
+    /// the system's trusted roots.
+    pub fn ca_certificates(&self) -> &[Vec<u8>] {
+        &self.ca_der
+    }
+    pub fn client_certificate(&self) -> Option<&[u8]> {
+        self.client_der.as_deref()
+    }
+    pub fn client_key(&self) -> Option<&pem::PrivateKey> {
+        self.client_key.as_ref()
+    }
+    /// The identity the server must prove: the profile's, else the server as written.
+    pub fn remote_identity(&self) -> String {
+        self.ikev2()
+            .and_then(|ikev2| ikev2.remote_id.clone())
+            .unwrap_or_else(|| self.server.host())
+    }
+
+    /// Whether a username and password are entered at connect time.
+    pub fn requires_password(&self) -> bool {
+        match self.document.protocol {
+            RemoteProtocol::Ikev2 => self
+                .ikev2()
+                .is_some_and(|ikev2| ikev2.auth == Ikev2Auth::EapMschapv2),
+            RemoteProtocol::L2tp | RemoteProtocol::Pptp => true,
+        }
+    }
+
+    /// IKE and ESP proposals in strongSwan syntax.
+    pub fn proposals(&self) -> (Vec<String>, Vec<String>) {
+        let owned = |list: &[&str]| list.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        let (mut ike, mut esp) = match self.document.protocol {
+            RemoteProtocol::Ikev2 => {
+                let ikev2 = self.ikev2().expect("checked at parse");
+                (
+                    if ikev2.ike_proposals.is_empty() {
+                        owned(IKEV2_PROPOSALS)
+                    } else {
+                        ikev2.ike_proposals.clone()
+                    },
+                    if ikev2.esp_proposals.is_empty() {
+                        owned(IKEV2_ESP_PROPOSALS)
+                    } else {
+                        ikev2.esp_proposals.clone()
+                    },
+                )
+            }
+            RemoteProtocol::L2tp => (owned(L2TP_PROPOSALS), owned(L2TP_ESP_PROPOSALS)),
+            RemoteProtocol::Pptp => (vec![], vec![]),
+        };
+        if self.document.legacy_crypto {
+            ike.extend(owned(LEGACY_PROPOSALS));
+            esp.extend(owned(LEGACY_ESP_PROPOSALS));
+        }
+        (ike, esp)
+    }
+
+    /// Call at preview, save and connect; parsing alone ignores the clock.
+    pub fn validate_at(&self, now: SystemTime) -> Result<(), ImportError> {
+        self.certificate_dates
+            .iter()
+            .try_for_each(|dates| dates.validate_at(now))
+    }
+
+    /// Why this profile cannot run on `platform`, or `None` when it can.
+    pub fn unsupported_on(&self, platform: Platform) -> Option<&'static str> {
+        match (platform, self.document.protocol) {
+            (Platform::MacOs, RemoteProtocol::Pptp) => Some("macOS has no PPTP."),
+            (Platform::Windows, RemoteProtocol::Ikev2) => {
+                let ikev2 = self.ikev2()?;
+                if ikev2.auth != Ikev2Auth::EapMschapv2 {
+                    Some("Windows signs in to IKEv2 with a username and password only.")
+                } else if !ikev2.ca_certificates.is_empty() {
+                    Some("Windows checks IKEv2 servers against its own trusted roots only.")
+                } else if !ikev2.ike_proposals.is_empty()
+                    || !ikev2.esp_proposals.is_empty()
+                    || self.document.legacy_crypto
+                {
+                    Some("Windows chooses its own IKEv2 algorithms.")
+                } else if ikev2.local_id.is_some() {
+                    Some("Windows sets the IKEv2 identity from the username.")
+                } else if !windows_identity(&self.remote_identity(), &self.server) {
+                    Some("Windows checks an IKEv2 server against its own name or address only.")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn settings(&self) -> RemoteAccessSettings {
+        RemoteAccessSettings {
+            remote_protocol: self.document.protocol.model(),
+            server: self.document.server.clone(),
+            dns_servers: self.document.dns_servers.clone(),
+            mtu: self.document.mtu,
+            remote_id: self.ikev2().and_then(|ikev2| ikev2.remote_id.clone()),
+        }
+    }
+
+    /// The same profile with edited plain settings. Secrets and the sign-in
+    /// method are kept; changing those needs a new profile.
+    pub fn with_settings(&self, settings: &RemoteAccessSettings) -> Result<Self, ImportError> {
+        if settings.remote_protocol != self.document.protocol.model() {
+            return Err(error("Import a new profile to change its VPN protocol."));
+        }
+        let mut document = self.document.clone();
+        document.server = settings.server.trim().to_owned();
+        document.dns_servers = settings
+            .dns_servers
+            .iter()
+            .map(|server| server.trim().to_owned())
+            .filter(|server| !server.is_empty())
+            .collect();
+        document.mtu = settings.mtu;
+        match (&mut document.ikev2, &settings.remote_id) {
+            (Some(ikev2), remote_id) => {
+                ikev2.remote_id = remote_id
+                    .as_ref()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty());
+            }
+            (None, Some(_)) => return Err(error("Only IKEv2 profiles have a server identity.")),
+            (None, None) => {}
+        }
+        Self::from_document(document, !self.legacy.is_empty())
+    }
+}
+
+fn parse_server(value: &str) -> Result<Server, ImportError> {
+    let value = value.trim();
+    let bad = || error("Enter the server as a name such as vpn.example.com, or an IP address.");
+    if let Ok(address) = value.parse::<IpAddr>() {
+        if address.is_unspecified() || address.is_multicast() || address.is_loopback() {
+            return Err(bad());
+        }
+        return Ok(Server::Address(address));
+    }
+    let name = value.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 || !name.contains('.') && name != "localhost" {
+        return Err(bad());
+    }
+    for label in name.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(bad());
+        }
+    }
+    if name.eq_ignore_ascii_case("localhost") {
+        return Err(bad());
+    }
+    Ok(Server::Name(name.to_ascii_lowercase()))
+}
+
+fn usable_dns(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => {
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local())
+        }
+        IpAddr::V6(v6) => {
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some())
+        }
+    }
+}
+
+/// strongSwan identities are free text but go into configuration; keep them
+/// printable and short.
+fn check_identity(id: &str) -> Result<(), ImportError> {
+    if id.is_empty()
+        || id.len() > MAX_IDENTITY_BYTES
+        || id.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+    {
+        return Err(error(
+            "An IKEv2 identity must be printable text without quotes or backslashes.",
+        ));
+    }
+    Ok(())
+}
+
+/// The server must prove one identity: strongSwan's `%any` and wildcards
+/// would accept any certificate the authorities vouch for.
+fn check_remote_identity(id: &str) -> Result<(), ImportError> {
+    if id.starts_with('%') || id.contains('*') {
+        return Err(error(
+            "Set the server ID to the server's name, address or certificate subject.",
+        ));
+    }
+    Ok(())
+}
+
+fn check_psk(psk: Option<&str>) -> Result<(), ImportError> {
+    match psk {
+        Some(psk) if !psk.is_empty() && psk.len() <= MAX_PSK_BYTES => {
+            if psk.chars().any(char::is_control) {
+                Err(error("The pre-shared key has control characters."))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(error("Enter a pre-shared key of 1 to 255 characters.")),
+    }
+}
+
+fn check_proposals(
+    proposals: &[String],
+    ike: bool,
+    legacy: &mut Vec<&'static str>,
+) -> Result<(), ImportError> {
+    if proposals.len() > MAX_PROPOSALS {
+        return Err(error("Use at most 16 proposals."));
+    }
+    for proposal in proposals {
+        let tokens: Vec<_> = proposal.split('-').collect();
+        if proposal.len() > 128
+            || tokens.len() < if ike { 2 } else { 1 }
+            || tokens.iter().any(|token| {
+                token.is_empty()
+                    || !token
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+        {
+            return Err(error(format!(
+                "Proposal {proposal:?} is not in strongSwan's form, such as aes256gcm16-prfsha256-ecp256."
+            )));
+        }
+        for token in tokens {
+            if REFUSED_ALGORITHMS.contains(&token) {
+                return Err(error(format!("Algorithm {token} is not accepted.")));
+            }
+            if let Some(&name) = LEGACY_ALGORITHMS.iter().find(|&&name| name == token)
+                && !legacy.contains(&name)
+            {
+                legacy.push(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Windows dials an IKEv2 server by the identity its certificate must carry
+/// and pins a name to the server's address in the hosts file, so the
+/// identity is the server's own: its address, or its DNS name of at most 128
+/// characters.
+fn windows_identity(identity: &str, server: &Server) -> bool {
+    if let Ok(address) = identity.parse::<IpAddr>() {
+        return server.address().is_none_or(|server| server == address);
+    }
+    let name = identity.trim_end_matches('.');
+    matches!(server, Server::Name(server) if server.eq_ignore_ascii_case(name))
+        && name.len() <= 128
+        && name.contains('.')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Whether a PPP or EAP username or password can be passed on safely: pppd
+/// reads options as quoted words, so quotes, backslashes and control
+/// characters are refused rather than escaped.
+pub fn credential_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CREDENTIAL_BYTES
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\')
+}
+
+/// The IPv4 server address for L2TP and PPTP after any lookup.
+pub fn ipv4_server(address: IpAddr) -> Option<Ipv4Addr> {
+    match address {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => None,
+    }
+}

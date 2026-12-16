@@ -1,13 +1,19 @@
 //! The LaunchDaemon: serves the controller on a Unix socket and drives the
 //! shared executor with the [`MacTunnel`] adapter. UNVERIFIED on a real Mac.
-use super::{authorization, guard, net, store, tunnel::MacTunnel};
+use super::{
+    authorization, guard, net,
+    remote::{self, MacRemote},
+    store,
+    tunnel::MacTunnel,
+};
 use crate::{
     Controller, SHARED_OWNER,
     executor::Executor,
     session_journal::{Journal, Record, Startup},
-    unix_socket::{Slots, bind, require_root, validate_directory},
+    slots::Slots,
+    unix_socket::{bind, require_root, validate_directory},
 };
-use mastervpn_core::connection::ConnectionManager;
+use mastervpn_core::{connection::ConnectionManager, model::Protocol};
 use mastervpn_ipc::frame;
 use std::{
     error::Error,
@@ -29,6 +35,9 @@ use tokio::{
 const RUN_DIRECTORY: &str = "/var/run/mastervpn";
 /// One request per connection, answered within this or dropped.
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
+/// The request itself must arrive within this, so a silent client does not
+/// hold a slot for the whole request deadline.
+const READ_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The parent of the runtime directory. macOS's `/var/run` is owned by root
 /// and group-writable by the `daemon` group, whose members are system accounts
@@ -99,7 +108,15 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
             _ = interrupt.recv() => { crate::log_info!("controller", "Stopping: interrupt signal."); break }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
+                let (mut stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Such as EMFILE: wait for descriptors to free up rather than stop.
+                        crate::log_warn!("request", "A connection could not be accepted: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let Ok(credentials) = stream.peer_cred() else { continue };
                 // The audit token names the process that connected; a caller
                 // without one is dropped, like one without credentials.
@@ -109,7 +126,7 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid) else { continue };
+                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
@@ -119,7 +136,11 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
                         let allowed = tokio::task::spawn_blocking(move || authorization::may_control(uid, &token))
                             .await
                             .unwrap_or(false);
-                        let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;
+                        // A caller that may only read Status sends nothing larger.
+                        let limit = if allowed { controller.request_limit() } else { frame::MAX_STATUS_BYTES };
+                        let request = tokio::time::timeout(READ_DEADLINE, frame::read_bounded(&mut stream, limit))
+                            .await
+                            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
                         let response = authorization::scoped(allowed, controller.handle_peer(peer, request)).await;
                         frame::write(&mut stream, &response).await
                     }).await;
@@ -139,7 +160,11 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
     Ok(())
 }
 
-async fn recover(journal: &Journal, directory: &Path) -> Result<ConnectionManager, Box<dyn Error>> {
+/// The recovered session's manager and the protocol whose engine owned it.
+async fn recover(
+    journal: &Journal,
+    directory: &Path,
+) -> Result<(Protocol, ConnectionManager), Box<dyn Error>> {
     let retained = guard::retained().await?;
     match Startup::decide(retained, journal.read()) {
         Startup::Idle => {
@@ -147,8 +172,14 @@ async fn recover(journal: &Journal, directory: &Path) -> Result<ConnectionManage
             // traffic, only clutter. Remove it before forgetting the session.
             net::delete_recorded_endpoint_routes(directory).await?;
             net::remove_dns()?;
+            if let Err(error) = remote::remove_leftovers(directory).await {
+                crate::log_warn!(
+                    "service",
+                    "An earlier IKEv2 or L2TP session's helpers could not be removed: {error}"
+                );
+            }
             journal.clear()?;
-            Ok(ConnectionManager::default())
+            Ok((Protocol::WireGuard, ConnectionManager::default()))
         }
         startup => {
             let record = match startup {
@@ -164,7 +195,7 @@ async fn recover(journal: &Journal, directory: &Path) -> Result<ConnectionManage
                 "MasterVPN traffic protection from an earlier run is still active (session {}). Disconnect to release it.",
                 record.session_id()
             );
-            Ok(record.manager(SHARED_OWNER)?)
+            Ok((record.protocol(), record.manager(SHARED_OWNER)?))
         }
     }
 }
@@ -201,20 +232,39 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .build()?;
     runtime.block_on(async {
         let journal = Journal::in_directory(&directory);
-        let manager = recover(&journal, &directory).await?;
+        let (protocol, manager) = recover(&journal, &directory).await?;
+        // A retained session goes back to the engine that owned it.
+        let (wireguard_manager, remote_manager) = match protocol {
+            Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => {
+                (ConnectionManager::default(), manager)
+            }
+            Protocol::WireGuard | Protocol::OpenVPN => (manager, ConnectionManager::default()),
+        };
         let (handle, executor) = Executor::with_manager(
             SHARED_OWNER,
             MacTunnel::new(directory.clone(), Some(journal)),
-            manager,
+            wireguard_manager,
         )
         .map_err(|_| "The connection executor could not start.")?;
+        let (remote_handle, remote_executor) = Executor::with_manager(
+            SHARED_OWNER,
+            MacRemote::new(directory.clone(), Some(Journal::in_directory(&directory))),
+            remote_manager,
+        )
+        .map_err(|_| "The remote-access executor could not start.")?;
         let mut controller = Controller::shared(authorization::authorize);
         controller.networks.wireguard = Some(handle);
+        controller.networks.remote = Some(remote_handle);
+        controller.networks.remote_protocols = remote::available_protocols();
         let (listener, _socket) = bind()?;
-        // Serving ends the controller (its last handle to the executor), which
-        // then cancels and reconciles before returning.
-        let (served, stopped) = tokio::join!(serve(controller, listener), executor.run_with_network_changes());
-        if stopped.cleanup_required {
+        // Serving ends the controller (its last handle to each executor),
+        // which then cancel and reconcile before returning.
+        let (served, stopped, remote_stopped) = tokio::join!(
+            serve(controller, listener),
+            executor.run_with_network_changes(),
+            remote_executor.run_with_network_changes()
+        );
+        if stopped.cleanup_required || remote_stopped.cleanup_required {
             crate::log_warn!(
                 "service",
                 "Stopping with traffic protection retained; Disconnect after the service starts again."
@@ -225,9 +275,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     })
 }
 
-/// "Restore networking": removes the MasterVPN pf anchor, the endpoint
-/// routes and DNS entry a session left, and the journal. For administrators and
-/// the uninstaller; touches nothing else.
+/// "Restore networking": stops a charon and removes the L2TP service a
+/// session left, then removes the MasterVPN pf anchor, the endpoint routes and
+/// DNS entry, and the journal. For administrators and the uninstaller;
+/// touches nothing else.
 pub fn restore_networking() -> io::Result<()> {
     require_root()?;
     let directory = store::ensure_directory()?;
@@ -235,6 +286,7 @@ pub fn restore_networking() -> io::Result<()> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        remote::remove_leftovers(&directory).await?;
         guard::remove_owned(&directory).await?;
         net::delete_recorded_endpoint_routes(&directory).await
     })?;
@@ -243,8 +295,9 @@ pub fn restore_networking() -> io::Result<()> {
 }
 
 /// Whether a session holds, or may still hold, this Mac's networking: the pf
-/// guard has rules or the journal names a session. Read directly, without the
-/// daemon, so an installer can ask even when the daemon is stuck.
+/// guard has rules, the journal names a session, or an IKEv2 or L2TP
+/// session's helpers are recorded. Read directly, without the daemon, so an
+/// installer can ask even when the daemon is stuck.
 pub fn session_active() -> io::Result<bool> {
     require_root()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -254,5 +307,7 @@ pub fn session_active() -> io::Result<bool> {
     let journaled = Journal::in_directory(&store::directory_path())
         .read()?
         .is_some();
-    Ok(retained || journaled)
+    let helpers =
+        !crate::remote_access_macos::Leftovers::read(&store::directory_path())?.is_empty();
+    Ok(retained || journaled || helpers)
 }

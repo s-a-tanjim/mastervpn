@@ -8,7 +8,12 @@ import {
   Settings2,
   Trash2,
 } from "lucide-react";
-import type { ConnectionPhase, ProfileRecord } from "../bindings/models";
+import type {
+  ConnectionPhase,
+  ProfileRecord,
+  Protocol,
+} from "../bindings/models";
+import { protocolTags } from "../profile";
 import { ProfileDetails } from "./ProfileDetails";
 import { StatusDot } from "@/components/app/status-dot";
 import { Badge } from "@/components/ui/badge";
@@ -39,6 +44,7 @@ export function Connections({
   onRename,
   onDelete,
   onEdit,
+  supported,
   busy = false,
 }: {
   profiles: ProfileRecord[];
@@ -52,6 +58,8 @@ export function Connections({
   onRename: () => void;
   onDelete: () => void;
   onEdit: () => void;
+  /** Protocols the controller runs; absent while unknown. */
+  supported?: Protocol[];
   busy?: boolean;
 }) {
   const [query, setQuery] = useState("");
@@ -109,6 +117,15 @@ export function Connections({
                   {profile.storage === "session" && (
                     <Badge variant="secondary">Session only</Badge>
                   )}
+                  {protocolTags(profile.summary).map((tag) => (
+                    <Badge key={tag} variant="secondary">
+                      {tag}
+                    </Badge>
+                  ))}
+                  {supported &&
+                    !supported.includes(profile.summary.protocol) && (
+                      <Badge variant="secondary">Unavailable</Badge>
+                    )}
                   <Badge variant="outline">{profile.summary.protocol}</Badge>
                   <ChevronRight
                     aria-hidden="true"
@@ -172,8 +189,8 @@ function EmptyState({ onImport }: { onImport: () => void }) {
           <h2>No connections yet</h2>
         </EmptyTitle>
         <EmptyDescription>
-          Import a WireGuard .conf or OpenVPN .ovpn file from your VPN provider
-          or workplace.
+          Import a WireGuard, OpenVPN or strongSwan profile, or add an IKEv2,
+          L2TP or PPTP server.
         </EmptyDescription>
       </EmptyHeader>
       <EmptyContent>

@@ -14,12 +14,17 @@ use tokio::{
 };
 
 const RUN_DIRECTORY: &str = "/run/mastervpn";
+/// A connection's request must arrive within this, so a silent client does
+/// not hold a slot for the whole request deadline.
+const READ_DEADLINE: Duration = Duration::from_secs(1);
+/// Handling one request and writing its reply.
+const REQUEST_LIMIT: Duration = Duration::from_secs(5);
 pub mod polkit;
 mod startup;
 pub const MAINTENANCE_PROTOCOL: u32 = startup::MAINTENANCE_PROTOCOL;
 
 pub use crate::unix_socket::require_root;
-use crate::unix_socket::{Slots, validate_directory};
+use crate::{slots::Slots, unix_socket::validate_directory};
 
 pub async fn serve(controller: Controller) -> io::Result<()> {
     Runtime::new()?.serve(controller).await
@@ -69,22 +74,45 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
             _ = interrupt.recv() => { crate::log_info!("controller", "Stopping: interrupt signal."); break }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
+                let (mut stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Such as EMFILE: wait for descriptors to free up rather than stop.
+                        crate::log_warn!("request", "A connection could not be accepted: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let Ok(credentials) = stream.peer_cred() else { continue };
                 let peer = crate::Peer {
                     uid: credentials.uid(),
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid) else { continue };
+                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
+                    // Before reading anything: bind polkit's answer to the process that connected.
+                    let started = peer.pid.and_then(|pid| polkit::stamp(pid, peer.uid));
                     // One bounded request per connection. No request bodies enter logs.
-                    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-                        let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;
+                    let request = match tokio::time::timeout(
+                        READ_DEADLINE,
+                        frame::read_bounded(&mut stream, controller.request_limit()),
+                    ).await {
+                        Ok(Ok(request)) => request,
+                        Ok(Err(error)) => {
+                            crate::log_warn!("request", "A request from UID {} was not answered: {error}", peer.uid);
+                            return;
+                        }
+                        Err(_) => {
+                            crate::log_warn!("request", "A request from UID {} did not arrive within 1 s.", peer.uid);
+                            return;
+                        }
+                    };
+                    let outcome = tokio::time::timeout(REQUEST_LIMIT, polkit::CALLER_START.scope(started, async {
                         frame::write(&mut stream, &controller.handle_peer(peer, request).await).await
-                    }).await;
+                    })).await;
                     match outcome {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => crate::log_warn!(
@@ -140,9 +168,14 @@ pub async fn serve_network(
     let runtime = Runtime::new()?;
     let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);
+    // Always attached, so a saved session is recovered even when its
+    // helpers have been uninstalled since.
+    let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment)?;
+    controller.networks.remote = Some(handle);
+    controller.networks.remote_protocols = crate::wireguard::remote::available_protocols();
     crate::log_info!(
         "controller",
-        "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}; {}.",
+        "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}, remote access {:?}; {}.",
         env!("CARGO_PKG_VERSION"),
         mastervpn_ipc::PROTOCOL_VERSION,
         deployment,
@@ -151,6 +184,7 @@ pub async fn serve_network(
         } else {
             "not linked"
         },
+        controller.networks.remote_protocols,
         match allowed_uid {
             Some(uid) => format!("only UID {uid} may connect"),
             None => "polkit authorizes each change".into(),
@@ -171,8 +205,11 @@ pub async fn serve_network(
     let stopped = worker
         .await
         .map_err(|_| "The executor stopped unexpectedly; journaled recovery is required.")?;
+    let remote_stopped = remote_worker
+        .await
+        .map_err(|_| "The executor stopped unexpectedly; journaled recovery is required.")?;
     result?;
-    if stopped.cleanup_required || openvpn_retained {
+    if stopped.cleanup_required || remote_stopped.cleanup_required || openvpn_retained {
         return Err(
             "A saved session still requires explicit recovery; its journal was preserved.".into(),
         );
@@ -212,8 +249,12 @@ pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
         }
         // SAFETY: ifa_name is a NUL-terminated interface name.
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
-        // WireGuard devices are mvpn*, OpenVPN TUN devices mvpt*.
-        if name.starts_with("mvpn") || name.starts_with("mvpt") {
+        // WireGuard devices are mvpn*, OpenVPN TUN devices mvpt*, IKEv2
+        // links mvpi* and PPP links mvpp*.
+        if ["mvpn", "mvpt", "mvpi", "mvpp"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
             continue;
         }
         // SAFETY: the address and netmask share the family in sa_family.

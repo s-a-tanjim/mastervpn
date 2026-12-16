@@ -18,6 +18,7 @@
 //! | polkit `allow_active` | [`authorization::decide`]: the console session's user, or LocalSystem |
 //! | kernel WireGuard + `wg` | `wireguard.dll` (WireGuardNT) through [`wireguard_nt`] |
 //! | OpenVPN 3 Core + TUN fd | `mastervpn_openvpn.dll` over `wintun.dll` ([`openvpn`]) |
+//! | strongSwan, xl2tpd, pppd | the built-in client, RAS ([`remote`]) |
 //! | netlink routes / addresses | IP Helper ([`net`]) |
 //! | systemd-resolved per-link DNS | `SetInterfaceDnsSettings` ([`net::set_dns`]) |
 //! | owned nftables guard | WFP provider + sublayer ([`wfp`]) |
@@ -31,6 +32,8 @@
 //!
 //! OpenVPN runs the OpenVPN 3 Core adapter (`mastervpn_openvpn.dll`) over a
 //! Wintun adapter with the same guard, routes and DNS modules ([`openvpn`]).
+//! IKEv2, L2TP and PPTP dial through Windows' own Remote Access Service with
+//! a private phonebook, and the same guard, routes and DNS ([`remote`]).
 //!
 //! Not built: name rules and split DNS (requests that need them are refused),
 //! OpenVPN dynamic challenges, and Event Log reporting (the service writes
@@ -44,6 +47,8 @@ mod net;
 mod openvpn;
 mod openvpn_engine;
 mod pipe;
+mod ras;
+mod remote;
 pub mod service;
 pub mod store;
 mod tunnel;
@@ -59,9 +64,19 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
     net::interface_addresses(&[tunnel::ADAPTER_GUID, openvpn::ADAPTER_GUID])
 }
 
-/// "Restore networking": removes every MasterVPN filter and the journal. For
-/// administrators and the uninstaller; touches nothing else.
+/// "Restore networking": hangs up MasterVPN's IKEv2, L2TP or PPTP
+/// connection, removes its phonebook and hosts pin, every MasterVPN filter
+/// and the journal. For administrators and the uninstaller; touches nothing
+/// else.
 pub fn restore_networking() -> std::io::Result<()> {
+    // A missing or untrusted data directory holds nothing of ours: only the
+    // hosts pin, filters and flag are cleared then.
+    let trusted = store::directory_trusted()?;
+    if trusted {
+        remote::remove_leftovers()?;
+    } else {
+        ras::unpin_hosts()?;
+    }
     match wfp::remove_owned() {
         Ok(()) => {}
         // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the
@@ -69,14 +84,18 @@ pub fn restore_networking() -> std::io::Result<()> {
         Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => {}
         Err(error) => return Err(error),
     }
-    store::Journal::in_directory(&store::directory_path()).clear()?;
+    if trusted {
+        store::Journal::in_directory(&store::directory_path()).clear()?;
+    }
     store::set_session_flag(false)
 }
 
-/// The control pipe. The desktop must verify that the server end belongs to
-/// the MasterVPN service (`GetNamedPipeServerProcessId` + the service SID)
-/// before sending anything, as the Linux client checks for a root peer.
-pub const PIPE_NAME: &str = r"\\.\pipe\mastervpn-control";
+/// The control pipe. Only Administrators and LocalSystem can create a pipe
+/// under `ProtectedPrefix\Administrators`. The desktop still verifies that
+/// the server end belongs to the MasterVPN service
+/// (`GetNamedPipeServerProcessId` + the service SID) before sending anything,
+/// as the Linux client checks for a root peer.
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control";
 
 /// Service name registered by the installer (`packaging/windows`).
 pub const SERVICE_NAME: &str = "MasterVPN";

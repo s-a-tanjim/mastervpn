@@ -1,54 +1,68 @@
 # MasterVPN
 
-A desktop VPN client for WireGuard and OpenVPN, with a routing map that decides which networks and sites use the tunnel.
+A rich desktop VPN client with custom routing support.
 
-**Early development.** Linux works today. The Windows service can connect WireGuard in code, and CI builds its installer, but it has never been installed or run on Windows ([Windows](docs/windows.md)). The macOS controller is a LaunchDaemon that CI builds and smoke-tests on a hosted Mac; it has never run on a real Mac ([macOS](docs/macos.md)). Live OpenVPN servers, MFA prompts and sleep/wake are not yet qualified.
+**Early development.** Testing is ongoing.
+
+![MasterVPN: route a network through the tunnel, send everything else direct, connect and watch live traffic](docs/images/demo.gif)
+
+## Protocols
+
+|             | Linux          | Windows        | macOS          |
+| ----------- | -------------- | -------------- | -------------- |
+| WireGuard   | Works          | In development | CI only        |
+| OpenVPN     | Works          | In development | No             |
+| IKEv2/IPsec | In development | In development | In development |
+| L2TP/IPsec  | In development | In development | In development |
+| PPTP        | In development | In development | No             |
+
+- **Works:** connects and passes leak tests in Linux VMs. MFA prompts, sleep/wake and OpenVPN servers beyond the test servers are not yet qualified.
+- **CI only:** passes a smoke test against a local peer on a hosted Mac.
+- **In development:** written and unit-tested, never connected to a server. See [IKEv2, L2TP and PPTP](docs/remote-access.md).
+- PPTP is insecure; use it only when nothing else is offered.
+- Routing by hostname and split DNS are Linux only.
 
 ## Install or update
 
-**Linux (apt-based) and macOS**
+Linux (apt) and macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.sh | sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/s-a-tanjim/mastervpn/releases/latest/download/install.sh | sh
 ```
 
-**Windows x64 (PowerShell)**
+Windows x64 (PowerShell):
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://github.com/s-a-tanjim/mastervpn/releases/latest/download/install.ps1')))
 ```
 
-Rerun the same command to update. It installs the latest GitHub release after checking it against `SHA256SUMS`, and says so if that release has no installer for your system.
+Rerun to update. The script checks the latest release against `SHA256SUMS`.
 
-- **Linux:** Ubuntu 24.04, Ubuntu 26.04 and Debian 13 on amd64. Users at the local desktop session can connect without a password prompt (polkit).
-- **macOS:** Apple silicon only. The package is unsigned, so macOS blocks it when opened from the Finder; install it with the command above. Only the user logged in at the screen can connect. Remove it with `sudo /Library/PrivilegedHelperTools/mastervpn-uninstall.sh`.
-- **Windows:** x64 only. The MSI is unsigned, so SmartScreen may warn; install it with the command above. It has not been run on a real Windows machine yet.
+| System  | Supported                              | Notes                                                                                                                                                                  |
+| ------- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux   | Ubuntu 24.04, 26.04, Debian 13 (amd64) | Local desktop users connect without a password prompt.                                                                                                                 |
+| macOS   | Apple silicon                          | Unsigned: install with the command, not the Finder. Only the user at the screen can connect. Remove with `sudo /Library/PrivilegedHelperTools/mastervpn-uninstall.sh`. |
+| Windows | x64                                    | Unsigned MSI: SmartScreen may warn.                                                                                                                                    |
 
-The package contains the desktop app and the MasterVPN system service, which owns routes, DNS and the firewall while you are connected.
+The package installs the desktop app and the MasterVPN service, which owns routes, DNS and the firewall while connected.
 
 ## Use it
 
-1. **Add a connection.** Import a WireGuard `.conf` or OpenVPN `.ovpn` file from your VPN provider or IT team. Keys and passwords go to the system keychain. See what [OpenVPN files are supported](docs/openvpn-import.md).
-2. **Connect.** Choose what the tunnel carries:
-   - **Saved routing map**: your rules from the Routing page
-   - **All IPv4 and IPv6 traffic** or **All IPv4 traffic**
-   - **Selected destinations**: only the networks you list
+1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add IKEv2, L2TP or PPTP**. Keys and passwords go to the system keychain.
+2. **Connect** with your saved routing map, all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations.
+3. **Route** (optional). On **Routing**, send hostnames, networks or [service groups](docs/routing-groups.md) through the tunnel, a specific profile or direct ([routing map](docs/routing-map.md)).
 
-   For profiles that need a username and password, tick **Remember username and password** to keep them in the keychain.
+While connected, a firewall guard keeps protected traffic inside the tunnel. If the connection drops, that traffic stays blocked while MasterVPN retries, up to five times.
 
-3. **Route by name or network** (optional). On **Routing**, send hostnames, networks or ready-made service groups through the tunnel, through a specific profile or direct, and choose where everything else goes. Each name is looked up on the path its traffic takes. See [routing map](docs/routing-map.md) and [routing groups](docs/routing-groups.md).
+## Troubleshooting
 
-While you are connected, a firewall guard keeps protected traffic from leaving outside the tunnel. If the connection drops, that traffic stays blocked while MasterVPN retries, up to five times.
-
-## When a connection fails
-
-- **Diagnostics → Controller log** shows each step and the reason a connection stopped. From a terminal: `journalctl -u mastervpn` on Linux, `/Library/Logs/MasterVPN/service.log` on macOS.
+- **Diagnostics → Controller log** shows each step and why a connection stopped. Terminal: `journalctl -u mastervpn` (Linux), `/Library/Logs/MasterVPN/service.log` (macOS).
 - `mastervpn-service doctor` runs read-only system checks.
-- **Diagnostics** can also copy a [support report](docs/diagnostics.md). It contains no keys or passwords.
+- **Diagnostics** copies a [support report](docs/diagnostics.md) without keys or passwords.
 
 ## Build from source
 
-Install Node.js from `.nvmrc`, Rust stable, and the prerequisites in the [development guide](docs/development.md), then:
+Install Node.js from `.nvmrc`, Rust stable and the [development prerequisites](docs/development.md), then:
 
 ```sh
 npm ci
@@ -57,7 +71,7 @@ python3 scripts/linux/build_release.py ~/mastervpn-release --unsigned
 sudo apt install ~/mastervpn-release/$(. /etc/os-release; echo "$VERSION_CODENAME")/mastervpn_*.deb
 ```
 
-Before a change:
+Checks before a change:
 
 ```sh
 npm run build && npm run types:check && npm run groups:check && npm test
@@ -66,6 +80,6 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 npm run format:check && cargo fmt --all -- --check
 ```
 
-Browser tests: `npx playwright install chromium`, then `npm run test:e2e`. Run privileged experiments only in a disposable VM ([Linux controller guide](docs/linux-controller.md)).
+Browser tests: `npx playwright install chromium && npm run test:e2e`. Run privileged experiments only in a disposable VM ([Linux controller](docs/linux-controller.md)).
 
-More: [architecture](docs/ARCHITECTURE.md), [packaging and signed APT repositories](packaging/linux/README.md), [security and credentials](docs/security.md), [compatibility](docs/compatibility.md), [dependency inventories](docs/dependencies.md). The project license is still undecided, and no public release is approved yet.
+More: [architecture](docs/ARCHITECTURE.md), [packaging](packaging/linux/README.md), [security](docs/security.md), [compatibility](docs/compatibility.md), [dependencies](docs/dependencies.md). The license is undecided and no public release is approved yet.

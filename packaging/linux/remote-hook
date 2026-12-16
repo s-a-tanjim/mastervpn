@@ -1,0 +1,75 @@
+#!/bin/sh
+# Reports an IKEv2, L2TP or PPTP link's settings to the MasterVPN controller.
+#
+# charon runs it as a CHILD_SA updown script with the session directory as
+# its argument. pppd runs it as remote-ip-up and remote-ip-down, links to
+# this file, with the session directory as ipparam (the sixth argument).
+# It writes report-up or report-down into that directory and nothing else.
+set -eu
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+case "$(basename -- "$0")" in
+remote-ip-up | remote-ip-down)
+    [ "$#" -ge 6 ] || exit 1
+    verb=${0##*-}
+    dir=$6
+    link=$1
+    address=$4
+    ;;
+*)
+    [ "$#" -ge 1 ] || exit 1
+    dir=$1
+    link=
+    address=
+    case "${PLUTO_VERB:-}" in
+    up-client | up-client-v6) verb=up ;;
+    down-client | down-client-v6) verb=down ;;
+    *) exit 0 ;;
+    esac
+    ;;
+esac
+
+# Only a session directory the controller made, by its plain name.
+case "$dir" in
+/run/mastervpn/remote-access/s* | /run/mastervpn-remote-access-lab/s*) ;;
+*) exit 1 ;;
+esac
+case "$dir" in
+*/../* | */./* | *[!A-Za-z0-9/_-]*) exit 1 ;;
+esac
+[ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+
+valid() {
+    case "$1" in
+    "" | *[!0-9A-Fa-f.:]*) return 1 ;;
+    esac
+    return 0
+}
+
+temporary="$dir/.report-$verb.$$"
+{
+    printf 'verb=%s\n' "$verb"
+    case "$link" in
+    mvpp[0-9a-f]*) printf 'link=%s\n' "$link" ;;
+    esac
+    if valid "$address"; then
+        printf 'address=%s\n' "$address"
+    fi
+    # charon: the virtual addresses and DNS servers the server assigned.
+    for family in 4 6; do
+        index=1
+        while [ "$index" -le 8 ]; do
+            eval "value=\${PLUTO_MY_SOURCEIP${family}_${index}:-}"
+            if valid "$value"; then printf 'address=%s\n' "$value"; fi
+            eval "value=\${PLUTO_DNS${family}_${index}:-}"
+            if valid "$value"; then printf 'dns=%s\n' "$value"; fi
+            index=$((index + 1))
+        done
+    done
+    # pppd's usepeerdns.
+    for value in "${DNS1:-}" "${DNS2:-}"; do
+        if valid "$value"; then printf 'dns=%s\n' "$value"; fi
+    done
+} >"$temporary"
+mv -f -- "$temporary" "$dir/report-$verb"

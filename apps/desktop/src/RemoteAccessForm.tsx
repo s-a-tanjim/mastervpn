@@ -1,0 +1,320 @@
+import { useState } from "react";
+import { ArrowLeft, Eye, EyeOff } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  NativeSelect,
+  NativeSelectOption,
+} from "@/components/ui/native-select";
+import { Badge } from "@/components/ui/badge";
+import { Spinner } from "@/components/ui/spinner";
+import {
+  CheckboxCard,
+  FormError,
+  FormField,
+} from "@/components/app/form-field";
+import { ModalFooter } from "./Modal";
+import { settingsList } from "./ProfileEditor";
+import { MAX_MATERIAL_BYTES, readUtf8 } from "./profile";
+
+export type RemoteProtocol = "IKEv2" | "L2TP" | "PPTP";
+export type Ikev2Auth = "eapMschapv2" | "certificate" | "psk";
+
+export type RemoteAccessDraft = {
+  protocol: RemoteProtocol;
+  server: string;
+  auth: Ikev2Auth;
+  remoteId: string;
+  psk: string;
+  dnsServers: string;
+  legacyCrypto: boolean;
+  caCertificate: string | null;
+  clientCertificate: string | null;
+  clientKey: string | null;
+};
+
+export const emptyDraft = (): RemoteAccessDraft => ({
+  protocol: "IKEv2",
+  server: "",
+  auth: "eapMschapv2",
+  remoteId: "",
+  psk: "",
+  dnsServers: "",
+  legacyCrypto: false,
+  caCertificate: null,
+  clientCertificate: null,
+  clientKey: null,
+});
+
+/**
+ * The profile document the backend checks (`mastervpn-remote-access`). Only
+ * fields the chosen protocol and sign-in use are written.
+ */
+export function remoteAccessDocument(draft: RemoteAccessDraft): string {
+  const document: Record<string, unknown> = {
+    format: "mastervpn-remote-access",
+    version: 1,
+    protocol: draft.protocol,
+    server: draft.server.trim(),
+    dnsServers: settingsList(draft.dnsServers),
+    legacyCrypto: draft.protocol !== "PPTP" && draft.legacyCrypto,
+  };
+  if (draft.protocol === "IKEv2") {
+    const ikev2: Record<string, unknown> = { auth: draft.auth };
+    if (draft.remoteId.trim()) ikev2.remoteId = draft.remoteId.trim();
+    if (draft.caCertificate) ikev2.caCertificates = [draft.caCertificate];
+    if (draft.auth === "certificate") {
+      ikev2.clientCertificate = draft.clientCertificate;
+      ikev2.clientKey = draft.clientKey;
+    }
+    if (draft.auth === "psk") ikev2.psk = draft.psk;
+    document.ikev2 = ikev2;
+  } else if (draft.protocol === "L2TP") {
+    document.l2tp = { psk: draft.psk };
+  }
+  return JSON.stringify(document);
+}
+
+function PemFile({
+  label,
+  value,
+  required,
+  disabled,
+  onChange,
+  onError,
+}: {
+  label: string;
+  value: string | null;
+  required?: boolean;
+  disabled: boolean;
+  onChange: (value: string | null) => void;
+  onError: (message: string) => void;
+}) {
+  return (
+    <FormField label={label}>
+      {(id) => (
+        <div className="flex items-center gap-2">
+          <Input
+            id={id}
+            type="file"
+            accept=".pem,.crt,.cer,.key,.txt"
+            required={required && !value}
+            disabled={disabled}
+            onChange={async (event) => {
+              const file = event.target.files?.[0];
+              if (!file) return onChange(null);
+              if (file.size === 0 || file.size > MAX_MATERIAL_BYTES)
+                return onError(`${file.name} is empty or too large.`);
+              onChange(await readUtf8(file));
+            }}
+          />
+          {value && <Badge variant="secondary">Loaded</Badge>}
+        </div>
+      )}
+    </FormField>
+  );
+}
+
+export function RemoteAccessForm({
+  busy,
+  error,
+  onBack,
+  onContinue,
+}: {
+  busy: boolean;
+  error: string;
+  onBack: () => void;
+  onContinue: (document: string, name: string) => void;
+}) {
+  const [draft, setDraft] = useState(emptyDraft);
+  const [localError, setLocalError] = useState("");
+  const [showSecret, setShowSecret] = useState(false);
+  const set = (next: Partial<RemoteAccessDraft>) =>
+    setDraft((current) => ({ ...current, ...next }));
+  const usesPsk =
+    draft.protocol === "L2TP" ||
+    (draft.protocol === "IKEv2" && draft.auth === "psk");
+  return (
+    <form
+      className="grid gap-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setLocalError("");
+        onContinue(remoteAccessDocument(draft), draft.server.trim());
+      }}
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        <FormField label="Type">
+          {(id) => (
+            <NativeSelect
+              id={id}
+              className="w-full"
+              value={draft.protocol}
+              disabled={busy}
+              onChange={(event) =>
+                set({ protocol: event.target.value as RemoteProtocol })
+              }
+            >
+              <NativeSelectOption value="IKEv2">IKEv2/IPsec</NativeSelectOption>
+              <NativeSelectOption value="L2TP">L2TP/IPsec</NativeSelectOption>
+              <NativeSelectOption value="PPTP">PPTP</NativeSelectOption>
+            </NativeSelect>
+          )}
+        </FormField>
+        <FormField label="Server">
+          {(id) => (
+            <Input
+              id={id}
+              value={draft.server}
+              onChange={(event) => set({ server: event.target.value })}
+              placeholder="vpn.example.com"
+              autoCapitalize="none"
+              spellCheck={false}
+              maxLength={253}
+              required
+              disabled={busy}
+            />
+          )}
+        </FormField>
+      </div>
+      {draft.protocol === "PPTP" && (
+        <div>
+          <Badge variant="secondary">Insecure</Badge>
+        </div>
+      )}
+      {draft.protocol === "IKEv2" && (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <FormField label="Sign in with">
+              {(id) => (
+                <NativeSelect
+                  id={id}
+                  className="w-full"
+                  value={draft.auth}
+                  disabled={busy}
+                  onChange={(event) =>
+                    set({ auth: event.target.value as Ikev2Auth })
+                  }
+                >
+                  <NativeSelectOption value="eapMschapv2">
+                    Username and password
+                  </NativeSelectOption>
+                  <NativeSelectOption value="certificate">
+                    Certificate
+                  </NativeSelectOption>
+                  <NativeSelectOption value="psk">
+                    Pre-shared key
+                  </NativeSelectOption>
+                </NativeSelect>
+              )}
+            </FormField>
+            <FormField label="Server identity">
+              {(id) => (
+                <Input
+                  id={id}
+                  value={draft.remoteId}
+                  onChange={(event) => set({ remoteId: event.target.value })}
+                  placeholder={draft.server.trim() || "Same as server"}
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  maxLength={255}
+                  disabled={busy}
+                />
+              )}
+            </FormField>
+          </div>
+          <PemFile
+            label="CA certificate"
+            value={draft.caCertificate}
+            disabled={busy}
+            onChange={(caCertificate) => set({ caCertificate })}
+            onError={setLocalError}
+          />
+          {draft.auth === "certificate" && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <PemFile
+                label="Client certificate"
+                value={draft.clientCertificate}
+                required
+                disabled={busy}
+                onChange={(clientCertificate) => set({ clientCertificate })}
+                onError={setLocalError}
+              />
+              <PemFile
+                label="Private key"
+                value={draft.clientKey}
+                required
+                disabled={busy}
+                onChange={(clientKey) => set({ clientKey })}
+                onError={setLocalError}
+              />
+            </div>
+          )}
+        </>
+      )}
+      {usesPsk && (
+        <FormField label="Pre-shared key">
+          {(id) => (
+            <div className="relative">
+              <Input
+                id={id}
+                className="pr-9"
+                type={showSecret ? "text" : "password"}
+                value={draft.psk}
+                onChange={(event) => set({ psk: event.target.value })}
+                autoComplete="off"
+                maxLength={255}
+                required
+                disabled={busy}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="absolute top-1/2 right-0.5 -translate-y-1/2 text-muted-foreground"
+                aria-label={showSecret ? "Hide key" : "Show key"}
+                aria-pressed={showSecret}
+                onClick={() => setShowSecret((shown) => !shown)}
+              >
+                {showSecret ? <EyeOff /> : <Eye />}
+              </Button>
+            </div>
+          )}
+        </FormField>
+      )}
+      <FormField label="DNS servers" description="Optional. Commas or lines.">
+        {(id) => (
+          <Input
+            id={id}
+            className="font-mono text-[13px]"
+            value={draft.dnsServers}
+            onChange={(event) => set({ dnsServers: event.target.value })}
+            placeholder="Assigned by the server"
+            spellCheck={false}
+            maxLength={512}
+            disabled={busy}
+          />
+        )}
+      </FormField>
+      {draft.protocol !== "PPTP" && (
+        <CheckboxCard
+          checked={draft.legacyCrypto}
+          onCheckedChange={(legacyCrypto) => set({ legacyCrypto })}
+          disabled={busy}
+          title="Legacy algorithms"
+          description="3DES and modp1024, for old servers."
+        />
+      )}
+      {(localError || error) && <FormError>{localError || error}</FormError>}
+      <ModalFooter className="sm:justify-between">
+        <Button type="button" variant="ghost" onClick={onBack} disabled={busy}>
+          <ArrowLeft />
+          Back
+        </Button>
+        <Button disabled={busy || !draft.server.trim()}>
+          {busy && <Spinner />}Continue
+        </Button>
+      </ModalFooter>
+    </form>
+  );
+}

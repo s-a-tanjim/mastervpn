@@ -13,10 +13,50 @@ fn requires_complete_unique_standard_rules_during_running_verification() {
             rule
         })
         .collect();
-    assert!(standard_rules(rules.iter()));
-    assert!(!standard_rules(rules[1..].iter()));
-    assert!(!standard_rules(rules[..1].iter()));
-    assert!(!standard_rules(rules.iter().chain(rules[..1].iter())));
+    assert!(standard_rules(rules.iter(), false));
+    assert!(!standard_rules(rules[1..].iter(), false));
+    assert!(!standard_rules(rules[..1].iter(), false));
+    assert!(!standard_rules(
+        rules.iter().chain(rules[..1].iter()),
+        false
+    ));
+}
+
+#[test]
+fn tolerates_strongswans_rule_only_while_its_table_is_empty() {
+    let rule = |priority, table: u32, mark: Option<u32>| {
+        let mut rule = RuleMessage::default();
+        rule.header.family = AddressFamily::Inet;
+        rule.header.action = RuleAction::ToTable;
+        if table < 256 {
+            rule.header.table = table as u8;
+        }
+        rule.attributes.push(RuleAttribute::Table(table));
+        rule.attributes.push(RuleAttribute::Priority(priority));
+        if let Some(mark) = mark {
+            rule.attributes.push(RuleAttribute::FwMark(mark));
+        }
+        rule
+    };
+    let mut rules: Vec<_> = [(0, 255), (32766, 254), (32767, 253)]
+        .into_iter()
+        .map(|(priority, table)| rule(priority, table, None))
+        .collect();
+    rules.push(rule(220, 220, None));
+    assert!(standard_rules(rules.iter(), true));
+    assert!(!standard_rules(rules.iter(), false));
+    // Any other shape of rule 220 is still foreign.
+    rules.pop();
+    rules.push(rule(220, 220, Some(1)));
+    assert!(!standard_rules(rules.iter(), true));
+    rules.pop();
+    rules.push(rule(220, 221, None));
+    assert!(!standard_rules(rules.iter(), true));
+
+    let mut route = RouteMessage::default();
+    route.header.table = 220;
+    assert!(!ipsec_idle(&[route]));
+    assert!(ipsec_idle(&[]));
 }
 
 #[test]

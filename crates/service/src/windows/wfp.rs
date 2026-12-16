@@ -20,7 +20,7 @@
 //! | --- | --- | --- | --- |
 //! | 15 | permit | local interface = tunnel LUID | all four |
 //! | 14 | permit | loopback flag | all four |
-//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound) | connect (+ recv for UDP) of its family |
+//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports and GRE, any program | connect (+ recv for UDP and IP protocols) of its family |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
 //! | 11 | permit | DHCPv4 (UDP 68→67), DHCPv6 (UDP 546→547), NDP (ICMPv6 133–137) | connect + recv |
 //! | 10 | permit | remote address in a local network the user left off the tunnel | connect + recv |
@@ -143,6 +143,9 @@ pub enum Scope {
 pub enum Transport {
     Udp,
     Tcp,
+    /// An IP protocol without ports, such as GRE (47); the endpoint's port
+    /// is ignored.
+    Ip(u8),
 }
 
 /// A VPN server the guard lets through outside the tunnel.
@@ -550,15 +553,14 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
             if endpoint.transport == Transport::Tcp && !layer.connect {
                 continue;
             }
-            let protocol = match endpoint.transport {
-                Transport::Udp => IPPROTO_UDP,
-                Transport::Tcp => IPPROTO_TCP,
+            let (protocol, port) = match endpoint.transport {
+                Transport::Udp => (IPPROTO_UDP as u8, Some(endpoint.address.port())),
+                Transport::Tcp => (IPPROTO_TCP as u8, Some(endpoint.address.port())),
+                Transport::Ip(protocol) => (protocol, None),
             };
-            let mut conditions = vec![
-                Condition::RemoteNetwork(IpNet::from(endpoint.address.ip())),
-                Condition::RemotePort(endpoint.address.port()),
-                Condition::Protocol(protocol as u8),
-            ];
+            let mut conditions = vec![Condition::RemoteNetwork(IpNet::from(endpoint.address.ip()))];
+            conditions.extend(port.map(Condition::RemotePort));
+            conditions.push(Condition::Protocol(protocol));
             if let Some(application) = &endpoint.application {
                 conditions.push(Condition::Application(application.clone()));
             }
@@ -837,6 +839,26 @@ mod tests {
             rule.2
                 .contains(&Condition::Application(application.clone()))
         }));
+    }
+
+    #[test]
+    fn ip_protocol_endpoints_match_no_port_in_both_directions() {
+        let rules = endpoint_rules(&policy(vec![Endpoint {
+            address: "192.0.2.10:0".parse().unwrap(),
+            transport: Transport::Ip(47),
+            application: None,
+        }]));
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().any(|rule| rule.1) && rules.iter().any(|rule| !rule.1));
+        for (_, _, conditions) in rules {
+            assert_eq!(
+                conditions,
+                vec![
+                    Condition::RemoteNetwork("192.0.2.10/32".parse().unwrap()),
+                    Condition::Protocol(47),
+                ]
+            );
+        }
     }
 
     #[test]

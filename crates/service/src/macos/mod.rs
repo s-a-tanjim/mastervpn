@@ -22,9 +22,13 @@
 //! | systemd-resolved per-link DNS | one `State:` DNS entry in the dynamic store under a fixed service ID ([`net::set_dns`]) |
 //! | owned nftables guard | a pf anchor under `com.apple/` ([`guard`]) |
 //! | systemd unit | a launchd daemon (`packaging/macos`) |
+//! | private `charon-systemd` on an xfrm link | the bundled charon with kernel-libipsec on a utun ([`remote`]) |
+//! | charon + `xl2tpd` + `pppd` | a System Configuration L2TP service on a ppp link ([`remote`]) |
 //!
-//! Not built: OpenVPN, name rules and split DNS. Requests that need them are
-//! refused.
+//! IKEv2 and L2TP are UNVERIFIED beyond type checks and the unit tests of
+//! `remote_access_macos`: CI has not built the bundled charon or run either
+//! against a server. Not built: OpenVPN, PPTP, name rules and split DNS.
+//! Requests that need them are refused.
 
 mod authorization;
 pub(crate) mod changes;
@@ -32,6 +36,7 @@ mod commands;
 mod dynamic_store;
 mod guard;
 mod net;
+mod remote;
 pub mod service;
 mod store;
 mod tunnel;

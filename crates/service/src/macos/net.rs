@@ -1,7 +1,7 @@
 //! Addresses and routes through `ifconfig` and `route`, DNS through the
 //! dynamic store. UNVERIFIED on a real Mac: see the module root.
 use super::{
-    commands::{self, IFCONFIG, ROUTE, is_utun, run},
+    commands::{self, IFCONFIG, ROUTE, is_link, run},
     dynamic_store::{self, Value},
     store::write_private,
 };
@@ -12,8 +12,9 @@ use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
 /// or "restore networking" removes exactly our entry and no one else's.
 const DNS_SERVICE: &str = "com.mastervpn.tunnel";
 
-fn require_utun(interface: &str) -> io::Result<()> {
-    if is_utun(interface) {
+/// Only a utun, or an L2TP service's ppp link, is ever configured or routed.
+fn require_link(interface: &str) -> io::Result<()> {
+    if is_link(interface) {
         Ok(())
     } else {
         Err(io::Error::other("not a tunnel interface"))
@@ -45,7 +46,7 @@ pub(super) async fn configure_interface(
     addresses: &[IpNet],
     mtu: u16,
 ) -> io::Result<()> {
-    require_utun(interface)?;
+    require_link(interface)?;
     check(IFCONFIG, &[interface, "mtu", &mtu.to_string()]).await?;
     for address in addresses {
         let text = address.to_string();
@@ -88,7 +89,7 @@ pub(super) fn kernel_routes(destination: IpNet) -> Vec<IpNet> {
 }
 
 pub(super) async fn add_route(interface: &str, destination: IpNet) -> io::Result<()> {
-    require_utun(interface)?;
+    require_link(interface)?;
     for route in kernel_routes(destination) {
         check_route(&[
             "-n",
@@ -270,6 +271,16 @@ pub(super) async fn routes_on(interface: &str, destinations: &[IpNet]) -> io::Re
     Ok(true)
 }
 
+/// `ifconfig -a`, for finding the utun that holds a virtual address.
+pub(super) async fn all_interfaces() -> io::Result<String> {
+    let output = run(IFCONFIG, &["-a"]).await?;
+    if output.success {
+        Ok(output.stdout)
+    } else {
+        Err(commands::failed(IFCONFIG, &output))
+    }
+}
+
 /// Addresses on this computer's own networks (`ifconfig -a`), for "allow local
 /// network access". Loopback and tunnel interfaces carry no local network.
 pub(super) fn local_addresses() -> Vec<(IpAddr, u8)> {
@@ -294,7 +305,7 @@ pub(super) fn parse_addresses(text: &str) -> Vec<(IpAddr, u8)> {
         if !line.starts_with([' ', '\t']) {
             // "en0: flags=8863<UP,...> mtu 1500"
             let name = line.split(':').next().unwrap_or("");
-            skip = name == "lo0" || name.starts_with("utun");
+            skip = name == "lo0" || name.starts_with("utun") || name.starts_with("ppp");
             continue;
         }
         if skip {
@@ -486,7 +497,7 @@ mod tests {
 
     #[test]
     fn ifconfig_addresses_skip_loopback_and_tunnels() {
-        let text = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST> mtu 1500\n\tether 00:00:5e:00:53:01\n\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x4\n\tinet 192.0.2.10 netmask 0xffffff00 broadcast 192.0.2.255\nutun4: flags=8051<UP> mtu 1420\n\tinet 198.51.100.1 --> 198.51.100.1 netmask 0xffffffff\n";
+        let text = "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP,BROADCAST> mtu 1500\n\tether 00:00:5e:00:53:01\n\tinet6 fe80::1%en0 prefixlen 64 scopeid 0x4\n\tinet 192.0.2.10 netmask 0xffffff00 broadcast 192.0.2.255\nutun4: flags=8051<UP> mtu 1420\n\tinet 198.51.100.1 --> 198.51.100.1 netmask 0xffffffff\nppp0: flags=8051<UP> mtu 1280\n\tinet 203.0.113.9 --> 203.0.113.1 netmask 0xffffff00\n";
         assert_eq!(
             parse_addresses(text),
             [

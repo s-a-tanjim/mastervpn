@@ -8,5 +8,6 @@ pub mod model;
 pub mod openvpn;
 pub mod policy;
 pub mod readiness;
+pub mod remote_access;
 mod settings;
 pub mod wireguard;

@@ -7,7 +7,7 @@ use mastervpn_core::policy::{DnsPlan, MAX_DESTINATIONS, MAX_ROUTES, RoutePlan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -16,6 +16,11 @@ use uuid::Uuid;
 const MAX_DOCUMENT: usize = 512 * 1024;
 const MAX_OBJECTS: usize = 4096;
 const CHAIN: &str = "egress";
+/// Marks the packets of IKEv2/L2TP/PPTP helpers that cannot mark their own
+/// sockets (xl2tpd, pptp), so they route off the tunnel (see `GuardRemote`).
+const MARK_CHAIN: &str = "mark_helpers";
+/// The GRE protocol number, which PPTP's data channel uses.
+const GRE: u8 = 47;
 /// Answers this host's own off-tunnel DNS at once (see `reject_local_dns`).
 const LOCAL_CHAIN: &str = "local_dns";
 /// Count this computer's traffic outside the tunnel (see `accounting`).
@@ -66,6 +71,60 @@ pub(super) struct GuardPolicy {
     /// whose guards lack them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     accounting: bool,
+    /// IKEv2, L2TP or PPTP. Absent in WireGuard and OpenVPN journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<GuardRemote>,
+}
+
+/// What an IKEv2, L2TP or PPTP session adds to the guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct GuardRemote {
+    /// The tunnel link's name: `mvpi…` (xfrm) or `mvpp…` (ppp).
+    pub link: String,
+    /// The IPsec SA's request id: plaintext our SA will encrypt may leave
+    /// through the physical interface, and nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reqid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<HelperTransport>,
+}
+
+/// Transports of helper programs that cannot mark their own sockets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "address")]
+pub(super) enum HelperTransport {
+    /// xl2tpd's UDP to the server: marked only, and accepted only once
+    /// encrypted (the `reqid` rule).
+    L2tp(SocketAddrV4),
+    /// pptp's control connection (TCP 1723): marked, and accepted from root.
+    PptpControl(SocketAddrV4),
+    /// pptp's GRE data channel: marked, and accepted from root.
+    Gre(Ipv4Addr),
+}
+
+impl HelperTransport {
+    fn address(&self) -> Ipv4Addr {
+        match self {
+            Self::L2tp(address) | Self::PptpControl(address) => *address.ip(),
+            Self::Gre(address) => *address,
+        }
+    }
+    /// The match after the destination address: a port or GRE.
+    fn protocol(&self) -> Value {
+        match self {
+            Self::L2tp(address) => equal(payload("udp", "dport"), json!(address.port())),
+            Self::PptpControl(address) => equal(payload("tcp", "dport"), json!(address.port())),
+            Self::Gre(_) => equal(meta("l4proto"), json!(GRE)),
+        }
+    }
+    fn reply(&self) -> Value {
+        match self {
+            Self::L2tp(address) => equal(payload("udp", "sport"), json!(address.port())),
+            Self::PptpControl(address) => equal(payload("tcp", "sport"), json!(address.port())),
+            Self::Gre(_) => equal(meta("l4proto"), json!(GRE)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +215,7 @@ impl GuardPolicy {
             reject_local_dns: true,
             prefix_sets: true,
             accounting: true,
+            remote: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -172,6 +232,33 @@ impl GuardPolicy {
             reject_local_dns: true,
             prefix_sets: true,
             accounting: true,
+            remote: None,
+        };
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// IKEv2, L2TP or PPTP. `endpoints` are UDP (IKE on 500 and 4500);
+    /// `remote` names the link and the helper transports.
+    pub fn remote_access(
+        plan: &RoutePlan,
+        endpoints: &[SocketAddr],
+        remote: GuardRemote,
+    ) -> Result<Self, EngineError> {
+        let mut endpoints = endpoints.to_vec();
+        endpoints.sort();
+        endpoints.dedup();
+        let policy = Self {
+            destinations: plan.destinations().to_vec(),
+            blocked: plan.blocked().to_vec(),
+            endpoints,
+            dns: None,
+            transport: None,
+            domains: None,
+            reject_local_dns: true,
+            prefix_sets: true,
+            accounting: true,
+            remote: Some(remote),
         };
         policy.validate()?;
         Ok(policy)
@@ -179,6 +266,27 @@ impl GuardPolicy {
 
     pub fn is_openvpn(&self) -> bool {
         self.transport.is_some()
+    }
+
+    pub fn remote(&self) -> Option<&GuardRemote> {
+        self.remote.as_ref()
+    }
+
+    /// The server assigns DNS after the guard is armed (OpenVPN, IKEv2,
+    /// L2TP, PPTP): off-tunnel DNS is blocked from the start.
+    fn server_assigned(&self) -> bool {
+        self.is_openvpn() || self.remote.is_some()
+    }
+
+    /// The tunnel's expected interface name, when the guard checks it.
+    fn link_name(&self, id: Uuid) -> Option<String> {
+        if let Some(remote) = &self.remote {
+            Some(remote.link.clone())
+        } else if self.is_openvpn() {
+            Some(super::openvpn::tun_name(id))
+        } else {
+            None
+        }
     }
 
     pub fn with_dns(mut self, dns: DnsPlan) -> Result<Self, EngineError> {
@@ -240,7 +348,7 @@ impl GuardPolicy {
     /// OpenVPN blocks off-tunnel DNS even before a negotiated DNS plan exists.
     /// Removing that metadata therefore preserves the blocking firewall objects.
     pub fn transport_only(mut self) -> Result<Self, EngineError> {
-        if !self.is_openvpn() {
+        if !self.server_assigned() {
             return Err(EngineError::JournalInvalid);
         }
         self.dns = None;
@@ -252,13 +360,29 @@ impl GuardPolicy {
         // Only an OpenVPN map that sends names alone selects no networks:
         // its resolvers are routed after negotiation, outside the guard, and
         // WireGuard plans always route the profile's resolvers.
+        let helpers = self
+            .remote
+            .as_ref()
+            .map_or(0, |remote| remote.helpers.len());
         if (self.is_openvpn() && self.endpoints.len() != 1)
-            || (self.destinations.is_empty() && !self.is_openvpn())
+            || (self.is_openvpn() && self.remote.is_some())
+            || (self.destinations.is_empty() && !self.server_assigned())
+            || self.remote.as_ref().is_some_and(|remote| {
+                !valid_link(&remote.link)
+                    || remote.helpers.len() > 4
+                    || remote.helpers.iter().any(|helper| {
+                        let address = helper.address();
+                        address.is_unspecified()
+                            || address.is_multicast()
+                            || address.is_broadcast()
+                            || matches!(helper, HelperTransport::L2tp(a) | HelperTransport::PptpControl(a) if a.port() == 0)
+                    })
+            })
             || self.destinations.len() > MAX_ROUTES
             || self.destinations != IpNet::aggregate(&self.destinations)
             || self.blocked.len() > MAX_DESTINATIONS
             || self.blocked != IpNet::aggregate(&self.blocked)
-            || self.endpoints.is_empty()
+            || (self.endpoints.is_empty() && helpers == 0)
             || self.endpoints.len() > 64
             || self.endpoints.iter().any(|endpoint| {
                 endpoint.port() == 0 || endpoint.ip().is_unspecified()
@@ -272,7 +396,7 @@ impl GuardPolicy {
             // A server assigns OpenVPN resolvers after the guard is armed, so
             // they may lie outside its destinations: the session routes them
             // through the tunnel and the DNS drops keep them off the uplink.
-            if self.is_openvpn() {
+            if self.server_assigned() {
                 dns.usable()
             } else {
                 dns.validate(&self.destinations)
@@ -348,6 +472,49 @@ impl GuardPolicy {
                 ],
             );
         }
+        if let Some(remote) = &self.remote {
+            for helper in &remote.helpers {
+                if matches!(helper, HelperTransport::L2tp(_)) {
+                    continue;
+                }
+                rule(
+                    "transport",
+                    vec![
+                        equal(meta("mark"), json!(routing::table_id(id).get())),
+                        equal(payload("ip", "daddr"), json!(helper.address().to_string())),
+                        helper.protocol(),
+                        equal(meta("skuid"), json!(0)),
+                        json!({"accept": null}),
+                    ],
+                );
+            }
+            if let Some(reqid) = remote.reqid {
+                rule(
+                    "ipsec",
+                    vec![
+                        equal(
+                            json!({"ipsec": {"key": "reqid", "dir": "out"}}),
+                            json!(reqid),
+                        ),
+                        json!({"accept": null}),
+                    ],
+                );
+            }
+            // L2TP to the server that our SA did not take (SA or policy gone)
+            // never leaves in cleartext, whatever accepts the address later.
+            for helper in &remote.helpers {
+                if matches!(helper, HelperTransport::L2tp(_)) {
+                    rule(
+                        "l2tp-clear",
+                        vec![
+                            equal(payload("ip", "daddr"), json!(helper.address().to_string())),
+                            helper.protocol(),
+                            json!({"drop": null}),
+                        ],
+                    );
+                }
+            }
+        }
         // Link maintenance only: no general ICMPv6, LAN, or DNS exception.
         for kind in [133, 135, 136] {
             rule(
@@ -361,13 +528,13 @@ impl GuardPolicy {
         }
         if let Some(index) = index {
             let mut expressions = vec![equal(meta("oif"), json!(index))];
-            if self.is_openvpn() {
-                expressions.push(equal(meta("oifname"), json!(super::openvpn::tun_name(id))));
+            if let Some(link) = self.link_name(id) {
+                expressions.push(equal(meta("oifname"), json!(link)));
             }
             expressions.push(json!({"accept": null}));
             rule("tunnel", expressions);
         }
-        let blocks_dns = self.dns.is_some() || self.is_openvpn();
+        let blocks_dns = self.dns.is_some() || self.server_assigned();
         if blocks_dns {
             for expressions in self.direct_dns_rules(id) {
                 rule("direct-dns", expressions);
@@ -483,7 +650,37 @@ impl GuardPolicy {
         if self.accounting {
             self.accounting(&mut objects, id, index);
         }
+        self.mark_helpers(&mut objects, id);
         objects
+    }
+
+    /// Mark helper transports early in output, so routing sends them off
+    /// the tunnel table to the physical path. Marking alone accepts
+    /// nothing: the egress chain decides.
+    fn mark_helpers(&self, objects: &mut Vec<Value>, id: Uuid) {
+        let Some(remote) = self
+            .remote
+            .as_ref()
+            .filter(|remote| !remote.helpers.is_empty())
+        else {
+            return;
+        };
+        let table = table_name(id);
+        objects.push(
+            json!({"chain": {"family": "inet", "table": table, "name": MARK_CHAIN,
+                "type": "route", "hook": "output", "prio": -150, "policy": "accept"}}),
+        );
+        for helper in &remote.helpers {
+            objects.push(json!({"rule": {
+                "family": "inet", "table": table, "chain": MARK_CHAIN,
+                "comment": format!("mastervpn:{id}:mark"),
+                "expr": [
+                    equal(payload("ip", "daddr"), json!(helper.address().to_string())),
+                    helper.protocol(),
+                    {"mangle": {"key": meta("mark"), "value": routing::table_id(id).get()}},
+                ]
+            }}));
+        }
     }
 
     /// Counters of this computer's own traffic on every interface but the
@@ -549,6 +746,23 @@ impl GuardPolicy {
                 expressions.extend([
                     equal(payload(family, address), json!(endpoint.ip().to_string())),
                     equal(payload(transport, port), json!(endpoint.port())),
+                    json!({"counter": if sent { TRANSPORT_SENT } else { TRANSPORT_RECEIVED }}),
+                    json!({"return": null}),
+                ]);
+                rule("transport", expressions);
+            }
+            for helper in self.remote.iter().flat_map(|remote| &remote.helpers) {
+                let mut expressions = Vec::new();
+                if sent {
+                    expressions.push(equal(meta("mark"), json!(routing::table_id(id).get())));
+                }
+                expressions.extend([
+                    equal(payload("ip", address), json!(helper.address().to_string())),
+                    if sent {
+                        helper.protocol()
+                    } else {
+                        helper.reply()
+                    },
                     json!({"counter": if sent { TRANSPORT_SENT } else { TRANSPORT_RECEIVED }}),
                     json!({"return": null}),
                 ]);
@@ -661,8 +875,8 @@ impl GuardPolicy {
         }
         if let Some(index) = index {
             let mut expressions = vec![equal(meta("oif"), json!(index))];
-            if self.is_openvpn() {
-                expressions.push(equal(meta("oifname"), json!(super::openvpn::tun_name(id))));
+            if let Some(link) = self.link_name(id) {
+                expressions.push(equal(meta("oifname"), json!(link)));
             }
             expressions.push(json!({"accept": null}));
             rule("tunnel", expressions);
@@ -1452,3 +1666,12 @@ fn normalize_interface_index(
 
 #[cfg(test)]
 mod tests;
+
+/// `mvpi`/`mvpp` and 11 lowercase hex digits, as the remote-access engine names links.
+fn valid_link(name: &str) -> bool {
+    name.len() == 15
+        && (name.starts_with("mvpi") || name.starts_with("mvpp"))
+        && name[4..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}

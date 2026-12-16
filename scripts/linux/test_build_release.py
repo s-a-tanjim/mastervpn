@@ -2,6 +2,9 @@
 """Checks the release packaging steps that do not need a full build."""
 import hashlib
 import io
+import json
+import os
+import shutil
 import subprocess
 import tarfile
 import sys
@@ -152,6 +155,67 @@ class PreflightTest(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     build_release.main()
             self.assertEqual(list(out.iterdir()), [])
+
+
+@unittest.skipUnless(shutil.which('gpg') and shutil.which('gpgv'), 'Needs gpg and gpgv.')
+class SignExistingTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='mastervpn-sign-')
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        home = self.directory / 'gnupg'
+        home.mkdir(mode=0o700)
+        self.env = {'GNUPGHOME': str(home)}
+        self.addCleanup(subprocess.run, ['gpgconf', '--kill', 'gpg-agent'], env={**os.environ, **self.env},
+                        capture_output=True)
+        gpg = ['gpg', '--batch', '--pinentry-mode', 'loopback', '--passphrase', '']
+        subprocess.run([*gpg, '--quick-gen-key', 'MasterVPN test <test@example.invalid>', 'ed25519', 'sign', '1d'],
+                       env={**os.environ, **self.env}, check=True, capture_output=True)
+        listing = subprocess.run(['gpg', '--batch', '--with-colons', '--list-secret-keys'], env={**os.environ, **self.env},
+                                 check=True, capture_output=True, text=True).stdout
+        self.key = next(line.split(':')[9] for line in listing.splitlines() if line.startswith('fpr:'))
+        self.release = self.directory / 'artifact' / 'noble'
+        dists = self.release / 'apt/dists/noble'
+        dists.mkdir(parents=True)
+        (dists / 'Release').write_text('Origin: MasterVPN\nCodename: noble\n')
+        (self.release / 'mastervpn_0.1.0~net9_amd64.deb').write_bytes(b'package')
+        (self.release / 'release.json').write_text(json.dumps({'codename': 'noble', 'signed': False}) + '\n')
+        build_release.checksums(self.release)
+
+    def sign(self, *extra, key=None):
+        argv = ['build_release.py', '--sign-existing', str(self.release), *extra]
+        env = {**self.env, 'MASTERVPN_SIGNING_KEY': self.key if key is None else key}
+        with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, env), \
+                mock.patch('sys.stdout', io.StringIO()):
+            build_release.main()
+
+    def test_signs_an_unsigned_release_once_without_building(self):
+        with mock.patch.object(build_release, 'build', side_effect=AssertionError('built')):
+            self.sign()
+        repository = self.release / 'apt'
+        for path in ('dists/noble/InRelease', 'dists/noble/Release.gpg', 'mastervpn-archive-keyring.gpg'):
+            self.assertTrue((repository / path).is_file(), path)
+        with tempfile.TemporaryDirectory() as home:
+            subprocess.run(['gpgv', '--keyring', repository / 'mastervpn-archive-keyring.gpg',
+                            repository / 'dists/noble/InRelease'], env={**os.environ, 'GNUPGHOME': home},
+                           check=True, capture_output=True)
+        self.assertIs(json.loads((self.release / 'release.json').read_text())['signed'], True)
+        sums = (self.release / 'SHA256SUMS').read_text()
+        self.assertIn('  apt/dists/noble/InRelease\n', sums)
+        self.assertIn('  apt/mastervpn-archive-keyring.gpg\n', sums)
+        info = hashlib.sha256((self.release / 'release.json').read_bytes()).hexdigest()
+        self.assertIn(f'{info}  release.json\n', sums)
+        with self.assertRaises(SystemExit) as raised:
+            self.sign()
+        self.assertIn('already signed', str(raised.exception))
+
+    def test_refuses_without_a_key_or_with_build_arguments(self):
+        for extra, key in (((), ''), (('--unsigned',), None), ((str(self.directory / 'out'),), None)):
+            with self.subTest(extra=extra, key=key), mock.patch('sys.stderr', io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    self.sign(*extra, key=key)
+        self.assertFalse((self.release / 'apt/dists/noble/InRelease').exists())
+        self.assertIs(json.loads((self.release / 'release.json').read_text())['signed'], False)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,162 @@
+import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { RemoteAccessConnect, remoteDestinations } from "./RemoteAccessConnect";
+import { emptyDraft, remoteAccessDocument } from "./RemoteAccessForm";
+import { isProfileFile, nameFromFile, protocolTags } from "./profile";
+import type {
+  Protocol,
+  RemoteAccessConnectionOptions,
+} from "./bindings/models";
+
+const options = (
+  protocol: Protocol,
+  extra: Partial<RemoteAccessConnectionOptions> = {},
+): RemoteAccessConnectionOptions => ({
+  profile: {
+    id: "profile",
+    name: "Office",
+    revision: 1,
+    storage: "keychain",
+    summary: {
+      protocol,
+      addresses: [],
+      endpoints: ["vpn.example.com"],
+      dnsServers: [],
+      routes: [],
+      routing: "serverAssigned",
+      peerCount: 1,
+      warnings: [],
+      // PPTP always imports with legacy consent.
+      legacyCrypto: protocol === "PPTP",
+    },
+  },
+  requiresBootstrapDns: true,
+  requiresPassword: true,
+  savedUsername: null,
+  unavailable: null,
+  ...extra,
+});
+
+const render = (value: RemoteAccessConnectionOptions, unavailable = "") =>
+  renderToStaticMarkup(
+    <RemoteAccessConnect
+      options={value}
+      dns={{ split: false, blockAppDns: false, servers: [] }}
+      unavailable={unavailable}
+      onClose={() => {}}
+      onConnect={async () => null}
+    />,
+  );
+
+describe("remote-access documents", () => {
+  it("writes only the fields a protocol and sign-in use", () => {
+    const pptp = JSON.parse(
+      remoteAccessDocument({
+        ...emptyDraft(),
+        protocol: "PPTP",
+        server: " 192.0.2.1 ",
+        psk: "ignored",
+        legacyCrypto: true,
+      }),
+    );
+    expect(pptp).toEqual({
+      format: "mastervpn-remote-access",
+      version: 1,
+      protocol: "PPTP",
+      server: "192.0.2.1",
+      dnsServers: [],
+      legacyCrypto: false,
+    });
+    const l2tp = JSON.parse(
+      remoteAccessDocument({
+        ...emptyDraft(),
+        protocol: "L2TP",
+        server: "vpn.example.com",
+        psk: "secret",
+        dnsServers: "192.0.2.53, 192.0.2.54",
+      }),
+    );
+    expect(l2tp.l2tp).toEqual({ psk: "secret" });
+    expect(l2tp.dnsServers).toEqual(["192.0.2.53", "192.0.2.54"]);
+    expect(l2tp.ikev2).toBeUndefined();
+    const ikev2 = JSON.parse(
+      remoteAccessDocument({
+        ...emptyDraft(),
+        server: "vpn.example.com",
+        auth: "certificate",
+        remoteId: " CN=gateway ",
+        psk: "not sent",
+        caCertificate: "CA",
+        clientCertificate: "CERT",
+        clientKey: "KEY",
+      }),
+    );
+    expect(ikev2.ikev2).toEqual({
+      auth: "certificate",
+      remoteId: "CN=gateway",
+      caCertificates: ["CA"],
+      clientCertificate: "CERT",
+      clientKey: "KEY",
+    });
+  });
+});
+
+describe("remote-access connect", () => {
+  it("routes IPv4 only for L2TP and PPTP", () => {
+    expect(remoteDestinations("full", false, null, "")).toEqual(["0.0.0.0/0"]);
+    expect(remoteDestinations("full", true, null, "")).toEqual([
+      "0.0.0.0/0",
+      "::/0",
+    ]);
+    expect(
+      remoteDestinations("split", false, null, "10.0.0.0/8, 192.0.2.0/24"),
+    ).toEqual(["10.0.0.0/8", "192.0.2.0/24"]);
+    expect(remoteDestinations("map", false, ["198.51.100.0/24"], "")).toEqual([
+      "198.51.100.0/24",
+    ]);
+  });
+
+  it("offers IPv6 only for IKEv2 and asks for credentials and lookup consent", () => {
+    const ikev2 = render(options("IKEv2"));
+    expect(ikev2).toContain("All IPv4 and IPv6 traffic");
+    expect(ikev2).toContain("Allow system DNS lookup");
+    expect(ikev2).toContain("Username");
+    const pptp = render(options("PPTP", { requiresBootstrapDns: false }));
+    expect(pptp).not.toContain("All IPv4 and IPv6 traffic");
+    expect(pptp).toContain("All traffic (IPv6 blocked)");
+    expect(pptp).toContain("Insecure");
+    expect(pptp).not.toContain("Legacy crypto");
+    expect(pptp).not.toContain("Allow system DNS lookup");
+  });
+
+  it("shows why a profile cannot run here and disables Connect", () => {
+    const html = render(options("PPTP", { unavailable: "macOS has no PPTP." }));
+    expect(html).toContain("macOS has no PPTP.");
+    expect(html).toMatch(/<button[^>]*disabled[^>]*>.*Connect<\/button>/s);
+  });
+
+  it("omits credentials for certificate sign-in", () => {
+    expect(render(options("IKEv2", { requiresPassword: false }))).not.toContain(
+      "Username",
+    );
+  });
+});
+
+describe("profile helpers", () => {
+  it("accepts .sswan files and tags insecure or legacy profiles", () => {
+    expect(isProfileFile("office.sswan")).toBe(true);
+    expect(nameFromFile("vpn.example.com.json")).toBe("vpn.example.com");
+    expect(protocolTags({ protocol: "PPTP", legacyCrypto: false })).toEqual([
+      "Insecure",
+    ]);
+    expect(protocolTags({ protocol: "PPTP", legacyCrypto: true })).toEqual([
+      "Insecure",
+    ]);
+    expect(protocolTags({ protocol: "L2TP", legacyCrypto: true })).toEqual([
+      "Legacy crypto",
+    ]);
+    expect(protocolTags({ protocol: "OpenVPN", legacyCrypto: true })).toEqual(
+      [],
+    );
+  });
+});

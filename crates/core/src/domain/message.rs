@@ -54,6 +54,10 @@ impl Query {
 }
 
 fn hostname(labels: &[Vec<u8>]) -> Option<String> {
+    // A wire label may hold a dot; joined, it would read as another name.
+    if labels.iter().any(|label| label.contains(&b'.')) {
+        return None;
+    }
     let text = labels
         .iter()
         .map(|label| std::str::from_utf8(label).ok())
@@ -303,16 +307,25 @@ pub fn without_records(
 }
 
 /// A reply carrying only `rcode` for `query`, such as SERVFAIL or NXDOMAIN.
+/// `message` is the query as received; when it is too short to hold the
+/// question, the reply is built from `query` alone.
 pub fn reply_with(query: &Query, message: &[u8], rcode: u8) -> Vec<u8> {
+    let whole = message.len() >= query.question_end.max(HEADER);
     let mut output = Vec::with_capacity(query.question_end);
-    output.extend_from_slice(&message[..2]);
+    output.extend_from_slice(&query.id.to_be_bytes());
     // QR, the query's RD, RA, and the code.
-    let rd = message[2] & 0x01;
+    let rd = if whole { message[2] & 0x01 } else { 0 };
     output.push(0x80 | rd);
     output.push(0x80 | (rcode & 0x0f));
     output.extend_from_slice(&1u16.to_be_bytes());
     output.extend_from_slice(&[0; 6]);
-    output.extend_from_slice(&message[HEADER..query.question_end]);
+    if whole {
+        output.extend_from_slice(&message[HEADER..query.question_end]);
+    } else {
+        write_name(&mut output, &query.labels);
+        output.extend_from_slice(&query.qtype.to_be_bytes());
+        output.extend_from_slice(&query.qclass.to_be_bytes());
+    }
     output
 }
 
@@ -714,6 +727,32 @@ mod tests {
         assert_eq!(answer.rcode, RCODE_NXDOMAIN);
         assert!(answer.addresses.is_empty());
         assert_eq!(reply[2] & 0x01, 1, "keeps RD");
+
+        // A message too short for the question: rebuilt from the query.
+        let short = reply_with(&parsed, &[0; 3], RCODE_SERVFAIL);
+        let answer = inspect_answer(&parsed, &short).unwrap();
+        assert_eq!(answer.rcode, RCODE_SERVFAIL);
+        assert_eq!(short[2] & 0x01, 0);
+        assert_eq!(&short[HEADER..], &request[HEADER..parsed.question_end]);
+    }
+
+    #[test]
+    fn a_label_holding_a_dot_is_not_a_hostname() {
+        let mut request = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        request.push(12);
+        request.extend_from_slice(b"bank.example");
+        request.extend_from_slice(&[0, 0, 1, 0, 1]);
+        assert_eq!(parse_query(&request).unwrap().name(), None);
+        // Nor is such a CNAME target an alias.
+        let request = query("www.example.com", TYPE_A);
+        let parsed = parse_query(&request).unwrap();
+        let mut target = vec![12];
+        target.extend_from_slice(b"bank.example");
+        target.push(0);
+        let reply = Reply::to(&request)
+            .record(&QUESTION_POINTER, TYPE_CNAME, &target)
+            .done();
+        assert!(inspect_answer(&parsed, &reply).unwrap().aliases.is_empty());
     }
 
     #[test]

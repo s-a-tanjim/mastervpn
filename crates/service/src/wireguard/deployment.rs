@@ -35,6 +35,15 @@ impl Deployment {
             Self::System => "/run/mastervpn/openvpn",
         })
     }
+
+    /// Also holds each IKEv2, L2TP or PPTP session's private directory, the
+    /// only place the report hook writes.
+    pub(crate) fn remote_journal(self) -> &'static Path {
+        Path::new(match self {
+            Self::Lab => "/run/mastervpn-remote-access-lab",
+            Self::System => "/run/mastervpn/remote-access",
+        })
+    }
 }
 
 #[cfg(test)]
@@ -48,6 +57,8 @@ mod tests {
             Deployment::Lab.openvpn_journal(),
             Deployment::System.wireguard_journal(),
             Deployment::System.openvpn_journal(),
+            Deployment::Lab.remote_journal(),
+            Deployment::System.remote_journal(),
         ];
         for (index, path) in paths.iter().enumerate() {
             assert!(path.starts_with("/run/"));

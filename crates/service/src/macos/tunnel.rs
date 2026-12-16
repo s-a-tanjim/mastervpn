@@ -75,6 +75,7 @@ impl Configuration {
                 )
             },
             endpoints: self.endpoints().map(<[_]>::to_vec).unwrap_or_default(),
+            esp: Vec::new(),
             local: self.local.clone(),
             block_dns: !self.dns.is_empty(),
         }

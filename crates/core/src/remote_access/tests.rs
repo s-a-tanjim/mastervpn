@@ -1,0 +1,525 @@
+use super::*;
+use crate::import::{ImportDraft, ImportedProfile, legacy_requirement, parse_import, start_import};
+use serde_json::{Value, json};
+use std::time::{Duration, UNIX_EPOCH};
+
+const CA: &str = include_str!("../../../../tests/fixtures/openvpn/server-ca.crt");
+const P256_CERT: &str = include_str!("../../../../tests/fixtures/openvpn/p256.crt");
+const P256_KEY: &str = include_str!("../../../../tests/fixtures/openvpn/p256.key");
+const RSA_KEY: &str = include_str!("../../../../tests/fixtures/openvpn/rsa.key");
+const EXPIRED: &str = include_str!("../../../../tests/fixtures/openvpn/expired.crt");
+
+fn document(protocol: &str) -> Value {
+    let mut value = json!({
+        "format": FORMAT,
+        "version": VERSION,
+        "protocol": protocol,
+        "server": "vpn.example.com",
+    });
+    match protocol {
+        "IKEv2" => value["ikev2"] = json!({ "auth": "eapMschapv2" }),
+        "L2TP" => value["l2tp"] = json!({ "psk": "shared secret" }),
+        _ => {}
+    }
+    value
+}
+
+fn parse(value: &Value) -> Result<RemoteAccessProfile, ImportError> {
+    RemoteAccessProfile::parse(Zeroizing::new(value.to_string()))
+}
+
+/// PPTP is always legacy: its fixtures carry the user's consent.
+fn parse_consented(value: &Value) -> Result<RemoteAccessProfile, ImportError> {
+    RemoteAccessProfile::parse_with(
+        Zeroizing::new(value.to_string()),
+        value["protocol"] == "PPTP",
+    )
+}
+
+fn message(value: &Value) -> String {
+    parse(value).err().expect("refused").message
+}
+
+#[test]
+fn each_protocol_parses_with_a_server_assigned_summary() {
+    for (protocol, model, password) in [
+        ("IKEv2", Protocol::IKEv2, true),
+        ("L2TP", Protocol::L2TP, true),
+        ("PPTP", Protocol::PPTP, true),
+    ] {
+        let profile = parse_consented(&document(protocol)).unwrap();
+        assert_eq!(profile.summary().protocol, model);
+        assert_eq!(profile.summary().endpoints, ["vpn.example.com"]);
+        assert_eq!(profile.summary().routing, RoutingMode::ServerAssigned);
+        assert_eq!(profile.summary().legacy_crypto, protocol == "PPTP");
+        assert_eq!(profile.requires_password(), password);
+        assert_eq!(profile.server(), &Server::Name("vpn.example.com".into()));
+    }
+}
+
+#[test]
+fn summaries_and_settings_never_carry_secrets() {
+    let mut value = document("L2TP");
+    value["l2tp"]["psk"] = json!("hunter2-secret");
+    let profile = parse(&value).unwrap();
+    let summary = serde_json::to_string(profile.summary()).unwrap();
+    let settings = serde_json::to_string(&profile.settings()).unwrap();
+    assert!(!summary.contains("hunter2"));
+    assert!(!settings.contains("hunter2"));
+    assert!(profile.source().contains("hunter2-secret"));
+}
+
+#[test]
+fn refuses_unknown_fields_other_formats_and_newer_versions() {
+    let mut extra = document("PPTP");
+    extra["username"] = json!("alice");
+    assert!(message(&extra).contains("not a MasterVPN"));
+    let mut format = document("PPTP");
+    format["format"] = json!("other");
+    assert!(message(&format).contains("not a MasterVPN"));
+    let mut version = document("PPTP");
+    version["version"] = json!(2);
+    assert!(message(&version).contains("newer MasterVPN"));
+}
+
+#[test]
+fn checks_server_names_addresses_and_families() {
+    for bad in [
+        "",
+        "localhost",
+        "-bad.example.com",
+        "host;rm.example.com",
+        "0.0.0.0",
+        "127.0.0.1",
+        "224.0.0.1",
+        "nodots",
+    ] {
+        let mut value = document("IKEv2");
+        value["server"] = json!(bad);
+        assert!(parse(&value).is_err(), "{bad}");
+    }
+    let mut v6 = document("IKEv2");
+    v6["server"] = json!("2001:db8::1");
+    assert_eq!(
+        parse(&v6).unwrap().server(),
+        &Server::Address("2001:db8::1".parse().unwrap())
+    );
+    for protocol in ["L2TP", "PPTP"] {
+        let mut value = document(protocol);
+        value["server"] = json!("2001:db8::1");
+        assert!(message(&value).contains("IPv4"));
+        value["server"] = json!("192.0.2.10");
+        assert_eq!(
+            parse_consented(&value).unwrap().server().address(),
+            Some("192.0.2.10".parse().unwrap())
+        );
+        value["dnsServers"] = json!(["2001:db8::53"]);
+        assert!(parse(&value).is_err());
+    }
+    let mut upper = document("IKEv2");
+    upper["server"] = json!("VPN.Example.COM.");
+    assert_eq!(parse(&upper).unwrap().server().host(), "vpn.example.com");
+}
+
+#[test]
+fn checks_dns_servers_and_mtu() {
+    let mut value = document("IKEv2");
+    value["dnsServers"] = json!(["192.0.2.53", " 2001:db8::53 ", "192.0.2.53"]);
+    assert_eq!(
+        parse(&value).unwrap().summary().dns_servers,
+        ["192.0.2.53", "2001:db8::53"]
+    );
+    for bad in [
+        "127.0.0.53",
+        "169.254.1.1",
+        "fe80::1",
+        "not-an-ip",
+        "::ffff:192.0.2.1",
+    ] {
+        value["dnsServers"] = json!([bad]);
+        assert!(parse(&value).is_err(), "{bad}");
+    }
+    value["dnsServers"] = json!([]);
+    for (mtu, ok) in [(575, false), (576, true), (1500, true), (1501, false)] {
+        value["mtu"] = json!(mtu);
+        assert_eq!(parse(&value).is_ok(), ok, "{mtu}");
+    }
+}
+
+#[test]
+fn sections_must_match_the_protocol() {
+    let mut ikev2 = document("IKEv2");
+    ikev2["l2tp"] = json!({ "psk": "x" });
+    assert!(parse(&ikev2).is_err());
+    let mut l2tp = document("L2TP");
+    l2tp["ikev2"] = json!({ "auth": "psk", "psk": "x" });
+    assert!(parse(&l2tp).is_err());
+    let mut missing = document("L2TP");
+    missing.as_object_mut().unwrap().remove("l2tp");
+    assert!(message(&missing).contains("pre-shared key"));
+    let mut pptp = document("PPTP");
+    pptp["l2tp"] = json!({ "psk": "x" });
+    assert!(parse(&pptp).is_err());
+    let mut empty_psk = document("L2TP");
+    empty_psk["l2tp"]["psk"] = json!("");
+    assert!(parse(&empty_psk).is_err());
+    empty_psk["l2tp"]["psk"] = json!("a\nb");
+    assert!(parse(&empty_psk).is_err());
+}
+
+#[test]
+fn ikev2_sign_in_methods_need_their_own_material() {
+    let mut eap = document("IKEv2");
+    eap["ikev2"]["psk"] = json!("x");
+    assert!(parse(&eap).is_err());
+
+    let mut certificate = document("IKEv2");
+    certificate["ikev2"] = json!({
+        "auth": "certificate",
+        "caCertificates": [CA],
+        "clientCertificate": P256_CERT,
+        "clientKey": P256_KEY,
+    });
+    let profile = parse(&certificate).unwrap();
+    assert!(!profile.requires_password());
+    assert_eq!(profile.ca_certificates().len(), 1);
+    assert!(profile.client_certificate().is_some());
+    assert_eq!(profile.client_key().unwrap().kind, pem::KeyKind::Pkcs8);
+
+    certificate["ikev2"]["clientKey"] = json!(RSA_KEY);
+    assert!(message(&certificate).contains("does not match"));
+    certificate["ikev2"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clientKey");
+    assert!(parse(&certificate).is_err());
+
+    let mut psk = document("IKEv2");
+    psk["ikev2"] = json!({ "auth": "psk", "psk": "secret" });
+    assert!(!parse(&psk).unwrap().requires_password());
+    psk["ikev2"]["clientCertificate"] = json!(P256_CERT);
+    assert!(parse(&psk).is_err());
+}
+
+#[test]
+fn identities_are_printable_and_default_to_the_server() {
+    let mut value = document("IKEv2");
+    assert_eq!(parse(&value).unwrap().remote_identity(), "vpn.example.com");
+    value["ikev2"]["remoteId"] = json!("CN=gateway");
+    assert_eq!(parse(&value).unwrap().remote_identity(), "CN=gateway");
+    for bad in ["a\"b", "a\\b", "a\nb", ""] {
+        value["ikev2"]["remoteId"] = json!(bad);
+        assert!(parse(&value).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_server_id_names_one_server() {
+    let mut value = document("IKEv2");
+    for refused in ["%any", "%any6", "*.example.com", "CN=*"] {
+        value["ikev2"]["remoteId"] = json!(refused);
+        assert!(message(&value).contains("server ID"), "{refused}");
+    }
+    for accepted in [
+        "vpn.example.com",
+        "@vpn.example.com",
+        "C=CH, O=Org, CN=vpn.example.com",
+        "192.0.2.1",
+    ] {
+        value["ikev2"]["remoteId"] = json!(accepted);
+        assert_eq!(parse(&value).unwrap().remote_identity(), accepted);
+    }
+    // Only the server's identity: the local one is the user's to choose.
+    value["ikev2"]["remoteId"] = json!("vpn.example.com");
+    value["ikev2"]["localId"] = json!("%any");
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
+fn certificate_dates_are_checked_only_at_validation() {
+    let mut value = document("IKEv2");
+    value["ikev2"]["caCertificates"] = json!([EXPIRED]);
+    let profile = parse(&value).unwrap();
+    let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    assert!(profile.validate_at(now).is_err());
+    value["ikev2"]["caCertificates"] = json!([CA]);
+    assert!(parse(&value).unwrap().validate_at(now).is_ok());
+    value["ikev2"]["caCertificates"] =
+        json!(["-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"]);
+    assert!(parse(&value).is_err());
+    value["ikev2"]["caCertificates"] = json!([P256_KEY]);
+    assert!(parse(&value).is_err());
+}
+
+#[test]
+fn proposals_default_per_protocol_and_legacy_needs_consent() {
+    let ikev2 = parse(&document("IKEv2")).unwrap();
+    let (ike, esp) = ikev2.proposals();
+    assert_eq!(ike, IKEV2_PROPOSALS);
+    assert_eq!(esp, IKEV2_ESP_PROPOSALS);
+    let l2tp = parse(&document("L2TP")).unwrap();
+    assert_eq!(l2tp.proposals().0, L2TP_PROPOSALS);
+    assert!(
+        parse_consented(&document("PPTP"))
+            .unwrap()
+            .proposals()
+            .0
+            .is_empty()
+    );
+
+    let mut custom = document("IKEv2");
+    custom["ikev2"]["ikeProposals"] = json!(["aes128-sha256-modp3072"]);
+    assert_eq!(
+        parse(&custom).unwrap().proposals().0,
+        ["aes128-sha256-modp3072"]
+    );
+    for bad in [
+        "AES128",
+        "aes128;sha256",
+        "aes128",
+        "des-sha1-modp2048",
+        "aes128--sha1",
+    ] {
+        custom["ikev2"]["ikeProposals"] = json!([bad]);
+        assert!(parse(&custom).is_err(), "{bad}");
+    }
+
+    custom["ikev2"]["ikeProposals"] = json!(["aes128-sha1-modp1024"]);
+    assert!(message(&custom).contains("legacy"));
+    let consented =
+        RemoteAccessProfile::parse_with(Zeroizing::new(custom.to_string()), true).unwrap();
+    assert!(consented.summary().legacy_crypto);
+    assert_eq!(consented.legacy_algorithms(), ["modp1024"]);
+
+    let mut flagged = document("L2TP");
+    flagged["legacyCrypto"] = json!(true);
+    assert!(parse(&flagged).is_err());
+    let flagged =
+        RemoteAccessProfile::parse_with(Zeroizing::new(flagged.to_string()), true).unwrap();
+    let (ike, esp) = flagged.proposals();
+    assert!(ike.iter().any(|p| p.contains("modp1024")));
+    assert!(esp.iter().any(|p| p.contains("3des")));
+    let mut pptp = document("PPTP");
+    pptp["legacyCrypto"] = json!(true);
+    assert!(RemoteAccessProfile::parse_with(Zeroizing::new(pptp.to_string()), true).is_err());
+}
+
+#[test]
+fn pptp_always_needs_consent() {
+    let pptp = document("PPTP");
+    let refused = message(&pptp);
+    assert!(
+        refused.contains("legacy") && refused.contains("mppe"),
+        "{refused}"
+    );
+    let consented = parse_consented(&pptp).unwrap();
+    assert!(consented.summary().legacy_crypto);
+    assert_eq!(consented.legacy_algorithms(), ["mppe"]);
+    assert_eq!(
+        legacy_requirement(Zeroizing::new(pptp.to_string())).unwrap(),
+        ["mppe"]
+    );
+    // An edit keeps the consent the profile was saved with.
+    let mut settings = consented.settings();
+    settings.server = "192.0.2.30".into();
+    assert!(
+        consented
+            .with_settings(&settings)
+            .unwrap()
+            .summary()
+            .legacy_crypto
+    );
+}
+
+#[test]
+fn platform_limits() {
+    let pptp = parse_consented(&document("PPTP")).unwrap();
+    assert!(pptp.unsupported_on(Platform::MacOs).is_some());
+    assert!(pptp.unsupported_on(Platform::Windows).is_none());
+    assert!(pptp.unsupported_on(Platform::Linux).is_none());
+    let eap = parse(&document("IKEv2")).unwrap();
+    assert!(eap.unsupported_on(Platform::Windows).is_none());
+    let mut psk = document("IKEv2");
+    psk["ikev2"] = json!({ "auth": "psk", "psk": "secret" });
+    let psk = parse(&psk).unwrap();
+    assert!(psk.unsupported_on(Platform::Windows).is_some());
+    assert!(psk.unsupported_on(Platform::MacOs).is_none());
+    let mut ca = document("IKEv2");
+    ca["ikev2"]["caCertificates"] = json!([CA]);
+    assert!(
+        parse(&ca)
+            .unwrap()
+            .unsupported_on(Platform::Windows)
+            .is_some()
+    );
+    // Windows checks the server against the name or address it dials.
+    for (remote_id, supported) in [
+        ("CN=vpn.example.com", false),
+        ("vpn@example.com", false),
+        ("vpn.example.com", true),
+        ("VPN.Example.com.", true),
+        // The name is pinned to the server's address: only its own.
+        ("other.example", false),
+        ("192.0.2.1", true),
+    ] {
+        let mut id = document("IKEv2");
+        id["ikev2"]["remoteId"] = json!(remote_id);
+        let id = parse(&id).unwrap();
+        assert_eq!(
+            id.unsupported_on(Platform::Windows).is_none(),
+            supported,
+            "{remote_id}"
+        );
+        assert!(id.unsupported_on(Platform::Linux).is_none());
+    }
+    for (server, remote_id, supported) in [
+        ("192.0.2.1", "192.0.2.1", true),
+        ("192.0.2.1", "192.0.2.2", false),
+        ("192.0.2.1", "vpn.example.com", false),
+    ] {
+        let mut id = document("IKEv2");
+        id["server"] = json!(server);
+        id["ikev2"]["remoteId"] = json!(remote_id);
+        assert_eq!(
+            parse(&id)
+                .unwrap()
+                .unsupported_on(Platform::Windows)
+                .is_none(),
+            supported,
+            "{server} {remote_id}"
+        );
+    }
+}
+
+#[test]
+fn edits_keep_secrets_and_the_protocol() {
+    let mut value = document("L2TP");
+    value["l2tp"]["psk"] = json!("kept-secret");
+    let profile = parse(&value).unwrap();
+    let mut settings = profile.settings();
+    settings.server = " 192.0.2.20 ".into();
+    settings.dns_servers = vec!["192.0.2.53".into(), "".into()];
+    let edited = profile.with_settings(&settings).unwrap();
+    assert_eq!(edited.server().host(), "192.0.2.20");
+    assert_eq!(edited.l2tp_psk(), Some("kept-secret"));
+    assert_eq!(
+        edited.dns_servers(),
+        ["192.0.2.53".parse::<IpAddr>().unwrap()]
+    );
+    settings.remote_id = Some("x".into());
+    assert!(profile.with_settings(&settings).is_err());
+    settings.remote_id = None;
+    settings.remote_protocol = Protocol::PPTP;
+    assert!(profile.with_settings(&settings).is_err());
+
+    let ikev2 = parse(&document("IKEv2")).unwrap();
+    let mut settings = ikev2.settings();
+    settings.remote_id = Some("  ".into());
+    assert_eq!(
+        ikev2.with_settings(&settings).unwrap().remote_identity(),
+        "vpn.example.com"
+    );
+}
+
+#[test]
+fn credentials_safe_for_ppp_options() {
+    assert!(credential_ok("alice@example.com"));
+    assert!(credential_ok("pässwörd with spaces"));
+    for bad in ["", "a\"b", "a\\b", "a\nb", "a\0b"] {
+        assert!(!credential_ok(bad), "{bad:?}");
+    }
+    assert!(!credential_ok(&"a".repeat(256)));
+}
+
+#[test]
+fn import_paths_recognise_documents_and_sswan_files() {
+    let source = Zeroizing::new(document("L2TP").to_string());
+    let ImportDraft::Ready(ImportedProfile::RemoteAccess(profile)) =
+        start_import(source.clone()).unwrap()
+    else {
+        panic!("expected a ready remote-access import");
+    };
+    assert_eq!(profile.summary().protocol, Protocol::L2TP);
+    assert!(matches!(
+        parse_import(profile.source().clone()).unwrap(),
+        ImportedProfile::RemoteAccess(_)
+    ));
+
+    let mut legacy = document("L2TP");
+    legacy["legacyCrypto"] = json!(true);
+    assert_eq!(
+        legacy_requirement(Zeroizing::new(legacy.to_string())).unwrap(),
+        ["modp1024", "3des"]
+    );
+
+    let sswan = json!({
+        "uuid": "8e5a3b9c-0000-4000-8000-000000000001",
+        "name": "Example",
+        "type": "ikev2-eap",
+        "remote": { "addr": "vpn.example.com", "id": "vpn.example.com" },
+        "local": { "eap_id": "alice" },
+        "ike-proposal": "aes256-sha256-modp2048",
+        "dns-servers": "192.0.2.53 2001:db8::53",
+    });
+    let ImportDraft::Ready(ImportedProfile::RemoteAccess(profile)) =
+        start_import(Zeroizing::new(sswan.to_string())).unwrap()
+    else {
+        panic!("expected a ready .sswan import");
+    };
+    assert_eq!(profile.summary().protocol, Protocol::IKEv2);
+    assert_eq!(profile.proposals().0, ["aes256-sha256-modp2048"]);
+    assert_eq!(profile.dns_servers().len(), 2);
+    // Stored as the canonical document, not as .sswan.
+    assert!(profile.source().contains(FORMAT));
+    assert!(!profile.source().contains("alice"));
+}
+
+#[test]
+fn sswan_refuses_what_it_cannot_map() {
+    for (kind, extra) in [
+        ("ikev2-cert", json!({})),
+        ("ikev2-eap-tls", json!({})),
+        ("ikev2-byod-eap", json!({})),
+        ("ikev2-eap", json!({ "local": { "p12": "AAAA" } })),
+        (
+            "ikev2-eap",
+            json!({ "remote": { "addr": "vpn.example.com", "port": 4501 } }),
+        ),
+    ] {
+        let mut value = json!({ "type": kind, "remote": { "addr": "vpn.example.com" } });
+        for (key, item) in extra.as_object().unwrap() {
+            value[key] = item.clone();
+        }
+        assert!(from_sswan(&value.to_string()).is_err(), "{value}");
+    }
+    let der = {
+        use base64::Engine;
+        let body: String = CA
+            .lines()
+            .filter(|line| !line.starts_with("-----"))
+            .collect();
+        base64::engine::general_purpose::STANDARD.encode(
+            base64::engine::general_purpose::STANDARD
+                .decode(body)
+                .unwrap(),
+        )
+    };
+    let value = json!({ "type": "ikev2-eap", "remote": { "addr": "192.0.2.1", "cert": der } });
+    let document = from_sswan(&value.to_string()).unwrap();
+    let profile = RemoteAccessProfile::from_document(document, false).unwrap();
+    assert_eq!(profile.ca_certificates().len(), 1);
+}
+
+#[test]
+fn editable_settings_round_trip_through_their_tag() {
+    use crate::model::EditableSettings;
+    let profile = parse(&document("IKEv2")).unwrap();
+    let settings = EditableSettings::RemoteAccess(profile.settings());
+    let text = serde_json::to_string(&settings).unwrap();
+    assert!(text.contains("\"protocol\":\"RemoteAccess\""));
+    assert!(text.contains("\"remoteProtocol\":\"IKEv2\""));
+    assert_eq!(
+        serde_json::from_str::<EditableSettings>(&text).unwrap(),
+        settings
+    );
+}
