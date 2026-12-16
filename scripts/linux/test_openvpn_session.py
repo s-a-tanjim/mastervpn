@@ -84,9 +84,9 @@ class Harness(unittest.TestCase):
     def test_openvpn_parses_server_options_without_starting_networking(self):
         for protocol in session.PROTOCOLS:
             for full in (False, True):
-                for negative in (None, 'issuer', 'directive', 'routes'):
+                for negative, unoffered in ((None, False), ('issuer', False), ('directive', False), (None, True)):
                     config = self.directory / 'server.conf'
-                    config.write_text(session.server_config(self.directory, protocol, full, negative))
+                    config.write_text(session.server_config(self.directory, protocol, full, negative, unoffered=unoffered))
                     # OpenVPN parses options, then exits to list ciphers before
                     # initialization. This is not a server or negotiation test.
                     session.run('openvpn', '--config', str(config), '--show-ciphers')

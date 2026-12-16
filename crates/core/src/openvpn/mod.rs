@@ -22,8 +22,6 @@ pub enum TunPolicyError {
     Endpoint,
     #[error("The proposal requires unsupported bypass, topology, or family-blocking behavior.")]
     Unsupported,
-    #[error("The proposed routes differ from the user's selected networks.")]
-    Routes,
     #[error(transparent)]
     Policy(#[from] PolicyError),
 }
@@ -42,8 +40,10 @@ pub struct TunPlan {
     mtu: u16,
     addresses: Vec<TunnelAddress>,
     destinations: Vec<IpNet>,
-    /// IPv4, IPv6: whether the server both addresses and routes the family.
+    /// IPv4, IPv6: whether the tunnel carries the family (see `compile`).
     carried: [bool; 2],
+    /// IPv4, IPv6: carried destinations the server offered no route for.
+    unoffered: [usize; 2],
     dns: DnsPlan,
     /// Domains the server names as its own (search and split domains).
     domains: Vec<String>,
@@ -52,14 +52,23 @@ pub struct TunPlan {
 impl TunPlan {
     /// `selected` and `expected_remote` must come from the user's pinned policy and
     /// independently authorized transport, never from this offer. Full means both /0s.
-    /// Like WireGuard's AllowedIPs, the server's routes bound the selection: each
-    /// selected destination must lie inside them, and only the selection is routed
-    /// and guarded. Offered routes outside it stay on the ordinary path, so a user
-    /// can keep, for example, the local network off the tunnel. A selected family
-    /// the server neither addresses nor routes is left out (see `carries`) for
-    /// the caller to block; a selection with nothing carried is refused. Net30 (Core's
-    /// default without `topology`) is an IPv4 /30 whose gateway is the server's
-    /// peer address.
+    /// The selection alone decides what is routed and guarded. The server's
+    /// routes never widen it: offered routes outside it stay on the ordinary
+    /// path, so a user can keep, for example, the local network off the tunnel.
+    /// Nor do they narrow it: an OpenVPN client may send its server any
+    /// destination (nothing like WireGuard's AllowedIPs drops it), and the
+    /// importer leaves a profile's own `redirect-gateway` out because the user
+    /// chooses routing. A selection wider than the offer is kept whole and
+    /// counted (see `unoffered`); whether the server forwards it is the
+    /// server's business.
+    /// The offer does decide which families the tunnel carries: those it has
+    /// an address for, except a family the server pushes no route for while it
+    /// pushes some for the other. Such a server rarely forwards that family,
+    /// so its part of the selection is left out (see `carries`) for the caller
+    /// to block, which fails at once where the tunnel would time out. A
+    /// selection with nothing carried is refused. Net30 (Core's default
+    /// without `topology`) is an IPv4 /30 whose gateway is the server's peer
+    /// address.
     pub fn compile(
         offer: &TunOffer,
         selected: &[IpNet],
@@ -169,14 +178,16 @@ impl TunPlan {
             }
         }
         let offered = IpNet::aggregate(&proposed);
-        // A family the server neither addresses nor routes is not carried; the
-        // caller blocks its part of the selection (RoutePlan::carried_by).
+        let routed = |family: usize| {
+            offered
+                .iter()
+                .any(|route| usize::from(route.addr().is_ipv6()) == family)
+        };
+        // The caller blocks a family's part of the selection when the tunnel
+        // does not carry it (RoutePlan::carried_by).
         let mut carried = [false; 2];
         for family in 0..2 {
-            carried[family] = families[family]
-                && offered
-                    .iter()
-                    .any(|route| usize::from(route.addr().is_ipv6()) == family);
+            carried[family] = families[family] && (routed(family) || !routed(1 - family));
         }
         let destinations: Vec<IpNet> = selected
             .iter()
@@ -186,11 +197,11 @@ impl TunPlan {
         if destinations.len() < selected.len().min(1) || !carried.contains(&true) {
             return Err(PolicyError::AddressFamily.into());
         }
-        if !destinations
-            .iter()
-            .all(|wanted| offered.iter().any(|route| route.contains(wanted)))
-        {
-            return Err(TunPolicyError::Routes);
+        let mut unoffered = [0; 2];
+        for wanted in &destinations {
+            if !offered.iter().any(|route| route.contains(wanted)) {
+                unoffered[usize::from(wanted.addr().is_ipv6())] += 1;
+            }
         }
         let mut servers = offer.dns[..offer.dns_count as usize].to_vec();
         if servers
@@ -224,6 +235,7 @@ impl TunPlan {
             addresses,
             destinations,
             carried,
+            unoffered,
             dns,
             domains: offer.domains[..offer.domain_count as usize]
                 .iter()
@@ -243,6 +255,18 @@ impl TunPlan {
     /// Whether the tunnel carries IPv4 (`true`) or IPv6 (`false`) traffic.
     pub fn carries(&self, ipv4: bool) -> bool {
         self.carried[usize::from(!ipv4)]
+    }
+
+    /// For the log when the selection is wider than the server's routes: such
+    /// traffic uses the tunnel, and only the server knows whether it goes on.
+    /// Counts only, never an address.
+    pub fn unoffered(&self) -> Option<String> {
+        let [ipv4, ipv6] = self.unoffered;
+        (ipv4 + ipv6 > 0).then(|| {
+            format!(
+                "The server offered no route for {ipv4} IPv4 and {ipv6} IPv6 selected networks. They use the tunnel as selected; the server may not forward them."
+            )
+        })
     }
 
     pub fn generation(&self) -> u64 {

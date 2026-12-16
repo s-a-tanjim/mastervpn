@@ -163,39 +163,46 @@ fn an_ipv4_only_server_carries_the_ipv4_part_and_leaves_ipv6_to_be_blocked() {
 }
 
 #[test]
-fn server_routes_bound_but_never_expand_the_user_selection() {
+fn the_selection_decides_the_routes_whatever_the_server_offers() {
     let mut offer = fixture();
-    // Narrowing keeps exactly the user's destinations.
+    let destinations = |offer: &TunOffer, selected: &[&str]| {
+        compile(offer, selected)
+            .unwrap()
+            .destinations()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    };
+    // Narrower than offered: exactly the user's destinations, none unoffered.
     let narrowed = compile(&offer, &["10.8.0.0/16", "fd00::/8"]).unwrap();
     assert_eq!(
-        narrowed.destinations(),
-        &[
-            "10.8.0.0/16".parse::<IpNet>().unwrap(),
-            "fd00::/8".parse().unwrap()
-        ]
+        destinations(&offer, &["10.8.0.0/16", "fd00::/8"]),
+        ["10.8.0.0/16", "fd00::/8"]
     );
+    assert_eq!(narrowed.unoffered(), None);
     // Inside a redirect-gateway, a selection can leave a local network out.
     offer.redirect_ipv4 = 1;
     offer.redirect_flags = 1 | 2 | 256;
     let without_lan = ["0.0.0.0/1", "128.0.0.0/2", "193.0.0.0/8", "fd00::/8"];
-    assert_eq!(
-        compile(&offer, &without_lan).unwrap().destinations().len(),
-        4
-    );
+    let plan = compile(&offer, &without_lan).unwrap();
+    assert_eq!((plan.destinations().len(), plan.unoffered()), (4, None));
     offer.redirect_ipv4 = 0;
     offer.redirect_flags = 0;
-    // Wider than offered selections are refused; an empty one routes nothing.
-    assert_eq!(
-        compile(&offer, &["10.0.0.0/7", "fd00::/8"]).err(),
-        Some(TunPolicyError::Routes)
-    );
-    assert_eq!(
-        compile(&offer, &["10.8.0.0/16", "fd00::/7"]).err(),
-        Some(TunPolicyError::Routes)
-    );
+    // Wider than offered: kept whole and counted, never clipped or refused.
+    for (selected, count) in [
+        (["10.0.0.0/7", "fd00::/8"], "1 IPv4 and 0 IPv6"),
+        (["10.8.0.0/16", "fc00::/7"], "0 IPv4 and 1 IPv6"),
+        (["0.0.0.0/0", "::/0"], "1 IPv4 and 1 IPv6"),
+    ] {
+        assert_eq!(destinations(&offer, &selected), selected);
+        let note = compile(&offer, &selected).unwrap().unoffered().unwrap();
+        assert!(note.contains(count), "{note}");
+        assert!(!note.contains("10.") && !note.contains("::"), "{note}");
+    }
     assert!(compile(&offer, &[]).unwrap().destinations().is_empty());
+    // Offered routes are compared as coverage: two /9s offer the user's /8.
     offer.routes[0].prefix = 9;
-    assert_eq!(split(&offer).err(), Some(TunPolicyError::Routes));
+    assert!(split(&offer).unwrap().unoffered().is_some());
     offer.route_count = 3;
     offer.routes[2] = Route {
         network: raw("10.128.0.0"),
@@ -203,12 +210,83 @@ fn server_routes_bound_but_never_expand_the_user_selection() {
         metric: 20,
         exclude: 0,
     };
-    assert!(split(&offer).is_ok()); // The two /9s cover exactly the user's /8.
+    assert_eq!(split(&offer).unwrap().unoffered(), None);
     offer.routes[2].exclude = 1;
     assert_eq!(split(&offer).err(), Some(TunPolicyError::Unsupported));
     offer.routes[2].exclude = 0;
     offer.routes[2].network = raw("10.128.0.1");
     assert_eq!(split(&offer).err(), Some(TunPolicyError::Malformed));
+}
+
+#[test]
+fn everything_through_a_server_that_pushes_only_its_own_networks() {
+    // An office server: one IPv4 address, routes to its networks, no
+    // redirect-gateway. The map sends everything but the LAN through it.
+    let mut offer = fixture();
+    offer.address_count = 1;
+    offer.route_count = 1;
+    let selected = [
+        "0.0.0.0/1",
+        "128.0.0.0/2",
+        "192.0.0.0/9",
+        "192.128.0.0/11",
+        "192.160.0.0/13",
+        "192.169.0.0/16",
+        "192.170.0.0/15",
+        "192.172.0.0/14",
+        "192.176.0.0/12",
+        "192.192.0.0/10",
+        "193.0.0.0/8",
+        "194.0.0.0/7",
+        "196.0.0.0/6",
+        "200.0.0.0/5",
+        "208.0.0.0/4",
+        "224.0.0.0/3",
+        "::/0",
+    ];
+    let plan = compile(&offer, &selected).unwrap();
+    // All of the selected IPv4 is routed; IPv6 is left for the caller to block.
+    assert!(plan.carries(true) && !plan.carries(false));
+    assert_eq!(plan.destinations().len(), selected.len() - 1);
+    assert!(
+        plan.destinations()
+            .iter()
+            .all(|route| route.addr().is_ipv4())
+    );
+    assert!(plan.unoffered().unwrap().contains("16 IPv4 and 0 IPv6"));
+    assert_eq!(
+        plan.dns().servers(),
+        &["10.8.0.1".parse::<IpAddr>().unwrap()]
+    );
+}
+
+#[test]
+fn a_server_that_pushes_no_route_carries_the_families_it_addresses() {
+    // The profile's own redirect-gateway is left out on import, so such a
+    // server offers nothing and the selection is all there is.
+    let mut offer = fixture();
+    offer.route_count = 0;
+    let plan = compile(&offer, &["0.0.0.0/0", "::/0"]).unwrap();
+    assert!(plan.carries(true) && plan.carries(false));
+    assert_eq!(plan.destinations().len(), 2);
+    assert!(plan.unoffered().is_some());
+    // A names-only map routes nothing itself, so nothing is unoffered.
+    let names_only = compile(&offer, &[]).unwrap();
+    assert!(names_only.destinations().is_empty());
+    assert_eq!(names_only.unoffered(), None);
+    // A family without an address is still not carried.
+    offer.address_count = 1;
+    let plan = compile(&offer, &["0.0.0.0/0", "::/0"]).unwrap();
+    assert!(plan.carries(true) && !plan.carries(false));
+    assert_eq!(
+        compile(&offer, &["fd00::/8"]).err(),
+        Some(PolicyError::AddressFamily.into())
+    );
+    // Routes for one family only: the other is not carried, address or not.
+    offer.address_count = 2;
+    offer.route_count = 1;
+    let plan = compile(&offer, &["0.0.0.0/0", "::/0"]).unwrap();
+    assert!(plan.carries(true) && !plan.carries(false));
 }
 
 #[test]
@@ -422,15 +500,6 @@ fn user_policy_has_independent_size_limits() {
     let names_only = compile(&fixture(), &[]).unwrap();
     assert!(names_only.destinations().is_empty());
     assert!(!names_only.dns().servers().is_empty());
-    let mut no_family = fixture();
-    no_family.route_count = 0;
-    no_family.redirect_ipv4 = 0;
-    no_family.redirect_ipv6 = 0;
-    no_family.redirect_flags = 0;
-    assert_eq!(
-        compile(&no_family, &[]).err(),
-        Some(PolicyError::AddressFamily.into())
-    );
     let selected = vec!["10.0.0.0/8"; MAX_DESTINATIONS + 1];
     assert_eq!(
         compile(&fixture(), &selected).err(),

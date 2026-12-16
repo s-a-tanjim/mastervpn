@@ -230,7 +230,7 @@ export function OpenVpnConnect({
           <>
             <FormField
               label="Protected destinations"
-              description="CIDRs within the networks the server routes, separated by commas or lines. Everything else uses your ordinary connection."
+              description="CIDRs, separated by commas or lines. Everything else uses your ordinary connection."
             >
               {(id) => (
                 <Textarea

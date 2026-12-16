@@ -474,14 +474,7 @@ function Outcome({
           </div>
         )}
         {result && (
-          <Breakdown
-            key={selected.id}
-            compiled={result}
-            lookups={lookups}
-            serverRoutes={
-              selected.summary.protocol === "OpenVPN" && !result.full
-            }
-          />
+          <Breakdown key={selected.id} compiled={result} lookups={lookups} />
         )}
         {result && <Overlaps map={map} compiled={result} />}
         {nameRules && (
@@ -502,12 +495,9 @@ function Outcome({
 function Breakdown({
   compiled,
   lookups,
-  serverRoutes,
 }: {
   compiled: CompiledRouting;
   lookups?: SessionDns;
-  /** The server decides which routes exist, so the tunnel's are not certain. */
-  serverRoutes: boolean;
 }) {
   const { ipv4, ipv6 } = compiled.defaults;
   const all = compiled.full || (ipv4 === "tunnel" && ipv6 === "tunnel");
@@ -556,20 +546,9 @@ function Breakdown({
             <ShieldCheck className="size-3.5 text-primary" />
             Through the tunnel
           </h3>
-          <div className="flex flex-wrap gap-1.5">
-            <Badge variant="outline" className="font-normal">
-              Blocked if the tunnel fails
-            </Badge>
-            {serverRoutes && (
-              <Badge
-                variant="outline"
-                className="font-normal"
-                title="Checked when you connect"
-              >
-                Server must route these
-              </Badge>
-            )}
-          </div>
+          <Badge variant="outline" className="font-normal">
+            Blocked if the tunnel fails
+          </Badge>
         </div>
         {whole && (
           <Badge variant="secondary" data-scope="tunnel">

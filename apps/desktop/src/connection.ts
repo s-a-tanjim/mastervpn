@@ -160,9 +160,16 @@ export function connectionDescription(status: RuntimeStatus | null): string {
   if (cleanFailedAttempt(status?.connection)) {
     return "The controller confirmed that no tunnel or traffic guard remains. Clear this attempt before trying again.";
   }
-  return status?.connection?.session
-    ? sessionDescriptions[status.connection.phase]
-    : "";
+  const connection = status?.connection;
+  // A failure that left only the traffic guard: the Blocking traffic tag and
+  // the Restore networking button already say it, and no cleanup is pending.
+  if (
+    connection?.phase === "failed" &&
+    !connection.cleanupRequired &&
+    connection.protection === "blocking"
+  )
+    return "";
+  return connection?.session ? sessionDescriptions[connection.phase] : "";
 }
 
 export function connectionControl(

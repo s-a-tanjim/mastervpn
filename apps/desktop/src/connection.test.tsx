@@ -219,6 +219,12 @@ describe("controller snapshot presentation", () => {
     expect(html).toContain("The VPN engine failed.");
     expect(html).toContain("Restore networking");
     expect(html).not.toContain("Certificate verification failed.");
+    // Cleanup finished and only the guard is kept: the tag and button say so.
+    expect(html).toContain("Blocking traffic");
+    expect(html).not.toContain("finish cleanup");
+    expect(render({ ...failed, cleanupRequired: true }, true)).toContain(
+      "finish cleanup",
+    );
     expect(connectionControl(runtime(failed, true), false, false).action).toBe(
       "disconnect",
     );

@@ -593,6 +593,9 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
             }
             error => refused(error),
         })?;
+        if let Some(note) = plan.unoffered() {
+            crate::log_warn!("engine", "{note}");
+        }
         let routes = self
             .routes
             .clone()

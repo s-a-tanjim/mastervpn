@@ -400,6 +400,9 @@ impl WindowsOpenVpn {
                     FailureCode::PolicyVerificationFailed
                 }
             })?;
+        if let Some(note) = plan.unoffered() {
+            crate::log_warn!("engine", "{note}");
+        }
         let routes = config
             .routes
             .clone()

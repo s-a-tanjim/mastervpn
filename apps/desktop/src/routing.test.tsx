@@ -711,18 +711,6 @@ describe("DNS on the routing map", () => {
     expect(render()).not.toContain("routing-automatic");
   });
 
-  it("tags tunnel destinations an OpenVPN server has yet to route", () => {
-    const tag = "Server must route these";
-    expect(
-      render({ profiles: [openvpn], selected: openvpn, draft: split }),
-    ).toContain(tag);
-    // Everything through the tunnel needs no route of its own.
-    expect(render({ profiles: [openvpn], selected: openvpn })).not.toContain(
-      tag,
-    );
-    expect(render({ draft: split })).not.toContain(tag);
-  });
-
   it("counts lookups per DNS server in the breakdown", () => {
     const html = render({
       connectedId: "profile",
