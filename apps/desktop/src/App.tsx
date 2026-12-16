@@ -125,6 +125,7 @@ export function App() {
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const [appliedRouting, setAppliedRouting] = useState(loadApplied);
   const [dnsSettings, setDnsSettings] = useState(loadDns);
+  const [closeToTray, setCloseToTray] = useState<boolean | null>(null);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
   // Connections manages a profile without changing what Connect starts.
   const managed = profiles.find((p) => p.id === managedId) ?? selected;
@@ -252,6 +253,23 @@ export function App() {
       }
     })();
   };
+
+  // Read on each visit: on Linux a tray host can appear or go away.
+  useEffect(() => {
+    if (page !== "settings") return;
+    let cancelled = false;
+    backend
+      .closeToTray()
+      .then((value) => {
+        if (!cancelled) setCloseToTray(value);
+      })
+      .catch(() => {
+        if (!cancelled) setCloseToTray(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [page]);
 
   useEffect(() => {
     let cancelled = false;
@@ -689,6 +707,15 @@ export function App() {
                 onBlockAppDns={(blockAppDns) =>
                   changeDns({ ...dnsSettings, blockAppDns })
                 }
+                closeToTray={closeToTray ?? undefined}
+                trayName={status?.platform === "macos" ? "menu bar" : "tray"}
+                onCloseToTray={(enabled) => {
+                  setCloseToTray(enabled);
+                  void backend.setCloseToTray(enabled).catch((err) => {
+                    setCloseToTray(!enabled);
+                    setError(errorMessage(err));
+                  });
+                }}
                 onQuit={() => {
                   void desktopQuit
                     .request()

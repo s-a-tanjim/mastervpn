@@ -1,3 +1,4 @@
+mod background;
 mod diagnostics;
 mod direct;
 #[cfg(test)]
@@ -490,7 +491,13 @@ fn controller_status(
 
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second launch exits before opening the profile store; it
+        // brings back the running window instead, even one hidden to the tray.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            tray::show(app)
+        }))
         .manage(quit::QuitState::default())
+        .manage(background::BackgroundState::default())
         .manage(tray::TrayState::default())
         .manage(direct::SharedMeter::default())
         .setup(|app| {
@@ -507,11 +514,14 @@ pub fn run() {
                 profiles,
                 pending: None,
             })));
+            background::load(&app.state(), &directory);
             let _ = tray::install(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             tray::take_tray_action,
+            background::close_to_tray,
+            background::set_close_to_tray,
             quit::request_desktop_quit,
             quit::pending_desktop_quit,
             quit::cancel_desktop_quit,

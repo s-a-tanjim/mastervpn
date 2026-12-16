@@ -21,6 +21,9 @@ export function Settings({
   setTheme,
   blockAppDns,
   onBlockAppDns,
+  closeToTray,
+  trayName = "tray",
+  onCloseToTray,
   onQuit,
 }: {
   theme: Theme;
@@ -29,9 +32,14 @@ export function Settings({
    * Absent when the controller does not build it. */
   blockAppDns?: boolean;
   onBlockAppDns: (value: boolean) => void;
+  /** Absent when no tray icon could bring a hidden window back. */
+  closeToTray?: boolean;
+  trayName?: string;
+  onCloseToTray?: (value: boolean) => void;
   onQuit?: () => void;
 }) {
   const blockId = useId();
+  const trayId = useId();
   return (
     <div className="grid gap-4">
       {/* One list of rows: each names its own setting, so no section titles. */}
@@ -81,6 +89,19 @@ export function Settings({
                   aria-describedby={`${blockId}-hint`}
                   checked={blockAppDns}
                   onCheckedChange={onBlockAppDns}
+                />
+              </div>
+            </>
+          )}
+          {closeToTray !== undefined && onCloseToTray && (
+            <>
+              <Separator />
+              <div className="flex items-center justify-between gap-4">
+                <Label htmlFor={trayId}>Close to {trayName}</Label>
+                <Switch
+                  id={trayId}
+                  checked={closeToTray}
+                  onCheckedChange={onCloseToTray}
                 />
               </div>
             </>

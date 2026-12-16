@@ -47,10 +47,7 @@ pub(super) fn request<R: Runtime>(app: &tauri::AppHandle<R>) -> Result<Option<St
         .map_err(|_| "The quit request is unavailable.")?
         .request();
     if let Some(token) = &token {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        super::tray::show(app);
         // Retained state also covers a close before the WebView subscribes.
         let _ = app.emit_to(tauri::EventTarget::webview_window("main"), EVENT, token);
     }
@@ -73,8 +70,16 @@ pub(super) fn handle<R: Runtime>(app: &tauri::AppHandle<R>, event: tauri::RunEve
             ..
         } if label == "main" => {
             api.prevent_close();
-            let _ = request(app);
+            if !super::background::hide_on_close(app) {
+                let _ = request(app);
+            }
         }
+        // A Dock click or relaunch while the window is hidden.
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => super::tray::show(app),
         tauri::RunEvent::ExitRequested { api, .. } => {
             api.prevent_exit();
             let _ = request(app);

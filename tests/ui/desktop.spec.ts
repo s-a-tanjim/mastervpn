@@ -479,6 +479,40 @@ test("partial deletion refreshes the profile list and offers credential cleanup"
   ).not.toBeVisible();
 });
 
+test("close to tray is offered only with a tray and saved through the desktop", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  const openSettings = () =>
+    page.getByRole("button", { name: "Settings", exact: true }).click();
+  const toggle = page.getByRole("switch", { name: "Close to tray" });
+  await openSettings();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  expect(await page.evaluate(() => window.__QUIT__.closeToTray)).toBe(false);
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await openSettings();
+  await expect(toggle).not.toBeChecked();
+
+  await page.evaluate(() => {
+    window.__QUIT__.failCloseToTray = true;
+  });
+  await toggle.click();
+  await expect(page.getByText("The setting could not be saved.")).toBeVisible();
+  await expect(toggle).not.toBeChecked();
+
+  // No tray host (e.g. GNOME without the AppIndicator extension).
+  await page.evaluate(() => {
+    window.__QUIT__.closeToTray = null;
+  });
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await openSettings();
+  await expect(page.getByRole("switch")).not.toHaveCount(0);
+  await expect(toggle).toHaveCount(0);
+});
+
 test("browser preview is honest, responsive, and supports theme preference", async ({
   page,
 }) => {

@@ -45,6 +45,11 @@ export const backend = {
   /** The controller's log after `after`, a decimal sequence. */
   controllerLogs: (after: string | null): Promise<LogBatch> =>
     isDesktop() ? invoke("controller_logs", { after }) : desktopOnly(),
+  /** Null when no tray icon can bring a hidden window back. */
+  closeToTray: (): Promise<boolean | null> =>
+    isDesktop() ? invoke("close_to_tray") : Promise.resolve(null),
+  setCloseToTray: (enabled: boolean): Promise<void> =>
+    isDesktop() ? invoke("set_close_to_tray", { enabled }) : desktopOnly(),
   diagnosticsReport: (): Promise<string> =>
     isDesktop() ? invoke("diagnostics_report") : desktopOnly(),
   status: (): Promise<RuntimeStatus> =>

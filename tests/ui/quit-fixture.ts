@@ -10,6 +10,9 @@ declare global {
       invoke: (command: string, args?: Record<string, unknown>) => unknown;
       request: () => string;
       tray: (action: TrayAction) => void;
+      /** Null: no tray host, so the setting is not offered. */
+      closeToTray: boolean | null;
+      failCloseToTray: boolean;
       confirmed: number;
       cancelled: number;
       failConfirm: boolean;
@@ -29,6 +32,8 @@ export async function quitFixture(page: Page) {
     let pending: string | null = null;
     let pendingTray: TrayAction | null = null;
     const state = {
+      closeToTray: true as boolean | null,
+      failCloseToTray: false,
       confirmed: 0,
       cancelled: 0,
       failConfirm: false,
@@ -51,6 +56,8 @@ export async function quitFixture(page: Page) {
           "cancel_desktop_quit",
           "confirm_desktop_quit",
           "take_tray_action",
+          "close_to_tray",
+          "set_close_to_tray",
         ].includes(command),
       request: () => {
         pending ??= crypto.randomUUID();
@@ -87,6 +94,15 @@ export async function quitFixture(page: Page) {
         }
         if (command === "plugin:event|unlisten") {
           listeners.delete(Number(args.eventId));
+          return;
+        }
+        if (command === "close_to_tray") return state.closeToTray;
+        if (command === "set_close_to_tray") {
+          if (state.failCloseToTray)
+            throw new Error("The setting could not be saved.");
+          if (typeof args.enabled !== "boolean")
+            throw new Error("Unexpected close-to-tray value.");
+          state.closeToTray = args.enabled;
           return;
         }
         if (command === "pending_desktop_quit") return pending;

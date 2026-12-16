@@ -22,12 +22,19 @@ pub(super) struct TrayState {
     model: Mutex<Model>,
 }
 
-pub(super) fn show(app: &tauri::AppHandle) {
+pub(super) fn show<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_dock_visibility(true);
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+pub(super) fn registered<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    app.try_state::<TrayState>()
+        .is_some_and(|state| state.ready.load(Ordering::Relaxed))
 }
 
 #[cfg(target_os = "linux")]
@@ -105,16 +112,38 @@ pub(super) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
     if !supported() {
         return Ok(());
     }
-    let Some(icon) = app.default_window_icon().cloned() else {
+    // The menu bar expects a monochrome template image that follows its appearance.
+    #[cfg(target_os = "macos")]
+    let icon = Some(tauri::include_image!("icons/tray-template.png"));
+    #[cfg(not(target_os = "macos"))]
+    let icon = app.default_window_icon().cloned();
+    let Some(icon) = icon else {
         return Ok(());
     };
     let menu = Menu::new(app)?;
     let initial = Model::default().layout(None, None);
     render(app, &menu, &initial)?;
-    TrayIconBuilder::with_id("mastervpn-tray")
+    let builder = TrayIconBuilder::with_id("mastervpn-tray")
         .icon(icon)
+        .icon_as_template(cfg!(target_os = "macos"))
         .tooltip("MasterVPN")
-        .menu(&menu)
+        .menu(&menu);
+    // Windows: a left click opens the window and a right click the menu. Linux
+    // reports no icon clicks, and the macOS menu bar opens menus on any click.
+    #[cfg(target_os = "windows")]
+    let builder = builder
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let tauri::tray::TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                button_state: tauri::tray::MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show(tray.app_handle());
+            }
+        });
+    builder
         .on_menu_event(|app, event| match event.id().as_ref() {
             "mastervpn-open" | "mastervpn-open-profiles" => show(app),
             "mastervpn-quit" => {
