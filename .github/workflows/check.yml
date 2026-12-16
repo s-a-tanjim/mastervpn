@@ -1,11 +1,23 @@
 name: Check
 
 on:
-  push:
   pull_request:
+    paths-ignore:
+      - docs/**
+      - '*.md'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# Line tables keep test backtraces readable while making the cached target
+# directories several times smaller.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -26,6 +38,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux desktop prerequisites
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake libwebkit2gtk-4.1-dev libgtk-3-dev libdbus-1-dev libayatana-appindicator3-dev librsvg2-dev patchelf dpkg-dev init-system-helpers
@@ -98,31 +111,11 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
   # Builds the OpenVPN 3 Core adapter with MSVC (static C runtime, pinned
-  # vcpkg), runs its ABI test, and loads it from the service's Windows code.
-  # It proves the engine builds and its ABI matches, not that it connects.
-  openvpn-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Build and test the OpenVPN engine DLL
-        shell: pwsh
-        run: |
-          $dll = ./packaging/windows/build-openvpn.ps1 -Test | Select-Object -Last 1
-          "MASTERVPN_OPENVPN_DLL=$dll" >> $env:GITHUB_ENV
-      - name: Load the engine from the service
-        run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dll
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: mastervpn-openvpn-windows-x64
-          path: target/openvpn-windows/Release/mastervpn_openvpn.dll
-          if-no-files-found: error
-
-  # Builds the Windows MSI unsigned on every change, so a broken installer or
-  # service build shows up before a release. It proves the MSI builds, not that
-  # it installs or connects (docs/windows.md).
-  windows-installer:
-    needs: openvpn-windows
+  # vcpkg), runs its ABI test and loads it from the service's Windows code, then
+  # builds the unsigned MSI around it. It proves the engine builds, its ABI
+  # matches and the MSI builds, not that it installs or connects
+  # (docs/windows.md).
+  windows-packages:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,28 +124,59 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # vcpkg reuses the OpenSSL/LZ4/Asio packages it built before when their
+      # ABI (port versions, triplet, compiler) is unchanged. The runner image
+      # is in the key so a new MSVC saves a fresh set.
+      - name: Prepare the vcpkg binary cache
+        id: vcpkg
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'vcpkg-archives'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=$dir" >> $env:GITHUB_ENV
+          "dir=$dir" >> $env:GITHUB_OUTPUT
+          "image=${env:ImageOS}-${env:ImageVersion}" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          name: mastervpn-openvpn-windows-x64
-          path: target/openvpn-artifact
+          path: ${{ steps.vcpkg.outputs.dir }}
+          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/windows/build-openvpn.ps1') }}
+          restore-keys: vcpkg-
+      - name: Build and test the OpenVPN engine DLL
+        shell: pwsh
+        run: |
+          $dll = ./packaging/windows/build-openvpn.ps1 -Test | Select-Object -Last 1
+          "MASTERVPN_OPENVPN_DLL=$dll" >> $env:GITHUB_ENV
+      - name: Load the engine from the service
+        run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dll
       - name: Build the unsigned MSI
         shell: pwsh
-        env:
-          MASTERVPN_OPENVPN_DLL: ${{ github.workspace }}\target\openvpn-artifact\mastervpn_openvpn.dll
         run: ./packaging/windows/build-installer.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mastervpn-openvpn-windows-x64
+          path: target/openvpn-windows/Release/mastervpn_openvpn.dll
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mastervpn-windows-x64-unsigned
           path: target/release-artifacts
           if-no-files-found: error
 
-  wireguard-lab:
+  # Privileged Linux tunnel tests in private network and mount namespaces:
+  # WireGuard first, then the native OpenVPN embedding and its live-server lab.
+  linux-lab:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Install isolated tunnel test prerequisites
-        run: sudo apt-get update && sudo apt-get install -y wireguard-tools nftables systemd-resolved dbus iproute2 iputils-ping procps python3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            experiments/openvpn -> target
+      - name: Install tunnel test and OpenVPN embedding prerequisites
+        run: sudo apt-get update && sudo apt-get install -y wireguard-tools cmake g++ clang libclang-rt-dev pkg-config libasio-dev liblz4-dev libssl-dev iproute2 util-linux nftables procps python3 openvpn openssl systemd-resolved dbus iputils-ping
       - name: Check DNS bootstrap fixtures without networking
         run: python3 scripts/linux/test_wireguard_bootstrap.py
       - name: Build the MasterVPN device adapter
@@ -174,14 +198,6 @@ jobs:
           PY
       - name: Test WireGuard in private network and mount namespaces
         run: sudo /bin/bash scripts/linux/wireguard-smoke.sh target/debug/mastervpn-service "$MASTERVPN_SERVICE_TESTS"
-
-  openvpn-embedding:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Install OpenVPN embedding build prerequisites
-        run: sudo apt-get update && sudo apt-get install -y cmake g++ clang libclang-rt-dev pkg-config libasio-dev liblz4-dev libssl-dev iproute2 util-linux nftables procps python3 openvpn openssl systemd-resolved dbus iputils-ping
       - name: Build and test the pinned Core C and Rust boundary
         run: |
           cmake -S experiments/openvpn -B target/openvpn -DCMAKE_BUILD_TYPE=Debug

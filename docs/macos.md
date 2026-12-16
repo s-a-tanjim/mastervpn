@@ -117,7 +117,7 @@ Logs are in `/Library/Logs/MasterVPN` (root:admin, 0750). `service.log` rotates;
 | `crates/service/src/slots.rs` | Connection slots shared with Linux and Windows |
 | `packaging/macos/` | `build-pkg.sh`, LaunchDaemon plist, `preinstall`, `postinstall`, `uninstall.sh`; `build-strongswan.sh`, `remote-hook`, `strongswan-scripts/preinstall` (in development) |
 | `scripts/macos/smoke.py`, `package-smoke.sh`, `probe.py` | CI smoke, package and mechanism probes |
-| `.github/workflows/macos-smoke.yml` | The `smoke` and `package` jobs |
+| `.github/workflows/macos-smoke.yml` | The `smoke` job: the smoke test, then the package install, update and uninstall |
 
 ## Known gaps
 

@@ -8,8 +8,8 @@ What has been checked:
 
 - The Windows service module compiles for `x86_64-pc-windows-msvc` and its unit tests run in the `windows-latest` leg of `.github/workflows/check.yml`; clippy runs with `-D warnings`. Locally on Linux, `cargo clippy --target x86_64-pc-windows-gnu` type-checks the same code with a stub C compiler (see below). That proves names, signatures and compile-time struct layouts, nothing about behaviour.
 - The `WIREGUARD_*` struct layouts in `wireguard_nt.rs` were compared field by field with the `wireguard.h` shipped in wireguard-nt 1.1 on 2026-12-14.
-- The `openvpn-windows` job in `check.yml` builds the OpenVPN engine DLL with MSVC, runs its C ABI test and loads it from the service's Windows code (`engine_dll_creates_pins_and_joins_a_handle`). That proves it builds and its ABI matches, not that it connects.
-- The `windows-installer` job in `check.yml` builds the unsigned MSI on every change. A green job proves the MSI builds, not that it installs.
+- The `windows-packages` job in `check.yml` builds the OpenVPN engine DLL with MSVC, runs its C ABI test and loads it from the service's Windows code (`engine_dll_creates_pins_and_joins_a_handle`). That proves it builds and its ABI matches, not that it connects.
+- The same job then builds the unsigned MSI on every change. A green job proves the MSI builds, not that it installs.
 
 Local type-check on Linux:
 

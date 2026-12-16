@@ -1,5 +1,5 @@
 # UNVERIFIED on a real Windows machine: built and tested by CI (check.yml
-# openvpn-windows), never run against a server. See docs/windows.md.
+# windows-packages), never run against a server. See docs/windows.md.
 #
 # Builds mastervpn_openvpn.dll, the OpenVPN 3 Core adapter in experiments\openvpn,
 # with MSVC, a static C runtime and static OpenSSL/LZ4 from a pinned vcpkg, then
@@ -8,9 +8,10 @@
 #   -BuildDir   CMake build directory (default target\openvpn-windows)
 #   -Test       also run ctest (the ABI test)
 #
-# VCPKG_ROOT may name a vcpkg checkout at the pinned commit (CI caches one);
-# otherwise the script clones it into target\vcpkg. The triplet's packages are
-# built from source with the pinned port versions either way.
+# VCPKG_ROOT may name a vcpkg checkout at the pinned commit; otherwise the
+# script clones it into target\vcpkg. The triplet's packages are built from
+# source with the pinned port versions, or taken from vcpkg's binary cache
+# (VCPKG_DEFAULT_BINARY_CACHE; CI keeps one) when their ABI hash matches.
 param(
     [string] $BuildDir = '',
     [switch] $Test
