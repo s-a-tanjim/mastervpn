@@ -88,6 +88,7 @@ impl ControllerClient for Fake {
             version: "test".into(),
             tunnel_available: self.available,
             supported_protocols: self.protocols.clone(),
+            supported_features: Vec::new(),
             checks: vec![],
             connection: snapshot.clone(),
         })
@@ -97,7 +98,7 @@ impl ControllerClient for Fake {
 fn profile() -> (SharedState, String) {
     let mut profiles = ProfileStore::new(
         rusqlite::Connection::open_in_memory().unwrap(),
-        SystemKeychain,
+        SystemKeychain::for_tests(),
     )
     .unwrap();
     let parsed = parse_profile(zeroize::Zeroizing::new(

@@ -186,10 +186,13 @@ mod windows {
     use super::*;
     use crate::{PIPE_NAME, Request, SERVICE_NAME, frame};
     use std::{os::windows::io::AsRawHandle, ptr, time::Duration};
-    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::net::windows::named_pipe::NamedPipeClient;
     use windows_sys::Win32::{
-        Foundation::{ERROR_PIPE_BUSY, HANDLE},
-        Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT},
+        Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_WRITE_DATA, OPEN_EXISTING,
+            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        },
         System::{
             Pipes::GetNamedPipeServerProcessId,
             Services::{
@@ -236,12 +239,36 @@ mod windows {
         known && service_process() == Some(server)
     }
 
-    async fn open() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, ClientError> {
+    /// Opens the pipe asking only for the rights its DACL grants ordinary
+    /// users: read, and write data. `GENERIC_WRITE` (what tokio's
+    /// `ClientOptions` asks for) includes `FILE_APPEND_DATA`, which on a pipe is
+    /// `FILE_CREATE_PIPE_INSTANCE`; the server withholds that so no other
+    /// process can add instances, so such an open is always access denied.
+    fn open_once() -> std::io::Result<NamedPipeClient> {
+        let name: Vec<u16> = PIPE_NAME.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `name` is NUL-terminated; every other argument is a plain value.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | FILE_WRITE_DATA,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a freshly opened overlapped pipe handle that nothing else owns.
+        unsafe { NamedPipeClient::from_raw_handle(handle) }
+    }
+
+    async fn open() -> Result<NamedPipeClient, ClientError> {
         // Every instance can be busy for a moment while the server replaces one.
         for _ in 0..20 {
-            let mut options = ClientOptions::new();
-            options.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
-            match options.open(PIPE_NAME) {
+            match open_once() {
                 Ok(client) => return Ok(client),
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -365,6 +392,7 @@ mod tests {
                     version: "test".into(),
                     tunnel_available: true,
                     supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+                    supported_features: Vec::new(),
                     checks: vec![],
                     connection: Default::default(),
                 }))),

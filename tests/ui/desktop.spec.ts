@@ -191,6 +191,12 @@ async function desktopFixture(
                   version: "0.1.0",
                   controllerAvailable: false,
                   supportedProtocols: [],
+                  supportedFeatures: [
+                    "nameRules",
+                    "splitDns",
+                    "blockAppDns",
+                    "dnsServers",
+                  ],
                   controllerReachable: false,
                   connection: null,
                   checks: [
@@ -246,9 +252,29 @@ async function desktopFixture(
                     required: ["ca"],
                   };
                 }
+                // Like the importer: a profile without a server check gains one.
+                const serverChecks =
+                  summary.protocol === "OpenVPN"
+                    ? [
+                        {
+                          option: "remote-cert-tls server",
+                          added: !String(args.content).includes(
+                            "remote-cert-tls",
+                          ),
+                        },
+                        ...(String(args.content).includes("verify-x509-name")
+                          ? [
+                              {
+                                option: "verify-x509-name opengw.net name",
+                                added: false,
+                              },
+                            ]
+                          : []),
+                      ]
+                    : [];
                 return {
                   kind: "ready",
-                  preview: { token: "test-token", summary },
+                  preview: { token: "test-token", summary, serverChecks },
                 };
               case "complete_import": {
                 if (!materialToken || args.token !== materialToken)
@@ -471,6 +497,40 @@ test("partial deletion refreshes the profile list and offers credential cleanup"
   await expect(
     page.getByRole("button", { name: "Retry credential cleanup" }),
   ).not.toBeVisible();
+});
+
+test("close to tray is offered only with a tray and saved through the desktop", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  const openSettings = () =>
+    page.getByRole("button", { name: "Settings", exact: true }).click();
+  const toggle = page.getByRole("switch", { name: "Close to tray" });
+  await openSettings();
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  expect(await page.evaluate(() => window.__QUIT__.closeToTray)).toBe(false);
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await openSettings();
+  await expect(toggle).not.toBeChecked();
+
+  await page.evaluate(() => {
+    window.__QUIT__.failCloseToTray = true;
+  });
+  await toggle.click();
+  await expect(page.getByText("The setting could not be saved.")).toBeVisible();
+  await expect(toggle).not.toBeChecked();
+
+  // No tray host (e.g. GNOME without the AppIndicator extension).
+  await page.evaluate(() => {
+    window.__QUIT__.closeToTray = null;
+  });
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await openSettings();
+  await expect(page.getByRole("switch")).not.toHaveCount(0);
+  await expect(toggle).toHaveCount(0);
 });
 
 test("browser preview is honest, responsive, and supports theme preference", async ({
@@ -760,6 +820,12 @@ test("legacy encryption needs explicit per-profile consent before review", async
   await expect(page.getByRole("dialog")).toContainText(
     "Legacy encryption allowed",
   );
+  // The file had no server check; the review names the one the import added.
+  const check = page
+    .getByRole("dialog")
+    .getByRole("listitem")
+    .filter({ hasText: "remote-cert-tls server" });
+  await expect(check).toContainText("Added");
   const calls = await page.evaluate(
     () =>
       (

@@ -1,0 +1,62 @@
+# UNVERIFIED on a real Windows machine: built and tested by CI (check.yml
+# openvpn-windows), never run against a server. See docs/windows.md.
+#
+# Builds mastervpn_openvpn.dll, the OpenVPN 3 Core adapter in experiments\openvpn,
+# with MSVC, a static C runtime and static OpenSSL/LZ4 from a pinned vcpkg, then
+# runs its portable ABI test. Prints the DLL's path as the last line.
+#
+#   -BuildDir   CMake build directory (default target\openvpn-windows)
+#   -Test       also run ctest (the ABI test)
+#
+# VCPKG_ROOT may name a vcpkg checkout at the pinned commit (CI caches one);
+# otherwise the script clones it into target\vcpkg. The triplet's packages are
+# built from source with the pinned port versions either way.
+param(
+    [string] $BuildDir = '',
+    [switch] $Test
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+# vcpkg release 2026.10.16 (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0).
+$VcpkgCommit = '9eec002df1cd109f8f104cd966a763daf9751489'
+$Triplet = 'x64-windows-static'
+
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+if (-not $BuildDir) { $BuildDir = Join-Path $root 'target\openvpn-windows' }
+
+$vcpkg = $env:VCPKG_ROOT
+if (-not $vcpkg) { $vcpkg = Join-Path $root 'target\vcpkg' }
+if (-not (Test-Path (Join-Path $vcpkg '.git'))) {
+    git clone --quiet https://github.com/microsoft/vcpkg.git $vcpkg
+    if ($LASTEXITCODE -ne 0) { throw 'Cloning vcpkg failed.' }
+}
+git -C $vcpkg fetch --quiet origin $VcpkgCommit
+if ($LASTEXITCODE -ne 0) { throw "Fetching vcpkg $VcpkgCommit failed." }
+git -C $vcpkg checkout --quiet --detach $VcpkgCommit
+if ($LASTEXITCODE -ne 0) { throw "Checking out vcpkg $VcpkgCommit failed." }
+$head = (git -C $vcpkg rev-parse HEAD).Trim()
+if ($head -ne $VcpkgCommit) { throw "vcpkg is at $head, not the pinned $VcpkgCommit." }
+$exe = Join-Path $vcpkg 'vcpkg.exe'
+if (-not (Test-Path $exe)) {
+    & (Join-Path $vcpkg 'bootstrap-vcpkg.bat') -disableMetrics
+    if ($LASTEXITCODE -ne 0) { throw 'Bootstrapping vcpkg failed.' }
+}
+& $exe install --classic --triplet $Triplet openssl lz4 asio
+if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed.' }
+
+# The Visual Studio generator finds MSVC without a developer prompt.
+cmake -S (Join-Path $root 'experiments\openvpn') -B $BuildDir -A x64 `
+    "-DCMAKE_TOOLCHAIN_FILE=$vcpkg\scripts\buildsystems\vcpkg.cmake" `
+    "-DVCPKG_TARGET_TRIPLET=$Triplet" -DMVP_OVPN_RUST_TEST=OFF
+if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed.' }
+cmake --build $BuildDir --config Release --parallel
+if ($LASTEXITCODE -ne 0) { throw 'cmake build failed.' }
+if ($Test) {
+    ctest --test-dir $BuildDir -C Release --output-on-failure
+    if ($LASTEXITCODE -ne 0) { throw 'ctest failed.' }
+}
+
+$dll = Join-Path $BuildDir 'Release\mastervpn_openvpn.dll'
+if (-not (Test-Path $dll)) { throw "$dll was not built." }
+$dll

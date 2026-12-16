@@ -145,6 +145,22 @@ pub(super) fn check() {
                 .to_string(),
         );
     }
+    // Each name-check form the importer accepts also passes the native gate,
+    // and a profile without a server check gains `remote-cert-tls server`.
+    let unchecked = fixture.replace("remote-cert-tls server\n", "");
+    for check in [
+        "verify-x509-name opengw.net name",
+        "verify-x509-name vpn- name-prefix",
+        "verify-x509-name \"C=US, CN=vpn.example.com\"",
+        "verify-x509-name \"C=US, CN=vpn.example.com\" subject",
+    ] {
+        sources.push(
+            OpenVpnProfile::parse(format!("{check}\n{unchecked}").into())
+                .unwrap()
+                .source()
+                .to_string(),
+        );
+    }
     for source in sources {
         let profile = OpenVpnProfile::parse(source.into()).unwrap();
         let input = profile.source();
@@ -190,6 +206,11 @@ pub(super) fn check() {
         "remote-cert-eku serverAuth",
         "remote-cert-eku \"TLS Web Server Authentication\"\nverb 3",
         "remote-cert-eku \"TLS Web Server Authentication\"\nredirect-gateway",
+        // No server certificate check at all.
+        "",
+        "remote-cert-tls \"server\"\nverify-x509-name \"opengw.net\" \"cn\"",
+        "remote-cert-tls \"server\"\nverify-x509-name \"\" \"name\"",
+        "remote-cert-tls \"server\"\nverify-x509-name \"opengw.net\" \"name\" \"extra\"",
     ] {
         let input = canonical.replace("remote-cert-tls \"server\"", replacement);
         assert_ne!(input, canonical);

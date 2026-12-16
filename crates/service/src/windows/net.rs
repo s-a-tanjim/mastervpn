@@ -20,11 +20,12 @@ use windows_sys::{
                 ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
                 CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
                 DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
-                DeleteIpForwardEntry2, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
-                GetUnicastIpAddressTable, InitializeIpForwardEntry, InitializeIpInterfaceEntry,
-                InitializeUnicastIpAddressEntry, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
-                MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
-                SetInterfaceDnsSettings, SetIpInterfaceEntry,
+                DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIfEntry2,
+                GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressTable,
+                InitializeIpForwardEntry, InitializeIpInterfaceEntry,
+                InitializeUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+                MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
+                MIB_UNICASTIPADDRESS_TABLE, SetInterfaceDnsSettings, SetIpInterfaceEntry,
             },
             Ndis::NET_LUID_LH,
         },
@@ -173,6 +174,73 @@ pub fn set_interface_metric(
     check(unsafe { SetIpInterfaceEntry(&mut row) })
 }
 
+/// Set the tunnel's link MTU for one family (IPv6 needs at least 1280).
+pub fn set_mtu(luid: NET_LUID_LH, family: ADDRESS_FAMILY, mtu: u32) -> io::Result<()> {
+    // SAFETY: Initialize* then Get* fill the row for this interface/family.
+    let mut row: MIB_IPINTERFACE_ROW = unsafe { mem::zeroed() };
+    unsafe { InitializeIpInterfaceEntry(&mut row) };
+    row.Family = family;
+    row.InterfaceLuid = luid;
+    check(unsafe { GetIpInterfaceEntry(&mut row) })?;
+    row.NlMtu = mtu;
+    if family == AF_INET {
+        row.SitePrefixLength = 0;
+    }
+    check(unsafe { SetIpInterfaceEntry(&mut row) })
+}
+
+/// `IF_TYPE_SOFTWARE_LOOPBACK`, in the top 16 bits of a LUID.
+const LOOPBACK_TYPE: u64 = 24;
+
+/// The interface Windows would use to reach `destination` right now, other
+/// than MasterVPN's own adapters and loopback: where the OpenVPN transport
+/// socket is bound (`IP_UNICAST_IF`), so it never loops into the tunnel.
+/// Read before the tunnel's routes exist.
+pub fn best_interface(destination: IpAddr, own: &[GUID]) -> io::Result<(u32, NET_LUID_LH)> {
+    let target = sockaddr(destination);
+    // SAFETY: all-zero rows are valid out-parameters.
+    let mut route: MIB_IPFORWARD_ROW2 = unsafe { mem::zeroed() };
+    let mut source: SOCKADDR_INET = unsafe { mem::zeroed() };
+    // SAFETY: no interface constraint, valid in/out pointers.
+    check(unsafe {
+        GetBestRoute2(
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &target,
+            0,
+            &mut route,
+            &mut source,
+        )
+    })?;
+    let luid = route.InterfaceLuid;
+    // SAFETY: reading the integer view of the LUID union.
+    let value = unsafe { luid.Value };
+    let ours = own.iter().any(|guid| {
+        let mut mine: NET_LUID_LH = unsafe { mem::zeroed() };
+        // SAFETY: valid pointers; failure means that adapter does not exist.
+        let found = unsafe { ConvertInterfaceGuidToLuid(guid, &mut mine) };
+        found == NO_ERROR && unsafe { mine.Value } == value
+    });
+    if ours || value >> 48 == LOOPBACK_TYPE || route.InterfaceIndex == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no physical route to the VPN server",
+        ));
+    }
+    Ok((route.InterfaceIndex, luid))
+}
+
+/// Whether the interface with this index and LUID still exists and is up.
+pub fn interface_up(index: u32, luid: NET_LUID_LH) -> bool {
+    // SAFETY: an all-zero row with the LUID set is a valid query.
+    let mut row: MIB_IF_ROW2 = unsafe { mem::zeroed() };
+    row.InterfaceLuid = luid;
+    // IfOperStatusUp is 1.
+    let found = unsafe { GetIfEntry2(&mut row) };
+    found == NO_ERROR && row.InterfaceIndex == index && row.OperStatus == 1
+}
+
 pub fn interface_guid(luid: NET_LUID_LH) -> io::Result<GUID> {
     let mut guid: GUID = unsafe { mem::zeroed() };
     // SAFETY: valid out-pointer.
@@ -205,13 +273,19 @@ pub fn set_dns(luid: NET_LUID_LH, servers: &[IpAddr]) -> io::Result<()> {
 }
 
 /// Addresses (with prefix lengths) on this computer's interfaces, other than
-/// the adapter with `own` as its GUID, for "allow local network access". Read
-/// when a connection is requested; later changes do not widen the exemption.
-pub fn interface_addresses(own: &GUID) -> Vec<(IpAddr, u8)> {
-    let mut mine: NET_LUID_LH = unsafe { mem::zeroed() };
-    // SAFETY: valid pointers; failure only means the adapter does not exist yet.
-    let own_luid = (unsafe { ConvertInterfaceGuidToLuid(own, &mut mine) } == NO_ERROR)
-        .then_some(unsafe { mine.Value });
+/// MasterVPN's own adapters (the `own` GUIDs), for "allow local network
+/// access". Read when a connection is requested; later changes do not widen
+/// the exemption.
+pub fn interface_addresses(own: &[GUID]) -> Vec<(IpAddr, u8)> {
+    let own_luids: Vec<u64> = own
+        .iter()
+        .filter_map(|guid| {
+            let mut mine: NET_LUID_LH = unsafe { mem::zeroed() };
+            // SAFETY: valid pointers; failure only means the adapter does not exist yet.
+            (unsafe { ConvertInterfaceGuidToLuid(guid, &mut mine) } == NO_ERROR)
+                .then_some(unsafe { mine.Value })
+        })
+        .collect();
     let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
     // SAFETY: the OS allocates `table`; freed below.
     if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) } != NO_ERROR {
@@ -223,7 +297,7 @@ pub fn interface_addresses(own: &GUID) -> Vec<(IpAddr, u8)> {
         let rows =
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
         for row in rows {
-            if Some(row.InterfaceLuid.Value) == own_luid {
+            if own_luids.contains(&row.InterfaceLuid.Value) {
                 continue;
             }
             if let Some(address) = from_sockaddr(&row.Address) {

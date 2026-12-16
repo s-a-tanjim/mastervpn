@@ -8,7 +8,7 @@
 
 // The gate owns a private socket duplicate only while Core's callback is blocked.
 // OS policy belongs to the trusted host; no approval is implicit in a proposal.
-template<class Socket = LinuxTransportSocket> class TransportGate {
+template<class Socket = PlatformTransportSocket> class TransportGate {
     std::mutex mutex_;
     std::condition_variable changed_;
     Socket socket_;
@@ -37,7 +37,7 @@ public:
 #endif
     explicit TransportGate(Socket socket = {}, std::chrono::milliseconds timeout = std::chrono::seconds(10))
         : socket_(std::move(socket)), timeout_(timeout) {}
-    bool protect(int fd, const mvp_transport_target &target, const std::string &remote, bool ipv6) {
+    bool protect(openvpn_io::detail::socket_type fd, const mvp_transport_target &target, const std::string &remote, bool ipv6) {
         std::unique_lock<std::mutex> lock(mutex_);
         if (halted_) return false;
         if (active_) {
@@ -85,11 +85,12 @@ public:
         if (offer_.state != MVP_TRANSPORT_REVIEW || offer_.generation != generation || expired()) return MVP_INVALID_STATE;
         finish(MVP_TRANSPORT_REJECTED); return MVP_OK;
     }
-    int approve(uint64_t generation, uint32_t mark) {
-        if (!mark) return MVP_INVALID_ARGUMENT;
+    // `value` is the Linux SO_MARK or the Windows interface index (Socket decides).
+    int approve(uint64_t generation, uint32_t value) {
+        if (!value) return MVP_INVALID_ARGUMENT;
         std::lock_guard<std::mutex> lock(mutex_);
         if (halted_ || offer_.state != MVP_TRANSPORT_REVIEW || offer_.generation != generation || expired()) return MVP_INVALID_STATE;
-        if (!socket_.approve(offer_, mark)) {
+        if (!socket_.approve(offer_, value)) {
             finish(MVP_TRANSPORT_INVALID, MVP_TRANSPORT_BAD_SOCKET); return MVP_UNSUPPORTED;
         }
         if (expired()) return MVP_INVALID_STATE;

@@ -1,4 +1,8 @@
-import type { DnsChoice, ProfileRecord } from "./bindings/models";
+import type {
+  ControllerFeature,
+  DnsChoice,
+  ProfileRecord,
+} from "./bindings/models";
 import { normalizeAddress } from "./routing-plan";
 
 /** Where names whose traffic goes direct are looked up. */
@@ -61,16 +65,21 @@ export function storeDns(settings: DnsSettings): boolean {
   }
 }
 
-/** What a connection to `profile` sends; WireGuard never sends servers. */
+/**
+ * What a connection to `profile` sends: only what the controller builds
+ * (`features`), and never servers for WireGuard. The stored settings stay as
+ * they are, for a controller that builds the rest.
+ */
 export function dnsChoice(
   settings: DnsSettings,
   profile: ProfileRecord,
+  features: readonly ControllerFeature[],
 ): DnsChoice {
   return {
-    split: settings.direct === "network",
-    blockAppDns: settings.blockAppDns,
+    split: features.includes("splitDns") && settings.direct === "network",
+    blockAppDns: features.includes("blockAppDns") && settings.blockAppDns,
     servers:
-      profile.summary.protocol === "OpenVPN"
+      profile.summary.protocol === "OpenVPN" && features.includes("dnsServers")
         ? [...(settings.servers[profile.id] ?? [])]
         : [],
   };

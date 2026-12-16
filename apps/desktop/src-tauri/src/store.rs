@@ -20,22 +20,76 @@ pub trait CredentialStore: Send {
     fn save_login(&self, id: &str, secret: &str) -> Result<(), String>;
     fn delete_login(&self, id: &str) -> Result<(), String>;
 }
-pub struct SystemKeychain;
+/// Profiles go to the platform keychain. On Windows, Credential Manager holds
+/// at most 2560 bytes per credential, too little for an OpenVPN profile with
+/// inline certificates, so profiles are DPAPI-encrypted files in `vault`
+/// instead (see [`windows_vault`]); logins stay in Credential Manager.
+pub struct SystemKeychain {
+    #[cfg(windows)]
+    vault: std::path::PathBuf,
+}
+const PROFILES: &str = "app.mastervpn.profiles";
 const LOGINS: &str = "app.mastervpn.logins";
+const LOAD_FAILED: &str = "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.";
+const SAVE_FAILED: &str =
+    "Could not save to your system keychain. Unlock it and retry, or choose session-only storage.";
+const DELETE_FAILED: &str = "Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.";
+
+impl SystemKeychain {
+    /// `directory` is the app data directory; only Windows uses it.
+    pub fn new(directory: &Path) -> Self {
+        #[cfg(not(windows))]
+        let _ = directory;
+        Self {
+            #[cfg(windows)]
+            vault: directory.join("vault"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self::new(&std::env::temp_dir().join("mastervpn-test-data"))
+    }
+
+    fn delete_keyring_profile(id: &str) -> Result<(), String> {
+        match keyring::Entry::new(PROFILES, id).and_then(|e| e.delete_credential()) {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(DELETE_FAILED.into()),
+        }
+    }
+}
+
 impl CredentialStore for SystemKeychain {
     fn load(&self, id: &str) -> Result<Zeroizing<String>, String> {
-        keyring::Entry::new("app.mastervpn.profiles", id).and_then(|e| e.get_password()).map(Zeroizing::new)
-            .map_err(|_| "Could not read this profile from your system keychain. Unlock it and retry, or import the profile again.".into())
+        #[cfg(windows)]
+        match windows_vault::load(&self.vault, id) {
+            Ok(Some(secret)) => return Ok(secret),
+            // Profiles saved before the vault existed are in Credential Manager.
+            Ok(None) => {}
+            Err(_) => return Err(LOAD_FAILED.into()),
+        }
+        keyring::Entry::new(PROFILES, id)
+            .and_then(|e| e.get_password())
+            .map(Zeroizing::new)
+            .map_err(|_| LOAD_FAILED.into())
     }
     fn save(&self, id: &str, secret: &str) -> Result<(), String> {
-        keyring::Entry::new("app.mastervpn.profiles", id).and_then(|e| e.set_password(secret))
-            .map_err(|_| "Could not save to your system keychain. Unlock it and retry, or choose session-only storage.".into())
+        #[cfg(windows)]
+        let saved = windows_vault::save(&self.vault, id, secret).is_ok();
+        #[cfg(not(windows))]
+        let saved = keyring::Entry::new(PROFILES, id)
+            .and_then(|e| e.set_password(secret))
+            .is_ok();
+        if saved {
+            Ok(())
+        } else {
+            Err(SAVE_FAILED.into())
+        }
     }
     fn delete(&self, id: &str) -> Result<(), String> {
-        match keyring::Entry::new("app.mastervpn.profiles", id).and_then(|e| e.delete_credential()) {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err("Could not remove unused profile credentials. Unlock your keychain and retry credential cleanup.".into()),
-        }
+        #[cfg(windows)]
+        windows_vault::delete(&self.vault, id).map_err(|_| DELETE_FAILED.to_owned())?;
+        Self::delete_keyring_profile(id)
     }
     fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
         match keyring::Entry::new(LOGINS, id).and_then(|e| e.get_password()) {
@@ -56,6 +110,145 @@ impl CredentialStore for SystemKeychain {
             Err(_) => {
                 Err("Could not remove the saved password. Unlock your keychain and retry.".into())
             }
+        }
+    }
+}
+
+/// Profile secrets on Windows: one file per credential slot, encrypted with
+/// DPAPI for the signed-in user. Credential Manager is DPAPI-protected per user
+/// too, so this keeps its trust boundary without its size limit.
+#[cfg(windows)]
+pub(crate) mod windows_vault {
+    use std::{
+        fs, io,
+        io::Write,
+        path::{Path, PathBuf},
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::Cryptography::{
+            CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+        },
+    };
+    use zeroize::{Zeroize, Zeroizing};
+
+    fn path(vault: &Path, id: &str) -> io::Result<PathBuf> {
+        let id = super::credential_id(id).map_err(io::Error::other)?;
+        Ok(vault.join(format!("{id}.bin")))
+    }
+
+    /// Binds a blob to its slot, so a file copied to another id fails to decrypt.
+    fn entropy(id: &str) -> Vec<u8> {
+        let mut entropy = b"app.mastervpn.profiles\0".to_vec();
+        entropy.extend_from_slice(id.as_bytes());
+        entropy
+    }
+
+    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB {
+            cbData: data.len() as u32,
+            pbData: data.as_ptr().cast_mut(),
+        }
+    }
+
+    /// Copies a DPAPI output buffer, wipes it and frees it.
+    fn take(output: CRYPT_INTEGER_BLOB) -> Zeroizing<Vec<u8>> {
+        // SAFETY: DPAPI allocated `cbData` bytes at `pbData` with LocalAlloc.
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+            let copy = Zeroizing::new(bytes.to_vec());
+            bytes.zeroize();
+            LocalFree(output.pbData.cast());
+            copy
+        }
+    }
+
+    fn protect(id: &str, secret: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+        let entropy = entropy(id);
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY: the input blobs borrow live slices; DPAPI only reads them.
+        let ok = unsafe {
+            CryptProtectData(
+                &blob(secret),
+                ptr::null(),
+                &blob(&entropy),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(take(output))
+    }
+
+    fn unprotect(id: &str, data: &[u8]) -> io::Result<Zeroizing<Vec<u8>>> {
+        let entropy = entropy(id);
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+        // SAFETY: as in `protect`; no description is requested.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &blob(data),
+                ptr::null_mut(),
+                &blob(&entropy),
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(take(output))
+    }
+
+    /// Durable before it returns: the profile row that references this slot
+    /// is committed right after.
+    pub fn save(vault: &Path, id: &str, secret: &str) -> io::Result<()> {
+        let target = path(vault, id)?;
+        fs::create_dir_all(vault)?;
+        let sealed = protect(id, secret.as_bytes())?;
+        let temporary = target.with_extension("tmp");
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &target)
+    }
+
+    /// `None` when this slot has no vault file.
+    pub fn load(vault: &Path, id: &str) -> io::Result<Option<Zeroizing<String>>> {
+        let sealed = match fs::read(path(vault, id)?) {
+            Ok(sealed) => sealed,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut plain = unprotect(id, &sealed)?;
+        match String::from_utf8(std::mem::take(&mut *plain)) {
+            Ok(text) => Ok(Some(Zeroizing::new(text))),
+            Err(error) => {
+                error.into_bytes().zeroize();
+                Err(io::ErrorKind::InvalidData.into())
+            }
+        }
+    }
+
+    pub fn delete(vault: &Path, id: &str) -> io::Result<()> {
+        let target = path(vault, id)?;
+        let _ = fs::remove_file(target.with_extension("tmp"));
+        match fs::remove_file(target) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
         }
     }
 }

@@ -20,7 +20,7 @@
 //! | --- | --- | --- | --- |
 //! | 15 | permit | local interface = tunnel LUID | all four |
 //! | 14 | permit | loopback flag | all four |
-//! | 13 | permit | UDP to/from each WireGuard endpoint address:port | connect + recv of its family |
+//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound) | connect (+ recv for UDP) of its family |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
 //! | 11 | permit | DHCPv4 (UDP 68→67), DHCPv6 (UDP 546→547), NDP (ICMPv6 133–137) | connect + recv |
 //! | 10 | permit | remote address in a local network the user left off the tunnel | connect + recv |
@@ -46,7 +46,7 @@
 //! guarantee. Which one ships is a qualification decision (docs/windows.md).
 
 use ipnet::IpNet;
-use std::{io, mem, net::SocketAddr, ptr};
+use std::{io, mem, net::SocketAddr, path::Path, ptr};
 use windows_sys::{
     Win32::{
         Foundation::HANDLE,
@@ -54,11 +54,12 @@ use windows_sys::{
             Ndis::NET_LUID_LH,
             WindowsFilteringPlatform::{
                 FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB,
-                FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
-                FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8,
-                FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-                FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0,
-                FWPM_ACTION0_0, FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
+                FWP_CONDITION_VALUE0_0, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
+                FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
+                FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+                FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID,
+                FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE,
                 FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
                 FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
                 FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
@@ -68,12 +69,12 @@ use windows_sys::{
                 FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0,
                 FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
                 FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0,
-                FwpmFilterGetById0, FwpmFreeMemory0, FwpmProviderAdd0, FwpmProviderDeleteByKey0,
-                FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0,
-                FwpmTransactionBegin0, FwpmTransactionCommit0,
+                FwpmFilterGetById0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0,
+                FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
+                FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
             },
         },
-        Networking::WinSock::{IPPROTO_ICMPV6, IPPROTO_UDP},
+        Networking::WinSock::{IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP},
         System::Rpc::RPC_C_AUTHN_WINNT,
     },
     core::GUID,
@@ -138,11 +139,56 @@ pub enum Scope {
     Protected(Vec<IpNet>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Udp,
+    Tcp,
+}
+
+/// A VPN server the guard lets through outside the tunnel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub address: SocketAddr,
+    pub transport: Transport,
+    /// When set, only sockets of this program (its WFP application ID, from
+    /// [`application_id`]) may reach the server. WireGuardNT's sockets are
+    /// kernel sockets with no application, so WireGuard leaves this unset.
+    pub application: Option<Vec<u8>>,
+}
+
+impl Endpoint {
+    pub fn wireguard(address: SocketAddr) -> Self {
+        Self {
+            address,
+            transport: Transport::Udp,
+            application: None,
+        }
+    }
+}
+
+/// The WFP application ID of a program, for an endpoint permit scoped to it.
+pub fn application_id(path: &Path) -> io::Result<Vec<u8>> {
+    let name = wide(&path.to_string_lossy());
+    let mut blob: *mut FWP_BYTE_BLOB = ptr::null_mut();
+    // SAFETY: NUL-terminated path; the OS allocates `blob`, freed below.
+    check(unsafe { FwpmGetAppIdFromFileName0(name.as_ptr(), &mut blob) })?;
+    if blob.is_null() {
+        return Err(io::Error::other("WFP returned no application ID"));
+    }
+    // SAFETY: `blob` holds `size` bytes at `data`.
+    let id = unsafe { std::slice::from_raw_parts((*blob).data, (*blob).size as usize).to_vec() };
+    unsafe { FwpmFreeMemory0((&mut blob as *mut *mut FWP_BYTE_BLOB).cast()) };
+    if id.is_empty() {
+        return Err(io::Error::other("WFP returned an empty application ID"));
+    }
+    Ok(id)
+}
+
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub scope: Scope,
-    /// Resolved WireGuard endpoints; their UDP transport stays allowed.
-    pub endpoints: Vec<SocketAddr>,
+    /// VPN servers whose transport stays allowed outside the tunnel.
+    pub endpoints: Vec<Endpoint>,
     /// Local networks the user chose to leave off the tunnel.
     pub local: Vec<IpNet>,
 }
@@ -344,8 +390,11 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Condition {
     LocalInterface(u64),
+    /// `FWPM_CONDITION_ALE_APP_ID`: the program that owns the socket.
+    Application(Vec<u8>),
     Loopback,
     RemoteNetwork(IpNet),
     RemotePort(u16),
@@ -363,15 +412,17 @@ enum Condition {
 #[allow(clippy::vec_box)]
 struct Storage {
     u64s: Vec<Box<u64>>,
+    blobs: Vec<Box<FWP_BYTE_BLOB>>,
+    bytes: Vec<Box<[u8]>>,
     v4: Vec<Box<FWP_V4_ADDR_AND_MASK>>,
     v6: Vec<Box<FWP_V6_ADDR_AND_MASK>>,
 }
 
 impl Storage {
     fn condition(&mut self, condition: &Condition) -> FWPM_FILTER_CONDITION0 {
-        let (field, match_type, r#type, value) = match *condition {
+        let (field, match_type, r#type, value) = match condition {
             Condition::LocalInterface(luid) => {
-                let mut boxed = Box::new(luid);
+                let mut boxed = Box::new(*luid);
                 let pointer: *mut u64 = &mut *boxed;
                 self.u64s.push(boxed);
                 (
@@ -379,6 +430,22 @@ impl Storage {
                     FWP_MATCH_EQUAL,
                     FWP_UINT64,
                     FWP_CONDITION_VALUE0_0 { uint64: pointer },
+                )
+            }
+            Condition::Application(id) => {
+                let mut bytes: Box<[u8]> = id.clone().into_boxed_slice();
+                let mut blob = Box::new(FWP_BYTE_BLOB {
+                    size: bytes.len() as u32,
+                    data: bytes.as_mut_ptr(),
+                });
+                let pointer: *mut FWP_BYTE_BLOB = &mut *blob;
+                self.bytes.push(bytes);
+                self.blobs.push(blob);
+                (
+                    FWPM_CONDITION_ALE_APP_ID,
+                    FWP_MATCH_EQUAL,
+                    FWP_BYTE_BLOB_TYPE,
+                    FWP_CONDITION_VALUE0_0 { byteBlob: pointer },
                 )
             }
             Condition::Loopback => (
@@ -426,19 +493,19 @@ impl Storage {
                 FWPM_CONDITION_IP_REMOTE_PORT,
                 FWP_MATCH_EQUAL,
                 FWP_UINT16,
-                FWP_CONDITION_VALUE0_0 { uint16: port },
+                FWP_CONDITION_VALUE0_0 { uint16: *port },
             ),
             Condition::LocalPort(port) | Condition::IcmpType(port) => (
                 FWPM_CONDITION_IP_LOCAL_PORT,
                 FWP_MATCH_EQUAL,
                 FWP_UINT16,
-                FWP_CONDITION_VALUE0_0 { uint16: port },
+                FWP_CONDITION_VALUE0_0 { uint16: *port },
             ),
             Condition::Protocol(protocol) => (
                 FWPM_CONDITION_IP_PROTOCOL,
                 FWP_MATCH_EQUAL,
                 FWP_UINT8,
-                FWP_CONDITION_VALUE0_0 { uint8: protocol },
+                FWP_CONDITION_VALUE0_0 { uint8: *protocol },
             ),
         };
         FWPM_FILTER_CONDITION0 {
@@ -473,18 +540,34 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
             action: FWP_ACTION_PERMIT,
             conditions: vec![Condition::Loopback],
         });
-        for endpoint in policy.endpoints.iter().filter(|e| e.is_ipv6() == v6) {
-            let host = IpNet::from(endpoint.ip());
+        for endpoint in policy
+            .endpoints
+            .iter()
+            .filter(|e| e.address.is_ipv6() == v6)
+        {
+            // A TCP connection is authorized once, outbound; UDP replies are
+            // also checked inbound.
+            if endpoint.transport == Transport::Tcp && !layer.connect {
+                continue;
+            }
+            let protocol = match endpoint.transport {
+                Transport::Udp => IPPROTO_UDP,
+                Transport::Tcp => IPPROTO_TCP,
+            };
+            let mut conditions = vec![
+                Condition::RemoteNetwork(IpNet::from(endpoint.address.ip())),
+                Condition::RemotePort(endpoint.address.port()),
+                Condition::Protocol(protocol as u8),
+            ];
+            if let Some(application) = &endpoint.application {
+                conditions.push(Condition::Application(application.clone()));
+            }
             rules.push(Rule {
-                name: "MasterVPN permit WireGuard endpoint",
+                name: "MasterVPN permit VPN server",
                 layer,
                 weight: 13,
                 action: FWP_ACTION_PERMIT,
-                conditions: vec![
-                    Condition::RemoteNetwork(host),
-                    Condition::RemotePort(endpoint.port()),
-                    Condition::Protocol(IPPROTO_UDP as u8),
-                ],
+                conditions,
             });
         }
         if layer.connect {
@@ -655,17 +738,21 @@ impl Guard {
 }
 
 fn remove_all(engine: &Engine) -> io::Result<()> {
+    // Name the failing call: BFE's codes alone do not say which one it was.
+    let step = |what: &'static str| {
+        move |error: io::Error| io::Error::new(error.kind(), format!("{what}: {error}"))
+    };
     engine.transaction(|engine| {
-        for id in engine.owned()? {
-            engine.delete(id)?;
+        for id in engine.owned().map_err(step("enumerating filters"))? {
+            engine.delete(id).map_err(step("deleting a filter"))?;
         }
         match unsafe { FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER_KEY) } {
             0 | SUBLAYER_NOT_FOUND => {}
-            code => check(code)?,
+            code => check(code).map_err(step("deleting the sublayer"))?,
         }
         match unsafe { FwpmProviderDeleteByKey0(engine.0, &PROVIDER_KEY) } {
             0 | PROVIDER_NOT_FOUND => Ok(()),
-            code => check(code),
+            code => check(code).map_err(step("deleting the provider")),
         }
     })
 }
@@ -673,10 +760,95 @@ fn remove_all(engine: &Engine) -> io::Result<()> {
 /// "Restore networking": remove every MasterVPN filter, sublayer and provider
 /// left by a crashed or replaced service. Touches nothing else.
 pub fn remove_owned() -> io::Result<()> {
-    remove_all(&Engine::open(Persistence::Dynamic)?)
+    // A dynamic session may not delete objects added by a non-dynamic one
+    // (FWP_E_DYNAMIC_SESSION_IN_PROGRESS), which is how the guard is armed.
+    remove_all(&Engine::open(Persistence::UntilReboot)?)
 }
 
 /// Whether filters from an earlier session are installed (startup recovery).
 pub fn retained() -> io::Result<bool> {
     Ok(!Engine::open(Persistence::Dynamic)?.owned()?.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint_rules(policy: &Policy) -> Vec<(bool, bool, Vec<Condition>)> {
+        base_rules(policy)
+            .into_iter()
+            .filter(|rule| rule.weight == 13)
+            .map(|rule| (rule.layer.v6, rule.layer.connect, rule.conditions))
+            .collect()
+    }
+
+    fn policy(endpoints: Vec<Endpoint>) -> Policy {
+        Policy {
+            scope: Scope::Full,
+            endpoints,
+            local: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wireguard_endpoints_permit_udp_both_ways_for_any_program() {
+        let rules = endpoint_rules(&policy(vec![Endpoint::wireguard(
+            "192.0.2.10:51820".parse().unwrap(),
+        )]));
+        assert_eq!(rules.len(), 2);
+        for (v6, _, conditions) in &rules {
+            assert!(!v6);
+            assert_eq!(
+                conditions,
+                &vec![
+                    Condition::RemoteNetwork("192.0.2.10/32".parse().unwrap()),
+                    Condition::RemotePort(51820),
+                    Condition::Protocol(IPPROTO_UDP as u8),
+                ]
+            );
+        }
+        assert!(rules.iter().any(|rule| rule.1) && rules.iter().any(|rule| !rule.1));
+    }
+
+    #[test]
+    fn openvpn_endpoints_are_scoped_to_the_service() {
+        let application = vec![1, 2, 3, 4];
+        let tcp = endpoint_rules(&policy(vec![Endpoint {
+            address: "[2001:db8::1]:443".parse().unwrap(),
+            transport: Transport::Tcp,
+            application: Some(application.clone()),
+        }]));
+        // TCP: outbound authorization only, IPv6 layer only.
+        assert_eq!(tcp.len(), 1);
+        assert!(tcp[0].0 && tcp[0].1);
+        assert!(tcp[0].2.contains(&Condition::Protocol(IPPROTO_TCP as u8)));
+        assert!(
+            tcp[0]
+                .2
+                .contains(&Condition::Application(application.clone()))
+        );
+        let udp = endpoint_rules(&policy(vec![Endpoint {
+            address: "198.51.100.1:1194".parse().unwrap(),
+            transport: Transport::Udp,
+            application: Some(application.clone()),
+        }]));
+        assert_eq!(udp.len(), 2);
+        assert!(udp.iter().all(|rule| {
+            rule.2
+                .contains(&Condition::Application(application.clone()))
+        }));
+    }
+
+    #[test]
+    fn the_endpoint_permit_outranks_the_dns_block() {
+        let rules = base_rules(&policy(vec![Endpoint::wireguard(
+            "192.0.2.10:53".parse().unwrap(),
+        )]));
+        let permit = rules.iter().find(|rule| rule.weight == 13).unwrap();
+        let block = rules
+            .iter()
+            .find(|rule| rule.name == "MasterVPN block off-tunnel DNS")
+            .unwrap();
+        assert!(permit.weight > block.weight);
+    }
 }

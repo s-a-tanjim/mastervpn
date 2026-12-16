@@ -167,7 +167,15 @@ pub async fn serve(
         let controller = controller.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            let _ = tokio::time::timeout(DEADLINE, handle(&controller, client)).await;
+            match tokio::time::timeout(DEADLINE, handle(&controller, client)).await {
+                Err(_) => {
+                    crate::log_warn!("request", "A request exceeded its five second deadline.");
+                }
+                Ok(Err(error)) => {
+                    crate::log_warn!("request", "A request ended without a reply: {error}");
+                }
+                Ok(Ok(())) => {}
+            }
         });
     };
     tasks.abort_all();
@@ -199,8 +207,22 @@ async fn handle(
     let response = DECISION
         .scope(decision, controller.handle_peer(peer, request))
         .await;
-    frame::write(&mut pipe, &response).await?;
+    if let Err(error) = frame::write(&mut pipe, &response).await {
+        // The envelope hides why: say whether the reply itself would not encode.
+        if let Err(cause) = serde_json::to_vec(&response) {
+            crate::log_error!("request", "The reply could not be encoded: {cause}");
+        } else {
+            crate::log_warn!("request", "The reply could not be written: {error}");
+        }
+        return Err(error);
+    }
     pipe.flush().await?;
+    // `DisconnectNamedPipe` discards what the client has not read yet, and
+    // tokio's flush does not wait for the client: a reply larger than the pipe
+    // buffer (about 4 KiB) was cut off. The client closes its end after it has
+    // read the reply, which ends this read; the connection deadline bounds it.
+    let mut closed = [0u8; 1];
+    let _ = pipe.read(&mut closed).await;
     let _ = pipe.disconnect();
     Ok(())
 }

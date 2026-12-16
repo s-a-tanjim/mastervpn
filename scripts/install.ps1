@@ -49,12 +49,14 @@ try {
     }
 
     # Installing the service needs administrator rights; Windows asks for them.
+    # The log lives outside $work so it survives a failed install.
+    $log = Join-Path ([IO.Path]::GetTempPath()) 'mastervpn-install.log'
     $installer = Join-Path $env:SystemRoot 'System32\msiexec.exe'
-    $process = Start-Process $installer -Verb RunAs -ArgumentList "/i `"$msi`" /passive /norestart" -Wait -PassThru
+    $process = Start-Process $installer -Verb RunAs -ArgumentList "/i `"$msi`" /passive /norestart /l*v `"$log`"" -Wait -PassThru
     if ($process.ExitCode -eq 3010) {
         Write-Host 'MasterVPN installed. Windows requests a restart.'
     } elseif ($process.ExitCode -ne 0) {
-        throw "Windows Installer exited with code $($process.ExitCode)."
+        throw "Windows Installer exited with code $($process.ExitCode). Log: $log"
     } else {
         Write-Host "Installed MasterVPN $version."
     }

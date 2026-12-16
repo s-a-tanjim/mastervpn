@@ -1,0 +1,5 @@
+# Link the MSVC C runtime statically: a clean Windows has no Visual C++
+# Redistributable, and without it mastervpn-service.exe cannot load, so the
+# MSI fails to start the service (error 1920, then 1603).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

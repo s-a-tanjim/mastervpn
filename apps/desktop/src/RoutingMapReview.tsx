@@ -1,4 +1,5 @@
 import { domainSentence, type ConnectRouting } from "./routing-plan";
+import { Badge } from "@/components/ui/badge";
 import { Chips } from "@/components/app/chips";
 import { FormWarning, HelpText } from "@/components/app/form-field";
 
@@ -14,6 +15,8 @@ export function RoutingMapReview({
 }) {
   if (!routing) return null;
   const destinations = routing.destinations;
+  if (routing.unsupported)
+    return <Badge variant="outline">Name rules unsupported</Badge>;
   if (!destinations)
     return (
       <FormWarning>

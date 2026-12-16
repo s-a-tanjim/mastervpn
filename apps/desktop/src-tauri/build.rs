@@ -2,6 +2,8 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "take_tray_action",
+            "close_to_tray",
+            "set_close_to_tray",
             "request_desktop_quit",
             "pending_desktop_quit",
             "cancel_desktop_quit",

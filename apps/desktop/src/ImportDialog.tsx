@@ -355,6 +355,21 @@ export function ImportDialog({
                   ? "Proposed by the server"
                   : "Not specified")}
             </Detail>
+            {(preview.serverChecks ?? []).length > 0 && (
+              <Detail label="Server check">
+                <ul className="grid gap-1">
+                  {preview.serverChecks.map((check) => (
+                    <li
+                      key={check.option}
+                      className="flex flex-wrap items-center gap-2"
+                    >
+                      <span className="network-value">{check.option}</span>
+                      {check.added && <Badge variant="secondary">Added</Badge>}
+                    </li>
+                  ))}
+                </ul>
+              </Detail>
+            )}
           </dl>
           {preview.summary.warnings.map((warning) => (
             <FormWarning key={warning}>{warning}</FormWarning>

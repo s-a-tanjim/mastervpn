@@ -42,8 +42,8 @@ class Harness(unittest.TestCase):
         session.certificates(cls.directory)
         cls.native = ctypes.CDLL(os.environ['MASTERVPN_OPENVPN_LIBRARY'])
         cls.native.mvp_ovpn_abi_version.restype = ctypes.c_uint32
-        if cls.native.mvp_ovpn_abi_version() != 12:
-            raise RuntimeError('Fixture check requires native ABI 12.')
+        if cls.native.mvp_ovpn_abi_version() != 13:
+            raise RuntimeError('Fixture check requires native ABI 13.')
         cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
         cls.native.mvp_ovpn_create.restype = ctypes.c_int
         cls.native.mvp_ovpn_destroy.argtypes = [ctypes.c_void_p]
@@ -84,9 +84,9 @@ class Harness(unittest.TestCase):
     def test_openvpn_parses_server_options_without_starting_networking(self):
         for protocol in session.PROTOCOLS:
             for full in (False, True):
-                for negative in (None, 'issuer', 'directive', 'routes'):
+                for negative, unoffered in ((None, False), ('issuer', False), ('directive', False), (None, True)):
                     config = self.directory / 'server.conf'
-                    config.write_text(session.server_config(self.directory, protocol, full, negative))
+                    config.write_text(session.server_config(self.directory, protocol, full, negative, unoffered=unoffered))
                     # OpenVPN parses options, then exits to list ciphers before
                     # initialization. This is not a server or negotiation test.
                     session.run('openvpn', '--config', str(config), '--show-ciphers')

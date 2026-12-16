@@ -1,13 +1,13 @@
 # UNVERIFIED on a real Windows machine: built by CI (release.yml), never installed.
 # See docs/windows.md.
 #
-# Builds the Windows x64 MSI: the desktop app (Tauri), the networking service and
-# the pinned WireGuardNT driver library, into
+# Builds the Windows x64 MSI: the desktop app (Tauri), the networking service,
+# the pinned WireGuardNT and Wintun driver libraries and the OpenVPN engine, into
 #   target\release-artifacts\mastervpn-<version>-windows-x64.msi
 # (the name scripts\install.ps1 looks for).
 #
 # Signing is optional so CI can build a test installer. Set both to sign our
-# binaries and the MSI (never the upstream wireguard.dll):
+# binaries and the MSI (never the upstream wireguard.dll or wintun.dll):
 #   MASTERVPN_SIGN_CERT_SHA1   Thumbprint of the code-signing certificate in the
 #                              build machine's store or HSM.
 #   MASTERVPN_TIMESTAMP_URL    RFC 3161 timestamp server of the certificate vendor.
@@ -15,13 +15,20 @@
 #
 # WireGuardNT is pinned below. Set MASTERVPN_WIREGUARD_NT_ZIP to use a local copy
 # of the same archive instead of downloading it; the hash and the upstream
-# Authenticode signature are checked either way.
+# Authenticode signature are checked either way. MASTERVPN_WINTUN_ZIP does the
+# same for Wintun.
+#
+# The OpenVPN engine (mastervpn_openvpn.dll) is built by build-openvpn.ps1, or
+# taken from MASTERVPN_OPENVPN_DLL when CI built it in an earlier job.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $WireGuardNtVersion = '1.1'
 $WireGuardNtSha256 = 'dceb30a9bc4be48cce0f74160fc88a585a2c2627366e8f846fc6658f9038dace'
 $WireGuardNtUrl = "https://download.wireguard.com/wireguard-nt/wireguard-nt-$WireGuardNtVersion.zip"
+$WintunVersion = '0.14.1'
+$WintunSha256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+$WintunUrl = "https://www.wintun.net/builds/wintun-$WintunVersion.zip"
 
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $stage = Join-Path $root 'target\windows-stage'
@@ -44,24 +51,51 @@ function Sign-File([string] $path) {
     if ($LASTEXITCODE -ne 0) { throw "signtool failed for $path" }
 }
 
-# 1. WireGuardNT: verify the pinned archive, then the upstream signature.
-$zip = $env:MASTERVPN_WIREGUARD_NT_ZIP
-if (-not $zip) {
-    $zip = Join-Path $stage "wireguard-nt-$WireGuardNtVersion.zip"
-    Invoke-WebRequest -UseBasicParsing -Uri $WireGuardNtUrl -OutFile $zip
+# A clean Windows has no Visual C++ Redistributable, so our binaries must link
+# the C runtime statically (.cargo/config.toml). An import of these DLLs means
+# the exe cannot start there.
+function Assert-StaticCrt([string] $path) {
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($path))
+    if ($text -match '(?i)(vcruntime140(_1)?|msvcp140)\.dll') {
+        throw "$path imports $($Matches[0]); it would not start without the Visual C++ Redistributable."
+    }
 }
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-if ($hash -ne $WireGuardNtSha256.ToUpperInvariant()) {
-    throw "wireguard-nt archive does not match the pinned SHA-256 (got $hash)."
+
+# Verify a pinned upstream archive, then the WireGuard LLC signature of the
+# DLL inside it, and stage that DLL unchanged.
+function Stage-UpstreamDll([string] $name, [string] $local, [string] $url, [string] $sha256, [string] $inner) {
+    $zip = $local
+    if (-not $zip) {
+        $zip = Join-Path $stage "$name.zip"
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+    }
+    $hash = (Get-FileHash $zip -Algorithm SHA256).Hash
+    if ($hash -ne $sha256.ToUpperInvariant()) {
+        throw "$name archive does not match the pinned SHA-256 (got $hash)."
+    }
+    $extract = Join-Path $stage $name
+    Expand-Archive -Force $zip $extract
+    $dll = Join-Path $extract $inner
+    $signature = Get-AuthenticodeSignature $dll
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'WireGuard LLC') {
+        throw "$dll is not validly signed by WireGuard LLC (status $($signature.Status))."
+    }
+    Copy-Item $dll $stage
 }
-$extract = Join-Path $stage 'wireguard-nt'
-Expand-Archive -Force $zip $extract
-$dll = Join-Path $extract 'wireguard-nt\bin\amd64\wireguard.dll'
-$signature = Get-AuthenticodeSignature $dll
-if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'WireGuard LLC') {
-    throw "wireguard.dll is not validly signed by WireGuard LLC (status $($signature.Status))."
+
+# 1. WireGuardNT and Wintun.
+Stage-UpstreamDll 'wireguard-nt' $env:MASTERVPN_WIREGUARD_NT_ZIP $WireGuardNtUrl $WireGuardNtSha256 `
+    'wireguard-nt\bin\amd64\wireguard.dll'
+Stage-UpstreamDll 'wintun' $env:MASTERVPN_WINTUN_ZIP $WintunUrl $WintunSha256 'wintun\bin\amd64\wintun.dll'
+
+# 1b. OpenVPN engine.
+$openvpn = $env:MASTERVPN_OPENVPN_DLL
+if (-not $openvpn) {
+    $openvpn = (& (Join-Path $PSScriptRoot 'build-openvpn.ps1') | Select-Object -Last 1)
 }
-Copy-Item $dll $stage
+Assert-StaticCrt $openvpn
+Copy-Item $openvpn (Join-Path $stage 'mastervpn_openvpn.dll')
+Sign-File (Join-Path $stage 'mastervpn_openvpn.dll')
 
 # 2. Controller service.
 Push-Location $root
@@ -69,6 +103,7 @@ try {
     cargo build --release --locked -p mastervpn-service
     if ($LASTEXITCODE -ne 0) { throw 'cargo build failed for mastervpn-service.' }
 } finally { Pop-Location }
+Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-service.exe')
 Copy-Item (Join-Path $root 'target\release\mastervpn-service.exe') $stage
 Sign-File (Join-Path $stage 'mastervpn-service.exe')
 
@@ -82,6 +117,7 @@ try {
     npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 } finally { Pop-Location }
+Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-desktop.exe')
 
 # 4. Name, sign and record the MSI.
 $version = (Get-Content (Join-Path $root 'apps\desktop\src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version

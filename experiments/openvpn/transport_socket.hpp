@@ -85,11 +85,88 @@ public:
     }
     void close() { fd_.reset(); }
 };
+using PlatformTransportSocket = LinuxTransportSocket;
+#elif defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+// UNVERIFIED on Windows: built by CI, not yet run against a server.
+// Core's thread is blocked in socket_protect while the host reviews, so the raw
+// SOCKET stays valid without a duplicate. This class never closes it.
+class WindowsTransportSocket {
+    SOCKET socket_ = INVALID_SOCKET;
+    struct Facts {
+        int family = 0, type = 0, protocol = 0;
+        BOOL listening = FALSE;
+        DWORD interface_index = 0;
+        bool unconnected = false, unbound = false;
+    };
+    static bool inspect(SOCKET socket, int family, Facts &out) {
+        out = {};
+        WSAPROTOCOL_INFOW info{};
+        int length = sizeof(info);
+        if (::getsockopt(socket, SOL_SOCKET, SO_PROTOCOL_INFOW, reinterpret_cast<char *>(&info), &length) != 0
+            || length != sizeof(info)) return false;
+        out.family = info.iAddressFamily; out.type = info.iSocketType; out.protocol = info.iProtocol;
+        length = sizeof(out.listening);
+        if (::getsockopt(socket, SOL_SOCKET, SO_ACCEPTCONN, reinterpret_cast<char *>(&out.listening), &length) != 0
+            && ::WSAGetLastError() != WSAENOPROTOOPT) return false; // UDP sockets have no listen state.
+        sockaddr_storage address{};
+        length = sizeof(address);
+        out.unconnected = ::getpeername(socket, reinterpret_cast<sockaddr *>(&address), &length) != 0
+            && ::WSAGetLastError() == WSAENOTCONN;
+        length = sizeof(address);
+        // An unbound Windows socket has no name: getsockname fails with WSAEINVAL.
+        out.unbound = ::getsockname(socket, reinterpret_cast<sockaddr *>(&address), &length) != 0
+            && ::WSAGetLastError() == WSAEINVAL;
+        DWORD value = 0;
+        length = sizeof(value);
+        const int level = family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6;
+        const int name = family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF;
+        if (::getsockopt(socket, level, name, reinterpret_cast<char *>(&value), &length) != 0
+            || length != sizeof(value)) return false;
+        // IPv4 sets the index in network byte order, but getsockopt returns it in
+        // host order (observed on Windows 11); IPv6 uses host order both ways.
+        out.interface_index = value;
+        return true;
+    }
+    static bool matches(const Facts &facts, const mvp_transport_target &target, DWORD index = 0) {
+        return facts.unconnected && facts.unbound && !facts.listening && facts.interface_index == index
+            && facts.family == (target.remote.family == 4 ? AF_INET : AF_INET6)
+            && facts.type == (target.protocol == MVP_TRANSPORT_TCP ? SOCK_STREAM : SOCK_DGRAM)
+            && facts.protocol == static_cast<int>(target.protocol);
+    }
+public:
+    bool capture(SOCKET socket, mvp_transport_offer &offer) {
+        socket_ = socket;
+        Facts facts;
+        const int family = offer.target.remote.family == 4 ? AF_INET : AF_INET6;
+        if (socket == INVALID_SOCKET || !inspect(socket, family, facts) || !matches(facts, offer.target)) {
+            close(); return false;
+        }
+        return true;
+    }
+    // `index` is the physical interface the host chose; zero is refused.
+    bool approve(const mvp_transport_offer &offer, uint32_t index) {
+        if (!index || socket_ == INVALID_SOCKET) return false;
+        const int family = offer.target.remote.family == 4 ? AF_INET : AF_INET6;
+        Facts facts;
+        if (!inspect(socket_, family, facts) || !matches(facts, offer.target)) return false;
+        const DWORD value = family == AF_INET ? htonl(index) : index;
+        if (::setsockopt(socket_, family == AF_INET ? IPPROTO_IP : IPPROTO_IPV6,
+                family == AF_INET ? IP_UNICAST_IF : IPV6_UNICAST_IF,
+                reinterpret_cast<const char *>(&value), sizeof(value)) != 0) return false;
+        return inspect(socket_, family, facts) && matches(facts, offer.target, index);
+    }
+    void close() { socket_ = INVALID_SOCKET; }
+};
+using PlatformTransportSocket = WindowsTransportSocket;
 #else
-class LinuxTransportSocket {
+class UnsupportedTransportSocket {
 public:
     bool capture(int, mvp_transport_offer &) { return false; }
     bool approve(const mvp_transport_offer &, uint32_t) { return false; }
     void close() {}
 };
+using PlatformTransportSocket = UnsupportedTransportSocket;
 #endif

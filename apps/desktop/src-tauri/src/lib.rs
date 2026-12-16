@@ -1,3 +1,4 @@
+mod background;
 mod diagnostics;
 mod direct;
 #[cfg(test)]
@@ -124,6 +125,7 @@ fn review_import(
     let preview = ImportPreview {
         token: token.clone(),
         summary,
+        server_checks: profile.server_checks(),
     };
     state.pending = Some(PendingImport {
         token,
@@ -434,6 +436,10 @@ fn controller_status(
         .as_ref()
         .map(|status| status.supported_protocols.clone())
         .unwrap_or_default();
+    let supported_features = result
+        .as_ref()
+        .map(|status| status.supported_features.clone())
+        .unwrap_or_default();
     let (connection, mut checks, controller_check) = match result {
         Ok(status) => (
             Some(status.connection),
@@ -476,6 +482,7 @@ fn controller_status(
         controller_available: available,
         controller_reachable: connection.is_some(),
         supported_protocols,
+        supported_features,
         connection,
         checks,
         message: if available { "MasterVPN can connect through the system controller." }
@@ -485,7 +492,13 @@ fn controller_status(
 
 pub fn run() {
     tauri::Builder::default()
+        // First, so a second launch exits before opening the profile store; it
+        // brings back the running window instead, even one hidden to the tray.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            tray::show(app)
+        }))
         .manage(quit::QuitState::default())
+        .manage(background::BackgroundState::default())
         .manage(tray::TrayState::default())
         .manage(direct::SharedMeter::default())
         .setup(|app| {
@@ -496,17 +509,20 @@ pub fn run() {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
             }
-            let profiles =
-                ProfileStore::open(&directory, SystemKeychain).map_err(std::io::Error::other)?;
+            let profiles = ProfileStore::open(&directory, SystemKeychain::new(&directory))
+                .map_err(std::io::Error::other)?;
             app.manage(Arc::new(Mutex::new(DesktopState {
                 profiles,
                 pending: None,
             })));
+            background::load(&app.state(), &directory);
             let _ = tray::install(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             tray::take_tray_action,
+            background::close_to_tray,
+            background::set_close_to_tray,
             quit::request_desktop_quit,
             quit::pending_desktop_quit,
             quit::cancel_desktop_quit,
@@ -592,16 +608,22 @@ mod tests {
             version: "test".into(),
             tunnel_available: true,
             supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+            supported_features: vec![mastervpn_core::model::ControllerFeature::SplitDns],
             checks: vec![],
             connection: reported.clone(),
         }));
         assert!(status.controller_reachable);
+        assert_eq!(
+            status.supported_features,
+            [mastervpn_core::model::ControllerFeature::SplitDns]
+        );
         assert_eq!(status.connection, Some(reported));
         assert_eq!(status.controller_available, network::ENABLED);
         assert_eq!(status.checks[0].state, CheckState::Detected);
         let status =
             controller_status(Err(mastervpn_ipc::client::ClientError::UntrustedController));
         assert!(!status.controller_reachable);
+        assert!(status.supported_features.is_empty());
         assert!(status.connection.is_none());
         assert!(!status.controller_available);
         assert_eq!(status.checks[0].state, CheckState::Denied);
@@ -609,8 +631,11 @@ mod tests {
 
     pub(super) fn app() -> tauri::App<tauri::test::MockRuntime> {
         let app = tauri::test::mock_app();
-        let profiles =
-            ProfileStore::new(Connection::open_in_memory().unwrap(), SystemKeychain).unwrap();
+        let profiles = ProfileStore::new(
+            Connection::open_in_memory().unwrap(),
+            SystemKeychain::for_tests(),
+        )
+        .unwrap();
         app.manage(Arc::new(Mutex::new(DesktopState {
             profiles,
             pending: None,

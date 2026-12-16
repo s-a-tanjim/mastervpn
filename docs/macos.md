@@ -110,7 +110,7 @@ Logs are in `/Library/Logs/MasterVPN` (root:admin, 0750). `service.log` rotates;
 ## Known gaps
 
 - Hostname endpoints are looked up only when the user approved it, before any guard exists.
-- Name rules, split DNS and replacement DNS servers are refused.
+- Name rules, split DNS, blocking app DNS and replacement DNS servers are refused. Status reports `supportedFeatures: []`, so the desktop hides those controls and does not send them.
 - The installer package is unsigned unless the identity variables are set.
 
 ## Must still be proven on a real Mac

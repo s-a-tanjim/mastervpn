@@ -35,7 +35,7 @@ Original input, directive tokens, normalized configuration, and decoded material
 
 ## Accepted configuration
 
-A completed profile requires `client`, `dev tun`, at least one `remote`, a server certificate check (`remote-cert-tls server` or a server-authentication `remote-cert-eku`), and CA material. Authentication requires argument-free `auth-user-pass`, a certificate/key pair, or both. A static challenge additionally requires `auth-user-pass`. Missing CA/client material can be supplied through the explicit selection step below; saved source always contains inline blocks.
+A completed profile requires `client`, `dev tun`, at least one `remote`, a server certificate check (`remote-cert-tls server` or a server-authentication `remote-cert-eku`), and CA material. A file with neither check, which OpenVPN itself allows and many published profiles (VPN Gate's among them) ship, gains `remote-cert-tls server` on import; without it any certificate from the profile's CA, a client certificate included, would pass as the server. The import review lists the profile's server checks in `ImportPreview.serverChecks` and marks the added one. Authentication requires argument-free `auth-user-pass`, a certificate/key pair, or both. A static challenge additionally requires `auth-user-pass`. Missing CA/client material can be supplied through the explicit selection step below; saved source always contains inline blocks.
 
 | Directive | Accepted form |
 | --- | --- |
@@ -45,6 +45,7 @@ A completed profile requires `client`, `dev tun`, at least one `remote`, a serve
 | `remote` | Host, optional port, optional transport. One to eight entries; default port 1194. Transport overrides `proto` for that entry. |
 | `remote-cert-tls` | `server` only. |
 | `remote-cert-eku` | `"TLS Web Server Authentication"` or `1.3.6.1.5.5.7.3.1` only, the forms OpenVPN Core compares. Passed to the engine unchanged; it checks extended key usage without the key-usage half of `remote-cert-tls`. |
+| `verify-x509-name` | A value of 1 to 256 bytes and an optional type: `subject` (the default; the full subject, e.g. `"C=US, O=Example, CN=vpn.example.com"`), `name` (the leaf certificate's CN, exactly) or `name-prefix` (a CN prefix). Core compares the CN without wildcard matching, so a server with a `*.example.com` certificate whose CN is `example.com` needs `verify-x509-name example.com name`. Kept beside, not instead of, the certificate-type check. |
 | `cipher` | `AES-128-GCM`, `AES-256-GCM`, or `CHACHA20-POLY1305`. With [legacy consent](#legacy-encryption), also `AES-128-CBC`, `AES-192-CBC`, or `AES-256-CBC`. |
 | `data-ciphers` | One to three distinct accepted cipher names separated by colons; up to six with legacy consent. |
 | `auth` | `SHA256`, `SHA384`, or `SHA512`. With legacy consent, also `SHA1`. |
@@ -80,7 +81,7 @@ The [X.509 parser API](https://docs.rs/x509-cert/0.3.0/x509_cert/certificate/str
 
 ### Legacy encryption
 
-Older OpenVPN and SoftEther servers (many public VPN Gate relays among them) offer only AES-CBC with an HMAC. Such a profile is refused by default. When the only obstacle is its data-channel algorithms, `preview_import` returns `needsLegacyCrypto` with the algorithm names and keeps nothing pending. Other problems, such as a missing `remote-cert-tls`, are reported as ordinary errors because consent would not fix them. The import dialog explains the weaker protection and offers an opt-in for that one profile; the file is then checked again with `allowLegacyCrypto`.
+Older OpenVPN and SoftEther servers (many public VPN Gate relays among them) offer only AES-CBC with an HMAC. Such a profile is refused by default. When the only obstacle is its data-channel algorithms, `preview_import` returns `needsLegacyCrypto` with the algorithm names and keeps nothing pending. Other problems, such as a missing `dev tun`, are reported as ordinary errors because consent would not fix them. The import dialog explains the weaker protection and offers an opt-in for that one profile; the file is then checked again with `allowLegacyCrypto`.
 
 Consent widens only `cipher`/`data-ciphers` to AES-CBC and `auth` to `SHA1`. `BF-CBC`, other 64-bit block ciphers, `MD5`, `none` and everything else stay refused. A profile that names a legacy algorithm stores `legacyCrypto: true` in its summary with a review warning. Consent on a modern profile records nothing. The flag is the consent record: stored profiles are reparsed with it, and the reparse must reproduce the stored summary, so a stored source that gains a legacy algorithm without consent no longer loads. Remote edits keep the flag. The connect dialog repeats the warning, and the controller reparses the source only with the `allowLegacyCrypto` field of the connect request.
 

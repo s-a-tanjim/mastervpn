@@ -13,7 +13,7 @@ void require(bool condition) { if (!condition) std::abort(); }
 // resolves a hostname, or approves a socket/TUN; every accepted handle is destroyed.
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size > 256 * 1024 + 1) return 0;
-    require(mvp_ovpn_abi_version() == 12);
+    require(mvp_ovpn_abi_version() == 13);
     mvp_ovpn *client = nullptr;
     mvp_profile_info info;
     std::memset(&info, 0xff, sizeof(info));

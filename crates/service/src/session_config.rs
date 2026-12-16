@@ -2,8 +2,8 @@
 //! Windows and macOS controllers. Linux has its own richer configuration.
 //!
 //! Name rules (domain routing), split DNS and replacement DNS servers are not
-//! built for these controllers; a request that needs them is refused, never
-//! ignored.
+//! built for these controllers. [`FEATURES`] is what they report in Status;
+//! a request that needs anything else is refused, never ignored.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use ipnet::IpNet;
@@ -13,12 +13,44 @@ use mastervpn_core::{
     policy::{RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
+use mastervpn_ipc::ControllerFeature;
 use std::{
     error::Error,
     net::{IpAddr, SocketAddr},
     sync::OnceLock,
 };
 use zeroize::Zeroizing;
+
+/// The features the Windows and macOS controllers build, reported in Status
+/// and enforced by [`refuse_unsupported`].
+pub(crate) const FEATURES: &[ControllerFeature] = &[];
+
+/// Refuse a request that needs a feature outside `supported`. The desktop
+/// does not send those; this is the backstop.
+pub(crate) fn refuse_unsupported(
+    supported: &[ControllerFeature],
+    domains: Option<&mastervpn_ipc::DomainSelection>,
+    dns: Option<&mastervpn_core::model::DnsChoice>,
+) -> Result<(), Box<dyn Error>> {
+    match mastervpn_ipc::required_features(domains, dns)
+        .into_iter()
+        .find(|feature| !supported.contains(feature))
+    {
+        None => Ok(()),
+        Some(ControllerFeature::NameRules) => {
+            Err("Name rules are not supported by this controller yet.".into())
+        }
+        Some(ControllerFeature::SplitDns) => {
+            Err("Split DNS is not supported by this controller yet.".into())
+        }
+        Some(ControllerFeature::BlockAppDns) => {
+            Err("Blocking app DNS is not supported by this controller yet.".into())
+        }
+        Some(ControllerFeature::DnsServers) => {
+            Err("Replacement DNS servers are not supported by this controller yet.".into())
+        }
+    }
+}
 
 /// Validated, pinned input for one session. Secret-bearing; no Debug.
 pub struct Session {
@@ -42,20 +74,7 @@ impl Session {
         domains: Option<mastervpn_ipc::DomainSelection>,
         dns: Option<mastervpn_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
-        if domains
-            .as_ref()
-            .is_some_and(|names| !names.tunnel.is_empty() || !names.direct.is_empty())
-        {
-            return Err("Name rules are not supported by this controller yet.".into());
-        }
-        if dns.as_ref().is_some_and(|choice| {
-            choice.split || choice.block_app_dns || !choice.servers.is_empty()
-        }) {
-            return Err(
-                "Split DNS and replacement DNS servers are not supported by this controller yet."
-                    .into(),
-            );
-        }
+        refuse_unsupported(FEATURES, domains.as_ref(), dns.as_ref())?;
         let profile = parse_profile(source)?;
         let selection = RouteSelection::from_request(destinations.as_deref(), false)?;
         let (routes, resolvers) = RoutePlan::compile(&profile.wireguard, selection)?
@@ -148,7 +167,7 @@ pub(crate) fn key(text: &str) -> Result<Zeroizing<[u8; 32]>, FailureCode> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn source(endpoint: &str) -> Zeroizing<String> {
@@ -175,50 +194,79 @@ mod tests {
         );
     }
 
+    /// One request per feature, needing only that feature.
+    pub(crate) fn samples() -> Vec<(
+        ControllerFeature,
+        Option<mastervpn_ipc::DomainSelection>,
+        Option<mastervpn_core::model::DnsChoice>,
+    )> {
+        use mastervpn_core::model::DnsChoice;
+        vec![
+            (
+                ControllerFeature::NameRules,
+                Some(mastervpn_ipc::DomainSelection {
+                    tunnel: vec!["example.com".into()],
+                    ..Default::default()
+                }),
+                None,
+            ),
+            (
+                ControllerFeature::SplitDns,
+                None,
+                Some(DnsChoice {
+                    split: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                ControllerFeature::BlockAppDns,
+                None,
+                Some(DnsChoice {
+                    block_app_dns: true,
+                    ..Default::default()
+                }),
+            ),
+            (
+                ControllerFeature::DnsServers,
+                None,
+                Some(DnsChoice {
+                    servers: vec!["192.0.2.53".into()],
+                    ..Default::default()
+                }),
+            ),
+        ]
+    }
+
     #[test]
-    fn requests_that_need_unbuilt_features_are_refused() {
-        let names = mastervpn_ipc::DomainSelection {
-            tunnel: vec!["example.com".into()],
+    fn a_request_is_refused_exactly_when_it_needs_an_unreported_feature() {
+        for (feature, domains, dns) in samples() {
+            let refused = Session::parse_excluding(
+                source("192.0.2.2"),
+                false,
+                Some(vec!["10.8.0.0/24".into()]),
+                &[],
+                domains.clone(),
+                dns.clone(),
+            )
+            .is_err();
+            assert_eq!(refused, !FEATURES.contains(&feature), "{feature:?}");
+            assert!(
+                refuse_unsupported(ControllerFeature::ALL, domains.as_ref(), dns.as_ref()).is_ok()
+            );
+        }
+        // What the desktop sends to a controller without these features:
+        // empty rule lists, fixed networks and a neutral DNS choice.
+        let fixed = mastervpn_ipc::DomainSelection {
+            fixed: vec!["198.51.100.0/24".into()],
             ..Default::default()
         };
         assert!(
             Session::parse_excluding(
                 source("192.0.2.2"),
                 false,
-                Some(vec!["10.8.0.0/24".into()]),
-                &[],
-                Some(names),
-                None
-            )
-            .is_err()
-        );
-        for choice in [
-            mastervpn_core::model::DnsChoice {
-                split: true,
-                ..Default::default()
-            },
-            mastervpn_core::model::DnsChoice {
-                block_app_dns: true,
-                ..Default::default()
-            },
-            mastervpn_core::model::DnsChoice {
-                servers: vec!["192.0.2.53".into()],
-                ..Default::default()
-            },
-        ] {
-            assert!(
-                Session::parse_excluding(source("192.0.2.2"), false, None, &[], None, Some(choice))
-                    .is_err()
-            );
-        }
-        // Empty rule lists and a neutral DNS choice are what the desktop sends by default.
-        assert!(
-            Session::parse_excluding(
-                source("192.0.2.2"),
-                false,
                 None,
                 &[],
-                Some(Default::default()),
+                Some(fixed),
                 Some(Default::default())
             )
             .is_ok()

@@ -6,7 +6,10 @@
 //! ID to the desktop's Disconnect. It holds no secrets.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
-use mastervpn_core::connection::{ConnectionManager, ProfileRef};
+use mastervpn_core::{
+    connection::{ConnectionManager, ProfileRef},
+    model::Protocol,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -26,6 +29,10 @@ pub struct Record {
     session_id: Uuid,
     profile_id: Uuid,
     profile_revision: u32,
+    /// Which engine owned the session. Absent for WireGuard, so WireGuard
+    /// records stay as they were; releasing filters does not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<Protocol>,
 }
 
 impl Record {
@@ -38,7 +45,27 @@ impl Record {
                 .parse()
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
             profile_revision: profile.revision(),
+            protocol: None,
         })
+    }
+
+    /// A record for a session of `protocol`; WireGuard stays unmarked.
+    #[cfg(any(windows, test))]
+    pub fn for_protocol(
+        session_id: Uuid,
+        profile: &ProfileRef,
+        protocol: Protocol,
+    ) -> io::Result<Self> {
+        let mut record = Self::new(session_id, profile)?;
+        if protocol != Protocol::WireGuard {
+            record.protocol = Some(protocol);
+        }
+        Ok(record)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn protocol(&self) -> Protocol {
+        self.protocol.clone().unwrap_or(Protocol::WireGuard)
     }
 
     /// A record for filters whose journal is gone, so they can still be
@@ -200,6 +227,21 @@ mod tests {
         assert_eq!(Startup::decide(true, bad()), Startup::Orphan);
         assert_eq!(Startup::decide(false, Ok(Some(record))), Startup::Idle);
         assert_eq!(Startup::decide(false, bad()), Startup::Idle);
+    }
+
+    #[test]
+    fn wireguard_records_are_unchanged_and_openvpn_is_marked() {
+        let profile = ProfileRef::new(&Uuid::new_v4().to_string(), 1).unwrap();
+        let wireguard =
+            Record::for_protocol(Uuid::new_v4(), &profile, Protocol::WireGuard).unwrap();
+        let text = serde_json::to_string(&wireguard).unwrap();
+        assert!(!text.contains("protocol"));
+        assert_eq!(wireguard.protocol(), Protocol::WireGuard);
+        let openvpn = Record::for_protocol(Uuid::new_v4(), &profile, Protocol::OpenVPN).unwrap();
+        let text = serde_json::to_string(&openvpn).unwrap();
+        assert!(text.contains(r#""protocol":"OpenVPN""#));
+        let read: Record = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.protocol(), Protocol::OpenVPN);
     }
 
     #[test]

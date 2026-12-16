@@ -312,7 +312,80 @@ fn accepts_only_server_authentication_for_remote_cert_eku() {
     ] {
         assert!(OpenVpnProfile::parse(format!("remote-cert-eku {value}\n{base}").into()).is_err());
     }
-    assert!(OpenVpnProfile::parse(base.into()).is_err());
+    // With no check at all, the importer adds the certificate-type check.
+    let added = OpenVpnProfile::parse(base.into()).unwrap();
+    assert_eq!(
+        added.server_checks(),
+        [ServerCheck {
+            option: "remote-cert-tls server".into(),
+            added: true
+        }]
+    );
+    let stored = OpenVpnProfile::parse(added.source().clone()).unwrap();
+    assert_eq!(stored.source(), added.source());
+    assert!(!stored.server_checks()[0].added);
+}
+
+#[test]
+fn verify_x509_name_is_kept_beside_the_certificate_type_check() {
+    let base = FIXTURE.replace("remote-cert-tls server\n", "");
+    for (line, shown) in [
+        (
+            "verify-x509-name opengw.net name",
+            "verify-x509-name opengw.net name",
+        ),
+        (
+            "verify-x509-name vpn- name-prefix",
+            "verify-x509-name vpn- name-prefix",
+        ),
+        (
+            "verify-x509-name 'C=US, CN=vpn.example.com'",
+            "verify-x509-name \"C=US, CN=vpn.example.com\"",
+        ),
+        (
+            "verify-x509-name \"C=US, CN=vpn.example.com\" subject",
+            "verify-x509-name \"C=US, CN=vpn.example.com\" subject",
+        ),
+    ] {
+        let profile = OpenVpnProfile::parse(format!("{line}\n{base}").into()).unwrap();
+        assert_eq!(
+            profile.server_checks(),
+            [
+                ServerCheck {
+                    option: "remote-cert-tls server".into(),
+                    added: true
+                },
+                ServerCheck {
+                    option: shown.into(),
+                    added: false
+                },
+            ],
+            "{line}"
+        );
+        let stored = OpenVpnProfile::parse(profile.source().clone()).unwrap();
+        assert_eq!(stored.source(), profile.source());
+        // Editing the servers keeps the name check.
+        let edited = stored.with_settings(&stored.settings()).unwrap();
+        assert_eq!(edited.source(), stored.source());
+    }
+    let long = "a".repeat(257);
+    for line in [
+        "verify-x509-name",
+        "verify-x509-name \"\"",
+        "verify-x509-name opengw.net cn",
+        "verify-x509-name opengw.net name extra",
+        "verify-x509-name opengw.net name\nverify-x509-name other name",
+        &format!("verify-x509-name {long} name"),
+    ] {
+        assert!(
+            OpenVpnProfile::parse(format!("{line}\n{FIXTURE}").into()).is_err(),
+            "{line}"
+        );
+    }
+    // An existing certificate-type check is kept and nothing is added.
+    let kept = OpenVpnProfile::parse(format!("verify-x509-name opengw.net name\n{FIXTURE}").into())
+        .unwrap();
+    assert!(kept.server_checks().iter().all(|check| !check.added));
 }
 
 fn unlabeled(files: &[&str]) -> Vec<Zeroizing<String>> {

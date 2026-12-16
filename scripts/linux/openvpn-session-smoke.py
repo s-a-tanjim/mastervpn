@@ -81,7 +81,7 @@ def profile(directory, protocol, full, negative=None, authentication=None, hostn
     return request
 
 
-def server_config(directory, protocol, full, negative=None, authentication=None):
+def server_config(directory, protocol, full, negative=None, authentication=None, unoffered=False):
     def quoted(path):
         return '"' + str(path).replace('\\', '\\\\').replace('"', '\\"') + '"'
     _, server_proto, endpoint = protocol
@@ -104,8 +104,8 @@ def server_config(directory, protocol, full, negative=None, authentication=None)
         # The server also offers an unselected route; only the selection is used.
         options += ['push "route 10.200.0.0 255.255.255.0"', 'push "route-ipv6 fdc0:200::/64"',
                     'push "route-ipv6 2001:db8:200::9/128"', f'push "route {UNSELECTED} 255.255.0.0"']
-        # Without a route covering a selected destination the offer is refused.
-        if negative != 'routes':
+        # A selected destination the server pushes no route for still uses the tunnel.
+        if not unoffered:
             options.append('push "route 203.0.113.9 255.255.255.255"')
     if negative == 'directive':
         options.append('push "route-delay 1"')
@@ -351,10 +351,10 @@ def verify_live_tunnel(client, initial, full, dns_before=0):
     return table, index
 
 
-def case(binary, service, directory, protocol, full, outcome='graceful', negative=None, lifecycle=False):
-    label = f'{protocol[0]}-{full}-{outcome}-{negative}-executor-{lifecycle}'
+def case(binary, service, directory, protocol, full, outcome='graceful', negative=None, lifecycle=False, unoffered=False):
+    label = f'{protocol[0]}-{full}-{outcome}-{"unoffered" if unoffered else negative}-executor-{lifecycle}'
     config = directory / 'server.conf'
-    config.write_text(server_config(directory, protocol, full, negative))
+    config.write_text(server_config(directory, protocol, full, negative, unoffered=unoffered))
     server = client = None
     initial = base_state()
     table = index = None
@@ -905,8 +905,9 @@ def main():
     for full in (False, True):
         case(binary, service, directory, PROTOCOLS[0], full, outcome='crash')
     case(binary, service, directory, PROTOCOLS[0], True, outcome='cancel')
-    for negative in ('issuer', 'directive', 'routes'):
+    for negative in ('issuer', 'directive'):
         case(binary, service, directory, PROTOCOLS[0], False, negative=negative)
+    case(binary, service, directory, PROTOCOLS[0], False, unoffered=True)
     for full in (False, True):
         case(binary, service, directory, PROTOCOLS[0], full, lifecycle=True)
     case(binary, service, directory, PROTOCOLS[0], True, outcome='cancel', lifecycle=True)

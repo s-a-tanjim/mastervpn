@@ -27,7 +27,7 @@
 use super::{
     net,
     store::{Journal, Record},
-    wfp::{self, Guard, GuardError, Persistence, Policy, Scope},
+    wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope},
     wireguard_nt::{self, Adapter, Library},
 };
 use crate::{
@@ -70,7 +70,10 @@ impl Configuration {
                         .collect(),
                 )
             },
-            endpoints: self.endpoints().map(<[_]>::to_vec).unwrap_or_default(),
+            endpoints: self
+                .endpoints()
+                .map(|endpoints| endpoints.iter().copied().map(Endpoint::wireguard).collect())
+                .unwrap_or_default(),
             local: self.local.clone(),
         }
     }

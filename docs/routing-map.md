@@ -67,6 +67,8 @@ Saving (`valid`) requires:
 - if any profile is `via: "tunnel"`, at least one of them has no blocking fit problem;
 - at least one profile is on the map ("Nothing is wired to the tunnel" otherwise).
 
+A map that names domains is not offered on Connect when the controller does not report `nameRules` (Windows, macOS): sending it without them would move traffic. The connect dialog and the Routing page's "When you connect" card show the tag "Name rules unsupported"; a map of networks only is still offered. Editing and saving the map do not depend on the controller.
+
 A fit issue's `blocking` in `MapCheck.issues` says whether it blocks saving under these rules. A `via: "tunnel"` profile that does not fit while another does is not blocking: that profile is simply not offered the map and connects with its own routing (the connect dialog already says so).
 
 ### Other functions

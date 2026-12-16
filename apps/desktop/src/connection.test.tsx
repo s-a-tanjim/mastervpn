@@ -5,7 +5,11 @@ import type {
   ProfileRecord,
   RuntimeStatus,
 } from "./bindings/models";
-import { connectionControl } from "./connection";
+import {
+  ALL_FEATURES,
+  connectionControl,
+  supportedFeatures,
+} from "./connection";
 import { Overview } from "./views/Overview";
 
 const snapshot: ConnectionSnapshot = {
@@ -31,6 +35,7 @@ function runtime(
     connection,
     controllerAvailable: available,
     supportedProtocols: available ? ["WireGuard"] : [],
+    supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     controllerReachable: Boolean(connection),
     checks: [],
     message: "Test",
@@ -84,6 +89,16 @@ const panel = (html: string) =>
     .slice(0, html.indexOf("</section>"))
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
+
+describe("controller features", () => {
+  it("uses the reported list, and everything while the controller is unknown", () => {
+    expect(supportedFeatures(null)).toEqual(ALL_FEATURES);
+    const unreachable = { ...runtime(null), supportedFeatures: [] };
+    expect(supportedFeatures(unreachable)).toEqual(ALL_FEATURES);
+    const reachable = { ...runtime(snapshot, true), supportedFeatures: [] };
+    expect(supportedFeatures(reachable)).toEqual([]);
+  });
+});
 
 describe("controller snapshot presentation", () => {
   it("uses the controller's session routing instead of the saved profile's full-tunnel label", () => {
@@ -204,6 +219,12 @@ describe("controller snapshot presentation", () => {
     expect(html).toContain("The VPN engine failed.");
     expect(html).toContain("Restore networking");
     expect(html).not.toContain("Certificate verification failed.");
+    // Cleanup finished and only the guard is kept: the tag and button say so.
+    expect(html).toContain("Blocking traffic");
+    expect(html).not.toContain("finish cleanup");
+    expect(render({ ...failed, cleanupRequired: true }, true)).toContain(
+      "finish cleanup",
+    );
     expect(connectionControl(runtime(failed, true), false, false).action).toBe(
       "disconnect",
     );

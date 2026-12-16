@@ -502,6 +502,63 @@ async fn an_ipv4_only_server_tunnels_ipv4_and_blocks_the_selected_ipv6() {
 }
 
 #[tokio::test]
+async fn a_selection_wider_than_the_servers_routes_is_routed_whole() {
+    let directory = Directory::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    // The map: everything but the local network. The server: one IPv4
+    // address and a route to its own network, no redirect-gateway.
+    let everything = ["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+    host.routes = RoutePlan::from_destinations(&everything)
+        .unwrap()
+        .excluding(&["192.0.2.0/24".parse().unwrap()])
+        .unwrap();
+    host.policy = GuardPolicy::openvpn(&host.routes, &host.target).unwrap();
+    let mut offer = tun_offer(&host.target);
+    offer.address_count = 1;
+    offer.redirect_ipv4 = 0;
+    offer.redirect_ipv6 = 0;
+    offer.redirect_flags = 0;
+    offer.route_count = 1;
+    offer.routes[0] = mastervpn_core::openvpn::abi::Route {
+        network: offer.dns[0].address,
+        prefix: 32,
+        metric: -1,
+        exclude: 0,
+    };
+    observed.borrow_mut().tun_offer = offer;
+    let logged: u64 = crate::logging::read(None).next.parse().unwrap();
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    assert_eq!(observed.borrow().tun_approvals, [7]);
+    // Every selected IPv4 network uses the tunnel; the IPv6 ones are blocked.
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    let selected: Vec<_> = host
+        .routes
+        .destinations()
+        .iter()
+        .copied()
+        .filter(|route| route.addr().is_ipv4())
+        .collect();
+    assert!(selected.len() > 1);
+    assert_eq!(destinations, selected);
+    assert!(!blocked.is_empty() && blocked.iter().all(|route| route.addr().is_ipv6()));
+    assert!(
+        crate::logging::read(Some(logged))
+            .records
+            .iter()
+            .any(|record| {
+                record.source == "engine"
+                    && record.message.contains("offered no route")
+                    && record.message.contains("0 IPv6")
+            })
+    );
+    host.verify().await.unwrap();
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
 async fn a_resolver_outside_the_selection_is_routed_through_the_tunnel() {
     let directory = Directory::new();
     let (mut host, observed, _cancel) = fixture(&directory);

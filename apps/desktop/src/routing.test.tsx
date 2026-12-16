@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { buttonTag } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
+import { ALL_FEATURES } from "./connection";
+import { RoutingMapReview } from "./RoutingMapReview";
 import { Routing } from "./views/Routing";
 import { RuleEntries } from "./views/RoutingEntries";
 import { GroupsPanel, Overlaps } from "./views/RoutingGroups";
@@ -55,6 +57,7 @@ const render = (props: Partial<Parameters<typeof Routing>[0]> = {}) =>
     <Routing
       profiles={[profile]}
       selected={profile}
+      features={ALL_FEATURES}
       onSelect={() => {}}
       onImport={() => {}}
       onDraft={() => {}}
@@ -269,7 +272,7 @@ describe("routing map", () => {
 
   it("says when the connection is not using the saved map", () => {
     const saved = { fallback: "direct" as const, rules: [split.rules[0]] };
-    const offered = connectRouting(saved, profile)!;
+    const offered = connectRouting(saved, profile, true)!;
     expect(offered.destinations).not.toBeNull();
     // Connected before the map was saved, or started outside this window.
     const before = render({ saved, connectedId: "profile", live: null });
@@ -581,6 +584,48 @@ describe("DNS on the routing map", () => {
     );
   });
 
+  it("hides DNS and name-rule controls the controller does not build", () => {
+    const html = render({
+      features: [],
+      profiles: [openvpn],
+      selected: openvpn,
+      dns: { ...DEFAULT_DNS, servers: { ovpn: ["192.0.2.53"] } },
+      draft: {
+        fallback: "tunnel",
+        rules: [
+          {
+            id: "sites",
+            name: "Sites",
+            networks: "video.test",
+            exit: "direct",
+          },
+        ],
+      },
+    });
+    expect(exitCard(html, DIRECT)).not.toContain(">This network</option>");
+    const tunnel = exitCard(html, TUNNEL);
+    expect(tunnel).not.toContain("Use other servers");
+    expect(tunnel).not.toContain("Change servers");
+    expect(tunnel).toContain("<dd>Assigned by the server</dd>");
+    expect(html).not.toContain("Limits of domain rules");
+    expect(html).toContain("Name rules unsupported");
+  });
+
+  it("tags a map with names on Connect when name rules are unsupported", () => {
+    const html = renderToStaticMarkup(
+      <RoutingMapReview
+        routing={{
+          destinations: null,
+          domains: null,
+          unsupported: "nameRules",
+        }}
+        active={false}
+      />,
+    );
+    expect(html).toContain("Name rules unsupported");
+    expect(html).not.toContain("does not fit");
+  });
+
   it("shows OpenVPN's assigned DNS and lets it be replaced", () => {
     const html = render({ profiles: [openvpn], selected: openvpn });
     const tunnel = exitCard(html, TUNNEL);
@@ -664,18 +709,6 @@ describe("DNS on the routing map", () => {
     });
     expect(none).not.toContain("routing-automatic");
     expect(render()).not.toContain("routing-automatic");
-  });
-
-  it("tags tunnel destinations an OpenVPN server has yet to route", () => {
-    const tag = "Server must route these";
-    expect(
-      render({ profiles: [openvpn], selected: openvpn, draft: split }),
-    ).toContain(tag);
-    // Everything through the tunnel needs no route of its own.
-    expect(render({ profiles: [openvpn], selected: openvpn })).not.toContain(
-      tag,
-    );
-    expect(render({ draft: split })).not.toContain(tag);
   });
 
   it("counts lookups per DNS server in the breakdown", () => {

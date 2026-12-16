@@ -33,6 +33,7 @@ function runtime(
     controllerAvailable: true,
     controllerReachable: true,
     supportedProtocols: ["OpenVPN"],
+    supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     checks: [],
     message: "Lab",
     connection: {

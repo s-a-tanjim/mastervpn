@@ -17,7 +17,7 @@ use super::remote::Remote;
 use crate::{
     config::{ImportError, MAX_PROFILE_BYTES, parse_endpoint},
     import::ImportMaterial,
-    model::{MaterialKind, ProfileSummary, Protocol, RoutingMode},
+    model::{MaterialKind, ProfileSummary, Protocol, RoutingMode, ServerCheck},
 };
 use std::{collections::BTreeMap, fmt::Write};
 use zeroize::Zeroizing;
@@ -29,6 +29,8 @@ pub struct OpenVpnProfile {
     remotes: Vec<Remote>,
     requires_password: bool,
     ignored: Vec<&'static str>,
+    /// Directives this import inserted; empty for a stored profile.
+    added: Vec<&'static str>,
     legacy: Vec<&'static str>,
     static_challenge: Option<Challenge>,
 }
@@ -118,6 +120,37 @@ impl OpenVpnProfile {
         vec![note]
     }
 
+    /// The server certificate checks in this profile, in stored order, each
+    /// marked when this import added it.
+    pub fn server_checks(&self) -> Vec<ServerCheck> {
+        self.source
+            .lines()
+            .take_while(|line| !line.starts_with('<'))
+            .filter_map(|line| {
+                let tokens = lex::tokens(line, 1).ok()?;
+                let name = tokens.first()?.as_str();
+                if !matches!(
+                    name,
+                    "remote-cert-tls" | "remote-cert-eku" | "verify-x509-name"
+                ) {
+                    return None;
+                }
+                let option = tokens
+                    .iter()
+                    .map(|token| match token.contains(char::is_whitespace) {
+                        true => format!("\"{}\"", token.as_str()),
+                        false => token.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(ServerCheck {
+                    added: self.added.contains(&option.as_str()),
+                    option,
+                })
+            })
+            .collect()
+    }
+
     /// Recheck at preview, save and connection time. Parsing
     /// stored profiles stays independent of time so expiry does not hide them.
     pub fn validate_at(&self, now: std::time::SystemTime) -> Result<(), ImportError> {
@@ -146,6 +179,8 @@ pub struct OpenVpnDraft {
     remotes: Vec<Remote>,
     requires_password: bool,
     ignored: Vec<&'static str>,
+    /// Directives this import inserted; empty for a stored profile.
+    added: Vec<&'static str>,
     legacy: Vec<&'static str>,
     static_challenge: Option<Challenge>,
 }
@@ -255,6 +290,7 @@ impl OpenVpnDraft {
             remotes: self.remotes.clone(),
             requires_password: self.requires_password,
             ignored: self.ignored.clone(),
+            added: self.added.clone(),
             legacy: self.legacy.clone(),
             static_challenge: self.static_challenge.clone(),
         })

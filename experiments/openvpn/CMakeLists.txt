@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(mastervpn_openvpn_spike LANGUAGES C CXX)
+# Windows: the service links the C runtime statically (+crt-static), so the
+# adapter DLL and its vcpkg dependencies (x64-windows-static) do too.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 include(CTest)
 include(FetchContent)
@@ -22,11 +25,48 @@ list(APPEND CMAKE_MODULE_PATH "${OPENVPN3_SOURCE_DIR}/cmake")
 include(findcoredeps)
 include(core_overlay.cmake)
 
+# Core's add_core_dependencies finds OpenSSL through pkg-config, which MSVC
+# builds lack; on Windows the same definitions are set here with vcpkg's CMake
+# packages (VCPKG_TARGET_TRIPLET x64-windows-static). UNVERIFIED beyond CI.
+# Core's Windows headers are compiled in even with an external TUN factory
+# (client/cliopt.hpp -> transport/dco.hpp -> tun/win/tunutil.hpp) and include
+# tap-windows.h, which is not in the Core checkout. Only its constants are
+# used; no TAP driver is involved. Pinned header of tap-windows6 9.27.0
+# (MIT-licensed file).
+if(WIN32)
+  set(tap_windows_dir "${CMAKE_CURRENT_BINARY_DIR}/tap-windows")
+  file(DOWNLOAD
+    "https://raw.githubusercontent.com/OpenVPN/tap-windows6/0cad8664c2a51832df61f2e1853b6da317d1c129/src/tap-windows.h"
+    "${tap_windows_dir}/tap-windows.h"
+    EXPECTED_HASH SHA256=0b9ea5e4b4dc2c2764fde3383440af9a11a1ead3f2a4bbec674be40da384d10e)
+endif()
+
+function(add_windows_core_dependencies target)
+  target_include_directories(${target} PRIVATE "${OPENVPN3_SOURCE_DIR}" "${tap_windows_dir}")
+  target_sources(${target} PRIVATE "${OPENVPN3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
+  target_compile_definitions(${target} PRIVATE ASIO_STANDALONE USE_ASIO HAVE_LZ4 USE_OPENSSL
+    _WIN32_WINNT=0x0600 _CRT_SECURE_NO_WARNINGS ASIO_DISABLE_LOCAL_SOCKETS)
+  find_package(asio REQUIRED)
+  find_package(lz4 REQUIRED)
+  find_package(OpenSSL REQUIRED)
+  target_link_libraries(${target} PRIVATE asio::asio lz4::lz4 OpenSSL::SSL OpenSSL::Crypto
+    ws2_32 iphlpapi crypt32 bcrypt advapi32 user32)
+  target_compile_options(${target} PRIVATE /bigobj /W3 /wd4200 /wd4146 /utf-8)
+endfunction()
+
 function(configure_adapter target)
-  add_core_dependencies(${target})
+  if(WIN32)
+    add_windows_core_dependencies(${target})
+    # Core's own Windows TUN configures routes, DNS and WFP itself; the host
+    # owns those, so Core gets only a Wintun session (wintun_client.hpp).
+    set(tun_mode OPENVPN_EXTERNAL_TUN_FACTORY)
+  else()
+    add_core_dependencies(${target})
+    set(tun_mode USE_TUN_BUILDER)
+  endif()
   target_include_directories(${target} BEFORE PRIVATE "${core_overlay}")
   target_include_directories(${target} PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_compile_definitions(${target} PRIVATE MVP_OVPN_BUILDING USE_TUN_BUILDER OPENVPN_CORE_API_VISIBILITY_HIDDEN)
+  target_compile_definitions(${target} PRIVATE MVP_OVPN_BUILDING ${tun_mode} OPENVPN_CORE_API_VISIBILITY_HIDDEN)
   set_target_properties(${target} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES
     CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES)
 endfunction()
@@ -52,7 +92,15 @@ if(MVP_OVPN_FUZZ)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fuzz-corpus/hostname.ovpn" "${fuzz_seed}")
 endif()
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND WIN32)
+  # Windows runs the portable ABI test; the fixtures below need Linux.
+  add_executable(openvpn_abi_test test.c)
+  target_link_libraries(openvpn_abi_test PRIVATE mastervpn_openvpn)
+  set_target_properties(openvpn_abi_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
+  target_compile_options(openvpn_abi_test PRIVATE /W3 /wd4996)
+  add_test(NAME openvpn_abi COMMAND openvpn_abi_test "${CMAKE_CURRENT_SOURCE_DIR}/fixture.ovpn")
+  set_tests_properties(openvpn_abi PROPERTIES TIMEOUT 30)
+elseif(BUILD_TESTING)
   add_executable(openvpn_profile_smoke fuzz_profile.cpp fuzz_profile_smoke.cpp)
   target_link_libraries(openvpn_profile_smoke PRIVATE mastervpn_openvpn)
   target_compile_options(openvpn_profile_smoke PRIVATE -Wall -Wextra -Werror)

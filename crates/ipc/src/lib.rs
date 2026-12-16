@@ -2,12 +2,13 @@ pub mod client;
 pub mod frame;
 
 use mastervpn_core::connection::model::ConnectionSnapshot;
+pub use mastervpn_core::model::ControllerFeature;
 pub use mastervpn_core::model::DnsChoice;
 use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 21;
+pub const PROTOCOL_VERSION: u16 = 22;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -175,8 +176,34 @@ pub struct ControllerStatus {
     pub version: String,
     pub tunnel_available: bool,
     pub supported_protocols: Vec<mastervpn_core::model::Protocol>,
+    /// What connections may ask for beyond routing; fixed per platform.
+    pub supported_features: Vec<ControllerFeature>,
     pub checks: Vec<ReadinessCheck>,
     pub connection: ConnectionSnapshot,
+}
+
+/// The features a connect request needs: name rules only when it lists names,
+/// and each DNS option only when it is turned on.
+pub fn required_features(
+    domains: Option<&DomainSelection>,
+    dns: Option<&DnsChoice>,
+) -> Vec<ControllerFeature> {
+    let mut needed = Vec::new();
+    if domains.is_some_and(|names| !names.tunnel.is_empty() || !names.direct.is_empty()) {
+        needed.push(ControllerFeature::NameRules);
+    }
+    if let Some(choice) = dns {
+        if choice.split {
+            needed.push(ControllerFeature::SplitDns);
+        }
+        if choice.block_app_dns {
+            needed.push(ControllerFeature::BlockAppDns);
+        }
+        if !choice.servers.is_empty() {
+            needed.push(ControllerFeature::DnsServers);
+        }
+    }
+    needed
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,4 +220,44 @@ pub enum ErrorCode {
     InvalidAuthenticationResponse,
     RecoveryRequired,
     RateLimited,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_option_needs_its_own_feature_and_neutral_requests_need_none() {
+        let names = DomainSelection {
+            direct: vec!["example.com".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            required_features(Some(&names), None),
+            [ControllerFeature::NameRules]
+        );
+        let choice = |split, block_app_dns, servers: &[&str]| DnsChoice {
+            split,
+            block_app_dns,
+            servers: servers.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        assert_eq!(
+            required_features(None, Some(&choice(true, false, &[]))),
+            [ControllerFeature::SplitDns]
+        );
+        assert_eq!(
+            required_features(None, Some(&choice(false, true, &[]))),
+            [ControllerFeature::BlockAppDns]
+        );
+        assert_eq!(
+            required_features(None, Some(&choice(false, false, &["192.0.2.53"]))),
+            [ControllerFeature::DnsServers]
+        );
+        let fixed = DomainSelection {
+            fixed: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        };
+        assert!(required_features(Some(&fixed), Some(&choice(false, false, &[]))).is_empty());
+        assert!(required_features(None, None).is_empty());
+    }
 }

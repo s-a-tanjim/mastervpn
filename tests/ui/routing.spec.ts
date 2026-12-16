@@ -81,6 +81,7 @@ async function routingFixture(page: Page, others: string[] = []) {
       version: "test",
       controllerAvailable: true,
       supportedProtocols: ["WireGuard"],
+      supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
       controllerReachable: true,
       checks: [],
       connection: structuredClone(snapshot),
