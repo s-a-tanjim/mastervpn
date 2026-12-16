@@ -10,6 +10,8 @@
 "auth-user-pass\x0a"
 "auth-user-pass /must-not-read\x0a"
 "remote-cert-tls server\x0a"
+"verify-x509-name vpn.example.invalid name\x0a"
+"verify-x509-name \"C=US, CN=vpn.example.invalid\" subject\x0a"
 "static-challenge \"Synthetic code\" 1\x0a"
 "tun-mtu 1400\x0a"
 "mssfix 1360 mtu\x0a"

@@ -125,6 +125,7 @@ fn review_import(
     let preview = ImportPreview {
         token: token.clone(),
         summary,
+        server_checks: profile.server_checks(),
     };
     state.pending = Some(PendingImport {
         token,

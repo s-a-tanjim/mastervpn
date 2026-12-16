@@ -120,6 +120,13 @@ impl ImportedProfile {
         }
     }
 
+    pub fn server_checks(&self) -> Vec<crate::model::ServerCheck> {
+        match self {
+            Self::WireGuard(_) => vec![],
+            Self::OpenVpn(profile) => profile.server_checks(),
+        }
+    }
+
     /// Notes shown only while reviewing a fresh import, never stored.
     pub fn import_notes(&self) -> Vec<String> {
         match self {

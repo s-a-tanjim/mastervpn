@@ -157,6 +157,16 @@ pub(super) fn parse(
             "proto" => args.len() == 1 && protocol(&args[0]).is_some(),
             "remote-cert-tls" => args.len() == 1 && *args[0] == "server",
             "remote-cert-eku" => args.len() == 1 && SERVER_EKU.contains(&args[0].as_str()),
+            // Core reads at most 256 bytes and compares the leaf certificate's
+            // subject, or its CN exactly or by prefix.
+            "verify-x509-name" => {
+                (1..=2).contains(&args.len())
+                    && !args[0].is_empty()
+                    && args[0].len() <= 256
+                    && args.get(1).is_none_or(|kind| {
+                        matches!(kind.as_str(), "subject" | "name" | "name-prefix")
+                    })
+            }
             "key-direction" => args.len() == 1 && matches!(args[0].as_str(), "0" | "1"),
             "cipher" => args.len() == 1 && cipher(&args[0]),
             "auth" => {
@@ -202,15 +212,22 @@ pub(super) fn parse(
             return Err(invalid(number, "Invalid arguments or duplicate directive."));
         }
     }
-    if !options.contains_key("client")
-        || !options.contains_key("dev")
-        || !(options.contains_key("remote-cert-tls") || options.contains_key("remote-cert-eku"))
-        || remotes.is_empty()
-    {
-        return Err(invalid(
-            1,
-            "Require client, dev tun, a server certificate check (remote-cert-tls server or remote-cert-eku), and a remote server.",
-        ));
+    if !options.contains_key("client") || !options.contains_key("dev") || remotes.is_empty() {
+        return Err(invalid(1, "Require client, dev tun, and a remote server."));
+    }
+    // Without a certificate-type check any certificate from the profile's CA,
+    // a client's included, would pass as the server. OpenVPN does not require
+    // one, so many published profiles omit it; add it instead of refusing.
+    let mut added: Vec<&'static str> = Vec::new();
+    if !options.contains_key("remote-cert-tls") && !options.contains_key("remote-cert-eku") {
+        options.insert(
+            "remote-cert-tls".into(),
+            vec![
+                Zeroizing::new("remote-cert-tls".into()),
+                Zeroizing::new("server".into()),
+            ],
+        );
+        added.push("remote-cert-tls server");
     }
     let password = options.contains_key("auth-user-pass");
     if options.contains_key("static-challenge") && !password {
@@ -373,6 +390,7 @@ pub(super) fn parse(
         remotes: selected_remotes,
         requires_password: password,
         ignored,
+        added,
         legacy,
         static_challenge: options.get("static-challenge").map(|option| {
             Challenge::from_profile(&option[1], *option[2] == "1")

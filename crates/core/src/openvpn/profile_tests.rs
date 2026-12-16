@@ -250,7 +250,7 @@ fn refuses_scripts_files_compression_unknowns_duplicates_and_extra_arguments_wit
             .to_string();
         assert!(!error.contains("secret-sentinel"));
     }
-    assert!(parse(&FIXTURE.replace("remote-cert-tls server\n", "")).is_err());
+    assert!(parse(&FIXTURE.replace("dev tun\n", "")).is_err());
     assert!(parse(&FIXTURE.replace("auth-user-pass\n", "")).is_err());
     assert!(parse(&FIXTURE.replace("</ca>", "</cert>")).is_err());
     assert!(parse(&format!("{FIXTURE}\0")).is_err());
@@ -396,7 +396,7 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
             .is_empty()
     );
     // Consent cannot fix other problems; the remaining error is reported.
-    let unchecked = legacy.replace("remote-cert-tls server\n", "");
+    let unchecked = legacy.replace("dev tun\n", "");
     assert!(legacy_requirement(unchecked.into()).is_err());
 
     let edited = profile

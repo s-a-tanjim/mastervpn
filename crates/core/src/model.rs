@@ -288,6 +288,18 @@ pub struct OpenVpnConnectInput {
 pub struct ImportPreview {
     pub token: String,
     pub summary: ProfileSummary,
+    /// OpenVPN: how the server's certificate is checked. Empty for WireGuard.
+    #[serde(default)]
+    pub server_checks: Vec<ServerCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCheck {
+    /// The directive as stored, e.g. `remote-cert-tls server`.
+    pub option: String,
+    /// Inserted by this import because the file had no server check.
+    pub added: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]

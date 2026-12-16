@@ -218,7 +218,7 @@ fn legacy_encryption_needs_consent_and_the_saved_record_keeps_it() {
         assert!(app.state::<SharedState>().lock().unwrap().pending.is_none());
 
         // Consent never hides an unrelated refusal.
-        let unchecked = legacy.replace("remote-cert-tls server\n", "");
+        let unchecked = legacy.replace("dev tun\n", "");
         assert!(preview_import(unchecked, None, app.state()).await.is_err());
 
         let ImportStep::Ready { preview } = preview_import(legacy, Some(true), app.state())

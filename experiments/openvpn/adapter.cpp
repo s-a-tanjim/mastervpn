@@ -89,7 +89,7 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
     std::set<std::string> seen;
     size_t remotes = 0;
     const std::set<std::string> allowed = {"client", "dev", "proto", "remote", "nobind",
-        "persist-key", "persist-tun", "auth-user-pass", "remote-cert-tls", "remote-cert-eku", "static-challenge",
+        "persist-key", "persist-tun", "auth-user-pass", "remote-cert-tls", "remote-cert-eku", "verify-x509-name", "static-challenge",
         "ca", "cert", "key", "tls-auth", "tls-crypt", "key-direction", "cipher", "data-ciphers",
         "auth", "tls-version-min", "tun-mtu", "mssfix"};
     const std::set<std::string> inline_only = {"ca", "cert", "key", "tls-auth", "tls-crypt"};
@@ -130,6 +130,11 @@ bool allowed_profile(const std::string &text, bool &password_only, bool &legacy,
         if (name == "remote-cert-tls" && (option.size() != 2 || option.ref(1) != "server")) return false;
         if (name == "remote-cert-eku" && (option.size() != 2
             || (option.ref(1) != "TLS Web Server Authentication" && option.ref(1) != "1.3.6.1.5.5.7.3.1"))) return false;
+        // Core reads at most 256 bytes; its three comparison modes only.
+        if (name == "verify-x509-name" && (option.size() < 2 || option.size() > 3
+            || option.ref(1).empty() || option.ref(1).size() > 256
+            || (option.size() == 3 && option.ref(2) != "subject" && option.ref(2) != "name"
+                && option.ref(2) != "name-prefix"))) return false;
         if (name == "static-challenge" && (option.size() != 3
             || !AuthExchange::safe_text(option.ref(1), MVP_AUTH_MAX_PROMPT)
             || (option.ref(2) != "0" && option.ref(2) != "1"))) return false;

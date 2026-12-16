@@ -175,7 +175,25 @@ export type OpenVpnConnectInput = {
   rememberCredentials: boolean;
 };
 
-export type ImportPreview = { token: string; summary: ProfileSummary };
+export type ImportPreview = {
+  token: string;
+  summary: ProfileSummary;
+  /**
+   * OpenVPN: how the server's certificate is checked. Empty for WireGuard.
+   */
+  serverChecks: Array<ServerCheck>;
+};
+
+export type ServerCheck = {
+  /**
+   * The directive as stored, e.g. `remote-cert-tls server`.
+   */
+  option: string;
+  /**
+   * Inserted by this import because the file had no server check.
+   */
+  added: boolean;
+};
 
 export type MaterialKind =
   "ca" | "clientCertificate" | "privateKey" | "tlsAuth" | "tlsCrypt";

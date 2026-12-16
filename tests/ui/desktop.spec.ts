@@ -252,9 +252,29 @@ async function desktopFixture(
                     required: ["ca"],
                   };
                 }
+                // Like the importer: a profile without a server check gains one.
+                const serverChecks =
+                  summary.protocol === "OpenVPN"
+                    ? [
+                        {
+                          option: "remote-cert-tls server",
+                          added: !String(args.content).includes(
+                            "remote-cert-tls",
+                          ),
+                        },
+                        ...(String(args.content).includes("verify-x509-name")
+                          ? [
+                              {
+                                option: "verify-x509-name opengw.net name",
+                                added: false,
+                              },
+                            ]
+                          : []),
+                      ]
+                    : [];
                 return {
                   kind: "ready",
-                  preview: { token: "test-token", summary },
+                  preview: { token: "test-token", summary, serverChecks },
                 };
               case "complete_import": {
                 if (!materialToken || args.token !== materialToken)
@@ -800,6 +820,12 @@ test("legacy encryption needs explicit per-profile consent before review", async
   await expect(page.getByRole("dialog")).toContainText(
     "Legacy encryption allowed",
   );
+  // The file had no server check; the review names the one the import added.
+  const check = page
+    .getByRole("dialog")
+    .getByRole("listitem")
+    .filter({ hasText: "remote-cert-tls server" });
+  await expect(check).toContainText("Added");
   const calls = await page.evaluate(
     () =>
       (

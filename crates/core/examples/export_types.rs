@@ -32,6 +32,7 @@ fn main() {
         AuthenticationResponse::decl(),
         OpenVpnConnectInput::decl(),
         ImportPreview::decl(),
+        ServerCheck::decl(),
         MaterialKind::decl(),
         ImportStep::decl(),
         ImportMaterial::decl(),
