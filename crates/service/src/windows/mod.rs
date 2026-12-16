@@ -69,7 +69,14 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 /// and the journal. For administrators and the uninstaller; touches nothing
 /// else.
 pub fn restore_networking() -> std::io::Result<()> {
-    remote::remove_leftovers()?;
+    // A missing or untrusted data directory holds nothing of ours: only the
+    // hosts pin, filters and flag are cleared then.
+    let trusted = store::directory_trusted()?;
+    if trusted {
+        remote::remove_leftovers()?;
+    } else {
+        ras::unpin_hosts()?;
+    }
     match wfp::remove_owned() {
         Ok(()) => {}
         // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the
@@ -77,14 +84,18 @@ pub fn restore_networking() -> std::io::Result<()> {
         Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => {}
         Err(error) => return Err(error),
     }
-    store::Journal::in_directory(&store::directory_path()).clear()?;
+    if trusted {
+        store::Journal::in_directory(&store::directory_path()).clear()?;
+    }
     store::set_session_flag(false)
 }
 
-/// The control pipe. The desktop must verify that the server end belongs to
-/// the MasterVPN service (`GetNamedPipeServerProcessId` + the service SID)
-/// before sending anything, as the Linux client checks for a root peer.
-pub const PIPE_NAME: &str = r"\\.\pipe\mastervpn-control";
+/// The control pipe. Only Administrators and LocalSystem can create a pipe
+/// under `ProtectedPrefix\Administrators`. The desktop still verifies that
+/// the server end belongs to the MasterVPN service
+/// (`GetNamedPipeServerProcessId` + the service SID) before sending anything,
+/// as the Linux client checks for a root peer.
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control";
 
 /// Service name registered by the installer (`packaging/windows`).
 pub const SERVICE_NAME: &str = "MasterVPN";

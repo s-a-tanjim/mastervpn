@@ -119,7 +119,7 @@ impl Configuration {
     ) -> Result<Self, Box<dyn Error>> {
         let Some(choice) = choice else {
             if let Some(state) = &self.domains {
-                state.set_vpn_names(self.wireguard.dns_search_domains().to_vec());
+                state.set_profile_names(self.wireguard.dns_search_domains().to_vec());
             }
             return Ok(self);
         };
@@ -142,7 +142,7 @@ impl Configuration {
             ),
         };
         let state = DomainState::with_lookup(rules, self.routes.clone(), Some(carriable), lookup);
-        state.set_vpn_names(self.wireguard.dns_search_domains().to_vec());
+        state.set_profile_names(self.wireguard.dns_search_domains().to_vec());
         self.domains = Some(state);
         Ok(self)
     }

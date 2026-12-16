@@ -85,12 +85,13 @@ maxfail 1
 
 /// xl2tpd's configuration: one LAC, dialled through the control FIFO once
 /// the IPsec SA is up; never in the kernel, so the SA's policy sees it.
+/// Access control with no `[lns]` section refuses every incoming tunnel.
 pub(super) fn xl2tpd_configuration(server: IpAddr, ppp_options: &Path) -> String {
     format!(
         "[global]
 port = 1701
 force userspace = yes
-access control = no
+access control = yes
 
 [lac {LAC}]
 lns = {server}

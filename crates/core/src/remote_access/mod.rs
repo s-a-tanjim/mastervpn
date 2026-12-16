@@ -300,6 +300,9 @@ impl RemoteAccessProfile {
                 for id in [&ikev2.remote_id, &ikev2.local_id].into_iter().flatten() {
                     check_identity(id)?;
                 }
+                if let Some(id) = &ikev2.remote_id {
+                    check_remote_identity(id)?;
+                }
                 for text in &ikev2.ca_certificates {
                     for (der, dates) in pem::certificates(text)? {
                         ca_der.push(der);
@@ -373,6 +376,8 @@ impl RemoteAccessProfile {
                 if document.legacy_crypto {
                     return Err(error("PPTP has no algorithm choice."));
                 }
+                // MS-CHAPv2 and MPPE (RC4) only: always legacy.
+                legacy.push("mppe");
             }
         }
         if document.legacy_crypto {
@@ -525,8 +530,8 @@ impl RemoteAccessProfile {
                     Some("Windows chooses its own IKEv2 algorithms.")
                 } else if ikev2.local_id.is_some() {
                     Some("Windows sets the IKEv2 identity from the username.")
-                } else if !windows_identity(&self.remote_identity(), self.server.address()) {
-                    Some("Windows checks an IKEv2 server against its DNS name or its address only.")
+                } else if !windows_identity(&self.remote_identity(), &self.server) {
+                    Some("Windows checks an IKEv2 server against its own name or address only.")
                 } else {
                     None
                 }
@@ -638,6 +643,17 @@ fn check_identity(id: &str) -> Result<(), ImportError> {
     Ok(())
 }
 
+/// The server must prove one identity: strongSwan's `%any` and wildcards
+/// would accept any certificate the authorities vouch for.
+fn check_remote_identity(id: &str) -> Result<(), ImportError> {
+    if id.starts_with('%') || id.contains('*') {
+        return Err(error(
+            "Set the server ID to the server's name, address or certificate subject.",
+        ));
+    }
+    Ok(())
+}
+
 fn check_psk(psk: Option<&str>) -> Result<(), ImportError> {
     match psk {
         Some(psk) if !psk.is_empty() && psk.len() <= MAX_PSK_BYTES => {
@@ -688,17 +704,17 @@ fn check_proposals(
     Ok(())
 }
 
-/// Whether a PPP or EAP username or password can be passed on safely: pppd
-/// reads options as quoted words, so quotes, backslashes and control
-/// characters are refused rather than escaped.
-/// Windows dials an IKEv2 server by the identity its certificate must carry:
-/// a DNS name of at most 128 characters, or the server's own address.
-fn windows_identity(identity: &str, server: Option<IpAddr>) -> bool {
+/// Windows dials an IKEv2 server by the identity its certificate must carry
+/// and pins a name to the server's address in the hosts file, so the
+/// identity is the server's own: its address, or its DNS name of at most 128
+/// characters.
+fn windows_identity(identity: &str, server: &Server) -> bool {
     if let Ok(address) = identity.parse::<IpAddr>() {
-        return server.is_none_or(|server| server == address);
+        return server.address().is_none_or(|server| server == address);
     }
     let name = identity.trim_end_matches('.');
-    name.len() <= 128
+    matches!(server, Server::Name(server) if server.eq_ignore_ascii_case(name))
+        && name.len() <= 128
         && name.contains('.')
         && name.split('.').all(|label| {
             !label.is_empty()
@@ -711,6 +727,9 @@ fn windows_identity(identity: &str, server: Option<IpAddr>) -> bool {
         })
 }
 
+/// Whether a PPP or EAP username or password can be passed on safely: pppd
+/// reads options as quoted words, so quotes, backslashes and control
+/// characters are refused rather than escaped.
 pub fn credential_ok(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_CREDENTIAL_BYTES

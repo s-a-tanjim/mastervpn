@@ -266,7 +266,8 @@ mod windows {
     }
 
     async fn open() -> Result<NamedPipeClient, ClientError> {
-        // Every instance can be busy for a moment while the server replaces one.
+        // Every instance can be busy for a moment while the server replaces
+        // one, or while its 16 requests are in flight.
         for _ in 0..20 {
             match open_once() {
                 Ok(client) => return Ok(client),

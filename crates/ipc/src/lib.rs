@@ -17,7 +17,9 @@ pub const SOCKET_PATH: &str = "/var/run/mastervpn/control.sock";
 /// The macOS LaunchDaemon label (`packaging/macos`).
 pub const LAUNCHD_LABEL: &str = "com.mastervpn.controller";
 /// The Windows controller's pipe and service name (`crates/service/src/windows`).
-pub const PIPE_NAME: &str = r"\\.\pipe\mastervpn-control";
+/// Only Administrators and LocalSystem can create a pipe under
+/// `ProtectedPrefix\Administrators`, so no ordinary user can take the name.
+pub const PIPE_NAME: &str = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control";
 pub const SERVICE_NAME: &str = "MasterVPN";
 
 #[derive(Serialize, Deserialize)]

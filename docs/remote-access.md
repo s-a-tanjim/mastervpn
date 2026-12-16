@@ -25,11 +25,11 @@ A profile is a JSON document. The desktop writes one from **Add IKEv2, L2TP or P
 
 - `protocol` is `IKEv2`, `L2TP` or `PPTP`. L2TP adds `"l2tp": { "psk": "…" }`.
 - Usernames and passwords are never stored in the profile. They are entered at Connect, and remembered only when the user asks, as for OpenVPN.
-- IKEv2 authenticates the server by certificate (EAP-MSCHAPv2 or client certificate) or both sides by pre-shared key. The server's identity defaults to the server name.
+- IKEv2 authenticates the server by certificate (EAP-MSCHAPv2 or client certificate) or both sides by pre-shared key. The server's identity defaults to the server name. A `remoteId` starting with `%` (such as strongSwan's `%any`) or containing `*` is refused, since it would accept any certificate the authorities vouch for.
 - Without `caCertificates`, the system's trusted authorities vouch for the server. With them, only those do.
 - L2TP and PPTP servers must have IPv4 addresses. Their tunnels carry IPv4 only; selected IPv6 destinations are blocked, not sent directly.
-- PPP authentication is MS-CHAPv2 only. PPTP always requires 128-bit MPPE and is tagged **Insecure**.
-- `legacyCrypto` adds 3DES and MODP-1024 proposals, after the user agrees at import (tag **Legacy crypto**). DES, MODP-768 and below, Blowfish, CAST and null ciphers are always refused.
+- PPP authentication is MS-CHAPv2 only. PPTP always requires 128-bit MPPE and is tagged **Insecure**. MS-CHAPv2 with MPPE (RC4) is legacy crypto, so PPTP needs the same consent at import as `legacyCrypto`, and the controller refuses a PPTP profile without that stored consent.
+- `legacyCrypto` adds 3DES and MODP-1024 proposals, after the user agrees at import (tag **Legacy crypto**). DES, MODP-768 and below, Blowfish, CAST and null ciphers are always refused. The consent covers only the strongSwan proposals MasterVPN writes (Linux, and IKEv2 on macOS); where the OS chooses the algorithms (Windows, and L2TP on macOS) it may use 3DES, SHA-1 and MODP-1024 whatever the profile says.
 
 `remote_access::RemoteAccessProfile::unsupported_on` decides what each platform can run. The desktop tags a profile **Unavailable**, and the controller refuses it, from the same answer.
 
@@ -55,7 +55,7 @@ Credentials and the connection are loaded over VICI, never written to disk. The 
 
 ### L2TP/IPsec
 
-charon negotiates an IKEv1 transport-mode SA for UDP 1701 between this computer and the server, with the pre-shared key. Once it is up, the controller dials a private `xl2tpd` (userspace mode, so the SA's policy sees its packets) through its control FIFO. `xl2tpd` runs `pppd`, which names its link `mvpp<11 hex digits>` and runs the hook as ip-up and ip-down.
+charon negotiates an IKEv1 transport-mode SA for UDP 1701 between this computer and the server, with the pre-shared key. Once it is up, the controller dials a private `xl2tpd` (userspace mode, so the SA's policy sees its packets) through its control FIFO. Its configuration sets `access control = yes` with no `[lns]` section, so it accepts no incoming tunnel. `xl2tpd` runs `pppd`, which names its link `mvpp<11 hex digits>` and runs the hook as ip-up and ip-down.
 
 ### PPTP
 
@@ -66,7 +66,7 @@ The controller runs `pppd` with `pty "pptp <server> --nolaunchpppd"`, MS-CHAPv2 
 The guard is the one described in [Linux controller](linux-controller.md), with three additions for these protocols (`GuardPolicy.remote`):
 
 - **Marking.** `xl2tpd` and `pptp` cannot mark their own sockets. A `route`-type output chain at priority −150 marks the session's packets to the server: UDP 1701 for L2TP; TCP 1723 and GRE for PPTP. The marked packets then route outside the tunnel.
-- **What is accepted.** Marked IKE traffic (UDP 500 and 4500 to the server) is accepted. So is PPTP's marked control and GRE traffic, and only from root sockets. L2TP's UDP 1701 is marked but never accepted by the mark: it leaves only once encrypted, through the `ipsec out reqid M` rule. That rule comes before the DNS drops.
+- **What is accepted.** Marked IKE traffic (UDP 500 and 4500 to the server) is accepted. So is PPTP's marked control and GRE traffic, and only from root sockets. L2TP's UDP 1701 is marked but never accepted by the mark: it leaves only once encrypted, through the `ipsec out reqid M` rule. That rule comes before the DNS drops. Right after it, an `l2tp-clear` rule drops any other UDP 1701 to the server, so if the SA or its policy is gone L2TP cannot leave in cleartext through a later accept (a tunnel or local-network rule).
 - **The tunnel rule** checks the link's name as well as its index.
 
 DNS outside the tunnel is blocked from the moment the guard is armed, as for OpenVPN.
@@ -75,7 +75,7 @@ DNS outside the tunnel is blocked from the moment the guard is armed, as for Ope
 
 ### Recovery
 
-The journal (`/run/mastervpn/remote-access/device.json`, versions 9 and 10) records the guard, the link's name and the helpers' PIDs with their start times. After a crash, Disconnect stops a recorded helper only if its PID still has the recorded start time. It then removes the link, the routes, DNS and the IPsec state of request ID *M* (`ip xfrm state deleteall reqid M`, and for L2TP the UDP 1701 policies to the server), and releases the guard.
+The journal (`/run/mastervpn/remote-access/device.json`, versions 9 and 10) records the guard, the link's name and the helpers' PIDs with their start times. After a crash, Disconnect stops a recorded helper only if its PID still has the recorded start time. It then removes the link, the routes, DNS and the IPsec state of request ID *M* (`ip xfrm state deleteall reqid M`, and for L2TP the UDP 1701 policies to and from the server whose template carries `reqid M`, each deleted by its selector, so another program's policies for the same server stay), and releases the guard. Package maintenance treats `/run/mastervpn/remote-access` as idle when it holds only `device.lock` and session directories (`s` and 32 hex digits) without a `device.json` record.
 
 ### Not built or not checked
 
@@ -98,7 +98,7 @@ The entry:
 - Never the remote default gateway, for IPv4 or IPv6, and never the class-based route; the service routes the selection itself. Never skips the IKEv2 server name check.
 - No multilink, no NetBIOS over TCP/IP, no stored Windows credentials, no idle hang-up. Interface metric 1.
 
-Windows checks an IKEv2 server's certificate against the name or address it dials. The service dials the server's identity: the profile's server ID, else the server as written. A server ID that is neither a DNS name of at most 128 characters nor the server's own address is refused. A name is pinned to the looked-up address in the system hosts file for the session (`<address> <name> # MasterVPN session`), so Windows reaches the address the guard admits without DNS. The pin is journaled (`hostsPin` in `session.json`). Cleanup removes every line ending in that marker, and nothing else. L2TP and PPTP dial the server's IPv4 address.
+Windows checks an IKEv2 server's certificate against the name or address it dials. The service dials the server's identity: the profile's server ID, else the server as written. The server ID must be the profile's own server name (case and a trailing dot ignored, at most 128 characters) or the server's address (for a server name, the address it resolves to); any other is refused, so the hosts pin only ever names the profile's own server. A name is pinned to the looked-up address in the system hosts file for the session (`<address> <name> # MasterVPN session`), so Windows reaches the address the guard admits without DNS. The pin is journaled (`hostsPin` in `session.json`). Cleanup removes every line ending in that marker, and nothing else. L2TP and PPTP dial the server's IPv4 address.
 
 Windows does not offer IKEv2 certificate or pre-shared-key sign-in, own CAs, chosen proposals, legacy crypto or a local ID through this path; such profiles are tagged **Unavailable**. Name rules, split DNS, blocking app DNS and replacement DNS servers are refused, as for the other Windows engines.
 
@@ -115,7 +115,7 @@ RAS errors: 691 and 789 → `authenticationRejected`; 13801 and 13806 → `certi
 
 ### Recovery
 
-A RAS connection lives in Windows' connection manager and outlives the service. At start the service looks for connections dialled from its phonebook (`RasEnumConnectionsW`); one found is recovered like retained filters, by the IKEv2, L2TP and PPTP executor, and Disconnect hangs it up and removes the phonebook, key and hosts pin. With no session to recover, the service deletes any leftover phonebook and hosts pin. "Restore networking" does the same.
+A RAS connection lives in Windows' connection manager and outlives the service. At start the service looks for connections dialled from its phonebook (`RasEnumConnectionsW`); one found is recovered like retained filters, by the IKEv2, L2TP and PPTP executor, and Disconnect hangs it up and removes the phonebook, key and hosts pin. With no session to recover, the service deletes any leftover phonebook and hosts pin. "Restore networking" does the same, but leaves the phonebook alone when the data directory is missing or untrusted.
 
 ### Not built or not checked
 
@@ -123,7 +123,7 @@ A RAS connection lives in Windows' connection manager and outlives the service. 
 - Whether the IKE, L2TP, PPTP and GRE traffic of Windows' services and drivers is classified at the ALE layers as the permits assume, and whether ESP without NAT needs a permit.
 - The device is chosen by the protocol in the WAN Miniport's name; if none matches, RAS chooses.
 - Microsoft Defender may report changes to the hosts file.
-- Windows chooses IKEv2 and L2TP algorithms itself; its defaults include weaker ones than the Linux engine proposes.
+- Windows chooses IKEv2 and L2TP algorithms itself; its defaults may include 3DES, SHA-1 and MODP-1024, which the Linux engine proposes only with `legacyCrypto`.
 
 ## macOS
 
@@ -164,7 +164,7 @@ The journal (`session.json`) records the protocol; a restarted controller hands 
 
 ### Not built or not checked
 
-- macOS's L2TP client chooses its own IKEv1 proposals, which include 3DES and MODP-1024. `legacyCrypto` neither narrows nor widens them.
+- macOS's L2TP client chooses its own IKEv1 proposals, which may include 3DES, SHA-1 and MODP-1024. `legacyCrypto` neither narrows nor widens them.
 - Whether the user options carry the password and shared secret as assumed, and what the extended status's device causes mean. A wrong shared secret may read as `peerUnreachable` and be retried.
 - Whether ESP from macOS's IPsec needs more than the ESP pass, for example when NAT moves it to UDP 4500.
 - charon's `control-log` texts are classified as on Linux (strongSwan 5.9).

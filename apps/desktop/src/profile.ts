@@ -153,9 +153,9 @@ export function transportLabel(transport: string): string {
 export function protocolTags(
   summary: Pick<ProfileSummary, "protocol" | "legacyCrypto">,
 ): string[] {
-  const tags: string[] = [];
-  if (summary.protocol === "PPTP") tags.push("Insecure");
+  // PPTP is always legacy; "Insecure" says it once.
+  if (summary.protocol === "PPTP") return ["Insecure"];
   if (summary.legacyCrypto && isRemoteAccess(summary.protocol))
-    tags.push("Legacy crypto");
-  return tags;
+    return ["Legacy crypto"];
+  return [];
 }

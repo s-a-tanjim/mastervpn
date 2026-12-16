@@ -9,6 +9,10 @@
 //! `FILE_FLAG_FIRST_PIPE_INSTANCE`) **before** the service reports Running, so
 //! a squatted pipe name becomes a start failure visible to the installer.
 //!
+//! The service also asks the Service Control Manager to apply the installer's
+//! recovery actions when it stops with an error, not only when it crashes, so
+//! a failed pipe or startup restarts it like a crash does.
+//!
 //! Stop and pre-shutdown stop accepting requests, end in-flight ones, and let
 //! the executor cancel and reconcile its work. They do not release traffic
 //! protection: as on Linux, only an explicit Disconnect or "Restore
@@ -26,16 +30,20 @@ use super::{
 };
 use crate::{Controller, SHARED_OWNER, executor::Executor};
 use mastervpn_core::{connection::ConnectionManager, model::Protocol};
-use std::{error::Error, ffi::OsString, sync::Arc, time::Duration};
+use std::{error::Error, ffi::OsString, io, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
-        ServiceType,
+        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
+        ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
+    service_manager::{ServiceManager, ServiceManagerAccess},
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 
 define_windows_service!(ffi_service_main, service_main);
@@ -121,7 +129,30 @@ fn report(
     })
 }
 
+/// Library loads without explicit search flags, Windows' own included, then
+/// search System32 only, never the working directory or `PATH`.
+/// [`super::dll`] and WireGuardNT pass their own flags.
+fn restrict_library_search() -> io::Result<()> {
+    // SAFETY: takes only flags.
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Makes a stop with a non-zero exit code count as a failure for the recovery
+/// actions. LocalSystem holds SERVICE_CHANGE_CONFIG on its own service through
+/// the Administrators group under the default service DACL (API inference).
+fn restart_on_error() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(SERVICE_NAME, ServiceAccess::CHANGE_CONFIG)?;
+    service.set_failure_actions_on_non_crash_failures(true)
+}
+
 fn run_service() -> Result<(), Box<dyn Error>> {
+    // Both are logged once the log file is open.
+    let library_search = restrict_library_search();
+    let recovery = restart_on_error();
     let (stop, stopped) = watch::channel(false);
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Preshutdown => {
@@ -140,9 +171,25 @@ fn run_service() -> Result<(), Box<dyn Error>> {
     )?;
 
     let result = (|| -> Result<(), Box<dyn Error>> {
-        let directory = store::ensure_directory()?;
+        let (directory, moved) = store::ensure_directory()?;
         if let Err(error) = crate::logging::log_to_file(&directory.join("service.log")) {
             crate::log_warn!("service", "The log file is unavailable: {error}");
+        }
+        for path in moved {
+            crate::log_warn!(
+                "service",
+                "Moved an untrusted object at the data directory's path to {}.",
+                path.display()
+            );
+        }
+        if let Err(error) = &library_search {
+            crate::log_warn!("service", "Restricting the library search failed: {error}");
+        }
+        if let Err(error) = &recovery {
+            crate::log_warn!(
+                "service",
+                "Enabling restart after an error stop failed: {error}"
+            );
         }
         // A service has no console: without this a panic in a task vanishes.
         std::panic::set_hook(Box::new(|info| {
@@ -253,7 +300,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
 
     // ERROR_SERVICE_SPECIFIC_ERROR would need a ServiceSpecific code; a plain
     // generic failure (ERROR_GEN_FAILURE, 31) is enough for the SCM's
-    // recovery actions to restart the service.
+    // recovery actions to restart the service (see `restart_on_error`).
     let exit = if result.is_ok() { 0 } else { 31 };
     report(
         &status,

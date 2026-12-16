@@ -59,8 +59,8 @@ flowchart LR
 | `profiles.db` | SQLite in the app data folder (mode 0700): names, summaries and revision numbers. A profile you choose not to save stays in memory only. | `src-tauri/src/store.rs` |
 | OS keychain | The private key and the rest of the profile text, under the service `app.mastervpn.profiles`. | `src-tauri/src/store.rs` (keyring crate) |
 | `control.sock` | Root-owned folder, socket mode 0666: anyone can connect, and the controller decides whom it answers using the kernel's peer UID. Frames are a 4-byte length plus JSON, at most 2 MiB per request. | `crates/ipc/src/lib.rs` (`PROTOCOL_VERSION`), `frame.rs` |
-| polkit | Answers whether the calling process may change networking. Users in the active local session are allowed without a prompt; others need an admin password. | `packaging/linux/app.mastervpn.network-control.policy`, `crates/service/src/polkit.rs` |
-| Controller | Started by systemd as `mastervpn.service` (source: `packaging/linux/mastervpn-network.service`) with only `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` and `CAP_NET_BIND_SERVICE`. Checks each request, then passes it to an executor. | `crates/service/src/linux.rs`, `lib.rs` |
+| polkit | Answers whether the calling process may change networking. Users in the active local session are allowed without a prompt; others need an admin password. | `packaging/linux/app.mastervpn.network-control.policy`, `crates/service/src/linux/polkit.rs` |
+| Controller | Started by systemd as `mastervpn.service` (source: `packaging/linux/mastervpn-network.service`) with only `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` and `CAP_NET_BIND_SERVICE`, native-architecture system calls only and a deny-list (`@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap`) that also binds the helpers it starts. Checks each request, then passes it to an executor. | `crates/service/src/linux.rs`, `lib.rs` |
 | WireGuard executor | Runs a WireGuard connection with the kernel WireGuard device, the `wg` tool, netlink and nft. | `wireguard/session.rs`, `executor.rs` |
 | OpenVPN executor | Runs an OpenVPN connection through the OpenVPN 3 Core C++ library, linked only with the `openvpn-native` feature. Only one of the two engines may hold a session at a time. | `wireguard/openvpn.rs`, `lib.rs` |
 | nftables guard | One `inet` table per session. Drops traffic to the tunnel's destinations unless it leaves through the tunnel link, goes to the VPN endpoint, or goes to loopback. Drops off-tunnel DNS (ports 53, 853, 5353, 5355). | `wireguard/firewall.rs` |
@@ -106,8 +106,8 @@ sequenceDiagram
 2. **Load and check.** `connect_with_input` loads the profile from `profiles.db` and its secret from the keychain. It refuses if the profile changed since you reviewed it, or if a hostname endpoint needs a DNS lookup you did not allow. It then compiles the route and DNS plans, so most bad profiles fail here, before anything reaches root.
 3. **Send.** `Command::Connect` carries the whole profile text, private key included, in memory that is wiped when dropped (`Zeroizing`).
 4. **Over the socket.** The client connects to `/run/mastervpn/control.sock` and refuses to talk unless the other end runs as root. It writes one frame. The whole exchange must finish within 2 s.
-5. **Who is it?** The controller reads the caller's UID from the kernel (`peer_cred`), never from the request. It serves at most 16 clients at a time, allows 5 s per request and 2 MiB per message, and accepts only the current protocol version.
-6. **Ask polkit.** Every command except `Status` is checked against the polkit action `app.mastervpn.network-control`, for the exact calling process.
+5. **Who is it?** The controller reads the caller's UID from the kernel (`peer_cred`), never from the request. It serves at most 16 clients at a time (8 per UID, 4 kept for root), allows 1 s for the request to arrive, 5 s to answer it and 2 MiB per message, and accepts only the current protocol version.
+6. **Ask polkit.** Every command except `Status` is checked against the polkit action `app.mastervpn.network-control`, for the exact calling process: its start time is read when the connection is accepted, before any request byte, and must be unchanged after polkit answers.
 7. **Authorized.** A refusal returns `permissionDenied`. The log line names the UID, never the request body.
 8. **Check again, as root.** At most one connect every 500 ms (`throttle`). The controller parses the profile and compiles the plans itself; it does not trust the desktop's checks. `begin_connect` refuses with `busy` if the other engine already holds a session.
 9. **Hand to the executor.** The command goes over a 16-slot channel to the executor task, with a one-shot channel for the reply.
@@ -171,7 +171,7 @@ Where to start reading:
 | File | What it does |
 |---|---|
 | `crates/service/src/main.rs` | Command line: `serve-network`, `status`, `doctor`, and the lab entry points. |
-| `crates/service/src/linux.rs` | Socket listener: peer UID check, 16 clients at most, 5 s per request. |
+| `crates/service/src/linux.rs` | Socket listener: peer UID check, 16 clients at most (8 per UID, 4 kept for root, `slots.rs`), 1 s to send the request, 5 s to answer it. |
 | `crates/service/src/lib.rs` | `Controller`: polkit, protocol version, throttle, one engine at a time. |
 | `crates/service/src/executor.rs` | Runs the effects the state machine asks for. Owns timers, cancellation and the health checks: counters every second, a full check every 5 s. |
 | `crates/core/src/connection/mod.rs` | `ConnectionManager`: the state machine, retries, back-off. |
@@ -273,7 +273,8 @@ flowchart LR
   place --> resolved
 ```
 
-- **Choosing the exit.** The first match wins: the user's domain rules, then automatic names (the VPN's search domains go to the tunnel, this network's go direct), then names tied to an exit through a CNAME earlier in the session, then reverse lookups by the route plan for their address, then the map's "everything else" exit (`domain.rs`).
+- **Choosing the exit.** The first match wins: the user's domain rules, then automatic names (the VPN's search domains go to the tunnel, this network's go direct), then names tied to an exit through a CNAME earlier in the session, then reverse lookups by the route plan for their address, then the map's "everything else" exit (`domain.rs`). A CNAME target is tied to Direct only by an answer from the tunnel's resolvers.
+- **What an answer may place.** Domains an OpenVPN server pushes place only local addresses (private, CGNAT, link-local, unique-local) into the tunnel, and so do their CNAME targets; public answers follow the selection. A Direct rule never takes a local address out of the tunnel. One answer adds at most 64 new addresses.
 - **Answers that cross exits.** A Direct answer whose CNAME chain reaches a tunnel name, or whose address falls inside a network wired to the tunnel, is asked again through the tunnel.
 - **Placing before answering.** When a name matches a rule, the forwarder installs the answer's addresses as host routes and guard set elements *before* it returns the answer, so the application's first packet already takes the intended exit.
 - **Resolvers.** The tunnel's resolvers are always routed through the tunnel, whether or not the map selects them. This network's resolvers are read per link from systemd-resolved; the guard's `direct_dns` set accepts only the forwarder's marked queries to them, and applications cannot set that mark without `CAP_NET_ADMIN`.

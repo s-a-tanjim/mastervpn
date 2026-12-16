@@ -13,7 +13,7 @@ use crate::remote_access::Request;
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
-    remote_access::{RemoteAccessProfile, RemoteProtocol},
+    remote_access::{RemoteAccessProfile, RemoteProtocol, Server},
 };
 use std::net::IpAddr;
 
@@ -151,7 +151,8 @@ pub struct DialTarget {
 /// Windows checks an IKEv2 server's certificate against the name or address
 /// it dials, so IKEv2 dials the server's identity: the profile's server ID,
 /// else the server as written. A name is pinned to the looked-up address in
-/// the hosts file for the session. L2TP and PPTP dial the IPv4 address.
+/// the hosts file for the session, so it must be the profile's own server
+/// name. L2TP and PPTP dial the IPv4 address.
 pub fn dial_target(
     profile: &RemoteAccessProfile,
     server: IpAddr,
@@ -181,6 +182,11 @@ pub fn dial_target(
     if !dns_name(&name) {
         return Err(
             "Windows checks an IKEv2 server against a DNS name of at most 128 characters, or an address.",
+        );
+    }
+    if *profile.server() != Server::Name(name.clone()) {
+        return Err(
+            "Windows checks an IKEv2 server against the name it dials, so the server ID must be the server's name.",
         );
     }
     Ok(DialTarget {
@@ -437,7 +443,9 @@ mod tests {
             "L2TP" => document["l2tp"] = json!({ "psk": "shared" }),
             _ => {}
         }
-        RemoteAccessProfile::parse(Zeroizing::new(document.to_string())).unwrap()
+        // PPTP is always legacy: its fixtures carry the user's consent.
+        RemoteAccessProfile::parse_with(Zeroizing::new(document.to_string()), protocol == "PPTP")
+            .unwrap()
     }
 
     fn address(text: &str) -> IpAddr {
@@ -515,20 +523,36 @@ mod tests {
         assert_eq!(numeric.phone, "203.0.113.7");
         assert_eq!(numeric.hosts_pin, None);
         let by_id = dial_target(
-            &profile("IKEv2", "203.0.113.7", Some("Gateway.Example.NET")),
+            &profile("IKEv2", "vpn.example.com", Some("VPN.example.com.")),
             server,
         )
         .unwrap();
-        assert_eq!(by_id.phone, "gateway.example.net");
+        assert_eq!(by_id.phone, "vpn.example.com");
         assert_eq!(
             by_id.hosts_pin,
-            Some((server, "gateway.example.net".to_owned()))
+            Some((server, "vpn.example.com".to_owned()))
         );
         for remote_id in ["198.51.100.1", "CN=gateway", "user@example.com"] {
             assert!(
                 dial_target(&profile("IKEv2", "203.0.113.7", Some(remote_id)), server).is_err(),
                 "{remote_id}"
             );
+        }
+        // Only the profile's own server name is ever pinned.
+        for (host, remote_id) in [
+            ("vpn.example", "other.example"),
+            ("203.0.113.7", "gateway.example.net"),
+        ] {
+            let document = json!({
+                "format": "mastervpn-remote-access",
+                "version": 1,
+                "protocol": "IKEv2",
+                "server": host,
+                "ikev2": { "auth": "eapMschapv2", "remoteId": remote_id },
+            });
+            let parsed = RemoteAccessProfile::parse(Zeroizing::new(document.to_string())).unwrap();
+            assert!(parsed.unsupported_on(Platform::Windows).is_some());
+            assert!(dial_target(&parsed, server).is_err(), "{host} {remote_id}");
         }
         let long = format!("{}example.com", "a.".repeat(60));
         assert!(dial_target(&profile("IKEv2", &long, None), server).is_err());
@@ -579,7 +603,7 @@ mod tests {
         let input = |dns: Option<DnsChoice>| RemoteAccessInput {
             source: Zeroizing::new(source.clone()),
             allow_bootstrap_dns: false,
-            allow_legacy_crypto: false,
+            allow_legacy_crypto: true,
             allow_lan: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,

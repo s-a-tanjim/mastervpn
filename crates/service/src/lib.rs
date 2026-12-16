@@ -34,6 +34,7 @@ mod remote_access_windows;
 mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_journal;
+mod slots;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod strongswan_vici;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

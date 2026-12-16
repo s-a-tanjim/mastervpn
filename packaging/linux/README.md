@@ -45,15 +45,24 @@ merges them into `mastervpn_<version>_<arch>.deb`, and writes
 `InRelease`, `Release.gpg` and `mastervpn-archive-keyring.gpg` (the public key,
 checked with `gpgv` before the build finishes), plus `SHA256SUMS` and
 `release.json`. Without a key, `--unsigned` builds an unsigned repository for
-local testing only. Nothing is uploaded. `.github/workflows/release.yml` runs the
-same build for all three distributions on version tags or on demand, uploads the
-results as workflow artifacts, and installs the Ubuntu 24.04 package with
-`scripts/install.sh` on a runner (`scripts/release/install-test.sh`). On a
-version tag it attaches each `.deb` to the GitHub release as
-`mastervpn-<codename>-<arch>.deb`, which `scripts/install.sh` downloads. Set the
-repository secrets
+local testing only. Nothing is uploaded. `--sign-existing <codename directory>`
+signs such an unsigned build in place, building nothing.
+
+`.github/workflows/release.yml` runs the build for all three distributions
+without the key, on version tags or on demand, and installs the Ubuntu 24.04
+package with `scripts/install.sh` on a runner
+(`scripts/release/install-test.sh`). Job `sign`, the only one that sees the
+key, runs no npm or cargo: it signs each repository with `--sign-existing`,
+assembles the release assets (with `install.sh` and `install.ps1`), and signs
+their `SHA256SUMS` as `SHA256SUMS.asc` beside the public key
+`mastervpn-release-key.gpg`. It uploads the workflow artifacts
+`release-assets` and `linux-repositories` (`linux-repositories-unsigned`
+without a key). On a version tag `publish` attaches the assets to the GitHub
+release; each `.deb` is `mastervpn-<codename>-<arch>.deb`, which
+`scripts/install.sh` downloads. Set the repository secrets
 `MASTERVPN_SIGNING_PRIVATE_KEY` (armored secret key) and `MASTERVPN_SIGNING_KEY`
-(fingerprint) to sign.
+(fingerprint) to sign, and the fingerprint as `RELEASE_FINGERPRINT` in
+`scripts/install.sh` so it requires the signature.
 
 Users then install from your hosted repository:
 
@@ -123,8 +132,11 @@ marks) and `CAP_SYS_PTRACE` (reading the resolver's and bus daemon's namespace
 links in `/proc` to prove they serve this namespace), plus
 `CAP_NET_BIND_SERVICE` for the domain-rule DNS forwarder on port 53 of a
 per-session loopback address, allows only
-`/dev/net/tun`, and otherwise keeps the read-only unit's sandboxing. Recovery
-journals live in `/run/mastervpn/{wireguard,openvpn}`, so they last exactly as
+`/dev/net/tun`, and otherwise keeps the read-only unit's sandboxing. A system
+call deny-list (`@clock @cpu-emulation @debug @module @mount @obsolete @raw-io
+@reboot @swap`, failing with `EPERM`) also binds the helpers it starts:
+charon, pppd, xl2tpd, pptp, nft, ip and wg. Recovery journals live in
+`/run/mastervpn/{wireguard,openvpn,remote-access}`, so they last exactly as
 long as the kernel objects they describe. `Restart=on-failure` brings a crashed
 controller back; it reports the saved session as needing cleanup, and a user's
 Disconnect releases protection after verified cleanup. Stopping the service

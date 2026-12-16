@@ -14,12 +14,17 @@ use tokio::{
 };
 
 const RUN_DIRECTORY: &str = "/run/mastervpn";
+/// A connection's request must arrive within this, so a silent client does
+/// not hold a slot for the whole request deadline.
+const READ_DEADLINE: Duration = Duration::from_secs(1);
+/// Handling one request and writing its reply.
+const REQUEST_LIMIT: Duration = Duration::from_secs(5);
 pub mod polkit;
 mod startup;
 pub const MAINTENANCE_PROTOCOL: u32 = startup::MAINTENANCE_PROTOCOL;
 
 pub use crate::unix_socket::require_root;
-use crate::unix_socket::{Slots, validate_directory};
+use crate::{slots::Slots, unix_socket::validate_directory};
 
 pub async fn serve(controller: Controller) -> io::Result<()> {
     Runtime::new()?.serve(controller).await
@@ -69,22 +74,45 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
             _ = interrupt.recv() => { crate::log_info!("controller", "Stopping: interrupt signal."); break }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
+                let (mut stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Such as EMFILE: wait for descriptors to free up rather than stop.
+                        crate::log_warn!("request", "A connection could not be accepted: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let Ok(credentials) = stream.peer_cred() else { continue };
                 let peer = crate::Peer {
                     uid: credentials.uid(),
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid) else { continue };
+                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
+                    // Before reading anything: bind polkit's answer to the process that connected.
+                    let started = peer.pid.and_then(|pid| polkit::stamp(pid, peer.uid));
                     // One bounded request per connection. No request bodies enter logs.
-                    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
-                        let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;
+                    let request = match tokio::time::timeout(
+                        READ_DEADLINE,
+                        frame::read_bounded(&mut stream, controller.request_limit()),
+                    ).await {
+                        Ok(Ok(request)) => request,
+                        Ok(Err(error)) => {
+                            crate::log_warn!("request", "A request from UID {} was not answered: {error}", peer.uid);
+                            return;
+                        }
+                        Err(_) => {
+                            crate::log_warn!("request", "A request from UID {} did not arrive within 1 s.", peer.uid);
+                            return;
+                        }
+                    };
+                    let outcome = tokio::time::timeout(REQUEST_LIMIT, polkit::CALLER_START.scope(started, async {
                         frame::write(&mut stream, &controller.handle_peer(peer, request).await).await
-                    }).await;
+                    })).await;
                     match outcome {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => crate::log_warn!(

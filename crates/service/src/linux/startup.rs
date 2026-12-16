@@ -206,6 +206,46 @@ mod tests {
     }
 
     #[test]
+    fn package_scripts_accept_an_idle_remote_access_journal_only() {
+        let directory = Directory::new();
+        let journal = directory.0.join("mastervpn/remote-access");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&journal)
+            .unwrap();
+        fs::write(journal.join("device.lock"), "").unwrap();
+        // Named as remote.rs names each session's private directory.
+        let session = journal.join(format!("s{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir(&session).unwrap();
+        let require_idle = || {
+            std::process::Command::new("sh")
+                .args(["-eu", "-c"])
+                .arg(format!(
+                    "{}\nrequire_idle \"$1\"",
+                    include_str!("../../../../packaging/linux/maintenance.sh")
+                ))
+                .arg("maintenance-test")
+                .arg(&directory.0)
+                .output()
+                .unwrap()
+        };
+        assert!(require_idle().status.success());
+        for evidence in ["device.json", "device.pending"] {
+            fs::write(journal.join(evidence), "owned").unwrap();
+            let refused = require_idle();
+            assert!(!refused.status.success());
+            assert!(String::from_utf8_lossy(&refused.stderr).contains("still owns networking"));
+            fs::remove_file(journal.join(evidence)).unwrap();
+        }
+        fs::remove_dir(&session).unwrap();
+        symlink(".", &session).unwrap();
+        assert!(!require_idle().status.success());
+        fs::remove_file(&session).unwrap();
+        assert!(require_idle().status.success());
+    }
+
+    #[test]
     fn actual_package_scripts_and_controller_share_one_lock_across_interruption() {
         use std::os::unix::process::ExitStatusExt;
         let directory = Directory::new();

@@ -278,11 +278,22 @@ mod tests {
     }
 
     async fn save(app: &tauri::App<tauri::test::MockRuntime>, source: String) -> ProfileRecord {
-        let preview = match crate::preview_import(source, None, app.state())
+        use mastervpn_core::model::ImportStep;
+        let preview = match crate::preview_import(source.clone(), None, app.state())
             .await
             .unwrap()
         {
-            mastervpn_core::model::ImportStep::Ready { preview } => preview,
+            ImportStep::Ready { preview } => preview,
+            // PPTP imports only with the user's consent.
+            ImportStep::NeedsLegacyCrypto { algorithms } if algorithms == ["mppe"] => {
+                match crate::preview_import(source, Some(true), app.state())
+                    .await
+                    .unwrap()
+                {
+                    ImportStep::Ready { preview } => preview,
+                    _ => panic!("expected a ready import"),
+                }
+            }
             _ => panic!("expected a ready import"),
         };
         crate::save_import(preview.token, "Office".into(), false, app.state())

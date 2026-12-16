@@ -1928,14 +1928,34 @@ mod remote_access {
             ),
         )
         .unwrap();
-        let objects = policy.objects(id, None);
+        let objects = policy.objects(id, Some(9));
         let egress = rules(&objects, CHAIN);
-        assert!(!egress.iter().any(|rule| {
-            rule["expr"]
-                .as_array()
-                .unwrap()
-                .contains(&equal(payload("udp", "dport"), json!(1701)))
-        }));
+        // Never accepted by port: only our SA's reqid takes it, and what the
+        // SA did not take is dropped before anything else could accept it.
+        let to_l2tp: Vec<_> = egress
+            .iter()
+            .filter(|rule| {
+                rule["expr"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&equal(payload("udp", "dport"), json!(1701)))
+            })
+            .collect();
+        assert_eq!(to_l2tp.len(), 1);
+        let clear = tagged(&egress, "l2tp-clear");
+        assert_eq!(
+            clear[0]["expr"],
+            json!([
+                equal(payload("ip", "daddr"), json!(SERVER)),
+                equal(payload("udp", "dport"), json!(1701)),
+                {"drop": null}
+            ])
+        );
+        assert_eq!(
+            position(&egress, "l2tp-clear"),
+            position(&egress, "ipsec") + 1
+        );
+        assert!(position(&egress, "l2tp-clear") < position(&egress, "tunnel"));
         let marks = rules(&objects, MARK_CHAIN);
         assert_eq!(marks.len(), 1);
         assert_eq!(

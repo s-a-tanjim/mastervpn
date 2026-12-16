@@ -10,7 +10,8 @@ use crate::{
     Controller, SHARED_OWNER,
     executor::Executor,
     session_journal::{Journal, Record, Startup},
-    unix_socket::{Slots, bind, require_root, validate_directory},
+    slots::Slots,
+    unix_socket::{bind, require_root, validate_directory},
 };
 use mastervpn_core::{connection::ConnectionManager, model::Protocol};
 use mastervpn_ipc::frame;
@@ -34,6 +35,9 @@ use tokio::{
 const RUN_DIRECTORY: &str = "/var/run/mastervpn";
 /// One request per connection, answered within this or dropped.
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
+/// The request itself must arrive within this, so a silent client does not
+/// hold a slot for the whole request deadline.
+const READ_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The parent of the runtime directory. macOS's `/var/run` is owned by root
 /// and group-writable by the `daemon` group, whose members are system accounts
@@ -104,7 +108,15 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
             _ = interrupt.recv() => { crate::log_info!("controller", "Stopping: interrupt signal."); break }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
             accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
+                let (mut stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Such as EMFILE: wait for descriptors to free up rather than stop.
+                        crate::log_warn!("request", "A connection could not be accepted: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let Ok(credentials) = stream.peer_cred() else { continue };
                 // The audit token names the process that connected; a caller
                 // without one is dropped, like one without credentials.
@@ -114,7 +126,7 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid) else { continue };
+                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;
@@ -124,7 +136,11 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
                         let allowed = tokio::task::spawn_blocking(move || authorization::may_control(uid, &token))
                             .await
                             .unwrap_or(false);
-                        let request = frame::read_bounded(&mut stream, controller.request_limit()).await?;
+                        // A caller that may only read Status sends nothing larger.
+                        let limit = if allowed { controller.request_limit() } else { frame::MAX_STATUS_BYTES };
+                        let request = tokio::time::timeout(READ_DEADLINE, frame::read_bounded(&mut stream, limit))
+                            .await
+                            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
                         let response = authorization::scoped(allowed, controller.handle_peer(peer, request)).await;
                         frame::write(&mut stream, &response).await
                     }).await;

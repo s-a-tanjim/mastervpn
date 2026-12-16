@@ -11,10 +11,32 @@ idle_journal() {
     done
 }
 
+session_name() {
+    # s and the session UUID's 32 lowercase hex digits.
+    hex=${1#s}
+    [ "$hex" != "$1" ] && [ "${#hex}" -eq 32 ] || return 1
+    case $hex in *[!0123456789abcdef]*) return 1 ;; esac
+}
+
+idle_remote_journal() {
+    # As idle_journal; the remote-access journal also holds each session's
+    # private directory, which the controller removes before the record.
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        present "$entry" || continue
+        [ ! -L "$entry" ] || return 1
+        if [ "${entry##*/}" = device.lock ]; then
+            [ -f "$entry" ] || return 1
+        else
+            session_name "${entry##*/}" && [ -d "$entry" ] || return 1
+        fi
+    done
+}
+
 require_idle() {
     # No session owns networking. The argument is an internal test seam;
     # installed scripts always pass /run.
-    for name in mastervpn-wireguard-lab mastervpn-openvpn-transport-lab; do
+    for name in mastervpn-wireguard-lab mastervpn-openvpn-transport-lab mastervpn-remote-access-lab; do
         if present "$1/$name"; then
             printf '%s\n' 'MasterVPN runtime state remains. Disconnect, finish owned recovery, and stop the controller before changing this package.' >&2
             return 1
@@ -31,6 +53,11 @@ require_idle() {
                 startup.lock|control.lock|control.sock|package-maintenance) ;;
                 wireguard|openvpn)
                     idle_journal "$entry" || {
+                        printf '%s\n' 'A MasterVPN connection still owns networking. Disconnect it in MasterVPN, then retry.' >&2
+                        return 1
+                    } ;;
+                remote-access)
+                    idle_remote_journal "$entry" || {
                         printf '%s\n' 'A MasterVPN connection still owns networking. Disconnect it in MasterVPN, then retry.' >&2
                         return 1
                     } ;;

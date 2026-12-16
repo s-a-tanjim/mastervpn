@@ -193,6 +193,29 @@ pub(crate) fn usable_unicast(address: IpAddr) -> bool {
         && !matches!(address, IpAddr::V6(address) if address.is_unicast_link_local() || address.to_ipv4_mapped().is_some())
 }
 
+/// Whether `address` is never Internet traffic: [`LOCAL_IPV4`], or IPv6
+/// unique local (fc00::/7), link-local, loopback, unspecified or multicast.
+pub fn is_local_address(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => LOCAL_IPV4.iter().any(|prefix| {
+            prefix
+                .parse::<ipnet::Ipv4Net>()
+                .expect("constant network")
+                .contains(&v4)
+        }),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_local_address(IpAddr::V4(v4)),
+            None => {
+                v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+                    || v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+            }
+        },
+    }
+}
+
 /// IPv4 that is never Internet traffic: this host, private, shared (CGNAT),
 /// loopback, link-local, multicast and reserved.
 const LOCAL_IPV4: [&str; 9] = [
@@ -593,6 +616,33 @@ mod tests {
     use super::*;
     use crate::config::parse_profile;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn local_addresses_are_private_shared_and_link_scoped() {
+        for address in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.5",
+            "100.64.0.1",
+            "169.254.1.1",
+            "127.0.0.1",
+            "fd00::5",
+            "fe80::1",
+            "::1",
+            "::ffff:192.168.1.5",
+        ] {
+            assert!(is_local_address(address.parse().unwrap()), "{address}");
+        }
+        for address in [
+            "198.51.100.5",
+            "203.0.113.5",
+            "192.0.2.1",
+            "2001:db8::5",
+            "::ffff:198.51.100.5",
+        ] {
+            assert!(!is_local_address(address.parse().unwrap()), "{address}");
+        }
+    }
 
     #[test]
     fn explicit_openvpn_destinations_are_bounded_and_normalized() {

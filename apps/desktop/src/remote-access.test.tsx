@@ -26,7 +26,8 @@ const options = (
       routing: "serverAssigned",
       peerCount: 1,
       warnings: [],
-      legacyCrypto: false,
+      // PPTP always imports with legacy consent.
+      legacyCrypto: protocol === "PPTP",
     },
   },
   requiresBootstrapDns: true,
@@ -124,6 +125,7 @@ describe("remote-access connect", () => {
     expect(pptp).not.toContain("All IPv4 and IPv6 traffic");
     expect(pptp).toContain("All traffic (IPv6 blocked)");
     expect(pptp).toContain("Insecure");
+    expect(pptp).not.toContain("Legacy crypto");
     expect(pptp).not.toContain("Allow system DNS lookup");
   });
 
@@ -145,6 +147,9 @@ describe("profile helpers", () => {
     expect(isProfileFile("office.sswan")).toBe(true);
     expect(nameFromFile("vpn.example.com.json")).toBe("vpn.example.com");
     expect(protocolTags({ protocol: "PPTP", legacyCrypto: false })).toEqual([
+      "Insecure",
+    ]);
+    expect(protocolTags({ protocol: "PPTP", legacyCrypto: true })).toEqual([
       "Insecure",
     ]);
     expect(protocolTags({ protocol: "L2TP", legacyCrypto: true })).toEqual([

@@ -14,7 +14,7 @@
 //! So a domain rule only redirects addresses that "everything else" governs.
 pub mod message;
 
-use crate::policy::{MAX_DESTINATIONS, RoutePlan, usable_unicast};
+use crate::policy::{MAX_DESTINATIONS, RoutePlan, is_local_address, usable_unicast};
 use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,8 @@ pub const MAX_PATTERNS: usize = 8192;
 pub const MAX_LEARNED: usize = 4096;
 /// Names one session may tie to a rule through CNAME answers.
 pub const MAX_ALIASES: usize = 1024;
+/// New addresses one answer may add to the learned sets.
+pub const MAX_NEW_PER_ANSWER: usize = 64;
 /// How long a direct-ruled address is kept after its last answer's TTL ran
 /// out. Generous so that long-lived flows opened from that answer (video,
 /// downloads, websockets) keep their exit; only addresses whose fallback is
@@ -368,6 +370,9 @@ impl DomainRules {
             DomainExit::Tunnel if routed => Placement::Unchanged,
             DomainExit::Tunnel if carriable.carries(address) => Placement::Tunnel,
             DomainExit::Tunnel => Placement::Held,
+            // A local address keeps the tunnel: an answer cannot carve an
+            // internal network out of it.
+            DomainExit::Direct if routed && is_local_address(address) => Placement::Unchanged,
             DomainExit::Direct if routed => Placement::Direct,
             DomainExit::Direct
                 if routes
@@ -1334,6 +1339,30 @@ mod tests {
         assert!(defaults.fixed().is_empty());
         assert_eq!(
             defaults.place(DomainExit::Direct, ip("198.51.100.5"), &tunneled, &v4),
+            Placement::Direct
+        );
+    }
+
+    #[test]
+    fn a_direct_rule_never_carves_a_local_address_out_of_the_tunnel() {
+        let dual = Carriable::new(
+            &[
+                "10.8.0.2/32".parse().unwrap(),
+                "fd00::2/128".parse().unwrap(),
+            ],
+            None,
+        );
+        let full = plan(&["0.0.0.0/0", "::/0"]);
+        let map = rules(&[], &["video.test"], &[]);
+        for address in ["192.168.1.5", "10.1.2.3", "100.64.0.1", "fd00::5"] {
+            assert_eq!(
+                map.place(DomainExit::Direct, ip(address), &full, &dual),
+                Placement::Unchanged,
+                "{address}"
+            );
+        }
+        assert_eq!(
+            map.place(DomainExit::Direct, ip("198.51.100.5"), &full, &dual),
             Placement::Direct
         );
     }

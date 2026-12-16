@@ -2,7 +2,9 @@
 # Runs scripts/install.sh against assembled release assets on a disposable
 # Linux or macOS runner: installs, checks that the controller runs, runs the
 # installer again expecting no change, then removes everything. Needs
-# passwordless sudo.
+# passwordless sudo. On Linux it first signs a copy of SHA256SUMS with a
+# throwaway key, as job `sign` does with the release key, and pins that key's
+# fingerprint; a release signed by another key must be refused.
 #
 #   install-test.sh ASSETS
 set -eu
@@ -18,6 +20,29 @@ wait_for() {
     i=$((i + 1)); [ "$i" -le 30 ] || fail "$2"; sleep 1
   done
 }
+
+if [ "$(uname -s)" = Linux ]; then
+  scratch="$(mktemp -d)"
+  trap 'GNUPGHOME="$scratch/gnupg" gpgconf --kill gpg-agent 2>/dev/null || :; rm -rf -- "$scratch"' EXIT
+  mkdir -m 700 "$scratch/gnupg"
+  cp -R "$1" "$scratch/assets"
+  test_gpg() { GNUPGHOME="$scratch/gnupg" gpg --batch --quiet --pinentry-mode loopback --passphrase '' "$@"; }
+  test_gpg --quick-gen-key 'MasterVPN install test <test@example.invalid>' ed25519 sign 1d
+  fingerprint="$(test_gpg --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
+  test_gpg --armor --detach-sign --output "$scratch/assets/SHA256SUMS.asc" "$scratch/assets/SHA256SUMS"
+  test_gpg --export --output "$scratch/assets/mastervpn-release-key.gpg" "$fingerprint"
+  MASTERVPN_DOWNLOADS="file://$scratch/assets"
+
+  echo "Another key"
+  before="$(dpkg-query -W -f='${Status} ${Version}' mastervpn 2>/dev/null || :)"
+  if MASTERVPN_RELEASE_FINGERPRINT=0123456789ABCDEF0123456789ABCDEF01234567 sh "$root/scripts/install.sh"; then
+    fail "install.sh accepted a release signed by another key"
+  fi
+  [ "$(dpkg-query -W -f='${Status} ${Version}' mastervpn 2>/dev/null || :)" = "$before" ] || fail "the package changed"
+  echo "[ok] refused a release signed by another key"
+  MASTERVPN_RELEASE_FINGERPRINT=$fingerprint
+  export MASTERVPN_RELEASE_FINGERPRINT
+fi
 
 echo "First run"
 sh "$root/scripts/install.sh" || fail "install.sh failed"

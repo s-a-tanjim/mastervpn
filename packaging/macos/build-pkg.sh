@@ -9,11 +9,24 @@
 # is marked UNSIGNED: Gatekeeper rejects it when it is opened from the Finder,
 # but scripts/install.sh and `sudo installer -pkg` install it.
 #
+# MASTERVPN_MACOS_CLIENT_REQUIREMENT is the code requirement the controller
+# checks callers against (crates/service/src/macos/authorization.rs). A signed
+# package requires it; an empty value is dropped, as if unset.
+#
 # With MASTERVPN_BUNDLE_STRONGSWAN=1 the package also carries strongSwan's
 # charon for IKEv2 (build-strongswan.sh), as its own component
 # com.mastervpn.strongswan. UNVERIFIED: that path has never been built.
 # Without it the controller offers L2TP but not IKEv2.
 set -eu
+
+if [ -z "${MASTERVPN_MACOS_CLIENT_REQUIREMENT:-}" ]; then
+  # An empty value would build a controller that refuses every caller but root.
+  unset MASTERVPN_MACOS_CLIENT_REQUIREMENT
+  if [ -n "${MASTERVPN_INSTALLER_IDENTITY:-}" ]; then
+    echo "A signed package needs MASTERVPN_MACOS_CLIENT_REQUIREMENT, so the controller checks its callers' code signature." >&2
+    exit 1
+  fi
+fi
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="$root/target/release-artifacts"

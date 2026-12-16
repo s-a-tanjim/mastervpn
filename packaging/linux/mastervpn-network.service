@@ -53,6 +53,12 @@ RestrictRealtime=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 RestrictSUIDSGID=yes
 LockPersonality=yes
+# A deny-list: charon, pppd, xl2tpd, pptp, nft, ip and wg inherit it, and none
+# of them sets the clock, mounts, loads modules, traces or does port I/O.
+# SYS_PTRACE above is for /proc namespace links, not ptrace(2).
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
 MemoryMax=256M
 # charon's worker threads, for IKEv2 and L2TP connections.
 TasksMax=256

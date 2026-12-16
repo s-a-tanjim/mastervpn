@@ -9,13 +9,13 @@ A desktop VPN client for WireGuard and OpenVPN, with a routing map that decides 
 **Linux (apt-based) and macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.sh | sh
+curl --proto '=https' --tlsv1.2 -fsSL https://github.com/s-a-tanjim/mastervpn/releases/latest/download/install.sh | sh
 ```
 
 **Windows x64 (PowerShell)**
 
 ```powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/s-a-tanjim/mastervpn/main/scripts/install.ps1')))
+& ([scriptblock]::Create((Invoke-RestMethod 'https://github.com/s-a-tanjim/mastervpn/releases/latest/download/install.ps1')))
 ```
 
 Rerun the same command to update. It installs the latest GitHub release after checking it against `SHA256SUMS`, and says so if that release has no installer for your system.

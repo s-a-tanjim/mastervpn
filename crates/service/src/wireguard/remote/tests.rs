@@ -434,6 +434,8 @@ fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
     assert!(l2tp.contains("noccp") && !l2tp.contains("mppe") && !l2tp.contains("pty"));
     let conf = ppp::xl2tpd_configuration(SERVER.parse().unwrap(), Path::new("/x/ppp-options"));
     assert!(conf.contains("lns = 203.0.113.10") && conf.contains("force userspace = yes"));
+    assert!(conf.lines().any(|l| l == "access control = yes"));
+    assert!(!conf.contains("[lns"));
 }
 
 #[test]

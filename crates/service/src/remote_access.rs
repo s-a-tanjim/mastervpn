@@ -146,9 +146,10 @@ mod tests {
 
     fn input(document: serde_json::Value) -> RemoteAccessInput {
         RemoteAccessInput {
+            // PPTP is always legacy: the stored record carries the consent.
+            allow_legacy_crypto: document["protocol"] == "PPTP",
             source: Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: false,
-            allow_legacy_crypto: false,
             allow_lan: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
@@ -181,6 +182,12 @@ mod tests {
                     .unwrap();
             assert_eq!(request.profile.protocol().label(), protocol);
         }
+        let mut unconsented = input(document("PPTP", "192.0.2.1"));
+        unconsented.allow_legacy_crypto = false;
+        assert_eq!(
+            Request::parse(unconsented, &[], Platform::Linux).err(),
+            Some(RequestError::Profile)
+        );
     }
 
     #[test]

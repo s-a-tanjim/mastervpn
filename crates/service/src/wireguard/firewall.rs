@@ -500,6 +500,20 @@ impl GuardPolicy {
                     ],
                 );
             }
+            // L2TP to the server that our SA did not take (SA or policy gone)
+            // never leaves in cleartext, whatever accepts the address later.
+            for helper in &remote.helpers {
+                if matches!(helper, HelperTransport::L2tp(_)) {
+                    rule(
+                        "l2tp-clear",
+                        vec![
+                            equal(payload("ip", "daddr"), json!(helper.address().to_string())),
+                            helper.protocol(),
+                            json!({"drop": null}),
+                        ],
+                    );
+                }
+            }
         }
         // Link maintenance only: no general ICMPv6, LAN, or DNS exception.
         for kind in [133, 135, 136] {

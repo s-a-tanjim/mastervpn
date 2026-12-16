@@ -2,13 +2,16 @@ name: Release
 
 # Builds the Linux packages (with an APT repository for each distribution), the
 # macOS installer package and the Windows MSI, then runs scripts/install.sh
-# against the assembled release assets on Linux and macOS. On a version tag it
-# publishes them as a GitHub release; run on demand, it stops before publishing.
+# against the assembled release assets on Linux and macOS. Job `sign` signs the
+# APT repositories and SHA256SUMS; on a version tag `publish` publishes the
+# assets as a GitHub release; run on demand, it stops before publishing.
 #
-# Signing key slot (repository secrets):
+# Signing key slot (repository secrets), seen only by job `sign`, which runs no
+# npm or cargo:
 #   MASTERVPN_SIGNING_PRIVATE_KEY  ASCII-armored secret key (gpg --export-secret-keys --armor KEYID)
 #   MASTERVPN_SIGNING_KEY          its fingerprint
-# Without them the repositories are unsigned and marked so in the artifact name.
+# Without them the repositories are unsigned and marked so in the artifact
+# name, and the release has no SHA256SUMS.asc.
 
 on:
   workflow_dispatch:
@@ -42,32 +45,15 @@ jobs:
         with:
           node-version-file: .nvmrc
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Import the signing key
-        id: signing
-        env:
-          PRIVATE_KEY: ${{ secrets.MASTERVPN_SIGNING_PRIVATE_KEY }}
-          KEY: ${{ secrets.MASTERVPN_SIGNING_KEY }}
-        run: |
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          install -d -m 700 "$GNUPGHOME"
-          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-          if [ -n "$PRIVATE_KEY" ] && [ -n "$KEY" ]; then
-            printf '%s\n' "$PRIVATE_KEY" | gpg --batch --import
-            echo "MASTERVPN_SIGNING_KEY=$KEY" >> "$GITHUB_ENV"
-            echo "suffix=" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::No signing key configured; building an UNSIGNED repository for testing only."
-            echo "MASTERVPN_RELEASE_FLAGS=--unsigned" >> "$GITHUB_ENV"
-            echo "suffix=-unsigned" >> "$GITHUB_OUTPUT"
-          fi
+      # Built without the key; job `sign` signs the repository.
       - name: Build the release
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 scripts/linux/build_release.py \
-            target/release-artifacts $MASTERVPN_RELEASE_FLAGS
+            target/release-artifacts --unsigned
       - name: Name the artifact
         id: name
-        run: echo "value=mastervpn-$(echo '${{ matrix.image }}' | tr ':' '-')${{ steps.signing.outputs.suffix }}" >> "$GITHUB_OUTPUT"
+        run: echo "value=build-linux-$(echo '${{ matrix.image }}' | tr ':' '-')" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.name.outputs.value }}
@@ -108,9 +94,14 @@ jobs:
   # Builds the macOS installer package for Apple silicon and installs, updates
   # and uninstalls it on the runner. Unsigned unless signing is set up (see
   # packaging/macos/build-pkg.sh); scripts/install.sh installs it either way.
+  # Repository variable MASTERVPN_MACOS_CLIENT_REQUIREMENT, when set, is the code
+  # requirement the controller checks callers against; build-pkg.sh drops it
+  # when empty and requires it for a signed package.
   macos:
     runs-on: macos-latest
     timeout-minutes: 60
+    env:
+      MASTERVPN_MACOS_CLIENT_REQUIREMENT: ${{ vars.MASTERVPN_MACOS_CLIENT_REQUIREMENT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -132,7 +123,7 @@ jobs:
           path: target/release-artifacts
           if-no-files-found: error
 
-  # Assemble the release assets exactly as publish does and run scripts/install.sh
+  # Assemble the release assets exactly as sign does and run scripts/install.sh
   # against them: install, check the controller, run again expecting no change,
   # remove. The Linux test installs the Ubuntu 24.04 package on a real systemd host.
   install-linux:
@@ -142,6 +133,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-linux-*
+          path: artifacts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mastervpn-*
@@ -162,6 +157,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: build-linux-*
+          path: artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           pattern: mastervpn-*
           path: artifacts
       - name: Assemble the release assets
@@ -169,41 +168,124 @@ jobs:
       - name: Install, check and remove with install.sh
         run: ./scripts/release/install-test.sh assets
 
-  # Publishes the packages as GitHub release assets, named as scripts/install.sh
-  # and scripts/install.ps1 expect, with one SHA256SUMS. Runs on version tags only.
-  # Linux must build and pass its install test, or nothing is published. The macOS
-  # package is attached only when its install test passed; hosted macOS runners
-  # are sometimes not available, and the release then goes out without it. The
-  # Windows MSI is attached when the build succeeded. Unsigned packages are
-  # published with a warning; SHA256SUMS is then their only integrity check.
-  publish:
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.linux.result == 'success' && needs.install-linux.result == 'success' }}
+  # Signs the Linux APT repositories and the release's SHA256SUMS. The only job
+  # that sees the signing key: it builds nothing and runs no npm or cargo. Linux
+  # must build and pass its install test. The macOS package is kept only when
+  # its install test passed; hosted macOS runners are sometimes not available,
+  # and the release then goes out without it. The Windows MSI is kept when the
+  # build succeeded.
+  sign:
     needs: [linux, macos, windows, install-linux, install-macos]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.install-linux.result == 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+      unsigned: ${{ steps.assemble.outputs.unsigned }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-linux-*
+          path: artifacts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: mastervpn-*
           path: artifacts
+      - name: Import the signing key
+        id: key
+        env:
+          PRIVATE_KEY: ${{ secrets.MASTERVPN_SIGNING_PRIVATE_KEY }}
+          KEY: ${{ secrets.MASTERVPN_SIGNING_KEY }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          if [ -n "$PRIVATE_KEY" ] && [ -n "$KEY" ]; then
+            printf '%s\n' "$PRIVATE_KEY" | gpg --batch --import
+            echo "MASTERVPN_SIGNING_KEY=$KEY" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No signing key configured; the repositories and SHA256SUMS stay UNSIGNED, for testing only."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Sign the APT repositories
+        if: steps.key.outputs.signed == 'true'
+        run: |
+          set -eu
+          for release in artifacts/build-linux-*/*/; do
+            python3 scripts/linux/build_release.py --sign-existing "$release"
+          done
+      - name: Assemble the release assets
+        id: assemble
+        env:
+          MACOS_TESTED: ${{ needs.install-macos.result }}
+        run: |
+          set -eu
+          if [ "$MACOS_TESTED" != success ]; then
+            echo "::warning::The macOS package was not built or did not pass its install test ($MACOS_TESTED); releasing without it."
+            rm -rf artifacts/mastervpn-macos-*
+          fi
+          unsigned=$(cd artifacts && ls -d mastervpn-*-unsigned 2>/dev/null | tr '\n' ' ' || true)
+          echo "unsigned=$unsigned" >> "$GITHUB_OUTPUT"
+          ./scripts/release/assemble-assets.sh artifacts assets
+          mkdir repositories
+          cp -R artifacts/build-linux-*/* repositories/
+      - name: Sign SHA256SUMS
+        if: steps.key.outputs.signed == 'true'
+        run: |
+          set -eu
+          gpg --batch --yes --local-user "$MASTERVPN_SIGNING_KEY" --armor --detach-sign \
+            --output assets/SHA256SUMS.asc assets/SHA256SUMS
+          gpg --batch --yes --export --output assets/mastervpn-release-key.gpg "$MASTERVPN_SIGNING_KEY"
+          # Prove the signature with only the exported public key, as install.sh will.
+          GNUPGHOME="$(mktemp -d)" gpgv --keyring ./assets/mastervpn-release-key.gpg \
+            assets/SHA256SUMS.asc assets/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: assets
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-repositories${{ steps.key.outputs.signed != 'true' && '-unsigned' || '' }}
+          path: repositories
+          if-no-files-found: error
+
+  # Publishes the signed assets as a GitHub release, named as scripts/install.sh
+  # and scripts/install.ps1 expect. Runs on version tags only and holds no key.
+  # Unsigned packages are published with a warning; SHA256SUMS is then their
+  # only integrity check.
+  publish:
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.sign.result == 'success' }}
+    needs: [sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: assets
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
-          MACOS_TESTED: ${{ needs.install-macos.result }}
+          SIGNED: ${{ needs.sign.outputs.signed }}
+          UNSIGNED: ${{ needs.sign.outputs.unsigned }}
         run: |
           set -euo pipefail
-          if [ "$MACOS_TESTED" != success ]; then
-            echo "::warning::The macOS package was not built or did not pass its install test ($MACOS_TESTED); publishing without it."
-            rm -rf artifacts/mastervpn-macos-*
+          if [ "$SIGNED" != true ]; then
+            echo "::warning::Publishing without a release signing key: no SHA256SUMS.asc and unsigned APT repositories."
           fi
-          if ls -d artifacts/*-unsigned >/dev/null 2>&1; then
-            echo "::warning::Publishing packages built without a signing key. SHA256SUMS is their only integrity check."
+          if [ -n "$UNSIGNED" ]; then
+            echo "::warning::Publishing packages built without a signing key ($UNSIGNED). SHA256SUMS is their only integrity check."
           fi
-          ./scripts/release/assemble-assets.sh artifacts assets
           flags=()
           case "$TAG" in *-*) flags+=(--prerelease --latest=false) ;; esac
           gh release create "$TAG" assets/* --repo "$REPO" --verify-tag \

@@ -3,8 +3,10 @@
 //! Same envelope as the Linux socket: one request per connection, a four-byte
 //! big-endian length, then UTF-8 JSON ([`mastervpn_ipc::frame`]). Limits match
 //! the Linux controller: requests are limited by what the controller accepts
-//! (16 KiB for Status-only, 2 MiB with networking), at most 16 requests in
-//! flight and a five second deadline per connection.
+//! (16 KiB for Status-only, 2 MiB with networking) and to 16 KiB for a caller
+//! that may only read Status, at most 16 requests in flight (8 per user, 4
+//! kept for LocalSystem, see [`crate::slots`]), one second for the length
+//! header and a five second deadline per connection.
 //!
 //! Pipe security:
 //!
@@ -15,9 +17,14 @@
 //!   instance and impersonate the service to other clients. `0x12018b` is
 //!   `FILE_GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES` (the last
 //!   for `SetNamedPipeHandleState` on the client side).
+//! - The name lies under `ProtectedPrefix\Administrators`, where only
+//!   Administrators and LocalSystem can create a pipe, so an ordinary user
+//!   cannot create it before the service starts.
 //! - `FILE_FLAG_FIRST_PIPE_INSTANCE` on the first instance: if anyone already
-//!   created `mastervpn-control`, the service refuses to start instead of
-//!   sharing the name with a squatter.
+//!   created the pipe, the service refuses to start instead of sharing the
+//!   name with a squatter.
+//! - Only [`MAX_ACTIVE`] + 1 instances exist: a connection is accepted only
+//!   while a request slot is free, so no caller can exhaust the instances.
 //! - `PIPE_REJECT_REMOTE_CLIENTS`: no SMB access.
 //!
 //! Authorization happens per connection from the client's token
@@ -26,10 +33,10 @@
 
 use super::{
     PIPE_NAME,
-    authorization::{self, Decision},
+    authorization::{self, Decision, LOCAL_SYSTEM_SID},
     identity,
 };
-use crate::{Controller, Peer};
+use crate::{Controller, Peer, slots::Slots};
 use mastervpn_ipc::{Request, frame};
 use std::{ffi::c_void, future::Future, io, pin::Pin, ptr, sync::Arc, time::Duration};
 use tokio::{
@@ -49,6 +56,11 @@ use windows_sys::Win32::{
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12018b;;;IU)";
 const MAX_ACTIVE: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(5);
+/// The four-byte header must arrive within this: until then the caller is
+/// unidentified and its connection counts against no user.
+const HEADER_DEADLINE: Duration = Duration::from_secs(1);
+/// Between attempts to create the next listening instance.
+const CREATE_RETRY: Duration = Duration::from_millis(250);
 
 tokio::task_local! {
     /// The decision for the connection whose request is being handled.
@@ -139,18 +151,42 @@ pub async fn serve(
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let active = Arc::new(Semaphore::new(MAX_ACTIVE));
+    let slots = Slots::default();
     let mut tasks = JoinSet::new();
-    let result = loop {
+    'serve: loop {
         // Reap finished requests so the set stays small.
         while tasks.try_join_next().is_some() {}
+        // Listen only while a request may start: the instances in use never
+        // exceed MAX_ACTIVE plus this listening one.
+        let permit = tokio::select! {
+            permit = active.clone().acquire_owned() => permit,
+            _ = shutdown.changed() => break,
+        };
+        let Ok(permit) = permit else { break };
         let connected = tokio::select! {
             connected = server.connect() => connected,
-            _ = shutdown.changed() => break Ok(()),
+            _ = shutdown.changed() => break,
         };
-        // Replace the listening instance before serving the connected one.
-        let next = match create(&descriptor, false) {
-            Ok(next) => next,
-            Err(error) => break Err(error),
+        // Replace the listening instance before serving the connected one. A
+        // failure must not end the service: retry until it succeeds.
+        let mut logged = false;
+        let next = loop {
+            match create(&descriptor, false) {
+                Ok(next) => break next,
+                Err(error) => {
+                    if !logged {
+                        crate::log_warn!(
+                            "request",
+                            "The next pipe instance could not be created; retrying: {error}"
+                        );
+                        logged = true;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(CREATE_RETRY) => {}
+                        _ = shutdown.changed() => break 'serve,
+                    }
+                }
+            }
         };
         let client = std::mem::replace(&mut server, next);
         if connected.is_err() {
@@ -159,15 +195,11 @@ pub async fn serve(
             drop(client);
             continue;
         }
-        let Ok(permit) = active.clone().try_acquire_owned() else {
-            // Over the limit: close without reading, as the Linux server does.
-            drop(client);
-            continue;
-        };
         let controller = controller.clone();
+        let slots = slots.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            match tokio::time::timeout(DEADLINE, handle(&controller, client)).await {
+            match tokio::time::timeout(DEADLINE, handle(&controller, &slots, client)).await {
                 Err(_) => {
                     crate::log_warn!("request", "A request exceeded its five second deadline.");
                 }
@@ -177,24 +209,35 @@ pub async fn serve(
                 Ok(Ok(())) => {}
             }
         });
-    };
+    }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    result
+    Ok(())
 }
 
 async fn handle(
     controller: &Controller,
+    slots: &Slots<String>,
     mut pipe: NamedPipeServer,
 ) -> Result<(), frame::FrameError> {
     let mut header = [0; 4];
-    pipe.read_exact(&mut header).await?;
+    tokio::time::timeout(HEADER_DEADLINE, pipe.read_exact(&mut header))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
     let length = frame::checked_length(header)?;
     // Decide before reading the body. A client without an identifiable token
     // is dropped, like a Linux peer without credentials.
     let caller = identity::identify(&pipe)?;
+    let user = caller.facts.user_sid.clone();
+    let privileged = user == LOCAL_SYSTEM_SID;
+    // Over its user's share: close without reading, as the Linux server does.
+    let Some(_slot) = slots.take(user, privileged) else {
+        return Ok(());
+    };
     let decision = authorization::decide(&caller.facts, identity::console().as_ref());
-    if length > controller.request_limit() {
+    if length > controller.request_limit()
+        || (decision == Decision::StatusOnly && length > frame::MAX_STATUS_BYTES)
+    {
         return Err(frame::FrameError::TooLarge);
     }
     let mut body = zeroize::Zeroizing::new(vec![0; length]);

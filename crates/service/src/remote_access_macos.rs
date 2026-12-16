@@ -729,7 +729,8 @@ mod tests {
             RemoteAccessInput {
                 source: Zeroizing::new(document.to_string()),
                 allow_bootstrap_dns: false,
-                allow_legacy_crypto: false,
+                // PPTP is always legacy.
+                allow_legacy_crypto: protocol == "PPTP",
                 allow_lan: false,
                 destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
                 domains: None,

@@ -269,7 +269,7 @@ export function ImportDialog({
           <FormWarning>
             These algorithms protect traffic less well than AES-GCM or
             ChaCha20-Poly1305. Allow them only for a server that offers nothing
-            newer, such as an older OpenVPN or SoftEther server.
+            newer.
           </FormWarning>
           <CheckboxCard
             checked={legacyConsent}

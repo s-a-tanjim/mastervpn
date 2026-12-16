@@ -28,6 +28,14 @@ fn parse(value: &Value) -> Result<RemoteAccessProfile, ImportError> {
     RemoteAccessProfile::parse(Zeroizing::new(value.to_string()))
 }
 
+/// PPTP is always legacy: its fixtures carry the user's consent.
+fn parse_consented(value: &Value) -> Result<RemoteAccessProfile, ImportError> {
+    RemoteAccessProfile::parse_with(
+        Zeroizing::new(value.to_string()),
+        value["protocol"] == "PPTP",
+    )
+}
+
 fn message(value: &Value) -> String {
     parse(value).err().expect("refused").message
 }
@@ -39,11 +47,11 @@ fn each_protocol_parses_with_a_server_assigned_summary() {
         ("L2TP", Protocol::L2TP, true),
         ("PPTP", Protocol::PPTP, true),
     ] {
-        let profile = parse(&document(protocol)).unwrap();
+        let profile = parse_consented(&document(protocol)).unwrap();
         assert_eq!(profile.summary().protocol, model);
         assert_eq!(profile.summary().endpoints, ["vpn.example.com"]);
         assert_eq!(profile.summary().routing, RoutingMode::ServerAssigned);
-        assert!(!profile.summary().legacy_crypto);
+        assert_eq!(profile.summary().legacy_crypto, protocol == "PPTP");
         assert_eq!(profile.requires_password(), password);
         assert_eq!(profile.server(), &Server::Name("vpn.example.com".into()));
     }
@@ -102,7 +110,7 @@ fn checks_server_names_addresses_and_families() {
         assert!(message(&value).contains("IPv4"));
         value["server"] = json!("192.0.2.10");
         assert_eq!(
-            parse(&value).unwrap().server().address(),
+            parse_consented(&value).unwrap().server().address(),
             Some("192.0.2.10".parse().unwrap())
         );
         value["dnsServers"] = json!(["2001:db8::53"]);
@@ -206,6 +214,28 @@ fn identities_are_printable_and_default_to_the_server() {
 }
 
 #[test]
+fn the_server_id_names_one_server() {
+    let mut value = document("IKEv2");
+    for refused in ["%any", "%any6", "*.example.com", "CN=*"] {
+        value["ikev2"]["remoteId"] = json!(refused);
+        assert!(message(&value).contains("server ID"), "{refused}");
+    }
+    for accepted in [
+        "vpn.example.com",
+        "@vpn.example.com",
+        "C=CH, O=Org, CN=vpn.example.com",
+        "192.0.2.1",
+    ] {
+        value["ikev2"]["remoteId"] = json!(accepted);
+        assert_eq!(parse(&value).unwrap().remote_identity(), accepted);
+    }
+    // Only the server's identity: the local one is the user's to choose.
+    value["ikev2"]["remoteId"] = json!("vpn.example.com");
+    value["ikev2"]["localId"] = json!("%any");
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
 fn certificate_dates_are_checked_only_at_validation() {
     let mut value = document("IKEv2");
     value["ikev2"]["caCertificates"] = json!([EXPIRED]);
@@ -229,7 +259,13 @@ fn proposals_default_per_protocol_and_legacy_needs_consent() {
     assert_eq!(esp, IKEV2_ESP_PROPOSALS);
     let l2tp = parse(&document("L2TP")).unwrap();
     assert_eq!(l2tp.proposals().0, L2TP_PROPOSALS);
-    assert!(parse(&document("PPTP")).unwrap().proposals().0.is_empty());
+    assert!(
+        parse_consented(&document("PPTP"))
+            .unwrap()
+            .proposals()
+            .0
+            .is_empty()
+    );
 
     let mut custom = document("IKEv2");
     custom["ikev2"]["ikeProposals"] = json!(["aes128-sha256-modp3072"]);
@@ -269,8 +305,35 @@ fn proposals_default_per_protocol_and_legacy_needs_consent() {
 }
 
 #[test]
+fn pptp_always_needs_consent() {
+    let pptp = document("PPTP");
+    let refused = message(&pptp);
+    assert!(
+        refused.contains("legacy") && refused.contains("mppe"),
+        "{refused}"
+    );
+    let consented = parse_consented(&pptp).unwrap();
+    assert!(consented.summary().legacy_crypto);
+    assert_eq!(consented.legacy_algorithms(), ["mppe"]);
+    assert_eq!(
+        legacy_requirement(Zeroizing::new(pptp.to_string())).unwrap(),
+        ["mppe"]
+    );
+    // An edit keeps the consent the profile was saved with.
+    let mut settings = consented.settings();
+    settings.server = "192.0.2.30".into();
+    assert!(
+        consented
+            .with_settings(&settings)
+            .unwrap()
+            .summary()
+            .legacy_crypto
+    );
+}
+
+#[test]
 fn platform_limits() {
-    let pptp = parse(&document("PPTP")).unwrap();
+    let pptp = parse_consented(&document("PPTP")).unwrap();
     assert!(pptp.unsupported_on(Platform::MacOs).is_some());
     assert!(pptp.unsupported_on(Platform::Windows).is_none());
     assert!(pptp.unsupported_on(Platform::Linux).is_none());
@@ -294,6 +357,10 @@ fn platform_limits() {
         ("CN=vpn.example.com", false),
         ("vpn@example.com", false),
         ("vpn.example.com", true),
+        ("VPN.Example.com.", true),
+        // The name is pinned to the server's address: only its own.
+        ("other.example", false),
+        ("192.0.2.1", true),
     ] {
         let mut id = document("IKEv2");
         id["ikev2"]["remoteId"] = json!(remote_id);
@@ -304,6 +371,23 @@ fn platform_limits() {
             "{remote_id}"
         );
         assert!(id.unsupported_on(Platform::Linux).is_none());
+    }
+    for (server, remote_id, supported) in [
+        ("192.0.2.1", "192.0.2.1", true),
+        ("192.0.2.1", "192.0.2.2", false),
+        ("192.0.2.1", "vpn.example.com", false),
+    ] {
+        let mut id = document("IKEv2");
+        id["server"] = json!(server);
+        id["ikev2"]["remoteId"] = json!(remote_id);
+        assert_eq!(
+            parse(&id)
+                .unwrap()
+                .unsupported_on(Platform::Windows)
+                .is_none(),
+            supported,
+            "{server} {remote_id}"
+        );
     }
 }
 
@@ -349,13 +433,13 @@ fn credentials_safe_for_ppp_options() {
 
 #[test]
 fn import_paths_recognise_documents_and_sswan_files() {
-    let source = Zeroizing::new(document("PPTP").to_string());
+    let source = Zeroizing::new(document("L2TP").to_string());
     let ImportDraft::Ready(ImportedProfile::RemoteAccess(profile)) =
         start_import(source.clone()).unwrap()
     else {
         panic!("expected a ready remote-access import");
     };
-    assert_eq!(profile.summary().protocol, Protocol::PPTP);
+    assert_eq!(profile.summary().protocol, Protocol::L2TP);
     assert!(matches!(
         parse_import(profile.source().clone()).unwrap(),
         ImportedProfile::RemoteAccess(_)
