@@ -15,8 +15,8 @@
 extern "C" {
 #endif
 
-/* Experimental, process-local C ABI used by the isolated Linux lab.
- * Check ABI version 12 before using the interface. All buffers are borrowed
+/* Experimental, process-local C ABI used by the Linux lab and the Windows
+ * service. Check ABI version 13 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
  * The host serializes create/credentials/transport_pin/transport_pin_resolved/start/destroy; cancel and snapshot
@@ -121,7 +121,8 @@ enum mvp_transport_error {
     MVP_TRANSPORT_BAD_SOCKET = 2, MVP_TRANSPORT_LIMIT = 3, MVP_TRANSPORT_BAD_ORDER = 4
 };
 /* Only REVIEW exposes metadata. No socket descriptor crosses the ABI. A socket
- * cookie identifies a socket during its lifetime, never authorization by itself. */
+ * cookie identifies a socket during its lifetime, never authorization by itself.
+ * On Windows mark, socket_cookie and namespace_* are always zero (absent). */
 typedef struct {
     uint64_t generation;
     uint32_t state;
@@ -205,6 +206,16 @@ MVP_OVPN_API int mvp_ovpn_transport_reject(mvp_ovpn *, uint64_t generation);
  * closes only its own CLOEXEC duplicate. After RELEASED, cancellation can race
  * Core's connect/send: retain the guard until stop/join and verified cleanup. */
 MVP_OVPN_API int mvp_ovpn_transport_approve(mvp_ovpn *, uint64_t generation, uint32_t mark);
+/* Windows only (UNSUPPORTED elsewhere), concurrently callable with the worker.
+ * Approve the exact pending socket within its 10-second deadline by binding its
+ * sends to one nonzero interface index (IP_UNICAST_IF / IPV6_UNICAST_IF), the
+ * Windows counterpart of the Linux mark. Before calling, the trusted host must
+ * have armed a WFP permit for this endpoint and chosen a physical interface.
+ * Rechecks family/type/protocol and that the socket is unconnected, unbound
+ * and not yet bound to an interface, then sets the option and reads it back.
+ * The adapter never duplicates or closes Core's socket. OK is queued
+ * permission, not a handshake. Linux returns UNSUPPORTED. */
+MVP_OVPN_API int mvp_ovpn_transport_approve_interface(mvp_ovpn *, uint64_t generation, uint32_t interface_index);
 MVP_OVPN_API int mvp_ovpn_start(mvp_ovpn *);
 MVP_OVPN_API int mvp_ovpn_cancel(mvp_ovpn *);
 MVP_OVPN_API int mvp_ovpn_snapshot(mvp_ovpn *, mvp_snapshot *out);
@@ -257,6 +268,32 @@ MVP_OVPN_API int mvp_ovpn_tun_reject(mvp_ovpn *, uint64_t generation);
  * descriptor reported/remembered by another owner. Non-Linux returns UNSUPPORTED.
  * The controller remains responsible for routes/DNS/guard cleanup after join. */
 MVP_OVPN_API int mvp_ovpn_tun_approve(mvp_ovpn *, uint64_t generation, int32_t fd);
+#if defined(_WIN32)
+#define MVP_WINAPI __stdcall
+#else
+#define MVP_WINAPI
+#endif
+/* The host's Wintun session (wintun.h 0.14), borrowed. The function pointers
+ * are wintun.dll's own exports; session is a WINTUN_SESSION_HANDLE and the
+ * read-wait event is owned by the session (the adapter duplicates it and never
+ * closes the original). size must be sizeof(mvp_wintun_io). */
+typedef struct {
+    uint32_t size;
+    uint32_t reserved;
+    void *session;
+    uint8_t *(MVP_WINAPI *receive)(void *session, uint32_t *packet_size);
+    void (MVP_WINAPI *release)(void *session, const uint8_t *packet);
+    uint8_t *(MVP_WINAPI *allocate)(void *session, uint32_t packet_size);
+    void (MVP_WINAPI *send)(void *session, const uint8_t *packet);
+    void *(MVP_WINAPI *read_wait_event)(void *session);
+} mvp_wintun_io;
+/* Windows only (UNSUPPORTED elsewhere): supply an adapter the host created and
+ * configured from this handle's proposal (addresses, MTU, routes, DNS, WFP
+ * permit), as a started Wintun session. Same review rules and deadline as
+ * mvp_ovpn_tun_approve. The session and every pointer must stay valid until
+ * mvp_ovpn_destroy returns: join the engine first, then end the session, then
+ * close the adapter. Core only moves packets; it never configures the OS. */
+MVP_OVPN_API int mvp_ovpn_tun_approve_wintun(mvp_ovpn *, uint64_t generation, const mvp_wintun_io *io);
 MVP_OVPN_API int mvp_ovpn_destroy(mvp_ovpn *);
 #ifdef __cplusplus
 }

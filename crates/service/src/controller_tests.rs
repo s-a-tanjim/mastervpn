@@ -377,6 +377,10 @@ async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
         idle.supported_protocols,
         [Protocol::WireGuard, Protocol::OpenVPN]
     );
+    assert_eq!(
+        idle.supported_features,
+        mastervpn_ipc::ControllerFeature::ALL
+    );
 
     assert!(controller.handle(1000, connect()).await.result.is_ok());
     let wireguard_session = settled(&controller, ConnectionPhase::Connected)

@@ -434,6 +434,10 @@ fn controller_status(
         .as_ref()
         .map(|status| status.supported_protocols.clone())
         .unwrap_or_default();
+    let supported_features = result
+        .as_ref()
+        .map(|status| status.supported_features.clone())
+        .unwrap_or_default();
     let (connection, mut checks, controller_check) = match result {
         Ok(status) => (
             Some(status.connection),
@@ -476,6 +480,7 @@ fn controller_status(
         controller_available: available,
         controller_reachable: connection.is_some(),
         supported_protocols,
+        supported_features,
         connection,
         checks,
         message: if available { "MasterVPN can connect through the system controller." }
@@ -592,16 +597,22 @@ mod tests {
             version: "test".into(),
             tunnel_available: true,
             supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+            supported_features: vec![mastervpn_core::model::ControllerFeature::SplitDns],
             checks: vec![],
             connection: reported.clone(),
         }));
         assert!(status.controller_reachable);
+        assert_eq!(
+            status.supported_features,
+            [mastervpn_core::model::ControllerFeature::SplitDns]
+        );
         assert_eq!(status.connection, Some(reported));
         assert_eq!(status.controller_available, network::ENABLED);
         assert_eq!(status.checks[0].state, CheckState::Detected);
         let status =
             controller_status(Err(mastervpn_ipc::client::ClientError::UntrustedController));
         assert!(!status.controller_reachable);
+        assert!(status.supported_features.is_empty());
         assert!(status.connection.is_none());
         assert!(!status.controller_available);
         assert_eq!(status.checks[0].state, CheckState::Denied);

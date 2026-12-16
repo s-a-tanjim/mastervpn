@@ -17,6 +17,7 @@
 //! | `/run/mastervpn/control.sock`, peer credentials | [`PIPE_NAME`] with a restrictive DACL, client token via impersonation ([`identity`]) |
 //! | polkit `allow_active` | [`authorization::decide`]: the console session's user, or LocalSystem |
 //! | kernel WireGuard + `wg` | `wireguard.dll` (WireGuardNT) through [`wireguard_nt`] |
+//! | OpenVPN 3 Core + TUN fd | `mastervpn_openvpn.dll` over `wintun.dll` ([`openvpn`]) |
 //! | netlink routes / addresses | IP Helper ([`net`]) |
 //! | systemd-resolved per-link DNS | `SetInterfaceDnsSettings` ([`net::set_dns`]) |
 //! | owned nftables guard | WFP provider + sublayer ([`wfp`]) |
@@ -28,27 +29,34 @@
 //! the executor's platform. A small journal ([`store`]) lets a restarted
 //! service offer the same session to Disconnect while the WFP guard is retained.
 //!
-//! Not built: OpenVPN, name rules and split DNS (requests that need them are
-//! refused), Event Log reporting (the service writes `service.log` in its data
-//! directory instead), and the upgrade-while-connected refusal. See
-//! `docs/windows.md`.
+//! OpenVPN runs the OpenVPN 3 Core adapter (`mastervpn_openvpn.dll`) over a
+//! Wintun adapter with the same guard, routes and DNS modules ([`openvpn`]).
+//!
+//! Not built: name rules and split DNS (requests that need them are refused),
+//! OpenVPN dynamic challenges, and Event Log reporting (the service writes
+//! `service.log` in its data directory instead). See `docs/windows.md`.
 
 pub mod authorization;
 pub(crate) mod changes;
+mod dll;
 mod identity;
 mod net;
+mod openvpn;
+mod openvpn_engine;
 mod pipe;
 pub mod service;
 pub mod store;
 mod tunnel;
 mod wfp;
+mod wintun;
 mod wireguard_nt;
 
+pub use openvpn::OpenVpnConfiguration;
 pub use tunnel::Configuration;
 
 /// Addresses on this computer's interfaces other than MasterVPN's own adapter.
 pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
-    net::interface_addresses(&tunnel::ADAPTER_GUID)
+    net::interface_addresses(&[tunnel::ADAPTER_GUID, openvpn::ADAPTER_GUID])
 }
 
 /// "Restore networking": removes every MasterVPN filter and the journal. For

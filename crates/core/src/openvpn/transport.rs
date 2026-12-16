@@ -70,6 +70,53 @@ impl TransportReview {
     }
 }
 
+/// The Windows review: the same exact-endpoint check, without Linux socket
+/// identity. On Windows the offer carries no mark, cookie or namespace (all
+/// zero); the host binds the approved socket to `interface`, a physical
+/// interface it chose, and its WFP guard admits only this endpoint for the
+/// service. Bind the value to its owning handle and session.
+pub struct InterfaceReview {
+    generation: u64,
+    interface: NonZeroU32,
+}
+
+impl InterfaceReview {
+    pub fn compile(
+        offer: &TransportOffer,
+        selected: &TransportTarget,
+        interface: NonZeroU32,
+    ) -> Result<Self, TransportPolicyError> {
+        if offer.state != 1 || offer.error != 0 || offer.generation == 0 {
+            return Err(TransportPolicyError::NotPending);
+        }
+        if offer.mark != 0
+            || offer.socket_cookie != 0
+            || offer.namespace_device != 0
+            || offer.namespace_inode != 0
+        {
+            return Err(TransportPolicyError::Malformed);
+        }
+        let expected = selected.to_abi();
+        if offer.target.remote.family != expected.remote.family
+            || offer.target.remote.bytes != expected.remote.bytes
+            || offer.target.port != expected.port
+            || offer.target.protocol != expected.protocol
+        {
+            return Err(TransportPolicyError::Endpoint);
+        }
+        Ok(Self {
+            generation: offer.generation,
+            interface,
+        })
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn interface(&self) -> NonZeroU32 {
+        self.interface
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +215,71 @@ mod tests {
                 .err(),
                 Some(TransportPolicyError::Malformed)
             );
+        }
+    }
+
+    #[test]
+    fn windows_review_binds_exact_target_and_refuses_linux_identity() {
+        for (host, proto) in [("198.51.100.1", "udp"), ("2001:db8::1", "tcp6-client")] {
+            let source = include_str!("../../../../experiments/openvpn/fixture.ovpn")
+                .replace("198.51.100.1", host)
+                .replace("proto udp", &format!("proto {proto}"));
+            let profile = OpenVpnProfile::parse(source.into()).unwrap();
+            let target = profile.remotes()[0].numeric_target().unwrap();
+            let offer = TransportOffer {
+                generation: 3,
+                state: 1,
+                target: target.to_abi(),
+                ..Default::default()
+            };
+            let index = NonZeroU32::new(12).unwrap();
+            let review = InterfaceReview::compile(&offer, &target, index).unwrap();
+            assert_eq!((review.generation(), review.interface().get()), (3, 12));
+            for mutation in 0..9 {
+                let mut changed = offer;
+                let expected = match mutation {
+                    0 => {
+                        changed.generation = 0;
+                        TransportPolicyError::NotPending
+                    }
+                    1 => {
+                        changed.state = 2;
+                        TransportPolicyError::NotPending
+                    }
+                    2 => {
+                        changed.mark = 1;
+                        TransportPolicyError::Malformed
+                    }
+                    3 => {
+                        changed.socket_cookie = 5;
+                        TransportPolicyError::Malformed
+                    }
+                    4 => {
+                        changed.namespace_device = 6;
+                        TransportPolicyError::Malformed
+                    }
+                    5 => {
+                        changed.namespace_inode = 7;
+                        TransportPolicyError::Malformed
+                    }
+                    6 => {
+                        changed.target.remote.bytes[15] ^= 1;
+                        TransportPolicyError::Endpoint
+                    }
+                    7 => {
+                        changed.target.port = 443;
+                        TransportPolicyError::Endpoint
+                    }
+                    _ => {
+                        changed.target.protocol ^= 6 ^ 17;
+                        TransportPolicyError::Endpoint
+                    }
+                };
+                assert_eq!(
+                    InterfaceReview::compile(&changed, &target, index).err(),
+                    Some(expected)
+                );
+            }
         }
     }
 }

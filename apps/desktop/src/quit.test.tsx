@@ -26,6 +26,7 @@ function status(): RuntimeStatus {
     controllerReachable: true,
     controllerAvailable: true,
     supportedProtocols: ["OpenVPN"],
+    supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     checks: [],
     message: "Lab",
     connection: {

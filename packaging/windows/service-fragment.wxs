@@ -18,6 +18,13 @@
                              WireGuard LLC; never re-signed. It carries the
                              signed kernel driver and installs it the first
                              time the service creates an adapter.
+    mastervpn_openvpn.dll  - OpenVPN 3 Core adapter, built from experiments/openvpn
+                             with MSVC and a static C runtime, signed by us.
+    wintun.dll             - from the official Wintun release, signed by
+                             WireGuard LLC; never re-signed. It installs its
+                             signed driver the first time OpenVPN creates an
+                             adapter. Without either OpenVPN DLL the service
+                             still runs and offers WireGuard only.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
@@ -62,6 +69,12 @@
       </Component>
       <Component Id="WireGuardNtDll" Guid="5A5AF6F6-B88C-45C3-8BEB-86EC7FC8B5B6" Win64="yes">
         <File Id="WireGuardNtDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\wireguard.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="OpenVpnEngineDll" Guid="9B3E61A4-2F7C-4D18-A5E0-6C2D84F1B937" Win64="yes">
+        <File Id="OpenVpnEngineDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\mastervpn_openvpn.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="WintunDll" Guid="E47C0D25-61B9-4A3F-8E72-1F5B9C3A60D4" Win64="yes">
+        <File Id="WintunDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\wintun.dll" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

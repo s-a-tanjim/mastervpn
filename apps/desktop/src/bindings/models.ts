@@ -2,6 +2,9 @@
 
 export type Protocol = "WireGuard" | "OpenVPN";
 
+export type ControllerFeature =
+  "nameRules" | "splitDns" | "blockAppDns" | "dnsServers";
+
 export type RoutingMode =
   | "full"
   | "ipv4Only"
@@ -399,6 +402,7 @@ export type RuntimeStatus = {
   controllerAvailable: boolean;
   controllerReachable: boolean;
   supportedProtocols: Array<Protocol>;
+  supportedFeatures: Array<ControllerFeature>;
   connection: ConnectionSnapshot | null;
   checks: Array<ReadinessCheck>;
   message: string;

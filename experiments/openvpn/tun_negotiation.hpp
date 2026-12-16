@@ -28,11 +28,17 @@ class NegotiatingClient : public openvpn::ClientAPI::OpenVPNClient {
 #if defined(__linux__)
     openvpn::ScopedFD pending_fd;
 #endif
+#if defined(_WIN32)
+    mvp_wintun_io pending_io{};
+#endif
     enum Field { Layer = 1, Mtu = 2, Remote = 4, Families4 = 8, Families6 = 16, LocalDns = 32 };
 
     void finish_locked(uint32_t state, uint32_t error = MVP_TUN_NO_ERROR) {
 #if defined(__linux__)
         pending_fd.reset();
+#endif
+#if defined(_WIN32)
+        pending_io = {};
 #endif
         const auto generation = draft.generation;
         draft = {};
@@ -140,6 +146,26 @@ public:
         return MVP_OK;
 #else
         (void)fd; (void)test_pipe;
+        return MVP_UNSUPPORTED;
+#endif
+    }
+    int approve_wintun(uint64_t generation, const mvp_wintun_io &io) {
+#if defined(_WIN32)
+        if (io.size != sizeof(mvp_wintun_io) || io.reserved || !io.session || !io.receive || !io.release
+            || !io.allocate || !io.send || !io.read_wait_event) return MVP_INVALID_ARGUMENT;
+        std::lock_guard<std::mutex> lock(offer_mutex);
+        if (halted || draft.state != MVP_TUN_REVIEW || draft.generation != generation)
+            return MVP_INVALID_STATE;
+        if (std::chrono::steady_clock::now() >= review_deadline) {
+            finish_locked(MVP_TUN_TIMED_OUT);
+            return MVP_INVALID_STATE;
+        }
+        pending_io = io;
+        draft.state = MVP_TUN_APPROVED;
+        offer_changed.notify_all();
+        return MVP_OK;
+#else
+        (void)generation; (void)io;
         return MVP_UNSUPPORTED;
 #endif
     }
@@ -251,21 +277,22 @@ public:
     bool tun_builder_persist() override { return false; }
     void tun_builder_establish_lite() override { close_offer(); }
     void tun_builder_teardown(bool) override { close_offer(); }
-    int tun_builder_establish() override {
-        std::unique_lock<std::mutex> lock(offer_mutex);
-        if (draft.state != MVP_TUN_BUILDING) return -1;
+    // Seal the proposal and wait for the host's decision. True means the
+    // host approved this generation; the caller hands off under the lock.
+    bool await_review(std::unique_lock<std::mutex> &lock, uint64_t &generation) {
+        if (draft.state != MVP_TUN_BUILDING) return false;
         if (fields != (Layer | Mtu | Remote | Families4 | Families6 | LocalDns) || !draft.address_count) {
             fail(MVP_TUN_BAD_VALUE);
-            return -1;
+            return false;
         }
         for (uint32_t i = 0; i < draft.address_count; ++i)
-            if (draft.addresses[i].local.family == 6 && draft.mtu < 1280) { fail(MVP_TUN_BAD_VALUE); return -1; }
+            if (draft.addresses[i].local.family == 6 && draft.mtu < 1280) { fail(MVP_TUN_BAD_VALUE); return false; }
         draft.state = MVP_TUN_REVIEW;
         review_deadline = std::chrono::steady_clock::now() + review_timeout;
-        const auto generation = draft.generation;
-        if (!offer_changed.wait_until(lock, review_deadline, [&] { return draft.generation != generation || draft.state != MVP_TUN_REVIEW; }))
+        generation = draft.generation;
+        const auto current = generation;
+        if (!offer_changed.wait_until(lock, review_deadline, [&] { return draft.generation != current || draft.state != MVP_TUN_REVIEW; }))
             finish_locked(MVP_TUN_TIMED_OUT);
-#if defined(__linux__)
 #ifdef MVP_OVPN_TEST_TRANSPORT
         if (draft.state == MVP_TUN_APPROVED) {
             lock.unlock();
@@ -273,12 +300,31 @@ public:
             lock.lock();
         }
 #endif
-        if (!halted && draft.generation == generation && draft.state == MVP_TUN_APPROVED) {
-            const int fd = pending_fd.release();
-            finish_locked(MVP_TUN_HANDED_OFF);
-            return fd;
-        }
-#endif
-        return -1;
+        return !halted && draft.generation == generation && draft.state == MVP_TUN_APPROVED;
     }
+    int tun_builder_establish() override {
+        std::unique_lock<std::mutex> lock(offer_mutex);
+        uint64_t generation = 0;
+        if (!await_review(lock, generation)) return -1;
+#if defined(__linux__)
+        const int fd = pending_fd.release();
+        finish_locked(MVP_TUN_HANDED_OFF);
+        return fd;
+#else
+        finish_locked(MVP_TUN_CLOSED);
+        return -1;
+#endif
+    }
+#if defined(_WIN32)
+    // The Windows counterpart of tun_builder_establish: the approved session.
+    bool establish_wintun(mvp_wintun_io &out) {
+        out = {};
+        std::unique_lock<std::mutex> lock(offer_mutex);
+        uint64_t generation = 0;
+        if (!await_review(lock, generation)) return false;
+        out = pending_io;
+        finish_locked(MVP_TUN_HANDED_OFF);
+        return true;
+    }
+#endif
 };

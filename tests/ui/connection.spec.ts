@@ -99,6 +99,12 @@ async function networkFixture(
           version: "test",
           controllerAvailable: true,
           supportedProtocols: [openvpn ? "OpenVPN" : "WireGuard"],
+          supportedFeatures: [
+            "nameRules",
+            "splitDns",
+            "blockAppDns",
+            "dnsServers",
+          ],
           controllerReachable: true,
           checks: [],
           connection,

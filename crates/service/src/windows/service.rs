@@ -16,13 +16,15 @@
 //! the restarted service (or the installer's restore step) releases them.
 
 use super::{
-    SERVICE_NAME, pipe,
+    SERVICE_NAME,
+    openvpn::{Libraries, WindowsOpenVpn},
+    pipe,
     store::{self, Journal, Record, Startup},
     tunnel::WindowsTunnel,
     wfp,
 };
 use crate::{Controller, SHARED_OWNER, executor::Executor};
-use mastervpn_core::connection::ConnectionManager;
+use mastervpn_core::{connection::ConnectionManager, model::Protocol};
 use std::{error::Error, ffi::OsString, sync::Arc, time::Duration};
 use tokio::sync::watch;
 use windows_service::{
@@ -51,16 +53,16 @@ fn service_main(_arguments: Vec<OsString>) {
     }
 }
 
-/// Applies the retained-filter policy at start. Returns the manager the
-/// executor starts from.
-fn recover(journal: &Journal) -> Result<ConnectionManager, Box<dyn Error>> {
+/// Applies the retained-filter policy at start. Returns the recovered
+/// session's manager and the engine that owned it.
+fn recover(journal: &Journal) -> Result<Option<(Protocol, ConnectionManager)>, Box<dyn Error>> {
     let retained = wfp::retained()?;
     let startup = Startup::decide(retained, journal.read());
     let record = match startup {
         Startup::Idle => {
             journal.clear()?;
             store::set_session_flag(false)?;
-            return Ok(ConnectionManager::default());
+            return Ok(None);
         }
         Startup::Recover(record) => record,
         Startup::Orphan => {
@@ -75,7 +77,7 @@ fn recover(journal: &Journal) -> Result<ConnectionManager, Box<dyn Error>> {
         record.session_id()
     );
     store::set_session_flag(true)?;
-    Ok(record.manager(SHARED_OWNER)?)
+    Ok(Some((record.protocol(), record.manager(SHARED_OWNER)?)))
 }
 
 fn report(
@@ -118,6 +120,10 @@ fn run_service() -> Result<(), Box<dyn Error>> {
         if let Err(error) = crate::logging::log_to_file(&directory.join("service.log")) {
             crate::log_warn!("service", "The log file is unavailable: {error}");
         }
+        // A service has no console: without this a panic in a task vanishes.
+        std::panic::set_hook(Box::new(|info| {
+            crate::log_error!("service", "Panic: {info}");
+        }));
         crate::log_info!(
             "service",
             "Starting version {}, IPC protocol {}.",
@@ -129,16 +135,49 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             .build()?;
         runtime.block_on(async {
             let journal = Journal::in_directory(&directory);
-            let manager = recover(&journal)?;
+            let recovered = recover(&journal)?;
+            // OpenVPN is offered only when its engine and Wintun load; the
+            // service and WireGuard run without them.
+            let libraries = match Libraries::load() {
+                Ok(libraries) => Some(libraries),
+                Err(error) => {
+                    crate::log_warn!("service", "OpenVPN is unavailable: {error}");
+                    None
+                }
+            };
+            // A retained session goes back to the engine that owned it; any
+            // executor's Disconnect releases the same filters.
+            let (wireguard_manager, openvpn_manager) = match recovered {
+                Some((Protocol::OpenVPN, manager)) if libraries.is_some() => {
+                    (ConnectionManager::default(), manager)
+                }
+                Some((_, manager)) => (manager, ConnectionManager::default()),
+                None => (ConnectionManager::default(), ConnectionManager::default()),
+            };
             let (handle, executor) = Executor::with_manager(
                 SHARED_OWNER,
-                WindowsTunnel::new(Some(journal)),
-                manager,
+                WindowsTunnel::new(Some(Journal::in_directory(&directory))),
+                wireguard_manager,
             )
             .map_err(|_| "The connection executor could not start.")?;
+            let openvpn = match libraries {
+                Some(libraries) => Some(
+                    Executor::with_manager(
+                        SHARED_OWNER,
+                        WindowsOpenVpn::new(libraries, Some(Journal::in_directory(&directory))),
+                        openvpn_manager,
+                    )
+                    .map_err(|_| "The OpenVPN executor could not start.")?,
+                ),
+                None => None,
+            };
             // Shared access, like the packaged Linux `serve-network`.
             let mut controller = Controller::shared(pipe::authorize);
             controller.networks.wireguard = Some(handle);
+            let openvpn_executor = openvpn.map(|(handle, executor)| {
+                controller.networks.openvpn = Some(handle);
+                executor
+            });
             let listener = pipe::bind()?;
             report(
                 &status,
@@ -149,11 +188,18 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             // The tunnel's native handles are not Send, so both run on this
             // task. Serving ends the controller (its last handle to the
             // executor), which then cancels and reconciles before returning.
-            let (served, stopped_with) = tokio::join!(
+            let openvpn_stopped = async move {
+                match openvpn_executor {
+                    Some(executor) => executor.run_with_network_changes().await.cleanup_required,
+                    None => false,
+                }
+            };
+            let (served, stopped_with, openvpn_cleanup) = tokio::join!(
                 pipe::serve(Arc::new(controller), listener, stopped),
-                executor.run_with_network_changes()
+                executor.run_with_network_changes(),
+                openvpn_stopped
             );
-            if stopped_with.cleanup_required {
+            if stopped_with.cleanup_required || openvpn_cleanup {
                 crate::log_warn!(
                     "service",
                     "Stopping with traffic protection retained; Disconnect after the service starts again."

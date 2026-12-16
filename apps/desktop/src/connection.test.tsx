@@ -5,7 +5,11 @@ import type {
   ProfileRecord,
   RuntimeStatus,
 } from "./bindings/models";
-import { connectionControl } from "./connection";
+import {
+  ALL_FEATURES,
+  connectionControl,
+  supportedFeatures,
+} from "./connection";
 import { Overview } from "./views/Overview";
 
 const snapshot: ConnectionSnapshot = {
@@ -31,6 +35,7 @@ function runtime(
     connection,
     controllerAvailable: available,
     supportedProtocols: available ? ["WireGuard"] : [],
+    supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     controllerReachable: Boolean(connection),
     checks: [],
     message: "Test",
@@ -84,6 +89,16 @@ const panel = (html: string) =>
     .slice(0, html.indexOf("</section>"))
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
+
+describe("controller features", () => {
+  it("uses the reported list, and everything while the controller is unknown", () => {
+    expect(supportedFeatures(null)).toEqual(ALL_FEATURES);
+    const unreachable = { ...runtime(null), supportedFeatures: [] };
+    expect(supportedFeatures(unreachable)).toEqual(ALL_FEATURES);
+    const reachable = { ...runtime(snapshot, true), supportedFeatures: [] };
+    expect(supportedFeatures(reachable)).toEqual([]);
+  });
+});
 
 describe("controller snapshot presentation", () => {
   it("uses the controller's session routing instead of the saved profile's full-tunnel label", () => {

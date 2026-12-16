@@ -25,8 +25,9 @@ export function Settings({
 }: {
   theme: Theme;
   setTheme: (theme: Theme) => void;
-  /** Sent with every connection; only names on the routing map need it. */
-  blockAppDns: boolean;
+  /** Sent with every connection; only names on the routing map need it.
+   * Absent when the controller does not build it. */
+  blockAppDns?: boolean;
   onBlockAppDns: (value: boolean) => void;
   onQuit?: () => void;
 }) {
@@ -62,24 +63,28 @@ export function Settings({
               ))}
             </div>
           </div>
-          <Separator />
-          <div className="flex items-center justify-between gap-4">
-            <div className="grid gap-1">
-              <Label htmlFor={blockId}>Block app DNS</Label>
-              <p
-                id={`${blockId}-hint`}
-                className="text-xs text-muted-foreground"
-              >
-                Keeps browsers on system DNS, so domain rules apply.
-              </p>
-            </div>
-            <Switch
-              id={blockId}
-              aria-describedby={`${blockId}-hint`}
-              checked={blockAppDns}
-              onCheckedChange={onBlockAppDns}
-            />
-          </div>
+          {blockAppDns !== undefined && (
+            <>
+              <Separator />
+              <div className="flex items-center justify-between gap-4">
+                <div className="grid gap-1">
+                  <Label htmlFor={blockId}>Block app DNS</Label>
+                  <p
+                    id={`${blockId}-hint`}
+                    className="text-xs text-muted-foreground"
+                  >
+                    Keeps browsers on system DNS, so domain rules apply.
+                  </p>
+                </div>
+                <Switch
+                  id={blockId}
+                  aria-describedby={`${blockId}-hint`}
+                  checked={blockAppDns}
+                  onCheckedChange={onBlockAppDns}
+                />
+              </div>
+            </>
+          )}
           <Separator />
           <PlannedRow title="Auto-connect" />
           <Separator />

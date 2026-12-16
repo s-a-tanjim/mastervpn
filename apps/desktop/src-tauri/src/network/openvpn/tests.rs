@@ -68,6 +68,7 @@ impl ControllerClient for Fake {
             version: "test".into(),
             tunnel_available: self.available,
             supported_protocols: self.protocols.clone(),
+            supported_features: Vec::new(),
             checks: vec![],
             connection: snapshot.clone(),
         })
@@ -121,7 +122,7 @@ fn connection_entry_accepts_only_declared_fields_without_profile_text_or_native_
     }
 }
 
-#[cfg(not(all(target_os = "linux", feature = "network")))]
+#[cfg(not(all(any(target_os = "linux", windows), feature = "network")))]
 #[test]
 fn build_without_network_refuses_options_and_connect_without_contacting_a_controller() {
     tauri::async_runtime::block_on(async {
@@ -150,7 +151,7 @@ fn build_without_network_refuses_options_and_connect_without_contacting_a_contro
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "network"))]
+#[cfg(all(any(target_os = "linux", windows), feature = "network"))]
 mod lab {
     use super::*;
 

@@ -88,6 +88,7 @@ impl ControllerClient for Fake {
             version: "test".into(),
             tunnel_available: self.available,
             supported_protocols: self.protocols.clone(),
+            supported_features: Vec::new(),
             checks: vec![],
             connection: snapshot.clone(),
         })

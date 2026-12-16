@@ -1,4 +1,12 @@
 #include "adapter.h"
+#ifdef _WIN32
+// Core's Windows TUN headers are compiled in even with an external TUN factory
+// and name Log::Context. logthread.hpp would define it but also route
+// free-text logging, so only the class is included; it is never installed.
+namespace openvpn::ClientAPI { struct LogReceiver; }
+#define OPENVPN_LOG_CLASS openvpn::ClientAPI::LogReceiver
+#include <openvpn/log/logthread_class.hpp>
+#endif
 // Disable free-text logging before all Core headers, including external transport.
 #define OPENVPN_LOG(...) do {} while (false)
 #define OPENVPN_LOG_NTNL(...) do {} while (false)
@@ -24,6 +32,9 @@
 #include "remote_selection.hpp"
 #include "transport_gate.hpp"
 #include "failure.hpp"
+#if defined(OPENVPN_EXTERNAL_TUN_FACTORY)
+#include "wintun_client.hpp"
+#endif
 #ifdef MVP_OVPN_TEST_TRANSPORT
 #include "test_tun_fixture.hpp"
 #include "test_transport_socket.hpp"
@@ -316,11 +327,17 @@ struct mvp_ovpn : NegotiatingClient {
         return new WaitingTransportFactory(config.protocol, std::move(negotiate));
     }
 #endif
+#if defined(OPENVPN_EXTERNAL_TUN_FACTORY)
+    // Windows: Core moves packets through the host's approved Wintun session.
+    openvpn::TunClientFactory *new_tun_factory(const openvpn::ExternalTun::Config &config, const openvpn::OptionList &) override {
+        return new mastervpn::WintunFactory(*this, config);
+    }
+#endif
     void external_pki_cert_request(api::ExternalPKICertRequest &request) override { request.error = true; }
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 12; }
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 13; }
 extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};
@@ -544,8 +561,21 @@ extern "C" int mvp_ovpn_transport_reject(mvp_ovpn *client, uint64_t generation) 
 }
 extern "C" int mvp_ovpn_transport_approve(mvp_ovpn *client, uint64_t generation, uint32_t mark) {
     if (!client || !generation || !mark) return MVP_INVALID_ARGUMENT;
+#if defined(_WIN32)
+    return MVP_UNSUPPORTED; // Windows binds an interface instead of a mark.
+#else
     try { return client->transport.approve(generation, mark); }
     catch (...) { return MVP_ENGINE_ERROR; }
+#endif
+}
+extern "C" int mvp_ovpn_transport_approve_interface(mvp_ovpn *client, uint64_t generation, uint32_t interface_index) {
+    if (!client || !generation || !interface_index) return MVP_INVALID_ARGUMENT;
+#if defined(_WIN32)
+    try { return client->transport.approve(generation, interface_index); }
+    catch (...) { return MVP_ENGINE_ERROR; }
+#else
+    return MVP_UNSUPPORTED;
+#endif
 }
 extern "C" int mvp_ovpn_tun_reject(mvp_ovpn *client, uint64_t generation) {
     if (!client || !generation) return MVP_INVALID_ARGUMENT;
@@ -555,6 +585,11 @@ extern "C" int mvp_ovpn_tun_reject(mvp_ovpn *client, uint64_t generation) {
 extern "C" int mvp_ovpn_tun_approve(mvp_ovpn *client, uint64_t generation, int32_t fd) {
     if (!client || !generation || fd < 0) return MVP_INVALID_ARGUMENT;
     try { return client->approve_offer(generation, fd); }
+    catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_tun_approve_wintun(mvp_ovpn *client, uint64_t generation, const mvp_wintun_io *io) {
+    if (!client || !generation || !io) return MVP_INVALID_ARGUMENT;
+    try { return client->approve_wintun(generation, *io); }
     catch (...) { return MVP_ENGINE_ERROR; }
 }
 #ifdef MVP_OVPN_TEST_TRANSPORT

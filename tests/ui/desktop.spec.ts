@@ -191,6 +191,12 @@ async function desktopFixture(
                   version: "0.1.0",
                   controllerAvailable: false,
                   supportedProtocols: [],
+                  supportedFeatures: [
+                    "nameRules",
+                    "splitDns",
+                    "blockAppDns",
+                    "dnsServers",
+                  ],
                   controllerReachable: false,
                   connection: null,
                   checks: [

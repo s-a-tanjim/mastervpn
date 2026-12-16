@@ -1,5 +1,6 @@
 import type {
   ConnectionPhase,
+  ControllerFeature,
   ConnectionSnapshot,
   FailureCode,
   ProtectionState,
@@ -77,6 +78,23 @@ export function connectionLabel(
   snapshot?: Pick<ConnectionSnapshot, "phase"> | null,
 ): string {
   return snapshot ? phases[snapshot.phase] : "Controller unavailable";
+}
+
+export const ALL_FEATURES: ControllerFeature[] = [
+  "nameRules",
+  "splitDns",
+  "blockAppDns",
+  "dnsServers",
+];
+
+/**
+ * What the connected controller builds. Unknown while it is unreachable:
+ * everything stays shown then, and Connect is disabled anyway.
+ */
+export function supportedFeatures(
+  status: RuntimeStatus | null,
+): ControllerFeature[] {
+  return status?.controllerReachable ? status.supportedFeatures : ALL_FEATURES;
 }
 
 export function authenticationSession(

@@ -50,6 +50,7 @@ function status(active = false): RuntimeStatus {
     controllerAvailable: true,
     controllerReachable: true,
     supportedProtocols: ["WireGuard", "OpenVPN"],
+    supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     checks: [],
     message: "Test",
     connection: {

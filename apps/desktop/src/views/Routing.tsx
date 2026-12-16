@@ -25,6 +25,7 @@ import {
   Waypoints,
 } from "lucide-react";
 import type {
+  ControllerFeature,
   DirectNetwork,
   LatencyStatistics,
   ProfileRecord,
@@ -53,6 +54,7 @@ import {
   connectRouting,
   defaultMap,
   groupLabel,
+  hasNames,
   moveRule,
   networkList,
   newRule,
@@ -126,6 +128,7 @@ export function Routing({
   onSave,
   dns,
   onDns,
+  features,
   session,
   onEditProfile,
 }: {
@@ -147,6 +150,8 @@ export function Routing({
   /** DNS choices; they apply at once, without saving the map. */
   dns: DnsSettings;
   onDns: (dns: DnsSettings) => void;
+  /** What the controller builds; controls for the rest are hidden. */
+  features: readonly ControllerFeature[];
   /** The session of the profile `connectedId` names. */
   session?: LiveSession;
   /** Opens a profile's settings, for problems only the profile can fix. */
@@ -161,8 +166,11 @@ export function Routing({
   const check = useMemo(() => checkMap(map, profiles), [map, profiles]);
   const connected = profiles.find((profile) => profile.id === connectedId);
   const offered = useMemo(
-    () => (saved && connected ? connectRouting(saved, connected) : null),
-    [saved, connected],
+    () =>
+      saved && connected
+        ? connectRouting(saved, connected, features.includes("nameRules"))
+        : null,
+    [saved, connected, features],
   );
   if (!selected)
     return (
@@ -313,6 +321,7 @@ export function Routing({
         session={session}
         dns={dns}
         onDns={onDns}
+        features={features}
         map={map}
         check={check}
         issues={issues}
@@ -333,7 +342,8 @@ export function Routing({
         profiles={profiles}
         selected={selected}
         lookups={connected?.id === selected.id ? session?.dns : undefined}
-        blockAppDns={dns.blockAppDns}
+        blockAppDns={dns.blockAppDns && features.includes("blockAppDns")}
+        nameRules={features.includes("nameRules")}
         check={check}
         onSelect={(id) => {
           setMessage("");
@@ -385,6 +395,7 @@ function Outcome({
   selected,
   lookups,
   blockAppDns,
+  nameRules,
   check,
   onSelect,
 }: {
@@ -394,6 +405,8 @@ function Outcome({
   /** The selected profile's session DNS, while it is connected. */
   lookups?: SessionDns;
   blockAppDns: boolean;
+  /** Whether the controller builds name rules. */
+  nameRules: boolean;
   check: MapCheck;
   onSelect: (id: string) => void;
 }) {
@@ -404,6 +417,7 @@ function Outcome({
     check.issues.some((issue) => issue.blocking && !issue.fit) ||
     (!several && !compiled?.valid);
   const result = !marked && compiled?.valid ? compiled : null;
+  const unsupported = !nameRules && !!result && hasNames(result.domains);
   const general = check.issues.filter((issue) => issue.target === "plan");
   // The breakdown says what a fitting map sends; a sentence only says why
   // there is none.
@@ -442,6 +456,11 @@ function Outcome({
           </CardAction>
         )}
         {note && <CardDescription>{note}</CardDescription>}
+        {unsupported && (
+          <Badge variant="outline" className="justify-self-start">
+            Name rules unsupported
+          </Badge>
+        )}
       </CardHeader>
       <CardContent className="grid gap-4">
         {general.map((issue) => (
@@ -465,10 +484,12 @@ function Outcome({
           />
         )}
         {result && <Overlaps map={map} compiled={result} />}
-        <DomainLimits
-          wireguard={selected.summary.protocol === "WireGuard"}
-          blockAppDns={blockAppDns}
-        />
+        {nameRules && (
+          <DomainLimits
+            wireguard={selected.summary.protocol === "WireGuard"}
+            blockAppDns={blockAppDns}
+          />
+        )}
       </CardContent>
     </Card>
   );
@@ -790,6 +811,7 @@ function RoutingGraph({
   session,
   dns,
   onDns,
+  features,
   map,
   check,
   issues,
@@ -803,6 +825,7 @@ function RoutingGraph({
   session?: LiveSession;
   dns: DnsSettings;
   onDns: (dns: DnsSettings) => void;
+  features: readonly ControllerFeature[];
   map: RoutingMap;
   check: MapCheck;
   /** The map's issues as shown, see `shownIssues`. */
@@ -967,8 +990,14 @@ function RoutingGraph({
       label={label}
       live={liveDns(profile)}
       reconnecting={profile.id === connected?.id && !!session?.reconnecting}
-      servers={dns.servers[profile.id] ?? []}
-      onServers={(servers) => onDns(withServers(dns, profile.id, servers))}
+      servers={
+        features.includes("dnsServers") ? (dns.servers[profile.id] ?? []) : []
+      }
+      onServers={
+        features.includes("dnsServers")
+          ? (servers) => onDns(withServers(dns, profile.id, servers))
+          : undefined
+      }
     />
   );
 
@@ -1443,7 +1472,9 @@ function RoutingGraph({
                   </span>
                 </div>
                 <DirectFacts
-                  direct={dns.direct}
+                  direct={
+                    features.includes("splitDns") ? dns.direct : undefined
+                  }
                   onDirect={(direct) => onDns({ ...dns, direct })}
                   live={connected ? session?.dns : undefined}
                 />
@@ -1540,7 +1571,8 @@ function DnsFact({
   reconnecting: boolean;
   /** OpenVPN only: servers that replace the assigned ones. */
   servers: string[];
-  onServers: (servers: string[]) => void;
+  /** Absent when the controller does not take replacements. */
+  onServers?: (servers: string[]) => void;
 }) {
   const id = useId();
   const [editing, setEditing] = useState(false);
@@ -1552,10 +1584,11 @@ function DnsFact({
     : live?.tunnel.length
       ? live.tunnel.map((resolver) => resolver.address)
       : servers;
+  const editable = openvpn && onServers !== undefined;
   const save = () => {
     const read = readServers(text);
     if (read.error !== null) return setError(read.error);
-    onServers(read.servers);
+    onServers?.(read.servers);
     setEditing(false);
   };
   return (
@@ -1569,7 +1602,7 @@ function DnsFact({
             : "None"}
       </dd>
       {reconnecting && <dd>Tunnel lookups fail until it reconnects.</dd>}
-      {openvpn && !editing && (
+      {editable && !editing && (
         <dd>
           <button
             className="routing-fact-action"
@@ -1583,7 +1616,7 @@ function DnsFact({
           </button>
         </dd>
       )}
-      {openvpn && editing && (
+      {editable && editing && (
         <dd className="grid gap-2 pt-1">
           <Textarea
             id={id}
@@ -1618,7 +1651,7 @@ function DnsFact({
                 size="xs"
                 variant="ghost"
                 onClick={() => {
-                  onServers([]);
+                  onServers?.([]);
                   setEditing(false);
                 }}
               >
@@ -1641,7 +1674,8 @@ function DirectFacts({
   onDirect,
   live,
 }: {
-  direct: DirectDns;
+  /** Absent when the controller does not build split DNS. */
+  direct?: DirectDns;
   onDirect: (direct: DirectDns) => void;
   /** The session's DNS, while connected. */
   live?: SessionDns;
@@ -1688,36 +1722,40 @@ function DirectFacts({
           inline
         />
       )}
-      <div className="routing-dns">
-        <dt>
-          <label htmlFor={id}>DNS</label>
-        </dt>
-        <dd>
-          <NativeSelect
-            id={id}
-            size="sm"
-            className="h-7 text-xs"
-            value={direct}
-            onChange={(event) =>
-              onDirect(event.target.value === "tunnel" ? "tunnel" : "network")
-            }
-          >
-            <NativeSelectOption value="network">
-              This network
-            </NativeSelectOption>
-            <NativeSelectOption value="tunnel">
-              Through the tunnel
-            </NativeSelectOption>
-          </NativeSelect>
-        </dd>
-        {live?.split && (
-          <dd className={live.direct.length > 0 ? "network-value" : undefined}>
-            {live.direct.length > 0
-              ? live.direct.map(resolverName).join(", ")
-              : "None found, so lookups use the tunnel"}
+      {direct !== undefined && (
+        <div className="routing-dns">
+          <dt>
+            <label htmlFor={id}>DNS</label>
+          </dt>
+          <dd>
+            <NativeSelect
+              id={id}
+              size="sm"
+              className="h-7 text-xs"
+              value={direct}
+              onChange={(event) =>
+                onDirect(event.target.value === "tunnel" ? "tunnel" : "network")
+              }
+            >
+              <NativeSelectOption value="network">
+                This network
+              </NativeSelectOption>
+              <NativeSelectOption value="tunnel">
+                Through the tunnel
+              </NativeSelectOption>
+            </NativeSelect>
           </dd>
-        )}
-      </div>
+          {live?.split && (
+            <dd
+              className={live.direct.length > 0 ? "network-value" : undefined}
+            >
+              {live.direct.length > 0
+                ? live.direct.map(resolverName).join(", ")
+                : "None found, so lookups use the tunnel"}
+            </dd>
+          )}
+        </div>
+      )}
     </dl>
   );
 }

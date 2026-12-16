@@ -25,6 +25,30 @@ pub enum Protocol {
     OpenVPN,
 }
 
+/// Connection options a controller builds beyond plain routing. A controller
+/// refuses a request that needs one it does not report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ControllerFeature {
+    /// Name rules (`domains`) on the routing map.
+    NameRules,
+    /// `DnsChoice::split`.
+    SplitDns,
+    /// `DnsChoice::block_app_dns`.
+    BlockAppDns,
+    /// `DnsChoice::servers` (OpenVPN).
+    DnsServers,
+}
+
+impl ControllerFeature {
+    pub const ALL: &'static [Self] = &[
+        Self::NameRules,
+        Self::SplitDns,
+        Self::BlockAppDns,
+        Self::DnsServers,
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum RoutingMode {
@@ -301,6 +325,7 @@ pub struct RuntimeStatus {
     pub controller_available: bool,
     pub controller_reachable: bool,
     pub supported_protocols: Vec<Protocol>,
+    pub supported_features: Vec<ControllerFeature>,
     pub connection: Option<ConnectionSnapshot>,
     pub checks: Vec<ReadinessCheck>,
     pub message: String,

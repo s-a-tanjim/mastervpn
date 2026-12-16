@@ -113,6 +113,8 @@ export type CompiledRouting = {
 export type ConnectRouting = {
   destinations: string[] | null;
   domains: DomainRulesInput | null;
+  /** Set when the map is not offered because it needs name rules. */
+  unsupported?: "nameRules";
 };
 
 export const FALLBACK = "fallback";
@@ -1307,16 +1309,26 @@ export function domainSentence(
 }
 
 /** What the saved map offers a profile on connect; null when it is not on the map. */
+/** Whether compiled rules name any domain (fixed networks alone do not). */
+export const hasNames = (domains: DomainRulesInput | null) =>
+  Boolean(domains && (domains.tunnel.length > 0 || domains.direct.length > 0));
+
+/**
+ * What the map sends for `profile`. A map with names is not offered when the
+ * controller lacks name rules: sending it without them would move traffic.
+ */
 export function connectRouting(
   map: RoutingMap | null,
   profile: ProfileRecord,
+  nameRules: boolean,
 ): ConnectRouting | null {
   const projected = map && projectMap(map, profile.id);
   if (!projected) return null;
   const compiled = compileRouting(projected.plan, profile.summary);
-  return compiled.valid
-    ? { destinations: compiled.destinations, domains: compiled.domains }
-    : { destinations: null, domains: null };
+  if (!compiled.valid) return { destinations: null, domains: null };
+  if (!nameRules && hasNames(compiled.domains))
+    return { destinations: null, domains: null, unsupported: "nameRules" };
+  return { destinations: compiled.destinations, domains: compiled.domains };
 }
 
 const STORAGE_KEY = "mastervpn-routing-map";

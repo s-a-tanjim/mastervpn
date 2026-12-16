@@ -3,7 +3,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Check failed at line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 _Static_assert(sizeof(mvp_snapshot) == 72, "snapshot layout");
@@ -11,7 +15,11 @@ _Static_assert(offsetof(mvp_snapshot, connected) == 52, "connected offset");
 _Static_assert(offsetof(mvp_snapshot, connection_generation) == 56, "generation offset");
 _Static_assert(offsetof(mvp_snapshot, failure) == 64, "failure offset");
 _Static_assert(offsetof(mvp_snapshot, reserved) == 68, "reserved offset");
+#if defined(_WIN32)
+static void delay(void) { Sleep(10); }
+#else
 static void delay(void) { const struct timespec time = {0, 10000000}; nanosleep(&time, NULL); }
+#endif
 static const uint8_t user[] = "synthetic-user";
 static const uint8_t pass[] = "synthetic-password-not-a-secret";
 #ifdef MVP_OVPN_TEST_TRANSPORT
@@ -38,7 +46,7 @@ static mvp_ovpn *create(const uint8_t *profile, size_t length) {
     return client;
 }
 int main(int argc, char **argv) {
-    CHECK(argc == 2 && mvp_ovpn_abi_version() == 12);
+    CHECK(argc == 2 && mvp_ovpn_abi_version() == 13);
     uint8_t profile[262145];
     FILE *file = fopen(argv[1], "rb"); CHECK(file);
     size_t length = fread(profile, 1, sizeof(profile)-1, file);
@@ -101,6 +109,18 @@ int main(int argc, char **argv) {
     mvp_transport_target target = {{4, {198, 51, 100, 1}}, 1194, MVP_TRANSPORT_UDP};
     CHECK(mvp_ovpn_transport_pin(client, &target) == MVP_OK);
     CHECK(mvp_ovpn_transport_pin(client, &target) == MVP_INVALID_STATE);
+    // Each platform has exactly one socket and one TUN approval path.
+    mvp_wintun_io no_session; memset(&no_session, 0, sizeof(no_session));
+    no_session.size = sizeof(no_session);
+#if defined(_WIN32)
+    CHECK(mvp_ovpn_transport_approve(client, 1, 1) == MVP_UNSUPPORTED);
+    CHECK(mvp_ovpn_transport_approve_interface(client, 1, 0) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_transport_approve_interface(client, 1, 1) == MVP_INVALID_STATE);
+    CHECK(mvp_ovpn_tun_approve_wintun(client, 1, &no_session) == MVP_INVALID_ARGUMENT);
+#else
+    CHECK(mvp_ovpn_transport_approve_interface(client, 1, 1) == MVP_UNSUPPORTED);
+    CHECK(mvp_ovpn_tun_approve_wintun(client, 1, &no_session) == MVP_UNSUPPORTED);
+#endif
     mvp_snapshot snapshot;
     CHECK(mvp_ovpn_snapshot(client, &snapshot) == MVP_OK && snapshot.phase == MVP_READY && !snapshot.stats_available);
     CHECK(mvp_ovpn_start(client) == MVP_INVALID_STATE); // credentials must precede connect

@@ -8,6 +8,7 @@ What has been checked:
 
 - The Windows service module compiles for `x86_64-pc-windows-msvc` and its unit tests run in the `windows-latest` leg of `.github/workflows/check.yml`; clippy runs with `-D warnings`. Locally on Linux, `cargo clippy --target x86_64-pc-windows-gnu` type-checks the same code with a stub C compiler (see below). That proves names, signatures and compile-time struct layouts, nothing about behaviour.
 - The `WIREGUARD_*` struct layouts in `wireguard_nt.rs` were compared field by field with the `wireguard.h` shipped in wireguard-nt 1.1 on 2026-12-14.
+- The `openvpn-windows` job in `check.yml` builds the OpenVPN engine DLL with MSVC, runs its C ABI test and loads it from the service's Windows code (`engine_dll_creates_pins_and_joins_a_handle`). That proves it builds and its ABI matches, not that it connects.
 - The `windows-installer` job in `check.yml` builds the unsigned MSI on every change. A green job proves the MSI builds, not that it installs.
 
 Local type-check on Linux:
@@ -20,13 +21,13 @@ CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
 
 ## What works in the code, and what is refused
 
-The service accepts Status, Connect, Disconnect and Logs over the pipe for **WireGuard**. Connect refuses (as `invalidProfile`, with the reason in the controller log) a request that needs a feature the Windows controller does not build:
+The service accepts Status, Connect, Disconnect and Logs over the pipe for **WireGuard** and **OpenVPN**. OpenVPN is offered (`supportedProtocols`) only when `mastervpn_openvpn.dll` and `wintun.dll` load beside the service; without them the service runs WireGuard only. Connect refuses (as `invalidProfile`, with the reason in the controller log) a request that needs a feature the Windows controller does not build:
 
-- OpenVPN (no engine is linked on Windows; `supportedProtocols` lists WireGuard only),
-- name rules (domain routing) and split DNS or replacement DNS servers,
+- name rules (domain routing), split DNS, blocking app DNS and replacement DNS servers. Status reports `supportedFeatures: []`, so the desktop hides those controls and does not send them, and does not offer a routing map with names; the refusal is the backstop,
+- OpenVPN dynamic (CRV1) and pending (web) authentication; these fail as `unsupportedConfiguration` when the server asks. Username/password and a profile's static challenge (one attempt) work in the code,
 - hostname endpoints unless the user approved the lookup (the lookup uses the system resolver before any guard exists, as on Linux).
 
-The desktop's Routing page still offers name rules; a Windows connection that uses them fails with that refusal. The controller does not yet report its features to the UI.
+Without split DNS, every name is looked up through the tunnel: the tunnel adapter carries the session's DNS servers and the WFP guard blocks DNS elsewhere. UNVERIFIED beyond the 2026-12-16 VM test.
 
 Not built: Event Log reporting (the service writes `%ProgramData%\MasterVPN\service.log`, rotated at 4 MiB, readable by SYSTEM and Administrators only), sleep/wake handling beyond the periodic check, and tunnel latency statistics.
 
@@ -41,6 +42,12 @@ In order of risk:
 5. **Pipe identity.** `ImpersonateNamedPipeClient` after reading the length header; console-session checks under Fast User Switching, Remote Desktop and a locked screen; the pipe DACL against pipe-instance squatting; the client-side check that the server PID belongs to the `MasterVPN` service.
 6. **Service lifecycle.** SCM start/stop, crash restart through the installer's failure actions, pre-shutdown, sleep/wake, and an upgrade while connected (which must be refused or guarded).
 7. **Installer.** Clean install, upgrade, uninstall and "Restore networking" removing only MasterVPN-owned objects.
+8. **OpenVPN.** Against an OpenVPN 2.6 server, over UDP and TCP, IPv4 and IPv6, with a packet capture on the physical interface:
+   - `IP_UNICAST_IF` set on the TCP socket before connect keeps it on the physical interface under a full tunnel;
+   - the WFP server permit (scoped to `mastervpn-service.exe`) admits UDP replies at the receive layer;
+   - Wintun installs its driver on first use while the guard is armed, and its adapter disappears when the service is killed;
+   - Core 3.11.8 behaves under MSVC as on Linux (only the ABI test runs in CI);
+   - guarded retry, disconnect cleanup, and WireGuard still working beside it.
 
 ## Design
 
@@ -54,6 +61,7 @@ The Windows service mirrors the [Linux controller](linux-controller.md). It uses
 | Identity | `SO_PEERCRED` before reading a message | Client impersonation token after the 4-byte header, before the body |
 | Authorization | polkit `allow_active`, root always | Console-session user or LocalSystem; others read Status only |
 | Tunnel | kernel WireGuard | WireGuardNT (`wireguard.dll`) |
+| OpenVPN | Core over a TUN descriptor, socket `SO_MARK` | Core over a Wintun session (`wintun.dll`), socket `IP_UNICAST_IF` |
 | Routes | private table via netlink | IP Helper routes on the tunnel LUID |
 | DNS | systemd-resolved per link | `SetInterfaceDnsSettings` on the tunnel interface |
 | Guard | owned nftables table | owned WFP provider and sublayer |
@@ -72,11 +80,18 @@ The Windows service mirrors the [Linux controller](linux-controller.md). It uses
 | `crates/service/src/windows/wfp.rs` | Traffic guard |
 | `crates/service/src/windows/tunnel.rs` | Session adapter; `impl Platform` for the shared executor |
 | `crates/service/src/windows/bootstrap.rs` | Approved hostname endpoint lookup before protection |
+| `crates/service/src/windows/openvpn.rs` | OpenVPN session adapter; `impl Platform` for a second executor |
+| `crates/service/src/windows/openvpn_engine.rs` | `mastervpn_openvpn.dll` loader, ABI check, engine handle |
+| `crates/service/src/windows/wintun.rs` | `wintun.dll` loader, adapter and session lent to the engine |
+| `crates/service/src/windows/dll.rs` | Loading a DLL from beside the service only |
+| `crates/service/src/openvpn_session_config.rs` | Windows OpenVPN request parsing (Linux has its own in `openvpn/`) |
+| `experiments/openvpn/wintun_client.hpp` | Core TUN client over the lent Wintun session |
 | `crates/service/src/windows/changes.rs` | Interface, address and route change notices for the executor |
 | `crates/service/src/windows/store.rs` | Protected data directory, session journal, startup decision, session flag for the installer |
 | `crates/service/src/main.rs` | `windows-service` subcommand under `cfg(windows)` only |
 | `crates/service/Cargo.toml` | `[target.'cfg(windows)'.dependencies]` only |
-| `packaging/windows/service-fragment.wxs` | WiX v3 fragment for Tauri's MSI: service, failure actions, `wireguard.dll` |
+| `packaging/windows/service-fragment.wxs` | WiX v3 fragment for Tauri's MSI: service, failure actions, `wireguard.dll`, `wintun.dll`, `mastervpn_openvpn.dll` |
+| `packaging/windows/build-openvpn.ps1` | MSVC build of the OpenVPN engine with a pinned vcpkg |
 | `packaging/windows/build-installer.ps1` | Build and signing outline with placeholder certificate and pins |
 
 ### Why WireGuardNT rather than the embeddable tunnel service
@@ -99,7 +114,7 @@ All objects carry provider key `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994` and live i
 | --- | --- | --- |
 | 15 | permit | local interface = tunnel LUID |
 | 14 | permit | loopback |
-| 13 | permit | UDP to/from each pinned WireGuard endpoint |
+| 13 | permit | UDP to/from each pinned WireGuard endpoint; for OpenVPN, the pinned server's address, port and protocol from `mastervpn-service.exe` only (TCP in the connect layers) |
 | 12 | block | remote port 53, 853, 5353, 5355 (outbound) |
 | 11 | permit | DHCPv4, DHCPv6, ICMPv6 neighbor discovery (types 133–137) |
 | 10 | permit | local networks the user left off the tunnel |
@@ -119,17 +134,30 @@ Decided 2026-12-14 (reviewed against the Linux behaviour): the guard uses `Persi
 - **Uninstall** runs `mastervpn-service.exe windows-restore-networking` (deferred, as LocalSystem, after the service stops and before files are removed; not during a major upgrade). If it fails, the uninstall rolls back. Administrators can run the same command from an elevated prompt at any time.
 - **Qualify:** with Fast Startup, "Shut down" may preserve Base Filtering Engine state across the next boot, so "a reboot clears the filters" may hold only for Restart.
 
+## OpenVPN
+
+The engine is the same OpenVPN 3 Core 3.11.8 adapter as on Linux (`experiments/openvpn`, C ABI 13), built with MSVC as `mastervpn_openvpn.dll` with a static C runtime and static OpenSSL. The service loads it and `wintun.dll` at start; neither configures Windows. Core's own Windows TUN, which sets routes, DNS and WFP filters itself, is not compiled in.
+
+One attempt (`windows/openvpn.rs`), in executor order:
+
+1. **Prepare.** Refuse if filters from an earlier session remain. Look up an approved hostname before any guard exists. Journal the session with `"protocol":"OpenVPN"`, so a restarted service hands it to the OpenVPN executor. Create, pin and authenticate a fresh engine handle.
+2. **Arm.** The WFP guard as for WireGuard, with one server permit scoped to the service's application ID.
+3. **Start** the engine.
+4. **Verify.** When Core opens its socket, the service binds it to the interface `GetBestRoute2` gives for the server (never a MasterVPN adapter or loopback) with `IP_UNICAST_IF`/`IPV6_UNICAST_IF`. Core then reads the option back. When the server's settings arrive, they are checked against the user's selection (the shared `TunPlan`). Then the service creates the Wintun adapter (fixed GUID, distinct from WireGuard's) and sets its addresses, MTU, metric 0, routes and DNS. It permits the adapter in the guard and lends the started Wintun session to Core, which runs the packet loop. Connected is reported only after a check of the guard, the routes and the bound interface.
+5. **Reconcile.** Join the engine, end the session, close the adapter and withdraw the tunnel permit. Only Disconnect releases the guard.
+
+A reconnect inside one engine handle (a new tunnel proposal, or the bound physical interface going down) ends the attempt. The executor's guarded retry then starts a fresh one.
+
 ## Remaining integration work
 
 1. Event Log reporting, if support needs it.
-2. Windows `Networks` for OpenVPN (the C++ engine would need a Windows build and a TUN adapter).
-3. Name rules and split DNS: an NRPT rule for `.` plus the shared forwarder, with `IP_UNICAST_IF` sockets.
-4. Report controller features in `ControllerStatus`, so the UI can hide what a platform refuses.
+2. OpenVPN dynamic and pending authentication on Windows.
+3. Name rules, split DNS and blocking app DNS: an NRPT rule for `.` plus the shared forwarder, with `IP_UNICAST_IF` sockets; then add them to `supportedFeatures`.
 
 ## Packaging
 
-`packaging/windows/service-fragment.wxs` adds `mastervpn-service.exe` (run as `windows-service`, LocalSystem, auto start, restart on every failure, depends on BFE and NSI), `wireguard.dll`, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI through `bundle.windows.wix` in `tauri.conf.json`. Component GUIDs are fixed; never change them.
+`packaging/windows/service-fragment.wxs` adds `mastervpn-service.exe` (run as `windows-service`, LocalSystem, auto start, restart on every failure, depends on BFE and NSI), `wireguard.dll`, `wintun.dll`, `mastervpn_openvpn.dll`, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI through `bundle.windows.wix` in `tauri.conf.json`. Component GUIDs are fixed; never change them.
 
-`packaging/windows/build-installer.ps1` pins WireGuardNT 1.1 (SHA-256 `dceb30a9…8dace`), downloads it, checks the hash and the WireGuard LLC Authenticode signature (it never re-signs that DLL), builds the service and the MSI, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs our binaries and the MSI only when `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL` are set; otherwise the MSI is unsigned, `UNSIGNED.txt` is written beside it, and `release.yml` names the artifact `mastervpn-windows-x64-unsigned`. The release publishes the MSI either way, with a warning when it is unsigned.
+`packaging/windows/build-installer.ps1` pins WireGuardNT 1.1 (SHA-256 `dceb30a9…8dace`) and Wintun 0.14.1 (SHA-256 `07c25618…ef51`), downloads them, checks the hashes and the WireGuard LLC Authenticode signatures (it never re-signs those DLLs), builds the OpenVPN engine with `build-openvpn.ps1` (vcpkg pinned to release 2026.10.16, triplet `x64-windows-static`) unless `MASTERVPN_OPENVPN_DLL` names one, rejects any of our binaries that imports the Visual C++ runtime DLLs, builds the service and the MSI, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs our binaries and the MSI only when `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL` are set; otherwise the MSI is unsigned, `UNSIGNED.txt` is written beside it, and `release.yml` names the artifact `mastervpn-windows-x64-unsigned`. The release publishes the MSI either way, with a warning when it is unsigned.
 
 `scripts/install.ps1` installs the latest release's MSI after checking `SHA256SUMS`; it finds none if the Windows build failed for that release.

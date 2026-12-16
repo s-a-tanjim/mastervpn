@@ -272,7 +272,12 @@ fn network_protocols() -> Vec<&'static str> {
     if cfg!(any(windows, target_os = "macos")) {
         protocols.push("WireGuard");
     }
-    if cfg!(all(target_os = "linux", feature = "openvpn-native")) {
+    // Windows loads the engine at run time, like wireguard.dll; Status
+    // reports whether it loaded.
+    if cfg!(any(
+        all(target_os = "linux", feature = "openvpn-native"),
+        windows
+    )) {
         protocols.push("OpenVPN");
     }
     protocols

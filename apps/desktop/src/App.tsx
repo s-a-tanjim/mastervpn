@@ -17,7 +17,11 @@ import {
 import { FormError, FormField } from "@/components/app/form-field";
 import { Input } from "@/components/ui/input";
 import { backend, errorMessage } from "./bridge";
-import { authenticationSession, connectionControl } from "./connection";
+import {
+  authenticationSession,
+  connectionControl,
+  supportedFeatures,
+} from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
 import { ControllerState } from "./controller";
 import { directMonitor } from "./direct-statistics";
@@ -138,6 +142,7 @@ export function App() {
     [measured],
   );
   const waitingSession = authenticationSession(status);
+  const features = supportedFeatures(status);
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
   useEffect(
     () =>
@@ -646,6 +651,7 @@ export function App() {
                 onSave={saveRouting}
                 dns={dnsSettings}
                 onDns={changeDns}
+                features={features}
                 session={
                   status?.connection?.session
                     ? {
@@ -675,7 +681,11 @@ export function App() {
               <Settings
                 theme={theme}
                 setTheme={setTheme}
-                blockAppDns={dnsSettings.blockAppDns}
+                blockAppDns={
+                  features.includes("blockAppDns")
+                    ? dnsSettings.blockAppDns
+                    : undefined
+                }
                 onBlockAppDns={(blockAppDns) =>
                   changeDns({ ...dnsSettings, blockAppDns })
                 }
@@ -728,8 +738,12 @@ export function App() {
       {wireguard && (
         <WireGuardConnect
           options={wireguard}
-          routing={connectRouting(routingMap, wireguard.profile)}
-          dns={dnsChoice(dnsSettings, wireguard.profile)}
+          routing={connectRouting(
+            routingMap,
+            wireguard.profile,
+            features.includes("nameRules"),
+          )}
+          dns={dnsChoice(dnsSettings, wireguard.profile, features)}
           unavailable={
             connectionControl(status, true, false, "WireGuard").reason
           }
@@ -752,8 +766,12 @@ export function App() {
       {openVpn && (
         <OpenVpnConnect
           options={openVpn}
-          routing={connectRouting(routingMap, openVpn.profile)}
-          dns={dnsChoice(dnsSettings, openVpn.profile)}
+          routing={connectRouting(
+            routingMap,
+            openVpn.profile,
+            features.includes("nameRules"),
+          )}
+          dns={dnsChoice(dnsSettings, openVpn.profile, features)}
           unavailable={connectionControl(status, true, false, "OpenVPN").reason}
           onClose={() => setOpenVpn(null)}
           onConnect={async (input) => {

@@ -366,17 +366,21 @@ describe("saved routing maps on connect", () => {
       rules: [rule("office", "10.8.0.0/24", "tunnel")],
     };
     expect(
-      connectRouting(map, { ...profile, storage: "session", summary }),
+      connectRouting(map, { ...profile, storage: "session", summary }, true),
     ).toEqual({ destinations: ["10.8.0.0/24"], domains: null });
     expect(
-      connectRouting(map, {
-        ...profile,
-        storage: "session",
-        summary: { ...summary, routes: ["192.168.0.0/16"] },
-      }),
+      connectRouting(
+        map,
+        {
+          ...profile,
+          storage: "session",
+          summary: { ...summary, routes: ["192.168.0.0/16"] },
+        },
+        true,
+      ),
     ).toEqual({ destinations: null, domains: null });
     expect(
-      connectRouting(null, { ...profile, storage: "session", summary }),
+      connectRouting(null, { ...profile, storage: "session", summary }, true),
     ).toBeNull();
     const named = {
       fallback: DIRECT,
@@ -386,7 +390,7 @@ describe("saved routing maps on connect", () => {
       ],
     };
     expect(
-      connectRouting(named, { ...profile, storage: "session", summary }),
+      connectRouting(named, { ...profile, storage: "session", summary }, true),
     ).toEqual({
       destinations: ["10.8.0.0/24"],
       domains: {
@@ -395,6 +399,25 @@ describe("saved routing maps on connect", () => {
         fixed: ["10.8.0.0/24"],
       },
     });
+    // Without name rules a map with names is not offered: sending it without
+    // them would move traffic. A map of networks only still is.
+    expect(
+      connectRouting(named, { ...profile, storage: "session", summary }, false),
+    ).toEqual({ destinations: null, domains: null, unsupported: "nameRules" });
+    const networks = { fallback: DIRECT, rules: [named.rules[0]] };
+    expect(
+      connectRouting(
+        networks,
+        { ...profile, storage: "session", summary },
+        false,
+      ),
+    ).toEqual(
+      connectRouting(
+        networks,
+        { ...profile, storage: "session", summary },
+        true,
+      ),
+    );
   });
 
   it("offers each profile its own wires, else Tunnel's, else nothing", () => {
@@ -405,15 +428,15 @@ describe("saved routing maps on connect", () => {
         rule("home", "192.168.0.0/16", "direct"),
       ],
     };
-    expect(connectRouting(map, record("work", "Work"))).toEqual({
+    expect(connectRouting(map, record("work", "Work"), true)).toEqual({
       destinations: ["10.8.0.1/32", "10.20.0.0/16"],
       domains: null,
     });
     expect(
-      connectRouting(map, record("japan", "Japan"))?.destinations,
+      connectRouting(map, record("japan", "Japan"), true)?.destinations,
     ).toHaveLength(17);
     const own = { ...map, fallback: DIRECT };
-    expect(connectRouting(own, record("japan", "Japan"))).toBeNull();
+    expect(connectRouting(own, record("japan", "Japan"), true)).toBeNull();
   });
 });
 
@@ -611,7 +634,7 @@ describe("one map for every profile", () => {
     const check = checkMap(map, [work, japan, long]);
     expect(check.uses.japan).toMatchObject({ via: "tunnel" });
     expect(
-      connectRouting(map, work)?.destinations?.includes("10.0.0.0/8"),
+      connectRouting(map, work, true)?.destinations?.includes("10.0.0.0/8"),
     ).toBe(true);
   });
 
@@ -1016,6 +1039,7 @@ describe("domain rules", () => {
       connectRouting(
         { fallback: DIRECT, rules: [rule("sites", "example.com", "tunnel")] },
         record("p", "P"),
+        true,
       ),
     ).toEqual({
       destinations: [],
