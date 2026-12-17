@@ -1,37 +1,38 @@
 # Local diagnostics
 
-Diagnostics shows readiness checks and up to 32 recent controller state transitions. **Copy diagnostics** puts the JSON report described below on the clipboard, for pasting into a bug report. Each copy takes a fresh controller response. Nothing is written to disk, uploaded or kept by the app.
-
-## Controller maintenance on Linux
-
-The **Controller startup** check appears in Diagnostics and in `mastervpn-service doctor`, including when the desktop cannot reach the controller. A **Blocked** result also stays visible in the first-run guide without expanding its installation checks. It is distinct from **Access denied**: changing the desktop user's permissions or running the desktop as root does not repair package maintenance.
-
-When a maintenance marker exists, wait for the package manager to finish. If installation was interrupted, ask an administrator to repair or reinstall the controller package using the [package recovery instructions](../packaging/linux/README.md). Unsafe startup files instead request administrator attention to the installation and runtime permissions. Inspection errors report **Unverified**.
-
-This check inspects metadata at four fixed paths: `/run`, `/run/mastervpn`, `/run/mastervpn/startup.lock`, and `/run/mastervpn/package-maintenance`. It does not open or lock the coordination file, read marker contents, enumerate directories, remove files, invoke the package manager, or change networking. A marker cannot tell it whether maintenance is active or interrupted. No marker detected is only a snapshot; a concurrent operation or a held lock before marker creation may still prevent startup. The controller's startup lease remains authoritative. This check does not establish that a controller is installed, reachable, or able to connect, and unreachable connection/protection status remains unknown.
+Diagnostics shows readiness checks, the controller log and the last 32 connection state changes. **Copy diagnostics** puts a JSON report on the clipboard for a bug report. Nothing is written to disk or uploaded.
 
 ## Report contents
 
-The JSON format has `schemaVersion: 1` and includes:
+`schemaVersion: 1`, at most 32 KiB:
 
-- App/platform information, controller version when it is a recognized numeric version, and the IPC version.
-- Whether this desktop has lab controls enabled, controller access status, and whether the controller exposes networking commands.
-- Known prerequisite identifiers and their detected/missing/denied/unverified/blocked states, including `controller-startup` on Linux. Only its identifier and state are exported; paths, metadata and explanatory text are omitted.
-- Last observed connection phase, traffic protection state, cleanup requirement, retry count, and failure code.
-- A bounded timeline of those state changes, with decimal sequence numbers and monotonic times relative to controller initialization.
+- Platform, app version, controller version (numeric only) and IPC version.
+- Whether connection controls are built in, controller access, and whether the controller offers networking.
+- Known readiness check identifiers and their state (detected, missing, denied, unverified, blocked).
+- Last connection phase, protection state, cleanup requirement, retry count and failure code.
+- Up to 32 state transitions with sequence numbers and times relative to controller start; `truncated: true` when older ones were dropped.
 
-The timeline is recorded by the connection manager, so it includes state changes while no desktop window is open. It survives Disconnect and a subsequent connection in the same controller process. Ordinary counter updates and duplicate states do not add entries. Once full, it drops the oldest entry and sets `truncated: true`. Restart begins a new timeline; journal recovery records only the current unconfirmed recovery state. History is never persisted automatically. An unreachable controller yields no fabricated connection or history.
+The controller keeps the transition history, so it covers time when no window was open. It survives Disconnect, skips counter-only updates and starts over when the controller restarts. If the controller is unreachable, the report has no connection or history.
 
 ## Privacy
 
-The exporter builds a separate report from permitted fields. It does not serialize profiles and then try to remove secrets. Profile and session identifiers, names, usernames, endpoint/DNS/tunnel addresses, configuration, keys, passwords, arbitrary readiness messages, raw logs, packet contents, counters, and handshake timestamps are excluded. The session routing summary and destination count are also omitted. Unknown check identifiers are omitted. Incoming version strings and timeline numbers are validated before inclusion. Building a report does not access the profile database or credential store.
+The report is built from an allowlist of fields, not by scrubbing profiles. It excludes profile and session IDs, names, usernames, addresses, routes, configuration, keys, passwords, check messages, logs, packets, counters and handshake times. Unknown check identifiers are dropped; version strings and timeline numbers are validated. Building it does not open the profile database or keychain.
 
-The WebView can only ask for the report text (`diagnostics_report`); it cannot influence its contents. The clipboard write happens in the WebView during the click: a promised `ClipboardItem` where the engine supports one, else `writeText`, else a selection copy.
+The WebView can only request the report text (`diagnostics_report`) and cannot change its contents.
 
-The serialized report is capped at 32 KiB. IPC version 15 retains the controller history introduced in version 5 while retaining the 16 KiB status-frame limit; the maximum normal history plus counters and host checks is covered by a framing test. Desktop, CLI, and controller must use matching protocol versions. These operations remain restricted to the bundled main window.
+## Controller log
 
-## Evidence and remaining work
+The controller keeps the last 2000 log records in memory; the desktop reads them from a cursor. Records never hold keys, passwords, challenge responses or profile text, but may hold addresses, so reading the log needs the same authorization as connecting. The log is not part of the report. On disk: `journalctl -u mastervpn` (Linux), `/Library/Logs/MasterVPN/service.log` (macOS).
 
-Rust tests cover history retention/truncation, recovery, omission of counter-only updates, deliberate secret canaries in free-text fields, malformed history fields, and access failures. Frontend rendering tests cover state/protection labels, timeline ordering, and unavailable versus empty history. A Playwright flow (Chromium) covers the copy and its single command.
+## Controller maintenance on Linux
 
-The clipboard write has not been tried in the WebKitGTK, WebView2 or WKWebView builds. The report contains app/controller versions; installed VPN-engine versions are not collected yet. Presence checks do not prove that drivers, networking privileges, routes, DNS, or protection work. Detailed per-policy verification codes and support from other protocol/platform adapters remain future work. Real traffic and leak qualification are separate from diagnostics tests.
+The **Controller startup** check appears in Diagnostics, the first-run guide and `mastervpn-service doctor`, also when the controller is unreachable. It reads metadata only at `/run`, `/run/mastervpn`, `/run/mastervpn/startup.lock` and `/run/mastervpn/package-maintenance`; it never locks, reads or removes them.
+
+| Result | Meaning | Action |
+| --- | --- | --- |
+| Detected | No marker, paths look safe | None |
+| Blocked, maintenance | A package-maintenance marker exists | Wait for the package manager. If an install was interrupted, repair or reinstall the package ([package recovery](../packaging/linux/README.md)) |
+| Blocked, unsafe | Wrong owner or type on a startup path | An administrator checks the installation and permissions |
+| Unverified | The paths could not be inspected | None |
+
+Blocked is not Access denied: changing the user's permissions or running the desktop as root does not fix it. A clear result is only a snapshot; the controller's startup lock decides.

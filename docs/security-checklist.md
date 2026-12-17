@@ -1,0 +1,186 @@
+# Security checklist
+
+What must hold for MasterVPN on Linux, Windows and macOS, for every protocol engine. An agent cross-checks the code against it on request. [Security status](security.md) records accepted risks and where each safeguard is described; this page lists only the requirements.
+
+## Cross-checking
+
+- Scope is the whole tree unless a diff, platform or protocol is named. Judge each item once per platform and engine it applies to.
+- Evidence is code, packaging and CI configuration. A statement in a document is not evidence.
+- Verdicts: `PASS`, `FAIL`, `ACCEPTED` (listed under [accepted risks](security.md#accepted-risks)), `N/A`, `UNVERIFIED` (reading cannot settle it; it needs a run on that OS).
+- `PASS` and `FAIL` cite `file:line`. `FAIL` adds the scenario: which attacker, what they send, what they gain.
+- Report `FAIL` first, most severe first, then `UNVERIFIED`, then counts for the rest. Change nothing unless asked.
+- Sections are independent, so one agent per section works.
+
+Attackers: another local user or unprivileged program; the network path; the VPN server; a profile file; the build and release chain.
+
+## 1. IPC boundary
+
+Look in `crates/ipc`, and in `crates/service/src`: `lib.rs`, `linux.rs`, `linux/polkit.rs`, `unix_socket.rs`, `slots.rs`, `windows/pipe.rs`, `windows/authorization.rs`, `macos/authorization.rs`.
+
+- **IPC-1** The caller's identity comes from the kernel (peer credentials, pipe impersonation token, audit token) before the request body is read, never from the request.
+- **IPC-2** Every command except Status is authorized per request, and any error or timeout refuses. Status carries no profile name, server address, key or credential.
+- **IPC-3** A decision is bound to the calling process (PID with start time, or token), so a reused PID cannot borrow it. Sandboxed and low-integrity callers are refused.
+- **IPC-4** A user cannot squat or replace the socket or pipe, and the client checks that the server is root or the installed service before it sends a secret.
+- **IPC-5** Frames are length-bounded, deadline-bound and strictly parsed (unknown fields and other protocol versions refused). Connections are capped per user with a reserve for root/LocalSystem, and no caller input ends the listener or the service.
+- **IPC-6** The service trusts nothing the desktop checked: it reparses the profile, recompiles the route and DNS plans, and rechecks consents and the profile revision.
+
+## 2. Privileged process
+
+Look in `crates/service/src` and `packaging/`.
+
+- **PRV-1** Least privilege: the Linux unit keeps its sandbox (capability set, `NoNewPrivileges`, `ProtectSystem=strict`, device, address-family and syscall filters), and each capability has a stated need.
+- **PRV-2** Helpers and bundled engines (`wg`, `nft`, `ip`, `pfctl`, `route`, charon, `pppd`, `xl2tpd`, `pptp`) run from fixed absolute paths checked as root-owned and not writable by others, with argument arrays (no shell), a cleared environment, deadlines and bounded output.
+- **PRV-3** No string from a profile, caller or server reaches a command line, ruleset, helper configuration, phonebook or hosts file without validation that rules out newline, quote and directive injection.
+- **PRV-4** Privileged state (journals, session directories, logs) is in root/SYSTEM-only directories. Paths are opened without following symlinks, junctions or reparse points, owner and mode are checked, and a planted object is refused or moved aside.
+- **PRV-5** The privileged side never executes, loads or reads a path an unprivileged caller chose. Libraries load by absolute path from the install or system directory only.
+- **PRV-6** Installers and package scripts run nothing from a user-writable path as root/SYSTEM (install, repair, upgrade, uninstall), and installed binaries, units and plists are writable by administrators only.
+- **PRV-7** The app's only listeners are the IPC endpoint and the loopback DNS forwarder. Helpers are configured to accept nothing unsolicited from other hosts.
+- **PRV-8** No bundled library has a default path a user could create: OpenSSL's configuration, engine and module directories, and each engine's plugin and configuration directories, lie inside the install directory or are disabled. Check the built binary, not only the build script.
+
+## 3. Secrets
+
+Look in `apps/desktop/src-tauri/src` (`store.rs`, `network.rs`), `crates/core/src`, and each engine adapter.
+
+- **SEC-1** Keys, pre-shared keys, passwords and full profiles persist only in the OS credential store (Secret Service, Keychain, DPAPI vault), with no plaintext fallback. SQLite holds metadata only, in an owner-only directory. Session-only profiles never reach disk.
+- **SEC-2** Secrets are held in zeroizing types with no `Debug` output, and are serialized only into the IPC request to the service. They never appear in logs, errors, Status, diagnostics, journals, process arguments, environment variables or anything returned to the WebView.
+- **SEC-3** A helper gets its secrets over stdin or a private socket. Where a file is unavoidable it is owner-only, in the session directory, and deleted once used, at cleanup and by crash recovery.
+- **SEC-4** Sign-ins are remembered only when the user opts in. One-time codes and challenge responses are never stored or sent twice.
+- **SEC-5** No tool that prints secrets is run (`wg showconf`, `wg show dump`), and raw engine or helper output is never forwarded.
+- **SEC-6** A crash cannot write secrets to disk: core dumps are off for the service, its engines and helpers, and the desktop app, and nothing uploads a crash report.
+
+## 4. Profiles and other untrusted input
+
+Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_access/`, `domain/`) and `crates/ipc/src/frame.rs`.
+
+- **INP-1** Every parser is size-bounded and allow-list based. An unknown directive is refused, not skipped, apart from the documented ignored set.
+- **INP-2** Import executes nothing, opens no path named in the file and resolves no name. Hooks, scripts, plugins, management interfaces and nested configurations are refused.
+- **INP-3** Errors do not echo input. Names and prompts shown in the window, tray or logs are length-bounded and free of control and bidirectional characters.
+- **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for.
+- **INP-5** Parsers of attacker-reachable bytes (profiles, IPC frames, DNS messages, pushed options, helper reports) cannot panic and have malformed-input tests.
+
+## 5. Hostile server
+
+- **SRV-1** Settings a server supplies (routes, DNS servers, domains, addresses, MTU) are checked against the user's selection. A server cannot widen what enters the tunnel, exempt traffic from it, or take over DNS for public names.
+- **SRV-2** Pushed options are allow-listed, and an unknown or unsupported one ends the attempt.
+- **SRV-3** Server text (prompts, banners, errors) is bounded, escaped, shown as the server's, kept out of logs and Status, and never decides retry policy.
+- **SRV-4** `Connected` is reported only after the service itself has verified the guard, routes, DNS and tunnel, never on the engine's word.
+- **SRV-5** What a server can reach through the tunnel is a stated decision in security.md, and the guard matches it: unsolicited connections to this computer's services, and packets it would forward to its other networks.
+
+## 6. Server identity and cryptography
+
+- **CRY-1** Each protocol proves the server before any credential or traffic is sent, as in the table below. No setting skips it.
+- **CRY-2** Always refused: null ciphers, DES, Blowfish, CAST, MD5, MODP-768 and below, compression, TLS below 1.2, PPP sign-in weaker than MS-CHAPv2. Only with stored per-profile consent and a tag: AES-CBC and SHA-1 (OpenVPN), 3DES and MODP-1024 (IPsec), MPPE (PPTP).
+- **CRY-3** Credentials go only to the proven, pinned server.
+- **CRY-4** The endpoint is pinned for the session: at most one lookup, only with per-connection approval, before protection and without search domains; the same address on every retry.
+- **CRY-5** Certificates are checked at connection time (chain, dates, usage, name). Authorities given in a profile replace the system's for that profile.
+- **CRY-6** No home-made cryptography. Session IDs, marks, interface names and tokens come from the OS random generator.
+
+| Protocol | Server proven by | Never |
+| --- | --- | --- |
+| WireGuard | peer public key | hooks (`PreUp` to `PostDown`), `SaveConfig` |
+| OpenVPN | CA chain with `remote-cert-tls server` or the server EKU, plus `verify-x509-name` when given | static-key mode, `cipher none`, `auth none`, scripts, plugins, management interface |
+| IKEv2 | certificate matching the server name or `remoteId`, or a mutual pre-shared key | `%any` or wildcard IDs; EAP without a server certificate |
+| L2TP/IPsec | IPsec pre-shared key or certificate | L2TP outside the SA; PAP, CHAP, MS-CHAPv1 |
+| PPTP | nothing beyond MS-CHAPv2, so consent and the **Insecure** tag, always | MPPE below 128-bit or off |
+| TLS-based, not built (SSTP, OpenConnect family, SoftEther, Trojan, VLESS) | TLS certificate for the server name against system or profile authorities, or a pinned key | any "skip verification" switch; running programs or scripts the server sends |
+| Shared-secret proxies, not built (Shadowsocks) | AEAD key | non-AEAD ciphers; a listener beyond loopback |
+| IKEv1/XAuth, not built | certificate, hybrid, or group key | aggressive mode with a pre-shared key, unless consented as legacy |
+| Mesh, not built (Tailscale-style, Nebula) | node keys or CA-signed host certificates; the coordinator by TLS | routes, exit nodes or DNS from the coordinator beyond the user's selection |
+| Browser sign-in, not built (any protocol) | system browser, HTTPS only, loopback callback bound to a one-time state value | sign-in inside the app's WebView; tokens handled outside section 3 |
+
+## 7. Leak guard
+
+Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/guard.rs`, `executor.rs`; and `crates/core/src/policy.rs`.
+
+- **GRD-1** The guard is installed and verified before any tunnel device, engine or helper starts. Only an explicit Disconnect releases it, after verified cleanup.
+- **GRD-2** Fail closed: tunnel loss, engine or service crash or kill, retry, failed cleanup, sleep/wake and network change all leave protected destinations blocked.
+- **GRD-3** Exceptions are exact: loopback, the pinned endpoint by address, port and protocol (tied to the service's mark or program where the OS allows), neighbour discovery, and DHCP where the platform needs it. No established-connection or mark-only pass.
+- **GRD-4** A selected address family the tunnel cannot carry is blocked, never sent direct.
+- **GRD-5** Tunnel permits name the device by kernel index or LUID, not by name alone. The guard is re-verified on a timer and on change events, and an unexplained change is `protectionLost`.
+- **GRD-6** Inner cleartext cannot leave: L2TP only through its IPsec SA, GRE and other carriers only to the pinned server.
+- **GRD-7** The app touches only its own firewall objects (its table, provider and sublayer, anchor) and never flushes anyone else's. A leftover guard at arm time fails Connect.
+- **GRD-8** "Allow local network access" exempts only private and unique-local subnets this computer is attached to at connect, never a public range the network hands out (TunnelCrack). DNS blocks and endpoint rules still apply.
+- **GRD-9** Routes the local network pushes (DHCP option 121, router advertisements) cannot take protected traffic off the tunnel: it is dropped, not sent direct (TunnelVision, CVE-2024-3661).
+- **GRD-10** A packet addressed to the tunnel's address that arrives on another interface is dropped (CVE-2019-14899).
+
+## 8. DNS
+
+Look in `crates/service/src/wireguard` (`dns.rs`, `forwarder.rs`), `crates/core/src/domain.rs`, and each platform's `net.rs` or `dynamic_store.rs`.
+
+- **DNS-1** While connected, DNS outside the tunnel is blocked on ports 53, 853, 5353 and 5355, TCP and UDP, both families, in every routing mode. Only the service's own marked or bound sockets reach direct resolvers. (macOS passes mDNS to Bonjour's groups when local network access is on.)
+- **DNS-2** The tunnel's resolvers are always routed through the tunnel. DNS settings go only on the owned interface or entry, and their removal is verified at cleanup.
+- **DNS-3** The forwarder listens on loopback, answers local sources only, parses with fixed bounds, and bounds its tables, TCP connections and waits.
+- **DNS-4** A DNS answer cannot move traffic beyond the user's rules: a CNAME target inherits Direct only from the tunnel's resolvers, Direct never takes a private, CGNAT, link-local or unique-local address out of the tunnel, and server-pushed domains place only such local addresses.
+
+## 9. Routing
+
+- **RTE-1** Routes never exceed the profile's authorization and the user's selection, and plans are bounded.
+- **RTE-2** Only the engine's own transport to the pinned endpoint bypasses the tunnel (mark, bound interface or host route).
+- **RTE-3** Only the app sets routes, DNS and firewall rules. Engines and OS clients are configured not to (no remote default gateway in RAS, `install_routes = no`, Core's own TUN setup not compiled in).
+
+## 10. Lifecycle and recovery
+
+Look in `crates/core/src/connection`, and in `crates/service/src`: `executor.rs`, `session_journal.rs`, each platform's `store.rs`.
+
+- **LIF-1** Intent is journaled before each change. The journal is owner-only, versioned and free of secrets, and an invalid or foreign record blocks recovery.
+- **LIF-2** After a service crash or restart the session returns as failed, with protection kept until Disconnect. Nothing reconnects by itself.
+- **LIF-3** Cleanup removes only what the session created, found by index, LUID, request ID, marker or UUID. A recorded helper is stopped only if its PID, start time and program still match.
+- **LIF-4** One session at a time, bound to its owner and profile revision. Stale callbacks are dropped, and a failed cleanup stops retries.
+- **LIF-5** Retries are bounded with back-off and never resend credentials after a rejected sign-in. Prompt deadlines count suspended time.
+- **LIF-6** Install and upgrade are refused while a session or retained guard exists. Uninstall restores networking first, removes only MasterVPN's objects, and deletes nothing if the restore fails.
+
+## 11. Desktop app
+
+Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `src/lib.rs`) and `apps/desktop/src`.
+
+- **APP-1** Capabilities grant named commands to the bundled main window only: no shell, filesystem, HTTP or opener access. The CSP allows no remote origin, inline script or `eval`, and release builds have no devtools.
+- **APP-2** The WebView loads no remote content. Profile and server text is rendered as text, never as HTML.
+- **APP-3** No telemetry, crash upload, update ping or public-IP lookup leaves the computer.
+- **APP-4** Tray actions, second-instance arguments, file associations and links cannot connect, disconnect or save without the in-window review.
+- **APP-5** An unreachable controller shows as unknown, never as disconnected or protected.
+
+## 12. Logs and diagnostics
+
+- **LOG-1** Logs and the diagnostics report are built from an allow-list: no secret, raw profile, request body or server prompt.
+- **LOG-2** Service logs are readable by root or Administrators only, rotated, and written with control characters in untrusted text neutralised.
+- **LOG-3** Lab and debug entry points (`serve-lab`, `*-lab`, `--allow-uid`, test transports) are unreachable over IPC, and no package, unit or installer starts them.
+
+## 13. Build and release
+
+Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
+
+- **REL-1** No job that runs npm, cargo or third-party build code can read a signing key. Workflows pin actions by commit, declare least `permissions`, and give pull-request code no secret.
+- **REL-2** Each platform's artifacts are signed (APT repository and `SHA256SUMS`; Authenticode; Developer ID, hardened runtime, notarization) or labelled unsigned. The install scripts' signer checks (fingerprint, team ID, thumbprint) and the macOS client requirement are set.
+- **REL-3** Install scripts and any updater use HTTPS only, verify a signature or checksum before running anything, hold the file between check and install, and refuse downgrades.
+- **REL-4** Bundled third-party code (WireGuardNT, Wintun, OpenVPN Core, strongSwan, OpenSSL, vcpkg) is pinned by version and hash, with upstream signatures checked and an entry in [dependencies.md](dependencies.md).
+- **REL-5** Builds use the committed lockfiles (`--locked`, `npm ci`). `cargo audit` and `npm audit --omit=dev` are clean, or each finding is reviewed in [dependencies.md](dependencies.md#known-advisories).
+- **REL-6** Every `unsafe` block and FFI call states its invariant, bounds lengths and owns handle lifetimes (join before free). Native code is built with the platform's hardening flags.
+- **REL-7** No key, credential, capture or real address is in the repository, fixtures or CI logs. Tests use documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 2001:db8::/32).
+- **REL-8** A vulnerability-reporting contact is published (`SECURITY.md`).
+
+## 14. Platform specifics
+
+**Linux**
+
+- **LNX-1** The polkit action allows only the active local session without a prompt; inactive and remote sessions need administrator authentication.
+- **LNX-2** D-Bus calls use the fixed system-bus socket with no environment override, and verify the peer's UID, unique name and network namespace.
+
+**Windows**
+
+- **WIN-1** The service path is quoted, and the install directory and `%ProgramData%\MasterVPN` are writable by SYSTEM and Administrators only.
+- **WIN-2** The pipe's DACL gives users no create-instance right, remote clients are rejected, and impersonation is always reverted (abort if that fails). The client opens the pipe at identification level only.
+- **WIN-3** WFP filters sit in the app's own provider and sublayer at all four ALE layers, for both families, and persist across a service crash.
+- **WIN-4** A RAS entry never takes the remote default gateway, never skips the server-name check, requires maximum encryption and stores no Windows credentials. The hosts pin names only the profile's own server and is removed by its marker.
+
+**macOS**
+
+- **MAC-1** Callers are identified by audit token and authorized by console audit session, plus a code requirement with hardened runtime when the build sets one.
+- **MAC-2** Only the app's pf anchor is loaded and `pf.conf` is never edited. pf is enabled by reference token and the token is returned. The anchor is verified against pf's own listing.
+
+## 15. Adding a protocol
+
+- **NEW-1** It plugs into the shared controller, state machine, guard, routing, DNS and journal, with no path around them.
+- **NEW-2** Its profile parser lives in `crates/core` and meets section 4. `unsupported_on` gives one answer that the desktop and the controller both enforce.
+- **NEW-3** It gets a row in the section 6 table, guard exceptions for exactly its transport, and a note of what it sends before the tunnel is up (names, identities, SNI).
+- **NEW-4** A third-party engine is pinned and hash-checked, runs with the least privilege that works, takes its configuration from a private directory or socket, and has its output discarded or classified by fixed patterns.
+- **NEW-5** security.md gains a pointer to where its safeguards are described and its accepted risks, and this page gains the items specific to it.

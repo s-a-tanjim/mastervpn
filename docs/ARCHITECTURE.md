@@ -1,6 +1,6 @@
 # MasterVPN architecture
 
-How MasterVPN works, from the Connect button down to the firewall rule. Each section below is one diagram. This document describes the Linux path; the Windows code has never been built or run, and the macOS daemon has run only in CI against a loopback peer ([macOS](macos.md)).
+How MasterVPN works, from the Connect button down to the firewall rule. Each section below is one diagram. This document describes the Linux path ([Windows](windows.md) and [macOS](macos.md) have their own); details are in the [Linux controller reference](linux-controller.md).
 
 1. [The pieces](#1-the-pieces)
 2. [Pressing Connect](#2-pressing-connect)
@@ -9,7 +9,6 @@ How MasterVPN works, from the Connect button down to the firewall rule. Each sec
 5. [Connection states](#5-connection-states)
 6. [When the server stops answering](#6-when-the-server-stops-answering)
 7. [DNS and domain rules](#7-dns-and-domain-rules)
-8. [Limits](#limits)
 
 ## 1. The pieces
 
@@ -19,7 +18,7 @@ MasterVPN is two programs. The **desktop app** (Tauri, with a React UI) runs as 
 flowchart LR
   subgraph desktop["Desktop app · runs as you"]
     ui["React UI<br/><small>apps/desktop/src</small>"]
-    tauri["Tauri backend<br/><small>src-tauri · 29 commands</small>"]
+    tauri["Tauri backend<br/><small>src-tauri</small>"]
     db[("profiles.db<br/><small>metadata</small>")]
     keychain["OS keychain<br/><small>secrets</small>"]
     ui -- "invoke()" --> tauri
@@ -27,7 +26,7 @@ flowchart LR
     tauri --> keychain
   end
 
-  sock["control.sock<br/><small>/run/mastervpn<br/>length + JSON · v19</small>"]
+  sock["control.sock<br/><small>/run/mastervpn<br/>length + JSON</small>"]
   tauri --> sock
 
   subgraph root["Controller · root"]
@@ -35,9 +34,11 @@ flowchart LR
     ctl["Controller<br/><small>peer UID · polkit · dispatch</small>"]
     wg["WireGuard executor"]
     ovpn["OpenVPN executor"]
+    ra["IKEv2 · L2TP · PPTP executor"]
     ctl -- "may this process?" --> polkit
     ctl --> wg
     ctl --> ovpn
+    ctl --> ra
   end
   sock --> ctl
 
@@ -54,15 +55,16 @@ flowchart LR
 
 | Part | What it does | Where |
 |---|---|---|
-| React UI | Views: Overview, Connections, Routing, Traffic, Diagnostics, Settings. Asks for status one second after the previous answer while a session is active, every 5 s when idle, and not at all while the window is hidden. | `apps/desktop/src`, `bridge.ts` → `invoke()`, `controller.ts` |
+| React UI | Views: Overview, Connections, Routing, Traffic, Diagnostics, Settings. Polls status (step 12 below). | `apps/desktop/src`, `bridge.ts` → `invoke()`, `controller.ts` |
 | Tauri backend | The desktop's Rust side, running as you: import, profile edits, connect, disconnect, authentication, diagnostics, tray, quit. It never changes the network itself. | `apps/desktop/src-tauri/src/lib.rs` |
 | `profiles.db` | SQLite in the app data folder (mode 0700): names, summaries and revision numbers. A profile you choose not to save stays in memory only. | `src-tauri/src/store.rs` |
 | OS keychain | The private key and the rest of the profile text, under the service `app.mastervpn.profiles`. | `src-tauri/src/store.rs` (keyring crate) |
-| `control.sock` | Root-owned folder, socket mode 0666: anyone can connect, and the controller decides whom it answers using the kernel's peer UID. Frames are a 4-byte length plus JSON, at most 2 MiB per request. | `crates/ipc/src/lib.rs` (`PROTOCOL_VERSION`), `frame.rs` |
+| `control.sock` | Root-owned folder, socket mode 0666: anyone can connect, and the controller decides whom it answers using the kernel's peer UID. Frames are a 4-byte length plus JSON. | `crates/ipc/src/lib.rs` (`PROTOCOL_VERSION`), `frame.rs` |
 | polkit | Answers whether the calling process may change networking. Users in the active local session are allowed without a prompt; others need an admin password. | `packaging/linux/app.mastervpn.network-control.policy`, `crates/service/src/linux/polkit.rs` |
-| Controller | Started by systemd as `mastervpn.service` (source: `packaging/linux/mastervpn-network.service`) with only `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` and `CAP_NET_BIND_SERVICE`, native-architecture system calls only and a deny-list (`@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap`) that also binds the helpers it starts. Checks each request, then passes it to an executor. | `crates/service/src/linux.rs`, `lib.rs` |
+| Controller | Started by systemd as `mastervpn.service` (source: `packaging/linux/mastervpn-network.service`) with a few capabilities and a system-call deny-list ([unit](linux-controller.md#systemd-unit)). Checks each request, then passes it to an executor. | `crates/service/src/linux.rs`, `lib.rs` |
 | WireGuard executor | Runs a WireGuard connection with the kernel WireGuard device, the `wg` tool, netlink and nft. | `wireguard/session.rs`, `executor.rs` |
-| OpenVPN executor | Runs an OpenVPN connection through the OpenVPN 3 Core C++ library, linked only with the `openvpn-native` feature. Only one of the two engines may hold a session at a time. | `wireguard/openvpn.rs`, `lib.rs` |
+| OpenVPN executor | Runs an OpenVPN connection through the OpenVPN 3 Core C++ library, linked only with the `openvpn-native` feature. | `wireguard/openvpn.rs`, `lib.rs` |
+| Remote-access executor | IKEv2, L2TP and PPTP through strongSwan, xl2tpd and pppd ([remote access](remote-access.md)). Only one engine may hold a session at a time. | `wireguard/remote.rs` |
 | nftables guard | One `inet` table per session. Drops traffic to the tunnel's destinations unless it leaves through the tunnel link, goes to the VPN endpoint, or goes to loopback. Drops off-tunnel DNS (ports 53, 853, 5353, 5355). | `wireguard/firewall.rs` |
 | Tunnel link | WireGuard: a kernel `mvpn…` device configured with `wg`. OpenVPN: a TUN device `mvpt…` whose packets Core reads. | `wireguard/mod.rs`, `openvpn/tun.rs` |
 | Routes + rules | A routing table for this session and rules that send traffic into it. The tunnel's own encrypted packets carry a firewall mark so they skip that table. | `wireguard/routing.rs` |
@@ -106,7 +108,7 @@ sequenceDiagram
 2. **Load and check.** `connect_with_input` loads the profile from `profiles.db` and its secret from the keychain. It refuses if the profile changed since you reviewed it, or if a hostname endpoint needs a DNS lookup you did not allow. It then compiles the route and DNS plans, so most bad profiles fail here, before anything reaches root.
 3. **Send.** `Command::Connect` carries the whole profile text, private key included, in memory that is wiped when dropped (`Zeroizing`).
 4. **Over the socket.** The client connects to `/run/mastervpn/control.sock` and refuses to talk unless the other end runs as root. It writes one frame. The whole exchange must finish within 2 s.
-5. **Who is it?** The controller reads the caller's UID from the kernel (`peer_cred`), never from the request. It serves at most 16 clients at a time (8 per UID, 4 kept for root), allows 1 s for the request to arrive, 5 s to answer it and 2 MiB per message, and accepts only the current protocol version.
+5. **Who is it?** The controller reads the caller's UID from the kernel (`peer_cred`), never from the request. It limits clients, time and message size ([limits](linux-controller.md#wire-format)) and accepts only the current protocol version.
 6. **Ask polkit.** Every command except `Status` is checked against the polkit action `app.mastervpn.network-control`, for the exact calling process: its start time is read when the connection is accepted, before any request byte, and must be unchanged after polkit answers.
 7. **Authorized.** A refusal returns `permissionDenied`. The log line names the UID, never the request body.
 8. **Check again, as root.** At most one connect every 500 ms (`throttle`). The controller parses the profile and compiles the plans itself; it does not trust the desktop's checks. `begin_connect` refuses with `busy` if the other engine already holds a session.
@@ -115,7 +117,7 @@ sequenceDiagram
 11. **Reply at once.** The snapshot travels back to the UI. The executor runs `Prepare` only after it has replied.
 12. **Follow along.** `ControllerState` in `controller.ts` asks for `runtime_status` one second after each answer while a session is active, every 5 s when idle, and not while the window is hidden. If the controller cannot be reached, the status is cleared and shown as unknown.
 
-Who may connect: with no `--allow-uid`, polkit decides each request. Any user may read status. Every session belongs to one shared owner (`SHARED_OWNER` in `crates/service/src/lib.rs`), so any authorized user can disconnect it.
+Any user may read status. Every session belongs to one shared owner (`SHARED_OWNER`), so any authorized user can disconnect it ([polkit details](linux-controller.md#shared-access-through-polkit)).
 
 ## 3. What the controller changes, in order
 
@@ -161,7 +163,7 @@ flowchart BT
 ```
 
 - **mastervpn-core** is shared by both programs: profile parsing for WireGuard and OpenVPN, the route and DNS plans (`policy.rs`), domain rules and resolver choice (`domain.rs`), the types sent to the UI (generated into `apps/desktop/src/bindings/models.ts`), and `ConnectionManager`, the state machine in section 5. Because the logic lives here, the desktop and the controller apply the same checks.
-- **mastervpn-ipc** defines `Request`, `Command` (Status, Connect, ConnectOpenVpn, Disconnect, Authentication, AnswerAuthentication), `Response` and `ErrorCode`, plus length-prefixed frames and the client. Unknown fields are rejected (`deny_unknown_fields`).
+- **mastervpn-ipc** defines `Request`, `Command` (Status, Connect, ConnectOpenVpn, ConnectRemoteAccess, Disconnect, Authentication, AnswerAuthentication, Logs), `Response` and `ErrorCode`, plus length-prefixed frames and the client. Unknown fields are rejected (`deny_unknown_fields`).
 - **mastervpn-service** is the root binary: the socket server, polkit, the executor, and on Linux the WireGuard and OpenVPN adapters (netlink, nft, systemd-resolved, the journal and the DNS forwarder). The Windows code (`src/windows`) is behind `cfg(windows)` and marked in development. The macOS controller (`src/macos`, behind `cfg(target_os = "macos")`) is a root LaunchDaemon with a gotatun WireGuard tunnel, a pf-anchor guard and SCDynamicStore DNS, WireGuard only; see [macOS](macos.md).
 - **mastervpn-desktop** is the Tauri backend. It stores profiles (SQLite plus keychain), runs imports, builds the tray menu and the diagnostics report, and calls the controller through `mastervpn-ipc`. Connect commands need the `network` feature, which is on by default.
 - **The React UI** reaches Rust only through `invoke()` in `bridge.ts`. In a plain browser preview every call returns an empty result or a "desktop only" error, so real credentials never go to a browser.
@@ -171,9 +173,9 @@ Where to start reading:
 | File | What it does |
 |---|---|
 | `crates/service/src/main.rs` | Command line: `serve-network`, `status`, `doctor`, and the lab entry points. |
-| `crates/service/src/linux.rs` | Socket listener: peer UID check, 16 clients at most (8 per UID, 4 kept for root, `slots.rs`), 1 s to send the request, 5 s to answer it. |
+| `crates/service/src/linux.rs` | Socket listener: peer UID check, connection slots (`slots.rs`), deadlines. |
 | `crates/service/src/lib.rs` | `Controller`: polkit, protocol version, throttle, one engine at a time. |
-| `crates/service/src/executor.rs` | Runs the effects the state machine asks for. Owns timers, cancellation and the health checks: counters every second, a full check every 5 s. |
+| `crates/service/src/executor.rs` | Runs the effects the state machine asks for. Owns timers, cancellation and the health checks. |
 | `crates/core/src/connection/mod.rs` | `ConnectionManager`: the state machine, retries, back-off. |
 | `crates/service/src/wireguard/mod.rs` | `Device`: prepare, arm, start and reconcile against the kernel. |
 | `crates/service/src/wireguard/firewall.rs` | The nftables guard. |
@@ -219,7 +221,7 @@ stateDiagram-v2
 | Starting | `authenticating` | Creates and configures the tunnel. |
 | Verifying | `authenticating` | Tunnel, routes, DNS and IPv6 must all check out, and protection must be `enforcing`; anything else fails with `policyVerificationFailed` (`Verification::satisfies`). An OpenVPN server may ask for a one-time code here, or later while connected. |
 | Connected | `connected` | Protection `enforcing`. Counters update every second; the full check runs every 5 s. A failed check (for example `peerUnreachable` or `protectionLost`) moves to Cleaning, as does Disconnect. |
-| AwaitingAuthentication | (OpenVPN only) | The server asked for a code. The engine is stopped, the guard kept, and the UI shows the prompt until its deadline. The deadline uses a clock that keeps running while the computer sleeps, so an answer typed after wake-up is still rejected if it is too late. |
+| AwaitingAuthentication | (OpenVPN only) | The server asked for a code. The engine is stopped, the guard kept, and the UI shows the prompt until its two-minute deadline (at most five prompts per session). The deadline uses a clock that keeps running while the computer sleeps (`CLOCK_BOOTTIME`), so an answer typed after wake-up is still rejected if it is too late. |
 | Cleaning | `disconnecting` or `reconnecting` | Runs `CancelAndReconcile`: stop the running operation, wait for it to finish, then remove what the session created. After a failure the guard is kept (`release_protection: false`); after Disconnect it is removed. If cleanup fails, the session goes to Failed with `cleanupIncomplete`. |
 | WaitingRetry | `reconnecting` | Protection `blocking`. Sleeps through the back-off and checks every second (`GUARD_CHECK`) that the guard is still there. A missing guard is `protectionLost`. |
 | Failed | `failed` | Protection stays `blocking`: the guard is kept so nothing leaks. Disconnect removes it. Connect with the same profile starts again from Prepare, but only if cleanup finished and the session allows retries. |

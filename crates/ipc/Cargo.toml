@@ -3,6 +3,7 @@ name = "mastervpn-ipc"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 mastervpn-core = { path = "../core" }

@@ -1,32 +1,41 @@
-# Linux controller and feasibility tests
+# Linux controller
 
-The `serve-network` command is the networking controller that the [`mastervpn` package](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone) runs as a system service; see [System networking controller](#system-networking-controller). The development controller's `serve` command supports **read-only status checks only**. Installing or starting it does not enable Connect. It does not receive profiles, read credentials, configure interfaces, alter DNS, or install firewall rules. The same binary has a separate, explicit `wireguard-lab` command for the isolated device/routing experiment below. The desktop development `.deb` does not install this service; a separate [controller development package](../packaging/linux/README.md) is now available to build locally.
+Reference for `mastervpn-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.md) first: it covers the pieces, Connect, the order of host changes, states, retries and the DNS forwarder. This file adds the details.
 
-## Readiness checks
+## Commands
 
-```sh
-cargo run -p mastervpn-service --locked -- doctor
-```
+| Command | Purpose |
+|---|---|
+| `serve-network [--lab] [--allow-uid <uid>]` | The networking controller the [package](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone) runs. `--lab` restricts it to isolated namespaces. |
+| `serve --allow-uid <uid>` | Read-only controller (Status only) for the `mastervpn-controller-dev` package. |
+| `serve-lab --allow-uid <uid>` | WireGuard controller for isolated namespaces. |
+| `doctor` | Unprivileged host checks (tools, WireGuard module, resolved, maintenance state). |
+| `status`, `logs [--follow]`, `disconnect --session <uuid>` | Client commands. |
+| `connect` / `connect-openvpn --profile-id <uuid> --revision <n>` | Connect; the WireGuard profile or OpenVPN JSON `configuration` comes on stdin. |
+| `--build-info` | Version, IPC version, `networkProtocols`, maintenance protocol. |
+| `wireguard-lab [--retry\|--recover]`, `wireguard-session-lab`, `openvpn-transport-lab --recover` | Labs for the VM harnesses. |
 
-This command needs no elevation. It inspects fixed system paths for WireGuard tools, iproute2, nftables, a loaded WireGuard module, and the systemd-resolved socket. A detected file or socket does not prove working networking or permission to configure it. A missing loaded module does not prove that the kernel lacks WireGuard support.
-
-The desktop's Diagnostics view includes these checks and the result of contacting the controller. It distinguishes a reachable controller from an available VPN engine. The normal service never activates traffic protection.
+`openvpn_guard_lab` (from `experiments/openvpn`) adds `--serve`, `--session`, `--negotiate-tun`, `--hold-tunnel` and `--recover` for isolated namespaces.
 
 ## Authorization and protocol
 
-The Linux controller binds `/run/mastervpn/control.sock` under a root-owned directory that ordinary users cannot modify. Startup rejects an unsafe directory. Every controller holds `/run/mastervpn/control.lock` exclusively while it listens; the kernel releases that lock when the process exits, even after SIGKILL. A second controller therefore fails before touching the socket, and a controller that obtains the lock knows a leftover socket is stale and replaces it. A non-socket at that path is refused. Graceful shutdown removes only the socket inode it created. Before this lock existed, a killed controller left a socket that blocked every restart until an administrator removed it. The supplied unit preserves the runtime directory so startup cannot erase a pending package maintenance marker. Never delete the shared `startup.lock` file; it coordinates controller lifetime with package replacement.
-
-An administrator selects exactly one non-root numeric UID with `serve --allow-uid <uid>`. The service obtains each client's identity from the Unix socket's kernel peer credentials and rejects other UIDs **before reading a message**. The socket is mode `0666` so the selected user can reach it without a new group; filesystem mode is not the authorization decision. Root is not implicitly an authorized desktop client. The desktop checks the server's peer UID is root before sending any request.
-
-This policy separates OS users, not applications belonging to the same user. It does not defend against a compromised root process. The `serve-lab` command and `serve-network --allow-uid` use this explicit administrator grant for networking; they independently validate profiles and bind session recovery to the recorded UID.
+- Socket `/run/mastervpn/control.sock`, mode `0666`, in a root-owned directory; an unsafe directory stops startup. The kernel peer UID decides access.
+- The listener holds `/run/mastervpn/control.lock`. The kernel releases it on any exit, so a second controller fails early and the next one replaces a stale socket.
+- Never delete `/run/mastervpn/startup.lock`: package maintenance uses it.
+- `--allow-uid <uid>` admits one non-root UID; others, root included, are dropped before any byte is read.
+- The client refuses a server whose peer UID is not root.
 
 ### Shared access through polkit
 
-`serve-network` without `--allow-uid`, as the packaged unit runs it, authorizes like NetworkManager. Any local user may connect to the socket and read Status, which holds no secrets ([what it shows](security.md#accepted-risks)). Every other command (Connect, Disconnect, authentication prompts and answers) is checked against polkit action `app.mastervpn.network-control` for the requesting process, identified by the socket's peer PID and UID and that process's start time. The controller reads the start time when it accepts the connection, before reading any request byte, and only if `/proc/<pid>/status` gives the peer UID as the process's effective UID; otherwise the request is refused without asking polkit. After polkit answers, the start time is read again and must be unchanged. A reused PID therefore cannot inherit another process's decision. The shipped policy allows users at the active local session (`allow_active=yes`) and requires administrator authentication otherwise; the controller never prompts, so remote and inactive users are refused unless an administrator adds a polkit rule. Root is always allowed. Any failure to reach polkit, a missing PID, or a check slower than one second is a refusal. The decision is logged with the UID, never with request contents.
+Without `--allow-uid` (the packaged unit), access works like NetworkManager:
 
-Sessions under shared access belong to the controller's shared principal (`SHARED_OWNER`, `(uid_t)-2`), not to the user who connected. Any authorized user can therefore disconnect or answer a prompt for the current connection, as with NetworkManager system connections, and a restarted controller recovers a journaled session whoever started it. Status shows the current connection to every local user, including its profile ID and revision.
+- Any local user may read Status ([what it shows](security.md#accepted-risks)).
+- Every other command is checked against polkit action `app.mastervpn.network-control` for the calling process (peer PID, UID and start time). The start time is read before any request byte, only if `/proc/<pid>/status` shows the peer UID as effective UID, and again after polkit answers. A reused PID cannot inherit a decision.
+- Default policy: active local session yes, others need an administrator. The controller never prompts, so SSH and inactive users are refused. Root is always allowed.
+- No polkit, no PID, or more than 1 s means refusal. The log records the UID only.
+- Sessions belong to `SHARED_OWNER` (`(uid_t)-2`): any authorized user can disconnect or answer a prompt, and a restarted controller recovers any journaled session.
 
-An administrator can allow other users, for example members of a group on a headless machine:
+To allow a group:
 
 ```js
 // /etc/polkit-1/rules.d/50-mastervpn.rules
@@ -37,237 +46,195 @@ polkit.addRule(function (action, subject) {
 });
 ```
 
-Protocol version 15 accepts one request per connection: a four-byte big-endian body length followed by UTF-8 JSON. The normal read-only server accepts 1–16,384 bytes; the isolated network server allows up to 2 MiB for JSON-escaped profiles. Decoded profile input is independently limited to 256 KiB. Responses are limited to 16 KiB by the client. Oversized declarations are rejected before allocating a body. Unknown fields and commands are rejected. The server serves at most 16 connections at once, at most 8 per UID, with 4 kept for root. A connection must deliver its request within one second; handling and the reply then have five seconds. A failed accept (such as running out of descriptors) is logged and the listener continues after 100 ms. The client has a two-second deadline and checks protocol version and request ID. Older clients/controllers must be upgraded together. A command timeout does not prove that it was never accepted: fetch Status before retrying.
+### Wire format
 
-Version 10 adds private authentication retrieval/reply and tags every success as either status or authentication data. It retains OpenVPN connection input, protocol capabilities, the bounded state timeline and statistics. The 16 KiB response limit is unchanged; a framing test covers 32 transitions plus counters and host checks. See [measurement behavior](connection-lifecycle.md#measurements) and [diagnostics reports](diagnostics.md). Older clients/controllers must be upgraded together with the desktop and CLI.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (23). All peers must match, else `unsupportedVersion`.
 
-```json
-{"protocolVersion":14,"requestId":42,"command":{"type":"status"}}
+| Item | Limit |
+|---|---|
+| Frame | 4-byte big-endian length + UTF-8 JSON, one request per connection, unknown fields rejected |
+| Request | 2 MiB (16 KiB on read-only `serve`); profile text 256 KiB |
+| Reply | 16 KiB; `logs` 256 KiB |
+| Connections | 16, 8 per UID, 4 kept for root |
+| Time | 1 s to send, 5 s to answer; client 2 s in total |
+| Connect | one per 500 ms (`rateLimited`) |
+
+Request `{"protocolVersion":23,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+
+- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`), host checks and the session snapshot.
+- Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
+- `authentication` returns the prompt (≤1024 bytes) and the time left of a fixed 2-minute deadline; `answerAuthentication` takes ≤4096 bytes, no NUL, and acknowledges repeats without resending. Prompts and answers never reach Status, logs or journals.
+- `logs`: 2,000 records kept, ≤500 or 128 KiB per reply, also on stderr with syslog priorities (`journalctl -u mastervpn -p warning`). No secrets.
+
+Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`.
+
+## Engines
+
+`serve-network` runs a WireGuard executor, an OpenVPN executor (with `openvpn-native`) and a remote-access executor for IKEv2, L2TP and PPTP ([remote-access.md](remote-access.md)). Only one engine may own networking; the others return `busy`.
+
+## Routing
+
+- `crates/core/src/policy.rs` compiles full, profile or selected routes: at most 256 prefixes, all inside the peers' `AllowedIPs`, with a tunnel address per family.
+- A selection carrying most of public IPv4 but little of `2000::/3` also blocks IPv6 (all but `fe80::/10` and `ff00::/8`) with unreachable routes and guard drops, so apps fall back to IPv4.
+- Routes go into a per-session table with one inverted-mark rule per family at priority 10000. Encrypted tunnel packets carry the mark and use the main table, which is never edited. Addresses use `NOPREFIXROUTE`.
+- Preflight refuses custom policy rules, a non-empty table and strict IPv4 `rp_filter`.
+- `wg setconf <name> /dev/stdin`; helpers (`wg`, `nft`) get 5 s, bounded output, a clean environment and a parent-death signal.
+- OpenVPN: the user's selection alone decides routing; server routes neither widen nor narrow it. A family the server gives no route for, while routing the other, is blocked.
+
+## Traffic guard
+
+One nftables `inet` table per session (`wireguard/firewall.rs`):
+
+- Postrouting chain, priority 300: allows loopback, marked packets to the exact endpoint address/port/protocol, ICMPv6 133/135/136 with hop limit 255, and (after setup) the tunnel's kernel index. Drops protected prefixes (interval sets) and off-tunnel TCP/UDP 53, 853, 5353, 5355.
+- Output chain `local_dns`, priority 300: rejects the host's own off-tunnel DNS so resolvers fail over at once.
+- `count_sent`/`count_received` count traffic outside the tunnel (`statistics.direct`).
+- Flowtables are refused. Each change is one `nft` JSON transaction (5 s, 512 KiB, 4096 objects). Verification reads only the session's table and compares rules exactly; a tampered table is replaced by the blocking guard.
+
+## DNS
+
+Link DNS goes through systemd-resolved's D-Bus API (`wireguard/dns.rs`):
+
+- 1 to 16 profile servers inside the tunnel routes; no fallback resolver.
+- Only `/run/dbus/system_bus_socket`, with root peer checks; bus daemon and resolved must share the controller's namespaces (hence `CAP_SYS_PTRACE` for `/proc/<pid>/ns`).
+- Preflight needs resolved in `stub` or `static` mode, no DNS-over-TLS and no foreign catch-all `.` domain.
+- The owned link gets the servers or forwarder, the `~.` route-only domain, default route, and no LLMNR/mDNS. Calls have 5 s; an uncertain write requires recovery.
+
+Hostname endpoints need `allowBootstrapDns`. Prepare resolves once with `ResolveHostname` (no search expansion), before the guard; 1 to 64 usable addresses, first one pinned with the profile port for the whole session; 5 s per lookup, 10 s total; failure is `endpointResolutionFailed`. OpenVPN resolves only the selected remote.
+
+### Domain rules
+
+Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains only) arrive as `domains` and are compiled by `crates/core/src/domain.rs`. [ARCHITECTURE.md section 7](ARCHITECTURE.md#7-dns-and-domain-rules) explains the flow.
+
+| Limit | Value |
+|---|---|
+| Patterns | 8192 |
+| Learned addresses per session | 4096 |
+| New addresses per answer | 64 |
+| Remembered CNAME targets | 1024 |
+| Names pre-resolved at connect | 256 |
+| Direct-rule expiry | TTL + 15 min |
+
+- The forwarder listens on `127.77.x.y:53` and accepts only loopback sources from `lo` or the tunnel device. Upstream: 2 s per server, next one after 400 ms.
+- Tunnel rules: host routes plus `domain_tunnel4/6`; an address the tunnel cannot carry is removed from the answer. Direct rules: `throw` routes plus `domain_direct4/6`, still subject to the DNS-port drops.
+- Precedence: hand-wired and local networks, then the longest name, then "everything else". A learned address keeps its first placement.
+- WireGuard `DNS =` search domains place every address; OpenVPN-pushed ones only local addresses.
+- The journal stores the rules, not learned addresses. CDN-shared addresses follow their first placement.
+
+### Split DNS
+
+`dns.split` (desktop default **This network**) or `dns.blockAppDns` starts the forwarder without rules.
+
+- Order: user rules, VPN-assigned names (tunnel), this computer's search domains (direct), CNAME targets, reverse names by route plan, "everything else".
+- Own servers come from resolved's `DNSEx` for every other link (port 53, no loopback). Direct queries use sockets bound to that link with the session mark; `direct_dns4/6` admit only marked queries.
+- Block app DNS refuses the 16 hosts in `APP_DNS_HOSTS`.
+- OpenVPN may swap the server's DNS for up to 16 of the user's (`dns.servers`); none usable is `dnsMissing`.
+
+## Health checks
+
+- Kernel link/address/route/rule, nftables and resolved signals trigger the full check at once (at most 4 per second); otherwise it runs every 5 s, with counters every second.
+- Latency: a `. NS` query to the session's DNS through the tunnel every 5 s, 2 s timeout.
+- Silence rules: [ARCHITECTURE.md section 6](ARCHITECTURE.md#6-when-the-server-stops-answering).
+
+## Journals and recovery
+
+| | WireGuard | OpenVPN | Remote access |
+|---|---|---|---|
+| System | `/run/mastervpn/wireguard` | `/run/mastervpn/openvpn` | `/run/mastervpn/remote-access` |
+| Lab | `/run/mastervpn-wireguard-lab` | `/run/mastervpn-openvpn-transport-lab` | `/run/mastervpn-remote-access-lab` |
+
+- On `/run`, because the kernel objects they describe die at reboot.
+- Intent is committed before each mutation, the kernel index before addresses. Atomic write: synced temp file, rename, directory sync. Locked, owner-only, 4 MiB, no keys or profile text.
+- Cleanup verifies the link, table and resolver entry are gone before releasing the guard. On failure the guard and journal stay.
+- A restarted controller shows a saved session as Failed with cleanup required and never reconnects. Disconnect cleans up without secrets. Other boots, namespaces or owners are refused.
+- SIGTERM removes the tunnel and keeps the guard. Lab recovery: `wireguard-lab --recover`, `openvpn-transport-lab --recover --owner <uid>`.
+
+## systemd unit
+
+`packaging/linux/mastervpn-network.service`, installed as `mastervpn.service` ([package rules](../packaging/linux/README.md)).
+
+- Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (namespace links only), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE).
+- Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.
+- Native system calls only; `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` fail with `EPERM` for the controller and its helpers.
+- `RuntimeDirectoryPreserve=yes`, `Restart=on-failure`, `KillMode=mixed`, `TimeoutStopSec=45`, `MemoryMax=256M`, `TasksMax=256`.
+- Stopping while connected keeps the guard until start and Disconnect, or reboot.
+
+## OpenVPN engine
+
+`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 13 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
+
+- **Pin**: [3.11.8](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, archive SHA-256 `522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef`.
+- **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) hash-checks three headers and writes patched copies to the build directory. A changed hash stops the build; rebuild with `--clean-first` after adding one.
+  - `cliproto.hpp`: runs the push allowlist on decrypted control text. Core's pull filters match prefixes and rewrite `PUSH_UPDATE` first, so they cannot do this.
+  - `clicreds.hpp`: a challenge response serves one TLS authentication; later ones need a server auth token.
+  - `unicode.hpp`: fixes a heap over-read in `utf8_length()` on truncated UTF-8, found by fuzzing.
+- **Boundary**: no C++ objects, exceptions or free text cross it. Sockets and the TUN descriptor are approved by the host only after it verifies the guard, routes and DNS; the TUN is raw-IP, single-queue, non-persistent.
+- **Authentication**: password and certificates; static challenges (session not retried); dynamic CRV1 under the kept guard, continued on a fresh handle without resending the password. `AUTH_PENDING` fails as `unsupportedConfiguration`.
+
+| Native failure | Code | Retried |
+|---|---|---|
+| Transport / peer timeout | `transport` / `peerUnreachable` | Yes |
+| Credentials / certificate | `authenticationRejected` / `certificateRejected` | No |
+| Setting / host policy | `unsupportedConfiguration` / `policyVerificationFailed` | No |
+| Other | `engineFailed` | No |
+
+Push allowlist ([`push_policy.hpp`](../experiments/openvpn/push_policy.hpp)); anything else, including `PUSH_UPDATE`, halts the session:
+
+| Category | Accepted |
+|---|---|
+| Interface | `topology subnet`/`net30`, `ifconfig`, `ifconfig-ipv6`, `route-gateway`, `tun-mtu` 576–9000 |
+| Routes | `route`, `route-ipv6`, `route-metric`, `redirect-gateway def1 ipv6 !ipv4` |
+| DNS | `dhcp-option DNS/DNS6/DOMAIN/DOMAIN-SEARCH` or `dns server N address`; `block-outside-dns` |
+| Crypto | AES-GCM, CHACHA20-POLY1305; SHA256/384/512; `key-derivation tls-ekm`; `protocol-flags`; `peer-id`; `ping`, `ping-restart` |
+| Auth | `auth-token`, `auth-token-user`, `push-continuation` |
+
+Limits: 32 KiB per message, 128 KiB, 64 chunks and 512 options per negotiation. Profiles: inline material only, up to 8 remotes, no scripts or TAP; CBC/SHA1 only with [legacy consent](openvpn-import.md#legacy-encryption).
+
+Build and test (cmake, g++, libasio-dev, liblz4-dev, libssl-dev, Rust):
+
+```sh
+cmake -S experiments/openvpn -B target/openvpn -DCMAKE_BUILD_TYPE=Debug
+cmake --build target/openvpn --parallel 2
+ctest --test-dir target/openvpn --output-on-failure
 ```
 
-Responses contain `protocolVersion`, the matching `requestId`, and `result`, encoded as `{"Ok": {"type": "status", "data": <status>}}` or `{"Err": "unsupportedVersion"}`. Status data includes `version`, `tunnelAvailable`, `supportedProtocols`, `supportedFeatures` (all four on Linux; see [connection lifecycle](connection-lifecycle.md)), prerequisite checks, and a [connection snapshot](connection-lifecycle.md). Normal `serve` reports Disconnected/Off, no session, and `tunnelAvailable: false`; it rejects connection commands with `networkingUnavailable`. `serve-lab` reports its live or recovered snapshot. An unreachable controller is presented as unknown status by the desktop. Request bodies and configuration contents are not logged; the log names the command, the caller's UID, profile IDs and counts (see the `logs` command below). Owned request bodies and encoded frame buffers use zeroizing storage; serializer internals and OS buffers are not guaranteed erased.
+Sanitizers: a separate build with `-DMVP_OVPN_RUST_TEST=OFF` and `-fsanitize=address,undefined`. Fuzzing: `-DMVP_OVPN_FUZZ=ON` with Clang. Linking the controller: [package guide](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone).
 
-Version 13 adds the `blocked` readiness state for controller startup maintenance. Desktop, controller and CLI must be rebuilt together; older peers are incompatible. Linux `doctor` and desktop fallback checks inspect fixed startup-path metadata without acquiring locks or changing files. They can explain a retained maintenance marker even while the controller is unavailable, but do not infer a connection or protection state. See [maintenance diagnostics and their limits](diagnostics.md#controller-maintenance-on-linux).
+License: Core is MPL-2.0 or AGPL-3.0 with an OpenSSL exception ([LICENSE.md](https://github.com/OpenVPN/openvpn3/blob/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef/LICENSE.md)); keep its notices.
 
-The protocol supports `connect` with `profileId` (non-nil UUID), `profileRevision` (positive integer), `source` (profile text), and optional `allowBootstrapDns` (boolean, default false), plus `disconnect` with `sessionId`. Hostname endpoints require explicit approval; numeric endpoints do not perform lookup. Version 11 also adds the sanitized `endpointResolutionFailed` status code and requires matching desktop/controller peers. Identity is taken only from OS peer credentials. Connect accepts the experimental numeric-endpoint WireGuard subset, profile routes, required in-route DNS, and protection while active. It is limited to one attempt per 500 ms before parsing; Disconnect and Status remain available. Accepted Connect returns a session snapshot before native setup finishes. Poll Status for verified Connected or failure. Repeating the same profile/revision pins the original input; changing it requires Disconnect. Error codes include `invalidProfile`, `busy`, `staleSession`, `recoveryRequired`, and `rateLimited`.
+## VM smoke harnesses
 
-OpenVPN challenge retrieval uses `{"type":"authentication","sessionId":"<session UUID>"}`. Only the authorized session owner can read the current prompt. Its reply is `{"Ok":{"type":"authentication","data":{...}}}`, with `sessionId`, `challengeId`, `prompt`, `echo`, `responseRequired`, and `expiresInMillis`. The lifetime is the remainder of the original two-minute deadline, never a new deadline. The prompt is bounded to 1024 UTF-8 bytes; client validation rejects controls/bidirectional formatting, invalid identities, a mismatched session, and invalid lifetimes. The native cookie/generation never crosses IPC. Ordinary Status, snapshots, history and diagnostics reports cannot carry prompts or challenge IDs. Response and private DTO types intentionally omit Debug.
-
-`{"type":"answerAuthentication","sessionId":"<session UUID>","challengeId":"<challenge UUID>","response":"<transient answer>"}` returns a status reply after acceptance; it does not claim that authentication completed. The controller validates the exact current session/token, deadline, response requirement, 4096-byte UTF-8 limit and absence of NUL. `staleChallenge`, `challengeExpired`, and `invalidAuthenticationResponse` are distinct sanitized errors. Repeating an accepted token acknowledges the existing attempt without reusing response bytes; a newer challenge invalidates the old token. Query/answer commands are refused by read-only and WireGuard controllers. Restarted controllers cannot restore a prompt or answer from a recovery journal.
-
-The native desktop commands `authentication_prompt` and `answer_authentication` require the Linux lab feature, matching OpenVPN capabilities and a controller-owned session. They do not reload a saved profile or its credentials. The commands are restricted to the bundled main window and pass only display metadata or zeroizing response input. They never automatically resubmit a response after a timeout. The frontend bridge and generated models now drive a private dynamic challenge dialog. It supports echo and acknowledgement-only prompts, expiry, cancellation and status recovery without automatic response replay. Browser/native GUI interaction and live MFA remain unqualified.
-
-Version 20 adds `{"type":"logs","after":<sequence>}` (`after` optional). The controller keeps its last 2,000 log records in memory, each with a sequence number, time, level (`error`, `warn`, `info`, `debug`), source and a one-line message of at most 1 KiB; a repeated message within 10 s is counted and noted once. The reply `{"Ok":{"type":"logs","data":{"records":[…],"next":"<sequence>","missed":false,"more":false}}}` carries at most 500 records and about 128 KiB, so the client reads it with a 256 KiB limit instead of the 16 KiB status limit. `missed` says records after `after` were dropped; `more` says another read would return more; a cursor ahead of the last record (a restarted controller) reads from the oldest record. Reading needs the same authorization as Connect, because records name servers, destinations and profile IDs. Records never hold keys, passwords, challenge responses, profile text or the OpenVPN engine's display text. Every record also goes to stderr with a `<N>` syslog priority prefix, so `journalctl -u <unit> -p warning` filters by level. `mastervpn-service logs [--follow]` prints the log; the desktop shows it, filtered by level, under Diagnostics.
-
-See [Tokio's peer credential interface](https://docs.rs/tokio/latest/tokio/net/struct.UnixStream.html#method.peer_cred) and [systemd runtime-directory and sandbox settings](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html).
-
-IPC 14 also accepts an optional WireGuard `destinations` array. The simple `connect` CLI keeps profile routes; per-connection overrides are available in the reviewed lab desktop and typed controller request. Null or absence preserves profile routing; selected CIDRs must be bounded, authorized by the peers and cover all profile DNS servers. The controller validates this before session creation. Status snapshots now contain nullable `routing` with a mode and canonical protected-destination count from the pinned session. The summary does not claim enforcement, and recovery without configuration leaves it unknown. See [connection routing selection](connection-lifecycle.md#connection-routing-selection).
-
-## Qualify on a disposable Linux VM
-
-Use Ubuntu 24.04 with root access, mount/network namespace and OverlayFS support, and kernel WireGuard support. These experiments are separate from the application. Do not run them against personal credentials or on your primary connection.
+Root on a disposable Ubuntu VM only. Each harness checks for private mount/network namespaces before changing anything.
 
 ```sh
 sudo apt-get install wireguard-tools nftables systemd-resolved dbus iproute2 iputils-ping util-linux procps python3
 cargo build -p mastervpn-service --locked
-sudo python3 scripts/linux/controller-smoke.py target/debug/mastervpn-service
-sudo bash scripts/linux/wireguard-smoke.sh
 ```
 
-- The controller experiment creates a private mount namespace and temporary `/run`, then launches the real service and CLI as different UIDs. It checks authorized access, rejection of another user and root, malformed frames, protocol mismatch, duplicate listeners, SIGTERM cleanup, and rejection of a non-root impersonator. Package shell preflight must reject a live controller's shared lock; a completed preflight must block real binary startup until its marker is cleared, after which a fresh controller must serve status using the same lock inode. It does not install a package/service or modify networking. Its privileged execution remains pending.
-- The WireGuard experiment verifies new mount/network namespaces before changing anything, mounts a private temporary `/run`, and creates two isolated peers connected by a veth pair. The client runs MasterVPN's Rust adapter; the server uses upstream WireGuard tools. Fresh keys stay in that temporary filesystem. It checks IPv4/IPv6 full/split routes, unselected-destination bypass, marked transport bypass, unchanged main tables, policy conflicts, and handshakes/counters. After SIGKILL it deletes the tunnel and confirms that protected destinations remain blocked despite working ordinary routes; split bypass must still work. It checks explicit guard release, refusal to silently restart through a retained guard, changed interface ownership, and preservation of unrelated interfaces/firewall tables. It disables IPv4 reverse-path filtering only inside the client namespace. Kernel module loading can affect the VM globally.
-- The same harness starts a private D-Bus daemon, systemd-resolved, and a synthetic DNS server with no upstream forwarding. An OverlayFS upper layer under private `/run` contains its `/etc` changes; it does not change host resolver files or contact the host bus. Checks cover system name resolution, direct tunnel DNS, refusal of competing resolver domains, off-tunnel TCP/UDP ports 53, 853, 5353, and 5355, and DNS blocking after tunnel loss. A controlled retry checks blocked traffic between attempts, a fresh interface under the same guard, restored tunnel DNS, and recovery after SIGKILL with the replacement identity. The port 853 fixture checks filtering, not DNS-over-TLS support. The harness also runs the native lifecycle executor, checks Connected after verification, removes its interface to trigger automatic retry, and checks Disconnected/Off after cleanup. DHCP, sleep/wake, Internet reachability, strict reverse-path filtering, and production IPC remain outside this test.
-
-The approach follows [WireGuard's network namespace integration](https://www.wireguard.com/netns/). Both scripts fail if required isolation or prerequisites are unavailable. The GitHub Actions workflow includes these experiments on Linux; no remote results exist yet.
-
-## Experimental WireGuard device adapter
-
-`crates/service/src/wireguard` contains a Linux-only adapter with start, statistics, and explicit stop operations. Its only public entry point is the lab. The normal controller never invokes it, and the current systemd unit deliberately grants no networking capabilities.
-
-The adapter takes the immutable typed configuration produced by the core parser, a resolved numeric endpoint per peer, and an optional validated route plan. It uses `rtnetlink` to create a WireGuard link with an ownership alias and MTU, adds interface addresses, and brings it up. Addresses use `NOPREFIXROUTE` to suppress automatic prefix routes in the main table, so the interface subnet cannot broaden a destination-include policy. It records the kernel index and checks the link name, type, alias, and index before subsequent operations. Partial failures trigger explicit removal; a failed or uncertain removal prevents another start. It never flushes global routes or firewall rules. See the [Linux address flag documentation](https://man7.org/linux/man-pages/man8/ip-address.8.html).
-
-`crates/core/src/policy.rs` compiles full, profile-derived, or destination-include route selections independently of the OS. It normalizes and aggregates selected CIDRs, caps the result at 256, and rejects any destination outside the peers' combined `AllowedIPs`. It leaves each peer's authorization unchanged, preserving longest-prefix peer selection, and rejects an identical prefix assigned to multiple peers. Every selected IP family needs a usable tunnel address. Full mode requires both IPv4 and IPv6 coverage. When a selection carries the IPv4 Internet (at least half of public IPv4, so all IPv4, or all of it except the LAN or a few hosts) but less than half of global unicast IPv6 (`2000::/3`), typically for a server that assigns only IPv4, the plan also lists IPv6 to block: all of `::/0` except link-local `fe80::/10` and multicast `ff00::/8`, which neighbor discovery, SLAAC and DHCPv6 need. The adapter installs these as unreachable routes in the session table, so connections fail at once and applications fall back to IPv4, and the guard drops them as well. Selected IPv6 destinations stay routed through the tunnel because they are more specific. Split tunnels to corporate or provider networks are far below the threshold and leave IPv6 alone. The desktop routing map applies the same rule to say when IPv6 will be blocked.
-
-Linux routing uses a private table derived from the device UUID. Routes are installed there before adding one inverted full-mask mark rule per selected IP family at priority 10000. WireGuard's encrypted UDP packets carry that table number as their firewall mark and skip those rules, allowing transport to follow the ordinary main table. Unselected split destinations fall through to the main table as well. The standard local rule retains priority for the host's own addresses. The adapter does not rewrite main-table routes, add per-endpoint host routes, or enable a LAN-bypass exception. This follows [WireGuard's mark-based routing approach](https://www.wireguard.com/netns/).
-
-Preflight currently accepts only the standard local/main/default Linux policy rules and an empty candidate table. It refuses custom policy rules and strict IPv4 reverse-path filtering; it does not adjust host sysctls. Mark-aware reverse-path filtering and coexistence with other policy managers require separate implementation and qualification. The kernel uses the maximum of the all-interface and per-interface `rp_filter` values, as documented in [the kernel IP sysctl reference](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html). Installed routes and rules are inspected for exact destinations, interfaces, tables, marks, priorities, and ownership tags. Inspection is bounded to 8192 entries and five seconds and requires a successful multipart completion; an interrupted or incomplete netlink dump cannot establish absence or success.
-
-Device settings go to a trusted root-owned `/usr/bin/wg` or `/usr/sbin/wg` as `wg setconf <generated-name> /dev/stdin`. No configuration is placed in command-line arguments or written to disk by the adapter. Only the generated device settings enter the helper: DNS, interface addresses, MTU, original text, and hooks do not. Commands have a five-second deadline, bounded output, a cleared environment, and sanitized errors. The runner kills and reaps a timed-out or cancelled child before returning to cleanup. Helpers cannot gain new privileges and arm a parent-death kill signal; set-ID and file-capability executables are rejected because exec can clear that signal. The CLI executor uses a current-thread runtime; future service integration must also spawn helpers from a long-lived thread, following [Linux's parent-death semantics](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html).
-
-Statistics use only `wg show <name> latest-handshakes` and `wg show <name> transfer`, validate the exact configured peer set, and publish aggregate counters and handshake times. A zero handshake timestamp is not treated as success. Interface setup and a handshake alone do not prove effective network policy or establish the product's Connected state. See the upstream [WireGuard command reference](https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8) and [rtnetlink API](https://docs.rs/rtnetlink/0.24.0/rtnetlink/).
-
-Routed lab sessions also use a UUID-named nftables `inet` table. A filter chain at postrouting priority 300 covers outgoing and forwarded IPv4/IPv6 packets. The initial guard drops selected protected destinations; full routing protects both IP families. It allows loopback, the WireGuard mark combined with an exact numeric UDP peer address/port, and ICMPv6 types 133/135/136 with hop limit 255 for link maintenance. It has no blanket established-connection, mark-only, ordinary DNS, or LAN exception. A kernel-index allowance is added only after device, DNS, and routes are configured. Protected and blocked prefixes sit in one interval set per family and kind, so a packet costs one lookup however many prefixes a plan has; guards recorded by earlier builds keep one rule per prefix (`prefixSets` absent from the journal). Split destinations outside the protected set remain allowed except off-tunnel TCP/UDP ports 53, 853, 5353, and 5355. A second chain at output priority 300 (`local_dns`, absent from older journals' guards as `rejectLocalDns`) refuses the host's own off-tunnel DNS on those ports with ICMP port unreachable, after the same loopback, transport and tunnel exceptions, so resolvers fail over at once instead of waiting out a timeout; postrouting still drops whatever it would drop. Blocked IPv6 prefixes (see the route planner) are dropped after the tunnel and transport exceptions, which also stops sockets bound directly to the uplink device, since those skip policy routing. Application-managed DoH on bypassed HTTPS traffic is not inspected. Flowtable offload is rejected because it can bypass this path.
-
-
-Two counting chains in the same table (absent from older journals' guards as `accounting`) measure this computer's traffic outside the tunnel. `count_sent` hooks postrouting at priority 301, after the guard's chain, so a packet the guard drops is never counted; `count_received` hooks input at priority -300, before any filter, since a received packet crossed the link either way. Each skips loopback and the tunnel's index, adds packets of the VPN's transport (the session's mark, endpoint address, port and protocol; the source side for received ones) to `transport_sent`/`transport_received`, and the rest to `direct_sent`/`direct_received`. Routed packets are left out: postrouting skips any packet with an input interface, after the transport rule because WireGuard's encrypted packets still name the tunnel there, and forwarded packets never reach input. The chains' only verdict is return; their policy is accept. Verification compares the four named counters by name and requires a number for each value, ignoring what they hold. Each connected sample reads them with one `nft -j -n list counters table inet NAME`.
-
-The adapter sends bounded JSON to a trusted `nft` helper through stdin. Installing or replacing the owned table uses one batch; replacements identify the table by the kernel handle from the same listing. A table carrying the session's name that no longer matches its guard (a rule deleted or added, a foreign object inside) is replaced with the exact blocking guard in that same single transaction when protection is retained, and deleted on release, instead of leaving the session stuck with a guard nobody can restore or remove. Verification lists the flowtables and the session's own table only (`nft list tables`, `list flowtables`, `list table inet NAME`), never the whole ruleset, so other software's rules neither slow it nor hit its output limit. It compares the table, chains, and each chain's ordered rules, accepting only documented formatting normalization; interval sets are compared by the addresses they cover, whatever form nft lists them in. The full check runs every 5 s while connected and at once after a link, address, route, rule or nftables change (set-element notices excluded, since the DNS forwarder makes them); the other seconds read only the link's counters. The helper has a five-second deadline and 512 KiB input/output limits; inspection permits at most 4096 objects. These are implementation bounds, not performance qualification. See the [nftables command and JSON interface reference](https://www.netfilter.org/projects/nftables/manpage.html). The checked nftables 1.0.9 source renders interface indices as names even with numeric output, so verification resolves those names against the current namespace's kernel index.
-
-The lab requires root and mount/network namespaces distinct from PID 1 before reading input or opening its journal/netlink. The script also verifies that isolation differs from its caller. It reads a bounded profile from stdin and reparses it inside the privileged process, accepts numeric endpoints only, compiles profile-derived routes, emits JSON recovery/readiness/statistics events, and explicitly stops on SIGINT, SIGTERM, error, or a 60-second session limit. Readiness reports the private table and whether the plan covers both default routes; it is not a product Connected event. The script exercises selected routes first, then both defaults, entirely within the test namespaces.
-
-The lab's private `/run/mastervpn-wireguard-lab` directory holds a locked ownership journal. Guard and device/routing/DNS intent are committed before mutation; the kernel index is committed before applying credentials or addresses. Writes sync a temporary file, atomically replace the record, then sync the directory, following [Linux file/directory durability requirements](https://man7.org/linux/man-pages/man2/fsync.2.html). Entries use directory-relative no-follow access, are bounded to 4 MiB (above the 2 MiB request frame, so any accepted domain rules fit), and reject unknown fields. The lock covers the session lifetime. Schema 4 records boot/namespace identity, UUID, interface index, routing intent, profile DNS servers, and the guard's normalized protected CIDRs and numeric endpoint exceptions. Schema 5 adds `interfaceId` when retry creates a replacement: its name and alias derive from that UUID, while `deviceId` retains the existing firewall table, route table, and mark. Schema 6 binds a session to its ordinary UID, session UUID, profile UUID, and revision, preserving that identity through retries. Network metadata is owner-only; keys and raw profiles are never recorded. Schemas 1–5 remain readable for explicit administrator recovery; records without session ownership cannot be claimed through IPC, and legacy records without DNS do not authorize new DNS cleanup.
-
-Failure cleanup first closes the tunnel allowance while retaining the guard, then checks device ownership, clears owned DNS, removes recognized policy rules, deletes the link, and verifies both an empty routing table and resolver removal. A failure retains the guard and journal; explicit SIGINT/SIGTERM, the lab's time limit, or `--recover` releases the guard only after verified cleanup. An uncertain DNS mutation keeps the interface and blocking guard for explicit recovery rather than racing a potentially pending write. Unknown firewall changes or failed cleanup retain evidence and prevent reuse. If the initial journal commit fails, cleanup cannot create an unjournaled guard.
-
-A lab restart with a guarded record refuses to release protection or start another session automatically. `mastervpn-service wireguard-lab --recover` explicitly reconciles owned objects and releases protection without a profile or `wg`; current records require `nft` and systemd-resolved. Root and the original isolated namespaces are required. Corruption, unsafe permissions, changed ownership, or a different boot/namespace stop recovery without discarding the record. Repeated successful recovery is harmless. This command remains a lab facility; the production controller still needs an authorized recovery action and lifecycle integration.
-
-`wireguard-lab --retry` enables one controlled in-process retry for the harness. The first SIGUSR1 removes the link/routes/DNS while retaining protection and emits `retry-ready`. The second SIGUSR1 prepares and starts a fresh interface using the pinned configuration and existing guard, then emits another `ready` event. The existing 60-second limit and SIGINT/SIGTERM cleanup still apply. All operations are awaited before cleanup or the next attempt. Retry rejects changed route/DNS/endpoint policy, incomplete cleanup, unconfirmed protection, and uncertain DNS writes; it cannot resume a journal from another process. This exercises adapter behavior, not production retry scheduling.
-
-This experiment covers device, route, DNS, and traffic-guard feasibility. The session labs and both authenticated lab controllers now subscribe to kernel link/address/route/rule changes and authenticated resolver property/owner notifications. Their bounded notifications wake the existing verifier; they do not choose endpoints, restart an engine or alter networking by themselves. Resolver replacement disables its observer and leaves kernel notifications and polling available. Endpoint hostname/roaming support, DHCP behavior, sleep/wake handling, live resolver/kernel event qualification, and the complete production session remain pending. The kernel table can outlive its helper/controller, but this is not the planned always-on mode: boot/login enforcement and recovery UX are unimplemented. The lab journal survives process crashes while its private `/run` and namespace remain alive. Ownership checks do not defend against another root process. Real filesystem/helper tests and synthetic firewall/resolver transactions pass; netlink and D-Bus behavior, full/split traffic and DNS enforcement, and live crash recovery still need the VM experiment. Do not enable Connect or relax the service capabilities based on unit tests alone.
-
-### Per-link DNS policy
-
-The shared planner requires 1–16 explicit profile DNS servers inside the selected tunnel routes. It rejects local stub, link-local, unspecified, multicast, broadcast, and IPv4-mapped IPv6 addresses. Both full and destination-split mode send ordinary system DNS through the tunnel globally. Missing DNS requires a future user policy choice; the adapter never invents a public resolver.
-
-The Linux adapter connects to the fixed `/run/dbus/system_bus_socket`, validates root-owned non-writable parents and the root-owned socket, and checks kernel peer credentials. It requires the bus listener's PID namespace to match, obtains the resolver's PID from D-Bus, and verifies that the resolver shares the adapter's network namespace. A shared host bus cannot authorize per-link DNS mutation from an isolated network namespace. Namespace metadata must be readable; restrictive `/proc` policies or alternative bus installations require separate qualification. It pins systemd-resolved's unique bus owner and disables property caching. Environment variables cannot redirect it. The root peer check refers to credentials at `listen()`, which can precede the daemon dropping privileges. See [Linux peer credentials](https://man7.org/linux/man-pages/man7/unix.7.html) and [D-Bus daemon privilege handling](https://dbus.freedesktop.org/doc/dbus-daemon.1.html).
-
-Preflight requires resolved's `stub` or `static` mode, a TCP/UDP stub listener, and ordinary DNS transport. A catch-all (`.`) domain on another link or in the global settings, which would compete with the tunnel for every name, and existing DNS-over-TLS policy cause rejection. More specific search or routing domains elsewhere, such as the `lan` or `corp.example` that DHCP and NetworkManager set on ordinary networks, are accepted: without split DNS the guard drops off-tunnel DNS ports, so names under them fail to resolve while connected instead of leaking; with it they are answered through this computer's own DNS servers ([split DNS](#split-dns)). Until the 2026-12-11 system test this preflight rejected every foreign domain, which refused practically every real network. On the newly owned link, the adapter sets the profile servers, route-only root domain (plus this computer's search domains under split DNS), and default DNS route, and disables LLMNR/mDNS. It leaves global settings, other links, and DNSSEC unchanged. Verification reads these settings again and checks the resolver owner. The methods and property signatures match [systemd's D-Bus API](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.resolve1.html), including [systemd 255's manager interface](https://github.com/systemd/systemd/blob/v255/src/resolve/resolved-bus.c).
-
-Each call has a five-second deadline. Cancellation is checked between acknowledged writes. A timeout, transport error, or resolver-owner change after a mutation requires explicit recovery. Cleanup rejects unexpected per-link servers/domains, reverts only the owned link, and verifies its disappearance from resolved after kernel deletion before releasing protection. Synthetic resolver tests cover these decisions; no real D-Bus or DNS traffic result is claimed yet.
-
-### Domain rules
-
-A routing map's destinations may list hostnames beside networks (`example.com` covers the name and its subdomains, `*.example.com` only subdomains). The desktop sends them as IPC 16 `domains` (`tunnel`, `direct`, and the map's hand-wired `fixed` networks) beside `destinations`; the controller recompiles and bounds them (8192 patterns since IPC 19, 4096 learned addresses per session). A query binary-searches the sorted patterns once per suffix of its name instead of scanning them.
-
-- **Forwarder.** While rules are active, the controller runs a DNS forwarder on port 53 of a per-session loopback address (`127.77.x.y`). The tunnel link's resolved configuration names only that address; the guard keeps the profile servers, which the forwarder relays to through the tunnel (sockets bound to the tunnel device). It accepts only loopback sources arriving on `lo` or the tunnel's own device. The feasibility spike (`experiments/domain-rules/spike.sh`) showed that a listener on the tunnel's own address sees resolved's queries tagged with the tunnel device, so it could tell them from a peer's queries only by source address; loopback is unreachable from other hosts. The packaged unit therefore adds `CAP_NET_BIND_SERVICE`. TCP queries share 16 connections, and each read waits at most three seconds.
-- **Order.** For a ruled name the forwarder installs the answer's addresses (nftables set elements first, then routes in the owned table) before it relays the answer, so the first packet takes the intended exit. The spike measured 3–4 ms per installation and saw the first SYN on the tunnel and none on the uplink. Answers arriving while an installation runs share the next one (one nft transaction); an answer naming an address another answer is still installing waits for it. Queries start at the profile server that answered last, and also go to the next server after 400 ms without a reply; each server has two seconds.
-- **Precedence.** Hand-wired networks and local networks win, then the longest matching name, then the map's "everything else". A whole-family `/0` entry is "everything else", never a hand-wired network. Learned addresses keep their first placement while learned. Tunnel-ruled and withheld addresses stay for the session. Direct-ruled ones, whose fallback is the tunnel, expire 15 minutes after their answer's TTL (checked every minute; route removed before the guard element), and the least recently answered is evicted when the table is full. One answer adds at most 64 new addresses (`MAX_NEW_PER_ANSWER`): past that, tunnel-ruled and withheld ones are removed from the answer and direct-ruled ones are not learned, so they keep "everything else".
-- **Tunnel rules** add host routes through the tunnel and the address to `domain_tunnel4/6`, which the guard drops off-tunnel after its other protected drops. An address WireGuard's AllowedIPs cannot carry (or IPv6 without a tunnel IPv6 address) is withheld from the answer, never sent direct; a full table with no direct address to evict fails the query rather than falling back.
-- **Direct rules** add `throw` routes and the address to `domain_direct4/6`, accepted after the DNS-port drops and before the protected drops, so DNS to such an address still cannot leave on the uplink. Answers inside hand-wired networks, the tunnel's own resolvers or non-unicast space change nothing, and a local address (private, CGNAT, link-local, unique-local) the selection routes through the tunnel stays there.
-- **CNAME targets.** A ruled answer's CNAME targets are remembered for the session (1024 names), so a resolver that later asks for a target by name gets the same rule. A target inherits a tunnel rule from any answer, but a direct rule only from an answer of the tunnel's DNS servers (split DNS off, or no server of this computer found); otherwise this computer's servers could take any name out of the tunnel. A tunnel-ruled target that cannot be remembered fails the query.
-- **Server-pushed domains.** Domains an OpenVPN server pushes (`dhcp-option DOMAIN`/`DOMAIN-SEARCH`, `dns search-domains`, `resolve-domains`) place only local addresses (private, CGNAT, link-local, unique-local) into the tunnel; public answers for them are left to the selection. Their CNAME targets are kept in a separate table of the same size with the same limit; a target both tables hold uses the tunnel, without the limit only when a tunnel rule led to it. Search domains in a WireGuard profile's `DNS =` come from the user and place every address.
-- **Other answers.** A/AAAA through CNAME chains and HTTPS/SVCB address hints are placed; Firefox's `use-application-dns.net` canary gets NXDOMAIN. At connect the controller flushes resolved's caches and pre-resolves up to 256 exact names, shortest first, since each answer is learned.
-- **Verification and recovery.** Route and guard verification accept the static policy plus exactly the current learned sets. The journal records the rules and the forwarder address, never learned addresses; recovery removes the owned table and guard as before, and a guarded retry re-adds learned routes from memory.
-
-### Split DNS
-
-With split DNS on (IPC 18 `dns.split`, the desktop's default **This network**), or **Block app DNS**, the forwarder runs even without domain rules.
-
-- **Choosing a resolver.** Before sending a query the forwarder picks an exit: the user's rules, then names the VPN assigns (OpenVPN's pushed search and split domains, WireGuard `DNS =` names; tunnel), then this computer's search domains (direct; the VPN's win a tie), then names already tied to an exit this session (CNAME targets), then reverse names (`in-addr.arpa`, `ip6.arpa`) by the route plan and learned tunnel addresses, then "everything else". Pushed domains choose the tunnel's servers even though they place only local addresses. Tunnel queries go to the tunnel's servers bound to the tunnel device; direct queries to this computer's own servers, each socket bound to its link and carrying the session's routing mark (which skips the owned table). With no own server found, direct names use the tunnel. Each list keeps its own preferred server for the 400 ms hedging.
-- **Answers that cross.** A direct answer whose CNAME chain reaches a tunnel-placed name, or with an address inside a network wired to the tunnel by hand, is asked again through the tunnel and placed through it. A chain that reaches only a server-pushed domain keeps that domain's local-only placement.
-- **Discovery.** Servers come from resolved's `DNSEx` for every link but the tunnel's: port 53 only, no DNS-over-TLS names, no loopback; link-local IPv6 servers keep their scope. Global servers belong to no link and are left out. Every full check re-reads them and the links' search domains: new servers enter the guard's `direct_dns4/6` sets before the forwarder uses them, removed ones leave after; the tunnel link's routing domains follow the search domains without re-applying its other settings.
-- **Guard.** `direct_dns4/6` exist only under split DNS (journal field `split`, absent in older records). Port 53 to them is accepted in postrouting and the output chain only with the session's mark, ahead of the DNS drops.
-- **Block app DNS** answers NXDOMAIN for 16 well-known DNS-over-HTTPS hosts, as for Firefox's canary.
-- **OpenVPN** may replace the server's DNS servers with up to 16 of the user's (`dns.servers`). A server that assigns none the tunnel carries fails with `dnsMissing`. Pushed domains arrive in TUN offer ABI 11 (up to 64).
-- **Status.** `SessionRouting.dns` lists each exit's servers with answered and failed counts and both automatic name lists.
-
-Unit-tested only; VM qualification is pending (see PLAN M8).
-
-Qualification (2026-12-11, Ubuntu 24.04 VM): `scripts/linux/domain-rules-smoke.py`, run by `wireguard-smoke.sh`, covers tunnel names, direct names with hostile answers and SIGKILL recovery, and exclude mode over WireGuard; `openvpn-session-smoke.py`'s `domain_case` and `domain_direct_case` cover tunnel names (graceful and SIGKILL) and direct names with hostile answers over OpenVPN. `MASTERVPN_SMOKE_ONLY=domains` runs only those cases during development.
-
-Limits the editor states: applications that resolve names themselves (DNS-over-HTTPS) bypass the rules; sites sharing a CDN address follow that address's first placement; direct-rule names are still resolved through the tunnel's DNS.
-
-## Experimental lifecycle execution
-
-The additional `mastervpn-service wireguard-session-lab --owner <ordinary-test-uid>` command reads the same bounded profile from stdin and requires the same root/namespace isolation. It reparses the input, pins configuration, and runs the real lifecycle executor with protection enabled. Its `ready` event means the adapter is configured; a separate `connection` snapshot reaches Connected only after handshakes and policy inspection. The harness's UID is a test session owner selected by its root caller, not evidence of IPC authentication. Profile input is not accepted by the normal service.
-
-The executor requires all configured peers to handshake. Traffic or persistent keepalive must initiate those exchanges; the harness sends traffic after `ready`. It verifies link state, addresses (including IPv6 duplicate-address detection), routes, policy rules, resolver settings, and the guard before Connected, then checks them periodically. A missing interface triggers cleanup with retained protection and bounded retry. SIGINT/SIGTERM and the lab's 60-second limit request explicit Disconnect; other failures preserve journaled protection for recovery. The command rejects existing journal records. This command and its VM assertions are implemented but have not run against real kernel networking here.
-
-## Experimental authenticated network controller
-
-The opt-in Linux desktop now reviews WireGuard hostname bootstrap before Connect. The user must approve lookup through current system DNS while protection is Off. The controller independently validates this flag, resolves only in clean preparation after session ownership, and pins one address per peer for retries. No DNS exception is added after the guard is armed. See [bootstrap behavior and limits](connection-lifecycle.md#wireguard-endpoint-bootstrap). The CLI and standalone session/device labs still require numeric endpoints. Browser/native interaction and live bootstrap remain unqualified.
-
-`mastervpn-service serve-lab --allow-uid <ordinary-test-uid>` starts the native executor behind authenticated IPC. It requires root in isolated mount/network namespaces before opening the journal or network adapters. It is exercised by `network-controller-smoke.py` from the WireGuard VM harness. The ordinary selected user can submit `mastervpn-service connect --profile-id <uuid> --revision 1 < profile.conf`, inspect `status`, and request `disconnect --session <uuid>`. Input travels through stdin and bounded IPC, never command arguments. Desktop builds enable connection and recovery controls whenever the controller reports an available engine (the `linux-lab` feature remains as an alias of the default `network` feature).
-
-Closing a client socket leaves the controller-owned session active. SIGINT/SIGTERM cancels and joins active operations, reconciles the tunnel, and retains the guard; an accepted explicit Disconnect releases protection after verified cleanup. A restarted controller loads the saved identity as Failed/Degraded with cleanup required. It makes no verified protection claim and does not reconnect automatically. Only the matching configured UID can submit Disconnect for that saved session; cleanup needs no saved private key or resubmitted profile. A different configured UID or legacy ownerless journal prevents startup. An administrator can still use isolated `wireguard-lab --recover`.
-
-After SIGKILL, the next controller replaces the stale socket itself (see the listener lock above). The journal is outside `/run/mastervpn` and survives removal of that socket directory in the lab. Production installation must preserve recovery records when a service stops; the existing read-only unit is not a networking service configuration. The VM assertions cover ordinary-user commands, other-user/root rejection, graceful retained protection, SIGKILL, owner mismatch after restart, and authenticated cleanup. These assertions have not run against real networking in this workspace.
-
-The harness also submits an IPv6 profile with an unsupported adapter MTU before its successful connection. It expects the setup error, protection Off, no resource journal or guard, and successful clearing of that failed attempt. This checks that a preflight rejection does not become a false cleanup failure. Source-level lifecycle, executor, and device tests cover this distinction; the new native assertion still awaits VM execution.
-
-Hostname scenarios configure DNS on the harness-owned `lan0` through the private resolver and revert that setting in a `finally` block. The DNS fixture serves a synthetic endpoint with IPv4/IPv6 transport addresses and an unknown-name failure; caching is disabled in the private resolver. Missing or false bootstrap approval must reject Connect without a session, networking resources or endpoint queries. An approved unknown name must report `endpointResolutionFailed` before setup. A successful approved session must pin a numeric address with the original port. The harness then deletes the exact owned VPN interface and requires a new observed retry with the same guard and endpoint, a fresh interface generation and no repeated endpoint query. Explicit Disconnect clears resources; the next approved connection must issue a fresh query, while a subsequent unapproved request must still fail.
-
-The server writes bounded counters for three fixed categories: endpoint queries, leak probes and other queries. It stores no query names or packet bodies. After connection and during retry, IPv4/IPv6 UDP/TCP probes to the ordinary DNS path must time out and leave the server's probe count unchanged. This catches outbound queries even when their replies are blocked. These assertions supplement the existing tunnel-DNS and off-tunnel port checks. `python3 scripts/linux/test_wireguard_bootstrap.py` passes eleven offline checks of the fixture and assertions; the real resolver, retry and leak scenarios still require VM execution. Per-link test setup uses the documented [resolvectl DNS, default-route and revert commands](https://www.freedesktop.org/software/systemd/man/latest/resolvectl.html).
-
-## System networking controller
-
-`mastervpn-service serve-network [--allow-uid <uid>]` runs one controller with a WireGuard executor and, when the binary is built with the `openvpn-native` feature, an OpenVPN executor. It changes the host's own networking (`Deployment::System`); `serve-network --lab` is the same controller restricted to isolated namespaces. Both executors use the adapters, guard, journals and recovery described above. Status advertises every linked protocol. At most one engine may own networking: connecting one while the other is not idle (any phase but Disconnected/Failed, protection other than Off, or cleanup pending) returns `busy`, and a lock serializes that check with the other engine's acceptance. Status shows the engine that owns networking or, when both are idle, the last one used, so its outcome stays visible. Disconnect is routed to the engine whose session matches.
-
-A third executor runs IKEv2, L2TP and PPTP with strongSwan, xl2tpd and pppd ([IKEv2, L2TP and PPTP](remote-access.md); in development). It is always attached, so a saved session is recovered, and offers each protocol whose helpers are installed.
-
-System journals live in `/run/mastervpn/wireguard`, `/run/mastervpn/openvpn` and `/run/mastervpn/remote-access`, inside the unit's preserved runtime directory: the links, routes, rules, resolver settings and nftables tables they describe never outlive a boot. Lab journals keep their separate `/run/mastervpn-*-lab` paths.
-
-The packaged unit (`packaging/linux/mastervpn-network.service`) also allows native-architecture system calls only and denies, with `EPERM`, the groups `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` to the controller and every helper it starts (charon, pppd, xl2tpd, pptp, nft, ip, wg). It keeps `CAP_SYS_PTRACE` for reading the resolver's and bus daemon's `/proc/<pid>/ns` links, not for `ptrace(2)`. See the [package guide](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone).
-
-The native OpenVPN binding (`crates/service/src/wireguard/openvpn/native.rs`) is compiled only with `openvpn-native`. Its build script links `libmastervpn_openvpn` from `MASTERVPN_OPENVPN_LIB_DIR` and sets the runtime search path from `MASTERVPN_OPENVPN_RPATH` (default: that directory). The CMake ABI experiments leave the variable unset and link their own test transport library. `--build-info` reports `networkProtocols`.
-
-In the OpenVPN route policy the selection alone decides what is routed and guarded. The server's routes neither widen it nor narrow it: an OpenVPN client may send its server any destination, and the importer drops a profile's own `redirect-gateway` because the user chooses routing. So "everything else through the tunnel" also connects to a server that pushes only its own networks, or no route at all; the controller's log then records how many selected networks the server offered no route for, since only the server decides whether it forwards them. The offer still decides which address families the tunnel carries: those it has an address for, except a family the server pushes no route for while it pushes some for the other; that family's part of the selection is blocked. Earlier versions refused a selection wider than the server's routes ("The proposed routes differ from the user's selected networks", shown as `policyVerificationFailed`).
-
-### System qualification on 2026-12-11
-
-The package was built and installed in the Ubuntu 24.04 VM, and connections were made in the VM's own namespaces under the hardened unit, with the VM's LAN (10.97.0.0/24) left off the tunnel to keep the control session:
-
-- WireGuard to a local peer in a side namespace (split 10.200.0.0/24): Connected/Enforcing; tunnel HTTP and system DNS through the tunnel's resolver worked; a direct query to the LAN resolver was blocked; a name under the LAN's search domain timed out instead of leaking; other destinations stayed direct.
-- OpenVPN through VPN Gate (IPv4, all destinations except the LAN): an ordinary `curl` in the VM showed the server's Japanese exit address; system DNS worked; the LAN resolver was blocked; the LAN stayed reachable.
-- A server AUTH_FAILED left protection Blocking with no Internet until Disconnect, which restored the original address, rules and DNS.
-- SIGKILL while connected: systemd restarted the controller, which replaced the stale socket and reported Failed/Degraded with cleanup required; Disconnect cleaned up. `systemctl stop` while connected kept the guard (no Internet) until start and Disconnect.
-- A package upgrade was refused while a journal held a session and succeeded once it was idle. After a reboot with an enabled unit and an active session, the controller started clean with no guard or rules.
-
-Three defects found by this run are fixed: the DNS preflight refused the ordinary DHCP search domain (`multipass`) on the VM's uplink; a killed controller's socket blocked every restart; and OpenVPN could not leave the LAN off the tunnel.
-
-IPv6 with IPv4-only selections was then fixed and qualified in the same VM, which was given an IPv6 uplink to a side namespace serving HTTP on a public-style address (`2606:4700::1`); IPv6 reached it directly before connecting:
-
-- WireGuard with all IPv4 except the LAN: Connected/Enforcing with nine unreachable IPv6 routes and nine matching guard rules. Public, ULA and NAT64 IPv6 failed in 0 ms; a socket bound to the uplink device was dropped by the guard; link-local multicast, the tunnel and the IPv4 LAN worked.
-- SIGKILL while connected kept IPv6 blocked; Disconnect removed every rule, route and guard object and IPv6 worked again. A split tunnel (10.200.0.0/24) installed no IPv6 block and left IPv6 direct.
-- OpenVPN through VPN Gate was refused with AUTH_FAILED (its login throttling) on all three attempts that day; IPv6 stayed dropped while protection was Blocking and returned after Disconnect.
-- `wireguard-smoke.sh` now runs an IPv4-only scenario in its isolated namespaces: IPv6 to the lab's direct host must be unroutable, fail within a second, stay blocked when bound to `lan0`, and work again after disconnect.
-
-### Packaged release qualification on 2026-12-11
-
-`scripts/linux/build_release.py` built signed repositories (a throwaway test key) on two new disposable VMs, each set up as a desktop: NetworkManager owning the uplink, and a user (`desk`) auto-logged-in on tty1 so polkit sees a local, active seat session, while the test driver's SSH session is remote.
-
-- **Ubuntu 26.04** (NetworkManager 1.54, polkit 127, WebKitGTK 2.52) and **Debian 13** (NetworkManager 1.52, polkit 126, kernel 6.12). Debian started without systemd-resolved, as Debian desktops do: installing `master-vpn` pulled it in, it took over `/etc/resolv.conf`, NetworkManager handed it the uplink's DNS, and name resolution kept working, including after a reboot.
-- `apt install master-vpn` from the signed repository installed both packages, enabled and started the controller and registered the polkit action.
-- The SSH user's Connect and Disconnect were refused with the permission message and nothing changed; the local user connected (Connected/Enforcing, HTTP and DNS through a local WireGuard peer). With an administrator rule for a group, the SSH user could disconnect the local user's session. Each decision was logged with the UID.
-- Full tunnel with "Allow access to my local network": the VM's LAN and the peer link stayed direct (the SSH control session survived), everything else including an unattached private network went through the tunnel, and IPv6 was blocked. The status reported the chosen mode with `localNetworksExcluded`.
-- NetworkManager re-activating the uplink while connected left the session Connected with no retries.
-- Reinstalling or upgrading while connected was refused before anything stopped; the package stayed installed and the connection kept working. `apt upgrade` to a newer pair while idle stopped and restarted the controller on the new binary.
-- The packaged desktop app, run in the local session on a virtual display, imported a WireGuard file, connected with local network access through the GUI, showed a session started outside the app as a controller session, and disconnected with complete cleanup.
-- After a reboot the WireGuard module was not loaded; the sandboxed controller's first connection loaded it through kernel autoloading despite `ProtectKernelModules=yes`.
-- Ubuntu 26.04 confines `/usr/bin/wg` with AppArmor (configuration only under `/etc/wireguard`); the controller passes its configuration on standard input, which the profile allows.
-
-Known gaps before relying on this outside a disposable VM: without split DNS, names under local search domains fail while connected; IPv6 hosts on the local network other than link-local are unreachable while IPv6 is blocked, even with local network access (it exempts IPv6 LANs only when the selection tunnels IPv6); an IPv6-only selection does not block IPv4; local network access covers networks attached when the connection starts; Wi-Fi roaming and sleep/wake are untested; OpenVPN against a live server was last qualified before this round; and the signing key and repository hosting are not set up.
-
-## Controller development package
-
-The [rootless builder](../scripts/linux/build_controller_package.py) packages a locally built release controller and the existing read-only systemd unit. It validates native ELF architecture and `--build-info`, derives runtime library dependencies from the target build distribution, records root ownership and exact permissions, and refuses to overwrite an output. The package has a dpkg-managed UID conffile and never automatically starts or enables the service. It excludes OpenVPN Core and does not grant networking capabilities.
-
-Before installation, replacement or removal, maintainer scripts take the exclusive startup lock, refuse recovery directories, stale symlinks, controller sockets, unexpected runtime files and a running/uncertain systemd service, then leave a root-only maintenance marker. Every controller holds a shared lease through joined transport/executor cleanup and refuses startup while the marker exists. Successful configuration or completed removal/purge removes the verified empty marker under the exclusive lock; failed operations retain it for package-manager repair. The `failed-upgrade` fallback repeats the guard. Scripts never remove VPN journals, invoke disconnect or delete user profiles/credentials. Fresh installation also refuses prior manual executable/unit paths. The earlier `dev1` package requires a stopped, runtime-masked old unit when upgrading on a running systemd host because it lacks this protocol. Remove and purge use Debian's helper state for masks and administrator enablement; only purge removes the UID conffile. See the [package instructions and limits](../packaging/linux/README.md). The gate is limited to participating processes within one boot, and cannot defend against privileged deletion or an overridden unit. Live dpkg/systemd qualification remains pending.
-
-`mastervpn-service --build-info` prints the binary version, IPC version, normal serve mode and maintenance protocol version (1 on Linux, 0 elsewhere). The `dev4` builder requires maintenance protocol 1. Reading this metadata needs no root, controller socket or network access.
-
-## Manual service installation for development
-
-Only after the experiments pass on the test VM, build a release controller and install the supplied unit. These are administrator actions for that VM; they have not been performed in the project workspace.
-
-```sh
-cargo build -p mastervpn-service --release --locked
-sudo install -d -m 0755 /usr/lib/mastervpn /etc/mastervpn
-sudo install -o root -g root -m 0755 target/release/mastervpn-service /usr/lib/mastervpn/mastervpn-service
-sudo install -o root -g root -m 0644 packaging/linux/mastervpn.service /etc/systemd/system/mastervpn.service
-sudo install -o root -g root -m 0600 packaging/linux/controller.env.example /etc/mastervpn/controller.env
-id -u
-sudoedit /etc/mastervpn/controller.env
-```
-
-Set `MASTERVPN_ALLOWED_UID` to the numeric UID printed for the ordinary desktop user, then:
-
-```sh
-sudo systemctl daemon-reload
-sudo systemctl start mastervpn.service
-cargo run -p mastervpn-service --locked -- status
-```
-
-Run the last command as the selected ordinary user. Refresh Diagnostics in the desktop app. The unit intentionally grants no capabilities, including `CAP_NET_ADMIN`; it is suitable only for the current read-only implementation. Its configuration needs another review when real networking is added. It is not enabled at boot by these instructions.
-
-Stop and remove this development installation with:
-
-```sh
-sudo systemctl stop mastervpn.service
-sudo rm /etc/systemd/system/mastervpn.service /etc/mastervpn/controller.env /usr/lib/mastervpn/mastervpn-service
-sudo systemctl daemon-reload
-```
-
-These commands apply only to the manual installation above. Use the package manager for package-owned files. Neither method deletes user profiles or credentials. Live service upgrade, crash recovery, and production packaging remain unqualified.
-
-The native-linked `openvpn_guard_lab --serve --owner <uid>` uses the same authenticated socket transport with an OpenVPN executor and recovery journal. IPC `connectOpenVpn` carries `profileId`, `profileRevision`, and a strict `configuration` object containing `source`, `remote`, `destinations`, and optional `username`/`password`/`response` (the last is required only by a static challenge). Status advertises `["OpenVPN"]`; WireGuard `serve-lab` advertises `["WireGuard"]`, and ordinary `serve` advertises `[]`. Mismatched protocol commands are refused. The service CLI accepts the configuration as JSON on stdin through `connect-openvpn`; no profile secrets belong in process arguments. See the [OpenVPN controller and qualification guide](openvpn-guard-lab.md#authenticated-controller-mode). Native handles stay on the executor thread while IPC tasks hold only command handles and validated configuration. Saved ownership can be restored and explicitly cleaned without loading credentials or creating an engine. Privileged IPC/traffic qualification remains pending.
+| Script (`scripts/linux/`) | Covers |
+|---|---|
+| `controller-smoke.py <service>` | IPC and authorization only |
+| `wireguard-smoke.sh [service] [tests]` | WireGuard routes, guard, DNS leaks, retry, recovery, IPC, domain rules (`MASTERVPN_SMOKE_ONLY=domains`), desktop (`MASTERVPN_DESKTOP`) |
+| `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules |
+| `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
+| `openvpn-guard-smoke.sh`, `openvpn-tun-smoke.sh` | Socket approval; real TUN through Core |
+| `desktop-lab.sh <controller> [desktop]` | Interactive lab desktop in a NAT'd namespace |
+
+## System qualification on 2026-12-11
+
+Packaged builds on Ubuntu 24.04, Ubuntu 26.04 and Debian 13 VMs:
+
+- WireGuard and OpenVPN (VPN Gate) connected with DNS through the tunnel and the LAN reachable.
+- IPv4-only selections blocked IPv6 at once; split tunnels left it alone.
+- `AUTH_FAILED`, SIGKILL and `systemctl stop` all kept the guard until Disconnect.
+- polkit refused SSH users and allowed the local user and a group rule.
+- Upgrade while connected was refused; reboot started clean.
+
+## Known gaps
+
+- Without split DNS, local search-domain names fail while connected.
+- Blocked IPv6 also blocks IPv6 LAN hosts; an IPv6-only selection does not block IPv4.
+- Local network access covers networks attached at connect time.
+- Apps with their own DNS-over-HTTPS bypass domain rules.
+- Roaming, sleep/wake and split DNS lack VM runs.
+- No endpoint re-resolution; OpenVPN `PUSH_UPDATE` disconnects.
+- No release signing key or repository hosting.
