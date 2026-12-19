@@ -318,10 +318,10 @@ def main():
                      sh("route", "-n", "get", TUNNELED, check=False),
                      sudo("pfctl", "-a", ANCHOR, "-vsr", check=False),
                      sudo("pfctl", "-si", check=False),
-                     stats_file.read_text(errors="replace")]
+                     sudo("cat", str(stats_file), check=False)]
             raise RuntimeError(f"{cycle}: only {sent} packets went into {tunnel}.\n" + "\n---\n".join(facts))
         note(f"{cycle}: data", f"{sent} packets went into {tunnel}; server status:\n"
-             + "\n".join(l for l in stats_file.read_text().splitlines() if l.startswith("CLIENT_LIST"))[:400])
+             + "\n".join(l for l in sudo("cat", str(stats_file), check=False).splitlines() if l.startswith("CLIENT_LIST"))[:400])
         if leak_before:
             require(not reachable(INTERNET_PROBE, 80, bind=local), f"{cycle}: a connection bypassed the tunnel and the guard.")
             note(f"{cycle}: leak attempt", "a connection bound to the physical interface was blocked")
