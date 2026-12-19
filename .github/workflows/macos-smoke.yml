@@ -135,10 +135,15 @@ jobs:
         run: |
           payload="$RUNNER_TEMP/strongswan-payload"
           ./packaging/macos/build-strongswan.sh "$payload"
-          sudo ditto "$payload/Library/PrivilegedHelperTools" /Library/PrivilegedHelperTools
-          sudo chown -R root:wheel /Library/PrivilegedHelperTools/mastervpn-charon \
-            /Library/PrivilegedHelperTools/mastervpn-remote-hook /Library/PrivilegedHelperTools/mastervpn-strongswan
-          otool -L /Library/PrivilegedHelperTools/mastervpn-charon
+          # One item at a time: ditto as root would give the directory itself the payload's owner,
+          # and the controller trusts the helpers only in a directory root alone can write.
+          helpers=/Library/PrivilegedHelperTools
+          sudo install -d -o root -g wheel -m 755 "$helpers"
+          sudo ditto "$payload$helpers/mastervpn-strongswan" "$helpers/mastervpn-strongswan"
+          sudo chown -R root:wheel "$helpers/mastervpn-strongswan"
+          sudo install -o root -g wheel -m 755 "$payload$helpers/mastervpn-charon" "$payload$helpers/mastervpn-remote-hook" "$helpers/"
+          ls -ld "$helpers" "$helpers"/mastervpn-*
+          otool -L "$helpers/mastervpn-charon"
       - name: Build the controller and install the test server
         run: |
           cargo build -p mastervpn-service --bins --locked
