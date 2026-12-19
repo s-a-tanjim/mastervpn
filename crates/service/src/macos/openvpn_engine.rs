@@ -237,6 +237,19 @@ impl Engine {
             self.reason_logged = true;
             let reason = self.failure_reason();
             crate::log_warn!("engine", "OpenVPN stopped: {reason}.");
+            // A refused socket says why: 1 address mismatch, 2 socket
+            // facts, 3 limit, 4 order.
+            if let Ok(offer) = self.transport_offer()
+                && offer.error != 0
+            {
+                crate::log_warn!(
+                    "engine",
+                    "Transport offer {}: state {}, reason {}.",
+                    offer.generation,
+                    offer.state,
+                    offer.error
+                );
+            }
         }
         Ok(snapshot)
     }

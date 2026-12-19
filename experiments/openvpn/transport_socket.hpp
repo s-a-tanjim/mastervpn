@@ -188,8 +188,13 @@ class DarwinTransportSocket {
         struct stat file{};
         if (::fstat(fd, &file) < 0 || !S_ISSOCK(file.st_mode)) return false;
         out.socket = true;
-        if (!option(fd, SOL_SOCKET, SO_TYPE, out.type)
-            || !option(fd, SOL_SOCKET, SO_ACCEPTCONN, out.listening)) return false;
+        if (!option(fd, SOL_SOCKET, SO_TYPE, out.type)) return false;
+        // Darwin may not answer SO_ACCEPTCONN; a listening socket is bound to
+        // a port, which the unbound check below refuses anyway.
+        if (!option(fd, SOL_SOCKET, SO_ACCEPTCONN, out.listening)) {
+            if (errno != ENOPROTOOPT) return false;
+            out.listening = 0;
+        }
         sockaddr_storage peer{};
         socklen_t length = sizeof(peer);
         out.unconnected = ::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) < 0 && errno == ENOTCONN;
