@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify IKEv2, L2TP and PPTP on Windows against the lab server of
+"""Qualify IKEv2, L2TP, PPTP, WireGuard and OpenVPN on Windows against the lab server of
 scripts/linux/remote-access-peer.sh (RA_MODE=vm), which runs in its own VM.
 
 Run as LocalSystem (for example from a scheduled task) in the disposable Windows VM:
@@ -7,8 +7,8 @@ Run as LocalSystem (for example from a scheduled task) in the disposable Windows
     python remote-access-smoke.py --lab-dir C:\\py\\lab [--protocol l2tp] [--case connect]
     python remote-access-smoke.py --nat      # IKEv2 and L2TP again, as behind a NAT router
 
-The lab directory holds ca.pem, client.pem and client.key copied from the server's
-/var/tmp/ra-peer; --ssh is the command prefix that runs a shell command on the
+The lab directory holds ca.pem, client.pem, client.key, wg-client.conf and
+openvpn-client.ovpn copied from the server's /var/tmp/ra-peer; --ssh is the command prefix that runs a shell command on the
 server (the harness appends the command) and --peer how the server runs
 remote-access-peer.sh. Windows trusts IKEv2 servers by its own
 root store only, so the harness imports ca.pem into LocalMachine\\Root for the run
@@ -33,6 +33,8 @@ PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control"
 SERVER = "172.31.1.2"
 NAME = "vpn.lab.test"
 USER, PASSWORD, WRONG = "alice", "lab-password-1", "not-the-password"
+# The lab's OpenVPN server asks this user a dynamic (CRV1) challenge.
+CHALLENGE_USER, CHALLENGE_PROMPT, CHALLENGE_CODE = "bob", "Enter the lab code", "246810"
 PSK = "lab-shared-secret-1"
 LAB_LAN = "10.0.2.0/24"
 INSIDE_FILES = "http://10.200.0.2:8080/"
@@ -40,7 +42,8 @@ INSIDE = INSIDE_FILES + "index.txt"
 RESOLVER = "10.200.0.2"
 INTERNET = "http://203.0.113.10/"
 DIRECT_EXIT = "exit=172.31.1.1"
-TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204."}
+TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
+                 "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205."}
 CONNECT_TIMEOUT = 150
 LAB = Path(".")
 SSH = []
@@ -83,6 +86,8 @@ PROFILES = {
     "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
     # A wg-quick file from the lab server (wg-client.conf next to the certificates).
     "wireguard": lambda: ((LAB / "wg-client.conf").read_text(), "", ""),
+    "openvpn": lambda: ((LAB / "openvpn-client.ovpn").read_text(), USER, PASSWORD),
+    "openvpn-crv1": lambda: ((LAB / "openvpn-client.ovpn").read_text(), CHALLENGE_USER, PASSWORD),
 }
 
 
@@ -146,6 +151,12 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, s
         return request({"type": "connect", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f32", "profileRevision": 1,
                         "source": source_json, "allowBootstrapDns": False, "allowLan": allow_lan,
                         "destinations": destinations})["connection"]
+    if case.startswith("openvpn"):
+        return request({"type": "connectOpenVpn", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f33", "profileRevision": 1,
+                        "configuration": {"source": source_json, "remote": 0, "allowLan": allow_lan,
+                                          "destinations": destinations,
+                                          "username": user if username is None else username,
+                                          "password": secret if password is None else password}})["connection"]
     return request({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
                     "configuration": {"source": source_json, "allowBootstrapDns": case.startswith("ikev2"), "allowLegacyCrypto": True,
                                       "allowLan": allow_lan, "destinations": destinations, "domains": None, "dns": None,
@@ -211,6 +222,9 @@ def leftovers():
     wfp = powershell(r"netsh wfp show filters file=C:\py\wfp.xml | Out-Null; (Select-String -Path C:\py\wfp.xml -Pattern 'd12e9fa5-9bd8-42c8-b567-4ee9fbb11994' -SimpleMatch -CaseSensitive:$false | Measure-Object).Count", 120).strip()
     if wfp not in ("0", ""):
         problems.append(f"WFP filters of the guard: {wfp} lines")
+    adapter = powershell("Get-NetAdapter -IncludeHidden -Name 'MasterVPN OpenVPN' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
+    if adapter:
+        problems.append(f"adapter: {adapter}")
     pbk = powershell(r"Get-ChildItem -Recurse -Include *.pbk,*.psk -Path $env:ProgramData\MasterVPN -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }").split()
     if pbk:
         problems.append(f"phonebook files: {pbk}")
@@ -371,6 +385,51 @@ def refused_with(case, expected, **kwargs):
 
 def case_wrong_secret(case):
     refused_with(case, "authenticationRejected", password=WRONG)
+
+
+def answer(session, prompt, response):
+    request({"type": "answerAuthentication", "sessionId": session, "challengeId": prompt["challengeId"],
+             "response": response})
+
+
+def challenged(case):
+    """Connects and waits for the server's challenge: protection blocks and no tunnel remains."""
+    connect(case, ["10.200.0.0/24"])
+    current = wait({"awaitingAuthentication", "connected", "failed", "disconnected"})
+    expect(current["phase"] == "awaitingAuthentication", f"phase {current['phase']} failure {current['failure']}")
+    expect(current["protection"] == "blocking", f"protection {current['protection']} at the prompt")
+    expect(fetch(INSIDE).startswith("ERR"), "the inside page is reachable while the challenge is pending")
+    session = current["session"]["id"] if isinstance(current["session"], dict) else current["session"]
+    prompt = request({"type": "authentication", "sessionId": session})
+    expect(CHALLENGE_PROMPT in prompt["prompt"] and prompt["echo"] and prompt["responseRequired"], f"prompt {prompt}")
+    return session, prompt
+
+
+def case_challenge(case):
+    """A dynamic (CRV1) challenge: the prompt under a blocking guard, a wrong answer ends the
+    session without a retry, the right one connects through a fresh engine handle."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    session, prompt = challenged(case)
+    answer(session, prompt, "000000")
+    current = wait({"connected", "failed", "disconnected", "awaitingAuthentication"})
+    expect(current["phase"] != "connected", "connected with a wrong answer")
+    expect(current["retryCount"] == 0, f"a wrong answer was retried: {current['retryCount']}")
+    print(f"    wrong answer: phase={current['phase']} failure={current['failure']}")
+    if current["phase"] != "disconnected":
+        disconnect()
+    time.sleep(2)
+    expect(not leftovers(), f"left behind after the wrong answer: {leftovers()}")
+    session, prompt = challenged(case)
+    answer(session, prompt, CHALLENGE_CODE)
+    current = wait({"connected", "failed", "disconnected"})
+    expect(current["phase"] == "connected", f"after the answer: phase {current['phase']} failure {current['failure']}")
+    inside = fetch(INSIDE)
+    expect(inside == "hello through remote access", f"inside page: {inside}")
+    expect(fetch(INTERNET) == DIRECT_EXIT, "the internet page did not stay direct")
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
 
 
 def case_untrusted_ca(case):
@@ -568,14 +627,16 @@ CASES = {
     "ipv6-block": case_ipv6_block,
     "transfer": case_transfer,
     "rekey": case_rekey,
+    "challenge": case_challenge,
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
-    "wrong-secret": {"ikev2-eap", "l2tp", "pptp"},
+    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "openvpn"},
+    "challenge": {"openvpn-crv1"},
     "untrusted-ca": {"ikev2-eap"},
     "unsupported": {"ikev2-cert", "ikev2-psk"},
 }
-SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "wireguard"}
+SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "wireguard", "openvpn"}
 
 
 def applies(protocol, case):

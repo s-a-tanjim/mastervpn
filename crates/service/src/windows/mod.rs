@@ -36,7 +36,7 @@
 //! a private phonebook, and the same guard, routes and DNS ([`remote`]).
 //!
 //! Not built: name rules and split DNS (requests that need them are refused),
-//! OpenVPN dynamic challenges, and Event Log reporting (the service writes
+//! OpenVPN web authentication, and Event Log reporting (the service writes
 //! `service.log` in its data directory instead). See `docs/windows.md`.
 
 pub mod authorization;

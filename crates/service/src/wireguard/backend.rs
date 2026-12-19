@@ -882,9 +882,9 @@ mod tests {
         // IKEv2's tunnel-mode policies carry the xfrm interface's id (iproute2
         // 6.1 output): the delete names it, and an odd id is not repeated.
         let ikev2 = concat!(
-            "src 10.201.0.1/32 dst 0.0.0.0/0 \\\tdir out priority 383615 \\\ttmpl src 172.31.1.1 dst 172.31.1.2\t\tproto esp spi 0xc7b4feb0 reqid 99 mode tunnel\tif_id 0x6d1cdbde\n",
-            "src 0.0.0.0/0 dst 10.201.0.1/32 \\\tdir fwd priority 383615 \\\ttmpl src 172.31.1.2 dst 172.31.1.1\t\tproto esp reqid 99 mode tunnel\tif_id 0x6d1cdbde\n",
-            "src 0.0.0.0/0 dst 10.201.0.2/32 \\\tdir in priority 383615 \\\ttmpl src 172.31.1.2 dst 172.31.1.1\t\tproto esp reqid 98 mode tunnel\tif_id 0x6d1cdbde\n",
+            "src 10.201.0.1/32 dst 0.0.0.0/0 \\\tdir out priority 383615 \\\ttmpl src 192.0.2.5 dst 203.0.113.10\t\tproto esp spi 0xc7b4feb0 reqid 99 mode tunnel\tif_id 0x6d1cdbde\n",
+            "src 0.0.0.0/0 dst 10.201.0.1/32 \\\tdir fwd priority 383615 \\\ttmpl src 203.0.113.10 dst 192.0.2.5\t\tproto esp reqid 99 mode tunnel\tif_id 0x6d1cdbde\n",
+            "src 0.0.0.0/0 dst 10.201.0.2/32 \\\tdir in priority 383615 \\\ttmpl src 203.0.113.10 dst 192.0.2.5\t\tproto esp reqid 98 mode tunnel\tif_id 0x6d1cdbde\n",
         );
         assert_eq!(
             owned_policies(ikev2, 99),

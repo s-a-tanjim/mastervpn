@@ -33,6 +33,9 @@ user=alice
 password='lab-password-1'
 psk='lab-shared-secret-1'
 wrong_password='not-the-password'
+challenge_user=bob
+challenge_prompt='Enter the lab code'
+challenge_code=246810
 
 mode=${RA_MODE:-ns}
 nic=${RA_NIC:-enp0s8}
@@ -337,11 +340,60 @@ Endpoint = $server_ip:51820
 PersistentKeepalive = 0
 WG
   fi
+  # An OpenVPN 2 server for the Windows qualification (VM mode, openvpn installed) on UDP 1194,
+  # pool 10.205.0.0/24. User $user signs in with the password; user $challenge_user gets a dynamic
+  # (CRV1) challenge through deferred authentication, and only its answer signs in.
+  if [[ $mode != ns ]] && command -v openvpn >/dev/null; then
+    cat > "$dir/openvpn-check.sh" <<CHECK
+#!/bin/sh
+name=\$(sed -n 1p "\$1"); pass=\$(sed -n 2p "\$1")
+[ "\$name" = "$user" ] && [ "\$pass" = "$password" ] && exit 0
+[ "\$name" = "$challenge_user" ] || exit 1
+[ "\$pass" = "CRV1::lab-state::$challenge_code" ] && exit 0
+[ "\$pass" = "$password" ] || exit 1
+printf '%s' 'CRV1:R,E:lab-state:$(printf %s "$challenge_user" | base64):$challenge_prompt' > "\$auth_failed_reason_file"
+printf 0 > "\$auth_control_file"
+exit 2
+CHECK
+    chmod 755 "$dir/openvpn-check.sh"
+    cat > "$dir/openvpn.conf" <<OVPN
+dev ovpn0
+dev-type tun
+proto udp
+local $server_ip
+port 1194
+topology subnet
+server 10.205.0.0 255.255.255.0
+dh none
+data-ciphers AES-256-GCM
+auth SHA256
+tls-version-min 1.2
+verify-client-cert none
+username-as-common-name
+keepalive 5 30
+push "dhcp-option DNS 10.200.0.2"
+script-security 2
+auth-user-pass-verify $dir/openvpn-check.sh via-file
+tmp-dir $dir
+ca $dir/ca.pem
+cert $dir/server.pem
+key $dir/server.key
+writepid $dir/openvpn.pid
+log $dir/openvpn.log
+verb 3
+OVPN
+    openvpn --config "$dir/openvpn.conf" --daemon
+    for _ in $(seq 30); do grep -q 'Initialization Sequence Completed' "$dir/openvpn.log" 2>/dev/null && break; sleep 1; done
+    ip route replace 10.205.0.0/24 dev ovpn0 src 10.200.0.2
+    # The client's profile: the password or the challenge user signs in with it.
+    printf 'client\ndev tun\nproto udp\nremote %s 1194\nnobind\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\nauth-user-pass\n<ca>\n%s\n</ca>\n' \
+      "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"
+  fi
   echo "peer up: server $server_ip ($server_name) user $user; state in $dir"
 }
 
 # The VPN servers stop answering: every packet of a VPN carrier (IKE, ESP, L2TP,
-# PPTP and its GRE, WireGuard) is dropped in both directions. Everything else
+# PPTP and its GRE, OpenVPN, WireGuard) is dropped in both directions. Everything else
 # still flows, so traffic that leaves a client outside its tunnel reaches the
 # "internet" page and shows there as a direct exit.
 outage() {
@@ -352,13 +404,13 @@ table inet raoutage {
   chain in {
     type filter hook input priority -300;
     meta l4proto { esp, gre } drop
-    udp dport { 500, 4500, 1701, 51820 } drop
+    udp dport { 500, 4500, 1701, 1194, 51820 } drop
     tcp dport 1723 drop
   }
   chain out {
     type filter hook output priority -300;
     meta l4proto { esp, gre } drop
-    udp sport { 500, 4500, 1701, 51820 } drop
+    udp sport { 500, 4500, 1701, 1194, 51820 } drop
     tcp sport 1723 drop
   }
 }
@@ -424,6 +476,7 @@ down() {
   else
     pkill -f "$dir/xl2tpd.conf" 2>/dev/null || true
     pkill -f "$dir/pptpd.conf" 2>/dev/null || true
+    if [[ -f $dir/openvpn.pid ]]; then kill "$(cat "$dir/openvpn.pid")" 2>/dev/null || true; fi
     ip link del wg0 2>/dev/null || true
     ip addr del 172.31.1.3/24 dev "$nic" 2>/dev/null || true
     sleep 0.5

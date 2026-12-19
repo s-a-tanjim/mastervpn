@@ -61,7 +61,7 @@ fetch "https://www.openssl.org/source/openssl-$OPENSSL_VERSION.tar.gz" "$OPENSSL
 tar -xzf "$work/openssl-$OPENSSL_VERSION.tar.gz" -C "$work/build"
 (
   cd "$work/build/openssl-$OPENSSL_VERSION"
-  ./Configure "$openssl_target" no-shared no-module no-tests no-apps \
+  ./Configure "$openssl_target" no-shared no-module no-tests \
     --prefix="$work/openssl" --libdir=lib
   make -j"$jobs"
   make install_sw
@@ -96,7 +96,7 @@ strongSwan $STRONGSWAN_VERSION (GPLv2 or later)
 OpenSSL $OPENSSL_VERSION (Apache-2.0), static
   https://www.openssl.org/source/openssl-$OPENSSL_VERSION.tar.gz
   sha256 $OPENSSL_SHA256
-  Configure $openssl_target no-shared no-module no-tests no-apps
+  Configure $openssl_target no-shared no-module no-tests
 Build script: packaging/macos/build-strongswan.sh in the MasterVPN repository.
 EOF
 # Only charon is run; the rest of strongSwan's install is not shipped.
