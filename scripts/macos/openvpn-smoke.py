@@ -311,7 +311,15 @@ def main():
                 probe.sendto(b"mastervpn-ci", (TUNNELED, 9))
         time.sleep(1)
         sent = packets_out(tunnel) - before
-        require(sent >= 5, f"{cycle}: only {sent} packets went into {tunnel}.")
+        if sent < 5:
+            # Say where the probes went before failing.
+            facts = [sh("netstat", "-I", tunnel, "-b", "-n", check=False),
+                     sh("ifconfig", tunnel, check=False),
+                     sh("route", "-n", "get", TUNNELED, check=False),
+                     sudo("pfctl", "-a", ANCHOR, "-vsr", check=False),
+                     sudo("pfctl", "-si", check=False),
+                     stats_file.read_text(errors="replace")]
+            raise RuntimeError(f"{cycle}: only {sent} packets went into {tunnel}.\n" + "\n---\n".join(facts))
         note(f"{cycle}: data", f"{sent} packets went into {tunnel}; server status:\n"
              + "\n".join(l for l in stats_file.read_text().splitlines() if l.startswith("CLIENT_LIST"))[:400])
         if leak_before:
