@@ -165,7 +165,9 @@ export function RuleEntries({
     const seen = new Set(networks.map(entryKey));
     let left: string | null = null;
     for (const text of texts) {
-      if (readEntry(text).kind === "invalid") {
+      // A single word names a group before a brand top-level domain:
+      // "youtube" attaches YouTube, "*.youtube" or "youtube." is a name.
+      if (readEntry(text).kind === "invalid" || !text.includes(".")) {
         const group = candidates(map).find(
           (item) => item.name.toLowerCase() === text.toLowerCase(),
         );

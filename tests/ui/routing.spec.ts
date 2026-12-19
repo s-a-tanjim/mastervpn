@@ -841,7 +841,7 @@ test("custom groups are edited in the groups sheet, and overlaps follow map orde
   await expect(sheet).toContainText("Used by Home");
   // Groups start closed; one in use asks before it is deleted.
   await expect(sheet.getByLabel("Networks and names")).toHaveCount(0);
-  await sheet.getByRole("button", { name: "Lab" }).click();
+  await sheet.getByRole("button", { name: /^Lab / }).click();
   await sheet.getByRole("button", { name: "Delete Lab" }).click();
   await expect(sheet).toContainText("Removes it from Home.");
   await sheet.getByRole("button", { name: "Keep" }).click();

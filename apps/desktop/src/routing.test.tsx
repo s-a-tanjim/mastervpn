@@ -851,7 +851,18 @@ describe("routing groups on the map", () => {
     expect(html).toContain(`id="${described}"`);
     expect(html).toContain("A wildcard must be a whole first label");
     expect(buttonTag(html, "New group")).not.toContain('disabled=""');
-    for (const category of ["Office", "Streaming", "Social", "AI"])
+    for (const category of [
+      "Office",
+      "Developer",
+      "Cloud",
+      "CDN",
+      "Streaming",
+      "Gaming",
+      "Social",
+      "Shopping",
+      "AI",
+      "Web",
+    ])
       expect(html).toContain(`>${category}</h4>`);
     expect(html).toContain(
       `<strong>Netflix</strong><small>Used by TV</small></span><small class="routing-group-count">${size("builtin:netflix")} entries</small>`,

@@ -70,6 +70,49 @@ pub enum DomainError {
     InvalidFixed,
 }
 
+/// Top-level domains run by one company for its own names (brand TLDs),
+/// which a rule may name whole: `microsoft` matches every `*.microsoft`
+/// name. Sorted. Mirrored by `BRAND_TOP_LEVEL` in
+/// `apps/desktop/src/routing-plan.ts`; the built-in groups use them.
+pub const BRAND_TOP_LEVEL: [&str; 36] = [
+    "amazon",
+    "android",
+    "apple",
+    "aws",
+    "azure",
+    "bbc",
+    "bing",
+    "chrome",
+    "dclk",
+    "gbiz",
+    "gle",
+    "gmail",
+    "goog",
+    "google",
+    "guge",
+    "hangout",
+    "hbo",
+    "hotmail",
+    "imdb",
+    "java",
+    "kindle",
+    "microsoft",
+    "nexus",
+    "office",
+    "oracle",
+    "playstation",
+    "skype",
+    "windows",
+    "xbox",
+    "xn--cckwcxetd",
+    "xn--flw351e",
+    "xn--jlq480n2rg",
+    "xn--qcka1pmc",
+    "yamaxun",
+    "youtube",
+    "zappos",
+];
+
 /// `example.com` matches the name and its subdomains; `*.example.com` only
 /// its subdomains. Names are stored as lowercase ASCII (punycode).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -79,7 +122,19 @@ pub struct DomainPattern {
 }
 
 impl DomainPattern {
+    /// A pattern from a rule: like [`parse`](Self::parse), and a brand
+    /// top-level domain may stand alone.
+    pub fn parse_rule(text: &str) -> Result<Self, DomainError> {
+        Self::read(text, true)
+    }
+
+    /// A pattern under a top-level domain. Names a server or network adds
+    /// automatically use this, so none can claim a whole top-level domain.
     pub fn parse(text: &str) -> Result<Self, DomainError> {
+        Self::read(text, false)
+    }
+
+    fn read(text: &str, brand: bool) -> Result<Self, DomainError> {
         let text = text.trim();
         if text.is_empty() || text.len() > MAX_PATTERN_TEXT {
             return Err(DomainError::InvalidPattern);
@@ -99,7 +154,8 @@ impl DomainPattern {
         if !valid_ascii_name(&name) {
             return Err(DomainError::InvalidPattern);
         }
-        if !name.contains('.') {
+        if !name.contains('.') && !(brand && BRAND_TOP_LEVEL.binary_search(&name.as_str()).is_ok())
+        {
             return Err(DomainError::BareTopLevel);
         }
         Ok(Self {
@@ -117,9 +173,10 @@ impl DomainPattern {
     }
 
     /// `name` must already be normalized (see [`normalize_query_name`]).
+    /// A whole top-level domain matches only the names under it.
     pub fn matches(&self, name: &str) -> bool {
         if name == self.name {
-            return !self.subdomains_only;
+            return !self.subdomains_only && name.contains('.');
         }
         name.len() > self.name.len()
             && name.ends_with(&self.name)
@@ -145,7 +202,7 @@ impl Serialize for DomainPattern {
 impl<'de> Deserialize<'de> for DomainPattern {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        Self::parse(&text).map_err(serde::de::Error::custom)
+        Self::parse_rule(&text).map_err(serde::de::Error::custom)
     }
 }
 
@@ -219,7 +276,7 @@ impl DomainRules {
         let parse = |values: &[String]| {
             values
                 .iter()
-                .map(|value| DomainPattern::parse(value))
+                .map(|value| DomainPattern::parse_rule(value))
                 .collect::<Result<Vec<_>, _>>()
         };
         let fixed = fixed
@@ -305,8 +362,11 @@ impl DomainRules {
     /// Tries the name itself, then each shorter suffix after a dot, so the
     /// first suffix a pattern covers is the longest match. Only a plain
     /// pattern covers the whole name; either kind covers a shorter suffix.
+    /// A single label is no top-level domain's host: a local `apple` or
+    /// `kindle` stays unruled.
     pub fn exit_for(&self, name: &str) -> Option<DomainExit> {
-        let suffixes = std::iter::once((name, false)).chain(
+        let whole = name.contains('.').then_some((name, false));
+        let suffixes = whole.into_iter().chain(
             name.match_indices('.')
                 .map(|(dot, _)| (&name[dot + 1..], true)),
         );
@@ -938,6 +998,73 @@ mod tests {
             DomainPattern::parse(&too_long),
             Err(DomainError::InvalidPattern)
         );
+    }
+
+    #[test]
+    fn rules_may_name_a_brand_top_level_domain_whole() {
+        let mut sorted = BRAND_TOP_LEVEL;
+        sorted.sort_unstable();
+        assert_eq!(sorted, BRAND_TOP_LEVEL);
+        let brand = DomainPattern::parse_rule("Microsoft.").unwrap();
+        assert_eq!(brand.to_string(), "microsoft");
+        assert!(brand.matches("admin.cloud.microsoft"));
+        assert!(!brand.matches("microsoft"));
+        assert!(!brand.matches("microsoft.com"));
+        assert_eq!(
+            DomainPattern::parse_rule("*.google").unwrap().to_string(),
+            "*.google"
+        );
+        assert_eq!(
+            DomainPattern::parse_rule("グーグル").unwrap().name(),
+            "xn--qcka1pmc"
+        );
+        for text in ["com", "*.com", "lan", "microsofts"] {
+            assert_eq!(
+                DomainPattern::parse_rule(text),
+                Err(DomainError::BareTopLevel),
+                "{text}"
+            );
+        }
+        // Names a server or network adds stay under a top-level domain.
+        assert_eq!(
+            DomainPattern::parse("microsoft"),
+            Err(DomainError::BareTopLevel)
+        );
+        let automatic = AutomaticNames::new(&["microsoft".into()], &["google".into()]);
+        assert!(automatic.vpn().is_empty() && automatic.network().is_empty());
+        // Stored rules read back the same way.
+        let rules = DomainRules::compile(&["microsoft".into()], &["*.google".into()], &[]).unwrap();
+        let json = serde_json::to_string(&rules).unwrap();
+        assert_eq!(serde_json::from_str::<DomainRules>(&json).unwrap(), rules);
+        assert_eq!(
+            rules.exit_for("admin.cloud.microsoft"),
+            Some(DomainExit::Tunnel)
+        );
+        // A host on the local network named like the domain stays unruled.
+        assert_eq!(rules.exit_for("microsoft"), None);
+        assert_eq!(rules.exit_for("google"), None);
+    }
+
+    #[test]
+    fn built_in_groups_compile_as_rules() {
+        let catalog: serde_json::Value =
+            serde_json::from_str(include_str!("../../../apps/desktop/src/domain-groups.json"))
+                .unwrap();
+        let mut bare = BTreeSet::new();
+        for group in catalog["groups"].as_array().unwrap() {
+            for entry in group["entries"].as_array().unwrap() {
+                let entry = entry.as_str().unwrap();
+                let pattern = DomainPattern::parse_rule(entry).unwrap_or_else(|error| {
+                    panic!("{}: {entry}: {error}", group["id"]);
+                });
+                assert_eq!(pattern.to_string(), entry);
+                if !entry.contains('.') {
+                    bare.insert(entry);
+                }
+            }
+        }
+        // Every brand top-level domain is there for a built-in group.
+        assert_eq!(bare.into_iter().collect::<Vec<_>>(), BRAND_TOP_LEVEL);
     }
 
     #[test]
