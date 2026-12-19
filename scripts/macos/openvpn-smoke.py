@@ -309,8 +309,10 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             for _ in range(5):
                 probe.sendto(b"mastervpn-ci", (TUNNELED, 9))
-        time.sleep(1)
-        sent = packets_out(tunnel) - before
+        # The utun's counters lag the send by a moment.
+        deadline = time.time() + 10
+        while (sent := packets_out(tunnel) - before) < 5 and time.time() < deadline:
+            time.sleep(0.5)
         if sent < 5:
             # Say where the probes went before failing.
             facts = [sh("netstat", "-I", tunnel, "-b", "-n", check=False),
