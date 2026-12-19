@@ -33,15 +33,14 @@ fresh() {
     rm -rf "$vcpkg"
     git clone --quiet https://github.com/microsoft/vcpkg.git "$vcpkg"
 }
-[ -d "$vcpkg/.git" ] || fresh
-# A clone restored from a cache can refuse the pinned commit ("not our
-# ref"); a fresh clone of master contains it.
-if ! git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT"; then
-    echo "vcpkg at $vcpkg ($(git -C "$vcpkg" remote get-url origin)) refused the fetch; cloning again." >&2
-    [ -z "${VCPKG_ROOT:-}" ] || { echo "VCPKG_ROOT is set; not replacing it." >&2; exit 1; }
+# Only a repository of its own: a cache can restore target/vcpkg without a
+# working .git, and git would then act on this checkout instead.
+top=$(git -C "$vcpkg" rev-parse --show-toplevel 2>/dev/null || true)
+if [ -z "$top" ] || [ "$top" != "$(cd "$vcpkg" && pwd -P)" ]; then
+    [ -z "${VCPKG_ROOT:-}" ] || { echo "VCPKG_ROOT ($vcpkg) is not a git clone." >&2; exit 1; }
     fresh
-    git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT"
 fi
+git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT"
 git -C "$vcpkg" checkout --quiet --detach "$VCPKG_COMMIT"
 head=$(git -C "$vcpkg" rev-parse HEAD)
 [ "$head" = "$VCPKG_COMMIT" ] || { echo "vcpkg is at $head, not the pinned $VCPKG_COMMIT." >&2; exit 1; }
