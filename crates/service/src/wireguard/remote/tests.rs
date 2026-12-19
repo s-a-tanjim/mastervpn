@@ -121,10 +121,7 @@ async fn l2tp_permits_the_ppp_link_only_after_its_dns_and_routes_and_removes_all
     host.reconcile(true).await.unwrap();
     assert!(stopped.get());
     assert!(!host.backend.has_link());
-    assert_eq!(
-        host.backend.flushed,
-        Some((host.mark(), Some(SERVER.parse().unwrap())))
-    );
+    assert_eq!(host.backend.flushed, Some(host.mark()));
     assert_eq!(host.backend.guard_state, None);
     assert!(host.journal.record().is_none());
     assert!(!host.dir().exists());
@@ -162,7 +159,7 @@ async fn ikev2_creates_its_xfrm_link_first_and_assigns_the_virtual_addresses() {
     let (_, blocked) = host.backend.applied_routes.clone().unwrap();
     assert!(blocked.is_empty());
     host.reconcile(true).await.unwrap();
-    assert_eq!(host.backend.flushed, Some((host.mark(), None)));
+    assert_eq!(host.backend.flushed, Some(host.mark()));
 }
 
 #[tokio::test]
@@ -225,6 +222,59 @@ async fn a_report_for_another_link_or_a_helper_failure_never_permits_anything() 
         ));
         assert!(!host.backend.history.contains(&"permit_guard"));
         assert_eq!(host.backend.guard_state, Some(None));
+        host.reconcile(true).await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed_guard() {
+    let transport = || EngineError::RemoteFailure(FailureCode::Transport);
+    // The helper reports its exit after the link is up, or stays quiet.
+    for helper_exits in [true, false] {
+        let directory = Directory::new();
+        let mut host = host(RemoteProtocol::L2tp, &directory);
+        let link = host.link_name();
+        host.prepare(1000, Uuid::new_v4(), &profile())
+            .await
+            .unwrap();
+        host.arm().await.unwrap();
+        let up = report(Some(&link), &["10.77.0.2"], &["198.51.100.53"]);
+        let mut polls = vec![Ok(Some(up.clone())), Ok(Some(up))];
+        if helper_exits {
+            polls[1] = Err(transport());
+        }
+        let (engine, _) = engine(polls);
+        host.start(engine).await.unwrap();
+        host.backend.add_link(&link);
+        assert!(host.negotiate().await.unwrap());
+
+        // A guard that fails its check is reported at once, whatever the helper says.
+        let permitted = host.backend.guard_state;
+        host.backend.guard_state = Some(None);
+        let started = tokio::time::Instant::now();
+        let error = host.verify().await.unwrap_err();
+        assert!(matches!(error, EngineError::FirewallVerification));
+        let error = host.helper_failure(error).await;
+        assert!(matches!(error, EngineError::FirewallVerification));
+        assert_eq!(tokio::time::Instant::now(), started);
+        host.backend.guard_state = permitted;
+
+        // A link check that fails as the helper takes the link down ends as
+        // the helper's own failure; with a quiet helper the check's error stands.
+        host.backend.fail_at = Some("verify_routes");
+        let error = host.verify().await.unwrap_err();
+        assert!(matches!(error, EngineError::Netlink));
+        let error = host.helper_failure(error).await;
+        if helper_exits {
+            assert!(matches!(
+                error,
+                EngineError::RemoteFailure(FailureCode::Transport)
+            ));
+        } else {
+            assert!(matches!(error, EngineError::Netlink));
+            assert!(started.elapsed() >= Duration::from_secs(6));
+        }
+        host.backend.fail_at = None;
         host.reconcile(true).await.unwrap();
     }
 }
@@ -318,6 +368,9 @@ fn charon_gets_a_private_socket_marked_sockets_and_no_resolver_plugin() {
     assert!(conf.contains("socket = unix:///run/mastervpn/remote-access/s1/charon.vici"));
     assert!(conf.contains("fwmark = 4660\n"));
     assert!(conf.contains("fwmark = !4660\n"));
+    // The hook reads the server's DNS attributes from PLUTO_DNS4_n, which the
+    // updown plugin exports only with its DNS handler (there is no resolve plugin).
+    assert!(conf.contains("updown {\n      dns_handler = yes\n    }"));
     assert!(conf.contains("install_virtual_ip = no"));
     assert!(conf.contains("port = 0"));
     assert!(!conf.contains("resolve"));
@@ -432,7 +485,13 @@ fn pppd_options_hold_only_mschapv2_and_keep_routes_and_dns_to_the_service() {
     assert!(!options.contains("defaultroute\n") || options.contains("nodefaultroute"));
     let l2tp = ppp::options(Path::new("/x"), "mvpp0123456789a", "a", "b", 1400, None);
     assert!(l2tp.contains("noccp") && !l2tp.contains("mppe") && !l2tp.contains("pty"));
-    let conf = ppp::xl2tpd_configuration(SERVER.parse().unwrap(), Path::new("/x/ppp-options"));
+    let conf = ppp::xl2tpd_configuration(
+        SERVER.parse().unwrap(),
+        "192.0.2.10".parse().unwrap(),
+        Path::new("/x/ppp-options"),
+    );
+    // Pinned to the physical address, so every packet matches the IPsec policy.
+    assert!(conf.lines().any(|l| l == "listen-addr = 192.0.2.10"));
     assert!(conf.contains("lns = 203.0.113.10") && conf.contains("force userspace = yes"));
     assert!(conf.lines().any(|l| l == "access control = yes"));
     assert!(!conf.contains("[lns"));
@@ -443,6 +502,15 @@ fn failures_are_classified_from_logs_and_exit_codes() {
     let log = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<_>>();
     assert_eq!(
         strongswan::classify(&log(&["received AUTHENTICATION_FAILED notify error"])),
+        FailureCode::AuthenticationRejected
+    );
+    // A wrong EAP password: charon 5.9.13 logs a retransmit before the rejection.
+    assert_eq!(
+        strongswan::classify(&log(&[
+            "[IKE] retransmit 1 of request with message ID 3",
+            "[IKE] EAP-MS-CHAPv2 failed with error ERROR_AUTHENTICATION_FAILURE: '(null)'",
+            "[IKE] EAP_MSCHAPV2 method failed",
+        ])),
         FailureCode::AuthenticationRejected
     );
     assert_eq!(
@@ -463,6 +531,24 @@ fn failures_are_classified_from_logs_and_exit_codes() {
         FailureCode::AuthenticationRejected
     );
     assert_eq!(ppp::classify_exit(Some(16)), FailureCode::PeerUnreachable);
+    // L2TP reads a refused login from pppd's log while the link is not up:
+    // pppd runs no hook for it. No log, or a successful login, is no refusal.
+    let directory = Directory::new();
+    assert!(!ppp::login_rejected(&directory.path));
+    let log = directory.path.join("ppp.log");
+    std::fs::write(&log, "MS-CHAP authentication succeeded: Access granted\n").unwrap();
+    assert!(!ppp::login_rejected(&directory.path));
+    std::fs::write(&log, "MS-CHAP authentication failed: Access denied\n").unwrap();
+    assert!(ppp::login_rejected(&directory.path));
+    // A successful login is not a rejection.
+    assert_eq!(
+        ppp::classify_log("MS-CHAP authentication succeeded: Access granted"),
+        None
+    );
+    assert_eq!(
+        ppp::classify_log("CHAP authentication failed"),
+        Some(FailureCode::AuthenticationRejected)
+    );
     assert_eq!(
         ppp::classify_log("MS-CHAP authentication failed: E=691"),
         Some(FailureCode::AuthenticationRejected)

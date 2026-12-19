@@ -74,13 +74,8 @@ pub(super) trait LinkBackend: Backend {
         name: &str,
         index: Option<u32>,
     ) -> Result<Option<(u32, Option<(u64, u64)>)>, EngineError>;
-    /// Removes the IPsec state and policies of `reqid`; `l2tp` names an
-    /// L2TP server whose transport-mode policies go too.
-    async fn flush_ipsec(
-        &mut self,
-        reqid: u32,
-        l2tp: Option<std::net::Ipv4Addr>,
-    ) -> Result<(), EngineError>;
+    /// Removes the IPsec state and policies of `reqid`.
+    async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError>;
 }
 
 pub(super) fn link_name(protocol: RemoteProtocol, id: Uuid) -> String {
@@ -441,6 +436,38 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         }
     }
 
+    /// A helper that is shutting down (pppd after its echo requests went
+    /// unanswered, say) removes its link's addresses and routes before it
+    /// reports its own failure. The check then fails first, but the helper's
+    /// exit is the cause, and unlike a changed route table it is retryable.
+    /// Waits for the helper's report briefly; otherwise the check's error stands.
+    /// A guard that failed its own check is never a helper's doing: that
+    /// error stands at once, so the guard is blocked without delay.
+    async fn helper_failure(&mut self, error: EngineError) -> EngineError {
+        const GRACE: Duration = Duration::from_secs(6);
+        if matches!(
+            error,
+            EngineError::FirewallHelperUnavailable
+                | EngineError::FirewallConflict
+                | EngineError::FirewallVerification
+        ) {
+            return error;
+        }
+        let deadline = tokio::time::Instant::now() + GRACE;
+        while tokio::time::Instant::now() < deadline && self.current().is_ok() {
+            match self.engine.as_mut() {
+                Some(engine) => {
+                    if let Err(reported) = engine.poll().await {
+                        return reported;
+                    }
+                }
+                None => break,
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        error
+    }
+
     /// The full host check.
     async fn verify(&mut self) -> Result<(), EngineError> {
         self.current()?;
@@ -570,11 +597,7 @@ async fn cleanup<B: LinkBackend>(
         return Err(EngineError::CleanupIncomplete);
     }
     if let Some(reqid) = remote.reqid {
-        let l2tp = remote.helpers.iter().find_map(|helper| match helper {
-            HelperTransport::L2tp(address) => Some(*address.ip()),
-            _ => None,
-        });
-        backend.flush_ipsec(reqid, l2tp).await?;
+        backend.flush_ipsec(reqid).await?;
     }
     if let Some(index) = index.or(found.map(|(index, _)| index))
         && policy.link_dns().is_some()
@@ -926,6 +949,7 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                     if depth == Depth::Full
                         && let Err(error) = host.verify().await
                     {
+                        let error = host.helper_failure(error).await;
                         let _ = host.failed().await;
                         return Err(failure(error));
                     }

@@ -508,7 +508,17 @@ export function App() {
         busy={busy || connecting}
         refresh={controller.refresh}
       />
-      <Sidebar page={page} version={status?.version} onNavigate={setPage} />
+      <Sidebar
+        page={page}
+        version={status?.version}
+        onNavigate={setPage}
+        onQuit={() => {
+          void desktopQuit
+            .request()
+            .then(setQuitToken)
+            .catch((error) => setError(errorMessage(error)));
+        }}
+      />
 
       <SidebarInset className="min-w-0 overflow-hidden">
         <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4 lg:px-6">
@@ -735,12 +745,6 @@ export function App() {
                     setCloseToTray(!enabled);
                     setError(errorMessage(err));
                   });
-                }}
-                onQuit={() => {
-                  void desktopQuit
-                    .request()
-                    .then(setQuitToken)
-                    .catch((error) => setError(errorMessage(error)));
                 }}
               />
             )}

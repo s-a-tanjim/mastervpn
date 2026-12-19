@@ -1,6 +1,6 @@
 # Windows controller
 
-The Windows service runs the shared `Controller` with the same protocol and protection rules as the [Linux controller](linux-controller.md) ([ARCHITECTURE.md](ARCHITECTURE.md)). Code: `crates/service/src/windows/`. None of it has run on Windows; see [What must be proven](#what-must-be-proven).
+The Windows service runs the shared `Controller` with the same protocol and protection rules as the [Linux controller](linux-controller.md) ([ARCHITECTURE.md](ARCHITECTURE.md)). Code: `crates/service/src/windows/`. WireGuard and the three RAS protocols are qualified in a Windows 11 VM; see [What must be proven](#what-must-be-proven).
 
 | Concern | Windows |
 | --- | --- |
@@ -67,14 +67,13 @@ CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
 
 ## What must be proven
 
-Nothing has been installed, connected or leak-tested on Windows. By risk:
+In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](remote-access.md#qualification): leak, name-lookup, outage, `taskkill /f`, IPv6, large-download and rekey checks, IKEv2 and L2TP also behind NAT. WireGuardNT installed its driver on first use. OpenVPN connected to public servers over UDP and TCP with a clean capture. Unproven, by risk:
 
-1. WireGuardNT installs its driver on first adapter creation.
-2. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes.
-3. WFP: captures through connect, loss, `taskkill /f`, retry and disconnect, IPv4, IPv6 and DNS; the endpoint permit matches the kernel socket; `UntilReboot` or `Dynamic`; Fast Startup keeping filters.
-4. DNS: no leaks through smart multi-homed resolution, LLMNR, mDNS or OS DoH.
-5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
-6. Service lifecycle, sleep/wake, upgrade refusal, data-directory planting.
-7. Installer install, upgrade, uninstall and restore.
-8. OpenVPN against a 2.6 server over UDP and TCP, IPv4 and IPv6.
-9. RAS; see [IKEv2, L2TP and PPTP](remote-access.md#windows).
+1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
+2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters.
+3. DNS: OS DoH. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
+4. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
+5. Service lifecycle, sleep/wake, upgrade refusal, data-directory planting.
+6. Installer install, upgrade, uninstall and restore.
+7. OpenVPN against a 2.6 server of our own, and over IPv6.
+8. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants; see [IKEv2, L2TP and PPTP](remote-access.md#windows).

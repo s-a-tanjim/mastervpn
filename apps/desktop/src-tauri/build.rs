@@ -35,6 +35,7 @@ fn main() {
             "save_profile_edit",
             "profile_storage_status",
             "cleanup_profile_credentials",
+            "open_project_page",
         ]),
     ))
     .expect("failed to build desktop permissions");

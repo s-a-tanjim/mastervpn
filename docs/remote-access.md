@@ -1,6 +1,6 @@
 # IKEv2, L2TP and PPTP
 
-One engine per platform runs the three protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). No engine has reached a server yet; open questions are listed per platform.
+One engine per platform runs the three protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)); macOS has never reached a server, and its open questions are listed under it.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
@@ -9,6 +9,27 @@ One engine per platform runs the three protocols under the same controller, guar
 | PPTP | `pppd` + `pptp` | RAS | not offered |
 
 Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
+
+## Qualification
+
+`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec and PPTP servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, with WireGuard, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`. Run only in disposable VMs.
+
+- Linux: `scripts/linux/remote-access-smoke.py`, as root.
+- Windows: `scripts/windows/remote-access-smoke.py`, as LocalSystem (it imports the lab CA into the machine's roots and a hosts line for the server name, and reaches the server VM over SSH).
+
+Cases per protocol, each ending with a check that nothing of the session remains:
+
+- `connect`, `full`: split and full tunnel. The inside page arrives through the tunnel, the internet page shows the expected exit, and a capture shows name lookups only at the tunnel's resolver (Linux: port 53 and 853 on the underlay links; Windows: 53, 853, 5353 and 5355 on every adapter, and at the server).
+- `wrong-secret`, `wrong-psk`, `untrusted-ca`: `authenticationRejected` or `certificateRejected`.
+- `server-down`: full tunnel, then the server stops answering while the direct path stays open. Nothing leaves outside the tunnel, protection stays on, traffic returns.
+- `disconnect-while-connecting`.
+- `controller-crash` (Windows `service-crash`): full tunnel, then the controller is killed. Nothing leaves outside the tunnel while it is down or recovering; Disconnect cleans up.
+- `ipv6-block`: selected IPv6 is blocked while connected and works again after Disconnect.
+- `transfer`: an 8 MiB download arrives whole.
+- `rekey` (IKEv2, L2TP): the server rekeys; the session stays connected and traffic continues.
+- `--nat` repeats connect, full, server-down, transfer and rekey for the IPsec protocols and requires ESP in UDP 4500.
+
+Both platforms pass them all, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not covered: a real NAT router, other server software, the installer and the desktop app (the harnesses drive the controller).
 
 ## Profiles
 
@@ -38,21 +59,25 @@ A protocol is offered when its helpers are installed and root-owned: `charon-sys
 - **L2TP.** charon's IKEv1 transport SA for UDP 1701; private `xl2tpd` (accepts no incoming tunnel) runs `pppd` on `mvpp…`.
 - **PPTP.** `pppd` with `pty "pptp <server> --nolaunchpppd"` and `require-mppe-128`.
 - **Guard** additions to the [Linux guard](linux-controller.md): L2TP and PPTP packets to the server are marked to route off-tunnel; L2TP UDP 1701 leaves only through `ipsec out reqid M`, and `l2tp-clear` drops it otherwise.
-- **Recovery.** Helpers are stopped only if PID and start time match the journal; IPsec state and L2TP policies for request ID *M* are removed.
+- **Recovery.** Helpers are stopped only if PID and start time match the journal; IPsec state and policies for request ID *M* are removed.
 
-Open: no local-address pinning; failure texts unmatched against live logs; leftover IKEv2 policies after a crash; AppArmor under `NoNewPrivileges=yes`; PPTP conntrack helper not loaded.
+A wrong L2TP pre-shared key looks like an unreachable server (IKEv1 gives no reason), so it is retried and never connects. After a controller crash the restarted controller keeps protection on and shows `cleanupIncomplete` until the user presses Disconnect.
+
+Open: AppArmor under `NoNewPrivileges=yes`; PPTP conntrack helper not loaded.
 
 ## Windows
 
 RAS runs all three, so they are always offered. Code: `windows/remote.rs`, `windows/ras.rs`.
 
 - Each attempt writes `%ProgramData%\MasterVPN\ras\session.pbk` with one entry and dials it with `RasDialW`: one protocol, maximum encryption, never the remote default gateway, no stored credentials.
-- IKEv2 dials the server identity, which must be the profile's server name or address; a name is pinned in the hosts file (`# MasterVPN session`) for the session. L2TP and PPTP dial the IPv4 address.
-- Not available: IKEv2 certificate or PSK sign-in, own CAs, chosen proposals, legacy crypto, local ID.
+- IKEv2 dials the server identity, which must be the profile's server name (the certificate's) and needs the lookup approval; the name is pinned in the hosts file (`# MasterVPN session`) for the session. L2TP and PPTP dial the IPv4 address.
+- Not available: IKEv2 certificate or PSK sign-in, own CAs (the server certificate must chain to a root in Windows' machine store), chosen proposals, legacy crypto, local ID. Windows' IKEv2 offers only 3DES or AES-256 with SHA-1 or SHA-2 and MODP-1024, so the server must accept those.
 - Connect arms the [WFP guard](windows.md#traffic-guard-wfp), dials, polls for up to 45 s, finds the PPP interface, sets DNS (none fails as `dnsMissing`), routes the selection with the server carved out, then permits it. RAS errors map to failure codes in `remote_access_windows.rs`.
 - A RAS connection outlives the service; at start one from the phonebook is recovered.
 
-Open: dialling a private phonebook from LocalSystem; whether IKEv2 needs an EAP configuration blob; whether ALE sees the IKE, L2TP, PPTP and GRE traffic as the permits assume; Defender reports on hosts-file changes.
+RAS answers `ERROR_INVALID_HANDLE` for a moment after an asynchronous dial starts, so that answer counts as a failure only after 3 s. A failed EAP-MSCHAPv2 login ends as RAS error 645, reported as `authenticationRejected` for IKEv2 only. When a server vanishes, Windows can remove the connection's routes before RAS reports the drop: a check that finds them missing watches the connection for 6 s and reports `transport` (retried) if it drops, `policyVerificationFailed` if it stays. Windows notices a dead L2TP or PPTP peer slowly: a short outage can pass with the session still `connected`, with protection on and no leak.
+
+Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows' algorithms cannot be reached.
 
 ## macOS
 

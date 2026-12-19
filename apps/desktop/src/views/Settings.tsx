@@ -1,6 +1,5 @@
-import { LogOut, Monitor, Moon, Sun } from "lucide-react";
+import { Monitor, Moon, Sun } from "lucide-react";
 import { useId } from "react";
-import { isDesktop } from "../bridge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -24,7 +23,6 @@ export function Settings({
   closeToTray,
   trayName = "tray",
   onCloseToTray,
-  onQuit,
 }: {
   theme: Theme;
   setTheme: (theme: Theme) => void;
@@ -36,95 +34,80 @@ export function Settings({
   closeToTray?: boolean;
   trayName?: string;
   onCloseToTray?: (value: boolean) => void;
-  onQuit?: () => void;
 }) {
   const blockId = useId();
   const trayId = useId();
   return (
-    <div className="grid gap-4">
-      {/* One list of rows: each names its own setting, so no section titles. */}
-      <Card>
-        <CardContent className="grid gap-4">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <p className="text-sm font-medium">Theme</p>
-            <div
-              role="group"
-              aria-label="Theme"
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
-            >
-              {themes.map(({ id, label, icon: Icon }) => (
-                <Button
-                  key={id}
-                  variant="ghost"
-                  size="sm"
-                  aria-pressed={theme === id}
-                  onClick={() => setTheme(id)}
-                  className={cn(
-                    "h-7 px-2.5 text-muted-foreground hover:bg-transparent",
-                    theme === id &&
-                      "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input/30",
-                  )}
-                >
-                  <Icon />
-                  {label}
-                </Button>
-              ))}
-            </div>
+    // One list of rows: each names its own setting, so no section titles.
+    <Card>
+      <CardContent className="grid gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <p className="text-sm font-medium">Theme</p>
+          <div
+            role="group"
+            aria-label="Theme"
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-muted p-[3px]"
+          >
+            {themes.map(({ id, label, icon: Icon }) => (
+              <Button
+                key={id}
+                variant="ghost"
+                size="sm"
+                aria-pressed={theme === id}
+                onClick={() => setTheme(id)}
+                className={cn(
+                  "h-7 px-2.5 text-muted-foreground hover:bg-transparent",
+                  theme === id &&
+                    "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input/30",
+                )}
+              >
+                <Icon />
+                {label}
+              </Button>
+            ))}
           </div>
-          {blockAppDns !== undefined && (
-            <>
-              <Separator />
-              <div className="flex items-center justify-between gap-4">
-                <div className="grid gap-1">
-                  <Label htmlFor={blockId}>Block app DNS</Label>
-                  <p
-                    id={`${blockId}-hint`}
-                    className="text-xs text-muted-foreground"
-                  >
-                    Keeps browsers on system DNS, so domain rules apply.
-                  </p>
-                </div>
-                <Switch
-                  id={blockId}
-                  aria-describedby={`${blockId}-hint`}
-                  checked={blockAppDns}
-                  onCheckedChange={onBlockAppDns}
-                />
+        </div>
+        {blockAppDns !== undefined && (
+          <>
+            <Separator />
+            <div className="flex items-center justify-between gap-4">
+              <div className="grid gap-1">
+                <Label htmlFor={blockId}>Block app DNS</Label>
+                <p
+                  id={`${blockId}-hint`}
+                  className="text-xs text-muted-foreground"
+                >
+                  Keeps browsers on system DNS, so domain rules apply.
+                </p>
               </div>
-            </>
-          )}
-          {closeToTray !== undefined && onCloseToTray && (
-            <>
-              <Separator />
-              <div className="flex items-center justify-between gap-4">
-                <Label htmlFor={trayId}>Close to {trayName}</Label>
-                <Switch
-                  id={trayId}
-                  checked={closeToTray}
-                  onCheckedChange={onCloseToTray}
-                />
-              </div>
-            </>
-          )}
-          <Separator />
-          <PlannedRow title="Auto-connect" />
-          <Separator />
-          <PlannedRow title="Kill switch" />
-        </CardContent>
-      </Card>
-
-      {isDesktop() && onQuit && (
-        <Button
-          variant="outline"
-          size="sm"
-          className="justify-self-start"
-          onClick={onQuit}
-        >
-          <LogOut />
-          Quit MasterVPN…
-        </Button>
-      )}
-    </div>
+              <Switch
+                id={blockId}
+                aria-describedby={`${blockId}-hint`}
+                checked={blockAppDns}
+                onCheckedChange={onBlockAppDns}
+              />
+            </div>
+          </>
+        )}
+        {closeToTray !== undefined && onCloseToTray && (
+          <>
+            <Separator />
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor={trayId}>Close to {trayName}</Label>
+              <Switch
+                id={trayId}
+                checked={closeToTray}
+                onCheckedChange={onCloseToTray}
+              />
+            </div>
+          </>
+        )}
+        <Separator />
+        <PlannedRow title="Auto-connect" />
+        <Separator />
+        <PlannedRow title="Kill switch" />
+      </CardContent>
+    </Card>
   );
 }
 

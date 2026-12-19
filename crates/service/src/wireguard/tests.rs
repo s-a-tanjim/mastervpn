@@ -64,8 +64,8 @@ pub(super) struct FakeBackend {
     /// Delete the link when this step runs, then fail it, as a concurrent
     /// `ip link del` would.
     lose_link_at: Option<&'static str>,
-    /// The request id and L2TP server of the last IPsec flush.
-    pub(super) flushed: Option<(u32, Option<std::net::Ipv4Addr>)>,
+    /// The request id of the last IPsec flush.
+    pub(super) flushed: Option<u32>,
 }
 
 impl FakeBackend {
@@ -113,12 +113,8 @@ impl super::remote::LinkBackend for FakeBackend {
             _ => Ok(None),
         }
     }
-    async fn flush_ipsec(
-        &mut self,
-        reqid: u32,
-        l2tp: Option<std::net::Ipv4Addr>,
-    ) -> Result<(), EngineError> {
-        self.flushed = Some((reqid, l2tp));
+    async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError> {
+        self.flushed = Some(reqid);
         self.step("flush_ipsec")
     }
 }

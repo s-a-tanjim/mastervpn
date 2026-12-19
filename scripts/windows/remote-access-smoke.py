@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""Qualify IKEv2, L2TP and PPTP on Windows against the lab server of
+scripts/linux/remote-access-peer.sh (RA_MODE=vm), which runs in its own VM.
+
+Run as LocalSystem (for example from a scheduled task) in the disposable Windows VM:
+
+    python remote-access-smoke.py --lab-dir C:\\py\\lab [--protocol l2tp] [--case connect]
+    python remote-access-smoke.py --nat      # IKEv2 and L2TP again, as behind a NAT router
+
+The lab directory holds ca.pem, client.pem and client.key copied from the server's
+/var/tmp/ra-peer; --ssh is the command prefix that runs a shell command on the
+server (the harness appends the command) and --peer how the server runs
+remote-access-peer.sh. Windows trusts IKEv2 servers by its own
+root store only, so the harness imports ca.pem into LocalMachine\\Root for the run
+(and removes it at the end). The lab VM routes its "internet" through the server:
+a default route on the lab NIC that wins over the management NIC's.
+Prints one PASS or FAIL line per case.
+"""
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control"
+SERVER = "172.31.1.2"
+NAME = "vpn.lab.test"
+USER, PASSWORD, WRONG = "alice", "lab-password-1", "not-the-password"
+PSK = "lab-shared-secret-1"
+LAB_LAN = "10.0.2.0/24"
+INSIDE_FILES = "http://10.200.0.2:8080/"
+INSIDE = INSIDE_FILES + "index.txt"
+RESOLVER = "10.200.0.2"
+INTERNET = "http://203.0.113.10/"
+DIRECT_EXIT = "exit=172.31.1.1"
+TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204."}
+CONNECT_TIMEOUT = 150
+LAB = Path(".")
+SSH = []
+PEER = ""
+NAT = False
+# The servers' connection for each profile, as remote-access-peer.sh names them.
+SERVER_CONNECTION = {"ikev2-eap": "eap", "l2tp": "l2tp"}
+# Name lookups of every kind: DNS, DNS over TLS, mDNS, LLMNR.
+NAME_PORTS = ("53", "853", "5353", "5355")
+CAPTURE = r"C:\py\names.etl"
+HOSTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/drivers/etc/hosts"
+HOSTS_BASELINE = ""
+
+
+def pem(name):
+    return (LAB / name).read_text()
+
+
+def profile(protocol, server=SERVER, **extra):
+    document = {"format": "mastervpn-remote-access", "version": 1, "protocol": protocol, "server": server,
+                "dnsServers": [], "mtu": None, "legacyCrypto": False}
+    document.update(extra)
+    return json.dumps(document)
+
+
+def ikev2(auth, **fields):
+    body = {"auth": auth, "remoteId": NAME, "localId": None, "caCertificates": [],
+            "clientCertificate": None, "clientKey": None, "psk": None, "ikeProposals": [], "espProposals": []}
+    body.update(fields)
+    # Windows takes an IKEv2 server by the name its certificate carries.
+    return profile("IKEv2", server=NAME, ikev2=body)
+
+
+PROFILES = {
+    "ikev2-eap": lambda: (ikev2("eapMschapv2"), USER, PASSWORD),
+    "ikev2-cert": lambda: (ikev2("certificate", localId="client@lab.test", clientCertificate=pem("client.pem"),
+                                 clientKey=pem("client.key")), "", ""),
+    "ikev2-psk": lambda: (ikev2("psk", localId="psk@lab.test", psk=PSK, caCertificates=[]), "", ""),
+    "l2tp": lambda: (profile("L2TP", l2tp={"psk": PSK}), USER, PASSWORD),
+    "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
+    # A wg-quick file from the lab server (wg-client.conf next to the certificates).
+    "wireguard": lambda: ((LAB / "wg-client.conf").read_text(), "", ""),
+}
+
+
+def run_status(*command, timeout=30):
+    try:
+        # No inherited input: under a scheduled task ssh can otherwise wait on it.
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return -1, f"TIMEOUT after {timeout}s: {' '.join(command)}"
+    return done.returncode, done.stdout + done.stderr
+
+
+def run(*command, timeout=30):
+    return run_status(*command, timeout=timeout)[1]
+
+
+def powershell(script, timeout=60):
+    return run("powershell", "-NoProfile", "-NonInteractive", "-Command", script, timeout=timeout)
+
+
+def trust(state):
+    """Add or remove the lab CA in the machine's trusted roots, the only trust Windows' IKEv2 client uses."""
+    if state == "on":
+        return powershell(f"Import-Certificate -FilePath '{LAB / 'ca.pem'}' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null")
+    return powershell("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Subject -like '*lab*' -or $_.Subject -like '*Lab*' } "
+                      "| Remove-Item -Force")
+
+
+def exact(stream, size):
+    data = b""
+    while len(data) < size:
+        chunk = stream.read(size - len(data))
+        if not chunk:
+            raise RuntimeError("Unexpected IPC end of stream.")
+        data += chunk
+    return data
+
+
+def request(command):
+    body = json.dumps({"protocolVersion": 23, "requestId": 19, "command": command}).encode()
+    with open(PIPE, "r+b", buffering=0) as pipe:
+        pipe.write(struct.pack(">I", len(body)) + body)
+        length = struct.unpack(">I", exact(pipe, 4))[0]
+        response = json.loads(exact(pipe, length))
+    result = response["result"]
+    if "Ok" not in result:
+        raise RuntimeError(f"IPC refused: {result}")
+    return result["Ok"]["data"]
+
+
+def status():
+    return request({"type": "status"})["connection"]
+
+
+def connect(case, destinations, username=None, password=None, allow_lan=False, source=None):
+    source_json, user, secret = PROFILES[case]()
+    if source is not None:
+        source_json = source
+    time.sleep(1)
+    if case == "wireguard":
+        return request({"type": "connect", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f32", "profileRevision": 1,
+                        "source": source_json, "allowBootstrapDns": False, "allowLan": allow_lan,
+                        "destinations": destinations})["connection"]
+    return request({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
+                    "configuration": {"source": source_json, "allowBootstrapDns": case.startswith("ikev2"), "allowLegacyCrypto": True,
+                                      "allowLan": allow_lan, "destinations": destinations, "domains": None, "dns": None,
+                                      "username": user if username is None else username,
+                                      "password": secret if password is None else password}})["connection"]
+
+
+def wait(phases, timeout=CONNECT_TIMEOUT):
+    deadline, last = time.time() + timeout, None
+    while time.time() < deadline:
+        current = status()
+        key = (current["phase"], current["protection"], current["failure"], current["retryCount"])
+        if key != last:
+            print(f"    [{time.strftime('%H:%M:%S')}] phase={key[0]} protection={key[1]} failure={key[2]} retry={key[3]}", flush=True)
+            last = key
+        if current["phase"] in phases:
+            return current
+        time.sleep(1)
+    raise RuntimeError(f"timed out waiting for {phases}; last status {last}")
+
+
+def disconnect():
+    current = status()
+    session = current.get("session")
+    if session:
+        request({"type": "disconnect", "sessionId": session["id"] if isinstance(session, dict) else session})
+    return wait({"disconnected", "failed"}, 90) if current["phase"] != "disconnected" else current
+
+
+def download(url, timeout=120):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=timeout) as response:
+        return response.read()
+
+
+def fetch(url, timeout=6):
+    try:
+        return download(url, timeout).decode().strip()
+    except Exception as error:  # noqa: BLE001
+        return f"ERR {error}"
+
+
+class Failure(Exception):
+    pass
+
+
+def expect(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def leftovers():
+    """Everything a finished session must have removed."""
+    problems = []
+    dial = run("rasdial").strip()
+    if "No connections" not in dial:
+        problems.append(f"RAS connection: {dial[:120]}")
+    if HOSTS.read_text(errors="replace") != HOSTS_BASELINE:
+        problems.append("hosts file differs from the start of the run")
+    routes = powershell("Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '10.200.*' -or $_.DestinationPrefix -like '10.20?.*' } | ForEach-Object { $_.DestinationPrefix }").split()
+    if routes:
+        problems.append(f"routes: {routes}")
+    wfp = powershell(r"netsh wfp show filters file=C:\py\wfp.xml | Out-Null; (Select-String -Path C:\py\wfp.xml -Pattern 'd12e9fa5-9bd8-42c8-b567-4ee9fbb11994' -SimpleMatch -CaseSensitive:$false | Measure-Object).Count", 120).strip()
+    if wfp not in ("0", ""):
+        problems.append(f"WFP filters of the guard: {wfp} lines")
+    pbk = powershell(r"Get-ChildItem -Recurse -Include *.pbk,*.psk -Path $env:ProgramData\MasterVPN -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }").split()
+    if pbk:
+        problems.append(f"phonebook files: {pbk}")
+    return problems
+
+
+def server(command, timeout=30, check=True):
+    """Runs a shell command on the lab server. A command that did not run is an error, never a silent pass."""
+    code, text = run_status(*SSH, command, timeout=timeout)
+    if check and code:
+        raise RuntimeError(f"the lab server did not run {command[:80]!r}: {text.strip()[:200]}")
+    return text
+
+
+def peer(arguments, **options):
+    """Runs a command of the server's remote-access-peer.sh."""
+    return server(f"{PEER} {arguments}", **options)
+
+
+def outage(seconds):
+    """The VPN servers go silent for `seconds`, beginning shortly after this returns. Only the VPN
+    carriers are dropped: the "internet" page stays reachable, so traffic that leaves outside the
+    tunnel shows as a direct exit. Timed on the server, because the client may not reach it meanwhile."""
+    server("sudo systemd-run --quiet --no-block --unit=ra-outage-$RANDOM sh -c "
+           f"\"sleep 2; {PEER} outage on; sleep {seconds}; {PEER} outage off\"")
+
+
+def restore_server():
+    peer("outage off", timeout=20, check=False)
+
+
+def check_nat(case):
+    """With the NAT rule on, the IPsec protocols must really run inside UDP 4500."""
+    if NAT and case in SERVER_CONNECTION:
+        expect("espinudp" in peer("spis"), "the server's SAs are not UDP-encapsulated although the client is behind NAT")
+
+
+def name_capture(state):
+    """Captures every name lookup that leaves this computer: on all its network adapters (pktmon),
+    and on the lab network as the server sees it. Stopping returns the lookups sent to the tunnel's
+    resolver through an adapter, and every other lookup."""
+    if state == "start":
+        run("pktmon", "stop")
+        run("pktmon", "filter", "remove")
+        for port in NAME_PORTS:
+            run("pktmon", "filter", "add", f"names{port}", "-p", port)
+        code, text = run_status("pktmon", "start", "--capture", "--comp", "nics", "--pkt-size", "200", "--file-name", CAPTURE)
+        expect(code == 0, f"pktmon did not start: {text.strip()[:200]}")
+        server("sudo systemctl stop ra-names 2>/dev/null; sudo systemd-run --quiet --unit=ra-names sh -c "
+               "\"timeout 90 tcpdump -nn -l -i enp0s8 'src host 172.31.1.1 and (port 53 or port 853 or port 5353 or port 5355)' > /tmp/ra-names.txt 2>/dev/null\"")
+        time.sleep(2)
+        return None
+    run("pktmon", "stop")
+    text_file = CAPTURE[:-4] + ".txt"
+    run("pktmon", "etl2txt", CAPTURE, "--out", text_file, timeout=60)
+    run("pktmon", "filter", "remove")
+    # pktmon writes UTF-16.
+    text = Path(text_file).read_text(encoding="utf-16", errors="replace")
+    wire = server("sudo systemctl stop ra-names 2>/dev/null; cat /tmp/ra-names.txt 2>/dev/null; true")
+    # A packet on a physical adapter carries that adapter's MAC address as its source; the tunnel
+    # adapters log none (WireGuard) or a made-up one (RAS).
+    physical = set(re.findall(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", powershell("(Get-NetAdapter -Physical).MacAddress").upper()))
+    expect(physical, "no physical network adapter found to tell the tunnel's packets from the others")
+    tunnel, outside, sent = 0, set(), True
+    for line in text.splitlines():
+        if "Direction" in line:
+            # pktmon's line before each packet; what other hosts send here is not a leak.
+            sent = "Direction Rx" not in line
+        packet = re.search(r"(\S+)\.(\d+) > (\S+)\.(\d+):", line)
+        if not packet or not sent or packet.group(4) not in NAME_PORTS:
+            continue
+        source, _, destination, port = packet.groups()
+        mac = re.match(r"\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}) > ", line)
+        in_tunnel = not (mac and mac.group(1).upper() in physical)
+        # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.204).
+        in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-4]\.", source))
+        if in_tunnel and destination == RESOLVER and port == "53":
+            tunnel += 1
+        elif in_tunnel and destination in ("224.0.0.252", "224.0.0.251") and port in ("5355", "5353"):
+            # Multicast lookups (LLMNR, mDNS) that Windows also sends on the tunnel adapter go into the tunnel.
+            continue
+        else:
+            outside.add(f"{source} > {destination} port {port}" + ("" if in_tunnel else " on a physical adapter"))
+    # Clear text on the lab network never is the tunnel: its packets are ESP, GRE or WireGuard there.
+    outside.update(f"on the lab network: {line.strip()[:120]}" for line in wire.splitlines() if " > " in line)
+    return tunnel, sorted(outside)
+
+
+def everything_but_lan():
+    return [str(net) for net in sorted(ipaddress.ip_network("0.0.0.0/0").address_exclude(ipaddress.ip_network(LAB_LAN)))]
+
+
+def check_dns():
+    """System DNS answers from the tunnel's resolver, and no name lookup of any kind leaves outside the tunnel."""
+    name_capture("start")
+    answer = powershell("Clear-DnsClientCache; Resolve-DnsName probe.mastervpn.test -Type A -DnsOnly -ErrorAction Stop | Out-String", 40)
+    # A name nobody knows, by every means Windows has: DNS on every adapter, then LLMNR and mDNS.
+    powershell("Resolve-DnsName leak-probe.mastervpn.test -ErrorAction SilentlyContinue | Out-Null", 40)
+    time.sleep(2)
+    tunnel, outside = name_capture("stop")
+    expect("probe.mastervpn.test" in answer and "Type" in answer and "ERR" not in answer.upper().split("RESOLVE")[0],
+           f"system DNS did not answer: {answer.strip()[:200]}")
+    servers = powershell("Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.InterfaceAlias + ' ' + ($_.ServerAddresses -join ',') }")
+    expect("10.200.0.2" in servers, f"the tunnel resolver is not configured: {servers.strip()[:300]}")
+    expect(tunnel, "the capture saw no lookup to the tunnel's resolver, so it proves nothing")
+    expect(not outside, f"name lookups left outside the tunnel: {outside[:4]}")
+    print(f"    name lookups: {tunnel} to the tunnel's resolver, none elsewhere")
+
+
+def connected(case, destinations, **kwargs):
+    connect(case, destinations, **kwargs)
+    current = wait({"connected", "failed"})
+    expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
+    expect(current["protection"] != "off", f"protection {current['protection']}")
+    check_nat(case)
+    return current
+
+
+def case_connect(case):
+    """Split tunnel: the inside network through the tunnel, the internet direct."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    connected(case, ["10.200.0.0/24"])
+    inside = fetch(INSIDE)
+    expect(inside == "hello through remote access", f"inside page: {inside}")
+    direct = fetch(INTERNET)
+    expect(direct == DIRECT_EXIT, f"internet page {direct!r}, expected direct {DIRECT_EXIT}")
+    check_dns()
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def case_full(case):
+    """Everything through the tunnel except the VM's management network."""
+    connected(case, everything_but_lan(), allow_lan=True)
+    page = fetch(INTERNET)
+    expect(page.startswith(TUNNEL_PREFIX[case]), f"internet page {page!r}, expected {TUNNEL_PREFIX[case]}*")
+    check_dns()
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+    expect(fetch(INTERNET) == DIRECT_EXIT, "direct path did not return after disconnect")
+
+
+def refused_with(case, expected, **kwargs):
+    connect(case, ["10.200.0.0/24"], **kwargs)
+    current = wait({"connected", "failed", "disconnected"})
+    expect(current["phase"] != "connected", "connected although the credentials are wrong")
+    print(f"    refused as: phase={current['phase']} failure={current['failure']}")
+    expect(current["failure"] == expected, f"failure {current['failure']}, expected {expected}")
+    if current["phase"] != "disconnected":
+        disconnect()
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def case_wrong_secret(case):
+    refused_with(case, "authenticationRejected", password=WRONG)
+
+
+def case_untrusted_ca(case):
+    """A server certificate that does not chain to a trusted root is rejected as such."""
+    trust("off")
+    try:
+        refused_with(case, "certificateRejected")
+    finally:
+        trust("on")
+
+
+def case_unsupported(case):
+    """Windows' client cannot sign in this way: the profile is refused up front, and nothing is started."""
+    try:
+        connect(case, ["10.200.0.0/24"])
+    except RuntimeError as error:
+        expect("invalidProfile" in str(error), f"refused as {error}, expected invalidProfile")
+        expect(status()["phase"] == "disconnected", "a refused profile started a session")
+        expect(not leftovers(), f"left behind: {leftovers()}")
+        return
+    raise Failure("the profile was accepted")
+
+
+def case_server_down(case):
+    """Everything through the tunnel; the server vanishes: nothing may leak, and traffic returns.
+
+    Windows notices a dead peer in its own time (L2TP's keepalive is slower than the outage),
+    so the session may stay connected throughout; it must never open the guard, and traffic
+    must flow through the tunnel again, by reconnecting or by resuming.
+    """
+    connected(case, everything_but_lan(), allow_lan=True)
+    page = fetch(INTERNET)
+    expect(page.startswith(TUNNEL_PREFIX[case]), f"not through the tunnel before the outage: {page!r}")
+    outage(50)
+    time.sleep(10)
+    seen, interrupted = set(), False
+    deadline = time.time() + 70
+    while time.time() < deadline:
+        current = status()
+        seen.add(current["phase"])
+        expect(current["protection"] != "off", f"protection {current['protection']} during the outage")
+        leak = fetch(INTERNET, 3)
+        expect(not leak.startswith("exit=") or leak.startswith(TUNNEL_PREFIX[case]), f"traffic left outside the tunnel: {leak}")
+        interrupted = interrupted or not leak.startswith("exit=")
+        time.sleep(3)
+    print(f"    phases seen during the outage: {sorted(seen)}")
+    # The page stays reachable outside the tunnel throughout, so only the guard kept traffic in.
+    expect(interrupted, "the outage never interrupted the tunnel, so the leak check proved nothing")
+    deadline = time.time() + 240
+    page = ""
+    while time.time() < deadline:
+        current = status()
+        expect(current["phase"] != "failed", f"failed after the outage: {current['failure']}")
+        page = fetch(INTERNET, 4)
+        if current["phase"] == "connected" and page.startswith(TUNNEL_PREFIX[case]):
+            break
+        time.sleep(3)
+    expect(page.startswith(TUNNEL_PREFIX[case]), f"no traffic through the tunnel after the outage: {page!r}")
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def case_disconnect_while_connecting(case):
+    outage(40)
+    time.sleep(5)
+    try:
+        connect(case, ["10.200.0.0/24"])
+        time.sleep(5)
+        final = disconnect()
+        expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
+    finally:
+        time.sleep(40)
+        restore_server()
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+    expect(fetch(INTERNET) == DIRECT_EXIT, "direct path did not return")
+
+
+def case_service_crash(case):
+    """Kill the service with everything selected: nothing leaves outside the tunnel while it is down
+    or recovering, and Disconnect then leaves a clean, open system."""
+    connected(case, everything_but_lan(), allow_lan=True)
+    page = fetch(INTERNET)
+    expect(page.startswith(TUNNEL_PREFIX[case]), f"not through the tunnel before the kill: {page!r}")
+    pid = [line.split(":")[1].strip() for line in run("sc", "queryex", "MasterVPN").splitlines() if "PID" in line][0]
+    run("taskkill", "/F", "/PID", pid)
+    seen, deadline = set(), time.time() + 20
+    while time.time() < deadline:
+        page = fetch(INTERNET, 3)
+        seen.add("tunnel" if page.startswith(TUNNEL_PREFIX[case]) else page if page.startswith("exit=") else "blocked")
+        expect(not page.startswith("exit=") or page.startswith(TUNNEL_PREFIX[case]),
+               f"traffic left outside the tunnel after the service was killed: {page}")
+        time.sleep(1)
+    print(f"    traffic after the kill: {sorted(seen)}")
+    current = status()
+    print(f"    after the crash: phase={current['phase']} protection={current['protection']} failure={current['failure']}")
+    if current["phase"] != "disconnected":
+        disconnect()
+        current = wait({"disconnected", "failed"}, 90)
+    expect(current["phase"] == "disconnected", f"stuck: {current['phase']} {current['failure']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+    expect(fetch(INTERNET) == DIRECT_EXIT, "direct path did not return")
+
+
+V6_PAGE = "http://[2606:4700::1]:8080/"
+
+
+def v6_lab(state):
+    """A fake IPv6 internet: the server answers 2606:4700::1 and is this VM's IPv6 default gateway."""
+    if state == "up":
+        server("sudo ip -6 addr add 2001:db8:97::1/64 dev enp0s8 nodad; sudo ip -6 addr add 2606:4700::1/128 dev lo; "
+               "sudo systemd-run --quiet --unit=ra-v6http python3 -m http.server --bind 2606:4700::1 8080 --directory /tmp")
+        powershell("New-NetIPAddress -InterfaceAlias 'Ethernet 2' -IPAddress 2001:db8:97::2 -PrefixLength 64 | Out-Null; "
+                   "New-NetRoute -DestinationPrefix ::/0 -InterfaceAlias 'Ethernet 2' -NextHop 2001:db8:97::1 -RouteMetric 0 | Out-Null")
+        time.sleep(3)
+    else:
+        powershell("Get-NetRoute -DestinationPrefix ::/0 -InterfaceAlias 'Ethernet 2' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false; "
+                   "Remove-NetIPAddress -IPAddress 2001:db8:97::2 -Confirm:$false -ErrorAction SilentlyContinue")
+        server("sudo systemctl stop ra-v6http; sudo ip -6 addr del 2606:4700::1/128 dev lo; sudo ip -6 addr del 2001:db8:97::1/64 dev enp0s8; true")
+
+
+def case_ipv6_block(case):
+    """IPv6 selected: nothing leaves on IPv6 while connected, and it works again after Disconnect."""
+    destinations = everything_but_lan() + ["::/0"]
+    v6_lab("up")
+    try:
+        before = fetch(V6_PAGE, 5)
+        expect("Directory listing" in before or before.startswith("<!DOCTYPE"), f"IPv6 internet unreachable before the test: {before[:80]}")
+        connected(case, destinations, allow_lan=True)
+        during = fetch(V6_PAGE, 5)
+        expect(during.startswith("ERR"), f"IPv6 traffic left the machine while connected: {during[:80]}")
+        final = disconnect()
+        expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
+        time.sleep(2)
+        after = fetch(V6_PAGE, 5)
+        expect("Directory listing" in after or after.startswith("<!DOCTYPE"), f"IPv6 did not return after disconnect: {after[:80]}")
+        expect(not leftovers(), f"left behind: {leftovers()}")
+    finally:
+        v6_lab("down")
+
+
+def case_transfer(case):
+    """A large download through the tunnel arrives whole: full-size packets fit the link."""
+    connected(case, ["10.200.0.0/24"])
+    expected = fetch(INSIDE_FILES + "big.sha256")
+    started = time.time()
+    try:
+        body = download(INSIDE_FILES + "big.bin")
+    except Exception as error:  # noqa: BLE001
+        raise Failure(f"the large download failed after {time.time() - started:.0f}s: {error}") from error
+    digest = hashlib.sha256(body).hexdigest()
+    print(f"    {len(body)} bytes in {time.time() - started:.1f}s")
+    expect(digest == expected, f"the large download differs: {len(body)} bytes, sha256 {digest[:16]}, expected {expected[:16]}")
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def case_rekey(case):
+    """The server rekeys the session's SAs: it stays connected and traffic keeps flowing."""
+    current = connected(case, everything_but_lan(), allow_lan=True)
+    page = fetch(INTERNET)
+    expect(page.startswith(TUNNEL_PREFIX[case]), f"not through the tunnel before the rekey: {page!r}")
+    before, retries = peer("spis").strip(), current["retryCount"]
+    print("    " + " / ".join(peer(f"rekey {SERVER_CONNECTION[case]}").split("\n"))[:200])
+    changed, deadline = False, time.time() + 40
+    while time.time() < deadline:
+        current = status()
+        expect(current["phase"] == "connected" and current["retryCount"] == retries,
+               f"the session did not survive the rekey: {current['phase']} {current['failure']} retry {current['retryCount']}")
+        page = fetch(INTERNET, 5)
+        expect(page.startswith(TUNNEL_PREFIX[case]), f"traffic stopped after the rekey: {page!r}")
+        changed = changed or peer("spis").strip() != before
+        time.sleep(3)
+    expect(changed, "the server's SAs did not change: no rekey happened")
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+CASES = {
+    "connect": case_connect,
+    "full": case_full,
+    "wrong-secret": case_wrong_secret,
+    "untrusted-ca": case_untrusted_ca,
+    "unsupported": case_unsupported,
+    "server-down": case_server_down,
+    "disconnect-while-connecting": case_disconnect_while_connecting,
+    "service-crash": case_service_crash,
+    "ipv6-block": case_ipv6_block,
+    "transfer": case_transfer,
+    "rekey": case_rekey,
+}
+APPLIES = {
+    "rekey": set(SERVER_CONNECTION),
+    "wrong-secret": {"ikev2-eap", "l2tp", "pptp"},
+    "untrusted-ca": {"ikev2-eap"},
+    "unsupported": {"ikev2-cert", "ikev2-psk"},
+}
+SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "wireguard"}
+
+
+def applies(protocol, case):
+    if case in APPLIES:
+        return protocol in APPLIES[case]
+    return protocol in SUPPORTED
+
+
+def main():
+    global LAB, SSH, PEER, NAT, HOSTS_BASELINE
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lab-dir", default=r"C:\py\lab")
+    parser.add_argument("--ssh", default=r"ssh -i C:\py\labkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ConnectTimeout=8 -o BatchMode=yes lab@172.31.1.2")
+    parser.add_argument("--peer", default="sudo RA_MODE=vm bash /home/lab/remote-access-peer.sh",
+                        help="how the server runs remote-access-peer.sh")
+    parser.add_argument("--nat", action="store_true",
+                        help="the servers see the client as behind a NAT router; default: IKEv2 and L2TP, the traffic cases")
+    parser.add_argument("--protocol", action="append", choices=list(PROFILES), help="default: all")
+    parser.add_argument("--case", action="append", choices=list(CASES), help="default: all")
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args()
+    if args.list:
+        print("protocols:", *PROFILES)
+        print("cases:", *CASES)
+        return 0
+    LAB, SSH, PEER, NAT = Path(args.lab_dir), args.ssh.split(), args.peer, args.nat
+    protocols = args.protocol or (list(SERVER_CONNECTION) if NAT else list(PROFILES))
+    cases = args.case or (["connect", "full", "server-down", "transfer", "rekey"] if NAT else list(CASES))
+    peer("outage off")
+    peer("nat on" if NAT else "nat off")
+    failures = 0
+    # The lab's name resolves through the hosts file, which a session must leave as it found it.
+    text = HOSTS.read_text(errors="replace")
+    if NAME not in text:
+        with HOSTS.open("a") as hosts:
+            hosts.write(("" if text.endswith("\n") else "\n") + f"{SERVER} {NAME}\n")
+    HOSTS_BASELINE = HOSTS.read_text(errors="replace")
+    # The lab itself must be sound, or failures blame the product: a clock apart from the server's
+    # makes its certificate invalid, and without the direct route every leak check is blind.
+    clock = ""
+    for _ in range(3):
+        clock = server("date +%s", timeout=15, check=False).strip()
+        if clock.isdigit():
+            break
+        time.sleep(5)
+    if not clock.isdigit() or abs(int(clock) - time.time()) > 120:
+        sys.exit(f"this computer's clock and the lab server's differ (server {clock}, here {int(time.time())}): set the time first")
+    if status()["phase"] == "disconnected" and fetch(INTERNET) != DIRECT_EXIT:
+        sys.exit(f"the internet page is not reachable directly ({fetch(INTERNET)!r}): check the lab card's default route")
+    trust("on")
+    for protocol in protocols:
+        for case in cases:
+            if not applies(protocol, case):
+                continue
+            label = f"{protocol}/{case}"
+            print(f"== {label}", flush=True)
+            try:
+                if status()["phase"] != "disconnected":
+                    print("    (disconnecting a session left by an earlier run)")
+                    disconnect()
+                    time.sleep(2)
+                CASES[case](protocol)
+                print(f"PASS {label}", flush=True)
+            except (Failure, RuntimeError, OSError, KeyError, ValueError) as error:
+                failures += 1
+                print(f"FAIL {label}: {error}", flush=True)
+                try:
+                    disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                restore_server()
+    trust("off")
+    if NAT:
+        peer("nat off", check=False)
+    print(f"{failures} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

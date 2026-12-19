@@ -32,7 +32,7 @@ export function QuitManager({
         },
         () =>
           onError(
-            "Window quit controls are unavailable. Use Quit MasterVPN in Settings to review quitting.",
+            "Window quit controls are unavailable. Use Quit MasterVPN in the sidebar.",
           ),
       ),
     [onRequest, onError],

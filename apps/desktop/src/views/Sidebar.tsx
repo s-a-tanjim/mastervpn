@@ -1,11 +1,15 @@
 import {
   Activity,
+  Github,
   LayoutDashboard,
+  LogOut,
   Network,
   Settings2,
   Waypoints,
 } from "lucide-react";
 import logo from "../../app-icon.svg";
+import { isDesktop } from "../bridge";
+import { ProjectLink } from "../ProjectLink";
 import { Badge } from "@/components/ui/badge";
 import {
   Sidebar as SidebarRoot,
@@ -18,6 +22,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarRail,
+  useSidebar,
 } from "@/components/ui/sidebar";
 
 export type Page =
@@ -34,11 +39,14 @@ export function Sidebar({
   page,
   version,
   onNavigate,
+  onQuit,
 }: {
   page: Page;
   version?: string;
   onNavigate: (page: Page) => void;
+  onQuit?: () => void;
 }) {
+  const { setOpenMobile } = useSidebar();
   return (
     <SidebarRoot collapsible="icon" variant="inset">
       <SidebarHeader>
@@ -91,14 +99,44 @@ export function Sidebar({
         </SidebarGroup>
       </SidebarContent>
 
-      <SidebarFooter className="group-data-[collapsible=icon]:hidden">
-        <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
-          <span className="network-value">v{version ?? "0.2.0"}</span>
-          {import.meta.env.DEV && (
-            <Badge variant="secondary" className="text-[10px]">
-              Development
-            </Badge>
-          )}
+      <SidebarFooter>
+        {/* An action, not a destination: kept apart from the navigation. */}
+        {isDesktop() && onQuit && (
+          <SidebarMenu>
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                tooltip="Quit MasterVPN…"
+                className="text-muted-foreground"
+                onClick={() => {
+                  // A mobile sheet would trap focus away from the dialog.
+                  setOpenMobile(false);
+                  onQuit();
+                }}
+              >
+                <LogOut />
+                <span>Quit MasterVPN…</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        )}
+        <div className="flex items-center justify-between gap-2 pr-1 pl-2 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
+          <span className="flex items-center gap-2">
+            <span className="network-value">v{version ?? "0.2.0"}</span>
+            {import.meta.env.DEV && (
+              <Badge variant="secondary" className="text-[10px]">
+                Development
+              </Badge>
+            )}
+          </span>
+          <ProjectLink
+            page="repository"
+            label="MasterVPN on GitHub"
+            variant="ghost"
+            size="icon-xs"
+            className="text-muted-foreground"
+          >
+            <Github />
+          </ProjectLink>
         </div>
       </SidebarFooter>
       <SidebarRail />

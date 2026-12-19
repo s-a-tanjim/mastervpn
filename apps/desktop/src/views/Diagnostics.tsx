@@ -1,4 +1,4 @@
-import { RefreshCw } from "lucide-react";
+import { Bug, RefreshCw } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
 import {
@@ -10,6 +10,7 @@ import {
 import { formatDuration } from "../traffic";
 import { ControllerLog } from "../ControllerLog";
 import { CopyDiagnostics } from "../CopyDiagnostics";
+import { ProjectLink } from "../ProjectLink";
 import { ReadinessRow } from "../ReadinessRow";
 import { ResolverLookups } from "@/components/app/resolvers";
 import { Badge } from "@/components/ui/badge";
@@ -46,6 +47,9 @@ export function Diagnostics({
             </CardTitle>
             <CardAction className="flex gap-2">
               <CopyDiagnostics />
+              <ProjectLink page="newIssue" label="Report issue" size="icon-sm">
+                <Bug />
+              </ProjectLink>
               <Button
                 variant="outline"
                 size="sm"

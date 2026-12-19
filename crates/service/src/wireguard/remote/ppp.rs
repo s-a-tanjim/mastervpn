@@ -86,9 +86,10 @@ maxfail 1
 /// xl2tpd's configuration: one LAC, dialled through the control FIFO once
 /// the IPsec SA is up; never in the kernel, so the SA's policy sees it.
 /// Access control with no `[lns]` section refuses every incoming tunnel.
-pub(super) fn xl2tpd_configuration(server: IpAddr, ppp_options: &Path) -> String {
+pub(super) fn xl2tpd_configuration(server: IpAddr, local: IpAddr, ppp_options: &Path) -> String {
     format!(
         "[global]
+listen-addr = {local}
 port = 1701
 force userspace = yes
 access control = yes
@@ -104,10 +105,46 @@ autodial = no
     )
 }
 
-/// The failure pppd's log describes. UNVERIFIED: the texts are pppd 2.4/2.5's.
+/// The address this computer reaches `server` from when the packet carries the
+/// session's off-tunnel `mark`, as the kernel would choose it. xl2tpd's socket
+/// must bind it: with the whole internet selected, an unmarked lookup picks the
+/// tunnel's own address, which the mark rule re-routes but cannot re-address,
+/// and the IPsec transport policy (physical address to server) then never
+/// matches and the guard drops the packets.
+pub(super) fn local_address(server: IpAddr, mark: u32) -> Result<IpAddr, EngineError> {
+    use std::os::fd::AsRawFd;
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .map_err(|_| EngineError::NotRunning)?;
+    let value = mark as libc::c_int;
+    // SAFETY: the descriptor is live; the value is a c_int of the stated size.
+    let set = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(EngineError::NotRunning);
+    }
+    socket
+        .connect((server, 1701))
+        .and_then(|()| socket.local_addr())
+        .map(|address| address.ip())
+        .ok()
+        .filter(|address| !address.is_unspecified() && address.is_ipv4())
+        .ok_or(EngineError::NotRunning)
+}
+
+/// The failure pppd's log describes. The authentication texts are pppd
+/// 2.4.9's, checked against a live server ("MS-CHAP authentication failed:
+/// Access denied", "CHAP authentication failed"); the rest are UNVERIFIED.
 pub(super) fn classify_log(log: &str) -> Option<FailureCode> {
     let has = |needles: &[&str]| needles.iter().any(|needle| log.contains(needle));
-    if has(&["authentication failed", "Authentication failed", "MS-CHAP"]) {
+    // Not a bare "MS-CHAP": pppd also logs "MS-CHAP authentication succeeded".
+    if has(&["authentication failed", "Authentication failed"]) {
         Some(FailureCode::AuthenticationRejected)
     } else if has(&[
         "MPPE required",
@@ -138,6 +175,11 @@ fn read_log(dir: &Path) -> String {
     log
 }
 
+/// Whether pppd's log in the session directory shows a refused login.
+pub(super) fn login_rejected(dir: &Path) -> bool {
+    classify_log(&read_log(dir)) == Some(FailureCode::AuthenticationRejected)
+}
+
 /// Watches the hook's reports for a PPP link.
 struct Link {
     dir: Option<PathBuf>,
@@ -145,6 +187,11 @@ struct Link {
 }
 
 impl Link {
+    /// A refused login on a link that never came up.
+    fn rejected(&self) -> bool {
+        !self.up && self.dir.as_deref().is_some_and(login_rejected)
+    }
+
     /// The report once up; a down report, or the up one vanishing, ends it.
     fn poll(&mut self) -> Result<Option<Report>, EngineError> {
         let dir = self.dir.as_deref().ok_or(EngineError::NotRunning)?;
@@ -284,7 +331,12 @@ impl L2tp {
         let conf = helpers::write_private(
             session.dir,
             "xl2tpd.conf",
-            xl2tpd_configuration(session.server, &ppp).as_bytes(),
+            xl2tpd_configuration(
+                session.server,
+                local_address(session.server, session.mark)?,
+                &ppp,
+            )
+            .as_bytes(),
         )?;
         self.link.dir = Some(session.dir.to_path_buf());
         let control = session.dir.join("l2tp-control");
@@ -325,6 +377,14 @@ impl L2tp {
             dial(&dir.join("l2tp-control")).await?;
             self.dialled = true;
             return Ok(None);
+        }
+        // pppd ends on a rejected login without running ip-down, and xl2tpd
+        // stays up: without this the attempt would time out as unreachable,
+        // a failure the controller retries.
+        if self.link.rejected() {
+            return Err(EngineError::RemoteFailure(
+                FailureCode::AuthenticationRejected,
+            ));
         }
         self.link.poll()
     }

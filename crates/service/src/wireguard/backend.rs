@@ -301,34 +301,19 @@ impl super::remote::LinkBackend for LinuxBackend {
         }
     }
 
-    async fn flush_ipsec(
-        &mut self,
-        reqid: u32,
-        l2tp: Option<std::net::Ipv4Addr>,
-    ) -> Result<(), EngineError> {
+    async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError> {
         let ip = trusted_program(&["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"])?;
         let reqid_text = reqid.to_string();
         run_cleanup(&ip, &["xfrm", "state", "deleteall", "reqid", &reqid_text]).await?;
-        let Some(server) = l2tp else {
-            return Ok(());
-        };
-        // Only the transport-mode policies of our reqid: another program's
-        // L2TP policies for the same server stay.
-        let server = format!("{server}/32");
-        for (end, port) in [("dst", "dport"), ("src", "sport")] {
-            let listing = run_cleanup(
-                &ip,
-                &[
-                    "-o", "xfrm", "policy", "list", end, &server, "proto", "udp", port, "1701",
-                ],
-            )
-            .await?;
-            let listing =
-                std::str::from_utf8(&listing).map_err(|_| EngineError::CleanupIncomplete)?;
-            for delete in owned_l2tp_policies(listing, reqid) {
-                let delete: Vec<&str> = delete.iter().map(String::as_str).collect();
-                run_cleanup(&ip, &delete).await?;
-            }
+        // Policies outlive a charon that was killed rather than terminated:
+        // IKEv2's tunnel-mode ones on our xfrm interface and L2TP's
+        // transport-mode ones. Only those of our reqid go; another program's
+        // policies, for the same server too, stay.
+        let listing = run_cleanup(&ip, &["-o", "xfrm", "policy", "list"]).await?;
+        let listing = std::str::from_utf8(&listing).map_err(|_| EngineError::CleanupIncomplete)?;
+        for delete in owned_policies(listing, reqid) {
+            let delete: Vec<&str> = delete.iter().map(String::as_str).collect();
+            run_cleanup(&ip, &delete).await?;
         }
         Ok(())
     }
@@ -347,8 +332,9 @@ async fn run_cleanup(
 
 /// `ip xfrm policy delete` arguments for each policy of `ip -o xfrm policy
 /// list` output (a policy a line, `\` between its parts) whose template
-/// carries `reqid`. A policy whose selector cannot be repeated is skipped.
-fn owned_l2tp_policies(listing: &str, reqid: u32) -> Vec<Vec<String>> {
+/// carries `reqid`, with its `if_id` when it has one. A policy whose
+/// selector cannot be repeated is skipped.
+fn owned_policies(listing: &str, reqid: u32) -> Vec<Vec<String>> {
     const SELECTOR: &[&str] = &["src", "dst", "proto", "sport", "dport", "dev"];
     let reqid = reqid.to_string();
     let value = |tokens: &[&str], key: &str| {
@@ -397,6 +383,13 @@ fn owned_l2tp_policies(listing: &str, reqid: u32) -> Vec<Vec<String>> {
         args.extend(selector.iter().map(|&token| token.to_owned()));
         if let Some(ptype) = value(info, "ptype").filter(|ptype| !ptype.starts_with('-')) {
             args.extend(["ptype".to_owned(), ptype]);
+        }
+        // IKEv2's policies belong to our xfrm interface: the delete must name it.
+        if let Some(if_id) = value(templates, "if_id").filter(|id| {
+            id.strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) {
+            args.extend(["if_id".to_owned(), if_id]);
         }
         deletes.push(args);
     }
@@ -864,7 +857,7 @@ mod tests {
         );
         let words = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
         assert_eq!(
-            owned_l2tp_policies(listing, 4242),
+            owned_policies(listing, 4242),
             [
                 words(
                     "xfrm policy delete dir out src 192.0.2.5/32 dst 203.0.113.10/32 \
@@ -876,10 +869,33 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(owned_l2tp_policies(listing, 7).len(), 1);
+        assert_eq!(owned_policies(listing, 7).len(), 1);
+        // IKEv2's tunnel-mode policies carry the xfrm interface's id (iproute2
+        // 6.1 output): the delete names it, and an odd id is not repeated.
+        let ikev2 = concat!(
+            "src 10.201.0.1/32 dst 0.0.0.0/0 \\\tdir out priority 383615 \\\ttmpl src 172.31.1.1 dst 172.31.1.2\t\tproto esp spi 0xc7b4feb0 reqid 99 mode tunnel\tif_id 0x6d1cdbde\n",
+            "src 0.0.0.0/0 dst 10.201.0.1/32 \\\tdir fwd priority 383615 \\\ttmpl src 172.31.1.2 dst 172.31.1.1\t\tproto esp reqid 99 mode tunnel\tif_id 0x6d1cdbde\n",
+            "src 0.0.0.0/0 dst 10.201.0.2/32 \\\tdir in priority 383615 \\\ttmpl src 172.31.1.2 dst 172.31.1.1\t\tproto esp reqid 98 mode tunnel\tif_id 0x6d1cdbde\n",
+        );
+        assert_eq!(
+            owned_policies(ikev2, 99),
+            [
+                words(
+                    "xfrm policy delete dir out src 10.201.0.1/32 dst 0.0.0.0/0 if_id 0x6d1cdbde"
+                ),
+                words(
+                    "xfrm policy delete dir fwd src 0.0.0.0/0 dst 10.201.0.1/32 if_id 0x6d1cdbde"
+                ),
+            ]
+        );
+        assert!(
+            owned_policies(&ikev2.replace("0x6d1cdbde", "bad;id"), 99)
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "if_id"))
+        );
         // A reqid is matched whole, never as a prefix.
-        assert!(owned_l2tp_policies(listing, 42).is_empty());
-        assert!(owned_l2tp_policies("", 4242).is_empty());
+        assert!(owned_policies(listing, 42).is_empty());
+        assert!(owned_policies("", 4242).is_empty());
         // Without a template or a repeatable selector nothing is deleted.
         for odd in [
             "src 192.0.2.5/32 dst 203.0.113.10/32 \\\tdir out priority 1 ptype main \\",
@@ -888,7 +904,7 @@ mod tests {
             "src -x dst 203.0.113.10/32 \\\tdir out \\\ttmpl reqid 4242",
             "src 192.0.2.5/32 dst 203.0.113.10/32 \\\tdir sideways \\\ttmpl reqid 4242",
         ] {
-            assert!(owned_l2tp_policies(odd, 4242).is_empty(), "{odd}");
+            assert!(owned_policies(odd, 4242).is_empty(), "{odd}");
         }
     }
 

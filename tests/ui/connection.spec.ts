@@ -595,7 +595,6 @@ test("quitting explains retained protection and requires explicit confirmation w
 }) => {
   await networkFixture(page, true);
   await page.goto("/");
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("button", { name: "Quit MasterVPN…" }).click();
   const dialog = page.getByRole("dialog", { name: "Quit MasterVPN?" });
   await expect(dialog).toBeVisible();

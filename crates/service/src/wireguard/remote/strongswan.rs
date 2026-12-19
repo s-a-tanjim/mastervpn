@@ -67,6 +67,9 @@ pub(super) fn configuration(dir: &Path, mark: u32) -> String {
     kernel-netlink {{
       fwmark = !{mark}
     }}
+    updown {{
+      dns_handler = yes
+    }}
   }}
 }}
 "

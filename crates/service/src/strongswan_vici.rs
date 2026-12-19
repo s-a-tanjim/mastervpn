@@ -107,7 +107,8 @@ impl Vici {
 }
 
 /// The failure charon's log describes, read from the lines of a failed
-/// `initiate`. UNVERIFIED: the texts are charon 5.9's.
+/// `initiate`. The texts are charon 5.9's; the EAP-MSCHAPv2 rejection was
+/// checked against 5.9.13 (a failed login also logs a retransmit first).
 pub(crate) fn classify(log: &[String]) -> FailureCode {
     let has = |needles: &[&str]| {
         log.iter()
@@ -117,6 +118,9 @@ pub(crate) fn classify(log: &[String]) -> FailureCode {
         "AUTHENTICATION_FAILED",
         "EAP_FAILURE",
         "EAP method EAP_MSCHAPV2 failed",
+        // charon 5.9.13 client, wrong password (verified against a live server).
+        "EAP_MSCHAPV2 method failed",
+        "ERROR_AUTHENTICATION_FAILURE",
         "MS-CHAPv2 authentication failed",
         "pre-shared key mismatch",
     ]) {

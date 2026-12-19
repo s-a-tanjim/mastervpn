@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INVALID_HANDLE, NO_ERROR},
@@ -263,6 +264,7 @@ unsafe extern "system" fn notify(
 pub struct Dial {
     handle: HRASCONN,
     number: u32,
+    started: Instant,
 }
 
 /// A connection's state and its error, if any.
@@ -319,7 +321,11 @@ impl Dial {
             }
             return Err(code);
         }
-        Ok(Self { handle, number })
+        Ok(Self {
+            handle,
+            number,
+            started: Instant::now(),
+        })
     }
 
     pub fn handle(&self) -> HRASCONN {
@@ -330,6 +336,12 @@ impl Dial {
     /// `ERROR_INVALID_HANDLE` once the connection is gone.
     pub fn status(&self) -> Result<Status, u32> {
         status(self.handle)
+    }
+
+    /// RAS may not know the handle yet, so `ERROR_INVALID_HANDLE` from
+    /// [`Dial::status`] does not yet mean the connection is gone.
+    pub fn registering(&self) -> bool {
+        plan::registering(self.started.elapsed(), self.reported_error())
     }
 
     /// A failure the dial's callback recorded.

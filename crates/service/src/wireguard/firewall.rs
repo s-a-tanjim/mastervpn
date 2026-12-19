@@ -1583,6 +1583,7 @@ impl Snapshot {
                     {
                         *code = json!(PORT_UNREACHABLE);
                     }
+                    normalize_ipsec_policy_number(expression);
                     normalize_interface_index(expression, |name| {
                         let name = std::ffi::CString::new(name).ok()?;
                         // nft 1.0.x renders oif/iif indices as names even with -n.
@@ -1639,6 +1640,21 @@ fn same_listing(actual: Vec<Value>, expected: Vec<Value>) -> bool {
                 .map(|at| declarations.swap_remove(at))
                 .is_some()
         })
+}
+
+/// nft 1.0.9 lists `ipsec out reqid N` with the default policy number
+/// (`"spnum": 0`) that the rule was written without. Other numbers are kept,
+/// so a changed rule still fails verification.
+fn normalize_ipsec_policy_number(expression: &mut Value) {
+    if let Some(ipsec) = expression
+        .get_mut("match")
+        .and_then(|condition| condition.get_mut("left"))
+        .and_then(|left| left.get_mut("ipsec"))
+        .and_then(Value::as_object_mut)
+        && ipsec.get("spnum") == Some(&json!(0))
+    {
+        ipsec.remove("spnum");
+    }
 }
 
 fn normalize_interface_index(

@@ -1254,6 +1254,24 @@ async fn the_dns_refusal_verifies_with_its_code_listed_by_number_or_name() {
     firewall.verify(id, &policy, None).await.unwrap();
 }
 
+#[test]
+fn the_default_ipsec_policy_number_nft_lists_is_not_a_change() {
+    let written = json!({"match": {"op": "==", "left": {"ipsec": {"key": "reqid", "dir": "out"}}, "right": 77}});
+    let mut listed = written.clone();
+    listed["match"]["left"]["ipsec"]["spnum"] = json!(0);
+    normalize_ipsec_policy_number(&mut listed);
+    assert_eq!(listed, written);
+    // Any other policy number is a different rule.
+    let mut other = written.clone();
+    other["match"]["left"]["ipsec"]["spnum"] = json!(1);
+    normalize_ipsec_policy_number(&mut other);
+    assert_ne!(other, written);
+    // Expressions without an ipsec match are untouched.
+    let mut accept = json!({"accept": null});
+    normalize_ipsec_policy_number(&mut accept);
+    assert_eq!(accept, json!({"accept": null}));
+}
+
 #[tokio::test]
 async fn a_changed_guard_is_replaced_by_block_and_removed_by_release() {
     let id = Uuid::new_v4();

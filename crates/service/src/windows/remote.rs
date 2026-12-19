@@ -58,6 +58,7 @@ use std::{
 };
 use tokio::sync::watch;
 use windows_sys::Win32::{
+    Foundation::ERROR_INVALID_HANDLE,
     NetworkManagement::{
         Ndis::NET_LUID_LH,
         Rras::{RASCS_Connected, RASCS_Disconnected, RASCS_PAUSED},
@@ -119,6 +120,8 @@ pub struct WindowsRemote {
     /// The server's address, kept for every retry of the session.
     server: Option<IpAddr>,
     target: Option<DialTarget>,
+    /// The protocol being dialled: RAS error codes are read by it.
+    protocol: Option<RemoteProtocol>,
     phonebook: PathBuf,
     journal: Option<Journal>,
     persistence: Persistence,
@@ -134,6 +137,7 @@ impl WindowsRemote {
             guard: None,
             server: None,
             target: None,
+            protocol: None,
             phonebook: ras::phonebook(),
             journal,
             // As for the other engines: protection outlives a crash.
@@ -249,7 +253,9 @@ impl WindowsRemote {
             ras::pin_hosts(*address, name)
                 .map_err(failed("Pinning the server in the hosts file"))?;
         }
-        let entry = plan::entry_plan(config.protocol(), &target.phone);
+        let protocol = config.protocol();
+        self.protocol = Some(protocol);
+        let entry = plan::entry_plan(protocol, &target.phone);
         ras::write_entry(&self.phonebook, &entry).map_err(failed("Writing the phonebook"))?;
         if let Some(psk) = config.profile.l2tp_psk() {
             ras::set_psk(&self.phonebook, psk).map_err(failed("Storing the pre-shared key"))?;
@@ -257,7 +263,7 @@ impl WindowsRemote {
         let dial = ras::Dial::start(&self.phonebook, &config.username, &config.password).map_err(
             |code| {
                 crate::log_error!("engine", "RAS refused to dial: error {code}.");
-                plan::failure(code)
+                plan::failure(code, Some(protocol))
             },
         )?;
         self.dial = Some(dial);
@@ -279,10 +285,11 @@ impl WindowsRemote {
         let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
         let failed = |code: u32| {
             crate::log_error!("engine", "RAS reported error {code}.");
-            plan::failure(code)
+            plan::failure(code, self.protocol)
         };
         let status = match dial.status() {
             Ok(status) => status,
+            Err(ERROR_INVALID_HANDLE) if dial.registering() => return Ok(false),
             Err(code) => {
                 return Err(match dial.reported_error() {
                     Some(error) => failed(error),
@@ -394,12 +401,49 @@ impl WindowsRemote {
             return Err(FailureCode::ProtectionLost);
         }
         let link = self.link.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let present =
-            net::routes_on(link.luid).map_err(|_| FailureCode::PolicyVerificationFailed)?;
-        if !link.routes.iter().all(|route| present.contains(route)) {
+        let present = net::routes_on(link.luid).map_err(|error| {
+            crate::log_warn!("engine", "Reading the connection's routes failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        })?;
+        let missing = link
+            .routes
+            .iter()
+            .filter(|route| !present.contains(route))
+            .count();
+        if missing != 0 {
+            crate::log_warn!(
+                "engine",
+                "{missing} of the connection's {} routes are missing.",
+                link.routes.len()
+            );
             return Err(FailureCode::PolicyVerificationFailed);
         }
         Ok(())
+    }
+
+    /// The host check of a connected session. Windows takes a connection's
+    /// interface and routes away a moment before RAS reports the connection
+    /// as ended (seen with IKEv2 behind NAT when the server went silent). The
+    /// route check then fails first, but the ended connection is the cause,
+    /// and unlike a changed route table it is retried. So a failed route
+    /// check waits briefly for RAS's own answer; otherwise it stands. A guard
+    /// that fails its check is reported at once.
+    async fn verify_connected(&self, cancel: &watch::Receiver<bool>) -> Result<(), FailureCode> {
+        const GRACE: Duration = Duration::from_secs(6);
+        let Err(error) = self.verify_host() else {
+            return Ok(());
+        };
+        if error != FailureCode::PolicyVerificationFailed {
+            return Err(error);
+        }
+        let deadline = tokio::time::Instant::now() + GRACE;
+        while tokio::time::Instant::now() < deadline && !*cancel.borrow() {
+            if !self.progress()? {
+                return Err(FailureCode::Transport);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(error)
     }
 
     fn sample(&mut self) -> Result<CounterSample, FailureCode> {
@@ -570,7 +614,7 @@ impl crate::executor::Platform for WindowsRemote {
         connected: bool,
         depth: Depth,
         _config: Option<&RemoteAccessConfiguration>,
-        _cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
         if (depth == Depth::Full || !connected) && !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
@@ -582,7 +626,7 @@ impl crate::executor::Platform for WindowsRemote {
             return Err(FailureCode::Transport);
         }
         if depth == Depth::Full {
-            self.verify_host()?;
+            self.verify_connected(&cancel).await?;
         }
         self.sample().map(Some)
     }

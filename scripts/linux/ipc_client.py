@@ -44,7 +44,7 @@ def request(uid, command):
                 require(response["protocolVersion"] == 23 and response["requestId"] == 19, "Invalid response identity.")
                 result = response["result"]
                 if "Ok" in result:
-                    expected = "authentication" if command["type"] == "authentication" else "status"
+                    expected = {"authentication": "authentication", "logs": "logs"}.get(command["type"], "status")
                     require(result["Ok"]["type"] == expected, "Unexpected IPC reply type.")
                     result = {"Ok": result["Ok"]["data"]}
                 output = {"response": result}

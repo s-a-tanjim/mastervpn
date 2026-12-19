@@ -5,6 +5,7 @@ mod direct;
 mod edit_tests;
 #[cfg(test)]
 mod import_tests;
+mod links;
 mod network;
 mod quit;
 mod store;
@@ -546,6 +547,7 @@ pub fn run() {
             quit::cancel_desktop_quit,
             quit::confirm_desktop_quit,
             diagnostics::diagnostics_report,
+            links::open_project_page,
             preview_import,
             complete_import,
             complete_import_files,

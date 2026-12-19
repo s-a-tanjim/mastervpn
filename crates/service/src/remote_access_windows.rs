@@ -15,7 +15,7 @@ use mastervpn_core::{
     connection::model::FailureCode,
     remote_access::{RemoteAccessProfile, RemoteProtocol, Server},
 };
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Duration};
 
 /// The one entry of the service's private phonebook.
 pub const ENTRY: &str = "MasterVPN";
@@ -357,8 +357,12 @@ impl Total {
 
 /// What a RAS error code means for the connection. Only `transport` and
 /// `peerUnreachable` are retried.
-pub fn failure(code: u32) -> FailureCode {
+pub fn failure(code: u32, protocol: Option<RemoteProtocol>) -> FailureCode {
     match code {
+        // How IKEv2's EAP-MSCHAPv2 ends when the server fails the login
+        // (seen on Windows 11). For L2TP and PPTP it stays RAS's own
+        // internal error.
+        645 if protocol == Some(RemoteProtocol::Ikev2) => FailureCode::AuthenticationRejected,
         // The username and password, or L2TP's pre-shared key, were refused.
         691 | 789 => FailureCode::AuthenticationRejected,
         // IKE credentials refused, or no certificate IKE accepts.
@@ -373,6 +377,18 @@ pub fn failure(code: u32) -> FailureCode {
         800 | 868 => FailureCode::EndpointResolutionFailed,
         _ => FailureCode::EngineFailed,
     }
+}
+
+/// How long after an asynchronous `RasDialW` returns RAS may still answer
+/// `ERROR_INVALID_HANDLE` for the new connection: it registers the handle a
+/// moment after the dial starts (seen on Windows 11).
+pub const REGISTRATION_GRACE: Duration = Duration::from_secs(3);
+
+/// Whether `ERROR_INVALID_HANDLE` for a dial is still RAS registering it,
+/// not the connection being gone: only within the grace, and never once the
+/// dial's callback has recorded an error.
+pub fn registering(since_dial: Duration, reported_error: Option<u32>) -> bool {
+    since_dial < REGISTRATION_GRACE && reported_error.is_none()
 }
 
 /// A dial that paused for input the service cannot give.
@@ -729,8 +745,27 @@ mod tests {
             (623, FailureCode::EngineFailed),
             (0, FailureCode::EngineFailed),
         ] {
-            assert_eq!(failure(code), expected, "{code}");
+            for protocol in [None, Some(RemoteProtocol::L2tp), Some(RemoteProtocol::Pptp)] {
+                assert_eq!(failure(code, protocol), expected, "{code}");
+            }
         }
+        // 645 is a refused login only for IKEv2.
+        assert_eq!(
+            failure(645, Some(RemoteProtocol::Ikev2)),
+            FailureCode::AuthenticationRejected
+        );
+        for protocol in [None, Some(RemoteProtocol::L2tp), Some(RemoteProtocol::Pptp)] {
+            assert_eq!(failure(645, protocol), FailureCode::EngineFailed);
+        }
+        assert_eq!(
+            failure(691, Some(RemoteProtocol::Ikev2)),
+            FailureCode::AuthenticationRejected
+        );
+        // RAS not knowing a new dial's handle is tolerated only briefly, and
+        // never after the dial reported an error.
+        assert!(registering(Duration::from_millis(50), None));
+        assert!(!registering(Duration::from_millis(50), Some(691)));
+        assert!(!registering(REGISTRATION_GRACE, None));
         assert_eq!(
             paused_failure(flags::RASCS_PASSWORD_EXPIRED),
             FailureCode::AuthenticationRejected
