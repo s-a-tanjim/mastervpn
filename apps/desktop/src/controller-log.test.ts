@@ -6,6 +6,7 @@ import {
   logText,
   mergeBatch,
   visibleLines,
+  withDays,
   type LogLine,
 } from "./controller-log";
 
@@ -86,6 +87,52 @@ describe("controller log", () => {
       "Some records were dropped before they could be read.",
       "record 9",
     ]);
+  });
+
+  it("narrows to records whose source or message has the text", () => {
+    let log = mergeBatch(EMPTY_LOG, batch([record(1), record(2, "debug")], 2));
+    log = mergeBatch(log, batch([record(12, "error")], 12, true));
+    expect(text(visibleLines(log.lines, "debug", " RECORD 1 "))).toEqual([
+      "record 1",
+      "record 12",
+    ]);
+    expect(text(visibleLines(log.lines, "info", "record 2"))).toEqual([]);
+    expect(visibleLines(log.lines, "debug", "session")).toHaveLength(3);
+  });
+
+  it("names the day where it changes, except a first day of today", () => {
+    const at = (sequence: number, date: Date): LogRecord => ({
+      ...record(sequence),
+      unixMillis: String(date.getTime()),
+    });
+    const now = new Date(2026, 11, 19, 10, 0, 0);
+    const lines = mergeBatch(
+      EMPTY_LOG,
+      batch(
+        [
+          at(1, new Date(2026, 11, 16, 23, 59, 59)),
+          at(2, new Date(2026, 11, 18, 0, 0, 0)),
+          at(3, new Date(2026, 11, 18, 22, 0, 0)),
+          at(4, new Date(2026, 11, 19, 9, 0, 0)),
+        ],
+        4,
+      ),
+    ).lines;
+    const rows = withDays(lines, now.getTime());
+    expect(rows.map((row) => row.kind)).toEqual([
+      "day",
+      "record",
+      "day",
+      "record",
+      "record",
+      "day",
+      "record",
+    ]);
+    const days = rows.flatMap((row) => (row.kind === "day" ? [row.text] : []));
+    expect(days[0]).toMatch(/16/);
+    expect(days.slice(1)).toEqual(["Yesterday", "Today"]);
+    expect(new Set(rows.map((row) => row.key)).size).toBe(rows.length);
+    expect(withDays(lines.slice(3), now.getTime())).toEqual(lines.slice(3));
   });
 
   it("copies lines as plain text", () => {

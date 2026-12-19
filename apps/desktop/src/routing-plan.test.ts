@@ -813,6 +813,9 @@ describe("domain rules", () => {
       ["*.BÜCHER.example", "*.xn--bcher-kva.example"],
       ["a-b.c1.test", "a-b.c1.test"],
       [`${"a".repeat(63)}.test`, `${"a".repeat(63)}.test`],
+      ["Microsoft.", "microsoft"],
+      ["*.google", "*.google"],
+      ["グーグル", "xn--qcka1pmc"],
     ])
       expect(readEntry(text), text).toEqual({ kind: "name", value });
     for (const [text, value] of [
@@ -831,6 +834,7 @@ describe("domain rules", () => {
       ["com", "bare"],
       ["*.com", "bare"],
       ["intranet.", "bare"],
+      ["microsofts", "bare"],
       ["a*.example.com", "wildcard"],
       ["www.*.example.com", "wildcard"],
       ["**.example.com", "wildcard"],
@@ -1391,16 +1395,22 @@ describe("routing groups", () => {
     const compiled = compileRouting(
       {
         fallback: "direct",
-        rules: [
-          grouped("a", "", "tunnel", ids.slice(0, MAX_RULE_GROUPS)),
-          grouped("b", "", "tunnel", ids.slice(MAX_RULE_GROUPS)),
-        ],
+        rules: Array.from(
+          { length: Math.ceil(ids.length / MAX_RULE_GROUPS) },
+          (_, index) =>
+            grouped(
+              `d${index}`,
+              "",
+              "tunnel",
+              ids.slice(index * MAX_RULE_GROUPS, (index + 1) * MAX_RULE_GROUPS),
+            ),
+        ),
       },
       openvpn,
     );
     expect(compiled.valid).toBe(true);
     expect(compiled.domains?.tunnel.length).toBe(
-      builtinGroups().reduce((sum, group) => sum + group.entries.length, 0),
+      new Set(builtinGroups().flatMap((group) => group.entries)).size,
     );
   });
 

@@ -396,7 +396,7 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
   });
 });
 
-test("hostname lookup requires fresh approval before a WireGuard connect request", async ({
+test("hostname lookup is ticked to begin with and a WireGuard connect request needs it", async ({
   page,
 }) => {
   await networkFixture(page, false, false, true);
@@ -407,22 +407,20 @@ test("hostname lookup requires fresh approval before a WireGuard connect request
   const approval = dialog.getByLabel(
     "Allow system DNS lookup for this connection",
   );
-  await expect(approval).not.toBeChecked();
-  await expect(
-    dialog.getByRole("button", { name: "Connect", exact: true }),
-  ).toBeDisabled();
-  await expect(dialog).toContainText(
-    "traffic protection is off during this step",
-  );
+  const submit = dialog.getByRole("button", { name: "Connect", exact: true });
+  await expect(approval).toBeChecked();
+  await expect(submit).toBeEnabled();
+  await expect(dialog).toContainText("traffic protection is off");
+  // Cleared, nothing can be sent; reopening starts ticked again.
+  await approval.uncheck();
+  await expect(submit).toBeDisabled();
   expect(
     await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
   ).toEqual([]);
-  await approval.check();
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await connect.click();
-  await expect(approval).not.toBeChecked();
-  await approval.check();
+  await expect(approval).toBeChecked();
   await dialog.getByRole("button", { name: "Connect", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect(
@@ -668,7 +666,7 @@ test("Stay after a native close preserves the unsubmitted credential form", asyn
   await quit.getByRole("button", { name: "Stay", exact: true }).click();
 });
 
-test("OpenVPN hostname approval resets on server changes and reopening", async ({
+test("OpenVPN hostname lookup is ticked again on server changes and reopening", async ({
   page,
 }) => {
   await networkFixture(page, false, true);
@@ -680,18 +678,18 @@ test("OpenVPN hostname approval resets on server changes and reopening", async (
     "Allow system DNS lookup for this connection",
   );
   const connect = dialog.getByRole("button", { name: "Connect", exact: true });
-  await expect(approval).not.toBeChecked();
+  await expect(approval).toBeChecked();
+  await approval.uncheck();
   await expect(connect).toBeDisabled();
-  await approval.check();
   await dialog.getByLabel("VPN server").selectOption("1");
   await expect(approval).not.toBeVisible();
   await dialog.getByLabel("VPN server").selectOption("2");
-  await expect(approval).not.toBeChecked();
-  await approval.check();
+  await expect(approval).toBeChecked();
+  await approval.uncheck();
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await dialog.getByLabel("VPN server").selectOption("2");
-  await expect(approval).not.toBeChecked();
+  await expect(approval).toBeChecked();
   await dialog.getByLabel("Username", { exact: true }).fill("synthetic-user");
   await dialog
     .getByLabel("Password", { exact: true })
@@ -699,7 +697,6 @@ test("OpenVPN hostname approval resets on server changes and reopening", async (
   await dialog
     .getByLabel("Provider code", { exact: true })
     .fill("synthetic-code");
-  await approval.check();
   await connect.click();
   await expect(dialog).not.toBeVisible();
   const calls = await page.evaluate(
@@ -960,6 +957,37 @@ test("restores a controller-owned session without importing its missing profile"
   await expect(
     page.getByRole("heading", { name: "Add your first connection" }),
   ).toBeVisible();
+});
+
+test("the traffic choice a profile last connected with is selected the next time", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  const connect = page.getByRole("button", { name: "Connect", exact: true });
+  await connect.click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  const traffic = dialog.getByLabel("Traffic to protect");
+  const destinations = dialog.getByLabel("Protected destinations");
+  const submit = dialog.getByRole("button", { name: "Connect", exact: true });
+  await expect(traffic).toHaveValue("profile");
+  // A rejected choice is not kept.
+  await traffic.selectOption("selected");
+  await destinations.fill("invalid");
+  await submit.click();
+  await expect(dialog.getByRole("alert")).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await connect.click();
+  await expect(traffic).toHaveValue("profile");
+  await traffic.selectOption("selected");
+  await destinations.fill("10.8.0.0/24");
+  await submit.click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(connect).toBeEnabled();
+  await connect.click();
+  await expect(traffic).toHaveValue("selected");
+  await expect(destinations).toHaveValue("10.8.0.0/24");
 });
 
 test("local network access is sent with the connection and remembered for the profile", async ({

@@ -48,7 +48,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (23). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (24). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import catalog from "./domain-groups.json";
 import {
+  BRAND_TOP_LEVEL,
   BUILTIN,
   MAX_PATTERNS,
   builtinGroups,
@@ -60,6 +61,18 @@ describe("built-in groups", () => {
     expect(total).toBeLessThanOrEqual(MAX_PATTERNS);
   });
 
+  it("names every brand top-level domain whole, and no other", () => {
+    const bare = new Set(
+      groups.flatMap((group) =>
+        group.entries.filter((name) => !name.includes(".")),
+      ),
+    );
+    expect([...bare].sort()).toEqual([...BRAND_TOP_LEVEL]);
+    expect(
+      groups.find((group) => group.id === "builtin:microsoft")?.entries,
+    ).toEqual(expect.arrayContaining(["microsoft", "office", "azure"]));
+  });
+
   it("keeps a list offered as its own group out of its parent", () => {
     const entries = (id: string) =>
       groups.find((group) => group.id === id)?.entries ?? [];
@@ -68,5 +81,35 @@ describe("built-in groups", () => {
     expect(entries("builtin:github")).toContain("github.com");
     expect(entries("builtin:microsoft")).not.toContain("github.com");
     expect(entries("builtin:microsoft")).not.toContain("linkedin.com");
+    expect(entries("builtin:amazon")).toContain("amazon.com");
+    expect(entries("builtin:amazon")).not.toContain("amazonaws.com");
+  });
+
+  it("shares names only between a group and the one it is within", () => {
+    const byId = new Map(groups.map((group) => [group.id, group]));
+    for (const child of groups) {
+      if (!child.within) continue;
+      const parent = byId.get(child.within);
+      expect(parent, child.id).toBeDefined();
+      expect(parent?.within, child.id).toBeUndefined();
+      const names = new Set(parent?.entries);
+      expect(
+        child.entries.filter(
+          (name) => !names.has(name) && !covered(name, names),
+        ),
+        child.id,
+      ).toEqual([]);
+    }
+    const owners = new Map<string, string[]>();
+    for (const group of groups)
+      for (const name of group.entries)
+        owners.set(name, [...(owners.get(name) ?? []), group.id]);
+    const related = (one: string, other: string) =>
+      byId.get(one)?.within === other || byId.get(other)?.within === one;
+    const shared = [...owners].filter(
+      ([, ids]) =>
+        ids.length > 2 || (ids.length === 2 && !related(ids[0], ids[1])),
+    );
+    expect(shared).toEqual([]);
   });
 });

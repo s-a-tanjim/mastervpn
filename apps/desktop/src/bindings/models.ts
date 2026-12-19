@@ -367,7 +367,17 @@ export type TrafficStatistics = {
 
 export type ConnectionTransition = {
   sequence: string;
+  /**
+   * Since the controller started, on a clock that never steps: use it to
+   * order transitions and to measure between them.
+   */
   elapsedMillis: string;
+  /**
+   * The system clock when the transition was recorded, in Unix
+   * milliseconds. For display only; the clock can be set or stepped.
+   * Absent when the clock reads earlier than 1970.
+   */
+  unixMillis: string | null;
   phase: ConnectionPhase;
   protection: ProtectionState;
   cleanupRequired: boolean;

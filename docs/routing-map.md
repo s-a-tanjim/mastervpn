@@ -6,7 +6,7 @@ One map serves every VPN profile. It lives in the desktop app (`apps/desktop/src
 
 - **Exits:** **Tunnel** (whichever VPN is connected), one exit per profile, and **Direct**.
 - **Destinations** hold CIDRs, hostnames and [groups](routing-groups.md), and are wired to one exit or left unwired. **Everything else** is wired to an exit too.
-- `example.com` matches the name and its subdomains; `*.example.com` matches subdomains only. A URL is read as its hostname and the path is ignored, with a note.
+- `example.com` matches the name and its subdomains; `*.example.com` matches subdomains only. A URL is read as its hostname and the path is ignored, with a note. A single label is refused except a brand top-level domain such as `microsoft` (every `*.microsoft` name; list in [routing groups](routing-groups.md)).
 - One controller session runs at a time, so the map only decides what each profile gets when it is the one connected.
 
 ## What a profile gets

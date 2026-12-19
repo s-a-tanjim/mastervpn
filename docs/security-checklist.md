@@ -55,7 +55,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **INP-1** Every parser is size-bounded and allow-list based. An unknown directive is refused, not skipped, apart from the documented ignored set.
 - **INP-2** Import executes nothing, opens no path named in the file and resolves no name. Hooks, scripts, plugins, management interfaces and nested configurations are refused.
 - **INP-3** Errors do not echo input. Names and prompts shown in the window, tray or logs are length-bounded and free of control and bidirectional characters.
-- **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for.
+- **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for. The desktop shows the DNS-lookup consent ticked; clearing it blocks Connect.
 - **INP-5** Parsers of attacker-reachable bytes (profiles, IPC frames, DNS messages, pushed options, helper reports) cannot panic and have malformed-input tests.
 
 ## 5. Hostile server

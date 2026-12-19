@@ -1,20 +1,19 @@
-import { Fragment, useState } from "react";
+import { useId, useState } from "react";
 import {
-  ChevronRight,
   FolderOpen,
   Pencil,
   Plus,
   Search,
   Settings2,
   Trash2,
+  TriangleAlert,
 } from "lucide-react";
 import type {
   ConnectionPhase,
   ProfileRecord,
   Protocol,
 } from "../bindings/models";
-import { protocolTags } from "../profile";
-import { ProfileDetails } from "./ProfileDetails";
+import { protocolTags, readEndpoint } from "../profile";
 import { StatusDot } from "@/components/app/status-dot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -28,18 +27,18 @@ import {
   EmptyTitle,
 } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
-import { Separator } from "@/components/ui/separator";
-import { cn } from "@/lib/utils";
 
 /** Search appears once the list is long enough to need it. */
 const SEARCH_FROM = 8;
 
+/**
+ * The saved profiles, one to a line: name, server, protocol and state, then
+ * that profile's actions. What else a profile holds shows in its settings.
+ */
 export function Connections({
   profiles,
-  managed,
   activeId,
   phase,
-  onManage,
   onImport,
   onRename,
   onDelete,
@@ -48,23 +47,18 @@ export function Connections({
   busy = false,
 }: {
   profiles: ProfileRecord[];
-  /** The open row; actions apply to it. */
-  managed?: ProfileRecord;
   /** The profile holding the session, if any. */
   activeId?: string;
   phase?: ConnectionPhase;
-  onManage: (id: string | null) => void;
   onImport: () => void;
-  onRename: () => void;
-  onDelete: () => void;
-  onEdit: () => void;
+  onRename: (profile: ProfileRecord) => void;
+  onDelete: (profile: ProfileRecord) => void;
+  onEdit: (profile: ProfileRecord) => void;
   /** Protocols the controller runs; absent while unknown. */
   supported?: Protocol[];
   busy?: boolean;
 }) {
   const [query, setQuery] = useState("");
-  // Closing the open row is local; reopening any row selects it for actions.
-  const [closed, setClosed] = useState(false);
   if (profiles.length === 0)
     return (
       <section>
@@ -74,7 +68,6 @@ export function Connections({
   const filtered = profiles.filter((p) =>
     p.name.toLowerCase().includes(query.toLowerCase()),
   );
-  const openId = closed ? undefined : managed?.id;
   return (
     <section className="grid gap-3">
       {profiles.length >= SEARCH_FROM && (
@@ -90,84 +83,23 @@ export function Connections({
         </div>
       )}
       <Card className="gap-0 overflow-hidden py-0">
-        {filtered.map((profile, index) => {
-          const open = profile.id === openId;
-          return (
-            <Fragment key={profile.id}>
-              {index > 0 && <Separator />}
-              <div data-open={open || undefined}>
-                <button
-                  type="button"
-                  aria-expanded={open}
-                  className="flex w-full items-center gap-3 px-4 py-3 text-left outline-none hover:bg-accent/50 focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                  onClick={() => {
-                    if (open) setClosed(true);
-                    else {
-                      setClosed(false);
-                      onManage(profile.id);
-                    }
-                  }}
-                >
-                  <StatusDot
-                    phase={profile.id === activeId ? phase : undefined}
-                  />
-                  <span className="min-w-0 flex-1 truncate font-medium">
-                    {profile.name}
-                  </span>
-                  {profile.storage === "session" && (
-                    <Badge variant="secondary">Session only</Badge>
-                  )}
-                  {protocolTags(profile.summary).map((tag) => (
-                    <Badge key={tag} variant="secondary">
-                      {tag}
-                    </Badge>
-                  ))}
-                  {supported &&
-                    !supported.includes(profile.summary.protocol) && (
-                      <Badge variant="secondary">Unavailable</Badge>
-                    )}
-                  <Badge variant="outline">{profile.summary.protocol}</Badge>
-                  <ChevronRight
-                    aria-hidden="true"
-                    className={cn(
-                      "size-4 shrink-0 text-muted-foreground transition-transform",
-                      open && "rotate-90",
-                    )}
-                  />
-                </button>
-                {open && (
-                  <div className="grid gap-4 px-4 pt-1 pb-4">
-                    <ProfileDetails profile={profile} />
-                    <div className="flex flex-wrap gap-2">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={onEdit}
-                        disabled={busy}
-                      >
-                        <Settings2 />
-                        Edit settings
-                      </Button>
-                      <Button variant="outline" size="sm" onClick={onRename}>
-                        <Pencil />
-                        Rename
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="ml-auto text-destructive hover:bg-destructive-soft hover:text-destructive"
-                        onClick={onDelete}
-                      >
-                        <Trash2 />
-                        Delete
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </Fragment>
-          );
-        })}
+        <ul className="divide-y">
+          {filtered.map((profile) => (
+            <Row
+              key={profile.id}
+              profile={profile}
+              phase={profile.id === activeId ? phase : undefined}
+              active={profile.id === activeId}
+              unavailable={
+                !!supported && !supported.includes(profile.summary.protocol)
+              }
+              busy={busy}
+              onEdit={onEdit}
+              onRename={onRename}
+              onDelete={onDelete}
+            />
+          ))}
+        </ul>
         {filtered.length === 0 && (
           <p className="px-4 py-6 text-center text-sm text-muted-foreground">
             No connections match “{query}”.
@@ -175,6 +107,128 @@ export function Connections({
         )}
       </Card>
     </section>
+  );
+}
+
+/**
+ * In a wide window the cells share one line and line up down the list; in
+ * a narrow one the server and tags drop under the name.
+ */
+function Row({
+  profile,
+  phase,
+  active,
+  unavailable,
+  busy,
+  onEdit,
+  onRename,
+  onDelete,
+}: {
+  profile: ProfileRecord;
+  phase?: ConnectionPhase;
+  active: boolean;
+  unavailable: boolean;
+  busy: boolean;
+  onEdit: (profile: ProfileRecord) => void;
+  onRename: (profile: ProfileRecord) => void;
+  onDelete: (profile: ProfileRecord) => void;
+}) {
+  const nameId = useId();
+  const { summary } = profile;
+  return (
+    <li className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-2 pr-2 pl-4 @2xl/main:grid-cols-[repeat(3,minmax(0,1fr))_auto]">
+      <span className="flex min-w-0 items-center gap-2">
+        {active && <StatusDot phase={phase} />}
+        <span
+          id={nameId}
+          className="truncate text-sm font-medium"
+          title={profile.name}
+        >
+          {profile.name}
+        </span>
+      </span>
+      <Server endpoints={summary.endpoints} />
+      <span className="col-start-1 flex flex-wrap items-center gap-1.5 @2xl/main:col-start-3">
+        <Badge variant="outline">{summary.protocol}</Badge>
+        {protocolTags(summary).map((tag) => (
+          <Badge key={tag} variant="secondary">
+            {tag}
+          </Badge>
+        ))}
+        {profile.storage === "session" && (
+          <Badge variant="secondary">Session only</Badge>
+        )}
+        {unavailable && <Badge variant="secondary">Unavailable</Badge>}
+        {summary.warnings.length > 0 && (
+          <TriangleAlert
+            role="img"
+            aria-label="Has profile notes"
+            className="size-4 shrink-0 text-warning"
+          >
+            <title>{summary.warnings.join("\n")}</title>
+          </TriangleAlert>
+        )}
+      </span>
+      <span className="col-start-2 row-span-3 row-start-1 flex self-start @2xl/main:col-start-4 @2xl/main:row-span-1 @2xl/main:self-center">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Edit settings"
+          aria-describedby={nameId}
+          title="Edit settings"
+          onClick={() => onEdit(profile)}
+          disabled={busy}
+        >
+          <Settings2 />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Rename"
+          aria-describedby={nameId}
+          title="Rename"
+          onClick={() => onRename(profile)}
+        >
+          <Pencil />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Delete"
+          aria-describedby={nameId}
+          title="Delete"
+          className="text-muted-foreground hover:bg-destructive-soft hover:text-destructive"
+          onClick={() => onDelete(profile)}
+        >
+          <Trash2 />
+        </Button>
+      </span>
+    </li>
+  );
+}
+
+/** The first server on one line; the tooltip lists them all. */
+function Server({ endpoints }: { endpoints: string[] }) {
+  if (endpoints.length === 0)
+    return <span className="hidden @2xl/main:block" />;
+  const { address, transport } = readEndpoint(endpoints[0]);
+  return (
+    <span
+      className="col-start-1 flex min-w-0 items-center gap-1.5 text-muted-foreground @2xl/main:col-start-2"
+      title={endpoints.join("\n")}
+    >
+      <span className="network-value truncate">{address}</span>
+      {transport && (
+        <Badge variant="outline" className="shrink-0">
+          {transport}
+        </Badge>
+      )}
+      {endpoints.length > 1 && (
+        <Badge variant="secondary" className="shrink-0">
+          +{endpoints.length - 1}
+        </Badge>
+      )}
+    </span>
   );
 }
 

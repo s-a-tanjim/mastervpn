@@ -1121,9 +1121,13 @@ pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
 /// The names [`prime`] looks up: at most [`MAX_PRIMED`], shortest first, then
 /// alphabetical. Each answer is learned, so a map of bundled service lists
 /// must not resolve all of its names at connect; the flush already makes the
-/// rest go through the forwarder on their next lookup.
+/// rest go through the forwarder on their next lookup. A whole top-level
+/// domain is no host to look up.
 fn primed_names(rules: &DomainRules) -> Vec<&str> {
-    let mut names: Vec<&str> = rules.exact_names().collect();
+    let mut names: Vec<&str> = rules
+        .exact_names()
+        .filter(|name| name.contains('.'))
+        .collect();
     names.sort_unstable_by(|one, other| one.len().cmp(&other.len()).then(one.cmp(other)));
     names.truncate(MAX_PRIMED);
     names
@@ -1176,7 +1180,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let small = DomainRules::compile(
-            &strings(&["b.test", "*.wild.test", "a.example"]),
+            &strings(&["b.test", "*.wild.test", "a.example", "microsoft"]),
             &strings(&["cdn.a.example", "aa.test"]),
             &[],
         )

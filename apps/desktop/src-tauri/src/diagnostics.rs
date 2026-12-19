@@ -132,6 +132,7 @@ fn history(snapshot: &ConnectionSnapshot) -> ConnectionHistory {
             result.events.push(ConnectionTransition {
                 sequence,
                 elapsed_millis,
+                unix_millis: event.unix_millis.as_deref().and_then(numeric),
                 phase: event.phase,
                 protection: event.protection,
                 cleanup_required: event.cleanup_required,

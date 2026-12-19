@@ -35,6 +35,8 @@ export type BuiltinGroup = {
   name: string;
   category: string;
   entries: string[];
+  /** The group that also holds every name of this one. */
+  within?: string;
 };
 export const BUILTIN = "builtin:";
 
@@ -127,7 +129,7 @@ export const MAX_NETWORKS_TEXT = 4096;
 export const MAX_PATTERNS = 8192;
 export const MAX_GROUPS = 32;
 export const MAX_GROUP_TEXT = 16384;
-export const MAX_RULE_GROUPS = 16;
+export const MAX_RULE_GROUPS = 32;
 
 type Family = 4 | 6;
 type Prefix = { family: Family; bits: bigint; length: number };
@@ -292,6 +294,45 @@ type Pattern = { name: string; subdomainsOnly: boolean };
 type PatternError = "invalid" | "wildcard" | "bare";
 
 const MAX_PATTERN_TEXT = 260;
+/** Brand top-level domains a rule may name whole. Mirrors BRAND_TOP_LEVEL in crates/core/src/domain.rs. */
+export const BRAND_TOP_LEVEL: readonly string[] = [
+  "amazon",
+  "android",
+  "apple",
+  "aws",
+  "azure",
+  "bbc",
+  "bing",
+  "chrome",
+  "dclk",
+  "gbiz",
+  "gle",
+  "gmail",
+  "goog",
+  "google",
+  "guge",
+  "hangout",
+  "hbo",
+  "hotmail",
+  "imdb",
+  "java",
+  "kindle",
+  "microsoft",
+  "nexus",
+  "office",
+  "oracle",
+  "playstation",
+  "skype",
+  "windows",
+  "xbox",
+  "xn--cckwcxetd",
+  "xn--flw351e",
+  "xn--jlq480n2rg",
+  "xn--qcka1pmc",
+  "yamaxun",
+  "youtube",
+  "zappos",
+];
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const validName = (name: string) =>
   name.length <= 253 && name.split(".").every((label) => LABEL.test(label));
@@ -320,7 +361,7 @@ function parsePattern(input: string): Pattern | PatternError {
   if (parseV4(rest) !== null || parseV6(rest) !== null) return "invalid";
   const name = asciiName(rest);
   if (name === null || !validName(name)) return "invalid";
-  if (!name.includes(".")) return "bare";
+  if (!name.includes(".") && !BRAND_TOP_LEVEL.includes(name)) return "bare";
   return { name, subdomainsOnly };
 }
 

@@ -67,7 +67,7 @@ describe("OpenVPN connection review", () => {
       expect(html).toContain("fresh response");
     }
   });
-  it("requires unchecked hostname approval and explains DNS before protection", () => {
+  it("ticks the hostname lookup to begin with and explains DNS before protection", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={options}
@@ -92,13 +92,14 @@ describe("OpenVPN connection review", () => {
       expect(html).toContain(text);
     expect(html).toContain('value="0" selected=""');
     const [approval, lan] = roleTags(html, "checkbox");
-    expect(approval).toContain('aria-checked="false"');
+    // The lookup a hostname needs is ticked to begin with; LAN access is not.
+    expect(approval).toContain('aria-checked="true"');
     expect(lan).toContain('aria-checked="false"');
     expect(roleTags(html, "checkbox")).toHaveLength(2);
     expect(html).toContain("Allow system DNS lookup for this connection");
     expect(html).toContain("traffic protection is off");
     expect(html).toContain("retries and authentication replies");
-    expect(buttonTag(html, "Connect")).toContain('disabled=""');
+    expect(buttonTag(html, "Connect")).not.toContain('disabled=""');
     expect(html).toContain('type="password"');
     expect(html).not.toContain("BEGIN");
     expect(html).not.toContain('value="synthetic');
@@ -129,7 +130,8 @@ describe("OpenVPN connection review", () => {
         onConnect={async () => null}
       />,
     );
-    expect(html).toContain("stored client certificate and private key");
+    // A profile that signs in with its certificate asks for nothing.
+    expect(html).not.toContain("certificate");
     expect(html).not.toContain('type="password"');
     expect(html).not.toContain("Credentials");
     expect(buttonTag(html, "Connect")).toContain('disabled=""');
@@ -207,7 +209,8 @@ describe("OpenVPN legacy encryption reminder", () => {
           onConnect={async () => null}
         />,
       );
-    expect(render(true)).toContain("Legacy encryption is allowed");
+    expect(render(true)).toContain(">Legacy encryption</span>");
+    expect(render(true)).toContain("AES-CBC");
     expect(render(false)).not.toContain("Legacy encryption");
   });
 });

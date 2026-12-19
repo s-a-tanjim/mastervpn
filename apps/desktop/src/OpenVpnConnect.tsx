@@ -5,7 +5,8 @@ import type {
   OpenVpnConnectInput,
   OpenVpnConnectionOptions,
 } from "./bindings/models";
-import { Modal, ModalDescription, ModalFooter } from "./Modal";
+import { Modal, ModalFooter } from "./Modal";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { FieldLegend, FieldSet } from "@/components/ui/field";
@@ -21,11 +22,11 @@ import {
   CheckboxCard,
   FormError,
   FormField,
-  FormWarning,
   HelpText,
 } from "@/components/app/form-field";
 import { settingsList } from "./ProfileEditor";
 import { errorMessage } from "./bridge";
+import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { transportLabel } from "./profile";
 import { RoutingMapReview } from "./RoutingMapReview";
 import {
@@ -54,14 +55,19 @@ export function OpenVpnConnect({
   onConnect: (input: OpenVpnConnectInput) => Promise<string | null>;
 }) {
   const [remote, setRemote] = useState(options.remotes.length ? 0 : -1);
-  const [allowDns, setAllowDns] = useState(false);
+  // Ticked to begin with: a server named by hostname cannot connect without it.
+  const [allowDns, setAllowDns] = useState(true);
   const selected = options.remotes[remote];
   const needsDns = selected?.requiresBootstrapDns ?? false;
   const mapped = routing?.destinations ?? null;
-  const [mode, setMode] = useState<"full" | "ipv4" | "split" | "map">(
-    mapped ? "map" : "full",
+  // Without a routing map, the choice this profile last connected with.
+  const [last] = useState(() =>
+    loadTrafficChoice(options.profile.id, ["full", "ipv4", "split"] as const),
   );
-  const [destinations, setDestinations] = useState("");
+  const [mode, setMode] = useState<"full" | "ipv4" | "split" | "map">(
+    mapped ? "map" : (last?.mode ?? "full"),
+  );
+  const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
   );
@@ -116,6 +122,13 @@ export function OpenVpnConnect({
     if (response.current) response.current.value = "";
     try {
       const result = await onConnect(input);
+      // Kept once a connection is accepted with it, not for a rejected one.
+      if (!result && mode !== "map")
+        storeTrafficChoice(
+          options.profile.id,
+          mode,
+          mode === "split" ? destinations : "",
+        );
       if (mounted.current) {
         if (result) setError(result);
         else onClose();
@@ -137,15 +150,28 @@ export function OpenVpnConnect({
       busy={busy}
       onClose={onClose}
     >
-      <ModalDescription>
-        For this connection. The saved profile stays as it is.
-      </ModalDescription>
-      {options.profile.summary.legacyCrypto && (
-        <FormWarning>
-          Legacy encryption is allowed for this profile. The server may use
-          AES-CBC, which protects traffic less well than modern ciphers.
-        </FormWarning>
-      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="outline">{options.profile.summary.protocol}</Badge>
+        {options.remotes.length === 1 && selected && (
+          <>
+            <span className="network-value text-sm [overflow-wrap:anywhere]">
+              {selected.endpoint}
+            </span>
+            <Badge variant="outline">
+              {transportLabel(selected.transport)}
+            </Badge>
+          </>
+        )}
+        {options.profile.summary.legacyCrypto && (
+          <Badge
+            variant="outline"
+            className="border-warning-border bg-warning-soft text-warning-foreground"
+            title="The server may use AES-CBC, which protects traffic less well than modern ciphers."
+          >
+            Legacy encryption
+          </Badge>
+        )}
+      </div>
       <form
         className="grid gap-4"
         onSubmit={(event) => {
@@ -153,41 +179,37 @@ export function OpenVpnConnect({
           void submit();
         }}
       >
-        <FormField label="VPN server">
-          {(id) => (
-            <NativeSelect
-              id={id}
-              className="w-full font-mono text-[13px]"
-              value={remote}
-              disabled={busy}
-              onChange={(event) => {
-                setRemote(Number(event.target.value));
-                setAllowDns(false);
-              }}
-            >
-              {options.remotes.map((remote, index) => (
-                <NativeSelectOption key={index} value={index}>
-                  {remote.endpoint} · {transportLabel(remote.transport)}
-                </NativeSelectOption>
-              ))}
-            </NativeSelect>
-          )}
-        </FormField>
+        {options.remotes.length > 1 && (
+          <FormField label="VPN server">
+            {(id) => (
+              <NativeSelect
+                id={id}
+                className="w-full font-mono text-[13px]"
+                value={remote}
+                disabled={busy}
+                onChange={(event) => {
+                  setRemote(Number(event.target.value));
+                  setAllowDns(true);
+                }}
+              >
+                {options.remotes.map((remote, index) => (
+                  <NativeSelectOption key={index} value={index}>
+                    {remote.endpoint} · {transportLabel(remote.transport)}
+                  </NativeSelectOption>
+                ))}
+              </NativeSelect>
+            )}
+          </FormField>
+        )}
         {needsDns && (
-          <>
-            <HelpText className="rounded-lg border border-warning-border bg-warning-soft px-3.5 py-2.5 text-warning-foreground">
-              The server name is looked up through your system DNS, outside the
-              VPN, and traffic protection is off during this step. The address
-              found stays fixed for this session, retries and authentication
-              replies.
-            </HelpText>
-            <CheckboxCard
-              checked={allowDns}
-              disabled={busy || !!unavailable}
-              onCheckedChange={setAllowDns}
-              title="Allow system DNS lookup for this connection"
-            />
-          </>
+          <CheckboxCard
+            consent
+            checked={allowDns}
+            disabled={busy || !!unavailable}
+            onCheckedChange={setAllowDns}
+            title="Allow system DNS lookup for this connection"
+            description="The server name is looked up outside the VPN while traffic protection is off. The address stays fixed for this session, retries and authentication replies."
+          />
         )}
         <FormField label="Traffic to protect">
           {(id) => (
@@ -269,10 +291,6 @@ export function OpenVpnConnect({
           title={LAN_ACCESS_TITLE}
           description={LAN_ACCESS_DESCRIPTION}
         />
-        <HelpText>
-          Protected traffic stays blocked if the tunnel fails, until you cancel
-          or restore networking.
-        </HelpText>
         {options.requiresPassword ? (
           <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
             <FieldLegend className="mb-0 px-1 text-sm">Credentials</FieldLegend>
@@ -340,11 +358,7 @@ export function OpenVpnConnect({
               </HelpText>
             )}
           </FieldSet>
-        ) : (
-          <HelpText>
-            This profile uses its stored client certificate and private key.
-          </HelpText>
-        )}
+        ) : null}
         {options.staticChallenge && (
           <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
             <FieldLegend className="mb-0 px-1 text-sm">
@@ -378,7 +392,11 @@ export function OpenVpnConnect({
         {(error || unavailable) && (
           <FormError>{error || unavailable}</FormError>
         )}
-        <ModalFooter>
+        <ModalFooter className="sm:items-center">
+          <HelpText className="min-w-0 flex-1 text-xs leading-snug">
+            If the tunnel fails, protected traffic stays blocked until you
+            cancel or restore networking.
+          </HelpText>
           <Button
             type="button"
             variant="outline"

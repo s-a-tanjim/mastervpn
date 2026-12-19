@@ -51,9 +51,9 @@ describe("WireGuard bootstrap DNS review", () => {
     expect(html).toMatch(/>DNS<\/dt><dd[^>]*>None<\/dd>/);
     expect(html).not.toContain("must be inside the selected routes");
     expect(html).not.toContain("this is not split DNS");
-    expect(html).not.toContain("traffic protection is off during this step");
+    expect(html).not.toContain("traffic protection is off");
   });
-  it("starts without approval and explains the unprotected lookup and pinned retry addresses", () => {
+  it("ticks the lookup to begin with and explains the unprotected lookup and pinned retry addresses", () => {
     const html = renderToStaticMarkup(
       <WireGuardConnect
         options={options}
@@ -64,10 +64,10 @@ describe("WireGuard bootstrap DNS review", () => {
       />,
     );
     const [, approval] = roleTags(html, "checkbox");
-    expect(approval).toContain('aria-checked="false"');
+    expect(approval).toContain('aria-checked="true"');
     expect(roleTags(html, "checkbox")).toHaveLength(2);
-    expect(buttonTag(html, "Connect")).toContain('disabled=""');
-    expect(html).toContain("traffic protection is off during this step");
+    expect(buttonTag(html, "Connect")).not.toContain('disabled=""');
+    expect(html).toContain("traffic protection is off");
     expect(html).toContain("stays fixed for this session and its retries");
     expect(html).toContain("&lt;script&gt;endpoint&lt;/script&gt;");
     expect(html).not.toContain("<script>");

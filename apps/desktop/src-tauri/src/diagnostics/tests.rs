@@ -73,6 +73,7 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
     let event = ConnectionTransition {
         sequence: "1".into(),
         elapsed_millis: "50".into(),
+        unix_millis: Some("1700000000000".into()),
         phase: ConnectionPhase::Failed,
         protection: ProtectionState::Degraded,
         cleanup_required: true,
@@ -109,6 +110,7 @@ fn export_is_an_allowlist_even_when_every_free_text_field_contains_secrets() {
     );
     assert_eq!(value["history"]["events"].as_array().unwrap().len(), 1);
     assert_eq!(value["history"]["events"][0]["failure"], "protectionLost");
+    assert_eq!(value["history"]["events"][0]["unixMillis"], "1700000000000");
     assert_eq!(value["history"]["truncated"], true);
     assert!(value.get("profiles").is_none());
     assert!(value["connection"].get("session").is_none());
@@ -139,6 +141,7 @@ fn history_and_report_remain_bounded_even_if_controller_supplies_more_events() {
         .map(|n| ConnectionTransition {
             sequence: n.to_string(),
             elapsed_millis: u64::MAX.to_string(),
+            unix_millis: Some(u64::MAX.to_string()),
             phase: ConnectionPhase::Reconnecting,
             protection: ProtectionState::Degraded,
             cleanup_required: true,

@@ -51,8 +51,6 @@ describe("saved OpenVPN profile", () => {
     const html = renderToStaticMarkup(
       <Connections
         profiles={[profile]}
-        managed={profile}
-        onManage={noop}
         onImport={noop}
         onRename={noop}
         onDelete={noop}

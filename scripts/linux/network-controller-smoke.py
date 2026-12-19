@@ -54,7 +54,7 @@ def check_statistics(process, connected):
     history = connected["history"]["events"]
     require(0 < len(history) <= 32 and history[-1]["phase"] == "connected",
             "Verified connection omitted its state history.")
-    require(all(set(event) == {"sequence", "elapsedMillis", "phase", "protection", "cleanupRequired", "retryCount", "failure"}
+    require(all(set(event) == {"sequence", "elapsedMillis", "unixMillis", "phase", "protection", "cleanupRequired", "retryCount", "failure"}
                 for event in history), "Unexpected data in redacted state history.")
     initial = connected["statistics"]
     require(initial is not None and initial["current"], "Verified connection omitted measurements.")

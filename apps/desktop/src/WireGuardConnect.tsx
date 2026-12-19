@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Power } from "lucide-react";
-import { Modal, ModalDescription, ModalFooter } from "./Modal";
+import { Modal, ModalFooter } from "./Modal";
 import { Button } from "@/components/ui/button";
 import {
   NativeSelect,
@@ -16,6 +16,7 @@ import {
   HelpText,
 } from "@/components/app/form-field";
 import { errorMessage } from "./bridge";
+import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { settingsList } from "./ProfileEditor";
 import { RoutingMapReview } from "./RoutingMapReview";
 import type { ConnectRouting } from "./routing-plan";
@@ -48,15 +49,20 @@ export function WireGuardConnect({
   onClose: () => void;
   onConnect: (input: WireGuardConnectInput) => Promise<string | null>;
 }) {
-  const [allowed, setAllowed] = useState(false);
+  // Ticked to begin with: a server named by hostname cannot connect without it.
+  const [allowed, setAllowed] = useState(true);
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
   );
   const mapped = routing?.destinations ?? null;
-  const [mode, setMode] = useState<"profile" | "selected" | "map">(
-    mapped ? "map" : "profile",
+  // Without a routing map, the choice this profile last connected with.
+  const [last] = useState(() =>
+    loadTrafficChoice(options.profile.id, ["profile", "selected"] as const),
   );
-  const [destinations, setDestinations] = useState("");
+  const [mode, setMode] = useState<"profile" | "selected" | "map">(
+    mapped ? "map" : (last?.mode ?? "profile"),
+  );
+  const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const working = useRef(false);
@@ -73,9 +79,6 @@ export function WireGuardConnect({
       busy={busy}
       onClose={onClose}
     >
-      <ModalDescription>
-        For this connection and its retries. The saved profile stays as it is.
-      </ModalDescription>
       <dl className="grid gap-2.5 text-sm">
         <Fact label="Server" values={options.profile.summary.endpoints} />
         <Fact label="Peers allow" values={options.profile.summary.routes} />
@@ -109,6 +112,13 @@ export function WireGuardConnect({
             dns: { ...dns, servers: [] },
           })
             .then((message) => {
+              // Kept once a connection is accepted with it, not for a rejected one.
+              if (!message && mode !== "map")
+                storeTrafficChoice(
+                  options.profile.id,
+                  mode,
+                  mode === "selected" ? destinations : "",
+                );
               if (!mounted.current) return;
               if (message) setError(message);
               else onClose();
@@ -175,9 +185,6 @@ export function WireGuardConnect({
             )}
           </FormField>
         )}
-        <HelpText>
-          Protected destinations stay blocked if the tunnel fails.
-        </HelpText>
         <CheckboxCard
           checked={allowLan}
           disabled={busy || !!unavailable}
@@ -189,24 +196,22 @@ export function WireGuardConnect({
           description={LAN_ACCESS_DESCRIPTION}
         />
         {options.requiresBootstrapDns && (
-          <>
-            <HelpText className="rounded-lg border border-warning-border bg-warning-soft px-3.5 py-2.5 text-warning-foreground">
-              The server name is looked up through your system DNS, outside the
-              VPN, and traffic protection is off during this step. The address
-              found stays fixed for this session and its retries.
-            </HelpText>
-            <CheckboxCard
-              checked={allowed}
-              disabled={busy || !!unavailable}
-              onCheckedChange={setAllowed}
-              title="Allow system DNS lookup for this connection"
-            />
-          </>
+          <CheckboxCard
+            consent
+            checked={allowed}
+            disabled={busy || !!unavailable}
+            onCheckedChange={setAllowed}
+            title="Allow system DNS lookup for this connection"
+            description="The server name is looked up outside the VPN while traffic protection is off. The address stays fixed for this session and its retries."
+          />
         )}
         {(error || unavailable) && (
           <FormError>{error || unavailable}</FormError>
         )}
-        <ModalFooter>
+        <ModalFooter className="sm:items-center">
+          <HelpText className="min-w-0 flex-1 text-xs leading-snug">
+            Protected destinations stay blocked if the tunnel fails.
+          </HelpText>
           <Button
             type="button"
             variant="outline"

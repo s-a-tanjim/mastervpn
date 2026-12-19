@@ -1,9 +1,10 @@
 use super::model::{ConnectionHistory, ConnectionSnapshot, ConnectionTransition};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_TRANSITIONS: usize = 32;
 
-/// A process-local state timeline. No identities, configuration, or traffic data enter it.
+/// A process-local state timeline. No identities, configuration, or traffic data enter it:
+/// only states and when they began.
 pub(super) struct History {
     origin: Instant,
     sequence: u64,
@@ -38,6 +39,10 @@ impl History {
             self.snapshot.events.push(ConnectionTransition {
                 sequence: self.sequence.to_string(),
                 elapsed_millis: self.origin.elapsed().as_millis().to_string(),
+                unix_millis: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|since| since.as_millis().to_string()),
                 phase: state.phase,
                 protection: state.protection,
                 cleanup_required: state.cleanup_required,
