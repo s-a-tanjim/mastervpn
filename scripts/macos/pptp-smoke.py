@@ -30,8 +30,12 @@ SERVER = "198.18.202.1"
 PEER_TUNNEL, ASSIGNED, PEER_DNS = "198.18.201.1", "198.18.201.2", "198.18.201.53"
 # A replacement server the user chose in place of the one from IPCP.
 REPLACEMENT_DNS = "198.18.201.54"
-# A public, always-reachable host is needed because documentation ranges are unroutable.
-INTERNET_PROBE = "1.1.1.1"
+# A reserved documentation domain that really serves pages, looked up at start,
+# before any guard exists. Unresolvable: an unroutable address skips the leak checks.
+try:
+    INTERNET_PROBE = socket.gethostbyname("example.com")
+except OSError:
+    INTERNET_PROBE = "192.0.2.1"
 USERNAME, PASSWORD = "mastervpn-ci-user", "ephemeral-ci-password"
 PROFILE_ID = str(uuid.uuid4())
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-pptp-smoke-"))

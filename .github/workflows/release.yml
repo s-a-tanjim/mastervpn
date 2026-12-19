@@ -96,12 +96,16 @@ jobs:
   # packaging/macos/build-pkg.sh); scripts/install.sh installs it either way.
   # Repository variable MASTERVPN_MACOS_CLIENT_REQUIREMENT, when set, is the code
   # requirement the controller checks callers against; build-pkg.sh drops it
-  # when empty and requires it for a signed package.
+  # when empty and requires it for a signed package. The package bundles the
+  # OpenVPN engine and the strongSwan charon, so it offers OpenVPN and IKEv2.
   macos:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     env:
       MASTERVPN_MACOS_CLIENT_REQUIREMENT: ${{ vars.MASTERVPN_MACOS_CLIENT_REQUIREMENT }}
+      MASTERVPN_BUNDLE_OPENVPN: "1"
+      MASTERVPN_BUNDLE_STRONGSWAN: "1"
+      MASTERVPN_EXPECT_PROTOCOLS: "WireGuard OpenVPN IKEv2 L2TP PPTP"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -109,6 +113,21 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      # vcpkg reuses the packages it built for the OpenVPN engine when their
+      # ABI is unchanged; the runner image is in the key.
+      - name: Prepare the vcpkg binary cache
+        id: vcpkg
+        run: |
+          dir="$RUNNER_TEMP/vcpkg-archives"
+          mkdir -p "$dir"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$dir" >> "$GITHUB_ENV"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.vcpkg.outputs.dir }}
+          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/macos/build-openvpn.sh') }}
+          restore-keys: vcpkg-
       - name: Build the package
         run: ./packaging/macos/build-pkg.sh
       - name: Install, update and uninstall it

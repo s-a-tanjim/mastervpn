@@ -174,7 +174,8 @@ def main():
         require(tunnel, 'The journaled tunnel interface does not exist.')
         print(f'  server {server} port {port}/{transport}, tunnel {tunnel}', flush=True)
 
-        for address in ('1.1.1.1', '9.9.9.9'):
+        # Documentation addresses: only looked up in the routing table.
+        for address in ('203.0.113.7', '198.51.100.7'):
             route = json.loads(run('ip', '-j', 'route', 'get', address).stdout)[0]
             require(route['dev'] == tunnel, f'{address} is not routed through the tunnel.')
         route = json.loads(run('ip', '-j', 'route', 'get', server).stdout)[0]
@@ -184,11 +185,10 @@ def main():
         require(resolved, 'DNS through the tunnel returned nothing.')
         print(f'  DNS through the tunnel: example.com -> {resolved[0][4][0]}', flush=True)
         print(f'  HTTPS through the tunnel: example.com ({https_reachable("example.com")})', flush=True)
-        print(f'  HTTPS through the tunnel: 1.1.1.1 ({https_reachable("one.one.one.one")})', flush=True)
         after = link_bytes(tunnel)
         require(after[0] > before[0] and after[1] > before[1], 'No traffic crossed the tunnel.')
         print(f'  tunnel carried {after[0] - before[0]} B in, {after[1] - before[1]} B out', flush=True)
-        require(blocked_outside_tunnel('1.1.1.1', 443), 'A socket pinned to the uplink bypassed the tunnel.')
+        require(blocked_outside_tunnel(resolved[0][4][0], 443), 'A socket pinned to the uplink bypassed the tunnel.')
         print('  a socket pinned to the uplink was blocked', flush=True)
 
         print('Disconnecting ...', flush=True)
