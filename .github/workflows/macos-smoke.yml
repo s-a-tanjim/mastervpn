@@ -60,7 +60,7 @@ jobs:
 
   # The OpenVPN engine: the adapter dylib built against the pinned vcpkg
   # packages, its ABI test, the controller loading it, then a connection to an
-  # OpenVPN server on 127.0.0.1. UNVERIFIED: not yet run.
+  # OpenVPN server on an lo0 alias. UNVERIFIED: not yet run.
   openvpn:
     runs-on: macos-latest
     timeout-minutes: 90

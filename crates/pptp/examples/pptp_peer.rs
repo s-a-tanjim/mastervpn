@@ -68,25 +68,18 @@ fn serve(
     let mut buffer = [0u8; 65_536];
     let mut echoes = 0;
     let mut announced = false;
-    loop {
-        while let Some(output) = session.poll() {
-            match output {
-                Output::Control(bytes) => {
-                    control.set_nonblocking(false)?;
-                    control.write_all(&bytes)?;
-                    control.set_nonblocking(true)?;
-                }
-                Output::Gre(bytes) => {
-                    let _ = (&gre_socket).write(&bytes);
-                }
-                Output::Ip(packet) => {
-                    if let Some(reply) = echo_reply(&packet, assign_local(&session)) {
-                        session.send_ip(&reply);
-                        echoes += 1;
-                    }
-                }
+    // A failed session still sends what it queued (a CHAP Failure), so
+    // the client hears why before the call ends.
+    macro_rules! checked {
+        ($result:expr) => {
+            if let Err(failure) = $result {
+                send(&mut session, &mut control, &gre_socket, &mut echoes)?;
+                return Err(failure.into());
             }
-        }
+        };
+    }
+    loop {
+        send(&mut session, &mut control, &gre_socket, &mut echoes)?;
         if !announced && let Some(link) = session.link() {
             println!("up: client {:?}", link.peer);
             announced = true;
@@ -100,7 +93,7 @@ fn serve(
         unsafe { libc::poll(fds.as_mut_ptr(), 2, POLL.as_millis() as libc::c_int) };
         match control.read(&mut buffer) {
             Ok(0) => return Ok(echoes),
-            Ok(read) => session.control_received(&buffer[..read], started.elapsed())?,
+            Ok(read) => checked!(session.control_received(&buffer[..read], started.elapsed())),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error.into()),
         }
@@ -108,15 +101,43 @@ fn serve(
             match (&gre_socket).read(&mut buffer) {
                 Ok(read) => {
                     if let Some(packet) = gre::from_ipv4(&buffer[..read], client.octets()) {
-                        session.gre_received(packet, started.elapsed())?;
+                        checked!(session.gre_received(packet, started.elapsed()));
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
             }
         }
-        session.tick(started.elapsed())?;
+        checked!(session.tick(started.elapsed()));
     }
+}
+
+/// Sends what the session queued; answers echo requests to its address.
+fn send(
+    session: &mut Session,
+    control: &mut TcpStream,
+    gre_socket: &Socket,
+    echoes: &mut u64,
+) -> std::io::Result<()> {
+    while let Some(output) = session.poll() {
+        match output {
+            Output::Control(bytes) => {
+                control.set_nonblocking(false)?;
+                control.write_all(&bytes)?;
+                control.set_nonblocking(true)?;
+            }
+            Output::Gre(bytes) => {
+                let _ = (&*gre_socket).write(&bytes);
+            }
+            Output::Ip(packet) => {
+                if let Some(reply) = echo_reply(&packet, assign_local(session)) {
+                    session.send_ip(&reply);
+                    *echoes += 1;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn assign_local(session: &Session) -> Option<Ipv4Addr> {

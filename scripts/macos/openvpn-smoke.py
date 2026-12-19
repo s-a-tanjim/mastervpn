@@ -11,8 +11,8 @@ hosted CI runner), after:
     brew install openvpn
 
 It changes the machine's real routes, DNS and pf rules, and puts them back; do
-not run it on a Mac you use. An OpenVPN 2 server on 127.0.0.1 stands in for a
-real one, with its tunnel pool in 198.18.200.0/24 (a range reserved for tests).
+not run it on a Mac you use. An OpenVPN 2 server on an lo0 alias, 198.18.203.1, stands in
+for a real one (profiles refuse loopback servers), with its tunnel pool in 198.18.200.0/24 (a range reserved for tests).
 The controller and the dylib are copied into a root-owned directory, because
 the controller loads the engine only from such a place.
 
@@ -30,6 +30,8 @@ DYLIB = pathlib.Path(os.environ.get("MASTERVPN_OPENVPN_DYLIB", ROOT / "target/op
 ANCHOR = "com.apple/250.mastervpn"
 DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 POOL, SERVER_ADDRESS = "198.18.200.0", "198.18.200.1"
+# The server listens here: an lo0 alias, since profiles refuse loopback.
+LISTEN = "198.18.203.1"
 # A selected destination inside the tunnel; the counters show it went in.
 TUNNELED = "198.51.100.7"
 # A public, always-reachable host is needed because documentation ranges are unroutable.
@@ -40,6 +42,7 @@ INSTALL = pathlib.Path("/private/var/tmp") / f"mastervpn-openvpn-smoke-{uuid.uui
 SERVICE = INSTALL / "mastervpn-service"
 report = []
 daemon = daemon_pid = server = None
+aliased = False
 
 
 def note(name, detail="ok"):
@@ -156,14 +159,17 @@ def openvpn_binary():
 
 
 def start_server(protocol):
-    """An OpenVPN 2 server on 127.0.0.1 that checks one username and password."""
-    global server
+    """An OpenVPN 2 server on the lo0 alias that checks one username and password."""
+    global server, aliased
+    if not aliased:
+        sudo("ifconfig", "lo0", "alias", f"{LISTEN}/32")
+        aliased = True
     checker = WORK / "check-password.sh"
     checker.write_text(f'#!/bin/sh\n[ "$(sed -n 1p "$1")" = "{USERNAME}" ] && [ "$(sed -n 2p "$1")" = "{PASSWORD}" ]\n')
     checker.chmod(0o755)
     status = WORK / f"server-{protocol}.status"
     options = [
-        "dev utun", "dev-type tun", f"proto {protocol}-server" if protocol == "tcp" else "proto udp", "local 127.0.0.1", "port 1194",
+        "dev utun", "dev-type tun", f"proto {protocol}-server" if protocol == "tcp" else "proto udp", f"local {LISTEN}", "port 1194",
         "topology subnet", f"server {POOL} 255.255.255.0", "dh none", "data-ciphers AES-256-GCM", "auth SHA256",
         "tls-version-min 1.2", "verify-client-cert none", "username-as-common-name", "keepalive 5 30", "verb 3",
         f'push "dhcp-option DNS {SERVER_ADDRESS}"', 'push "redirect-gateway def1"',
@@ -193,7 +199,7 @@ def stop_server():
 
 
 def client_input(protocol, password=PASSWORD):
-    source = (f"client\ndev tun\nproto {protocol}\nremote 127.0.0.1 1194\nnobind\nremote-cert-tls server\n"
+    source = (f"client\ndev tun\nproto {protocol}\nremote {LISTEN} 1194\nnobind\nremote-cert-tls server\n"
               "tls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\nauth-user-pass\n"
               f"<ca>\n{(WORK / 'ca.crt').read_text()}</ca>\n")
     return json.dumps({"source": source, "remote": 0, "destinations": ["0.0.0.0/0", "::/0"],
@@ -282,7 +288,7 @@ def main():
     for protocol in ("udp", "tcp"):
         cycle = f"{protocol}"
         stats_file = start_server(protocol)
-        note(f"{cycle}: server", f"OpenVPN over {protocol.upper()} on 127.0.0.1:1194")
+        note(f"{cycle}: server", f"OpenVPN over {protocol.upper()} on {LISTEN}:1194")
         cli("connect-openvpn", "--profile-id", profile_id, "--revision", "1", stdin=client_input(protocol))
         state = connected(cycle)
         session = state["session"]["id"]
@@ -293,7 +299,7 @@ def main():
         rules = anchor_rules()
         require("block drop out quick all" in rules and f"on {tunnel}" in rules, f"{cycle}: guard rules:\n{rules}")
         wanted = "proto tcp" if protocol == "tcp" else "proto udp"
-        require(any(wanted in rule and "127.0.0.1" in rule and "1194" in rule for rule in rules.splitlines()),
+        require(any(wanted in rule and LISTEN in rule and "1194" in rule for rule in rules.splitlines()),
                 f"{cycle}: the guard does not pass the server over {protocol}:\n{rules}")
         note(f"{cycle}: pf guard", f"{len(rules.splitlines())} rules")
         require(SERVER_ADDRESS in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False),
@@ -355,6 +361,8 @@ finally:
     if SERVICE.exists():
         sudo(str(SERVICE), "macos-restore-networking", check=False)
     stop_server()
+    if aliased:
+        sudo("ifconfig", "lo0", "-alias", LISTEN, check=False)
     sudo("rm", "-rf", str(INSTALL), check=False)
     for name in ("daemon.log", "server-udp.log", "server-tcp.log"):
         log = WORK / name
