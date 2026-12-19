@@ -1,4 +1,4 @@
-//! Caller identity for one pipe connection. UNVERIFIED: see the module root.
+//! Caller identity for one pipe connection.
 //!
 //! The Linux controller reads kernel peer credentials before reading a
 //! message. Windows cannot impersonate a pipe client until the client has

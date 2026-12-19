@@ -1,4 +1,4 @@
-//! Interface, address and route change notices. UNVERIFIED: see the module root.
+//! Interface, address and route change notices.
 //!
 //! Best-effort wake-ups only, like the Linux netlink monitor: the executor's
 //! heartbeat and full policy checks stay authoritative. Callbacks run on a

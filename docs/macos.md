@@ -22,7 +22,7 @@ A root daemon was chosen over a NetworkExtension: it runs in CI without Apple en
 
 ## OpenVPN
 
-Never built or run: the code is type-checked only, and the `openvpn` job in `macos-smoke.yml` has not run.
+CI only: the `openvpn` job in `macos-smoke.yml` builds the engine and connects to a local OpenVPN 2 server; never run on a real Mac.
 
 - **Engine:** the Linux Core adapter (`experiments/openvpn`), built by [`build-openvpn.sh`](../packaging/macos/build-openvpn.sh) with static OpenSSL, LZ4 and Asio from the vcpkg pin Windows uses (`arm64-osx`). The controller loads it at start from beside itself (`dylib.rs`). It loads only if the file and its directory are root's and writable by no one else. Without it OpenVPN is not offered.
 - **Transport:** before any tunnel route exists, the controller asks `route get` which interface reaches the server, refuses a utun, and binds Core's socket to it with `IP_BOUND_IF`. The guard passes the server's address, port and protocol (UDP or TCP) from any process. A full check reconnects if that interface disappears, or if it carried the default route and no longer does.

@@ -1,14 +1,10 @@
 //! Windows system service.
 //!
-//! # Status: UNVERIFIED
+//! # Status
 //!
-//! This module has **never been compiled by the repository build for a Windows
-//! target, never been linked, and never been run**. It was written on Linux,
-//! where `cfg(windows)` code is skipped. Only the FFI-heavy files were
-//! type-checked once against `windows-sys` 0.61 for `x86_64-pc-windows-gnu` in
-//! a throwaway harness with the repository's crate types stubbed (see
-//! `docs/windows.md`); that proves names and signatures, not behaviour. Treat
-//! every comment that describes Windows behaviour as an assumption to qualify.
+//! Built and unit-tested by CI (`windows-latest`); WireGuard, OpenVPN and the
+//! RAS protocols are qualified in a Windows 11 VM. What is still unproven is
+//! listed in `docs/windows.md` ("What must be proven").
 //!
 //! It mirrors the Linux controller (`docs/linux-controller.md`):
 //!
@@ -35,14 +31,15 @@
 //! IKEv2, L2TP and PPTP dial through Windows' own Remote Access Service with
 //! a private phonebook, and the same guard, routes and DNS ([`remote`]).
 //!
-//! Not built: name rules and split DNS (requests that need them are refused),
-//! OpenVPN web authentication, and Event Log reporting (the service writes
+//! Name rules, split DNS and Block app DNS run the shared forwarder
+//! ([`names`]). Not built: OpenVPN web authentication, and Event Log reporting (the service writes
 //! `service.log` in its data directory instead). See `docs/windows.md`.
 
 pub mod authorization;
 pub(crate) mod changes;
 mod dll;
 mod identity;
+mod names;
 mod net;
 mod openvpn;
 mod openvpn_engine;
@@ -85,6 +82,7 @@ pub fn restore_networking() -> std::io::Result<()> {
         Err(error) => return Err(error),
     }
     if trusted {
+        names::remove_owned(&store::directory_path())?;
         store::Journal::in_directory(&store::directory_path()).clear()?;
     }
     store::set_session_flag(false)

@@ -1,5 +1,5 @@
 //! Thin FFI to Wintun (`wintun.dll` 0.14, WireGuard LLC), the layer-3 adapter
-//! the OpenVPN engine moves packets through. UNVERIFIED: see the module root.
+//! the OpenVPN engine moves packets through.
 //!
 //! The service creates the adapter and configures it itself (addresses, MTU,
 //! routes, DNS through [`super::net`], the WFP permit through [`super::wfp`]),

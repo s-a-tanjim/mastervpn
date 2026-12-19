@@ -11,9 +11,10 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | IKEv2, L2TP, PPTP | RAS; see [IKEv2, L2TP and PPTP](remote-access.md#windows) |
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
+| Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
 | State, log | `%ProgramData%\MasterVPN`: `session.json`, `service.log` (rotated at 4 MiB) |
 
-Refused: name rules, split DNS, blocking app DNS, replacement DNS servers (`supportedFeatures: []`), and OpenVPN CRV1 and web authentication. Hostname endpoints are looked up only after the user approves, before the guard. Not built: Event Log, sleep/wake handling beyond the periodic check, latency statistics.
+Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Not built: Event Log, sleep/wake handling beyond the periodic check, latency statistics.
 
 ## Authorization
 
@@ -30,13 +31,24 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 15 | permit | tunnel interface |
 | 14 | permit | loopback |
 | 13 | permit | server: WireGuard UDP endpoints and RAS ports (UDP 500, 4500, 1701, TCP 1723, GRE), any program; OpenVPN server, `mastervpn-service.exe` only |
-| 12 | block | outbound port 53, 853, 5353, 5355 |
+| 13 | permit | under split DNS, this computer's DNS servers on port 53, `mastervpn-service.exe` only |
+| 12 | block | outbound port 53, 853, 5353, 5355; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
-| 10 | permit | local networks left off the tunnel |
+| 10 | permit | local networks left off the tunnel; learned direct-ruled addresses |
 | 1 | block | protected destinations (split mode) |
 | 0 | block | everything (full tunnel) |
 
 The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
+
+## Names
+
+The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `windows/names.rs` supplies the platform side. Never run.
+
+- **Listener:** `127.77.77.53:53` (all of 127/8 is loopback), set as the tunnel interface's only DNS server.
+- **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
+- **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route that is not MasterVPN's. Direct routes are written to `learned-routes` before they exist and removed on cleanup, at start and by `windows-restore-networking`.
+- **Upstream:** sockets bound with `IP_UNICAST_IF`; under split DNS this computer's servers are read from the adapter holding the physical default route.
+- **Cache:** `ipconfig /flushdns` at connect, then the exact ruled names are looked up.
 
 ## Lifetime and recovery
 
@@ -48,7 +60,7 @@ The guard is armed before the adapter exists and released only by Disconnect; re
 
 ## OpenVPN
 
-The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenSSL, without Core's own Windows TUN. The service binds Core's socket with `IP_UNICAST_IF` to the interface `GetBestRoute2` picks for the server, checks the pushed settings against the selection, creates the Wintun adapter, sets addresses, routes and DNS, permits it, and lends the session to Core. Connected follows a check of guard, routes and binding. A reconnect inside the engine ends the attempt; the executor retries.
+The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenSSL, without Core's own Windows TUN. The service binds Core's socket with `IP_UNICAST_IF` to the interface `GetBestRoute2` picks for the server, checks the pushed settings against the selection, creates the Wintun adapter, sets addresses, routes and DNS, permits it, and lends the session to Core. Connected follows a check of guard, routes and binding. A CRV1 challenge is answered as on Linux: the asking handle is joined with its challenge kept, the adapter is removed under the guard, and the answer goes to a fresh handle; failures after a challenge end the session. A reconnect inside the engine ends the attempt; the executor retries.
 
 ## Packaging
 
@@ -71,9 +83,10 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 
 1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
 2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters.
-3. DNS: OS DoH. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
-4. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
-5. Service lifecycle, sleep/wake, upgrade refusal, data-directory planting.
-6. Installer install, upgrade, uninstall and restore.
-7. OpenVPN against a 2.6 server of our own, and over IPv6.
-8. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants; see [IKEv2, L2TP and PPTP](remote-access.md#windows).
+3. Names: that Windows uses `127.77.77.53` as an interface DNS server and nothing else holds port 53 on it; the name sets and learned routes in a leak test.
+4. DNS: OS DoH. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
+5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
+6. Service lifecycle, sleep/wake, upgrade refusal, data-directory planting.
+7. Installer install, upgrade, uninstall and restore.
+8. OpenVPN against a 2.6 server of our own, and over IPv6.
+9. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants; see [IKEv2, L2TP and PPTP](remote-access.md#windows).

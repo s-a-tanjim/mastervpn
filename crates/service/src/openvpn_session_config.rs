@@ -35,12 +35,9 @@ pub struct OpenVpnSession {
     pub(crate) routes: RoutePlan,
     pub(crate) local: Vec<IpNet>,
     /// DNS servers that replace the ones the server pushes; empty keeps them.
-    /// Always empty on Windows, which refuses them (`WINDOWS_FEATURES`).
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) dns_servers: Vec<std::net::IpAddr>,
     /// Name rules and how names are looked up; present only when the
     /// session needs the DNS forwarder.
-    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) domains: Option<Arc<DomainState>>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,

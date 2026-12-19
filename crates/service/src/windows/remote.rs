@@ -1,6 +1,5 @@
 //! IKEv2, L2TP and PPTP through Windows' own client, the Remote Access
-//! Service. UNVERIFIED: type-checked and unit-tested only, never dialled
-//! (docs/remote-access.md).
+//! Service.
 //!
 //! [`WindowsRemote`] implements the executor's `Platform` trait like
 //! [`super::openvpn::WindowsOpenVpn`], with RAS ([`super::ras`]) in place of
@@ -35,28 +34,35 @@
 //! service's phonebook) is recovered like retained filters: Disconnect hangs
 //! it up and removes the same pieces.
 use super::{
+    names::{self, WinHost},
     net, ras,
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope, Transport},
 };
 use crate::{
     executor::Depth,
+    names::{
+        forwarder::Forwarder,
+        state::{DomainState, LookupPolicy},
+    },
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
 };
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::{
         Action, CounterSample, Effect, Event, ProfileRef, Verification,
-        model::{FailureCode, ProtectionState, SessionRouting},
+        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
     },
+    domain::Carriable,
     remote_access::RemoteProtocol,
 };
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    sync::Arc,
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::Win32::{
     Foundation::ERROR_INVALID_HANDLE,
     NetworkManagement::{
@@ -108,9 +114,22 @@ fn policy(config: &RemoteAccessConfiguration, server: IpAddr) -> Policy {
 }
 
 /// The connected interface and what was routed over it.
+/// The connected interface. Field order is drop order: the forwarder, which
+/// relays through the link, stops first.
 struct Link {
+    forwarder: Option<Forwarder<WinHost>>,
+    /// Ruled names looked up once the link is permitted.
+    priming: Option<JoinHandle<()>>,
     luid: NET_LUID_LH,
     routes: Vec<IpNet>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(priming) = self.priming.take() {
+            priming.abort();
+        }
+    }
 }
 
 pub struct WindowsRemote {
@@ -127,6 +146,10 @@ pub struct WindowsRemote {
     persistence: Persistence,
     received: Total,
     sent: Total,
+    /// Name rules and how names are looked up, for this session.
+    domains: Option<Arc<DomainState>>,
+    /// Where learned direct routes are recorded.
+    directory: PathBuf,
 }
 
 impl WindowsRemote {
@@ -144,6 +167,8 @@ impl WindowsRemote {
             persistence: Persistence::UntilReboot,
             received: Total::default(),
             sent: Total::default(),
+            domains: None,
+            directory: super::store::directory_path(),
         }
     }
 
@@ -187,10 +212,6 @@ impl WindowsRemote {
         config: &RemoteAccessConfiguration,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        if let Some(reason) = plan::unsupported_request(config) {
-            crate::log_warn!("engine", "{reason}");
-            return Err(FailureCode::UnsupportedConfiguration);
-        }
         let clean = self.guard.is_none() && self.dial.is_none() && self.link.is_none();
         if clean && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
             // An earlier session's guard is still installed: an explicit
@@ -229,6 +250,18 @@ impl WindowsRemote {
                     },
                 )?;
             self.guard = Some(guard);
+            // A fresh session: what the link carries is known once it is up.
+            self.domains = config.domains.clone().map(|rules| {
+                DomainState::with_lookup(
+                    rules,
+                    config.routes.clone(),
+                    None,
+                    LookupPolicy {
+                        split: config.dns.split,
+                        block_app_dns: config.dns.block_app_dns,
+                    },
+                )
+            });
         }
         Ok(Event::ProtectionArmed)
     }
@@ -318,7 +351,7 @@ impl WindowsRemote {
     }
 
     /// Routes, DNS and the guard permit on the connected interface.
-    fn configure(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
+    async fn configure(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
         if self.link.is_some() {
             return Ok(());
         }
@@ -344,7 +377,7 @@ impl WindowsRemote {
             .map(|index| &adapters[index])
             .ok_or_else(|| refused("The connection's network interface was not found."))?;
         let luid = adapter.luid();
-        let replacement = config.profile.dns_servers();
+        let replacement = config.requested_dns();
         let servers =
             plan::dns_servers(replacement, &adapter.dns, ipv4, ipv6).ok_or_else(|| {
                 crate::log_error!(
@@ -383,7 +416,33 @@ impl WindowsRemote {
         for destination in &routes {
             net::add_route(luid, *destination).map_err(failed)?;
         }
-        if !replacement.is_empty() {
+        let mut forwarder = None;
+        if let Some(state) = &self.domains {
+            let logged = |error: std::io::Error| {
+                crate::log_error!("engine", "The DNS forwarder could not start: {error}");
+                FailureCode::PolicyVerificationFailed
+            };
+            let addresses: Vec<IpNet> = projected.iter().copied().map(IpNet::from).collect();
+            state.set_carriable(Carriable::new(&addresses, None));
+            if !adapter.suffix.is_empty() {
+                state.set_vpn_names(vec![adapter.suffix.to_ascii_lowercase()]);
+            }
+            let host = WinHost::new(
+                luid,
+                adapter.index,
+                (ipv4, ipv6),
+                names::application_id().map_err(logged)?,
+                self.persistence,
+                &self.directory,
+            )
+            .map_err(logged)?;
+            forwarder = Some(
+                names::start_forwarder(state, &servers, host)
+                    .await
+                    .map_err(logged)?,
+            );
+            net::set_dns(luid, &[IpAddr::V4(names::LISTEN)]).map_err(failed)?;
+        } else if !replacement.is_empty() {
             net::set_dns(luid, &servers).map_err(failed)?;
         }
         self.guard
@@ -391,8 +450,23 @@ impl WindowsRemote {
             .ok_or(FailureCode::ProtectionLost)?
             .permit_tunnel(luid)
             .map_err(|_| FailureCode::ProtectionLost)?;
-        self.link = Some(Link { luid, routes });
+        let priming = self.domains.clone().map(names::prime);
+        self.link = Some(Link {
+            forwarder,
+            priming,
+            luid,
+            routes,
+        });
         Ok(())
+    }
+
+    /// The forwarder runs and learned addresses are where their rules say.
+    async fn check_names(&self) -> Result<(), FailureCode> {
+        let Some(state) = &self.domains else {
+            return Ok(());
+        };
+        let forwarder = self.link.as_ref().and_then(|link| link.forwarder.as_ref());
+        names::check(state, forwarder).await
     }
 
     /// The guard, and the routes on the connection's interface.
@@ -466,8 +540,9 @@ impl WindowsRemote {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         loop {
             if self.progress()? {
-                self.configure(config)?;
+                self.configure(config).await?;
                 self.verify_host()?;
+                self.check_names().await?;
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     routes_verified: true,
@@ -526,6 +601,8 @@ impl WindowsRemote {
     /// Remove owned connection resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
         self.remove_connection().await?;
+        // Learned direct routes are on the physical interface.
+        names::remove_owned(&self.directory)?;
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel()?;
         }
@@ -545,6 +622,7 @@ impl WindowsRemote {
     }
 
     fn forget_session(&mut self) -> std::io::Result<()> {
+        self.domains = None;
         self.server = None;
         self.target = None;
         if let Some(journal) = &self.journal {
@@ -558,7 +636,23 @@ impl crate::executor::Platform for WindowsRemote {
     type Configuration = RemoteAccessConfiguration;
 
     fn routing(config: &RemoteAccessConfiguration) -> Option<SessionRouting> {
-        Some(config.routes.summary())
+        let mut routing = config.routes.summary();
+        // Requested servers are known before the link is up; assigned ones
+        // are not.
+        if !config.requested_dns().is_empty() {
+            routing.dns = Some(SessionDns {
+                tunnel: config
+                    .requested_dns()
+                    .iter()
+                    .map(|address| ResolverActivity {
+                        address: address.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        Some(routing)
     }
 
     async fn execute(
@@ -627,6 +721,7 @@ impl crate::executor::Platform for WindowsRemote {
         }
         if depth == Depth::Full {
             self.verify_connected(&cancel).await?;
+            self.check_names().await?;
         }
         self.sample().map(Some)
     }

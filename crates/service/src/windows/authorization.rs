@@ -1,4 +1,4 @@
-//! Who may change networking on Windows. UNVERIFIED: see the module root.
+//! Who may change networking on Windows.
 //!
 //! This is the Windows reading of the Linux polkit rule
 //! `app.mastervpn.network-control` with `allow_active=yes`

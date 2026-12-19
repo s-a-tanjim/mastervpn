@@ -610,7 +610,9 @@ impl DomainState {
 }
 
 /// The guard's sets for the learned addresses: protected (tunnel-ruled),
-/// direct, and this computer's own DNS servers when lookups split.
+/// direct, and this computer's own DNS servers when lookups split. The
+/// Windows host keeps its own sets, changed one address at a time.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn guard_sets(learned: &Learned, state: &DomainState) -> GuardSets {
     GuardSets {
         tunnel: learned.protected().copied().collect(),

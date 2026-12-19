@@ -1,5 +1,4 @@
-//! Loading a library that ships beside the service. UNVERIFIED: see the
-//! module root.
+//! Loading a library that ships beside the service.
 //!
 //! Only the absolute path next to `mastervpn-service.exe` and System32 are
 //! searched, never `PATH` or the working directory. The installer build

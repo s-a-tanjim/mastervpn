@@ -1,6 +1,5 @@
 //! The OpenVPN 3 Core adapter (`mastervpn_openvpn.dll`, built from
-//! `experiments/openvpn` with MSVC), loaded at run time. UNVERIFIED: see the
-//! module root.
+//! `experiments/openvpn` with MSVC), loaded at run time.
 //!
 //! Loading at run time keeps the default build and WireGuard independent of
 //! the C++ engine: without the DLL the service simply offers no OpenVPN. The

@@ -1,8 +1,8 @@
-//! The domain-rule DNS forwarder, shared by Linux and macOS.
+//! The domain-rule DNS forwarder, shared by Linux, macOS and Windows.
 //!
 //! The system resolver's only server for the tunnel is this forwarder, on a
 //! loopback address (Linux: systemd-resolved's per-link server; macOS: the
-//! dynamic store's DNS entry). It relays every query to the profile's DNS
+//! dynamic store's DNS entry; Windows: the tunnel adapter's DNS server). It relays every query to the profile's DNS
 //! servers through the tunnel. When the queried name matches a rule, it places
 //! the answer's addresses (host routes and guard sets) *before* relaying the
 //! answer, so an application's first packet already takes the ruled exit.
@@ -10,7 +10,9 @@
 //! Queries are served only when they come from this computer: UDP must arrive
 //! on the loopback device (or the tunnel) from a loopback source, TCP from a
 //! loopback peer. The kernel drops packets from outside that claim a loopback
-//! source address.
+//! source address. Windows reports no arrival interface here; its stack
+//! accepts loopback sources only from the loopback interface, so the source
+//! alone decides there.
 //!
 //! What touches the platform's guard, routes and sockets is a [`Host`].
 use super::state::{Change, DomainState, Ruling};
@@ -30,9 +32,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     future::Future,
     io,
-    mem::{size_of, zeroed},
     net::{IpAddr, SocketAddr, SocketAddrV6},
-    os::fd::{AsRawFd, RawFd},
     sync::{
         Arc, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
@@ -64,11 +64,28 @@ const MAX_UDP: usize = 4096;
 /// Exact names looked up one after another at connect (see [`primed_names`]).
 const MAX_PRIMED: usize = 256;
 
+/// A socket as the platform names it: a descriptor on Unix, a handle on
+/// Windows.
+#[cfg(unix)]
+pub(crate) type RawSock = std::os::fd::RawFd;
+#[cfg(windows)]
+pub(crate) type RawSock = std::os::windows::io::RawSocket;
+
+#[cfg(unix)]
+fn raw(socket: &impl std::os::fd::AsRawFd) -> RawSock {
+    socket.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn raw(socket: &impl std::os::windows::io::AsRawSocket) -> RawSock {
+    socket.as_raw_socket()
+}
+
 /// The platform under the forwarder.
 pub(crate) trait Host: Apply + Send + Sync + 'static {
     /// Readies an upstream socket before it connects: a tunnel server's
     /// socket leaves through the tunnel, a direct one around it.
-    fn prepare_upstream(&self, fd: RawFd, upstream: &Upstream) -> io::Result<()>;
+    fn prepare_upstream(&self, socket: RawSock, upstream: &Upstream) -> io::Result<()>;
 }
 
 pub(crate) struct Context<H> {
@@ -133,6 +150,7 @@ impl<H: Host> Forwarder<H> {
         let udp = UdpSocket::bind(address)
             .await
             .map_err(|_| StartError::Unavailable)?;
+        #[cfg(unix)]
         enable_packet_info(&udp, context.listen).map_err(|_| StartError::Unavailable)?;
         let tcp = if context.listen.is_ipv4() {
             TcpSocket::new_v4()
@@ -193,9 +211,11 @@ async fn serve_udp<H: Host>(socket: Arc<UdpSocket>, shared: Arc<Shared<H>>, loop
         };
         // Only this computer: the resolver's queries come from loopback, and
         // the kernel drops 127.0.0.0/8 sources arriving from any other device.
-        if !matches!(arrived, Some(index) if index == loopback || index == shared.context.index)
-            || !source.ip().is_loopback()
-        {
+        let local = match arrived {
+            Arrival::Interface(index) => index == loopback || index == shared.context.index,
+            Arrival::Unknown => cfg!(windows),
+        };
+        if !local || !source.ip().is_loopback() {
             continue;
         }
         // Over capacity: drop, and let the resolver retry.
@@ -846,7 +866,7 @@ where
 async fn relay_udp(host: &impl Host, upstream: Upstream, message: &[u8]) -> io::Result<Vec<u8>> {
     let target = upstream.target;
     let socket = UdpSocket::bind(SocketAddr::new(unspecified(target.ip()), 0)).await?;
-    host.prepare_upstream(socket.as_raw_fd(), &upstream)?;
+    host.prepare_upstream(raw(&socket), &upstream)?;
     socket.connect(target).await?;
     socket.send(message).await?;
     let mut buffer = vec![0u8; MAX_UDP];
@@ -862,7 +882,7 @@ async fn relay_tcp(host: &impl Host, upstream: Upstream, message: &[u8]) -> io::
     } else {
         TcpSocket::new_v6()?
     };
-    host.prepare_upstream(socket.as_raw_fd(), &upstream)?;
+    host.prepare_upstream(raw(&socket), &upstream)?;
     let mut stream = socket.connect(target).await?;
     let length = u16::try_from(message.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     stream.write_all(&length.to_be_bytes()).await?;
@@ -885,6 +905,21 @@ pub(crate) fn unspecified(address: IpAddr) -> IpAddr {
     }
 }
 
+/// Where a datagram arrived.
+#[derive(Clone, Copy)]
+enum Arrival {
+    #[cfg_attr(windows, allow(dead_code))]
+    Interface(u32),
+    /// Not reported (Windows), or absent from the control data.
+    Unknown,
+}
+
+#[cfg(windows)]
+fn loopback_index() -> io::Result<u32> {
+    Ok(0)
+}
+
+#[cfg(unix)]
 fn loopback_index() -> io::Result<u32> {
     #[cfg(target_os = "macos")]
     let name = c"lo0";
@@ -899,7 +934,9 @@ fn loopback_index() -> io::Result<u32> {
     }
 }
 
+#[cfg(unix)]
 fn enable_packet_info(socket: &UdpSocket, listen: IpAddr) -> io::Result<()> {
+    use std::{mem::size_of, os::fd::AsRawFd};
     let enable: libc::c_int = 1;
     let (level, option) = if listen.is_ipv4() {
         (libc::IPPROTO_IP, libc::IP_PKTINFO)
@@ -924,11 +961,13 @@ fn enable_packet_info(socket: &UdpSocket, listen: IpAddr) -> io::Result<()> {
 }
 
 /// One datagram with its source and the interface it arrived on.
+#[cfg(unix)]
 async fn receive(
     socket: &UdpSocket,
     buffer: &mut [u8],
     listen: IpAddr,
-) -> io::Result<(usize, SocketAddr, Option<u32>)> {
+) -> io::Result<(usize, SocketAddr, Arrival)> {
+    use std::os::fd::AsRawFd;
     socket
         .async_io(tokio::io::Interest::READABLE, || {
             receive_now(socket.as_raw_fd(), buffer, listen)
@@ -936,11 +975,27 @@ async fn receive(
         .await
 }
 
+/// One datagram with its source; Windows does not say where it arrived.
+#[cfg(windows)]
+async fn receive(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+    listen: IpAddr,
+) -> io::Result<(usize, SocketAddr, Arrival)> {
+    let (length, source) = socket.recv_from(buffer).await?;
+    if source.is_ipv4() != listen.is_ipv4() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((length, source, Arrival::Unknown))
+}
+
+#[cfg(unix)]
 fn receive_now(
     fd: i32,
     buffer: &mut [u8],
     listen: IpAddr,
-) -> io::Result<(usize, SocketAddr, Option<u32>)> {
+) -> io::Result<(usize, SocketAddr, Arrival)> {
+    use std::mem::{size_of, zeroed};
     // SAFETY: every pointer below refers to a live, correctly sized local
     // buffer for the duration of recvmsg, and the control data is walked
     // only with the libc CMSG macros within `msg_controllen`.
@@ -965,19 +1020,19 @@ fn receive_now(
         if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut arrived = None;
+        let mut arrived = Arrival::Unknown;
         let mut message = libc::CMSG_FIRSTHDR(&header);
         while !message.is_null() {
             let item = &*message;
             if item.cmsg_level == libc::IPPROTO_IP && item.cmsg_type == libc::IP_PKTINFO {
                 let info: libc::in_pktinfo =
                     std::ptr::read_unaligned(libc::CMSG_DATA(message).cast());
-                arrived = Some(info.ipi_ifindex as u32);
+                arrived = Arrival::Interface(info.ipi_ifindex as u32);
             } else if item.cmsg_level == libc::IPPROTO_IPV6 && item.cmsg_type == libc::IPV6_PKTINFO
             {
                 let info: libc::in6_pktinfo =
                     std::ptr::read_unaligned(libc::CMSG_DATA(message).cast());
-                arrived = Some(info.ipi6_ifindex as u32);
+                arrived = Arrival::Interface(info.ipi6_ifindex as u32);
             }
             message = libc::CMSG_NXTHDR(&header, message);
         }

@@ -5,11 +5,8 @@
 //!
 //! Compiled on every platform so its tests run on Linux. `windows/ras.rs`
 //! checks the constants below against `windows-sys` at compile time.
-//! UNVERIFIED: the choices are read from the RAS documentation; none has met
-//! a server (docs/remote-access.md).
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use crate::remote_access::Request;
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
@@ -230,29 +227,8 @@ pub fn server_transports(protocol: RemoteProtocol) -> &'static [Carrier] {
     }
 }
 
-/// Why this request cannot run on Windows, which builds none of the
-/// controller features (`session_config::FEATURES`): the backstop for a
-/// desktop that sent them anyway.
-pub fn unsupported_request(request: &Request) -> Option<&'static str> {
-    if request
-        .domains
-        .as_ref()
-        .is_some_and(|rules| !rules.is_empty())
-    {
-        Some("Name rules are not supported by this controller yet.")
-    } else if request.dns.split {
-        Some("Split DNS is not supported by this controller yet.")
-    } else if request.dns.block_app_dns {
-        Some("Blocking app DNS is not supported by this controller yet.")
-    } else if !request.dns_servers.is_empty() {
-        Some("Replacement DNS servers are not supported by this controller yet.")
-    } else {
-        None
-    }
-}
-
-/// The link's DNS servers: the profile's when it names any, else those the
-/// server assigned, keeping only families the tunnel carries. `None` when
+/// The link's DNS servers: the requested ones ([`crate::remote_access::Request::requested_dns`])
+/// when there are any, else those the server assigned, keeping only families the tunnel carries. `None` when
 /// nothing reachable is left (`dnsMissing`).
 pub fn dns_servers(
     replacement: &[IpAddr],
@@ -442,6 +418,7 @@ pub fn hosts_with_pin(text: &[u8], address: IpAddr, name: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_access::Request;
     use mastervpn_core::{model::DnsChoice, remote_access::Platform};
     use mastervpn_ipc::RemoteAccessInput;
     use serde_json::json;
@@ -608,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_needing_controller_features_are_refused() {
+    fn requested_dns_replaces_the_assigned_servers() {
         let source = json!({
             "format": "mastervpn-remote-access",
             "version": 1,
@@ -628,23 +605,12 @@ mod tests {
             password: Zeroizing::new("secret".into()),
         };
         let parse = |dns| Request::parse(input(dns), &[], Platform::Windows).unwrap();
-        assert_eq!(unsupported_request(&parse(None)), None);
-        for choice in [
-            DnsChoice {
-                split: true,
-                ..Default::default()
-            },
-            DnsChoice {
-                block_app_dns: true,
-                ..Default::default()
-            },
-            DnsChoice {
-                servers: vec!["192.0.2.53".into()],
-                ..Default::default()
-            },
-        ] {
-            assert!(unsupported_request(&parse(Some(choice))).is_some());
-        }
+        assert!(parse(None).requested_dns().is_empty());
+        let replaced = parse(Some(DnsChoice {
+            servers: vec!["192.0.2.53".into()],
+            ..Default::default()
+        }));
+        assert_eq!(replaced.requested_dns(), [address("192.0.2.53")]);
     }
 
     #[test]

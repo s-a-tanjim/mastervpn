@@ -41,6 +41,9 @@ INSIDE_FILES = "http://10.200.0.2:8080/"
 INSIDE = INSIDE_FILES + "index.txt"
 RESOLVER = "10.200.0.2"
 INTERNET = "http://203.0.113.10/"
+# The lab's DNS (dns-fixture.py) answers this name with the "internet" page's address.
+RULED, RULED_PATTERN, RULED_ADDRESS = "deep.ruled.mastervpn.test", "*.ruled.mastervpn.test", "203.0.113.10"
+FORWARDER = "127.77.77.53"
 DIRECT_EXIT = "exit=172.31.1.1"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
                  "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205."}
@@ -142,7 +145,7 @@ def status():
     return request({"type": "status"})["connection"]
 
 
-def connect(case, destinations, username=None, password=None, allow_lan=False, source=None):
+def connect(case, destinations, username=None, password=None, allow_lan=False, source=None, domains=None, dns=None):
     source_json, user, secret = PROFILES[case]()
     if source is not None:
         source_json = source
@@ -150,16 +153,16 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, s
     if case == "wireguard":
         return request({"type": "connect", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f32", "profileRevision": 1,
                         "source": source_json, "allowBootstrapDns": False, "allowLan": allow_lan,
-                        "destinations": destinations})["connection"]
+                        "destinations": destinations, "domains": domains, "dns": dns})["connection"]
     if case.startswith("openvpn"):
         return request({"type": "connectOpenVpn", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f33", "profileRevision": 1,
                         "configuration": {"source": source_json, "remote": 0, "allowLan": allow_lan,
-                                          "destinations": destinations,
+                                          "destinations": destinations, "domains": domains, "dns": dns,
                                           "username": user if username is None else username,
                                           "password": secret if password is None else password}})["connection"]
     return request({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
                     "configuration": {"source": source_json, "allowBootstrapDns": case.startswith("ikev2"), "allowLegacyCrypto": True,
-                                      "allowLan": allow_lan, "destinations": destinations, "domains": None, "dns": None,
+                                      "allowLan": allow_lan, "destinations": destinations, "domains": domains, "dns": dns,
                                       "username": user if username is None else username,
                                       "password": secret if password is None else password}})["connection"]
 
@@ -222,6 +225,11 @@ def leftovers():
     wfp = powershell(r"netsh wfp show filters file=C:\py\wfp.xml | Out-Null; (Select-String -Path C:\py\wfp.xml -Pattern 'd12e9fa5-9bd8-42c8-b567-4ee9fbb11994' -SimpleMatch -CaseSensitive:$false | Measure-Object).Count", 120).strip()
     if wfp not in ("0", ""):
         problems.append(f"WFP filters of the guard: {wfp} lines")
+    learned = powershell(f"Get-NetRoute -DestinationPrefix {RULED_ADDRESS}/32 -ErrorAction SilentlyContinue | ForEach-Object {{ $_.InterfaceAlias }}").split()
+    if learned:
+        problems.append(f"learned route to {RULED_ADDRESS} on {learned}")
+    if Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN", "learned-routes").exists():
+        problems.append("learned-routes record")
     adapter = powershell("Get-NetAdapter -IncludeHidden -Name 'MasterVPN OpenVPN' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
     if adapter:
         problems.append(f"adapter: {adapter}")
@@ -299,8 +307,8 @@ def name_capture(state):
         source, _, destination, port = packet.groups()
         mac = re.match(r"\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}) > ", line)
         in_tunnel = not (mac and mac.group(1).upper() in physical)
-        # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.204).
-        in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-4]\.", source))
+        # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.205).
+        in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-5]\.", source))
         if in_tunnel and destination == RESOLVER and port == "53":
             tunnel += 1
         elif in_tunnel and destination in ("224.0.0.252", "224.0.0.251") and port in ("5355", "5353"):
@@ -317,8 +325,9 @@ def everything_but_lan():
     return [str(net) for net in sorted(ipaddress.ip_network("0.0.0.0/0").address_exclude(ipaddress.ip_network(LAB_LAN)))]
 
 
-def check_dns():
-    """System DNS answers from the tunnel's resolver, and no name lookup of any kind leaves outside the tunnel."""
+def check_dns(published=RESOLVER):
+    """System DNS answers from the tunnel's resolver (through `published`, the forwarder with name
+    rules), and no name lookup of any kind leaves outside the tunnel."""
     name_capture("start")
     answer = powershell("Clear-DnsClientCache; Resolve-DnsName probe.mastervpn.test -Type A -DnsOnly -ErrorAction Stop | Out-String", 40)
     # A name nobody knows, by every means Windows has: DNS on every adapter, then LLMNR and mDNS.
@@ -328,7 +337,7 @@ def check_dns():
     expect("probe.mastervpn.test" in answer and "Type" in answer and "ERR" not in answer.upper().split("RESOLVE")[0],
            f"system DNS did not answer: {answer.strip()[:200]}")
     servers = powershell("Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.InterfaceAlias + ' ' + ($_.ServerAddresses -join ',') }")
-    expect("10.200.0.2" in servers, f"the tunnel resolver is not configured: {servers.strip()[:300]}")
+    expect(published in servers, f"{published} is not a configured DNS server: {servers.strip()[:300]}")
     expect(tunnel, "the capture saw no lookup to the tunnel's resolver, so it proves nothing")
     expect(not outside, f"name lookups left outside the tunnel: {outside[:4]}")
     print(f"    name lookups: {tunnel} to the tunnel's resolver, none elsewhere")
@@ -430,6 +439,47 @@ def case_challenge(case):
     expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
     time.sleep(2)
     expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def resolve_ruled():
+    answer = powershell(f"Clear-DnsClientCache; Resolve-DnsName {RULED} -Type A -DnsOnly -ErrorAction Stop | Out-String", 40)
+    expect(RULED_ADDRESS in answer, f"{RULED} did not resolve to {RULED_ADDRESS}: {answer.strip()[:200]}")
+
+
+def names_done():
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+    expect(fetch(INTERNET) == DIRECT_EXIT, "direct path did not return after disconnect")
+
+
+def case_names_tunnel(case):
+    """A tunnel name rule on a split tunnel: the forwarder is the only DNS server, and a ruled
+    name's address moves into the tunnel once it is looked up."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    connected(case, ["10.200.0.0/24"], domains={"tunnel": [RULED_PATTERN], "direct": [], "fixed": []},
+              dns={"split": False, "blockAppDns": False, "servers": []})
+    expect(fetch(INTERNET) == DIRECT_EXIT, "the internet page left through the tunnel before its name was looked up")
+    check_dns(FORWARDER)
+    resolve_ruled()
+    page = fetch(INTERNET)
+    expect(page.startswith(TUNNEL_PREFIX[case]), f"after the lookup the internet page shows {page!r}, expected {TUNNEL_PREFIX[case]}*")
+    expect(fetch(INSIDE) == "hello through remote access", "the inside page is not reachable")
+    names_done()
+
+
+def case_names_direct(case):
+    """A direct name rule on a full tunnel: the ruled name's address leaves outside the tunnel once
+    it is looked up, through a route that goes with the session."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    connected(case, everything_but_lan(), allow_lan=True, domains={"tunnel": [], "direct": [RULED_PATTERN], "fixed": []},
+              dns={"split": False, "blockAppDns": False, "servers": []})
+    page = fetch(INTERNET)
+    expect(page.startswith(TUNNEL_PREFIX[case]), f"before the lookup the internet page shows {page!r}, expected {TUNNEL_PREFIX[case]}*")
+    resolve_ruled()
+    expect(fetch(INTERNET) == DIRECT_EXIT, "after the lookup the internet page did not leave direct")
+    names_done()
 
 
 def case_untrusted_ca(case):
@@ -628,6 +678,8 @@ CASES = {
     "transfer": case_transfer,
     "rekey": case_rekey,
     "challenge": case_challenge,
+    "names-tunnel": case_names_tunnel,
+    "names-direct": case_names_direct,
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),

@@ -1,4 +1,4 @@
-//! Windows service entry point. UNVERIFIED: see the module root.
+//! Windows service entry point.
 //!
 //! The installer registers `mastervpn-service.exe windows-service` as an
 //! own-process service running as LocalSystem (`packaging/windows`). The
@@ -86,6 +86,8 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
                     "Removing an earlier IKEv2, L2TP or PPTP phonebook or hosts entry failed: {error}"
                 );
             }
+            // Direct routes learned before a crash, when no guard remains.
+            super::names::remove_owned(&store::directory_path())?;
             journal.clear()?;
             store::set_session_flag(false)?;
             return Ok(None);

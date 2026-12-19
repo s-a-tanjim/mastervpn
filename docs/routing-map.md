@@ -30,7 +30,7 @@ Wires to a deleted profile are ignored; deleting a profile unwires them and move
 
 A profile fits when it has a tunnel address for each routed family, the networks lie inside its `AllowedIPs` (WireGuard), and for WireGuard its DNS servers are usable. A Tunnel follower that does not fit, while another does, just connects with its own routing.
 
-On Connect, a map that names hostnames is not offered when the controller does not report `nameRules` (Windows); the review shows "Name rules unsupported". A map of networks only is still offered.
+On Connect, a map that names hostnames is not offered when the controller does not report `nameRules`; the review shows "Name rules unsupported". A map of networks only is still offered.
 
 ## Limits
 

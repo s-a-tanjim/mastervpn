@@ -1,5 +1,4 @@
 //! IP Helper routes, addresses, interface metrics and per-interface DNS.
-//! UNVERIFIED: see the module root.
 //!
 //! Every object written here is scoped to the MasterVPN adapter's LUID, so
 //! closing the adapter removes addresses and routes with it, and DNS settings
@@ -17,11 +16,11 @@ use windows_sys::{
         Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR},
         NetworkManagement::{
             IpHelper::{
-                ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid, CreateIpForwardEntry2,
-                CreateUnicastIpAddressEntry, DNS_INTERFACE_SETTINGS,
-                DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
-                DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2, GetIfEntry2,
-                GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressTable,
+                ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToGuid,
+                ConvertInterfaceLuidToIndex, CreateIpForwardEntry2, CreateUnicastIpAddressEntry,
+                DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
+                DNS_SETTING_NAMESERVER, DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2,
+                GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, GetUnicastIpAddressTable,
                 InitializeIpForwardEntry, InitializeIpInterfaceEntry,
                 InitializeUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
                 MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW,
@@ -125,6 +124,104 @@ pub fn delete_route(luid: NET_LUID_LH, destination: IpNet) -> io::Result<()> {
         ERROR_NOT_FOUND => Ok(()),
         code => check(code),
     }
+}
+
+/// A route this module added on an interface other than the tunnel's: a
+/// learned direct address through the physical default gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostRoute {
+    pub destination: IpAddr,
+    /// The interface's LUID value.
+    pub interface: u64,
+    pub next_hop: IpAddr,
+}
+
+impl HostRoute {
+    fn row(&self) -> MIB_IPFORWARD_ROW2 {
+        let mut row = route_row(
+            NET_LUID_LH {
+                Value: self.interface,
+            },
+            IpNet::from(self.destination),
+            0,
+        );
+        row.NextHop = sockaddr(self.next_hop);
+        row
+    }
+}
+
+/// The default route of this family on an interface that is not loopback
+/// and not in `exclude` (LUID values): the lowest route metric wins.
+/// Returns the interface's LUID value and the next hop (unspecified when the
+/// route is on-link, as on a PPP link).
+pub fn physical_default(ipv6: bool, exclude: &[u64]) -> io::Result<Option<(u64, IpAddr)>> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    let family = if ipv6 { AF_INET6 } else { AF_INET };
+    // SAFETY: the OS allocates `table`; freed below.
+    check(unsafe { GetIpForwardTable2(family, &mut table) })?;
+    let mut best: Option<(u32, u64, IpAddr)> = None;
+    // SAFETY: `NumEntries` rows follow the header.
+    unsafe {
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for row in rows {
+            let luid = row.InterfaceLuid.Value;
+            if row.DestinationPrefix.PrefixLength != 0
+                || exclude.contains(&luid)
+                || luid >> 48 == LOOPBACK_TYPE
+            {
+                continue;
+            }
+            let Some(next_hop) = from_sockaddr(&row.NextHop) else {
+                continue;
+            };
+            if best.is_none_or(|(metric, ..)| row.Metric < metric) {
+                best = Some((row.Metric, luid, next_hop));
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    Ok(best.map(|(_, luid, next_hop)| (luid, next_hop)))
+}
+
+/// Adds a host route outside the tunnel. An identical one is accepted.
+pub fn add_host_route(route: &HostRoute) -> io::Result<()> {
+    // SAFETY: fully initialized row.
+    match unsafe { CreateIpForwardEntry2(&route.row()) } {
+        ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
+        code => check(code),
+    }
+}
+
+/// Removes a host route this module added. One already gone is success.
+pub fn delete_host_route(route: &HostRoute) -> io::Result<()> {
+    // SAFETY: fully initialized row.
+    match unsafe { DeleteIpForwardEntry2(&route.row()) } {
+        ERROR_NOT_FOUND => Ok(()),
+        code => check(code),
+    }
+}
+
+/// Host routes (/32, /128) in the table, with their interfaces' LUID values.
+pub fn host_routes() -> io::Result<Vec<(IpAddr, u64)>> {
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: the OS allocates `table`; freed below.
+    check(unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) })?;
+    let mut routes = Vec::new();
+    // SAFETY: `NumEntries` rows follow the header.
+    unsafe {
+        let rows =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        for row in rows {
+            if let Some(address) = from_sockaddr(&row.DestinationPrefix.Prefix)
+                && row.DestinationPrefix.PrefixLength == if address.is_ipv6() { 128 } else { 32 }
+            {
+                routes.push((address, row.InterfaceLuid.Value));
+            }
+        }
+        FreeMibTable(table.cast());
+    }
+    Ok(routes)
 }
 
 /// Destinations currently routed on the adapter, for verification.
@@ -239,6 +336,23 @@ pub fn interface_up(index: u32, luid: NET_LUID_LH) -> bool {
     // IfOperStatusUp is 1.
     let found = unsafe { GetIfEntry2(&mut row) };
     found == NO_ERROR && row.InterfaceIndex == index && row.OperStatus == 1
+}
+
+/// The interface index of a LUID.
+pub fn index_of(luid: NET_LUID_LH) -> io::Result<u32> {
+    let mut index = 0u32;
+    // SAFETY: valid pointers.
+    check(unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) })?;
+    Ok(index)
+}
+
+/// The LUID value of the interface with this GUID, if it exists.
+pub fn luid_of(guid: &GUID) -> io::Result<u64> {
+    let mut luid: NET_LUID_LH = unsafe { mem::zeroed() };
+    // SAFETY: valid pointers.
+    check(unsafe { ConvertInterfaceGuidToLuid(guid, &mut luid) })?;
+    // SAFETY: reading the integer view of the LUID union.
+    Ok(unsafe { luid.Value })
 }
 
 pub fn interface_guid(luid: NET_LUID_LH) -> io::Result<GUID> {
