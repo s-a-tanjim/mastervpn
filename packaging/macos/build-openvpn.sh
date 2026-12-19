@@ -32,7 +32,12 @@ vcpkg=${VCPKG_ROOT:-"$root/target/vcpkg"}
 if [ ! -d "$vcpkg/.git" ]; then
     git clone --quiet https://github.com/microsoft/vcpkg.git "$vcpkg"
 fi
-git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT"
+# GitHub now and then refuses a fetch by commit ("not our ref"); try again.
+for attempt in 1 2 3; do
+    git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT" && break
+    [ "$attempt" = 3 ] && exit 1
+    sleep 10
+done
 git -C "$vcpkg" checkout --quiet --detach "$VCPKG_COMMIT"
 head=$(git -C "$vcpkg" rev-parse HEAD)
 [ "$head" = "$VCPKG_COMMIT" ] || { echo "vcpkg is at $head, not the pinned $VCPKG_COMMIT." >&2; exit 1; }

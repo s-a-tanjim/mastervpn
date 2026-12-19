@@ -85,7 +85,9 @@ jobs:
           restore-keys: vcpkg-
       - name: Build and test the OpenVPN engine dylib
         run: |
+          set -o pipefail
           dylib=$(./packaging/macos/build-openvpn.sh --test | tail -n 1)
+          [ -f "$dylib" ]
           echo "MASTERVPN_OPENVPN_DYLIB=$dylib" >> "$GITHUB_ENV"
       - name: Load the engine from the service
         run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dylib
