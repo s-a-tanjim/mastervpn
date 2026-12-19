@@ -29,15 +29,19 @@ build=${1:-"$root/target/openvpn-macos"}
 [ "$(uname -m)" = arm64 ] || { echo "build-openvpn.sh builds for Apple silicon (arm64)." >&2; exit 1; }
 
 vcpkg=${VCPKG_ROOT:-"$root/target/vcpkg"}
-if [ ! -d "$vcpkg/.git" ]; then
+fresh() {
+    rm -rf "$vcpkg"
     git clone --quiet https://github.com/microsoft/vcpkg.git "$vcpkg"
+}
+[ -d "$vcpkg/.git" ] || fresh
+# A clone restored from a cache can refuse the pinned commit ("not our
+# ref"); a fresh clone of master contains it.
+if ! git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT"; then
+    echo "vcpkg at $vcpkg ($(git -C "$vcpkg" remote get-url origin)) refused the fetch; cloning again." >&2
+    [ -z "${VCPKG_ROOT:-}" ] || { echo "VCPKG_ROOT is set; not replacing it." >&2; exit 1; }
+    fresh
+    git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT"
 fi
-# GitHub now and then refuses a fetch by commit ("not our ref"); try again.
-for attempt in 1 2 3; do
-    git -C "$vcpkg" fetch --quiet origin "$VCPKG_COMMIT" && break
-    [ "$attempt" = 3 ] && exit 1
-    sleep 10
-done
 git -C "$vcpkg" checkout --quiet --detach "$VCPKG_COMMIT"
 head=$(git -C "$vcpkg" rev-parse HEAD)
 [ "$head" = "$VCPKG_COMMIT" ] || { echo "vcpkg is at $head, not the pinned $VCPKG_COMMIT." >&2; exit 1; }
