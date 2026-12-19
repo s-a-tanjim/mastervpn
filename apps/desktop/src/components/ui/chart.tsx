@@ -55,6 +55,14 @@ function ChartContainer({
 }) {
   const uniqueId = React.useId();
   const chartId = `chart-${id ?? uniqueId.replace(/:/g, "")}`;
+  // A colour that is the same in every theme is set on the element itself.
+  // The desktop's content security policy refuses inline <style> elements,
+  // so ChartStyle's rules never apply there and the series would draw black.
+  const colors = Object.fromEntries(
+    Object.entries(config).flatMap(([key, item]) =>
+      item.color ? [[`--color-${key}`, item.color]] : [],
+    ),
+  ) as React.CSSProperties;
 
   return (
     <ChartContext.Provider value={{ config }}>
@@ -66,6 +74,7 @@ function ChartContainer({
           className,
         )}
         {...props}
+        style={{ ...colors, ...props.style }}
       >
         <ChartStyle id={chartId} config={config} />
         <RechartsPrimitive.ResponsiveContainer
@@ -79,8 +88,9 @@ function ChartContainer({
 }
 
 const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
+  // Only per-theme colours need a rule; the container sets the others.
   const colorConfig = Object.entries(config).filter(
-    ([, config]) => config.theme ?? config.color,
+    ([, config]) => config.theme,
   );
 
   if (!colorConfig.length) {

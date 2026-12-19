@@ -124,7 +124,13 @@ pub struct DirectTrafficStatistics {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConnectionTransition {
     pub sequence: String,
+    /// Since the controller started, on a clock that never steps: use it to
+    /// order transitions and to measure between them.
     pub elapsed_millis: String,
+    /// The system clock when the transition was recorded, in Unix
+    /// milliseconds. For display only; the clock can be set or stepped.
+    /// Absent when the clock reads earlier than 1970.
+    pub unix_millis: Option<String>,
     pub phase: ConnectionPhase,
     pub protection: ProtectionState,
     pub cleanup_required: bool,

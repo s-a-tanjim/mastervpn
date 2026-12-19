@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Check, Copy, Pause, Play } from "lucide-react";
+import { ArrowDown, Check, Copy, Pause, Play } from "lucide-react";
 import type { LogLevel } from "./bindings/models";
 import { backend, errorMessage } from "./bridge";
 import {
@@ -10,6 +10,8 @@ import {
   logTime,
   mergeBatch,
   visibleLines,
+  withDays,
+  type LogLine,
   type LogState,
 } from "./controller-log";
 import { writeClipboard } from "./CopyDiagnostics";
@@ -21,6 +23,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import {
   NativeSelect,
   NativeSelectOption,
@@ -39,6 +42,10 @@ function savedLevel(): LogLevel {
   return "info";
 }
 
+function nearEnd(element: HTMLElement): boolean {
+  return element.scrollHeight - element.scrollTop - element.clientHeight < 8;
+}
+
 /**
  * The controller's log as it is written, read about once a second while the
  * window shows and the reader is not paused.
@@ -47,14 +54,16 @@ export function ControllerLog() {
   const id = useId();
   const [log, setLog] = useState<LogState>(EMPTY_LOG);
   const [level, setLevel] = useState<LogLevel>(savedLevel);
+  const [query, setQuery] = useState("");
   const [paused, setPaused] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const cursor = useRef<string | null>(null);
-  const list = useRef<HTMLOListElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   // Follow new lines only while the reader is at the bottom.
   const atBottom = useRef(true);
+  const [following, setFollowing] = useState(true);
 
   useEffect(() => {
     if (paused || error) return;
@@ -85,12 +94,26 @@ export function ControllerLog() {
     };
   }, [paused, error, attempt]);
 
-  const shown = visibleLines(log.lines, level);
+  const shown = visibleLines(log.lines, level, query);
+  const rows = withDays(shown);
+  // A section per day, so its heading stays in view only above its own lines.
+  const days: Array<{ key: string; text: string; lines: LogLine[] }> = [];
+  for (const row of rows) {
+    if (row.kind === "day") days.push({ ...row, lines: [] });
+    else if (days.length === 0)
+      days.push({ key: "first", text: "", lines: [row] });
+    else days[days.length - 1].lines.push(row);
+  }
 
   useLayoutEffect(() => {
     const element = list.current;
-    if (element && atBottom.current) element.scrollTop = element.scrollHeight;
-  }, [shown.length, level]);
+    // A list that comes back after showing nothing starts at its end.
+    if (!element) atBottom.current = true;
+    else if (atBottom.current) element.scrollTop = element.scrollHeight;
+    // Fewer lines can leave nothing below the reader without a scroll.
+    else atBottom.current = nearEnd(element);
+    setFollowing(atBottom.current);
+  }, [rows.length, level, query]);
 
   async function copy() {
     try {
@@ -108,7 +131,15 @@ export function ControllerLog() {
         <CardTitle>
           <h3>Controller log</h3>
         </CardTitle>
-        <CardAction className="flex flex-wrap items-center gap-2">
+        <CardAction className="flex flex-wrap items-center justify-end gap-2">
+          <Input
+            type="search"
+            aria-label="Filter records"
+            placeholder="Filter"
+            className="h-8 w-44"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
           <label htmlFor={id} className="sr-only">
             Lowest level shown
           </label>
@@ -177,52 +208,74 @@ export function ControllerLog() {
           </div>
         )}
         {shown.length > 0 ? (
-          <ol
-            ref={list}
-            className="controller-log"
-            aria-live="off"
-            onScroll={(event) => {
-              const element = event.currentTarget;
-              atBottom.current =
-                element.scrollHeight -
-                  element.scrollTop -
-                  element.clientHeight <
-                8;
-            }}
-          >
-            {shown.map((line) =>
-              line.kind === "marker" ? (
-                <li key={line.key} className="controller-log-marker">
-                  {line.text}
-                </li>
-              ) : (
-                <li key={line.key} data-level={line.record.level}>
-                  <time
-                    dateTime={new Date(
-                      Number(line.record.unixMillis),
-                    ).toISOString()}
-                  >
-                    {logTime(line.record.unixMillis)}
-                  </time>
-                  <span className="controller-log-level">
-                    {LEVEL_LABEL[line.record.level]}
-                  </span>
-                  <span className="controller-log-source">
-                    {line.record.source}
-                  </span>
-                  <span className="controller-log-message">
-                    {line.record.message}
-                  </span>
-                </li>
-              ),
+          <div className="relative">
+            <div
+              ref={list}
+              className="controller-log"
+              onScroll={(event) => {
+                atBottom.current = nearEnd(event.currentTarget);
+                setFollowing(atBottom.current);
+              }}
+            >
+              {days.map((day) => (
+                <section key={day.key}>
+                  {day.text && (
+                    <h4 className="controller-log-day">{day.text}</h4>
+                  )}
+                  <ol aria-live="off">
+                    {day.lines.map((line) =>
+                      line.kind === "marker" ? (
+                        <li key={line.key} className="controller-log-marker">
+                          {line.text}
+                        </li>
+                      ) : (
+                        <li key={line.key} data-level={line.record.level}>
+                          <time
+                            dateTime={new Date(
+                              Number(line.record.unixMillis),
+                            ).toISOString()}
+                          >
+                            {logTime(line.record.unixMillis)}
+                          </time>
+                          <span className="controller-log-level">
+                            {LEVEL_LABEL[line.record.level]}
+                          </span>
+                          <span className="controller-log-source">
+                            {line.record.source}
+                          </span>
+                          <span className="controller-log-message">
+                            {line.record.message}
+                          </span>
+                        </li>
+                      ),
+                    )}
+                  </ol>
+                </section>
+              ))}
+            </div>
+            {!following && (
+              <Button
+                variant="secondary"
+                size="sm"
+                className="absolute right-4 bottom-3 border shadow-sm"
+                onClick={() => {
+                  const element = list.current;
+                  if (element) element.scrollTop = element.scrollHeight;
+                }}
+              >
+                <ArrowDown />
+                Latest
+              </Button>
             )}
-          </ol>
+          </div>
         ) : (
           !error && (
             <p className="rounded-lg border border-dashed px-4 py-6 text-center text-xs text-muted-foreground">
               {log.cursor === null
                 ? "Reading the log…"
-                : "No records at this level."}
+                : query.trim()
+                  ? "No records match."
+                  : "No records at this level."}
             </p>
           )
         )}

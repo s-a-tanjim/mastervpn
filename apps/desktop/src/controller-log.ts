@@ -16,6 +16,9 @@ export type LogLine =
   | { kind: "record"; key: string; record: LogRecord }
   | { kind: "marker"; key: string; text: string };
 
+/** A line as shown: the log's own, or the day the records under it share. */
+export type LogRow = LogLine | { kind: "day"; key: string; text: string };
+
 export type LogState = {
   lines: LogLine[];
   /** The last sequence read; null before the first read. */
@@ -57,13 +60,78 @@ export function mergeBatch(state: LogState, batch: LogBatch): LogState {
   };
 }
 
-/** Records at `level` or more severe; markers always show. */
-export function visibleLines(lines: LogLine[], level: LogLevel): LogLine[] {
+/**
+ * Records at `level` or more severe whose source or message contains
+ * `query`. Markers show unless a query narrows the log.
+ */
+export function visibleLines(
+  lines: LogLine[],
+  level: LogLevel,
+  query = "",
+): LogLine[] {
   const most = LEVELS.indexOf(level);
-  return lines.filter(
-    (line) =>
-      line.kind === "marker" || LEVELS.indexOf(line.record.level) <= most,
+  const text = query.trim().toLowerCase();
+  return lines.filter((line) =>
+    line.kind === "marker"
+      ? !text
+      : LEVELS.indexOf(line.record.level) <= most &&
+        (!text ||
+          `${line.record.source} ${line.record.message}`
+            .toLowerCase()
+            .includes(text)),
   );
+}
+
+/** Local midnight of the day `millis` falls in. */
+export function dayStart(millis: number): number {
+  const date = new Date(millis);
+  return new Date(
+    date.getFullYear(),
+    date.getMonth(),
+    date.getDate(),
+  ).getTime();
+}
+
+/** "Today", "Yesterday", or the date, with its year when not this one. */
+export function dayLabel(day: number, today: number): string {
+  if (day === today) return "Today";
+  if (day === dayStart(today - 1)) return "Yesterday";
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    year:
+      new Date(day).getFullYear() === new Date(today).getFullYear()
+        ? undefined
+        : "numeric",
+  }).format(day);
+}
+
+/**
+ * Names the day wherever it changes, since a record shows only its time.
+ * A log that starts today needs no first heading.
+ */
+export function withDays(lines: LogLine[], now = Date.now()): LogRow[] {
+  const today = dayStart(now);
+  const rows: LogRow[] = [];
+  let current = today;
+  for (const line of lines) {
+    const millis =
+      line.kind === "record" ? Number(line.record.unixMillis) : NaN;
+    if (Number.isFinite(millis)) {
+      const day = dayStart(millis);
+      if (day !== current) {
+        current = day;
+        rows.push({
+          kind: "day",
+          key: `day-${line.key}`,
+          text: dayLabel(day, today),
+        });
+      }
+    }
+    rows.push(line);
+  }
+  return rows;
 }
 
 export function logTime(unixMillis: string): string {

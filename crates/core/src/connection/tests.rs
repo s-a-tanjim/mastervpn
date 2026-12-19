@@ -116,6 +116,12 @@ fn timeline_retains_state_changes_across_sessions_without_recording_traffic_or_i
                 <= pair[1].elapsed_millis.parse::<u64>().unwrap()
         );
     }
+    assert!(history.events.iter().all(|event| {
+        event
+            .unix_millis
+            .as_deref()
+            .is_some_and(|millis| millis.parse::<u64>().is_ok_and(|millis| millis > 0))
+    }));
     let recovered = ConnectionManager::recover(OWNER, Uuid::new_v4(), profile()).unwrap();
     let history = recovered.snapshot().history;
     assert!(!history.truncated);

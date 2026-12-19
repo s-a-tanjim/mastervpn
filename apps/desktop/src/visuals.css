@@ -963,11 +963,35 @@ button.routing-node-face:hover {
   }
 }
 
+/* A run of the controller timeline at a glance: one tick per state. */
+.timeline-ticks {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.timeline-ticks span {
+  width: 3px;
+  height: 12px;
+  border-radius: 1px;
+  background: color-mix(in oklab, var(--muted-foreground) 45%, transparent);
+}
+.timeline-ticks span[data-phase="disconnected"] {
+  background: var(--line-strong);
+}
+.timeline-ticks span[data-phase="awaitingAuthentication"] {
+  background: var(--guard);
+}
+.timeline-ticks span[data-phase="connected"] {
+  background: var(--signal);
+}
+.timeline-ticks span[data-phase="failed"] {
+  background: var(--danger);
+}
+
 /* The controller's log: one record per row, newest last. */
 .controller-log {
-  max-height: 24rem;
-  margin: 0;
-  padding: 6px 0;
+  max-height: max(24rem, calc(100dvh - 15rem));
+  padding-bottom: 6px;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -975,24 +999,38 @@ button.routing-node-face:hover {
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.controller-log ol {
+  margin: 0;
+  padding: 0;
   list-style: none;
+}
+
+/* Only a log that starts today has no day heading above its first line. */
+.controller-log ol:first-child {
+  padding-top: 6px;
 }
 
 .controller-log li {
   display: grid;
   grid-template-columns: max-content 4.5rem 5.5rem minmax(0, 1fr);
   gap: 10px;
-  padding: 1px 12px;
+  padding: 1px 12px 1px 10px;
+  border-left: 2px solid transparent;
 }
 
 .controller-log time,
-.controller-log-source {
+.controller-log-source,
+.controller-log-level {
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
 }
 
-.controller-log-level {
-  font-weight: 600;
+/* Only a warning or an error is tinted, so either shows while scrolling. */
+.controller-log li[data-level="error"] {
+  border-left-color: var(--destructive);
+  background: var(--destructive-soft);
 }
 
 .controller-log li[data-level="error"] .controller-log-level,
@@ -1000,8 +1038,18 @@ button.routing-node-face:hover {
   color: var(--destructive);
 }
 
+.controller-log li[data-level="warn"] {
+  border-left-color: var(--warning);
+  background: var(--warning-soft);
+}
+
 .controller-log li[data-level="warn"] .controller-log-level {
   color: var(--warning-foreground);
+}
+
+.controller-log li[data-level="error"] .controller-log-level,
+.controller-log li[data-level="warn"] .controller-log-level {
+  font-weight: 600;
 }
 
 .controller-log li[data-level="debug"] {
@@ -1018,4 +1066,21 @@ button.routing-node-face:hover {
   color: var(--muted-foreground);
   font-family: var(--font-sans);
   font-style: italic;
+}
+
+/* A day's heading stays in view above that day's records. */
+.controller-log-day {
+  position: sticky;
+  top: 0;
+  margin-bottom: 4px;
+  padding: 5px 12px 4px;
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  font-family: var(--font-sans);
+  font-weight: 500;
+}
+
+.controller-log section + section {
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
 }

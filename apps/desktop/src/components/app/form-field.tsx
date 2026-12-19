@@ -95,6 +95,7 @@ export function CheckboxCard({
   icon,
   title,
   description,
+  consent = false,
 }: {
   checked: boolean;
   disabled?: boolean;
@@ -102,11 +103,21 @@ export function CheckboxCard({
   icon?: ReactNode;
   title: ReactNode;
   description?: ReactNode;
+  /** A risk the user must accept: tinted as a caution until it is checked. */
+  consent?: boolean;
 }) {
   const id = useId();
   return (
-    <FieldLabel htmlFor={id} className="font-normal">
-      <Field orientation="horizontal" className="items-start gap-3">
+    <FieldLabel
+      htmlFor={id}
+      className={cn(
+        "font-normal",
+        consent &&
+          !checked &&
+          "border-warning-border bg-warning-soft [&_[data-slot=field-description]]:text-warning-foreground",
+      )}
+    >
+      <Field orientation="horizontal" className="items-start gap-3 p-3!">
         <Checkbox
           id={id}
           checked={checked}

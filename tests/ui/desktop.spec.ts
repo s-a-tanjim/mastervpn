@@ -471,10 +471,12 @@ test("profile settings are reviewed before replacing a saved revision", async ({
     .getByRole("button", { name: "Save settings", exact: true })
     .click();
   await expect(dialog).not.toBeVisible();
-  await expect(page.getByText("10.8.0.53", { exact: true })).toBeVisible();
   await page
     .getByRole("button", { name: "Edit settings", exact: true })
     .click();
+  await expect(
+    dialog.getByRole("textbox", { name: "DNS servers", exact: true }),
+  ).toHaveValue("10.8.0.53");
   await expect(dialog.getByLabel("MTU", { exact: true })).toHaveValue("1380");
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
 });
@@ -881,6 +883,8 @@ test("the controller log streams new records at the chosen level", async ({
   await page.getByRole("button", { name: "Diagnostics", exact: true }).click();
   const log = page.getByRole("region", { name: "Controller log" });
   const rows = log.getByRole("listitem");
+  // The records are old, so their day heads them.
+  await expect(log.getByRole("heading", { name: /2023/ })).toBeVisible();
   // Info and above by default; the error arrives on a later read.
   await expect(rows).toHaveCount(3);
   await expect(rows.last()).toContainText(
@@ -899,6 +903,12 @@ test("the controller log streams new records at the chosen level", async ({
   const level = log.getByLabel("Lowest level shown");
   await level.selectOption("debug");
   await expect(rows).toHaveCount(4);
+  const filter = log.getByLabel("Filter records");
+  await filter.fill("POLKIT");
+  await expect(rows).toHaveCount(1);
+  await filter.fill("no such record");
+  await expect(log).toContainText("No records match.");
+  await filter.fill("");
   await level.selectOption("error");
   await expect(rows).toHaveCount(1);
 

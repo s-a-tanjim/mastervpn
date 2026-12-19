@@ -657,24 +657,27 @@ export function App() {
             {page === "profiles" && (
               <Connections
                 busy={busy}
-                onEdit={() => void openSettings()}
+                onEdit={(profile) => {
+                  setManagedId(profile.id);
+                  void openSettings(profile);
+                }}
                 supported={
                   status?.controllerReachable
                     ? status.supportedProtocols
                     : undefined
                 }
                 profiles={profiles}
-                managed={managed}
                 activeId={status?.connection?.session?.profileId}
                 phase={status?.connection?.phase}
-                onManage={setManagedId}
                 onImport={() => setImporting(true)}
-                onRename={() => {
-                  setName(managed?.name ?? "");
+                onRename={(profile) => {
+                  setManagedId(profile.id);
+                  setName(profile.name);
                   setError("");
                   setEditing("rename");
                 }}
-                onDelete={() => {
+                onDelete={(profile) => {
+                  setManagedId(profile.id);
                   setError("");
                   setEditing("delete");
                 }}

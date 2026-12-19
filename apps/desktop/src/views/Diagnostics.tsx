@@ -1,25 +1,18 @@
 import { Bug, RefreshCw } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
-import {
-  connectionLabel,
-  failureLabel,
-  protectionLabel,
-  protectionState,
-} from "../connection";
-import { formatDuration } from "../traffic";
+import { protectionState } from "../connection";
 import { ControllerLog } from "../ControllerLog";
+import { ControllerTimeline } from "../ControllerTimeline";
 import { CopyDiagnostics } from "../CopyDiagnostics";
 import { ProjectLink } from "../ProjectLink";
 import { ReadinessRow } from "../ReadinessRow";
 import { ResolverLookups } from "@/components/app/resolvers";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
   CardAction,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
@@ -39,7 +32,7 @@ export function Diagnostics({
     : undefined;
   return (
     <div className="grid items-start gap-4">
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+      <div className="grid gap-4 lg:grid-cols-2">
         <Card className="gap-4">
           <CardHeader>
             <CardTitle>
@@ -52,17 +45,19 @@ export function Diagnostics({
               </ProjectLink>
               <Button
                 variant="outline"
-                size="sm"
+                size="icon-sm"
+                aria-label="Refresh"
+                title="Refresh"
                 onClick={onRefresh}
                 disabled={busy}
               >
                 <RefreshCw className={cn(busy && "animate-spin")} />
-                Refresh
               </Button>
             </CardAction>
           </CardHeader>
           <CardContent className="grid gap-0.5 px-4">
             <ReadinessRow
+              fold
               title="Desktop environment"
               detail={
                 isDesktop()
@@ -72,12 +67,14 @@ export function Diagnostics({
               state={isDesktop() ? "detected" : "unverified"}
             />
             <ReadinessRow
+              fold
               title="Profile import"
               detail="WireGuard configuration checks and private-key redaction."
               state={isDesktop() ? "detected" : "unverified"}
             />
             {status?.checks.map((item) => (
               <ReadinessRow
+                fold
                 key={item.id}
                 title={item.label}
                 detail={item.detail}
@@ -85,6 +82,7 @@ export function Diagnostics({
               />
             ))}
             <ReadinessRow
+              fold
               title="Traffic protection"
               detail={protectionState(status?.connection)}
               state={
@@ -97,7 +95,7 @@ export function Diagnostics({
           </CardContent>
         </Card>
 
-        <div className="grid gap-4">
+        <div className="flex flex-col gap-4">
           {dns && (dns.tunnel.length > 0 || dns.direct.length > 0) && (
             <Card className="gap-4" role="region" aria-label="DNS lookups">
               <CardHeader>
@@ -123,78 +121,7 @@ export function Diagnostics({
               </CardContent>
             </Card>
           )}
-          <Card
-            className="gap-4"
-            role="region"
-            aria-label="Controller timeline"
-          >
-            <CardHeader>
-              <CardTitle>
-                <h3>Controller timeline</h3>
-              </CardTitle>
-              <CardDescription>
-                Times are relative to controller start.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="grid gap-3">
-              {status?.connection?.history.truncated && (
-                <p className="rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
-                  Earlier transitions were omitted to keep this history bounded.
-                </p>
-              )}
-              {status?.connection?.history.events.length ? (
-                <ol className="relative grid gap-4 border-l pl-5">
-                  {[...status.connection.history.events]
-                    .reverse()
-                    .map((event) => (
-                      <li
-                        key={event.sequence}
-                        className="relative grid gap-0.5"
-                        data-phase={event.phase}
-                      >
-                        <span
-                          className="status-dot absolute top-1.5 -left-[24.5px] bg-card"
-                          data-phase={event.phase}
-                          aria-hidden="true"
-                        />
-                        <span className="network-value tabular text-[11px] text-muted-foreground">
-                          +{formatDuration(event.elapsedMillis)}
-                        </span>
-                        <strong className="text-sm font-medium">
-                          {connectionLabel(event)}
-                        </strong>
-                        <p className="flex flex-wrap gap-1.5 pt-0.5">
-                          <Badge variant="outline">
-                            {protectionLabel(event)}
-                          </Badge>
-                          {event.retryCount > 0 && (
-                            <Badge variant="outline">
-                              {event.retryCount === 1
-                                ? "1 retry"
-                                : `${event.retryCount} retries`}
-                            </Badge>
-                          )}
-                          {event.cleanupRequired && (
-                            <Badge variant="outline">Cleanup required</Badge>
-                          )}
-                        </p>
-                        {event.failure && (
-                          <p className="text-xs text-destructive">
-                            {failureLabel(event.failure)}
-                          </p>
-                        )}
-                      </li>
-                    ))}
-                </ol>
-              ) : (
-                <p className="rounded-lg border border-dashed px-4 py-6 text-center text-xs text-muted-foreground">
-                  {status?.connection
-                    ? "No state changes have been recorded by this controller."
-                    : "The controller timeline is unavailable."}
-                </p>
-              )}
-            </CardContent>
-          </Card>
+          <ControllerTimeline connection={status?.connection} />
         </div>
       </div>
       {isDesktop() && <ControllerLog />}

@@ -10,7 +10,7 @@ Diagnostics shows readiness checks, the controller log and the last 32 connectio
 - Whether connection controls are built in, controller access, and whether the controller offers networking.
 - Known readiness check identifiers and their state (detected, missing, denied, unverified, blocked).
 - Last connection phase, protection state, cleanup requirement, retry count and failure code.
-- Up to 32 state transitions with sequence numbers and times relative to controller start; `truncated: true` when older ones were dropped.
+- Up to 32 state transitions with sequence numbers, times relative to controller start and the system clock's time; `truncated: true` when older ones were dropped.
 
 The controller keeps the transition history, so it covers time when no window was open. It survives Disconnect, skips counter-only updates and starts over when the controller restarts. If the controller is unreachable, the report has no connection or history.
 

@@ -171,6 +171,7 @@ mod tests {
                 .map(|_| ConnectionTransition {
                     sequence: u64::MAX.to_string(),
                     elapsed_millis: u64::MAX.to_string(),
+                    unix_millis: Some(u64::MAX.to_string()),
                     phase: ConnectionPhase::Disconnecting,
                     protection: ProtectionState::Enforcing,
                     cleanup_required: true,

@@ -39,7 +39,7 @@ const chartConfig = {
   direct: { label: "Direct", color: DIRECT },
 } satisfies ChartConfig;
 
-/** Download counts up from the baseline and upload down, on one scale. */
+/** One sample's rates in bytes per second; null where nothing was measured. */
 type ChartPoint = {
   seconds: number;
   tunnelDown: number | null;
@@ -53,8 +53,8 @@ const GAP = {
   tunnelUp: null,
   directUp: null,
 };
-const up = (value: bigint | null) => (value === null ? null : -Number(value));
-const down = (value: bigint | null) => (value === null ? null : Number(value));
+const number = (value: bigint | null) =>
+  value === null ? null : Number(value);
 
 /** Seconds before now; a null point breaks the line across missing samples. */
 function chartData(points: readonly SplitPoint[], now: number): ChartPoint[] {
@@ -65,48 +65,83 @@ function chartData(points: readonly SplitPoint[], now: number): ChartPoint[] {
       data.push({ seconds: seconds - 0.001, ...GAP });
     data.push({
       seconds,
-      tunnelDown: down(point.download),
-      directDown: down(point.directDownload),
-      tunnelUp: up(point.upload),
-      directUp: up(point.directUpload),
+      tunnelDown: number(point.download),
+      directDown: number(point.directDownload),
+      tunnelUp: number(point.upload),
+      directUp: number(point.directUpload),
     });
   }
   return data;
 }
 
-/** The tallest stack each way, in bytes per second. */
+/** The highest rate of either path each way, in bytes per second. */
 function peaks(data: readonly ChartPoint[]) {
   let download = 0;
   let upload = 0;
   for (const point of data) {
-    download = Math.max(
-      download,
-      (point.tunnelDown ?? 0) + (point.directDown ?? 0),
-    );
-    upload = Math.max(upload, -(point.tunnelUp ?? 0) - (point.directUp ?? 0));
+    download = Math.max(download, point.tunnelDown ?? 0, point.directDown ?? 0);
+    upload = Math.max(upload, point.tunnelUp ?? 0, point.directUp ?? 0);
   }
   return { download, upload };
 }
 
-/** The smaller direction keeps this much of the larger one's room. */
-const MIN_SIDE = 0.25;
+const UNITS = ["B", "KiB", "MiB", "GiB"];
+const STEPS = [1, 2, 5, 10, 20, 50, 100, 200, 500];
+
+/**
+ * A round scale from zero past `peak`: at most three lines above the
+ * baseline, in one unit, so every label reads as a whole number.
+ */
+export function rateScale(peak: number) {
+  let step = 1;
+  let unit = 0;
+  search: for (; unit < UNITS.length; unit++)
+    for (const size of STEPS) {
+      step = size * 1024 ** unit;
+      if (peak <= step * 3) break search;
+    }
+  unit = Math.min(unit, UNITS.length - 1);
+  // Past the largest step the scale still has three lines, not thousands.
+  while (peak > step * 3) step *= 10;
+  const lines = Math.max(1, Math.ceil(peak / step));
+  const ticks = Array.from({ length: lines + 1 }, (_, line) => line * step);
+  const label = (value: number) =>
+    value === 0 ? "0" : `${Math.round(value / 1024 ** unit)} ${UNITS[unit]}/s`;
+  return { max: lines * step, ticks, label };
+}
 
 const WINDOW = HISTORY_MILLIS / 1000;
-const TICKS = [-300, -240, -180, -120, -60, 0];
-function tickLabel(seconds: number) {
-  if (seconds === 0) return "Now";
-  const minutes = Math.round(-seconds / 60);
-  return minutes * 60 === WINDOW ? `${minutes} min ago` : `${minutes} min`;
+
+/**
+ * The time the chart spans: a minute at first, then whole minutes as the
+ * history grows, so a new session is not a sliver at the edge of five.
+ */
+export function timeScale(data: readonly ChartPoint[]) {
+  const oldest = data.length > 0 ? -data[0].seconds : 0;
+  const span = Math.min(WINDOW, Math.max(60, Math.ceil(oldest / 60) * 60));
+  const step = span <= 60 ? 15 : span <= 120 ? 30 : 60;
+  const ticks: number[] = [];
+  for (let at = -span; at <= 0; at += step) ticks.push(at);
+  const label = (seconds: number) => {
+    if (seconds === 0) return "Now";
+    const ago = -seconds;
+    const text = ago % 60 === 0 ? `${ago / 60} min` : `${ago} s`;
+    return ago === span ? `${text} ago` : text;
+  };
+  return { span, ticks, label };
 }
+
 /** Anchor the outermost labels inside the plot so neither is clipped. */
-function EdgeTick({
+function TimeTick({
   x,
   y,
   payload,
+  scale,
 }: {
   x?: number | string;
   y?: number | string;
   payload?: { value: number };
+  scale: ReturnType<typeof timeScale>;
 }) {
   const value = payload?.value ?? 0;
   return (
@@ -114,15 +149,41 @@ function EdgeTick({
       x={x}
       y={y}
       dy={12}
-      textAnchor={value === -WINDOW ? "start" : value === 0 ? "end" : "middle"}
+      textAnchor={
+        value === -scale.span ? "start" : value === 0 ? "end" : "middle"
+      }
       className="fill-muted-foreground text-xs"
     >
-      {tickLabel(value)}
+      {scale.label(value)}
     </text>
   );
 }
 
-const rate = (value: number) => formatRate(BigInt(Math.round(Math.abs(value))));
+function RateTick({
+  x,
+  y,
+  payload,
+  label,
+}: {
+  x?: number | string;
+  y?: number | string;
+  payload?: { value: number };
+  label: (value: number) => string;
+}) {
+  return (
+    <text
+      x={x}
+      y={y}
+      dy={4}
+      textAnchor="start"
+      className="fill-muted-foreground text-xs tabular-nums"
+    >
+      {label(payload?.value ?? 0)}
+    </text>
+  );
+}
+
+const rate = (value: number) => formatRate(BigInt(Math.round(value)));
 
 /** One sample: each path's download and upload, and nothing for a gap. */
 function SampleTooltip({
@@ -202,8 +263,8 @@ const AREA_COLORS = {
 };
 /** The hovered point's dot; it is drawn outside the area's own layer. */
 const DOT_COLORS = {
-  tunnel: "fill-(--color-tunnel)",
-  direct: "fill-(--color-direct)",
+  tunnel: "fill-(--color-tunnel) stroke-card!",
+  direct: "fill-(--color-direct) stroke-card!",
 };
 
 /**
@@ -270,6 +331,7 @@ export function Traffic({
     (point) => point.directDown !== null || point.directUp !== null,
   );
   const peak = peaks(data);
+  const time = timeScale(data);
   return (
     <Card aria-label="Traffic" role="region">
       <h2 className="sr-only">Traffic</h2>
@@ -398,7 +460,7 @@ export function Traffic({
               style={{ width: `${share}%`, background: TUNNEL }}
             />
             <span
-              className="min-w-0 flex-1 rounded-full opacity-40"
+              className="min-w-0 flex-1 rounded-full"
               style={{ background: DIRECT }}
             />
           </div>
@@ -409,61 +471,24 @@ export function Traffic({
             className="h-1.5 rounded-full bg-muted"
           />
         )}
+        {/* Each direction has its own scale: uploads are usually a fraction
+            of downloads and would lie flat on a shared one. */}
         {hasRates && (
-          <div className="relative">
-            <ChartContainer
-              config={chartConfig}
-              className="aspect-auto h-44 w-full [&_.recharts-tooltip-wrapper]:z-10"
-              role="img"
-              aria-label={`Download above the line and upload below it over the last five minutes${hasDirect ? ", Direct stacked on Tunnel" : ""}. Gaps are unavailable measurements.`}
-            >
-              <AreaChart data={data} margin={{ left: 0, right: 0 }}>
-                <CartesianGrid vertical={false} strokeDasharray="3 3" />
-                <XAxis
-                  dataKey="seconds"
-                  type="number"
-                  domain={[-WINDOW, 0]}
-                  ticks={TICKS}
-                  interval={0}
-                  tick={EdgeTick}
-                  tickLine={false}
-                  axisLine={false}
-                  tickMargin={8}
-                />
-                <YAxis
-                  hide
-                  domain={[
-                    -Math.max(peak.upload, peak.download * MIN_SIDE, 1),
-                    Math.max(peak.download, peak.upload * MIN_SIDE, 1),
-                  ]}
-                />
-                <ChartTooltip cursor={false} content={<SampleTooltip />} />
-                {(
-                  [
-                    ["tunnelDown", "tunnel", "down"],
-                    ["directDown", "direct", "down"],
-                    ["tunnelUp", "tunnel", "up"],
-                    ["directUp", "direct", "up"],
-                  ] as const
-                ).map(([key, path, stack]) => (
-                  <Area
-                    key={key}
-                    dataKey={key}
-                    stackId={stack}
-                    type="monotone"
-                    className={AREA_COLORS[path]}
-                    activeDot={{ className: DOT_COLORS[path] }}
-                    fillOpacity={path === "tunnel" ? 0.6 : 0.18}
-                    strokeWidth={1.5}
-                    connectNulls={false}
-                    isAnimationActive={false}
-                  />
-                ))}
-                <ReferenceLine y={0} className="[&_line]:stroke-border" />
-              </AreaChart>
-            </ChartContainer>
-            <Scale side="top" direction="Download" peak={peak.download} />
-            <Scale side="bottom" direction="Upload" peak={peak.upload} />
+          <div className="grid gap-3">
+            <RateChart
+              direction="Download"
+              data={data}
+              time={time}
+              peak={peak.download}
+              hasDirect={hasDirect}
+            />
+            <RateChart
+              direction="Upload"
+              data={data}
+              time={time}
+              peak={peak.upload}
+              hasDirect={hasDirect}
+            />
           </div>
         )}
       </CardContent>
@@ -546,22 +571,96 @@ function Amount({
   );
 }
 
-/** Names a side of the chart and gives its scale. */
-function Scale({
-  side,
+/**
+ * One direction over time, a line per path. The two charts share a time
+ * axis, drawn under the lower one, and hovering either marks both.
+ */
+function RateChart({
   direction,
+  data,
+  time,
   peak,
+  hasDirect,
 }: {
-  side: "top" | "bottom";
   direction: "Download" | "Upload";
+  data: ChartPoint[];
+  time: ReturnType<typeof timeScale>;
   peak: number;
+  hasDirect: boolean;
 }) {
+  const download = direction === "Download";
+  const rates = rateScale(peak);
+  const span = time.span < WINDOW ? `${time.span / 60} min` : "five minutes";
   return (
-    <span
-      className={`pointer-events-none absolute left-0 flex items-center gap-1.5 rounded-sm bg-card/80 pr-1 text-xs text-muted-foreground tabular-nums ${side === "top" ? "top-0" : "bottom-8"}`}
-    >
-      <Amount direction={direction}>Peak {rate(peak)}</Amount>
-    </span>
+    <div className="relative">
+      <ChartContainer
+        config={chartConfig}
+        className={`aspect-auto w-full [&_.recharts-cartesian-grid_line]:stroke-border [&_.recharts-curve.recharts-tooltip-cursor]:stroke-muted-foreground/60 [&_.recharts-tooltip-wrapper]:z-10 ${download ? "h-34" : "h-30"}`}
+        role="img"
+        aria-label={`${direction} rate over the last ${span}${hasDirect ? ", Tunnel and Direct" : ""}. Gaps are unavailable measurements.`}
+      >
+        <AreaChart
+          data={data}
+          syncId="traffic"
+          margin={{ left: 0, right: 0, top: 22, bottom: download ? 8 : 0 }}
+        >
+          <CartesianGrid vertical={false} />
+          <XAxis
+            dataKey="seconds"
+            type="number"
+            domain={[-time.span, 0]}
+            ticks={time.ticks}
+            interval={0}
+            tick={<TimeTick scale={time} />}
+            tickLine={false}
+            axisLine={false}
+            tickMargin={8}
+            hide={download}
+          />
+          <YAxis
+            orientation="right"
+            width={76}
+            domain={[0, rates.max]}
+            ticks={rates.ticks}
+            interval={0}
+            tick={<RateTick label={rates.label} />}
+            tickLine={false}
+            axisLine={false}
+            tickMargin={8}
+          />
+          {/* One tooltip gives both directions; the other chart only marks
+              the same moment. */}
+          <ChartTooltip content={download ? <SampleTooltip /> : () => null} />
+          {/* Direct first, so Tunnel's line is never under it. */}
+          {(["direct", "tunnel"] as const).map((path) => (
+            <Area
+              key={path}
+              dataKey={`${path}${download ? "Down" : "Up"}`}
+              type="linear"
+              className={AREA_COLORS[path]}
+              activeDot={{
+                r: 4,
+                strokeWidth: 2,
+                className: DOT_COLORS[path],
+              }}
+              fillOpacity={0.12}
+              strokeWidth={2}
+              strokeLinejoin="round"
+              strokeLinecap="round"
+              connectNulls={false}
+              isAnimationActive={false}
+            />
+          ))}
+          <ReferenceLine
+            y={0}
+            className="[&_line]:stroke-muted-foreground/60"
+          />
+        </AreaChart>
+      </ChartContainer>
+      <span className="pointer-events-none absolute top-0 left-0 text-xs text-muted-foreground">
+        <Amount direction={direction}>{direction}</Amount>
+      </span>
+    </div>
   );
 }
 

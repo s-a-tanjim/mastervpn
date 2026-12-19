@@ -29,6 +29,7 @@ const runtime: RuntimeStatus = {
         {
           sequence: "2",
           elapsedMillis: "5000",
+          unixMillis: String(new Date(2026, 11, 19, 14, 2, 5).getTime()),
           phase: "reconnecting",
           protection: "blocking",
           cleanupRequired: true,
@@ -38,6 +39,7 @@ const runtime: RuntimeStatus = {
         {
           sequence: "3",
           elapsedMillis: "9000",
+          unixMillis: null,
           phase: "disconnected",
           protection: "off",
           cleanupRequired: false,
@@ -89,6 +91,17 @@ describe("diagnostic presentation", () => {
     expect(html).not.toContain("Protection off");
   });
 
+  it("folds the detail of a passed check, and never of one that needs reading", () => {
+    const row = (state: "detected" | "missing", fold: boolean) =>
+      renderToStaticMarkup(
+        <ReadinessRow title="Tools" detail="Why" state={state} fold={fold} />,
+      );
+    expect(row("detected", true)).toMatch(/^<details(?! open)/);
+    expect(row("detected", true)).toContain("Why");
+    expect(row("missing", true)).not.toContain("<details");
+    expect(row("detected", false)).not.toContain("<details");
+  });
+
   it("shows newest transitions first, independent protection, and bounded-history disclosure", () => {
     const html = renderToStaticMarkup(
       <Diagnostics status={runtime} busy={false} onRefresh={() => {}} />,
@@ -97,7 +110,18 @@ describe("diagnostic presentation", () => {
     expect(html).toContain("Earlier transitions were omitted");
     expect(html).toContain("Blocking traffic");
     expect(html).toContain("The tunnel connection was interrupted");
-    expect(html.indexOf("+9s")).toBeLessThan(html.indexOf("+5s"));
+    expect(html.indexOf('data-sequence="3"')).toBeLessThan(
+      html.indexOf('data-sequence="2"'),
+    );
+    // One attempt: its outcome and failure head it, its retry tags the state.
+    expect(html).toContain("Did not connect");
+    expect(html.split("The tunnel connection was interrupted")).toHaveLength(2);
+    expect(html).toContain("Retry 1");
+    // The time a state began, where the controller's clock gave one.
+    expect(html).toContain(">14:02:05</time>");
+    expect(html.match(/<time /g)).toHaveLength(2);
+    expect(html).toContain("Cleaned up");
+    expect(html).not.toContain("controller start");
     expect(html).toContain("Copy diagnostics");
     expect(html).not.toContain("support report");
   });

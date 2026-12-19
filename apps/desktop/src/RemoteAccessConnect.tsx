@@ -25,6 +25,7 @@ import {
 } from "@/components/app/form-field";
 import { settingsList } from "./ProfileEditor";
 import { errorMessage } from "./bridge";
+import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
 import { RoutingMapReview } from "./RoutingMapReview";
 import {
   LAN_ACCESS_DESCRIPTION,
@@ -67,13 +68,23 @@ export function RemoteAccessConnect({
   const summary = options.profile.summary;
   const ipv6 = summary.protocol === "IKEv2";
   const blocked = options.unavailable ?? unavailable;
-  const [allowDns, setAllowDns] = useState(false);
   const needsDns = options.requiresBootstrapDns;
+  // Ticked to begin with: a server named by hostname cannot connect without it.
+  const [allowDns, setAllowDns] = useState(true);
   const mapped = routing?.destinations ?? null;
-  const [mode, setMode] = useState<Mode>(
-    mapped ? "map" : ipv6 ? "full" : "ipv4",
+  // Without a routing map, the choice this profile last connected with.
+  const [last] = useState(() =>
+    loadTrafficChoice(
+      options.profile.id,
+      ipv6
+        ? (["full", "ipv4", "split"] as const)
+        : (["ipv4", "split"] as const),
+    ),
   );
-  const [destinations, setDestinations] = useState("");
+  const [mode, setMode] = useState<Mode>(
+    mapped ? "map" : (last?.mode ?? (ipv6 ? "full" : "ipv4")),
+  );
+  const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
   );
@@ -116,6 +127,13 @@ export function RemoteAccessConnect({
     setShowPassword(false);
     try {
       const result = await onConnect(input);
+      // Kept once a connection is accepted with it, not for a rejected one.
+      if (!result && mode !== "map")
+        storeTrafficChoice(
+          options.profile.id,
+          mode,
+          mode === "split" ? destinations : "",
+        );
       if (mounted.current) {
         if (result) setError(result);
         else onClose();
@@ -155,6 +173,7 @@ export function RemoteAccessConnect({
       >
         {needsDns && (
           <CheckboxCard
+            consent
             checked={allowDns}
             disabled={busy || !!blocked}
             onCheckedChange={setAllowDns}
