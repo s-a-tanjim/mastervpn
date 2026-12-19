@@ -27,7 +27,13 @@
 //!    the utun (the kernel removes its addresses and routes), remove the DNS
 //!    entry, and release the guard only on an explicit Disconnect.
 //!
-//! Not built: dynamic (CRV1) and pending (web) authentication, which fail as
+//! A dynamic (CRV1) challenge, as on Linux: the asking handle is joined with
+//! its challenge kept, the tunnel is removed under the retained guard, and
+//! the prompt is published. The answer goes to a fresh handle without
+//! credentials, which is then armed and started. After a challenge, failures
+//! end the attempt: the original credentials are never replayed.
+//!
+//! Not built: pending (web) authentication, which fails as
 //! `unsupportedConfiguration`; a reconnect inside one engine handle, which
 //! fails the attempt so the executor's guarded retry starts a fresh one.
 //!
@@ -137,6 +143,20 @@ impl Drop for Tunnel {
     }
 }
 
+/// A joined handle that asked a dynamic challenge: the only holder of the
+/// server's state for the answer. It has no network activity.
+struct Pending {
+    engine: Engine,
+    generation: u64,
+}
+
+/// What one poll of the engine found.
+enum Progress {
+    Observed(EngineObservation),
+    /// The server asked a dynamic challenge.
+    Challenged,
+}
+
 /// The physical interface the transport socket is bound to.
 struct Bound {
     interface: String,
@@ -148,6 +168,10 @@ struct Bound {
 pub struct MacOpenVpn {
     // Field order is drop order: the engine joins before its utun closes.
     engine: Option<Engine>,
+    pending: Option<Pending>,
+    /// A challenge was asked in this session: failures end it, never retry
+    /// with the original credentials.
+    authentication_seen: bool,
     tunnel: Option<Tunnel>,
     bound: Option<Bound>,
     guard: Option<Guard>,
@@ -161,6 +185,8 @@ impl MacOpenVpn {
     pub fn new(library: Arc<Library>, directory: PathBuf, journal: Option<Journal>) -> Self {
         Self {
             engine: None,
+            pending: None,
+            authentication_seen: false,
             tunnel: None,
             bound: None,
             guard: None,
@@ -191,6 +217,10 @@ impl MacOpenVpn {
             // An earlier session's guard is still loaded: an explicit
             // Disconnect (or "restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
+        }
+        if clean {
+            self.authentication_seen = false;
+            self.pending = None;
         }
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
@@ -267,10 +297,7 @@ impl MacOpenVpn {
 
     /// One poll of the engine: reviews whatever it proposes and reports its
     /// state. Errors are the failure to report.
-    async fn progress(
-        &mut self,
-        config: &OpenVpnConfiguration,
-    ) -> Result<EngineObservation, FailureCode> {
+    async fn progress(&mut self, config: &OpenVpnConfiguration) -> Result<Progress, FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
         let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
         let observation =
@@ -289,11 +316,14 @@ impl MacOpenVpn {
             })?
             .state()
         {
-            // Not built on macOS yet: a challenge cannot be answered here.
-            AuthState::Dynamic | AuthState::Waiting | AuthState::Static => {
+            AuthState::Dynamic => {
+                self.authentication_seen = true;
+                return Ok(Progress::Challenged);
+            }
+            AuthState::Waiting | AuthState::Static => {
                 crate::log_warn!(
                     "engine",
-                    "The server asked for an interactive sign-in, which macOS does not support yet."
+                    "The server asked for a web or pending sign-in, which macOS does not support yet."
                 );
                 return Err(FailureCode::UnsupportedConfiguration);
             }
@@ -333,7 +363,7 @@ impl MacOpenVpn {
                 return Err(FailureCode::Transport);
             }
         }
-        Ok(observation)
+        Ok(Progress::Observed(observation))
     }
 
     /// Bind a pending transport socket to the interface that reaches the
@@ -549,7 +579,10 @@ impl MacOpenVpn {
     ) -> Result<Event, FailureCode> {
         let deadline = tokio::time::Instant::now() + CONNECT_WAIT;
         loop {
-            let observation = self.progress(config).await?;
+            let observation = match self.progress(config).await? {
+                Progress::Observed(observation) => observation,
+                Progress::Challenged => return self.suspend_authentication(&mut cancel).await,
+            };
             if observation.connected() {
                 self.verify_host(config).await?;
                 return Ok(Event::Verified(Verification {
@@ -573,8 +606,138 @@ impl MacOpenVpn {
         }
     }
 
+    /// Keep the engine that asked a dynamic challenge, joined, and remove the
+    /// tunnel under the retained guard; then the prompt can be published.
+    async fn suspend_authentication(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        if self.pending.is_some() {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+        let raw = engine.auth_offer().map_err(|_| FailureCode::EngineFailed)?;
+        let auth = AuthStatus::read(&raw).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if auth.state() != AuthState::Dynamic {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        let challenge = auth
+            .challenge()
+            .ok_or(FailureCode::PolicyVerificationFailed)?
+            .clone();
+        let generation = auth.generation();
+        // Core can publish the challenge just before its worker exits. Wait
+        // for that; never cancel the worker, which would discard the challenge.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if !self.guard_intact().await {
+                return Err(FailureCode::ProtectionLost);
+            }
+            let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+            let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
+            let value = EngineObservation::compile(&raw)
+                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            if let Some(cause) = value.failure() {
+                return Err(cause);
+            }
+            if value.generation() > 1 {
+                return Err(FailureCode::PolicyVerificationFailed);
+            }
+            if matches!(value.phase(), EnginePhase::Finished | EnginePhase::Failed) {
+                engine.join_authentication(generation).map_err(|_| {
+                    crate::log_error!("engine", "The engine could not keep its challenge.");
+                    FailureCode::PolicyVerificationFailed
+                })?;
+                break;
+            }
+            if value.phase() != EnginePhase::Running || value.connected() {
+                return Err(FailureCode::PolicyVerificationFailed);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(FailureCode::PeerUnreachable);
+            }
+            tokio::select! {
+                _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
+                _ = tokio::time::sleep(POLL) => {}
+            }
+        }
+        let engine = self.engine.take().ok_or(FailureCode::EngineFailed)?;
+        let pending = Pending { engine, generation };
+        // A prompt never hides incomplete cleanup: on error the joined
+        // handle is dropped with its challenge.
+        let protection = self
+            .reconcile(false)
+            .await
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        if protection != ProtectionState::Blocking {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        self.pending = Some(pending);
+        crate::log_info!("engine", "The server asked a sign-in challenge.");
+        Ok(Event::AuthenticationRequired {
+            challenge,
+            resources_removed: true,
+            protection: ProtectionState::Blocking,
+        })
+    }
+
+    /// Answer the kept challenge into a fresh handle and start it. The
+    /// original credentials are not submitted again.
+    async fn resume_authentication(
+        &mut self,
+        config: Option<&OpenVpnConfiguration>,
+        response: zeroize::Zeroizing<String>,
+    ) -> Result<(), FailureCode> {
+        // Taken once: a failed answer needs a new attempt.
+        let mut pending = self
+            .pending
+            .take()
+            .ok_or(FailureCode::PolicyVerificationFailed)?;
+        let config = config.ok_or(FailureCode::UnsupportedConfiguration)?;
+        config
+            .profile()
+            .validate_at(std::time::SystemTime::now())
+            .map_err(|_| FailureCode::CertificateRejected)?;
+        let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
+        let input = openvpn_engine::Start {
+            profile: config.profile().source().as_bytes(),
+            target: target.to_abi(),
+            resolved_remote: config.resolved_remote(),
+            username: "",
+            password: "",
+            response: "",
+        };
+        let mut next = Engine::create_for_answer(self.library.clone(), &input)
+            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        pending
+            .engine
+            .answer_authentication(pending.generation, &mut next, &response)
+            .map_err(|_| {
+                crate::log_error!("engine", "The engine refused the challenge answer.");
+                FailureCode::PolicyVerificationFailed
+            })?;
+        drop(response);
+        // The asking handle is destroyed before the new one starts.
+        drop(pending);
+        self.engine = Some(next);
+        self.arm(config).await?;
+        self.start().await?;
+        Ok(())
+    }
+
+    /// After a challenge, a failure ends the session instead of retrying.
+    fn failed_event(&self, code: FailureCode) -> Event {
+        if self.authentication_seen {
+            Event::AuthenticationFailed(code)
+        } else {
+            Event::Failed(code)
+        }
+    }
+
     /// Remove owned tunnel resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        // A kept challenge goes with any cleanup.
+        self.pending = None;
         // The forwarder stops first: it relays through the utun.
         if let Some(tunnel) = self.tunnel.as_mut() {
             tunnel.forwarder = None;
@@ -749,7 +912,14 @@ impl crate::executor::Platform for MacOpenVpn {
             self.target = None;
             let _ = self.forget_session();
         }
-        result.unwrap_or_else(Event::Failed)
+        // Challenges surface only while verifying or observing.
+        result.unwrap_or_else(|code| {
+            if matches!(effect.action, Action::VerifyPolicy) {
+                self.failed_event(code)
+            } else {
+                Event::Failed(code)
+            }
+        })
     }
 
     async fn inspect(
@@ -766,7 +936,10 @@ impl crate::executor::Platform for MacOpenVpn {
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;
-        let observation = self.progress(config).await?;
+        // A challenge while connected is published by `observe`.
+        let Progress::Observed(observation) = self.progress(config).await? else {
+            return Err(FailureCode::PolicyVerificationFailed);
+        };
         if !observation.connected() {
             return Err(FailureCode::PeerUnreachable);
         }
@@ -774,6 +947,52 @@ impl crate::executor::Platform for MacOpenVpn {
             self.verify_host(config).await?;
         }
         Ok(observation.statistics())
+    }
+
+    async fn observe(
+        &mut self,
+        depth: Depth,
+        config: Option<&OpenVpnConfiguration>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Event {
+        let result = async {
+            if depth == Depth::Full && !self.guard_intact().await {
+                return Err(FailureCode::ProtectionLost);
+            }
+            let config = config.ok_or(FailureCode::CleanupIncomplete)?;
+            let observation = match self.progress(config).await? {
+                Progress::Observed(observation) => observation,
+                Progress::Challenged => return self.suspend_authentication(&mut cancel).await,
+            };
+            if !observation.connected() {
+                return Err(FailureCode::PeerUnreachable);
+            }
+            if depth == Depth::Full {
+                self.verify_host(config).await?;
+            }
+            Ok(match observation.statistics() {
+                Some(sample) => Event::Observed(sample),
+                None => Event::StatisticsUnavailable,
+            })
+        }
+        .await;
+        result.unwrap_or_else(|code| self.failed_event(code))
+    }
+
+    async fn answer_authentication(
+        &mut self,
+        _: &Effect,
+        config: Option<&OpenVpnConfiguration>,
+        response: zeroize::Zeroizing<String>,
+        _: watch::Receiver<bool>,
+    ) -> Event {
+        match self.resume_authentication(config, response).await {
+            Ok(()) => Event::AuthenticationResumed,
+            Err(code) => {
+                crate::log_warn!("engine", "Answering the sign-in challenge failed: {code:?}");
+                Event::Failed(code)
+            }
+        }
     }
 }
 

@@ -135,6 +135,38 @@ fn run() -> Result<(), Box<dyn Error>> {
             ))?;
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
+        ["authentication", "--session", id] => {
+            let prompt =
+                runtime()?.block_on(mastervpn_ipc::client::authentication((*id).into()))?;
+            println!("{}", serde_json::to_string_pretty(&prompt)?);
+        }
+        [
+            "answer-authentication",
+            "--session",
+            id,
+            "--challenge",
+            challenge,
+        ] => {
+            use std::io::Read;
+            let mut response = zeroize::Zeroizing::new(String::new());
+            std::io::stdin()
+                .lock()
+                .take(4097)
+                .read_to_string(&mut response)?;
+            if response.len() > 4096 {
+                return Err("The response exceeds 4 KiB.".into());
+            }
+            let response =
+                zeroize::Zeroizing::new(response.trim_end_matches(['\r', '\n']).to_owned());
+            let status = runtime()?.block_on(mastervpn_ipc::client::request(
+                mastervpn_ipc::Command::AnswerAuthentication {
+                    session_id: (*id).into(),
+                    challenge_id: (*challenge).into(),
+                    response,
+                },
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
         ["disconnect", "--session", id] => {
             let status = runtime()?.block_on(mastervpn_ipc::client::request(
                 mastervpn_ipc::Command::Disconnect {
@@ -257,7 +289,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         },
         ["--help"] | ["-h"] => println!(
-            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
+            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service authentication --session <uuid>\nmastervpn-service answer-authentication --session <uuid> --challenge <id> < response\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
         ),
         _ => {
             return Err(

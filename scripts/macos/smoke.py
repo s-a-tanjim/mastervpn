@@ -214,6 +214,31 @@ def host_route(address):
     return None
 
 
+def retry_keeps_learned_routes(session):
+    """A silent peer ends the attempt; the guarded retry inside the session
+    must route the addresses learned before it again (the kernel removed the
+    old utun's routes). Takes about four minutes: the handshake must expire."""
+    os.kill(peer.pid, signal.SIGSTOP)
+    try:
+        deadline = time.time() + 330
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            while snapshot()["phase"] != "reconnecting":
+                require(time.time() < deadline, f"No retry after the peer went silent: {snapshot()}")
+                # Traffic waiting for a handshake is what marks the peer lost.
+                probe.sendto(b"mastervpn-ci", ("198.51.100.7", 9))
+                time.sleep(2)
+    finally:
+        os.kill(peer.pid, signal.SIGCONT)
+    note("names: retry", "the silent peer ended the attempt; retrying in the same session")
+    state = wait_for(lambda: settled(("connected", "failed", "disconnected")), "the retry to connect", 120)
+    require(state["phase"] == "connected" and state["session"]["id"] == session,
+            f"After the retry: {state['phase']} failure={state.get('failure')}")
+    require(PEER_ANSWER in table("mvpn_tunnel"), f"mvpn_tunnel after the retry: {table('mvpn_tunnel')}")
+    via = host_route(PEER_ANSWER)
+    require(via and via.startswith("utun"), f"After the retry {PEER_ANSWER} leaves by {via}")
+    note("names: retry", f"reconnected; the learned {PEER_ANSWER} is routed via {via} again")
+
+
 def names_cycle(profile_id, profile, local, leak_before):
     """Split DNS, blocking app DNS and a tunnel rule: the forwarder is the
     tunnel's DNS, the VPN's names and ruled names go to the peer, other names
@@ -270,6 +295,7 @@ def names_cycle(profile_id, profile, local, leak_before):
         # Only 198.51.100.0/24 is selected: everything else leaves directly.
         require(reachable(INTERNET_PROBE, 80, bind=local), "Unselected traffic was blocked.")
         note("names: unselected traffic", "leaves directly")
+    retry_keeps_learned_routes(session)
 
     cli("disconnect", "--session", session)
     state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)

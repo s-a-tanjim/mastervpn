@@ -17,9 +17,10 @@ the controller loads the engine only from such a place.
 On one host the server's tunnel address is local, so nothing makes a round
 trip through the tunnel; data is proven by counters. Cases: UDP and TCP
 connect, routes on the utun, the guard, pushed DNS, a blocked leak, a wrong
-password, SIGKILL recovery and a clean disconnect.
+password, SIGKILL recovery, a clean disconnect, and a dynamic (CRV1) challenge
+answered from the CLI.
 """
-import json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, uuid
+import base64, json, os, pathlib, shutil, socket, subprocess, sys, tempfile, time, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug"
@@ -28,6 +29,7 @@ DYLIB = pathlib.Path(os.environ.get("MASTERVPN_OPENVPN_DYLIB", ROOT / "target/op
 ANCHOR = "com.apple/250.mastervpn"
 DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 POOL, SERVER_ADDRESS = "198.18.200.0", "198.18.200.1"
+CHALLENGE_PROMPT, CHALLENGE_CODE = "Enter the CI code", "246810"
 # The server listens here: an lo0 alias, since profiles refuse loopback.
 LISTEN = "198.18.203.1"
 # A selected destination inside the tunnel; the counters show it went in.
@@ -157,16 +159,31 @@ def openvpn_binary():
     raise RuntimeError("Install the server with: brew install openvpn")
 
 
-def start_server(protocol):
-    """An OpenVPN 2 server on the lo0 alias that checks one username and password."""
+def start_server(protocol, challenge=False):
+    """An OpenVPN 2 server on the lo0 alias that checks one username and
+    password. With `challenge`, the password earns a dynamic (CRV1) challenge
+    through deferred authentication, and only its answer signs in."""
     global server, aliased
     if not aliased:
         sudo("ifconfig", "lo0", "alias", f"{LISTEN}/32")
         aliased = True
-    checker = WORK / "check-password.sh"
-    checker.write_text(f'#!/bin/sh\n[ "$(sed -n 1p "$1")" = "{USERNAME}" ] && [ "$(sed -n 2p "$1")" = "{PASSWORD}" ]\n')
+    name = f"{protocol}-challenge" if challenge else protocol
+    checker = WORK / f"check-{name}.sh"
+    if challenge:
+        user = base64.b64encode(USERNAME.encode()).decode()
+        checker.write_text(
+            "#!/bin/sh\n"
+            f'[ "$(sed -n 1p "$1")" = "{USERNAME}" ] || exit 1\n'
+            'pass=$(sed -n 2p "$1")\n'
+            f'[ "$pass" = "CRV1::ci-state::{CHALLENGE_CODE}" ] && exit 0\n'
+            f'[ "$pass" = "{PASSWORD}" ] || exit 1\n'
+            f"printf '%s' 'CRV1:R,E:ci-state:{user}:{CHALLENGE_PROMPT}' > \"$auth_failed_reason_file\"\n"
+            'printf 0 > "$auth_control_file"\n'
+            "exit 2\n")
+    else:
+        checker.write_text(f'#!/bin/sh\n[ "$(sed -n 1p "$1")" = "{USERNAME}" ] && [ "$(sed -n 2p "$1")" = "{PASSWORD}" ]\n')
     checker.chmod(0o755)
-    status = WORK / f"server-{protocol}.status"
+    status = WORK / f"server-{name}.status"
     options = [
         "dev utun", "dev-type tun", f"proto {protocol}-server" if protocol == "tcp" else "proto udp", f"local {LISTEN}", "port 1194",
         "topology subnet", f"server {POOL} 255.255.255.0", "dh none", "data-ciphers AES-256-GCM", "auth SHA256",
@@ -176,11 +193,11 @@ def start_server(protocol):
         f"status {status} 1", "status-version 2",
         f"ca {WORK / 'ca.crt'}", f"cert {WORK / 'server.crt'}", f"key {WORK / 'server.key'}",
     ]
-    config = WORK / f"server-{protocol}.conf"
+    config = WORK / f"server-{name}.conf"
     config.write_text("\n".join(options) + "\n")
-    log = open(WORK / f"server-{protocol}.log", "ab")
+    log = open(WORK / f"server-{name}.log", "ab")
     server = subprocess.Popen(["sudo", "-n", openvpn_binary(), "--config", str(config)], stdout=log, stderr=log)
-    wait_for(lambda: "Initialization Sequence Completed" in (WORK / f"server-{protocol}.log").read_text(errors="replace"),
+    wait_for(lambda: "Initialization Sequence Completed" in (WORK / f"server-{name}.log").read_text(errors="replace"),
              "the OpenVPN server to start", 30)
     return status
 
@@ -352,6 +369,29 @@ def main():
                 disconnect(state["session"]["id"], baseline_state, "wrong password")
         stop_server()
 
+    # A dynamic (CRV1) challenge: the prompt under a blocking guard with no
+    # tunnel, then the answer on a fresh engine handle.
+    start_server("udp", challenge=True)
+    note("challenge: server", f"OpenVPN over UDP asks a CRV1 challenge on {LISTEN}:1194")
+    cli("connect-openvpn", "--profile-id", profile_id, "--revision", "1", stdin=client_input("udp"))
+    state = wait_for(lambda: settled(("awaitingAuthentication", "failed", "disconnected")), "a challenge", 90)
+    require(state["phase"] == "awaitingAuthentication",
+            f"challenge: {state['phase']} failure={state.get('failure')} history={state.get('history')}")
+    require(state["protection"] == "blocking", f"challenge: protection {state['protection']}")
+    require(not (interface_for(TUNNELED) or "").startswith("utun"), "challenge: a tunnel route remains at the prompt.")
+    session = state["session"]["id"]
+    prompt = cli("authentication", "--session", session)
+    require(CHALLENGE_PROMPT in prompt["prompt"] and prompt["echo"] and prompt["responseRequired"],
+            f"challenge: prompt {prompt}")
+    note("challenge: prompt", "published with protection blocking and no tunnel")
+    cli("answer-authentication", "--session", session, "--challenge", prompt["challengeId"],
+        stdin=CHALLENGE_CODE)
+    connected("challenge: answer")
+    require(interface_for(TUNNELED).startswith("utun"), "challenge: no tunnel route after the answer.")
+    note("challenge: answer", "connected through a fresh engine handle")
+    disconnect(session, baseline_state, "challenge")
+    stop_server()
+
     stop_daemon(pid, "TERM")
     note("shutdown", "SIGTERM")
 
@@ -373,7 +413,7 @@ finally:
     if aliased:
         sudo("ifconfig", "lo0", "-alias", LISTEN, check=False)
     sudo("rm", "-rf", str(INSTALL), check=False)
-    for name in ("daemon.log", "server-udp.log", "server-tcp.log"):
+    for name in ("daemon.log", "server-udp.log", "server-tcp.log", "server-udp-challenge.log"):
         log = WORK / name
         if log.exists():
             print(f"--- {name} ---\n" + log.read_text(errors="replace")[-4000:], flush=True)
