@@ -121,7 +121,7 @@ export function Sidebar({
         )}
         <div className="flex items-center justify-between gap-2 pr-1 pl-2 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
           <span className="flex items-center gap-2">
-            <span className="network-value">v{version ?? "0.2.0"}</span>
+            <span className="network-value">v{version ?? "0.2.1"}</span>
             {import.meta.env.DEV && (
               <Badge variant="secondary" className="text-[10px]">
                 Development
