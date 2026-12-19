@@ -77,7 +77,7 @@ The journal and the retained guard survive SIGKILL; after a restart the controll
 
 `release.yml` builds an Apple silicon package only and attaches `mastervpn-<version>-macos-arm64.pkg` if its install tests pass. [`install.sh`](../scripts/install.sh) installs it with `sudo installer`, which accepts unsigned packages.
 
-CI (`macos-smoke.yml`) runs [`smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1` whose DNS server answers inside the tunnel; it covers split DNS, Block app DNS, a tunnel rule, and a direct rule across SIGKILL. Then [`package-smoke.sh`](../scripts/macos/package-smoke.sh) (install, update, uninstall). Its `openvpn` job builds the dylib and its ABI test, loads it from the controller, and runs [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py) against an OpenVPN 2 server on an lo0 alias: UDP and TCP, guard, pushed DNS, a wrong password, SIGKILL recovery and disconnect. On one host the server's tunnel address is local, so data is shown by packet counters, not a round trip. Its `pptp` job runs [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py) against the crate's test peer on an lo0 alias, which answers pings through the tunnel itself: guard, DNS from IPCP, a ping, SIGKILL recovery, reconnect, disconnect and a wrong password. Neither job has run yet.
+CI (`macos-smoke.yml`) runs [`smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1` whose DNS server answers inside the tunnel; it covers split DNS, Block app DNS, a tunnel rule, and a direct rule across SIGKILL. Then [`package-smoke.sh`](../scripts/macos/package-smoke.sh) (install, update, uninstall). Its `openvpn` job builds the dylib and its ABI test, loads it from the controller, and runs [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py) against an OpenVPN 2 server on an lo0 alias: UDP and TCP, guard, pushed DNS, a wrong password, SIGKILL recovery and disconnect. On one host the server's tunnel address is local, so data is shown by packet counters, not a round trip. Its `pptp` job runs [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py) against the crate's test peer on an lo0 alias, which answers pings through the tunnel itself: guard, DNS from IPCP, a ping, SIGKILL recovery, reconnect, disconnect and a wrong password.
 
 ## Must still be proven on a real Mac
 
@@ -90,6 +90,6 @@ Everything so far ran only on CI runners.
 5. Reboot with a retained guard; macOS updates.
 6. Other software that loads pf rules or changes routes.
 7. Split routing with protection; the mDNS passes.
-8. Names: that mDNSResponder uses the loopback forwarder, that pf's `user 0` passes the forwarder's direct queries and nothing else's, and that learned routes follow network changes.
+8. Names: that learned routes follow network changes. CI shows mDNSResponder using the forwarder and pf's `user 0` passing only the controller's direct queries.
 9. IKEv2, L2TP and PPTP: see [IKEv2, L2TP and PPTP](remote-access.md#macos).
-10. OpenVPN: everything above, starting with the dylib build; then a real server over UDP and TCP, IPv6 transport, and a network change while the socket is bound.
+10. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.

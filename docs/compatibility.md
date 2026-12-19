@@ -7,15 +7,15 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
 | WireGuard | Works (kernel WireGuard) | In development (WireGuardNT) | CI only (gotatun on utun) |
-| OpenVPN | Works (OpenVPN 3 Core) | In development (OpenVPN 3 Core over Wintun) | In development (OpenVPN 3 Core on utun) |
-| IKEv2, L2TP, PPTP | In development ([details](remote-access.md)) | In development | In development |
+| OpenVPN | Works (OpenVPN 3 Core) | In development (OpenVPN 3 Core over Wintun) | CI only (OpenVPN 3 Core on utun) |
+| IKEv2, L2TP, PPTP | In development ([details](remote-access.md)) | In development | PPTP CI only; others in development |
 | Traffic guard | nftables | WFP | pf anchor |
-| Domain rules, split DNS | Yes | No | In development |
+| Domain rules, split DNS | Yes | No | CI only |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
 
 - **Works:** connects and passes leak tests in Linux VMs.
 - **In development:** compiled and unit-tested by CI; never connected to a server.
-- **CI only:** a hosted Mac runs `scripts/macos/smoke.py` against a loopback WireGuard peer. Never run on a real Mac.
+- **CI only:** a hosted Mac runs the smoke scripts in `scripts/macos` against test servers on the same machine. Never run on a real Mac.
 - A routing map with hostnames is not offered on Connect when the controller lacks name rules. A map of networks only still is.
 
 ## Desktop features

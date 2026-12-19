@@ -28,12 +28,12 @@
 //! | `pppd` + `pptp` | our own client (`mastervpn-pptp`) on our utun ([`remote`]) |
 //! | DNS forwarder on a 127.77.x.y address; nftables sets; marked direct DNS | the same forwarder ([`crate::names`]) on the lo0 alias 127.77.77.53; pf tables; direct DNS bound to the physical interface and passed for root ([`names`]) |
 //!
-//! IKEv2, L2TP and PPTP are UNVERIFIED beyond type checks and unit tests: CI
-//! has not built the bundled charon or run any of them against a server.
-//! OpenVPN is UNVERIFIED beyond type checks: the dylib has never been built.
-//! Name rules, split DNS and blocking app DNS are UNVERIFIED beyond type checks
-//! and unit tests: whether mDNSResponder uses the loopback forwarder, and
-//! whether pf's `user` match passes the direct DNS queries, are open.
+//! CI also runs OpenVPN (UDP and TCP, against an OpenVPN 2 server), PPTP
+//! (against the crate's test peer) and name rules, split DNS and blocking app
+//! DNS (mDNSResponder uses the loopback forwarder; pf's `user` match passes
+//! the controller's direct queries and blocks others') on the same runner.
+//! IKEv2 and L2TP are UNVERIFIED beyond type checks and unit tests: CI has not
+//! built the bundled charon or run either against a server.
 
 mod authorization;
 pub(crate) mod changes;

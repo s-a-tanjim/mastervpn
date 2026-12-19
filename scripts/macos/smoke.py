@@ -199,7 +199,10 @@ def own_resolver():
 
 
 def table(name):
-    return sudo("pfctl", "-a", ANCHOR, "-t", name, "-T", "show", check=False).split()
+    # pfctl also prints ALTQ notices; only the addresses count.
+    out = subprocess.run(["sudo", "-n", "pfctl", "-a", ANCHOR, "-t", name, "-T", "show"],
+                         capture_output=True, text=True, timeout=30).stdout
+    return out.split()
 
 
 def host_route(address):

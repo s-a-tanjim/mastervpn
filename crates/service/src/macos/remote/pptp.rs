@@ -1,7 +1,7 @@
 //! PPTP for the macOS controller: the sans-IO client in `mastervpn-pptp`
 //! driven by one thread that owns the TCP control connection to port 1723, a
-//! raw GRE socket and a utun. UNVERIFIED: never run on a Mac; CI's smoke runs
-//! it against the crate's own test peer on loopback only.
+//! raw GRE socket and a utun. UNVERIFIED on a real Mac; CI's smoke runs it
+//! against the crate's own test peer on an lo0 alias only.
 //!
 //! Nothing outlives the controller: the utun goes with its descriptor, and
 //! the thread's sockets with the process. The endpoint route, the guard and

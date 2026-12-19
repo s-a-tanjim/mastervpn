@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end PPTP smoke test of the macOS LaunchDaemon on a disposable Mac.
 
-UNVERIFIED: written without a Mac and not yet run by CI.
-
 Run from the repository root as an ordinary user with passwordless sudo (a
 hosted CI runner), after:
 

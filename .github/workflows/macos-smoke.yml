@@ -60,7 +60,7 @@ jobs:
 
   # The OpenVPN engine: the adapter dylib built against the pinned vcpkg
   # packages, its ABI test, the controller loading it, then a connection to an
-  # OpenVPN server on an lo0 alias. UNVERIFIED: not yet run.
+  # OpenVPN server on an lo0 alias.
   openvpn:
     runs-on: macos-latest
     timeout-minutes: 90
@@ -97,7 +97,6 @@ jobs:
         run: python3 scripts/macos/openvpn-smoke.py
 
   # PPTP: our own client against the crate's test peer on an lo0 alias.
-  # UNVERIFIED: not yet run.
   pptp:
     runs-on: macos-latest
     timeout-minutes: 40

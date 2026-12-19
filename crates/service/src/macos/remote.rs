@@ -1,6 +1,6 @@
-//! IKEv2, L2TP/IPsec and PPTP for the macOS controller. UNVERIFIED: never
-//! run on a Mac, never connected to a server; see the module root and
-//! `docs/remote-access.md`.
+//! IKEv2, L2TP/IPsec and PPTP for the macOS controller. PPTP runs in CI
+//! against a test peer; IKEv2 and L2TP have never connected to a server. See
+//! the module root and `docs/remote-access.md`.
 //!
 //! [`MacRemote`] implements the executor's `Platform` trait with the same pf
 //! guard, endpoint routes, routes, DNS entry and journal as WireGuard

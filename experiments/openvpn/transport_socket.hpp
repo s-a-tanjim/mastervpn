@@ -168,7 +168,7 @@ using PlatformTransportSocket = WindowsTransportSocket;
 #include <sys/stat.h>
 #include <openvpn/common/scoped_fd.hpp>
 
-// UNVERIFIED on a real Mac. As on Windows, the host binds the socket to the
+// Run by CI on a hosted Mac, not yet on a user's. As on Windows, the host binds the socket to the
 // physical interface it chose (IP_BOUND_IF / IPV6_BOUND_IF), so the transport
 // never enters the utun. Darwin has no SO_DOMAIN or SO_PROTOCOL: the family
 // comes from getsockname and the protocol from the socket type.

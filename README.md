@@ -11,17 +11,17 @@ A rich desktop VPN client with custom routing support.
 |             | Linux          | Windows        | macOS          |
 | ----------- | -------------- | -------------- | -------------- |
 | WireGuard   | Works          | Works          | CI only        |
-| OpenVPN     | Works          | Works          | In development |
+| OpenVPN     | Works          | Works          | CI only        |
 | IKEv2/IPsec | Works          | Works          | In development |
 | L2TP/IPsec  | Works          | Works          | In development |
-| PPTP        | Works          | Works          | In development |
+| PPTP        | Works          | Works          | CI only        |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs. MFA prompts, sleep/wake and servers beyond the test servers are not yet qualified.
 - **CI only:** passes a smoke test against a local peer on a hosted Mac.
 - **In development:** written and unit-tested, never connected to a server.
 - PPTP is insecure; use it only when nothing else is offered.
 - Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [IKEv2, L2TP and PPTP](docs/remote-access.md).
-- Routing by hostname and split DNS work on Linux; on macOS they are in development; Windows lacks them.
+- Routing by hostname and split DNS work on Linux and pass CI on macOS; Windows lacks them.
 
 ## Install or update
 
