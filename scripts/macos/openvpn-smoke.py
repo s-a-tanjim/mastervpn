@@ -163,7 +163,7 @@ def start_server(protocol):
     checker.chmod(0o755)
     status = WORK / f"server-{protocol}.status"
     options = [
-        "dev utun", f"proto {protocol}-server" if protocol == "tcp" else "proto udp", "local 127.0.0.1", "port 1194",
+        "dev utun", "dev-type tun", f"proto {protocol}-server" if protocol == "tcp" else "proto udp", "local 127.0.0.1", "port 1194",
         "topology subnet", f"server {POOL} 255.255.255.0", "dh none", "data-ciphers AES-256-GCM", "auth SHA256",
         "tls-version-min 1.2", "verify-client-cert none", "username-as-common-name", "keepalive 5 30", "verb 3",
         f'push "dhcp-option DNS {SERVER_ADDRESS}"', 'push "redirect-gateway def1"',

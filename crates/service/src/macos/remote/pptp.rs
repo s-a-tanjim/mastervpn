@@ -29,6 +29,8 @@ const GRE: i32 = 47;
 const CONNECT: Duration = Duration::from_secs(10);
 /// The session's timers want a turn at least this often.
 const TURN: Duration = Duration::from_millis(100);
+/// How long the last GRE packets may trail the end of the call.
+const GRACE: Duration = Duration::from_millis(200);
 /// The utun's 4-byte address-family header for IPv4.
 const AF_INET_HEADER: [u8; 4] = [0, 0, 0, libc::AF_INET as u8];
 /// Packets read from the utun per turn, so control traffic is never starved.
@@ -268,24 +270,31 @@ fn turn(
     let readable =
         |index: usize| fds[index].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0;
     let mut buffer = [0u8; 65_536];
-    if readable(0) {
-        let read = sockets.control.read(&mut buffer)?;
-        if read == 0 {
-            return Err(Failure::PeerClosed.into());
-        }
-        session.control_received(&buffer[..read], started.elapsed())?;
-    }
+    // GRE first: a server that rejects the credentials sends its CHAP
+    // Failure there just before it ends the call on the control channel.
     if readable(1) {
-        loop {
-            match (&sockets.gre).read(&mut buffer) {
-                Ok(read) => {
-                    if let Some(packet) = gre::from_ipv4(&buffer[..read], server.octets()) {
-                        session.gre_received(packet, started.elapsed())?;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
-            }
+        take_gre(session, sockets, server, started, &mut buffer)?;
+    }
+    if readable(0) {
+        let ended = match sockets.control.read(&mut buffer) {
+            Ok(0) => Err(Stop::from(Failure::PeerClosed)),
+            Ok(read) => session
+                .control_received(&buffer[..read], started.elapsed())
+                .map_err(Stop::from),
+            Err(error) => Err(error.into()),
+        };
+        if let Err(stop) = ended {
+            // The two channels race: let the server's last GRE packets
+            // arrive, so they, not the hang-up, say why the call ended.
+            let mut gre = [libc::pollfd {
+                fd: sockets.gre.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            // SAFETY: one valid pollfd entry that outlives the call.
+            unsafe { libc::poll(gre.as_mut_ptr(), 1, GRACE.as_millis() as libc::c_int) };
+            take_gre(session, sockets, server, started, &mut buffer)?;
+            return Err(stop);
         }
     }
     if readable(2) {
@@ -306,6 +315,27 @@ fn turn(
     }
     session.tick(started.elapsed())?;
     Ok(())
+}
+
+/// Every GRE packet waiting, from the server only.
+fn take_gre(
+    session: &mut Session,
+    sockets: &Sockets,
+    server: Ipv4Addr,
+    started: Instant,
+    buffer: &mut [u8],
+) -> Result<(), Stop> {
+    loop {
+        match (&sockets.gre).read(buffer) {
+            Ok(read) => {
+                if let Some(packet) = gre::from_ipv4(&buffer[..read], server.octets()) {
+                    session.gre_received(packet, started.elapsed())?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 fn flush(session: &mut Session, sockets: &mut Sockets, shared: &Mutex<Shared>) -> io::Result<()> {
