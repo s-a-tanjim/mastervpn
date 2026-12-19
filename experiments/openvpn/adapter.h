@@ -122,7 +122,7 @@ enum mvp_transport_error {
 };
 /* Only REVIEW exposes metadata. No socket descriptor crosses the ABI. A socket
  * cookie identifies a socket during its lifetime, never authorization by itself.
- * On Windows mark, socket_cookie and namespace_* are always zero (absent). */
+ * On Windows and macOS mark, socket_cookie and namespace_* are always zero (absent). */
 typedef struct {
     uint64_t generation;
     uint32_t state;
@@ -206,15 +206,17 @@ MVP_OVPN_API int mvp_ovpn_transport_reject(mvp_ovpn *, uint64_t generation);
  * closes only its own CLOEXEC duplicate. After RELEASED, cancellation can race
  * Core's connect/send: retain the guard until stop/join and verified cleanup. */
 MVP_OVPN_API int mvp_ovpn_transport_approve(mvp_ovpn *, uint64_t generation, uint32_t mark);
-/* Windows only (UNSUPPORTED elsewhere), concurrently callable with the worker.
+/* Windows and macOS (UNSUPPORTED on Linux), concurrently callable with the worker.
  * Approve the exact pending socket within its 10-second deadline by binding its
- * sends to one nonzero interface index (IP_UNICAST_IF / IPV6_UNICAST_IF), the
- * Windows counterpart of the Linux mark. Before calling, the trusted host must
- * have armed a WFP permit for this endpoint and chosen a physical interface.
+ * sends to one nonzero interface index (Windows IP_UNICAST_IF / IPV6_UNICAST_IF,
+ * macOS IP_BOUND_IF / IPV6_BOUND_IF), the counterpart of the Linux mark. Before
+ * calling, the trusted host must have armed a permit for this endpoint (WFP or
+ * the pf anchor) and chosen a physical interface.
  * Rechecks family/type/protocol and that the socket is unconnected, unbound
  * and not yet bound to an interface, then sets the option and reads it back.
- * The adapter never duplicates or closes Core's socket. OK is queued
- * permission, not a handshake. Linux returns UNSUPPORTED. */
+ * On Windows the adapter never duplicates or closes Core's socket; on macOS
+ * it holds a CLOEXEC duplicate while Core waits. OK is queued permission,
+ * not a handshake. Linux returns UNSUPPORTED. */
 MVP_OVPN_API int mvp_ovpn_transport_approve_interface(mvp_ovpn *, uint64_t generation, uint32_t interface_index);
 MVP_OVPN_API int mvp_ovpn_start(mvp_ovpn *);
 MVP_OVPN_API int mvp_ovpn_cancel(mvp_ovpn *);
@@ -254,9 +256,11 @@ MVP_OVPN_API int mvp_ovpn_auth_reply(mvp_ovpn *source, uint64_t generation, mvp_
  * Reads, rejection, and approval may run concurrently with the worker. */
 MVP_OVPN_API int mvp_ovpn_tun_read(mvp_ovpn *, mvp_tun_offer *out);
 MVP_OVPN_API int mvp_ovpn_tun_reject(mvp_ovpn *, uint64_t generation);
-/* Linux only: supply an independently configured, protected TUN (IFF_TUN|IFF_NO_PI).
- * Requires CAP_NET_ADMIN and the descriptor's network namespace on the calling
- * thread. Explicit rtnetlink TUN attributes disambiguate the ioctl's PI/filter bit.
+/* Linux and macOS: supply an independently configured, protected TUN. On Linux
+ * an IFF_TUN|IFF_NO_PI device; requires CAP_NET_ADMIN and the descriptor's
+ * network namespace on the calling thread, and explicit rtnetlink TUN attributes
+ * disambiguate the ioctl's PI/filter bit. On macOS a read-write utun control
+ * socket (UNVERIFIED on a real Mac); Core adds and strips its 4-byte header.
  * The host must validate this handle's proposal and verify its OS policy first.
  * fd is borrowed for the call. On OK the adapter owns a CLOEXEC duplicate; the
  * host still owns the original and should close it when no longer needed.
@@ -265,7 +269,7 @@ MVP_OVPN_API int mvp_ovpn_tun_reject(mvp_ovpn *, uint64_t generation);
  * shared; Core may enable nonblocking I/O on the shared open-file description.
  * OK means queued, not established or protected. Cancellation/teardown closes a
  * queued duplicate; after HANDED_OFF Core owns and closes it. Never close a raw
- * descriptor reported/remembered by another owner. Non-Linux returns UNSUPPORTED.
+ * descriptor reported/remembered by another owner. Windows returns UNSUPPORTED.
  * The controller remains responsible for routes/DNS/guard cleanup after join. */
 MVP_OVPN_API int mvp_ovpn_tun_approve(mvp_ovpn *, uint64_t generation, int32_t fd);
 #if defined(_WIN32)

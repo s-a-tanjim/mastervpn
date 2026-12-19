@@ -227,13 +227,18 @@ mod tests {
 
     #[test]
     fn platform_limits_are_enforced() {
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+            assert!(Request::parse(input(document("PPTP", "192.0.2.1")), &[], platform).is_ok());
+        }
+        let mut psk = document("IKEv2", "192.0.2.1");
+        psk["ikev2"] = json!({ "auth": "psk", "psk": "secret" });
+        let mut psk = input(psk);
+        psk.username = Zeroizing::new(String::new());
+        psk.password = Zeroizing::new(String::new());
         assert!(matches!(
-            Request::parse(input(document("PPTP", "192.0.2.1")), &[], Platform::MacOs),
+            Request::parse(psk, &[], Platform::Windows),
             Err(RequestError::Unsupported(_))
         ));
-        assert!(
-            Request::parse(input(document("PPTP", "192.0.2.1")), &[], Platform::Windows).is_ok()
-        );
     }
 
     #[test]

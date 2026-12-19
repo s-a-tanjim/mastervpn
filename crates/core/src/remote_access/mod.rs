@@ -516,7 +516,6 @@ impl RemoteAccessProfile {
     /// Why this profile cannot run on `platform`, or `None` when it can.
     pub fn unsupported_on(&self, platform: Platform) -> Option<&'static str> {
         match (platform, self.document.protocol) {
-            (Platform::MacOs, RemoteProtocol::Pptp) => Some("macOS has no PPTP."),
             (Platform::Windows, RemoteProtocol::Ikev2) => {
                 let ikev2 = self.ikev2()?;
                 if ikev2.auth != Ikev2Auth::EapMschapv2 {

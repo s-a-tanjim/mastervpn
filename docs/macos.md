@@ -5,18 +5,39 @@
 | Concern | Mechanism |
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on a `utun` device |
-| IKEv2, L2TP | Bundled strongSwan charon; System Configuration L2TP. See [IKEv2, L2TP and PPTP](remote-access.md#macos) |
+| OpenVPN | OpenVPN 3 Core as `libmastervpn_openvpn.dylib` on a utun the controller creates; see [OpenVPN](#openvpn) |
+| IKEv2, L2TP, PPTP | Bundled strongSwan charon; System Configuration L2TP; our own PPTP client (`crates/pptp`) on a utun. See [IKEv2, L2TP and PPTP](remote-access.md#macos) |
 | Addresses and routes | `/sbin/ifconfig`, `/sbin/route`; endpoint host routes re-pointed at the default route after network changes |
 | DNS | `State:/Network/Service/com.mastervpn.tunnel/DNS` in SCDynamicStore, `SupplementalMatchDomains` `[""]` |
+| Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on the lo0 alias `127.77.77.53`; see [Names](#names) |
 | Guard | pf anchor, see [Guard](#guard) |
 | Network changes | `AF_ROUTE` socket; wake detected by comparing monotonic and wall clocks |
 | Socket | `/var/run/mastervpn/control.sock`, mode 0666, root-owned 0755 directory |
 | State | `/Library/Application Support/MasterVPN` (root, 0700): journal, guard files, endpoint routes |
 | Logs | `/Library/Logs/MasterVPN` (root:admin, 0750), `service.log` rotated |
 
-Not offered: OpenVPN, PPTP. Refused: name rules, split DNS, blocking app DNS, replacement DNS servers (Status reports `supportedFeatures: []`). Hostname endpoints are looked up only after the user approves, before any guard exists. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
+Status reports every feature in `supportedFeatures`, as Linux does. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on Linux. A map of names only is refused for IKEv2, whose selectors are the selected networks. Hostname endpoints are looked up only after the user approves, before any guard exists. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
 
 A root daemon was chosen over a NetworkExtension: it runs in CI without Apple entitlements, pf blocks without `includeAllNetworks` exceptions, and split routing follows the Linux rules. The cost is root attack surface and pf and route changes Apple discourages. The unfinished extension sources stay in `native/macos` (never compiled, signed or run, not shipped; the manual `native-unverified` workflow builds only the shared Swift target).
+
+## OpenVPN
+
+Never built or run: the code is type-checked only, and the `openvpn` job in `macos-smoke.yml` has not run.
+
+- **Engine:** the Linux Core adapter (`experiments/openvpn`), built by [`build-openvpn.sh`](../packaging/macos/build-openvpn.sh) with static OpenSSL, LZ4 and Asio from the vcpkg pin Windows uses (`arm64-osx`). The controller loads it at start from beside itself (`dylib.rs`). It loads only if the file and its directory are root's and writable by no one else. Without it OpenVPN is not offered.
+- **Transport:** before any tunnel route exists, the controller asks `route get` which interface reaches the server, refuses a utun, and binds Core's socket to it with `IP_BOUND_IF`. The guard passes the server's address, port and protocol (UDP or TCP) from any process. A full check reconnects if that interface disappears, or if it carried the default route and no longer does.
+- **Tunnel:** the controller checks the pushed settings against the selection and creates a utun (`utun.rs`). It sets addresses, MTU, routes and the pushed DNS, permits the utun, and lends Core a duplicate of its descriptor. Core adds and strips the utun's 4-byte family header. On disconnect, the engine is joined and the permit withdrawn before the utun closes.
+- **Not built:** CRV1 and web authentication (`unsupportedConfiguration`), and a reconnect inside the engine, which ends the attempt for the executor to retry.
+
+## Names
+
+The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `macos/names.rs` supplies the platform side. Never run.
+
+- **Listener:** the lo0 alias `127.77.77.53:53`, published as the tunnel's only DNS server. Queries are answered only from a loopback source.
+- **Learned addresses:** pf tables `<mvpn_tunnel>` (blocked off the tunnel) and `<mvpn_direct>` (passed outside it) first, then host routes: into the utun for tunnel-ruled addresses, through the physical default gateway for direct-ruled ones. Direct routes are recorded in `learned-routes` and removed after a crash. The tables are refilled after every anchor load and compared on each full check, with a `netstat -rn` route check.
+- **This Mac's resolvers (split DNS):** the primary service's DNS entry in SCDynamicStore, re-read on each full check. Queries to them leave by the physical interface (`IP_BOUND_IF`); the guard passes them to `<mvpn_dns>` port 53 for root only (`user 0`).
+- **At connect:** `dscacheutil -flushcache`, `killall -HUP mDNSResponder`, then a lookup of each exact ruled name.
+- **Per engine:** WireGuard knows what the tunnel carries from its peers; OpenVPN and PPTP from the assigned addresses; IKEv2 from its selectors. L2TP routes into its ppp link.
 
 ## Authorization
 
@@ -32,7 +53,8 @@ The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "
 - peer endpoints, from any user;
 - DHCP (ports only) and neighbour discovery;
 - loopback;
-- local networks the user allowed.
+- local networks the user allowed;
+- with names, the tables above.
 
 With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With local network access, mDNS to `224.0.0.251` and `ff02::fb` passes, so AirPlay, AirPrint and `.local` work; AirDrop (`awdl0`) does not. After loading, the controller checks the anchor against pf's listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
 
@@ -40,7 +62,7 @@ With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With loc
 
 The journal and the retained guard survive SIGKILL; after a restart the controller keeps protection until Disconnect. Root commands:
 
-- `macos-restore-networking` removes the anchor, pf reference, endpoint routes, DNS entry, journal, and any IKEv2/L2TP leftovers in `remote-access.json`.
+- `macos-restore-networking` removes the anchor (with its tables), pf reference, endpoint and learned routes, the forwarder's lo0 alias, DNS entry, journal, and any IKEv2/L2TP leftovers in `remote-access.json`.
 - `macos-session-active` exits 0 when idle, 1 when a session or guard exists, other codes when unknown.
 
 ## Packaging
@@ -51,9 +73,11 @@ The journal and the retained guard survive SIGKILL; after a restart the controll
 - **uninstall.sh** (sudo) runs `macos-restore-networking`; if that fails it deletes nothing. Otherwise it removes everything except the user's profiles.
 - `MASTERVPN_BUNDLE_STRONGSWAN=1` adds the component `com.mastervpn.strongswan` ([`build-strongswan.sh`](../packaging/macos/build-strongswan.sh)). Without it IKEv2 is not offered.
 
+- `MASTERVPN_BUNDLE_OPENVPN=1` adds `libmastervpn_openvpn.dylib` beside the controller (`build-openvpn.sh`). Without it OpenVPN is not offered.
+
 `release.yml` builds an Apple silicon package only and attaches `mastervpn-<version>-macos-arm64.pkg` if its install tests pass. [`install.sh`](../scripts/install.sh) installs it with `sudo installer`, which accepts unsigned packages.
 
-CI (`macos-smoke.yml`) runs [`smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1`, then [`package-smoke.sh`](../scripts/macos/package-smoke.sh) (install, update, uninstall).
+CI (`macos-smoke.yml`) runs [`smoke.py`](../scripts/macos/smoke.py) under `sudo` against a WireGuard peer on `127.0.0.1` whose DNS server answers inside the tunnel; it covers split DNS, Block app DNS, a tunnel rule, and a direct rule across SIGKILL. Then [`package-smoke.sh`](../scripts/macos/package-smoke.sh) (install, update, uninstall). Its `openvpn` job builds the dylib and its ABI test, loads it from the controller, and runs [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py) against an OpenVPN 2 server on `127.0.0.1`: UDP and TCP, guard, pushed DNS, a wrong password, SIGKILL recovery and disconnect. On one host the server's tunnel address is local, so data is shown by packet counters, not a round trip. Its `pptp` job runs [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py) against the crate's test peer on an lo0 alias, which answers pings through the tunnel itself: guard, DNS from IPCP, a ping, SIGKILL recovery, reconnect, disconnect and a wrong password. Neither job has run yet.
 
 ## Must still be proven on a real Mac
 
@@ -66,4 +90,6 @@ Everything so far ran only on CI runners.
 5. Reboot with a retained guard; macOS updates.
 6. Other software that loads pf rules or changes routes.
 7. Split routing with protection; the mDNS passes.
-8. IKEv2 and L2TP: see [IKEv2, L2TP and PPTP](remote-access.md#macos).
+8. Names: that mDNSResponder uses the loopback forwarder, that pf's `user 0` passes the forwarder's direct queries and nothing else's, and that learned routes follow network changes.
+9. IKEv2, L2TP and PPTP: see [IKEv2, L2TP and PPTP](remote-access.md#macos).
+10. OpenVPN: everything above, starting with the dylib build; then a real server over UDP and TCP, IPv6 transport, and a network change while the socket is bound.

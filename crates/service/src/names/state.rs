@@ -1,5 +1,5 @@
-//! Per-session domain-rule state, shared by the DNS forwarder, the Linux
-//! backend's route and guard checks, and status snapshots.
+//! Per-session domain-rule state, shared by the DNS forwarder, each
+//! platform's route and guard checks, and status snapshots.
 //!
 //! The learned sets record the *intended* state: the forwarder records an
 //! answer's new addresses under the lock, then installs them (one nft batch
@@ -9,7 +9,6 @@
 //! seqlock-style counter or [`DomainState::lock`], which only returns once
 //! nothing is in flight, so a check never sees an address recorded but not
 //! yet installed (or removed from the sets but still in the kernel).
-use super::firewall::DomainElements;
 use mastervpn_core::{
     connection::model::{DomainActivity, ResolverActivity, SessionDns},
     domain::{
@@ -127,7 +126,7 @@ pub(crate) struct DomainState {
 
 /// One change to the learned sets, from recording until its installation (or
 /// removal) finished. The generation stays odd while any change is alive.
-pub(super) struct Change {
+pub(crate) struct Change {
     state: Arc<DomainState>,
 }
 
@@ -149,7 +148,8 @@ impl Drop for Change {
 
 /// Learned routes the session table must hold besides the static plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct LearnedRoutes {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct LearnedRoutes {
     /// Host routes through the tunnel.
     pub tunnel: Vec<IpAddr>,
     /// Host `throw` routes: the lookup falls through to the main table.
@@ -159,6 +159,7 @@ pub(super) struct LearnedRoutes {
 impl DomainState {
     /// `carriable` is known up front for WireGuard; OpenVPN sets it once the
     /// server assigns tunnel addresses.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn new(rules: DomainRules, routes: RoutePlan, carriable: Option<Carriable>) -> Arc<Self> {
         Self::with_lookup(rules, routes, carriable, LookupPolicy::default())
     }
@@ -290,6 +291,7 @@ impl DomainState {
 
     /// Domains the VPN server pushed; their names use the tunnel, which
     /// carries only their local addresses.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_vpn_names(&self, names: Vec<String>) {
         self.set_automatic_vpn(names, true);
     }
@@ -314,6 +316,7 @@ impl DomainState {
 
     /// This computer's search domains the forwarder accepts, for the tunnel
     /// link's routing domains (empty without split DNS).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn link_domains(&self) -> Vec<String> {
         if !self.lookup.split {
             return Vec::new();
@@ -482,6 +485,7 @@ impl DomainState {
         }
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_carriable(&self, carriable: Carriable) {
         let _ = self.carriable.set(carriable);
     }
@@ -509,13 +513,13 @@ impl DomainState {
 
     /// The forwarder's lock: no wait for installs in flight. Record changes
     /// only within a [`Change`] begun under it.
-    pub(super) async fn lock_unsettled(&self) -> MutexGuard<'_, Learned> {
+    pub(crate) async fn lock_unsettled(&self) -> MutexGuard<'_, Learned> {
         self.learned.lock().await
     }
 
     /// Starts a change to the learned sets; call with the lock held, before
     /// recording, and keep the guard until the change is installed.
-    pub(super) fn begin(self: &Arc<Self>) -> Change {
+    pub(crate) fn begin(self: &Arc<Self>) -> Change {
         let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         if *active == 0 {
             self.generation.send_modify(|generation| *generation += 1);
@@ -546,7 +550,7 @@ impl DomainState {
     /// 3. List nft / dump routes without the lock.
     /// 4. If `state.generation() != before`, the listing may mix states:
     ///    retry. Otherwise the comparison is consistent.
-    pub(super) fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         *self.generation.borrow()
     }
 
@@ -554,13 +558,10 @@ impl DomainState {
     /// the learned sets without holding the lock across it, so ruled DNS
     /// answers are not held up meanwhile. A read that overlapped a change is
     /// repeated; the last attempt holds the settled lock throughout.
-    pub(super) async fn read_consistent<T, F, Fut>(
-        &self,
-        mut read: F,
-    ) -> Result<T, super::EngineError>
+    pub(crate) async fn read_consistent<T, E, F, Fut>(&self, mut read: F) -> Result<T, E>
     where
         F: FnMut(Learned) -> Fut,
-        Fut: std::future::Future<Output = Result<T, super::EngineError>>,
+        Fut: std::future::Future<Output = Result<T, E>>,
     {
         for _ in 0..2 {
             let _ = tokio::time::timeout(Duration::from_secs(2), self.settled()).await;
@@ -579,7 +580,7 @@ impl DomainState {
     }
 
     /// Waits until no change is in progress (the generation is even).
-    pub(super) async fn settled(&self) {
+    pub(crate) async fn settled(&self) {
         let mut receiver = self.generation.subscribe();
         let _ = receiver.wait_for(|generation| generation % 2 == 0).await;
     }
@@ -608,8 +609,10 @@ impl DomainState {
     }
 }
 
-pub(super) fn elements(learned: &Learned, state: &DomainState) -> DomainElements {
-    DomainElements {
+/// The guard's sets for the learned addresses: protected (tunnel-ruled),
+/// direct, and this computer's own DNS servers when lookups split.
+pub(crate) fn guard_sets(learned: &Learned, state: &DomainState) -> GuardSets {
+    GuardSets {
         tunnel: learned.protected().copied().collect(),
         direct: learned.direct().iter().copied().collect(),
         resolvers: if state.lookup.split {
@@ -624,7 +627,16 @@ pub(super) fn elements(learned: &Learned, state: &DomainState) -> DomainElements
     }
 }
 
-pub(super) fn learned_routes(learned: &Learned) -> LearnedRoutes {
+/// What [`guard_sets`] returns; each platform's guard holds these.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GuardSets {
+    pub tunnel: Vec<IpAddr>,
+    pub direct: Vec<IpAddr>,
+    pub resolvers: Vec<IpAddr>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn learned_routes(learned: &Learned) -> LearnedRoutes {
     LearnedRoutes {
         tunnel: learned.tunnel().iter().copied().collect(),
         direct: learned.direct().iter().copied().collect(),
@@ -632,14 +644,16 @@ pub(super) fn learned_routes(learned: &Learned) -> LearnedRoutes {
 }
 
 /// Loopback addresses a forwarder may use; never resolved's own 127.0.0.53/54.
-pub(super) const FORWARDER_RANGE: [u8; 2] = [127, 77];
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const FORWARDER_RANGE: [u8; 2] = [127, 77];
 
 /// A fresh per-session loopback address for the forwarder. Nothing off this
 /// computer can reach 127.0.0.0/8, and systemd-resolved accepts it as a
 /// per-link server (experiments/domain-rules: a listener on the tunnel's own
 /// address sees resolved's queries arrive tagged with the tunnel's interface,
 /// so it could tell them from a peer's only by source address).
-pub(super) fn forwarder_address() -> IpAddr {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn forwarder_address() -> IpAddr {
     let bytes = uuid::Uuid::new_v4().into_bytes();
     let host = 1 + bytes[1] % 254;
     IpAddr::V4(std::net::Ipv4Addr::new(
@@ -650,7 +664,8 @@ pub(super) fn forwarder_address() -> IpAddr {
     ))
 }
 
-pub(super) fn is_forwarder_address(address: IpAddr) -> bool {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn is_forwarder_address(address: IpAddr) -> bool {
     matches!(address, IpAddr::V4(value)
         if value.octets()[..2] == FORWARDER_RANGE && !matches!(value.octets()[3], 0 | 255))
 }

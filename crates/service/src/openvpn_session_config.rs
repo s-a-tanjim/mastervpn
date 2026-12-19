@@ -1,22 +1,26 @@
-//! The validated, pinned input for one OpenVPN session on Windows. Linux has
-//! its own richer configuration (`wireguard/openvpn/configuration.rs`); this
-//! one is built for every target in tests so Linux CI checks its rules.
+//! The validated, pinned input for one OpenVPN session on Windows and macOS.
+//! Linux has its own richer configuration (`wireguard/openvpn/configuration.rs`);
+//! this one is built for every target in tests so Linux CI checks its rules.
 //!
 //! Name rules (domain routing), split DNS, replacement DNS servers and
-//! names-only maps are not built on Windows; a request that needs them is
-//! refused, never ignored, exactly as for WireGuard (`session_config.rs`).
-#![cfg_attr(not(windows), allow(dead_code))]
+//! names-only maps are refused unless the platform reports them
+//! (`session_config::FEATURES`), never ignored, exactly as for WireGuard.
+//! What the tunnel can carry is known only once the server assigns
+//! addresses, so the names state starts without it.
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
+use crate::names::state::{DomainState, LookupPolicy};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::{RetryPolicy, model::FailureCode},
+    domain::DomainRules,
     openvpn::{profile::OpenVpnProfile, remote::TransportTarget},
     policy::{MAX_DESTINATIONS, RoutePlan},
 };
-use mastervpn_ipc::OpenVpnInput;
+use mastervpn_ipc::{DomainSelection, OpenVpnInput};
 use std::{
     error::Error,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 use tokio::sync::watch;
@@ -30,22 +34,60 @@ pub struct OpenVpnSession {
     target: OnceLock<TransportTarget>,
     pub(crate) routes: RoutePlan,
     pub(crate) local: Vec<IpNet>,
+    /// DNS servers that replace the ones the server pushes; empty keeps them.
+    /// Always empty on Windows, which refuses them (`WINDOWS_FEATURES`).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) dns_servers: Vec<std::net::IpAddr>,
+    /// Name rules and how names are looked up; present only when the
+    /// session needs the DNS forwarder.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) domains: Option<Arc<DomainState>>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     /// A static-challenge answer is used once; a retry cannot replay it.
     response: Mutex<Option<Zeroizing<String>>>,
 }
 
+/// Replacement DNS servers, checked as on Linux: addresses, deduplicated,
+/// at most 16.
+fn replacement_dns(values: &[String]) -> Result<Vec<std::net::IpAddr>, Box<dyn Error>> {
+    let mut servers = Vec::new();
+    for value in values {
+        let address: std::net::IpAddr = value
+            .trim()
+            .parse()
+            .map_err(|_| "A replacement DNS server is not an IP address.")?;
+        if !servers.contains(&address) {
+            servers.push(address);
+        }
+    }
+    if servers.len() > 16 {
+        return Err("At most 16 replacement DNS servers are allowed.".into());
+    }
+    Ok(servers)
+}
+
 impl OpenVpnSession {
     /// `local` lists the networks to leave off the tunnel when the input
     /// allows local network access; it is ignored otherwise.
     pub fn parse_excluding(input: OpenVpnInput, local: &[IpNet]) -> Result<Self, Box<dyn Error>> {
+        Self::parse_supported(crate::session_config::FEATURES, input, local)
+    }
+
+    /// [`Self::parse_excluding`] for a given feature list, so each platform's
+    /// is tested on any host.
+    fn parse_supported(
+        supported: &[mastervpn_ipc::ControllerFeature],
+        input: OpenVpnInput,
+        local: &[IpNet],
+    ) -> Result<Self, Box<dyn Error>> {
         crate::session_config::refuse_unsupported(
-            crate::session_config::FEATURES,
+            supported,
             input.domains.as_ref(),
             input.dns.as_ref(),
         )?;
-        if input.destinations.is_empty() {
+        let names_only = input.destinations.is_empty();
+        if names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()) {
             return Err("A map that sends only names through the tunnel needs name rules.".into());
         }
         let valid = |value: &str| value.len() <= 4096 && !value.contains('\0');
@@ -89,13 +131,44 @@ impl OpenVpnSession {
         } else {
             Vec::new()
         };
-        let routes = RoutePlan::from_destinations(&destinations)?.excluding(&local)?;
+        let routes = if names_only {
+            RoutePlan::names_only()
+        } else {
+            RoutePlan::from_destinations(&destinations)?
+        }
+        .excluding(&local)?;
+        // Reaching here means the platform builds them.
+        let choice = input.dns.unwrap_or_default();
+        let dns_servers = replacement_dns(&choice.servers)?;
+        let lookup = LookupPolicy {
+            split: choice.split,
+            block_app_dns: choice.block_app_dns,
+        };
+        // Only patterns need the forwarder; fixed networks alone change nothing.
+        let rules = input
+            .domains
+            .filter(|selection| !selection.tunnel.is_empty() || !selection.direct.is_empty())
+            .map(|selection| {
+                DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
+                    .map(|rules| rules.with_fixed(&local))
+            })
+            .transpose()?;
+        let domains = (rules.is_some() || lookup.split || lookup.block_app_dns).then(|| {
+            DomainState::with_lookup(
+                rules.unwrap_or_else(|| DomainRules::none(&local)),
+                routes.clone(),
+                None,
+                lookup,
+            )
+        });
         Ok(Self {
             profile,
             remote: input.remote,
             target,
             routes,
             local,
+            dns_servers,
+            domains,
             username: input.username,
             password: input.password,
             response: Mutex::new((!input.response.is_empty()).then_some(input.response)),
@@ -214,6 +287,27 @@ mod tests {
         let mut neutral = input(fixture());
         neutral.dns = Some(Default::default());
         assert!(OpenVpnSession::parse_excluding(neutral, &[]).is_ok());
+        // Checked as on Linux where the platform builds them.
+        let servers = replacement_dns(&[
+            " 192.0.2.53".into(),
+            "192.0.2.53".into(),
+            "2001:db8::53".into(),
+        ]);
+        assert_eq!(servers.unwrap().len(), 2);
+        assert!(replacement_dns(&["dns.example".into()]).is_err());
+        let many: Vec<String> = (1..=17).map(|n| format!("192.0.2.{n}")).collect();
+        assert!(replacement_dns(&many).is_err());
+        assert!(
+            crate::session_config::refuse_unsupported(
+                crate::session_config::MACOS_FEATURES,
+                None,
+                Some(&mastervpn_core::model::DnsChoice {
+                    servers: vec!["192.0.2.53".into()],
+                    ..Default::default()
+                })
+            )
+            .is_ok()
+        );
         let mut names_only = input(fixture());
         names_only.destinations.clear();
         assert!(OpenVpnSession::parse_excluding(names_only, &[]).is_err());
@@ -254,5 +348,47 @@ mod tests {
         allowed.allow_lan = true;
         let session = OpenVpnSession::parse_excluding(allowed, &[lan]).unwrap();
         assert_eq!(session.local, vec![lan]);
+    }
+
+    #[test]
+    fn name_rules_and_split_dns_build_the_forwarders_state() {
+        use mastervpn_core::model::DnsChoice;
+        use mastervpn_ipc::ControllerFeature;
+        let parse = |request| OpenVpnSession::parse_supported(ControllerFeature::ALL, request, &[]);
+        assert!(parse(input(fixture())).unwrap().domains.is_none());
+
+        let mut split = input(fixture());
+        split.dns = Some(DnsChoice {
+            split: true,
+            ..Default::default()
+        });
+        let state = parse(split).unwrap().domains.unwrap();
+        assert!(state.lookup().split && state.rules().is_empty());
+
+        // Only names use the tunnel: allowed with tunnel names, not without.
+        let mut names_only = input(fixture());
+        names_only.destinations.clear();
+        names_only.domains = Some(DomainSelection {
+            tunnel: vec!["example.com".into()],
+            ..Default::default()
+        });
+        let session = parse(names_only).unwrap();
+        assert!(session.routes.destinations().is_empty());
+        assert!(!session.domains.unwrap().rules().is_empty());
+        let mut direct_only = input(fixture());
+        direct_only.destinations.clear();
+        direct_only.domains = Some(DomainSelection {
+            direct: vec!["example.com".into()],
+            ..Default::default()
+        });
+        assert!(parse(direct_only).is_err());
+
+        // Fixed networks alone build no state.
+        let mut fixed = input(fixture());
+        fixed.domains = Some(DomainSelection {
+            fixed: vec!["198.51.100.0/24".into()],
+            ..Default::default()
+        });
+        assert!(parse(fixed).unwrap().domains.is_none());
     }
 }

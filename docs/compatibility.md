@@ -7,10 +7,10 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
 | WireGuard | Works (kernel WireGuard) | In development (WireGuardNT) | CI only (gotatun on utun) |
-| OpenVPN | Works (OpenVPN 3 Core) | In development (OpenVPN 3 Core over Wintun) | Refused |
-| IKEv2, L2TP, PPTP | In development ([details](remote-access.md)) | In development | IKEv2 and L2TP in development; no PPTP |
+| OpenVPN | Works (OpenVPN 3 Core) | In development (OpenVPN 3 Core over Wintun) | In development (OpenVPN 3 Core on utun) |
+| IKEv2, L2TP, PPTP | In development ([details](remote-access.md)) | In development | In development |
 | Traffic guard | nftables | WFP | pf anchor |
-| Domain rules, split DNS | Yes | No | No |
+| Domain rules, split DNS | Yes | No | In development |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
 
 - **Works:** connects and passes leak tests in Linux VMs.

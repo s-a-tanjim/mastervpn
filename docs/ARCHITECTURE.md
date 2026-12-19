@@ -164,7 +164,7 @@ flowchart BT
 
 - **mastervpn-core** is shared by both programs: profile parsing for WireGuard and OpenVPN, the route and DNS plans (`policy.rs`), domain rules and resolver choice (`domain.rs`), the types sent to the UI (generated into `apps/desktop/src/bindings/models.ts`), and `ConnectionManager`, the state machine in section 5. Because the logic lives here, the desktop and the controller apply the same checks.
 - **mastervpn-ipc** defines `Request`, `Command` (Status, Connect, ConnectOpenVpn, ConnectRemoteAccess, Disconnect, Authentication, AnswerAuthentication, Logs), `Response` and `ErrorCode`, plus length-prefixed frames and the client. Unknown fields are rejected (`deny_unknown_fields`).
-- **mastervpn-service** is the root binary: the socket server, polkit, the executor, and on Linux the WireGuard and OpenVPN adapters (netlink, nft, systemd-resolved, the journal and the DNS forwarder). The Windows code (`src/windows`) is behind `cfg(windows)` and marked in development. The macOS controller (`src/macos`, behind `cfg(target_os = "macos")`) is a root LaunchDaemon with a gotatun WireGuard tunnel, a pf-anchor guard and SCDynamicStore DNS, WireGuard only; see [macOS](macos.md).
+- **mastervpn-service** is the root binary: the socket server, polkit, the executor, and on Linux the WireGuard and OpenVPN adapters (netlink, nft, systemd-resolved, the journal and the DNS forwarder). The Windows code (`src/windows`) is behind `cfg(windows)` and marked in development. The macOS controller (`src/macos`, behind `cfg(target_os = "macos")`) is a root LaunchDaemon with a gotatun WireGuard tunnel, OpenVPN 3 Core on a utun it creates, a pf-anchor guard, SCDynamicStore DNS and the shared DNS forwarder; see [macOS](macos.md).
 - **mastervpn-desktop** is the Tauri backend. It stores profiles (SQLite plus keychain), runs imports, builds the tray menu and the diagnostics report, and calls the controller through `mastervpn-ipc`. Connect commands need the `network` feature, which is on by default.
 - **The React UI** reaches Rust only through `invoke()` in `bridge.ts`. In a plain browser preview every call returns an empty result or a "desktop only" error, so real credentials never go to a browser.
 
@@ -179,7 +179,7 @@ Where to start reading:
 | `crates/core/src/connection/mod.rs` | `ConnectionManager`: the state machine, retries, back-off. |
 | `crates/service/src/wireguard/mod.rs` | `Device`: prepare, arm, start and reconcile against the kernel. |
 | `crates/service/src/wireguard/firewall.rs` | The nftables guard. |
-| `crates/service/src/wireguard/forwarder.rs` | The DNS forwarder for split DNS and domain rules. |
+| `crates/service/src/names/` | The DNS forwarder for split DNS and domain rules, and its per-session state, shared by Linux and macOS; each supplies a `Host` for its guard, routes and sockets. |
 | `apps/desktop/src-tauri/src/network.rs` | Desktop side of Connect: load, check, send. |
 | `apps/desktop/src-tauri/src/store.rs` | Profiles: metadata in SQLite, secrets in the OS keychain. |
 | `apps/desktop/src/controller.ts` | UI state: status polling while active, idle or hidden. |
@@ -262,7 +262,7 @@ retry count 0                          1 … 5
 
 ## 7. DNS and domain rules
 
-The controller runs a small DNS forwarder on a loopback address in `127.77.0.0/16`. When a session uses it, systemd-resolved's only DNS server for the tunnel link is the forwarder (`GuardPolicy::link_dns`). It runs when the connection has domain rules, split DNS or Block app DNS; the desktop sends split DNS and Block app DNS on by default. Without it, the link DNS is the profile's servers and every lookup goes through the tunnel.
+The controller runs a small DNS forwarder on a loopback address in `127.77.0.0/16`. When a session uses it, systemd-resolved's only DNS server for the tunnel link is the forwarder (`GuardPolicy::link_dns`). It runs when the connection has domain rules, split DNS or Block app DNS; the desktop sends split DNS and Block app DNS on by default. Without it, the link DNS is the profile's servers and every lookup goes through the tunnel. macOS runs the same forwarder on the lo0 alias `127.77.77.53` with pf tables and host routes in place of nft sets and the policy table ([macOS](macos.md#names)).
 
 ```mermaid
 flowchart LR

@@ -4,12 +4,13 @@ mod backend;
 mod bootstrap;
 mod deployment;
 pub(crate) mod dns;
-pub(crate) mod domains;
+/// The shared domain-rule state, under its Linux name.
+pub(crate) use crate::names::state as domains;
 mod firewall;
-mod forwarder;
 mod journal;
 mod lab;
 mod latency;
+mod names_host;
 pub mod openvpn;
 mod process;
 pub(crate) mod remote;

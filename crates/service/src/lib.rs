@@ -18,9 +18,11 @@ mod executor;
 pub mod linux;
 #[cfg(networked)]
 mod liveness;
+/// Name rules and split DNS shared by the Linux and macOS controllers.
+mod names;
 #[cfg(target_os = "linux")]
 mod network_changes;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
 pub mod remote_access;
@@ -58,13 +60,12 @@ type WireGuardConfiguration = wireguard::Configuration;
 type WireGuardConfiguration = windows::Configuration;
 #[cfg(target_os = "macos")]
 type WireGuardConfiguration = macos::Configuration;
-/// OpenVPN runs on Linux and Windows; macOS has no such executor.
 #[cfg(target_os = "linux")]
 type OpenVpnConfiguration = openvpn::Configuration;
 #[cfg(windows)]
 type OpenVpnConfiguration = windows::OpenVpnConfiguration;
 #[cfg(target_os = "macos")]
-type OpenVpnConfiguration = std::convert::Infallible;
+type OpenVpnConfiguration = macos::OpenVpnConfiguration;
 /// IKEv2, L2TP and PPTP share one executor per platform.
 #[cfg(networked)]
 type RemoteAccessConfiguration = remote_access::Request;
@@ -427,7 +428,6 @@ impl Controller {
                         .await
                         .map_err(control_error)?
                 }
-                #[cfg(any(target_os = "linux", windows))]
                 Command::ConnectOpenVpn {
                     profile_id,
                     profile_revision,
@@ -469,9 +469,6 @@ impl Controller {
                         .await
                         .map_err(control_error)?
                 }
-                // The macOS controller links no OpenVPN engine.
-                #[cfg(target_os = "macos")]
-                Command::ConnectOpenVpn { .. } => return Err(ErrorCode::NetworkingUnavailable),
                 Command::ConnectRemoteAccess {
                     profile_id,
                     profile_revision,
@@ -667,12 +664,12 @@ fn parse_openvpn(
     Ok(openvpn::Configuration::parse_excluding(input, local)?)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
-    windows::OpenVpnConfiguration::parse_excluding(input, local)
+    OpenVpnConfiguration::parse_excluding(input, local)
 }
 
 #[cfg(target_os = "linux")]

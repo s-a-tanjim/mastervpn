@@ -1,7 +1,9 @@
 //! The LaunchDaemon: serves the controller on a Unix socket and drives the
-//! shared executor with the [`MacTunnel`] adapter. UNVERIFIED on a real Mac.
+//! shared executor with the [`MacTunnel`], [`MacOpenVpn`] and [`MacRemote`]
+//! adapters. UNVERIFIED on a real Mac.
 use super::{
-    authorization, guard, net,
+    authorization, guard, names, net,
+    openvpn::{self, MacOpenVpn, Owner},
     remote::{self, MacRemote},
     store,
     tunnel::MacTunnel,
@@ -172,6 +174,7 @@ async fn recover(
             // traffic, only clutter. Remove it before forgetting the session.
             net::delete_recorded_endpoint_routes(directory).await?;
             net::remove_dns()?;
+            names::remove_owned(directory).await?;
             if let Err(error) = remote::remove_leftovers(directory).await {
                 crate::log_warn!(
                     "service",
@@ -233,19 +236,45 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     runtime.block_on(async {
         let journal = Journal::in_directory(&directory);
         let (protocol, manager) = recover(&journal, &directory).await?;
-        // A retained session goes back to the engine that owned it.
-        let (wireguard_manager, remote_manager) = match protocol {
-            Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => {
-                (ConnectionManager::default(), manager)
+        // OpenVPN is offered only when its engine loads; the controller and
+        // the other protocols run without it.
+        let engine = match openvpn::load_engine() {
+            Ok(engine) => Some(engine),
+            Err(error) => {
+                crate::log_warn!("service", "OpenVPN is unavailable: {error}");
+                None
             }
-            Protocol::WireGuard | Protocol::OpenVPN => (manager, ConnectionManager::default()),
         };
+        // A retained session goes back to the engine that owned it; any
+        // executor's Disconnect releases the same anchor.
+        let idle = ConnectionManager::default;
+        let (wireguard_manager, openvpn_manager, remote_manager) =
+            match openvpn::owner_of(&protocol, engine.is_some()) {
+                Owner::WireGuard => (manager, idle(), idle()),
+                Owner::OpenVpn => (idle(), manager, idle()),
+                Owner::Remote => (idle(), idle(), manager),
+            };
         let (handle, executor) = Executor::with_manager(
             SHARED_OWNER,
             MacTunnel::new(directory.clone(), Some(journal)),
             wireguard_manager,
         )
         .map_err(|_| "The connection executor could not start.")?;
+        let openvpn = match engine {
+            Some(engine) => Some(
+                Executor::with_manager(
+                    SHARED_OWNER,
+                    MacOpenVpn::new(
+                        engine,
+                        directory.clone(),
+                        Some(Journal::in_directory(&directory)),
+                    ),
+                    openvpn_manager,
+                )
+                .map_err(|_| "The OpenVPN executor could not start.")?,
+            ),
+            None => None,
+        };
         let (remote_handle, remote_executor) = Executor::with_manager(
             SHARED_OWNER,
             MacRemote::new(directory.clone(), Some(Journal::in_directory(&directory))),
@@ -254,17 +283,30 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "The remote-access executor could not start.")?;
         let mut controller = Controller::shared(authorization::authorize);
         controller.networks.wireguard = Some(handle);
+        let openvpn_executor = openvpn.map(|(handle, executor)| {
+            controller.networks.openvpn = Some(handle);
+            executor
+        });
         controller.networks.remote = Some(remote_handle);
         controller.networks.remote_protocols = remote::available_protocols();
         let (listener, _socket) = bind()?;
         // Serving ends the controller (its last handle to each executor),
         // which then cancel and reconcile before returning.
-        let (served, stopped, remote_stopped) = tokio::join!(
+        // The OpenVPN engine's native handle is not Send, so every executor
+        // runs on this task.
+        let openvpn_stopped = async move {
+            match openvpn_executor {
+                Some(executor) => executor.run_with_network_changes().await.cleanup_required,
+                None => false,
+            }
+        };
+        let (served, stopped, openvpn_cleanup, remote_stopped) = tokio::join!(
             serve(controller, listener),
             executor.run_with_network_changes(),
+            openvpn_stopped,
             remote_executor.run_with_network_changes()
         );
-        if stopped.cleanup_required || remote_stopped.cleanup_required {
+        if stopped.cleanup_required || openvpn_cleanup || remote_stopped.cleanup_required {
             crate::log_warn!(
                 "service",
                 "Stopping with traffic protection retained; Disconnect after the service starts again."
@@ -288,7 +330,8 @@ pub fn restore_networking() -> io::Result<()> {
     runtime.block_on(async {
         remote::remove_leftovers(&directory).await?;
         guard::remove_owned(&directory).await?;
-        net::delete_recorded_endpoint_routes(&directory).await
+        net::delete_recorded_endpoint_routes(&directory).await?;
+        names::remove_owned(&directory).await
     })?;
     net::remove_dns()?;
     Journal::in_directory(&directory).clear()

@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/core", "crates/ipc", "crates/service", "apps/desktop/src-tauri"]
-default-members = ["crates/core", "crates/ipc", "crates/service"]
+members = ["crates/core", "crates/ipc", "crates/pptp", "crates/service", "apps/desktop/src-tauri"]
+default-members = ["crates/core", "crates/ipc", "crates/pptp", "crates/service"]
 resolver = "2"
 
 [workspace.package]

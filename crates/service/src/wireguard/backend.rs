@@ -37,7 +37,7 @@ pub(super) struct LinuxBackend {
     cancelled: watch::Receiver<bool>,
     resolver: Option<super::dns::Resolved>,
     domains: Option<Arc<DomainState>>,
-    forwarder: Option<super::forwarder::Forwarder>,
+    forwarder: Option<crate::names::forwarder::Forwarder<super::names_host::Kernel>>,
     priming: Option<JoinHandle<()>>,
     latency: Option<super::latency::Probe>,
 }
@@ -94,7 +94,7 @@ impl LinuxBackend {
     /// caller holds the domain lock for the whole operation.
     fn firewall(&self, learned: Option<&mastervpn_core::domain::Learned>) -> Firewall {
         let elements = match (learned, &self.domains) {
-            (Some(learned), Some(state)) => Some(domains::elements(learned, state)),
+            (Some(learned), Some(state)) => Some(domains::guard_sets(learned, state)),
             _ => None,
         };
         Firewall::new(self.cancelled.clone()).with_elements(elements)
@@ -497,17 +497,26 @@ impl Backend for LinuxBackend {
         };
         self.refresh_direct_dns(id, policy, index).await?;
         self.forwarder = Some(
-            super::forwarder::Forwarder::start(super::forwarder::Context {
+            crate::names::forwarder::Forwarder::start(crate::names::forwarder::Context {
                 state: state.clone(),
                 upstream: dns.servers().to_vec(),
                 listen,
                 index,
-                table: super::routing::table_id(id).get(),
-                guard: id,
-                policy: policy.clone(),
-                handle: self.handle.clone(),
+                host: super::names_host::Kernel {
+                    index,
+                    table: super::routing::table_id(id).get(),
+                    guard: id,
+                    policy: policy.clone(),
+                    handle: self.handle.clone(),
+                },
             })
-            .await?,
+            .await
+            .map_err(|error| match error {
+                crate::names::forwarder::StartError::InvalidConfiguration => {
+                    EngineError::InvalidConfiguration
+                }
+                crate::names::forwarder::StartError::Unavailable => EngineError::DnsUnavailable,
+            })?,
         );
         Ok(())
     }
@@ -540,7 +549,7 @@ impl Backend for LinuxBackend {
     }
     fn prime_domains(&mut self) {
         if let (Some(state), Some(_)) = (&self.domains, &self.forwarder) {
-            self.priming = Some(super::forwarder::prime(state.clone()));
+            self.priming = Some(super::names_host::prime(state.clone()));
         }
     }
     async fn guard_available(&mut self, id: uuid::Uuid) -> Result<(), EngineError> {

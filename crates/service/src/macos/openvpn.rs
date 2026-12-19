@@ -1,0 +1,914 @@
+//! OpenVPN session adapter for macOS. UNVERIFIED on a real Mac: see the
+//! module root.
+//!
+//! [`MacOpenVpn`] implements the executor's `Platform` trait like the
+//! WireGuard [`super::tunnel::MacTunnel`], with the OpenVPN 3 Core engine
+//! (`libmastervpn_openvpn.dylib`, see [`super::openvpn_engine`]) in place of
+//! gotatun, on a utun the controller creates ([`super::utun`]). The engine
+//! never configures macOS; this module does, through the same [`super::net`]
+//! and [`super::guard`] code as WireGuard.
+//!
+//! Sequence per attempt:
+//!
+//! 1. `Prepare`: refuse if a guard from an earlier session remains, look the
+//!    server's name up when the user approved it (before any guard exists),
+//!    journal the session, create, pin and authenticate a fresh engine handle.
+//! 2. `ArmProtection`: load the pf anchor. It passes the pinned server's
+//!    address, port and protocol, and blocks the rest.
+//! 3. `StartTunnel`: start the engine.
+//! 4. `VerifyPolicy`: poll the engine. Its transport socket is reviewed and
+//!    bound to the physical interface that reaches the server
+//!    (`IP_BOUND_IF`), so it never loops into the tunnel. Its tunnel
+//!    proposal is checked against the user's selection (`TunPlan`); this
+//!    module then creates and configures a utun (addresses, MTU, routes,
+//!    DNS), permits it in the guard and lends it to the engine. Connected is
+//!    reported only after a fresh check.
+//! 5. `CancelAndReconcile`: join the engine, withdraw the tunnel permit, close
+//!    the utun (the kernel removes its addresses and routes), remove the DNS
+//!    entry, and release the guard only on an explicit Disconnect.
+//!
+//! Not built: dynamic (CRV1) and pending (web) authentication, which fail as
+//! `unsupportedConfiguration`; a reconnect inside one engine handle, which
+//! fails the attempt so the executor's guarded retry starts a fresh one.
+//!
+//! With name rules or split DNS the forwarder ([`crate::names::forwarder`])
+//! starts once the utun is configured, relays to the server's (or the
+//! replacement) DNS servers, and is the only one published.
+use super::{
+    commands::is_utun,
+    guard::{self, Guard, GuardError, Names, Policy, Scope},
+    names::{self, MacHost},
+    net,
+    openvpn_engine::{self, Engine, Library},
+    utun::Utun,
+};
+use crate::{
+    executor::Depth,
+    names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
+    session_journal::{Journal, Record},
+};
+use ipnet::IpNet;
+use mastervpn_core::{
+    connection::{
+        Action, CounterSample, Effect, Event, ProfileRef, Verification,
+        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
+    },
+    domain::Carriable,
+    model::Protocol,
+    openvpn::{
+        TunPlan, TunPolicyError,
+        abi::TunOffer,
+        auth::{AuthState, AuthStatus},
+        observation::{EngineObservation, EnginePhase},
+        remote::{TransportProtocol, TransportTarget},
+        transport::InterfaceReview,
+    },
+    policy::PolicyError,
+};
+use std::{net::IpAddr, num::NonZeroU32, os::fd::AsFd, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{sync::watch, task::JoinHandle};
+
+pub type OpenVpnConfiguration = crate::openvpn_session_config::OpenVpnSession;
+
+/// How long a connection may take from engine start to Connected.
+const CONNECT_WAIT: Duration = Duration::from_secs(45);
+/// How often the engine is polled while connecting.
+const POLL: Duration = Duration::from_millis(20);
+
+/// The engine, loaded once by the service. Without it the service offers no
+/// OpenVPN.
+pub fn load_engine() -> std::io::Result<Arc<Library>> {
+    Library::load_beside_executable()
+}
+
+/// The guard for one session: everything off the tunnel is blocked (full
+/// tunnel) or the selected destinations are (split), except the pinned server
+/// over its own protocol.
+fn policy(config: &OpenVpnConfiguration, target: TransportTarget) -> Policy {
+    let server = vec![target.address()];
+    let tcp = target.protocol() == TransportProtocol::Tcp;
+    Policy {
+        scope: if config.routes.is_full_tunnel() {
+            Scope::Full
+        } else {
+            // Blocked from the start, so a family the server later leaves
+            // out (`carried_by`) can never leave outside the tunnel.
+            Scope::Protected(
+                config
+                    .routes
+                    .destinations()
+                    .iter()
+                    .chain(config.routes.blocked())
+                    .copied()
+                    .collect(),
+            )
+        },
+        endpoints: if tcp { Vec::new() } else { server.clone() },
+        tcp_endpoints: if tcp { server } else { Vec::new() },
+        esp: Vec::new(),
+        gre: Vec::new(),
+        local: config.local.clone(),
+        // The plan refuses a tunnel without DNS it carries (`DnsRequired`).
+        block_dns: true,
+        names: config.domains.as_ref().map(|state| Names {
+            split: state.lookup().split,
+        }),
+    }
+}
+
+/// The utun lent to the engine, with what was configured on it.
+struct Tunnel {
+    // Field order is drop order: the forwarder relays through the utun.
+    forwarder: Option<Forwarder<MacHost>>,
+    /// Ruled names looked up once the engine has the utun.
+    priming: Option<JoinHandle<()>>,
+    utun: Utun,
+    generation: u64,
+    routes: Vec<IpNet>,
+    /// What is published: the forwarder, else the tunnel's servers.
+    dns: Vec<IpAddr>,
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some(priming) = self.priming.take() {
+            priming.abort();
+        }
+    }
+}
+
+/// The physical interface the transport socket is bound to.
+struct Bound {
+    interface: String,
+    index: NonZeroU32,
+    /// Whether it also carried the default route when the socket was bound.
+    default: bool,
+}
+
+pub struct MacOpenVpn {
+    // Field order is drop order: the engine joins before its utun closes.
+    engine: Option<Engine>,
+    tunnel: Option<Tunnel>,
+    bound: Option<Bound>,
+    guard: Option<Guard>,
+    target: Option<TransportTarget>,
+    library: Arc<Library>,
+    directory: PathBuf,
+    journal: Option<Journal>,
+}
+
+impl MacOpenVpn {
+    pub fn new(library: Arc<Library>, directory: PathBuf, journal: Option<Journal>) -> Self {
+        Self {
+            engine: None,
+            tunnel: None,
+            bound: None,
+            guard: None,
+            target: None,
+            library,
+            directory,
+            journal,
+        }
+    }
+
+    async fn prepare(
+        &mut self,
+        session: uuid::Uuid,
+        profile: &ProfileRef,
+        config: &OpenVpnConfiguration,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        config
+            .profile()
+            .validate_at(std::time::SystemTime::now())
+            .map_err(|_| FailureCode::CertificateRejected)?;
+        let clean = self.guard.is_none() && self.tunnel.is_none();
+        if clean
+            && guard::retained()
+                .await
+                .map_err(|_| FailureCode::EngineFailed)?
+        {
+            // An earlier session's guard is still loaded: an explicit
+            // Disconnect (or "restore networking") must release it first.
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        let target = config.prepare_target(clean, cancel).await?;
+        if self.target.is_some_and(|pinned| pinned != target) {
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        self.target = Some(target);
+        if let Some(journal) = &self.journal {
+            let record = Record::for_protocol(session, profile, Protocol::OpenVPN)
+                .map_err(|_| FailureCode::CleanupIncomplete)?;
+            journal
+                .write(&record)
+                .map_err(|_| FailureCode::CleanupIncomplete)?;
+        }
+        // A fresh, unstarted handle for every attempt.
+        self.engine = None;
+        let response = config.take_response()?;
+        let input = openvpn_engine::Start {
+            profile: config.profile().source().as_bytes(),
+            target: target.to_abi(),
+            resolved_remote: config.resolved_remote(),
+            username: config.username(),
+            password: config.password(),
+            response: &response,
+        };
+        let engine = Engine::create(self.library.clone(), &input)
+            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        self.engine = Some(engine);
+        Ok(Event::Prepared)
+    }
+
+    async fn arm(&mut self, config: &OpenVpnConfiguration) -> Result<Event, FailureCode> {
+        if self.guard.is_none() {
+            let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
+            let guard = Guard::arm(&policy(config, target), &self.directory)
+                .await
+                .map_err(|error| match error {
+                    GuardError::Retained => FailureCode::CleanupIncomplete,
+                    GuardError::Platform(error) => {
+                        crate::log_error!("guard", "The pf guard could not be loaded: {error}");
+                        FailureCode::ProtectionLost
+                    }
+                })?;
+            let guard = self.guard.insert(guard);
+            if let Some(state) = &config.domains {
+                guard.attach_domains(state.clone()).await.map_err(|error| {
+                    crate::log_error!("guard", "The pf tables could not be filled: {error}");
+                    FailureCode::ProtectionLost
+                })?;
+            }
+        }
+        Ok(Event::ProtectionArmed)
+    }
+
+    async fn start(&mut self) -> Result<Event, FailureCode> {
+        if !self.guard_intact().await {
+            return Err(FailureCode::ProtectionLost);
+        }
+        self.engine
+            .as_mut()
+            .ok_or(FailureCode::EngineFailed)?
+            .start()
+            .map_err(|_| FailureCode::EngineFailed)?;
+        Ok(Event::TunnelStarted)
+    }
+
+    /// Every rule we loaded is still there. After a controller restart the
+    /// guard object is gone, so only the presence of our rules can be read.
+    async fn guard_intact(&self) -> bool {
+        match &self.guard {
+            Some(guard) => guard.verify().await,
+            None => guard::retained().await.unwrap_or(false),
+        }
+    }
+
+    /// One poll of the engine: reviews whatever it proposes and reports its
+    /// state. Errors are the failure to report.
+    async fn progress(
+        &mut self,
+        config: &OpenVpnConfiguration,
+    ) -> Result<EngineObservation, FailureCode> {
+        let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+        let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
+        let observation =
+            EngineObservation::compile(&raw).map_err(|_| FailureCode::EngineFailed)?;
+        if let Some(cause) = observation.failure() {
+            return Err(cause);
+        }
+        let auth = engine.auth_offer().map_err(|_| FailureCode::EngineFailed)?;
+        match AuthStatus::read(&auth)
+            .map_err(|error| {
+                crate::log_error!(
+                    "engine",
+                    "The engine's sign-in state was refused: {error:?}"
+                );
+                FailureCode::PolicyVerificationFailed
+            })?
+            .state()
+        {
+            // Not built on macOS yet: a challenge cannot be answered here.
+            AuthState::Dynamic | AuthState::Waiting | AuthState::Static => {
+                crate::log_warn!(
+                    "engine",
+                    "The server asked for an interactive sign-in, which macOS does not support yet."
+                );
+                return Err(FailureCode::UnsupportedConfiguration);
+            }
+            AuthState::Invalid => {
+                crate::log_error!("engine", "The engine reported an invalid sign-in state.");
+                return Err(FailureCode::PolicyVerificationFailed);
+            }
+            _ => {}
+        }
+        match raw.event {
+            2 => return Err(FailureCode::UnsupportedConfiguration),
+            3 => return Err(FailureCode::AuthenticationRejected),
+            event @ 4..=6 => {
+                crate::log_error!("engine", "The engine raised policy event {event}.");
+                return Err(FailureCode::PolicyVerificationFailed);
+            }
+            _ => {}
+        }
+        if observation.phase() != EnginePhase::Running || observation.generation() > 1 {
+            // Finished without a cause, or reconnected inside this handle:
+            // a fresh guarded attempt handles both.
+            return Err(FailureCode::Transport);
+        }
+        if observation.generation() == 1 && !observation.connected() {
+            return Err(FailureCode::Transport);
+        }
+        if !self.guard_intact().await {
+            return Err(FailureCode::ProtectionLost);
+        }
+        self.review_transport().await?;
+        self.review_tunnel(config).await?;
+        if observation.connected() {
+            let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+            let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
+            let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
+            if offer.state != 9 || offer.error != 0 || offer.generation != tunnel.generation {
+                return Err(FailureCode::Transport);
+            }
+        }
+        Ok(observation)
+    }
+
+    /// Bind a pending transport socket to the interface that reaches the
+    /// server outside the tunnel.
+    async fn review_transport(&mut self) -> Result<(), FailureCode> {
+        let target = self.target.ok_or(FailureCode::EngineFailed)?;
+        let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+        let offer = engine
+            .transport_offer()
+            .map_err(|_| FailureCode::EngineFailed)?;
+        if offer.state != 1 {
+            return Ok(());
+        }
+        // Asked before any tunnel route exists; a utun (ours or another
+        // VPN's) is never a way out.
+        let interface = net::route_to(target.address().ip())
+            .await
+            .map_err(|_| FailureCode::Transport)?
+            .map(|route| route.interface)
+            .filter(|interface| !is_utun(interface))
+            .ok_or(FailureCode::Transport)?;
+        let index = net::interface_index(&interface).map_err(|_| FailureCode::Transport)?;
+        let default = net::default_route(target.address().is_ipv6())
+            .await
+            .map_err(|_| FailureCode::Transport)?
+            .is_some_and(|route| route.interface == interface);
+        let review = InterfaceReview::compile(&offer, &target, index).map_err(|error| {
+            crate::log_error!("engine", "The transport proposal was refused: {error:?}");
+            FailureCode::PolicyVerificationFailed
+        })?;
+        let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+        engine
+            .approve_transport(review.generation(), review.interface().get())
+            .map_err(|error| {
+                crate::log_error!(
+                    "engine",
+                    "The engine refused the transport interface: {error:?}"
+                );
+                FailureCode::PolicyVerificationFailed
+            })?;
+        self.bound = Some(Bound {
+            interface,
+            index,
+            default,
+        });
+        Ok(())
+    }
+
+    /// Check a pending tunnel proposal, build the utun it describes and lend
+    /// it to the engine. Later proposals end the attempt.
+    async fn review_tunnel(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+        let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
+        if let Some(tunnel) = &self.tunnel {
+            // Core closes its tunnel (state 7) when its connection ends: the
+            // end of this attempt, not a renegotiation.
+            if !matches!(offer.state, 8 | 9) || offer.generation != tunnel.generation {
+                return Err(FailureCode::Transport);
+            }
+            return Ok(());
+        }
+        if offer.state != 2 {
+            return Ok(());
+        }
+        let target = self.target.ok_or(FailureCode::EngineFailed)?;
+        let plan = plan(config, &offer, target)?;
+        let utun = Utun::create().map_err(|error| {
+            crate::log_error!("engine", "The utun could not be created: {error}");
+            FailureCode::EngineFailed
+        })?;
+        let routes = carried_routes(config, &plan)?;
+        // Recorded at once, so a failure below still closes the utun.
+        let tunnel = self.tunnel.insert(Tunnel {
+            forwarder: None,
+            priming: None,
+            utun,
+            generation: plan.generation(),
+            routes: routes.clone(),
+            dns: plan.dns().servers().to_vec(),
+        });
+        let interface = tunnel.utun.name().to_owned();
+        let failed = |error: std::io::Error| {
+            crate::log_error!("engine", "Configuring the utun failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        };
+        let addresses: Vec<IpNet> = plan
+            .addresses()
+            .iter()
+            .filter(|address| plan.carries(address.address.addr().is_ipv4()))
+            .map(|address| address.address)
+            .collect();
+        net::configure_interface(&interface, &addresses, plan.mtu())
+            .await
+            .map_err(failed)?;
+        for destination in &routes {
+            net::add_route(&interface, *destination)
+                .await
+                .map_err(failed)?;
+        }
+        if let Some(state) = &config.domains {
+            state.set_carriable(Carriable::new(&addresses, None));
+            state.set_vpn_names(plan.domains().to_vec());
+            let family = |ipv4| plan.carries(ipv4).then_some(interface.as_str());
+            let host =
+                MacHost::new(family(true), family(false), &self.directory).map_err(failed)?;
+            let forwarder = names::start_forwarder(state, plan.dns().servers(), host)
+                .await
+                .map_err(failed)?;
+            let tunnel = self.tunnel.as_mut().ok_or(FailureCode::EngineFailed)?;
+            tunnel.forwarder = Some(forwarder);
+            tunnel.dns = vec![IpAddr::V4(LISTEN)];
+        }
+        let published = self
+            .tunnel
+            .as_ref()
+            .map(|tunnel| tunnel.dns.clone())
+            .unwrap_or_default();
+        net::set_dns(&published, plan.domains()).map_err(failed)?;
+        self.guard
+            .as_mut()
+            .ok_or(FailureCode::ProtectionLost)?
+            .permit_tunnel(&interface)
+            .await
+            .map_err(|error| {
+                crate::log_error!("guard", "The guard could not permit the tunnel: {error}");
+                FailureCode::ProtectionLost
+            })?;
+        let tunnel = self.tunnel.as_mut().ok_or(FailureCode::EngineFailed)?;
+        self.engine
+            .as_mut()
+            .ok_or(FailureCode::EngineFailed)?
+            .approve_tun(plan.generation(), tunnel.utun.fd().as_fd())
+            .map_err(|error| {
+                crate::log_error!("engine", "The engine refused the utun: {error:?}");
+                FailureCode::PolicyVerificationFailed
+            })?;
+        if let Some(state) = &config.domains {
+            tunnel.priming = Some(names::prime(state.clone()));
+        }
+        Ok(())
+    }
+
+    /// Routes on the utun, published DNS, the guard and the transport's
+    /// interface.
+    async fn verify_host(&self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+        if !self.guard_intact().await {
+            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
+            return Err(FailureCode::ProtectionLost);
+        }
+        let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let routed = net::routes_on(tunnel.utun.name(), &tunnel.routes)
+            .await
+            .map_err(|error| {
+                crate::log_error!("tunnel", "Reading routes failed: {error}");
+                FailureCode::PolicyVerificationFailed
+            })?;
+        if !routed {
+            crate::log_error!(
+                "tunnel",
+                "Traffic is not routed through {}.",
+                tunnel.utun.name()
+            );
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        if let Some(state) = &config.domains {
+            names::check(state, tunnel.forwarder.as_ref()).await?;
+        }
+        let published = net::published_dns().map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if published != tunnel.dns {
+            crate::log_error!(
+                "tunnel",
+                "Published DNS {published:?} differs from the session's."
+            );
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        // The physical network changed under the transport: reconnect afresh.
+        if let (Some(bound), Some(target)) = (&self.bound, self.target)
+            && !self.still_bound(bound, target).await?
+        {
+            crate::log_info!(
+                "tunnel",
+                "The network changed; the server is no longer reached through {}.",
+                bound.interface
+            );
+            return Err(FailureCode::Transport);
+        }
+        Ok(())
+    }
+
+    /// The bound interface still exists under its index and, when it carried
+    /// the default route at binding, still does.
+    async fn still_bound(
+        &self,
+        bound: &Bound,
+        target: TransportTarget,
+    ) -> Result<bool, FailureCode> {
+        if net::interface_index(&bound.interface).ok() != Some(bound.index) {
+            return Ok(false);
+        }
+        if !bound.default {
+            return Ok(true);
+        }
+        let current = net::default_route(target.address().is_ipv6())
+            .await
+            .map_err(|_| FailureCode::Transport)?;
+        Ok(current.is_some_and(|route| route.interface == bound.interface))
+    }
+
+    async fn verify(
+        &mut self,
+        config: &OpenVpnConfiguration,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        let deadline = tokio::time::Instant::now() + CONNECT_WAIT;
+        loop {
+            let observation = self.progress(config).await?;
+            if observation.connected() {
+                self.verify_host(config).await?;
+                return Ok(Event::Verified(Verification {
+                    tunnel_established: true,
+                    routes_verified: true,
+                    // The entry is published and the guard blocks every other
+                    // resolver; whether macOS prefers it is qualified separately.
+                    dns_verified: true,
+                    ipv6_verified: true,
+                    protection: ProtectionState::Enforcing,
+                    statistics: observation.statistics(),
+                }));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(FailureCode::PeerUnreachable);
+            }
+            tokio::select! {
+                _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
+                _ = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+
+    /// Remove owned tunnel resources; keep the guard unless told to release.
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        // The forwarder stops first: it relays through the utun.
+        if let Some(tunnel) = self.tunnel.as_mut() {
+            tunnel.forwarder = None;
+        }
+        // Join the engine before its utun closes.
+        self.engine = None;
+        self.bound = None;
+        net::remove_dns()?;
+        names::remove_owned(&self.directory).await?;
+        if let Some(guard) = self.guard.as_mut() {
+            guard.revoke_tunnel().await?;
+        }
+        // Closed only once the permit is gone, so no other program can get
+        // the same utun name while pf still passes it.
+        self.tunnel = None;
+        if release_protection {
+            match self.guard.take() {
+                Some(guard) => guard.release().await?,
+                // A restarted controller has no guard object, only rules.
+                None => guard::remove_owned(&self.directory).await?,
+            }
+            self.target = None;
+            self.forget_session()?;
+            return Ok(ProtectionState::Off);
+        }
+        // Without a guard object, rules may still be retained from an earlier run.
+        if self.guard.is_some() || guard::retained().await.unwrap_or(true) {
+            return Ok(ProtectionState::Blocking);
+        }
+        self.target = None;
+        self.forget_session()?;
+        Ok(ProtectionState::Off)
+    }
+
+    /// No rules and no tunnel remain: nothing is left to recover.
+    fn forget_session(&self) -> std::io::Result<()> {
+        match &self.journal {
+            Some(journal) => journal.clear(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The server's proposal checked against the user's selection, with the
+/// user's replacement DNS servers in place of the pushed ones.
+fn plan(
+    config: &OpenVpnConfiguration,
+    offer: &TunOffer,
+    target: TransportTarget,
+) -> Result<TunPlan, FailureCode> {
+    let plan = TunPlan::compile_with_dns(
+        offer,
+        config.routes.destinations(),
+        target.address().ip(),
+        &config.dns_servers,
+    )
+    .map_err(|error| match error {
+        TunPolicyError::Policy(PolicyError::DnsRequired) => {
+            crate::log_error!(
+                "engine",
+                "The server assigned no DNS server the tunnel carries."
+            );
+            FailureCode::DnsMissing
+        }
+        error => {
+            crate::log_error!(
+                "engine",
+                "The server's tunnel settings were refused: {error}"
+            );
+            FailureCode::PolicyVerificationFailed
+        }
+    })?;
+    if let Some(note) = plan.unoffered() {
+        crate::log_warn!("engine", "{note}");
+    }
+    Ok(plan)
+}
+
+/// The selection, less a family the tunnel does not carry (still blocked by
+/// the guard), plus the resolvers' host routes.
+fn carried_routes(
+    config: &OpenVpnConfiguration,
+    plan: &TunPlan,
+) -> Result<Vec<IpNet>, FailureCode> {
+    config
+        .routes
+        .clone()
+        .carried_by(plan.carries(true), plan.carries(false))
+        .and_then(|routes| routes.with_resolvers(plan.dns().servers()))
+        .map(|routes| routes.destinations().to_vec())
+        .map_err(|error| {
+            crate::log_error!(
+                "engine",
+                "The server's tunnel settings were refused: {error}"
+            );
+            FailureCode::PolicyVerificationFailed
+        })
+}
+
+impl crate::executor::Platform for MacOpenVpn {
+    type Configuration = OpenVpnConfiguration;
+
+    fn routing(config: &OpenVpnConfiguration) -> Option<SessionRouting> {
+        if let Some(state) = &config.domains {
+            return Some(DomainState::session_routing(
+                &config.routes,
+                Some(state),
+                &config.dns_servers,
+            ));
+        }
+        let mut routing = config.routes.summary();
+        // Replacement servers are known before the tunnel is up; pushed ones
+        // are not.
+        if !config.dns_servers.is_empty() {
+            routing.dns = Some(SessionDns {
+                tunnel: config
+                    .dns_servers
+                    .iter()
+                    .map(|address| ResolverActivity {
+                        address: address.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        Some(routing)
+    }
+
+    fn retry_policy(config: &OpenVpnConfiguration) -> mastervpn_core::connection::RetryPolicy {
+        config.retry_policy()
+    }
+
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        config: Option<&OpenVpnConfiguration>,
+        cancel: watch::Receiver<bool>,
+    ) -> Event {
+        if let Action::CancelAndReconcile { release_protection } = effect.action {
+            return match self.reconcile(release_protection).await {
+                Ok(protection) => Event::Reconciled {
+                    resources_removed: true,
+                    protection,
+                },
+                Err(error) => {
+                    crate::log_error!("engine", "Cleaning up the session failed: {error}");
+                    Event::Failed(FailureCode::CleanupIncomplete)
+                }
+            };
+        }
+        let Some(config) = config else {
+            return Event::Failed(FailureCode::UnsupportedConfiguration);
+        };
+        let result = match &effect.action {
+            Action::Prepare { profile } => {
+                self.prepare(effect.attempt.session_id(), profile, config, &cancel)
+                    .await
+            }
+            Action::ArmProtection => self.arm(config).await,
+            Action::StartTunnel => self.start().await,
+            Action::VerifyPolicy => self.verify(config, cancel).await,
+            // The executor owns timers and response dispatch.
+            _ => Err(FailureCode::UnsupportedConfiguration),
+        };
+        if let (Err(_), Action::Prepare { .. }) = (&result, &effect.action)
+            && self.guard.is_none()
+            && !guard::retained().await.unwrap_or(true)
+        {
+            // Failed before anything was loaded: leave no trace of the session.
+            self.engine = None;
+            self.target = None;
+            let _ = self.forget_session();
+        }
+        result.unwrap_or_else(Event::Failed)
+    }
+
+    async fn inspect(
+        &mut self,
+        connected: bool,
+        depth: Depth,
+        config: Option<&OpenVpnConfiguration>,
+        _cancel: watch::Receiver<bool>,
+    ) -> Result<Option<CounterSample>, FailureCode> {
+        if (depth == Depth::Full || !connected) && !self.guard_intact().await {
+            return Err(FailureCode::ProtectionLost);
+        }
+        if !connected {
+            return Ok(None);
+        }
+        let config = config.ok_or(FailureCode::CleanupIncomplete)?;
+        let observation = self.progress(config).await?;
+        if !observation.connected() {
+            return Err(FailureCode::PeerUnreachable);
+        }
+        if depth == Depth::Full {
+            self.verify_host(config).await?;
+        }
+        Ok(observation.statistics())
+    }
+}
+
+/// Which engine a recovered session goes back to. An OpenVPN session whose
+/// engine is not installed goes to WireGuard's executor: its Disconnect
+/// releases the same anchor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    WireGuard,
+    OpenVpn,
+    Remote,
+}
+
+pub(super) fn owner_of(protocol: &Protocol, openvpn_available: bool) -> Owner {
+    match protocol {
+        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => Owner::Remote,
+        Protocol::OpenVPN if openvpn_available => Owner::OpenVpn,
+        Protocol::OpenVPN | Protocol::WireGuard => Owner::WireGuard,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mastervpn_ipc::OpenVpnInput;
+    use zeroize::Zeroizing;
+
+    fn input(source: String, destinations: &[&str], allow_lan: bool) -> OpenVpnInput {
+        OpenVpnInput {
+            source: source.into(),
+            remote: 0,
+            allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
+            allow_lan,
+            destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
+            domains: None,
+            dns: None,
+            username: "synthetic-user".to_owned().into(),
+            password: "synthetic-password".to_owned().into(),
+            response: Zeroizing::new(String::new()),
+        }
+    }
+
+    fn fixture() -> String {
+        include_str!("../../../../experiments/openvpn/fixture.ovpn").to_owned()
+    }
+
+    fn config(destinations: &[&str], allow_lan: bool) -> OpenVpnConfiguration {
+        OpenVpnConfiguration::parse_excluding(
+            input(fixture(), destinations, allow_lan),
+            &["192.0.2.0/24".parse().unwrap()],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_guard_passes_only_the_pinned_server_over_its_protocol() {
+        let full = config(&["0.0.0.0/0", "::/0"], false);
+        let target = full.target().unwrap();
+        let policy = policy(&full, target);
+        assert_eq!(policy.scope, Scope::Full);
+        assert!(policy.local.is_empty() && policy.block_dns);
+        assert_eq!(policy.endpoints, vec![target.address()]);
+        assert!(policy.tcp_endpoints.is_empty() && policy.esp.is_empty() && policy.gre.is_empty());
+
+        // Leaving the attached network off the tunnel carves it out of the
+        // protected set, which the local permit then admits.
+        let lan = config(&["0.0.0.0/0", "::/0"], true);
+        let lan_policy = super::policy(&lan, lan.target().unwrap());
+        assert!(matches!(lan_policy.scope, Scope::Protected(ref protected)
+            if !protected.contains(&"192.0.2.0/24".parse().unwrap())));
+        assert_eq!(
+            lan_policy.local,
+            vec!["192.0.2.0/24".parse::<IpNet>().unwrap()]
+        );
+
+        let split = config(&["10.8.0.0/24"], false);
+        let policy = super::policy(&split, split.target().unwrap());
+        assert!(matches!(policy.scope, Scope::Protected(ref protected)
+            if protected.contains(&"10.8.0.0/24".parse().unwrap())));
+    }
+
+    #[test]
+    fn a_tcp_server_is_passed_over_tcp_only() {
+        let source = fixture().replace("proto udp", "proto tcp-client");
+        assert_ne!(source, fixture(), "the fixture names its protocol");
+        let tcp = OpenVpnConfiguration::parse_excluding(
+            input(source, &["0.0.0.0/0", "::/0"], false),
+            &[],
+        )
+        .unwrap();
+        let target = tcp.target().unwrap();
+        assert_eq!(target.protocol(), TransportProtocol::Tcp);
+        let policy = policy(&tcp, target);
+        assert!(policy.endpoints.is_empty());
+        assert_eq!(policy.tcp_endpoints, vec![target.address()]);
+    }
+
+    #[test]
+    fn a_recovered_session_goes_back_to_the_engine_that_owned_it() {
+        assert_eq!(owner_of(&Protocol::OpenVPN, true), Owner::OpenVpn);
+        assert_eq!(owner_of(&Protocol::OpenVPN, false), Owner::WireGuard);
+        assert_eq!(owner_of(&Protocol::WireGuard, true), Owner::WireGuard);
+        for protocol in [Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP] {
+            assert_eq!(owner_of(&protocol, true), Owner::Remote);
+            assert_eq!(owner_of(&protocol, false), Owner::Remote);
+        }
+    }
+
+    /// The CI job runs this against the library it just built:
+    /// MASTERVPN_OPENVPN_DYLIB=<path> cargo test -p mastervpn-service --lib -- --ignored engine_dylib
+    #[test]
+    #[ignore = "needs a built libmastervpn_openvpn.dylib"]
+    fn engine_dylib_creates_pins_and_joins_a_handle() {
+        let path = std::env::var_os("MASTERVPN_OPENVPN_DYLIB").expect("MASTERVPN_OPENVPN_DYLIB");
+        let library = Library::load(std::path::Path::new(&path)).unwrap();
+        let session = config(&["0.0.0.0/0", "::/0"], false);
+        let response = session.take_response().unwrap();
+        let input = openvpn_engine::Start {
+            profile: session.profile().source().as_bytes(),
+            target: session.target().unwrap().to_abi(),
+            resolved_remote: session.resolved_remote(),
+            username: session.username(),
+            password: session.password(),
+            response: &response,
+        };
+        let mut engine = Engine::create(library, &input).unwrap();
+        assert_eq!(engine.transport_offer().unwrap().state, 0);
+        assert_eq!(engine.tun_offer().unwrap().state, 0);
+        let raw = engine.snapshot().unwrap();
+        let observation = EngineObservation::compile(&raw).unwrap();
+        assert!(!observation.connected());
+        assert_eq!(observation.failure(), None);
+        // Refused before the engine runs: no offer is pending.
+        assert!(engine.approve_transport(1, 1).is_err());
+        drop(engine);
+    }
+}

@@ -54,12 +54,32 @@ function(add_windows_core_dependencies target)
   target_compile_options(${target} PRIVATE /bigobj /W3 /wd4200 /wd4146 /utf-8)
 endfunction()
 
+# macOS: the same pinned vcpkg packages as Windows (VCPKG_TARGET_TRIPLET
+# arm64-osx, static), linked into the adapter dylib, so the dylib needs only
+# the system's libraries. UNVERIFIED on a real Mac: see docs/macos.md.
+function(add_apple_core_dependencies target)
+  target_include_directories(${target} PRIVATE "${OPENVPN3_SOURCE_DIR}")
+  target_sources(${target} PRIVATE "${OPENVPN3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
+  target_compile_definitions(${target} PRIVATE ASIO_STANDALONE USE_ASIO HAVE_LZ4 USE_OPENSSL)
+  find_package(asio REQUIRED)
+  find_package(lz4 REQUIRED)
+  find_package(OpenSSL REQUIRED)
+  target_link_libraries(${target} PRIVATE asio::asio lz4::lz4 OpenSSL::SSL OpenSSL::Crypto
+    "-framework CoreFoundation" "-framework IOKit" "-framework CoreServices"
+    "-framework SystemConfiguration")
+endfunction()
+
 function(configure_adapter target)
   if(WIN32)
     add_windows_core_dependencies(${target})
     # Core's own Windows TUN configures routes, DNS and WFP itself; the host
     # owns those, so Core gets only a Wintun session (wintun_client.hpp).
     set(tun_mode OPENVPN_EXTERNAL_TUN_FACTORY)
+  elseif(APPLE)
+    add_apple_core_dependencies(${target})
+    # The host lends a configured utun; Core adds and strips its 4-byte
+    # family header (tun_prefix) and never configures macOS.
+    set(tun_mode USE_TUN_BUILDER)
   else()
     add_core_dependencies(${target})
     set(tun_mode USE_TUN_BUILDER)
@@ -92,12 +112,16 @@ if(MVP_OVPN_FUZZ)
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/fuzz-corpus/hostname.ovpn" "${fuzz_seed}")
 endif()
 
-if(BUILD_TESTING AND WIN32)
-  # Windows runs the portable ABI test; the fixtures below need Linux.
+if(BUILD_TESTING AND (WIN32 OR APPLE))
+  # Windows and macOS run the portable ABI test; the fixtures below need Linux.
   add_executable(openvpn_abi_test test.c)
   target_link_libraries(openvpn_abi_test PRIVATE mastervpn_openvpn)
   set_target_properties(openvpn_abi_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
-  target_compile_options(openvpn_abi_test PRIVATE /W3 /wd4996)
+  if(WIN32)
+    target_compile_options(openvpn_abi_test PRIVATE /W3 /wd4996)
+  else()
+    target_compile_options(openvpn_abi_test PRIVATE -Wall -Wextra)
+  endif()
   add_test(NAME openvpn_abi COMMAND openvpn_abi_test "${CMAKE_CURRENT_SOURCE_DIR}/fixture.ovpn")
   set_tests_properties(openvpn_abi PROPERTIES TIMEOUT 30)
 elseif(BUILD_TESTING)

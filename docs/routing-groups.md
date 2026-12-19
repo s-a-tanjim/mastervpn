@@ -67,7 +67,7 @@ The "When you connect" card lists overrides under "Applied where destinations ov
 | --- | --- | --- |
 | Hostname patterns per map (`MAX_PATTERNS`) | 8192 | `crates/core/src/domain.rs` |
 | Learned addresses per session (`MAX_LEARNED`) | 4096 | `crates/core/src/domain.rs` |
-| Names looked up at connect (`MAX_PRIMED`) | 256, shortest first | `crates/service/src/wireguard/forwarder.rs` |
+| Names looked up at connect (`MAX_PRIMED`) | 256, shortest first | `crates/service/src/names/forwarder.rs` |
 
 Tunnel-ruled addresses are kept until the session ends. A large or shared tunnel-ruled group (Google, Meta, Cloud, CDN) on a session that runs for days can fill the learned set; further tunnel-ruled lookups then fail rather than leave directly.
 

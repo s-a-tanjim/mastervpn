@@ -159,12 +159,7 @@ impl GuardDomains {
 /// Addresses learned from DNS answers, as the guard's named sets hold them.
 /// `tunnel` also holds addresses blocked because the tunnel cannot carry them.
 /// `resolvers` are this computer's own DNS servers under split DNS.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct DomainElements {
-    pub tunnel: Vec<IpAddr>,
-    pub direct: Vec<IpAddr>,
-    pub resolvers: Vec<IpAddr>,
-}
+pub(crate) type DomainElements = crate::names::state::GuardSets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SetKind {

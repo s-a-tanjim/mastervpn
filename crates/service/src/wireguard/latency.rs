@@ -4,7 +4,7 @@
 //! The session's lookups already take this path, so the guard permits it and
 //! the probe reaches no one new. Any reply to the query counts, a refusal
 //! included: the time is measured, not the answer.
-use super::forwarder::{bind_to_index, unspecified};
+use crate::names::{bind_to_index, forwarder::unspecified};
 use mastervpn_core::connection::LatencySample;
 use std::{
     io,
@@ -77,7 +77,7 @@ async fn measure(index: u32, targets: &[SocketAddr]) -> Option<Duration> {
 
 async fn exchange(index: u32, target: SocketAddr) -> io::Result<Duration> {
     let socket = UdpSocket::bind(SocketAddr::new(unspecified(target.ip()), 0)).await?;
-    bind_to_index(socket.as_raw_fd(), index)?;
+    bind_to_index(socket.as_raw_fd(), index, target.is_ipv6())?;
     socket.connect(target).await?;
     let random = uuid::Uuid::new_v4();
     let id = [random.as_bytes()[0], random.as_bytes()[1]];

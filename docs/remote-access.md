@@ -6,7 +6,7 @@ One engine per platform runs the three protocols under the same controller, guar
 |---|---|---|---|
 | IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon |
 | L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration |
-| PPTP | `pppd` + `pptp` | RAS | not offered |
+| PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun |
 
 Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
 
@@ -81,11 +81,13 @@ Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows'
 
 ## macOS
 
-L2TP is offered on every Mac; IKEv2 only with the bundled charon installed. Code: `macos/remote.rs`, `macos/remote/`.
+L2TP and PPTP are offered on every Mac; IKEv2 only with the bundled charon installed. Code: `macos/remote.rs`, `macos/remote/`.
 
 - **IKEv2.** Package component `com.mastervpn.strongswan` (strongSwan 5.9.14 with `kernel-libipsec`, `kernel-pfroute`, `vici`, `eap-mschapv2`, static OpenSSL 3.0.15) at `/Library/PrivilegedHelperTools/mastervpn-charon`. Utun MTU from the profile or 1400. kernel-libipsec routes the traffic selectors itself, so the CHILD_SA proposes only the selection; the server is routed via the physical default route first.
 - **L2TP.** A System Configuration service `MasterVPN L2TP`, MS-CHAPv2, `OverridePrimary = 0`. Secrets go only into `SCNetworkConnectionStart` options; without `linger`, it stops if the controller dies.
-- **Guard.** The [macOS anchor](macos.md#guard) passes UDP 500 and 4500 to the server; L2TP adds UDP 1701 and ESP.
+- **PPTP.** macOS dropped PPTP, so `crates/pptp` implements the client: the RFC 2637 control connection and GRE, LCP, MS-CHAPv2 with the server's proof checked, stateless MPPE-128 only, and IPCP with DNS. It is sans-IO and tested against RFC 2759 and 3079 vectors and its own server role. One thread in the controller (`macos/remote/pptp.rs`) drives it over TCP 1723, a raw GRE socket and a utun it creates. The server is routed via the physical default route first; IPv4 only.
+- **Guard.** The [macOS anchor](macos.md#guard) passes UDP 500 and 4500 to the server; L2TP adds UDP 1701 and ESP; PPTP passes only TCP 1723 and GRE.
+- **Names.** Name rules, split DNS and Block app DNS run the [shared forwarder](macos.md#names) on the link. IKEv2 carries only its selectors, so a tunnel-ruled address outside the selection is held, and a map of names only is refused.
 - **Recovery.** `remote-access.json` records charon's PID and start time, the session directory and the L2TP service ID; Disconnect and `macos-restore-networking` remove them.
 
-Open: `build-strongswan.sh` has never run; macOS L2TP picks its own IKEv1 proposals; whether the start options carry the secrets (a wrong shared secret may read as `peerUnreachable`); ESP behind NAT; sleep and wake.
+Open: `build-strongswan.sh` has never run; PPTP against a real server (pptpd, Windows RRAS, MikroTik) and through NAT, where GRE often fails; macOS L2TP picks its own IKEv1 proposals; whether the start options carry the secrets (a wrong shared secret may read as `peerUnreachable`); ESP behind NAT; sleep and wake.

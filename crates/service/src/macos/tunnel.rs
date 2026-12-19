@@ -13,20 +13,25 @@
 //!    it (no guard exists yet), journal the session.
 //! 2. `ArmProtection`: load the pf anchor **before** any tunnel exists.
 //! 3. `StartTunnel`: route the endpoints through the current default route,
-//!    create the utun and start WireGuard, set addresses, MTU, routes and DNS,
-//!    then permit the interface in the guard.
+//!    create the utun and start WireGuard, set addresses, MTU and routes,
+//!    start the DNS forwarder when the session needs it, publish DNS, then
+//!    permit the interface in the guard.
 //! 4. `VerifyPolicy`: wait for a handshake, then check routes, DNS and guard.
 //! 5. `CancelAndReconcile`: stop WireGuard (the kernel removes the utun and
 //!    its routes), remove the endpoint routes and our DNS entry, withdraw the
 //!    tunnel permit, and release the guard only when the state machine asks.
 //!
-//! Name rules, split DNS and replacement DNS servers are refused, never
-//! ignored, as on Windows.
+//! With name rules, split DNS or blocking app DNS the forwarder
+//! ([`crate::names::forwarder`]) is the only published DNS server and relays
+//! to the profile's. Replacement DNS servers are refused: WireGuard profiles
+//! name their own.
 use super::{
     commands::is_utun,
-    guard::{self, Guard, GuardError, Policy, Scope},
+    guard::{self, Guard, GuardError, Names, Policy, Scope},
+    names::{self, MacHost},
     net,
 };
+use crate::names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState};
 use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
@@ -48,7 +53,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 
 /// The session input shared with the Windows controller.
 pub type Configuration = Session;
@@ -75,9 +80,24 @@ impl Configuration {
                 )
             },
             endpoints: self.endpoints().map(<[_]>::to_vec).unwrap_or_default(),
+            tcp_endpoints: Vec::new(),
             esp: Vec::new(),
+            gre: Vec::new(),
             local: self.local.clone(),
             block_dns: !self.dns.is_empty(),
+            names: self.domains.as_ref().map(|state| Names {
+                split: state.lookup().split,
+            }),
+        }
+    }
+
+    /// What is published as the tunnel's DNS: the forwarder, else the
+    /// profile's servers.
+    fn published(&self) -> Vec<IpAddr> {
+        if self.domains.is_some() {
+            vec![IpAddr::V4(LISTEN)]
+        } else {
+            self.dns.clone()
         }
     }
 
@@ -110,6 +130,9 @@ impl Configuration {
 struct Running {
     device: Device<DefaultDeviceTransports>,
     interface: String,
+    forwarder: Option<Forwarder<MacHost>>,
+    /// Ruled names looked up once the tunnel is permitted.
+    priming: Option<JoinHandle<()>>,
 }
 
 pub struct MacTunnel {
@@ -194,7 +217,13 @@ impl MacTunnel {
                         FailureCode::ProtectionLost
                     }
                 })?;
-            self.guard = Some(guard);
+            let guard = self.guard.insert(guard);
+            if let Some(state) = &config.domains {
+                guard.attach_domains(state.clone()).await.map_err(|error| {
+                    crate::log_error!("guard", "The pf tables could not be filled: {error}");
+                    FailureCode::ProtectionLost
+                })?;
+            }
         }
         Ok(Event::ProtectionArmed)
     }
@@ -256,9 +285,11 @@ impl MacTunnel {
             .await
             .map_err(|_| FailureCode::EngineFailed)?;
         // Recorded at once, so a failure below still tears the tunnel down.
-        self.running = Some(Running {
+        let running = self.running.insert(Running {
             device,
             interface: interface.clone(),
+            forwarder: None,
+            priming: None,
         });
 
         net::configure_interface(
@@ -273,7 +304,16 @@ impl MacTunnel {
                 .await
                 .map_err(failed)?;
         }
-        net::set_dns(&config.dns, config.wireguard.dns_search_domains()).map_err(failed)?;
+        if let Some(state) = &config.domains {
+            let host = MacHost::new(Some(&interface), Some(&interface), &self.directory)
+                .map_err(failed)?;
+            running.forwarder = Some(
+                names::start_forwarder(state, &config.dns, host)
+                    .await
+                    .map_err(failed)?,
+            );
+        }
+        net::set_dns(&config.published(), config.wireguard.dns_search_domains()).map_err(failed)?;
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
@@ -283,6 +323,9 @@ impl MacTunnel {
                 crate::log_error!("guard", "The guard could not permit the tunnel: {error}");
                 FailureCode::ProtectionLost
             })?;
+        if let (Some(state), Some(running)) = (&config.domains, self.running.as_mut()) {
+            running.priming = Some(names::prime(state.clone()));
+        }
         Ok(Event::TunnelStarted)
     }
 
@@ -351,10 +394,13 @@ impl MacTunnel {
             );
             return Err(FailureCode::PolicyVerificationFailed);
         }
+        if let Some(state) = &config.domains {
+            names::check(state, running.forwarder.as_ref()).await?;
+        }
         if !config.dns.is_empty() {
             let published =
                 net::published_dns().map_err(|_| FailureCode::PolicyVerificationFailed)?;
-            if published != config.dns {
+            if published != config.published() {
                 crate::log_error!(
                     "tunnel",
                     "Published DNS {published:?} differs from the session's."
@@ -432,6 +478,11 @@ impl MacTunnel {
     /// Stops WireGuard. The kernel then removes the utun and every route on it.
     async fn stop_tunnel(&mut self) {
         if let Some(running) = self.running.take() {
+            if let Some(priming) = running.priming {
+                priming.abort();
+            }
+            // The forwarder goes first: its upstream sockets use the utun.
+            drop(running.forwarder);
             running.device.stop().await;
         }
     }
@@ -444,6 +495,7 @@ impl MacTunnel {
         self.endpoint_routes.clear();
         net::delete_recorded_endpoint_routes(&self.directory).await?;
         net::remove_dns()?;
+        names::remove_owned(&self.directory).await?;
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel().await?;
         }
@@ -477,6 +529,13 @@ impl crate::executor::Platform for MacTunnel {
     type Configuration = Configuration;
 
     fn routing(config: &Configuration) -> Option<SessionRouting> {
+        if let Some(state) = &config.domains {
+            return Some(DomainState::session_routing(
+                &config.routes,
+                Some(state),
+                &config.dns,
+            ));
+        }
         let mut routing = config.routes.summary();
         routing.dns = Some(SessionDns {
             tunnel: config

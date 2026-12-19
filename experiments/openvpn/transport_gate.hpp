@@ -85,7 +85,7 @@ public:
         if (offer_.state != MVP_TRANSPORT_REVIEW || offer_.generation != generation || expired()) return MVP_INVALID_STATE;
         finish(MVP_TRANSPORT_REJECTED); return MVP_OK;
     }
-    // `value` is the Linux SO_MARK or the Windows interface index (Socket decides).
+    // `value` is the Linux SO_MARK, or the Windows or macOS interface index (Socket decides).
     int approve(uint64_t generation, uint32_t value) {
         if (!value) return MVP_INVALID_ARGUMENT;
         std::lock_guard<std::mutex> lock(mutex_);
