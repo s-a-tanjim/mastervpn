@@ -132,7 +132,8 @@ def pf_state():
 def packets_out(interface):
     """Packets sent into an interface: the first (link) row of netstat."""
     rows = sh("netstat", "-I", interface, "-b", "-n").splitlines()[1:]
-    return int(rows[0].split()[-5])
+    # With -b the last columns are Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll.
+    return int(rows[0].split()[-4])
 
 
 def certificates():
@@ -309,7 +310,7 @@ def main():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             for _ in range(5):
                 probe.sendto(b"mastervpn-ci", (TUNNELED, 9))
-        # The utun's counters lag the send by a moment.
+        # Allow a moment for the engine to take the probes.
         deadline = time.time() + 10
         while (sent := packets_out(tunnel) - before) < 5 and time.time() < deadline:
             time.sleep(0.5)

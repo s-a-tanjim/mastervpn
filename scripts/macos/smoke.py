@@ -128,7 +128,8 @@ def pf_status():
 def tunnel_packets_out(interface):
     """Packets the host has sent into the tunnel: the first (link) row of netstat."""
     rows = sh("netstat", "-I", interface, "-b", "-n").splitlines()[1:]
-    return int(rows[0].split()[-5])
+    # With -b the last columns are Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll.
+    return int(rows[0].split()[-4])
 
 
 def interface_for(address):
