@@ -198,7 +198,11 @@ def start_server():
   }}
 }}
 """)
-    (WORK / "swanctl.conf").write_text(f"""connections {{
+    # swanctl loads private keys only from the private/ folder of its directory.
+    swanctl_dir = WORK / "swanctl"
+    (swanctl_dir / "private").mkdir(parents=True, exist_ok=True)
+    shutil.copy(WORK / "server.key", swanctl_dir / "private" / "server.key")
+    (swanctl_dir / "swanctl.conf").write_text(f"""connections {{
   ci {{
     version = 2
     local_addrs = {SERVER}
@@ -231,9 +235,6 @@ secrets {{
     id = {USERNAME}
     secret = "{PASSWORD}"
   }}
-  private-ci {{
-    file = {WORK / 'server.key'}
-  }}
 }}
 """)
     log = open(WORK / "server.log", "ab")
@@ -245,9 +246,10 @@ secrets {{
         return subprocess.run(["sudo", "-n", "test", "-S", str(VICI)]).returncode == 0
 
     wait_for(listening, "the IKEv2 server's VICI socket", 30)
-    out = sudo(brew_tool("swanctl"), "--load-all", "--noprompt", "--file", str(WORK / "swanctl.conf"),
-               "--uri", f"unix://{VICI}", check=False)
+    out = sudo("env", f"SWANCTL_DIR={swanctl_dir}", brew_tool("swanctl"), "--load-all", "--noprompt",
+               "--file", str(swanctl_dir / "swanctl.conf"), "--uri", f"unix://{VICI}", check=False)
     require("loaded connection 'ci'" in out, f"The IKEv2 server did not load its connection:\n{out}")
+    require(re.search(r"loaded \w*\s*key", out), f"The IKEv2 server did not load its private key:\n{out}")
 
 
 def stop_server():
