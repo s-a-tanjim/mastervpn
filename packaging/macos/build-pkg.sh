@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the macOS installer package: the desktop app and the controller, which
-# runs as a LaunchDaemon. UNVERIFIED on a real Mac: see docs/macos.md.
+# runs as a LaunchDaemon. Built and install-tested by CI; never on a real Mac:
+# see docs/macos.md.
 #
 # Signing is optional. With MASTERVPN_INSTALLER_IDENTITY ("Developer ID
 # Installer: <Name> (<TEAMID>)") the package is signed; with
@@ -15,13 +16,11 @@
 #
 # With MASTERVPN_BUNDLE_STRONGSWAN=1 the package also carries strongSwan's
 # charon for IKEv2 (build-strongswan.sh), as its own component
-# com.mastervpn.strongswan. UNVERIFIED: that path has never been built.
-# Without it the controller offers L2TP but not IKEv2.
+# com.mastervpn.strongswan. Without it the controller offers L2TP but not IKEv2.
 #
 # With MASTERVPN_BUNDLE_OPENVPN=1 the controller component also carries the
 # OpenVPN engine, libmastervpn_openvpn.dylib (build-openvpn.sh), beside the
-# controller. UNVERIFIED: that path has never been built. Without it the
-# controller does not offer OpenVPN.
+# controller. Without it the controller does not offer OpenVPN.
 set -eu
 
 if [ -z "${MASTERVPN_MACOS_CLIENT_REQUIREMENT:-}" ]; then
