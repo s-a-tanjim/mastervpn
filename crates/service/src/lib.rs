@@ -113,11 +113,48 @@ struct Networks {
     openvpn: Option<executor::Handle<OpenVpnConfiguration>>,
     /// IKEv2, L2TP and PPTP, with the protocols this host can run.
     remote: Option<executor::Handle<RemoteAccessConfiguration>>,
-    remote_protocols: Vec<mastervpn_core::model::Protocol>,
+    remote_protocols: RemoteProtocols,
+    /// Protocols whose bundled engine did not load, so they have no executor.
+    unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
     // Serializes the idle check of one engine with the other's connect acceptance.
     connect: tokio::sync::Mutex<()>,
     // Shown while all are idle, so the last outcome (such as a failure) stays visible.
     last: std::sync::Mutex<Option<Engine>>,
+}
+
+/// Which protocols a host can run, and why each of the others is not.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Availability {
+    pub(crate) available: Vec<mastervpn_core::model::Protocol>,
+    pub(crate) unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
+}
+
+/// The remote-access protocols: fixed when the controller starts (Windows,
+/// macOS), or checked again for each request (Linux), so installing a
+/// distribution package needs no restart.
+#[cfg(networked)]
+pub(crate) enum RemoteProtocols {
+    Fixed(Availability),
+    #[cfg(target_os = "linux")]
+    Detected(fn() -> Availability),
+}
+
+#[cfg(networked)]
+impl Default for RemoteProtocols {
+    fn default() -> Self {
+        Self::Fixed(Availability::default())
+    }
+}
+
+#[cfg(networked)]
+impl RemoteProtocols {
+    fn current(&self) -> Availability {
+        match self {
+            Self::Fixed(availability) => availability.clone(),
+            #[cfg(target_os = "linux")]
+            Self::Detected(detect) => detect(),
+        }
+    }
 }
 
 /// One executor; the remote-access one serves three protocols.
@@ -164,17 +201,24 @@ impl Networks {
         self.wireguard.is_some() || self.openvpn.is_some() || self.remote.is_some()
     }
 
-    fn protocols(&self) -> Vec<mastervpn_core::model::Protocol> {
+    fn protocols(&self) -> Availability {
         use mastervpn_core::model::Protocol;
-        let mut protocols = Vec::new();
+        let mut result = Availability {
+            unavailable: self.unavailable.clone(),
+            ..Availability::default()
+        };
         for (engine, _) in self.snapshots() {
             match engine {
-                Engine::WireGuard => protocols.push(Protocol::WireGuard),
-                Engine::OpenVpn => protocols.push(Protocol::OpenVPN),
-                Engine::RemoteAccess => protocols.extend(self.remote_protocols.iter().cloned()),
+                Engine::WireGuard => result.available.push(Protocol::WireGuard),
+                Engine::OpenVpn => result.available.push(Protocol::OpenVPN),
+                Engine::RemoteAccess => {
+                    let remote = self.remote_protocols.current();
+                    result.available.extend(remote.available);
+                    result.unavailable.extend(remote.unavailable);
+                }
             }
         }
-        protocols
+        result
     }
 
     fn current(&self) -> Result<ConnectionSnapshot, ErrorCode> {
@@ -495,7 +539,12 @@ impl Controller {
                         ErrorCode::InvalidProfile
                     })?;
                     let protocol = request.protocol().model();
-                    if !networks.remote_protocols.contains(&protocol) {
+                    if !networks
+                        .remote_protocols
+                        .current()
+                        .available
+                        .contains(&protocol)
+                    {
                         log_warn!(
                             "request",
                             "Refused {}: this controller cannot run it.",
@@ -575,7 +624,7 @@ impl Controller {
         match command {
             Command::Status {} => Ok(Reply::Status(Box::new(status(
                 ConnectionSnapshot::default(),
-                Vec::new(),
+                Availability::default(),
             )))),
             _ => Err(ErrorCode::NetworkingUnavailable),
         }
@@ -627,14 +676,12 @@ const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] =
 #[cfg(any(windows, target_os = "macos"))]
 const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] = session_config::FEATURES;
 
-fn status(
-    connection: ConnectionSnapshot,
-    protocols: Vec<mastervpn_core::model::Protocol>,
-) -> ControllerStatus {
+fn status(connection: ConnectionSnapshot, protocols: Availability) -> ControllerStatus {
     ControllerStatus {
         version: env!("CARGO_PKG_VERSION").into(),
-        tunnel_available: !protocols.is_empty(),
-        supported_protocols: protocols,
+        tunnel_available: !protocols.available.is_empty(),
+        supported_protocols: protocols.available,
+        unavailable_protocols: protocols.unavailable,
         supported_features: SUPPORTED_FEATURES.to_vec(),
         checks: host_checks(),
         connection,

@@ -42,6 +42,8 @@ fn main() {
         CheckState::decl(),
         DirectNetwork::decl(),
         DirectStatistics::decl(),
+        UnavailableReason::decl(),
+        UnavailableProtocol::decl(),
         ReadinessCheck::decl(),
         ConnectionPhase::decl(),
         ProtectionState::decl(),

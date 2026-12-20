@@ -455,6 +455,10 @@ fn controller_status(
         .as_ref()
         .map(|status| status.supported_protocols.clone())
         .unwrap_or_default();
+    let unavailable_protocols = result
+        .as_ref()
+        .map(|status| status.unavailable_protocols.clone())
+        .unwrap_or_default();
     let supported_features = result
         .as_ref()
         .map(|status| status.supported_features.clone())
@@ -501,6 +505,7 @@ fn controller_status(
         controller_available: available,
         controller_reachable: connection.is_some(),
         supported_protocols,
+        unavailable_protocols,
         supported_features,
         connection,
         checks,
@@ -630,6 +635,7 @@ mod tests {
             version: "test".into(),
             tunnel_available: true,
             supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+            unavailable_protocols: Vec::new(),
             supported_features: vec![mastervpn_core::model::ControllerFeature::SplitDns],
             checks: vec![],
             connection: reported.clone(),

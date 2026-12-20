@@ -403,6 +403,8 @@ pub struct RuntimeStatus {
     pub controller_available: bool,
     pub controller_reachable: bool,
     pub supported_protocols: Vec<Protocol>,
+    /// Why each protocol the controller does not offer is missing.
+    pub unavailable_protocols: Vec<UnavailableProtocol>,
     pub supported_features: Vec<ControllerFeature>,
     pub connection: Option<ConnectionSnapshot>,
     pub checks: Vec<ReadinessCheck>,
@@ -445,6 +447,33 @@ pub struct DirectStatistics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub latency: Option<LatencyStatistics>,
+}
+
+/// A protocol this controller cannot run, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnavailableProtocol {
+    pub protocol: Protocol,
+    pub reason: UnavailableReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum UnavailableReason {
+    /// Linux: distribution packages that provide the missing helpers, in
+    /// install order.
+    MissingPackages { packages: Vec<String> },
+    /// Linux: a helper is installed but is not root-owned, or others may
+    /// write to it.
+    UntrustedHelper { path: String },
+    /// macOS: the package was built without this protocol.
+    NotInBuild,
+    /// Windows and macOS: the bundled engine is installed but did not load.
+    EngineNotLoaded,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

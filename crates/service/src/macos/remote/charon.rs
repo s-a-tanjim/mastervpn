@@ -49,6 +49,11 @@ pub(in crate::macos) fn available() -> bool {
     trusted(Path::new(CHARON)) && trusted(Path::new(HOOK))
 }
 
+/// Whether the package put charon in place at all, trusted or not.
+pub(in crate::macos) fn installed() -> bool {
+    Path::new(CHARON).exists() || Path::new(HOOK).exists()
+}
+
 /// The PID's start time, from the kernel.
 fn start_time(pid: u32) -> Option<(u64, u64)> {
     let pid = i32::try_from(pid).ok()?;

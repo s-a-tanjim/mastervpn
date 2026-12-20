@@ -24,9 +24,11 @@ NETWORK_PACKAGE = 'mastervpn-controller'
 NETWORK_REVISION = 'net2'
 NETWORK_DEPENDS = 'wireguard-tools, nftables, systemd-resolved, dbus, polkitd, iproute2'
 # IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp. The
-# controller offers each protocol whose helpers are installed.
-NETWORK_RECOMMENDS = ('charon-systemd, libcharon-extauth-plugins, libcharon-extra-plugins, '
-                      'libstrongswan-extra-plugins, xl2tpd, ppp, pptp-linux')
+# controller offers each protocol whose helpers are installed and names the
+# packages of the others. Suggested, not recommended: charon-systemd and xl2tpd
+# start system daemons on installation that MasterVPN does not use.
+NETWORK_SUGGESTS = ('charon-systemd, libstrongswan-standard-plugins, libstrongswan-extra-plugins, '
+                    'libcharon-extauth-plugins, libcharon-extra-plugins, xl2tpd, ppp, pptp-linux')
 REMOTE_HOOK_LINKS = ('remote-ip-up', 'remote-ip-down')
 POLICY = 'app.mastervpn.network-control.policy'
 SCRIPTS = ('preinst', 'prerm', 'postinst', 'postrm')
@@ -152,7 +154,7 @@ def build(binary, output, epoch, openvpn_library=None):
         size = sum(path.stat().st_size for path in root.rglob('*') if path.is_file() and not path.is_symlink() and metadata not in path.parents)
         if network:
             depends += ', ' + NETWORK_DEPENDS
-            relations = f'Recommends: {NETWORK_RECOMMENDS}\nConflicts: {PACKAGE}\nReplaces: {PACKAGE}\n'
+            relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {PACKAGE}\nReplaces: {PACKAGE}\n'
             description = '''MasterVPN connection controller
  Runs the WireGuard, OpenVPN, IKEv2, L2TP and PPTP connection controller as a system
  service, enabled and started on installation. Users signed in at this

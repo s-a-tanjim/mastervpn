@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Power, RefreshCw } from "lucide-react";
 import type {
   DomainActivity,
@@ -10,7 +11,11 @@ import {
   connectionDescription,
   connectionFailure,
   connectionLabel,
+  installPlan,
   protectionLabel,
+  unavailableReason,
+  unavailableRemedy,
+  unavailableTag,
 } from "../connection";
 import { useDirectTraffic } from "../direct-statistics";
 import { routingLabel } from "../profile";
@@ -26,6 +31,7 @@ import {
   NativeSelectOption,
 } from "@/components/ui/native-select";
 import { FormWarning } from "@/components/app/form-field";
+import { InstallCommand } from "@/components/app/install-command";
 
 export function Overview({
   profiles = [],
@@ -67,6 +73,27 @@ export function Overview({
       connection.protection !== "off" ||
       connection.cleanupRequired),
   );
+  // A protocol the controller cannot run: its state is a tag beside the
+  // protocol, and the line below says only what to do about it.
+  const blocked =
+    !active &&
+    selected &&
+    connection &&
+    status?.controllerAvailable &&
+    !status.supportedProtocols.includes(selected.summary.protocol)
+      ? { reason: unavailableReason(status, selected.summary.protocol) }
+      : undefined;
+  const plan = installPlan(blocked?.reason);
+  // The block goes once the packages are in. If it held focus, Connect,
+  // now enabled, takes it instead of the page.
+  const connectButton = useRef<HTMLButtonElement>(null);
+  const focusInPlan = useRef(false);
+  useEffect(() => {
+    if (plan || !focusInPlan.current) return;
+    focusInPlan.current = false;
+    if (document.activeElement === document.body)
+      connectButton.current?.focus();
+  }, [plan]);
   if (!selected && !needsAttention && profileLoadState !== "ready")
     return (
       <Card
@@ -118,9 +145,11 @@ export function Overview({
   // Without a controller report the status itself is the reason.
   const note = !connection
     ? ""
-    : controllable
-      ? control.reason || connectionDescription(status)
-      : "The controller has not confirmed an idle connection.";
+    : blocked?.reason
+      ? (unavailableRemedy(blocked.reason) ?? "")
+      : controllable
+        ? control.reason || connectionDescription(status)
+        : "The controller has not confirmed an idle connection.";
   const failure = connectionFailure(connection);
   const domains = active ? connection?.routing?.domains : undefined;
   return (
@@ -162,6 +191,11 @@ export function Overview({
                 {displayed && (
                   <Badge variant="outline">{displayed.summary.protocol}</Badge>
                 )}
+                {blocked && (
+                  <Badge variant="secondary" id="protocol-state">
+                    {unavailableTag(blocked.reason)}
+                  </Badge>
+                )}
                 {displayed?.storage === "session" && (
                   <Badge variant="secondary">Session only</Badge>
                 )}
@@ -200,14 +234,19 @@ export function Overview({
                       ? "outline"
                       : "default"
                   }
+                  ref={connectButton}
                   disabled={control.disabled}
                   aria-busy={pending}
                   aria-describedby={
-                    !control.reason
-                      ? undefined
-                      : connection
-                        ? "connection-note"
-                        : "connection-status"
+                    blocked
+                      ? plan || note
+                        ? "protocol-state connection-note"
+                        : "protocol-state"
+                      : !control.reason
+                        ? undefined
+                        : connection
+                          ? "connection-note"
+                          : "connection-status"
                   }
                   onClick={
                     control.action === "connect" ? onConnect : onDisconnect
@@ -252,10 +291,26 @@ export function Overview({
               )}
             </p>
           )}
-          {note && (
-            <p id="connection-note" className="text-sm text-muted-foreground">
-              {note}
-            </p>
+          {plan ? (
+            <div
+              onFocus={() => (focusInPlan.current = true)}
+              onBlur={(event) => {
+                // Removal blurs with no target; keep the flag for the handoff.
+                if (
+                  event.relatedTarget &&
+                  !event.currentTarget.contains(event.relatedTarget)
+                )
+                  focusInPlan.current = false;
+              }}
+            >
+              <InstallCommand id="connection-note" plan={plan} />
+            </div>
+          ) : (
+            note && (
+              <p id="connection-note" className="text-sm text-muted-foreground">
+                {note}
+              </p>
+            )
           )}
           {active && !displayed && (
             <p className="text-sm text-muted-foreground">

@@ -7,7 +7,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Process | Service `MasterVPN`, LocalSystem (`mastervpn-service windows-service`) |
 | Transport | `\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control`, length-prefixed JSON |
 | WireGuard | WireGuardNT (`wireguard.dll`) |
-| OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load |
+| OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
 | IKEv2, L2TP, PPTP | RAS; see [IKEv2, L2TP and PPTP](remote-access.md#windows) |
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |

@@ -12,8 +12,10 @@ import type {
   ConnectionPhase,
   ProfileRecord,
   Protocol,
+  UnavailableProtocol,
 } from "../bindings/models";
 import { protocolTags, readEndpoint } from "../profile";
+import { unavailableTag } from "../connection";
 import { StatusDot } from "@/components/app/status-dot";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -44,6 +46,7 @@ export function Connections({
   onDelete,
   onEdit,
   supported,
+  unavailable,
   busy = false,
 }: {
   profiles: ProfileRecord[];
@@ -56,6 +59,8 @@ export function Connections({
   onEdit: (profile: ProfileRecord) => void;
   /** Protocols the controller runs; absent while unknown. */
   supported?: Protocol[];
+  /** Why the controller cannot run the others. */
+  unavailable?: UnavailableProtocol[];
   busy?: boolean;
 }) {
   const [query, setQuery] = useState("");
@@ -91,7 +96,13 @@ export function Connections({
               phase={profile.id === activeId ? phase : undefined}
               active={profile.id === activeId}
               unavailable={
-                !!supported && !supported.includes(profile.summary.protocol)
+                supported && !supported.includes(profile.summary.protocol)
+                  ? unavailableTag(
+                      unavailable?.find(
+                        (item) => item.protocol === profile.summary.protocol,
+                      )?.reason,
+                    )
+                  : undefined
               }
               busy={busy}
               onEdit={onEdit}
@@ -127,7 +138,8 @@ function Row({
   profile: ProfileRecord;
   phase?: ConnectionPhase;
   active: boolean;
-  unavailable: boolean;
+  /** The tag for a protocol the controller cannot run. */
+  unavailable?: string;
   busy: boolean;
   onEdit: (profile: ProfileRecord) => void;
   onRename: (profile: ProfileRecord) => void;
@@ -158,7 +170,7 @@ function Row({
         {profile.storage === "session" && (
           <Badge variant="secondary">Session only</Badge>
         )}
-        {unavailable && <Badge variant="secondary">Unavailable</Badge>}
+        {unavailable && <Badge variant="secondary">{unavailable}</Badge>}
         {summary.warnings.length > 0 && (
           <TriangleAlert
             role="img"

@@ -11,6 +11,7 @@ import type {
   ImportPreview,
   ProfileRecord,
   MaterialKind,
+  UnavailableProtocol,
 } from "./bindings/models";
 import { Modal, ModalDescription, ModalFooter } from "./Modal";
 import { Badge } from "@/components/ui/badge";
@@ -44,11 +45,14 @@ export function ImportDialog({
   onClose,
   onSave,
   openVpnAvailable = false,
+  unavailable,
 }: {
   onClose: () => void;
   onSave: (profile: ProfileRecord) => void;
   /** Whether the connected controller can start OpenVPN sessions. */
   openVpnAvailable?: boolean;
+  /** Protocols the connected controller cannot run, and why. */
+  unavailable?: UnavailableProtocol[];
 }) {
   const input = useRef<HTMLInputElement>(null);
   const token = useRef<string | null>(null);
@@ -417,6 +421,7 @@ export function ImportDialog({
       ) : manual ? (
         <RemoteAccessForm
           busy={busy}
+          unavailable={unavailable}
           error={error}
           onBack={() => {
             setManual(false);

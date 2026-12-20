@@ -53,7 +53,17 @@ A JSON document, written by **Add IKEv2, L2TP or PPTP** in the import dialog; st
 
 ## Linux
 
-A protocol is offered when its helpers are installed and root-owned: `charon-systemd`; for L2TP also `xl2tpd` and `pppd`; for PPTP `pppd` and `pptp`. Session files live in `/run/mastervpn/remote-access/s<session>`; `/usr/lib/mastervpn/remote-hook` reports addresses and DNS.
+A protocol is offered when its helpers are installed and root-owned, checked again for each status request:
+
+| Protocol | Helpers | Packages |
+| --- | --- | --- |
+| IKEv2 | `charon-systemd`, EAP plugins `eap-mschapv2` and `eap-identity` | `charon-systemd libstrongswan-standard-plugins libstrongswan-extra-plugins libcharon-extauth-plugins libcharon-extra-plugins` |
+| L2TP | `charon-systemd`, `xl2tpd`, `pppd` | `charon-systemd libstrongswan-standard-plugins libstrongswan-extra-plugins xl2tpd ppp` |
+| PPTP | `pppd`, `pptp` | `ppp pptp-linux` |
+
+The package only suggests them. For a protocol whose packages are missing, the app shows a command that installs them, then stops and disables the `strongswan` and `xl2tpd` services, which those packages start and MasterVPN does not use (and clears the `failed` state xl2tpd leaves when stopped). A helper that is installed but fails the ownership check is named by its path.
+
+Session files live in `/run/mastervpn/remote-access/s<session>`; `/usr/lib/mastervpn/remote-hook` reports addresses and DNS.
 
 - **IKEv2.** xfrm interface `mvpi…` with ID *M*; a private charon with its own VICI socket and ports, no routes, virtual IPs or `resolve` plugin, socket mark *M*. Credentials load over VICI only.
 - **L2TP.** charon's IKEv1 transport SA for UDP 1701; private `xl2tpd` (accepts no incoming tunnel) runs `pppd` on `mvpp…`.

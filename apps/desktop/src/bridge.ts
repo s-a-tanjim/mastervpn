@@ -66,6 +66,7 @@ export const backend = {
           version: "0.1.0",
           controllerAvailable: false,
           supportedProtocols: [],
+          unavailableProtocols: [],
           supportedFeatures: [],
           controllerReachable: false,
           connection: null,

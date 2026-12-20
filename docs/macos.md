@@ -24,7 +24,7 @@ A root daemon was chosen over a NetworkExtension: it runs in CI without Apple en
 
 CI only: the `protocols` job in `macos-smoke.yml` builds the engine and connects to a local OpenVPN 2 server; never run on a real Mac.
 
-- **Engine:** the Linux Core adapter (`experiments/openvpn`), built by [`build-openvpn.sh`](../packaging/macos/build-openvpn.sh) with static OpenSSL, LZ4 and Asio from the vcpkg pin Windows uses (`arm64-osx`). The controller loads it at start from beside itself (`dylib.rs`). It loads only if the file and its directory are root's and writable by no one else. Without it OpenVPN is not offered.
+- **Engine:** the Linux Core adapter (`experiments/openvpn`), built by [`build-openvpn.sh`](../packaging/macos/build-openvpn.sh) with static OpenSSL, LZ4 and Asio from the vcpkg pin Windows uses (`arm64-osx`). The controller loads it at start from beside itself (`dylib.rs`). It loads only if the file and its directory are root's and writable by no one else. Without it OpenVPN is not offered: status reports it as `notInBuild` when the file is absent, otherwise `engineNotLoaded`.
 - **Transport:** before any tunnel route exists, the controller asks `route get` which interface reaches the server, refuses a utun, and binds Core's socket to it with `IP_BOUND_IF`. The guard passes the server's address, port and protocol (UDP or TCP) from any process. A full check reconnects if that interface disappears, or if it carried the default route and no longer does.
 - **Tunnel:** the controller checks the pushed settings against the selection and creates a utun (`utun.rs`). It sets addresses, MTU, routes and the pushed DNS, permits the utun, and lends Core a duplicate of its descriptor. Core adds and strips the utun's 4-byte family header. On disconnect, the engine is joined and the permit withdrawn before the utun closes.
 - **CRV1 challenge:** as on Linux. The asking engine is joined with its challenge kept, the tunnel is removed under the retained guard, and the prompt is published; the answer goes to a fresh engine handle without credentials. After a challenge, failures end the session instead of retrying.
@@ -72,7 +72,7 @@ The journal and the retained guard survive SIGKILL; after a restart the controll
 
 - **preinstall** refuses while `macos-session-active` reports a session or cannot tell. **postinstall** bootstraps the daemon.
 - **uninstall.sh** (sudo) runs `macos-restore-networking`; if that fails it deletes nothing. Otherwise it removes everything except the user's profiles.
-- `MASTERVPN_BUNDLE_STRONGSWAN=1` adds the component `com.mastervpn.strongswan` ([`build-strongswan.sh`](../packaging/macos/build-strongswan.sh)). Without it IKEv2 is not offered.
+- `MASTERVPN_BUNDLE_STRONGSWAN=1` adds the component `com.mastervpn.strongswan` ([`build-strongswan.sh`](../packaging/macos/build-strongswan.sh)). Without it IKEv2 is not offered, and status reports `notInBuild` (`engineNotLoaded` if charon is installed but not trusted).
 
 - `MASTERVPN_BUNDLE_OPENVPN=1` adds `libmastervpn_openvpn.dylib` beside the controller (`build-openvpn.sh`). Without it OpenVPN is not offered.
 

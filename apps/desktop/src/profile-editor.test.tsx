@@ -114,6 +114,7 @@ describe("profile editing presentation", () => {
       version: "test",
       controllerAvailable: true,
       supportedProtocols: ["WireGuard"],
+      unavailableProtocols: [],
       supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
       controllerReachable: true,
       checks: [],

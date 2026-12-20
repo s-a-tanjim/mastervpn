@@ -82,9 +82,11 @@ unit that runs `serve-network`, and the polkit action
 `/usr/share/polkit-1/actions/app.mastervpn.network-control.policy`. Connections
 change **this computer's** routes, DNS and firewall. It depends on
 wireguard-tools, nftables, systemd-resolved, dbus, polkitd and iproute2. It
-recommends strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp and
-pptp-linux: the controller offers IKEv2, L2TP and PPTP when they are installed
-(see [IKEv2, L2TP and PPTP](../../docs/remote-access.md)).
+only suggests strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp and
+pptp-linux, because `charon-systemd` and `xl2tpd` start system daemons on
+installation that MasterVPN does not use. The controller offers IKEv2, L2TP and
+PPTP when they are installed; for the others the app shows the install command
+(see [IKEv2, L2TP and PPTP](../../docs/remote-access.md#linux)).
 `/usr/lib/mastervpn/remote-hook` reports those links to the controller.
 
 Ubuntu uses systemd-resolved already. A Debian desktop usually does not:

@@ -1,7 +1,9 @@
 import { Bug, RefreshCw } from "lucide-react";
 import type { RuntimeStatus } from "../bindings/models";
 import { isDesktop } from "../bridge";
-import { protectionState } from "../connection";
+import { installPlan, protectionState } from "../connection";
+import type { UnavailableReason } from "../bindings/models";
+import { MissingPackages } from "@/components/app/install-command";
 import { ControllerLog } from "../ControllerLog";
 import { ControllerTimeline } from "../ControllerTimeline";
 import { CopyDiagnostics } from "../CopyDiagnostics";
@@ -81,6 +83,31 @@ export function Diagnostics({
                 state={item.state}
               />
             ))}
+            {status?.controllerReachable &&
+              status.supportedProtocols.map((protocol) => (
+                <ReadinessRow
+                  fold
+                  key={`protocol-${protocol}`}
+                  title={protocol}
+                  detail="The controller can run it."
+                  state="detected"
+                />
+              ))}
+            {status?.controllerReachable &&
+              status.unavailableProtocols.map(({ protocol, reason }) => (
+                <ReadinessRow
+                  fold
+                  key={`protocol-${protocol}`}
+                  title={protocol}
+                  detail={protocolDetail(reason)}
+                  state={
+                    reason.kind === "missingPackages" ||
+                    reason.kind === "notInBuild"
+                      ? "missing"
+                      : "denied"
+                  }
+                />
+              ))}
             <ReadinessRow
               fold
               title="Traffic protection"
@@ -127,4 +154,18 @@ export function Diagnostics({
       {isDesktop() && <ControllerLog />}
     </div>
   );
+}
+
+/** The title names the protocol and the badge its state; this says what to do. */
+function protocolDetail(reason: UnavailableReason) {
+  const plan = installPlan(reason);
+  if (plan) return <MissingPackages plan={plan} />;
+  switch (reason.kind) {
+    case "untrustedHelper":
+      return `${reason.path} must be owned by root and not writable by others.`;
+    case "engineNotLoaded":
+      return "Engine did not load. Reinstall MasterVPN.";
+    default:
+      return "Not in this build.";
+  }
 }

@@ -17,6 +17,7 @@ function status(): RuntimeStatus {
     controllerAvailable: false,
     controllerReachable: true,
     supportedProtocols: [],
+    unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     checks: [],
     message: "Test",

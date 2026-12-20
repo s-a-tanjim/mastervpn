@@ -195,6 +195,7 @@ mod tests {
                 version: "test".into(),
                 tunnel_available: true,
                 supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
+                unavailable_protocols: Vec::new(),
                 supported_features: Vec::new(),
                 checks,
                 connection: ConnectionSnapshot {

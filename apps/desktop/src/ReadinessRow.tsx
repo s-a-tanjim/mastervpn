@@ -5,6 +5,7 @@ import {
   ChevronRight,
   MoreHorizontal,
 } from "lucide-react";
+import type { ReactNode } from "react";
 import type { CheckState } from "./bindings/models";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -28,7 +29,8 @@ export function ReadinessRow({
   fold = false,
 }: {
   title: string;
-  detail: string;
+  /** Text, or richer content such as packages to install. */
+  detail: ReactNode;
   state: CheckState;
   fold?: boolean;
 }) {
@@ -89,9 +91,13 @@ export function ReadinessRow({
       />
       <div className="grid min-w-0 flex-1 gap-0.5">
         <h3 className="text-sm font-medium">{title}</h3>
-        <p className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
-          {detail}
-        </p>
+        {typeof detail === "string" ? (
+          <p className="text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
+            {detail}
+          </p>
+        ) : (
+          <div className="pt-1">{detail}</div>
+        )}
       </div>
       {badge}
     </div>

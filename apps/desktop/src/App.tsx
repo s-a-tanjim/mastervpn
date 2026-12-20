@@ -666,6 +666,7 @@ export function App() {
                     ? status.supportedProtocols
                     : undefined
                 }
+                unavailable={status?.unavailableProtocols}
                 profiles={profiles}
                 activeId={status?.connection?.session?.profileId}
                 phase={status?.connection?.phase}
@@ -765,6 +766,11 @@ export function App() {
             status?.controllerAvailable &&
             status.supportedProtocols.includes("OpenVPN"),
           )}
+          unavailable={
+            status?.controllerReachable
+              ? status.unavailableProtocols
+              : undefined
+          }
         />
       )}
       {settings && (

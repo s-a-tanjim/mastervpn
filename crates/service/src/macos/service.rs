@@ -238,10 +238,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let (protocol, manager) = recover(&journal, &directory).await?;
         // OpenVPN is offered only when its engine loads; the controller and
         // the other protocols run without it.
+        let mut unavailable = Vec::new();
         let engine = match openvpn::load_engine() {
             Ok(engine) => Some(engine),
             Err(error) => {
                 crate::log_warn!("service", "OpenVPN is unavailable: {error}");
+                // A package built without OpenVPN has no library to load.
+                unavailable.push(mastervpn_core::model::UnavailableProtocol {
+                    protocol: mastervpn_core::model::Protocol::OpenVPN,
+                    reason: if error.kind() == std::io::ErrorKind::NotFound {
+                        mastervpn_core::model::UnavailableReason::NotInBuild
+                    } else {
+                        mastervpn_core::model::UnavailableReason::EngineNotLoaded
+                    },
+                });
                 None
             }
         };
@@ -288,7 +298,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             executor
         });
         controller.networks.remote = Some(remote_handle);
-        controller.networks.remote_protocols = remote::available_protocols();
+        controller.networks.remote_protocols = crate::RemoteProtocols::Fixed(remote::availability());
+        controller.networks.unavailable = unavailable;
         let (listener, _socket) = bind()?;
         // Serving ends the controller (its last handle to each executor),
         // which then cancel and reconcile before returning.

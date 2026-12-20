@@ -66,8 +66,9 @@ class NetworkArchive(unittest.TestCase):
         control = self.control['control'][1].decode()
         self.assertIn('Package: mastervpn-controller\n', control)
         self.assertIn('Conflicts: mastervpn-controller-dev\n', control)
-        self.assertIn('Recommends: charon-systemd, ', control)
+        self.assertIn('Suggests: charon-systemd, ', control)
         self.assertIn('xl2tpd, ppp, pptp-linux\n', control)
+        self.assertNotIn('Recommends:', control)
         for dependency in ('wireguard-tools', 'nftables', 'systemd-resolved', 'polkitd', 'liblz4'):
             self.assertIn(dependency, control)
 

@@ -172,7 +172,8 @@ pub async fn serve_network(
     // helpers have been uninstalled since.
     let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment)?;
     controller.networks.remote = Some(handle);
-    controller.networks.remote_protocols = crate::wireguard::remote::available_protocols();
+    controller.networks.remote_protocols =
+        crate::RemoteProtocols::Detected(crate::wireguard::remote::availability);
     crate::log_info!(
         "controller",
         "Started version {}, IPC protocol {}, {:?} networking, OpenVPN {}, remote access {:?}; {}.",
@@ -184,7 +185,7 @@ pub async fn serve_network(
         } else {
             "not linked"
         },
-        controller.networks.remote_protocols,
+        controller.networks.remote_protocols.current().available,
         match allowed_uid {
             Some(uid) => format!("only UID {uid} may connect"),
             None => "polkit authorizes each change".into(),
