@@ -234,6 +234,9 @@ impl WindowsRemote {
             journal
                 .write(&record)
                 .map_err(|_| FailureCode::CleanupIncomplete)?;
+            // Before any filter exists: the installer refuses to replace the
+            // service while it is set.
+            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
         }
         self.target = Some(target);
         Ok(Event::Prepared)

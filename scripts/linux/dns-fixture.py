@@ -94,24 +94,31 @@ async def stream(reader, writer, counts=None):
         writer.close()
 
 
-async def serve(ready, counts_path=None):
+async def serve(ready, counts_path=None, also=()):
+    """Answers on every address. A UDP reply to the wildcard sockets leaves from the interface's
+    primary address; each of `also` (a secondary address asked directly) gets its own port 53
+    socket, so its replies come from the address that was asked."""
     counts = Counts(counts_path) if counts_path else None
     loop = asyncio.get_running_loop()
     servers, transports = [], []
-    for family, host in [(socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")]:
-        for port in PORTS:
-            for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]:
-                sock = socket.socket(family, kind)
-                if family == socket.AF_INET6:
-                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-                sock.bind((host, port))
-                sock.setblocking(False)
-                if kind == socket.SOCK_STREAM:
-                    sock.listen(16)
-                    servers.append(await asyncio.start_server(lambda reader, writer: stream(reader, writer, counts), sock=sock))
-                else:
-                    transport, _ = await loop.create_datagram_endpoint(lambda: Datagram(counts), sock=sock)
-                    transports.append(transport)
+    listeners = [(socket.AF_INET, "0.0.0.0", port, kind) for port in PORTS for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]]
+    listeners += [(socket.AF_INET6, "::", port, kind) for port in PORTS for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]]
+    listeners += [(socket.AF_INET, address, 53, socket.SOCK_DGRAM) for address in also]
+    for family, host, port, kind in listeners:
+        sock = socket.socket(family, kind)
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        if kind == socket.SOCK_DGRAM and also:
+            # The wildcard and the specific socket share the port; the specific one wins.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        sock.setblocking(False)
+        if kind == socket.SOCK_STREAM:
+            sock.listen(16)
+            servers.append(await asyncio.start_server(lambda reader, writer: stream(reader, writer, counts), sock=sock))
+        else:
+            transport, _ = await loop.create_datagram_endpoint(lambda: Datagram(counts), sock=sock)
+            transports.append(transport)
     Path(ready).write_text("ready\n")
     await asyncio.Event().wait()
 
@@ -184,6 +191,7 @@ def main():
     server = sub.add_parser("serve")
     server.add_argument("ready")
     server.add_argument("--counts")
+    server.add_argument("--also", action="append", default=[], help="a secondary IPv4 address to answer UDP from")
     query = sub.add_parser("query")
     query.add_argument("server")
     query.add_argument("--record", choices=["A", "AAAA"], default="A")
@@ -193,7 +201,7 @@ def main():
     sub.add_parser("self-test")
     args = parser.parse_args()
     if args.command == "serve":
-        asyncio.run(serve(args.ready, args.counts))
+        asyncio.run(serve(args.ready, args.counts, args.also))
     elif args.command == "query":
         probe(args)
     else:

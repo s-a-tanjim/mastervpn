@@ -44,6 +44,11 @@ INTERNET = "http://203.0.113.10/"
 # The lab's DNS (dns-fixture.py) answers this name with the "internet" page's address.
 RULED, RULED_PATTERN, RULED_ADDRESS = "deep.ruled.mastervpn.test", "*.ruled.mastervpn.test", "203.0.113.10"
 FORWARDER = "127.77.77.53"
+# Split DNS: this computer's own resolvers are the lab server's addresses on the lab card, where
+# dns-fixture.py answers too; the second stands in for a network that changes its resolver.
+LAB_CARD = "Ethernet 2"
+OWN_DNS, OWN_DNS_LATER, OWN_SUFFIX = "172.31.1.3", "172.31.1.2", "home.mastervpn.test"
+OTHER, OTHER_ADDRESS = "other.mastervpn.test", "198.51.100.9"
 DIRECT_EXIT = "exit=172.31.1.1"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
                  "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205."}
@@ -143,6 +148,14 @@ def request(command):
 
 def status():
     return request({"type": "status"})["connection"]
+
+
+def phase():
+    """The session's phase, or None while no service answers."""
+    try:
+        return status()["phase"]
+    except OSError:
+        return None
 
 
 def connect(case, destinations, username=None, password=None, allow_lan=False, source=None, domains=None, dns=None):
@@ -270,10 +283,11 @@ def check_nat(case):
         expect("espinudp" in peer("spis"), "the server's SAs are not UDP-encapsulated although the client is behind NAT")
 
 
-def name_capture(state):
+def name_capture(state, direct=()):
     """Captures every name lookup that leaves this computer: on all its network adapters (pktmon),
-    and on the lab network as the server sees it. Stopping returns the lookups sent to the tunnel's
-    resolver through an adapter, and every other lookup."""
+    and on the lab network as the server sees it. Stopping returns the names sent to the tunnel's
+    resolver through the tunnel, the (server, name) pairs sent on port 53 to one of `direct` (this
+    computer's own resolvers under split DNS) outside it, and every other lookup."""
     if state == "start":
         run("pktmon", "stop")
         run("pktmon", "filter", "remove")
@@ -296,7 +310,7 @@ def name_capture(state):
     # adapters log none (WireGuard) or a made-up one (RAS).
     physical = set(re.findall(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", powershell("(Get-NetAdapter -Physical).MacAddress").upper()))
     expect(physical, "no physical network adapter found to tell the tunnel's packets from the others")
-    tunnel, outside, sent = 0, set(), True
+    tunnel, own, outside, sent = [], [], set(), True
     for line in text.splitlines():
         if "Direction" in line:
             # pktmon's line before each packet; what other hosts send here is not a leak.
@@ -305,20 +319,33 @@ def name_capture(state):
         if not packet or not sent or packet.group(4) not in NAME_PORTS:
             continue
         source, _, destination, port = packet.groups()
+        name = queried(line)
         mac = re.match(r"\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}) > ", line)
         in_tunnel = not (mac and mac.group(1).upper() in physical)
         # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.205).
         in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-5]\.", source))
         if in_tunnel and destination == RESOLVER and port == "53":
-            tunnel += 1
+            tunnel.append(name)
         elif in_tunnel and destination in ("224.0.0.252", "224.0.0.251") and port in ("5355", "5353"):
             # Multicast lookups (LLMNR, mDNS) that Windows also sends on the tunnel adapter go into the tunnel.
             continue
+        elif not in_tunnel and destination in direct and port == "53":
+            own.append((destination, name))
         else:
-            outside.add(f"{source} > {destination} port {port}" + ("" if in_tunnel else " on a physical adapter"))
+            outside.add(f"{source} > {destination} port {port} {name}" + ("" if in_tunnel else " on a physical adapter"))
     # Clear text on the lab network never is the tunnel: its packets are ESP, GRE or WireGuard there.
-    outside.update(f"on the lab network: {line.strip()[:120]}" for line in wire.splitlines() if " > " in line)
-    return tunnel, sorted(outside)
+    # Lookups to this computer's own resolvers are the ones pktmon saw leave the lab card.
+    for line in wire.splitlines():
+        packet = re.search(r" > (\S+)\.(\d+):", line)
+        if packet and not (packet.group(1) in direct and packet.group(2) == "53"):
+            outside.add(f"on the lab network: {line.strip()[:120]}")
+    return tunnel, own, sorted(outside)
+
+
+def queried(line):
+    """The name a captured query asks for, as pktmon and tcpdump print it ("1234+ A? name. (38)")."""
+    query = re.search(r"\s[A-Z0-9]+\? (\S+?)\.? \(", line)
+    return query.group(1).lower() if query else "?"
 
 
 def everything_but_lan():
@@ -333,14 +360,14 @@ def check_dns(published=RESOLVER):
     # A name nobody knows, by every means Windows has: DNS on every adapter, then LLMNR and mDNS.
     powershell("Resolve-DnsName leak-probe.mastervpn.test -ErrorAction SilentlyContinue | Out-Null", 40)
     time.sleep(2)
-    tunnel, outside = name_capture("stop")
+    tunnel, _, outside = name_capture("stop")
     expect("probe.mastervpn.test" in answer and "Type" in answer and "ERR" not in answer.upper().split("RESOLVE")[0],
            f"system DNS did not answer: {answer.strip()[:200]}")
     servers = powershell("Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.InterfaceAlias + ' ' + ($_.ServerAddresses -join ',') }")
     expect(published in servers, f"{published} is not a configured DNS server: {servers.strip()[:300]}")
     expect(tunnel, "the capture saw no lookup to the tunnel's resolver, so it proves nothing")
     expect(not outside, f"name lookups left outside the tunnel: {outside[:4]}")
-    print(f"    name lookups: {tunnel} to the tunnel's resolver, none elsewhere")
+    print(f"    name lookups: {len(tunnel)} to the tunnel's resolver, none elsewhere")
 
 
 def connected(case, destinations, **kwargs):
@@ -479,6 +506,114 @@ def case_names_direct(case):
     expect(page.startswith(TUNNEL_PREFIX[case]), f"before the lookup the internet page shows {page!r}, expected {TUNNEL_PREFIX[case]}*")
     resolve_ruled()
     expect(fetch(INTERNET) == DIRECT_EXIT, "after the lookup the internet page did not leave direct")
+    names_done()
+
+
+def lookup(name, server=None):
+    """The A records system DNS (or `server`, asked directly) answers for `name`, or ERR and why."""
+    target = f" -Server {server}" if server else ""
+    return powershell(f"Clear-DnsClientCache; try {{ (Resolve-DnsName {name} -Type A -DnsOnly -QuickTimeout{target} -ErrorAction Stop "
+                      "| Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress }) -join ' ' } "
+                      "catch { 'ERR ' + $_.Exception.Message }", 60).strip()
+
+
+def own_dns(server=None, suffix=""):
+    """This computer's own DNS server and search domain, on the lab card (none by default)."""
+    if server:
+        powershell(f"Set-DnsClientServerAddress -InterfaceAlias '{LAB_CARD}' -ServerAddresses {server}")
+    else:
+        powershell(f"Set-DnsClientServerAddress -InterfaceAlias '{LAB_CARD}' -ResetServerAddresses")
+    powershell(f"Set-DnsClient -InterfaceAlias '{LAB_CARD}' -ConnectionSpecificSuffix '{suffix}'")
+
+
+def split_lookups(direct, names):
+    """Looks up each of `names` (name -> the address it must have, or None for "no such name"), and
+    an unruled name straight from each own resolver, as an app would. Returns what the capture saw."""
+    name_capture("start")
+    answers = {name: lookup(name) for name in names}
+    bypass = {server: lookup(OTHER, server) for server in direct}
+    time.sleep(2)
+    tunnel, own, outside = name_capture("stop", direct)
+    for name, address in names.items():
+        if address:
+            expect(address in answers[name], f"{name} did not resolve to {address}: {answers[name][:200]}")
+        else:
+            expect(answers[name].startswith("ERR"), f"{name} resolved: {answers[name][:200]}")
+    for server, answer in bypass.items():
+        expect(answer.startswith("ERR"), f"an app asked this computer's resolver {server} directly and got {answer!r}")
+    expect(not outside, f"name lookups left elsewhere: {outside[:4]}")
+    print(f"    tunnel's resolver: {sorted(set(tunnel))[:6]}; own: {sorted(set(own))[:6]}")
+    return tunnel, own
+
+
+def case_split_dns(case):
+    """Split DNS on a split tunnel: a ruled name uses the tunnel's resolver, every other name this
+    computer's own, which only the service may ask, outside the tunnel. A new own resolver is used
+    once the network reports it."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    own_dns(OWN_DNS)
+    try:
+        expect(OTHER_ADDRESS in lookup(OTHER, OWN_DNS), f"the lab's own resolver {OWN_DNS} does not answer")
+        connected(case, ["10.200.0.0/24"], domains={"tunnel": [RULED_PATTERN], "direct": [], "fixed": []},
+                  dns={"split": True, "blockAppDns": False, "servers": []})
+        servers = powershell("Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { $_.ServerAddresses }").split()
+        expect(FORWARDER in servers, f"{FORWARDER} is not a configured DNS server: {servers}")
+        tunnel, own = split_lookups([OWN_DNS], {OTHER: OTHER_ADDRESS, RULED: RULED_ADDRESS})
+        expect((OWN_DNS, OTHER) in own and OTHER not in tunnel, f"{OTHER} did not go to {OWN_DNS} alone")
+        expect(RULED in tunnel and all(name != RULED for _, name in own), f"{RULED} did not go to the tunnel's resolver alone")
+        expect(fetch(INTERNET).startswith(TUNNEL_PREFIX[case]), "the ruled name's address is not routed into the tunnel")
+        # The network hands out another resolver: the service follows it at its next check.
+        own_dns(OWN_DNS_LATER)
+        deadline, own = time.time() + 45, []
+        while time.time() < deadline:
+            probe = f"change-{int(time.time())}.mastervpn.test"
+            _, own = split_lookups([OWN_DNS, OWN_DNS_LATER], {probe: None})
+            if (OWN_DNS_LATER, probe) in own:
+                break
+            time.sleep(5)
+        expect(own and all(server == OWN_DNS_LATER for server, _ in own), f"lookups after the change went to {own}")
+        expect(OTHER_ADDRESS not in lookup(OTHER, OWN_DNS_LATER), "an app reached the new resolver directly")
+        names_done()
+    finally:
+        own_dns()
+
+
+def case_split_dns_full(case):
+    """Split DNS on a full tunnel: names under this computer's search domain use its own resolver,
+    outside the tunnel; every other name the tunnel's."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    own_dns(OWN_DNS, OWN_SUFFIX)
+    try:
+        connected(case, everything_but_lan(), allow_lan=True, domains=None,
+                  dns={"split": True, "blockAppDns": False, "servers": []})
+        local = f"printer.{OWN_SUFFIX}"
+        tunnel, own = split_lookups([OWN_DNS], {OTHER: OTHER_ADDRESS, local: None})
+        expect(OTHER in tunnel and all(name != OTHER for _, name in own), f"{OTHER} did not go to the tunnel's resolver alone")
+        expect((OWN_DNS, local) in own and local not in tunnel, f"{local} did not go to {OWN_DNS} alone")
+        expect(fetch(INTERNET).startswith(TUNNEL_PREFIX[case]), "the internet page left outside the tunnel")
+        names_done()
+    finally:
+        own_dns()
+
+
+def case_block_app_dns(case):
+    """Block app DNS: the forwarder answers "no such name" for DNS-over-HTTPS hosts and asks no
+    server; other names resolve through the tunnel."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    connected(case, ["10.200.0.0/24"], dns={"split": False, "blockAppDns": True, "servers": []})
+    blocked = ["dns.google", "chrome.cloudflare-dns.com"]
+    name_capture("start")
+    answers = {name: lookup(name) for name in blocked}
+    probe = lookup("probe.mastervpn.test")
+    time.sleep(2)
+    tunnel, _, outside = name_capture("stop")
+    for name, answer in answers.items():
+        expect(answer.startswith("ERR") and "not exist" in answer, f"{name} was not refused as no such name: {answer[:200]}")
+    expect("10.200.0.2" in probe, f"probe.mastervpn.test did not resolve: {probe[:200]}")
+    expect("probe.mastervpn.test" in tunnel, "the probe did not go to the tunnel's resolver")
+    asked = [name for name in tunnel if any(name == host or name.endswith("." + host) for host in blocked)]
+    expect(not asked, f"the tunnel's resolver was asked for {asked}")
+    expect(not outside, f"name lookups left outside the tunnel: {outside[:4]}")
     names_done()
 
 
@@ -680,6 +815,9 @@ CASES = {
     "challenge": case_challenge,
     "names-tunnel": case_names_tunnel,
     "names-direct": case_names_direct,
+    "split-dns": case_split_dns,
+    "split-dns-full": case_split_dns_full,
+    "block-app-dns": case_block_app_dns,
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
@@ -697,29 +835,20 @@ def applies(protocol, case):
     return protocol in SUPPORTED
 
 
-def main():
-    global LAB, SSH, PEER, NAT, HOSTS_BASELINE
-    parser = argparse.ArgumentParser()
+def lab_arguments(parser):
     parser.add_argument("--lab-dir", default=r"C:\py\lab")
     parser.add_argument("--ssh", default=r"ssh -i C:\py\labkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ConnectTimeout=8 -o BatchMode=yes lab@172.31.1.2")
     parser.add_argument("--peer", default="sudo RA_MODE=vm bash /home/lab/remote-access-peer.sh",
                         help="how the server runs remote-access-peer.sh")
-    parser.add_argument("--nat", action="store_true",
-                        help="the servers see the client as behind a NAT router; default: IKEv2 and L2TP, the traffic cases")
-    parser.add_argument("--protocol", action="append", choices=list(PROFILES), help="default: all")
-    parser.add_argument("--case", action="append", choices=list(CASES), help="default: all")
-    parser.add_argument("--list", action="store_true")
-    args = parser.parse_args()
-    if args.list:
-        print("protocols:", *PROFILES)
-        print("cases:", *CASES)
-        return 0
-    LAB, SSH, PEER, NAT = Path(args.lab_dir), args.ssh.split(), args.peer, args.nat
-    protocols = args.protocol or (list(SERVER_CONNECTION) if NAT else list(PROFILES))
-    cases = args.case or (["connect", "full", "server-down", "transfer", "rekey"] if NAT else list(CASES))
+
+
+def prepare(args, nat=False):
+    """Checks the lab and readies it for a run: the server's outage and NAT switches, the lab name
+    in the hosts file and the lab CA among the trusted roots (`trust("off")` at the end)."""
+    global LAB, SSH, PEER, NAT, HOSTS_BASELINE
+    LAB, SSH, PEER, NAT = Path(args.lab_dir), args.ssh.split(), args.peer, nat
     peer("outage off")
     peer("nat on" if NAT else "nat off")
-    failures = 0
     # The lab's name resolves through the hosts file, which a session must leave as it found it.
     text = HOSTS.read_text(errors="replace")
     if NAME not in text:
@@ -736,9 +865,28 @@ def main():
         time.sleep(5)
     if not clock.isdigit() or abs(int(clock) - time.time()) > 120:
         sys.exit(f"this computer's clock and the lab server's differ (server {clock}, here {int(time.time())}): set the time first")
-    if status()["phase"] == "disconnected" and fetch(INTERNET) != DIRECT_EXIT:
+    if fetch(INTERNET) != DIRECT_EXIT and phase() in ("disconnected", None):
         sys.exit(f"the internet page is not reachable directly ({fetch(INTERNET)!r}): check the lab card's default route")
     trust("on")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    lab_arguments(parser)
+    parser.add_argument("--nat", action="store_true",
+                        help="the servers see the client as behind a NAT router; default: IKEv2 and L2TP, the traffic cases")
+    parser.add_argument("--protocol", action="append", choices=list(PROFILES), help="default: all")
+    parser.add_argument("--case", action="append", choices=list(CASES), help="default: all")
+    parser.add_argument("--list", action="store_true")
+    args = parser.parse_args()
+    if args.list:
+        print("protocols:", *PROFILES)
+        print("cases:", *CASES)
+        return 0
+    protocols = args.protocol or (list(SERVER_CONNECTION) if args.nat else list(PROFILES))
+    cases = args.case or (["connect", "full", "server-down", "transfer", "rekey"] if args.nat else list(CASES))
+    prepare(args, args.nat)
+    failures = 0
     for protocol in protocols:
         for case in cases:
             if not applies(protocol, case):

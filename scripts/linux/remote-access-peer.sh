@@ -104,7 +104,9 @@ NFT
   head -c 8388608 /dev/urandom > "$dir/www/big.bin"
   sha256sum < "$dir/www/big.bin" | cut -d' ' -f1 > "$dir/www/big.sha256"
   (in_srv python3 -m http.server 8080 --bind 10.200.0.2 --directory "$dir/www" > "$dir/inside.log" 2>&1 & echo $! > "$dir/inside.pid")
-  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
+  # In VM mode the Windows harness also asks the gateway address 172.31.1.3 directly (split DNS).
+  also=(); [[ $mode == ns ]] || also=(--also 172.31.1.3)
+  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" "${also[@]}" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
   cat > "$dir/echo.py" <<'PY'
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
