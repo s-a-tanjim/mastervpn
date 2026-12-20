@@ -19,7 +19,7 @@
 //! | --- | --- | --- | --- |
 //! | 15 | permit | local interface = tunnel LUID | all four |
 //! | 14 | permit | loopback flag | all four |
-//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports and GRE, any program | connect (+ recv for UDP and IP protocols) of its family |
+//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program | connect (+ recv for UDP and IP protocols) of its family |
 //! | 13 | permit | name sets, split DNS: this computer's own DNS servers, port 53, UDP or TCP, the service only | all four |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
 //! | 12 | block | name sets: learned tunnel-ruled addresses | all four |

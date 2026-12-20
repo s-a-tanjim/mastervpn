@@ -49,6 +49,9 @@ FORWARDER = "127.77.77.53"
 LAB_CARD = "Ethernet 2"
 OWN_DNS, OWN_DNS_LATER, OWN_SUFFIX = "172.31.1.3", "172.31.1.2", "home.mastervpn.test"
 OTHER, OTHER_ADDRESS = "other.mastervpn.test", "198.51.100.9"
+# The servers also answer behind the lab gateway, where a full tunnel's own routes cover them.
+LAB_GATEWAY, LAB_GATEWAY6 = "172.31.1.3", "2001:db8:97::1"
+FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
 DIRECT_EXIT = "exit=172.31.1.1"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
                  "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205."}
@@ -732,7 +735,7 @@ V6_PAGE = "http://[2606:4700::1]:8080/"
 def v6_lab(state):
     """A fake IPv6 internet: the server answers 2606:4700::1 and is this VM's IPv6 default gateway."""
     if state == "up":
-        server("sudo ip -6 addr add 2001:db8:97::1/64 dev enp0s8 nodad; sudo ip -6 addr add 2606:4700::1/128 dev lo; "
+        server(f"sudo ip -6 addr add 2001:db8:97::1/64 dev enp0s8 nodad; sudo ip -6 addr add 2606:4700::1/128 dev lo; sudo ip -6 addr add {FAR6}/128 dev lo; "
                "sudo systemd-run --quiet --unit=ra-v6http python3 -m http.server --bind 2606:4700::1 8080 --directory /tmp")
         powershell("New-NetIPAddress -InterfaceAlias 'Ethernet 2' -IPAddress 2001:db8:97::2 -PrefixLength 64 | Out-Null; "
                    "New-NetRoute -DestinationPrefix ::/0 -InterfaceAlias 'Ethernet 2' -NextHop 2001:db8:97::1 -RouteMetric 0 | Out-Null")
@@ -740,7 +743,8 @@ def v6_lab(state):
     else:
         powershell("Get-NetRoute -DestinationPrefix ::/0 -InterfaceAlias 'Ethernet 2' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false; "
                    "Remove-NetIPAddress -IPAddress 2001:db8:97::2 -Confirm:$false -ErrorAction SilentlyContinue")
-        server("sudo systemctl stop ra-v6http; sudo ip -6 addr del 2606:4700::1/128 dev lo; sudo ip -6 addr del 2001:db8:97::1/64 dev enp0s8; true")
+        server(f"sudo systemctl stop ra-v6http; sudo ip -6 addr del 2606:4700::1/128 dev lo; sudo ip -6 addr del {FAR6}/128 dev lo; "
+               "sudo ip -6 addr del 2001:db8:97::1/64 dev enp0s8; true")
 
 
 def case_ipv6_block(case):
@@ -779,6 +783,92 @@ def case_transfer(case):
     expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
     time.sleep(2)
     expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def far_source(case, address):
+    """The case's profile with its server at `address`. IKEv2 dials by name: see point_name."""
+    source = PROFILES[case]()[0]
+    if case == "wireguard":
+        return source.replace(f"Endpoint = {SERVER}:", f"Endpoint = {f'[{address}]' if ':' in address else address}:")
+    if case.startswith("openvpn"):
+        return source.replace(f"remote {SERVER} ", f"remote {address} ")
+    if case.startswith("ikev2"):
+        return source
+    return json.dumps({**json.loads(source), "server": address})
+
+
+def point_name(address):
+    """The lab's server name resolves to `address` through the hosts file, which becomes the baseline
+    a session must leave behind."""
+    global HOSTS_BASELINE
+    lines = [line for line in HOSTS.read_text(errors="replace").splitlines()
+             if not re.fullmatch(rf"\s*\S+\s+{re.escape(NAME)}\s*", line)]
+    HOSTS.write_text("\n".join(lines + [f"{address} {NAME}"]) + "\n")
+    HOSTS_BASELINE = HOSTS.read_text(errors="replace")
+    powershell("Clear-DnsClientCache")
+
+
+def next_hop(address):
+    return powershell(f"(Find-NetRoute -RemoteIPAddress {address} | Where-Object NextHop | Select-Object -First 1).NextHop").strip()
+
+
+def soak(case, seconds=30):
+    """The session stays up and traffic keeps flowing through the tunnel."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        current = status()
+        expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']} during the soak")
+        page = fetch(INTERNET, 5)
+        expect(page.startswith(TUNNEL_PREFIX[case]), f"internet page {page!r} during the soak, expected {TUNNEL_PREFIX[case]}*")
+        time.sleep(3)
+
+
+def far_session(case, address, destinations, check=None):
+    """A full tunnel to the server at `address`, which those routes cover: the carrier must keep to
+    the physical route, or it loops into the tunnel and the session stalls."""
+    if case.startswith("ikev2"):
+        point_name(address)
+    try:
+        connected(case, destinations, allow_lan=True, source=far_source(case, address))
+        soak(case)
+        expect(fetch(INSIDE) == "hello through remote access", "the inside page is not reachable")
+        if check:
+            check()
+        final = disconnect()
+        expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
+    finally:
+        if case.startswith("ikev2"):
+            # The session pins the name in the hosts file until it ends.
+            if phase() not in ("disconnected", None):
+                disconnect()
+            point_name(SERVER)
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+    expect(fetch(INTERNET) == DIRECT_EXIT, "direct path did not return after disconnect")
+
+
+def case_far_server(case):
+    """Full tunnel to a server behind the lab gateway, not on this computer's network."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    hop = next_hop(FAR)
+    expect(hop == LAB_GATEWAY, f"{FAR} is not reached through the lab gateway: next hop {hop!r}")
+    far_session(case, FAR, everything_but_lan())
+
+
+def case_far_server_v6(case):
+    """The same over IPv6, with all of IPv6 selected: the carrier's IPv6 server is excepted, and
+    nothing else leaves on IPv6."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    v6_lab("up")
+    try:
+        hop = next_hop(FAR6)
+        expect(hop == LAB_GATEWAY6, f"{FAR6} is not reached through the lab gateway: next hop {hop!r}")
+        far_session(case, FAR6, everything_but_lan() + ["::/0"],
+                    lambda: expect(fetch(V6_PAGE, 5).startswith("ERR"), "IPv6 traffic left outside the tunnel"))
+        after = fetch(V6_PAGE, 5)
+        expect("Directory listing" in after or after.startswith("<!DOCTYPE"), f"IPv6 did not return after disconnect: {after[:80]}")
+    finally:
+        v6_lab("down")
 
 
 def case_rekey(case):
@@ -822,6 +912,8 @@ CASES = {
     "split-dns": case_split_dns,
     "split-dns-full": case_split_dns_full,
     "block-app-dns": case_block_app_dns,
+    "far-server": case_far_server,
+    "far-server-v6": case_far_server_v6,
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
@@ -829,6 +921,7 @@ APPLIES = {
     "challenge": {"openvpn-crv1"},
     "untrusted-ca": {"ikev2-eap"},
     "unsupported": {"ikev2-cert", "ikev2-psk"},
+    "far-server-v6": {"wireguard", "openvpn"},
 }
 SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "wireguard", "openvpn"}
 

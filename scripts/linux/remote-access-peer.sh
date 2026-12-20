@@ -26,6 +26,9 @@ set -euo pipefail
 dir=/var/tmp/ra-peer
 here=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")")
 server_ip=172.31.1.2
+# VM mode: the servers also answer on an address behind the client's default gateway (this VM),
+# which a full tunnel's own routes cover. The client must keep its carrier off the tunnel.
+far_ip=198.18.0.2
 client_ip=172.31.1.1
 nat_ip=172.31.1.77
 server_name=vpn.lab.test
@@ -39,6 +42,10 @@ challenge_code=246810
 
 mode=${RA_MODE:-ns}
 nic=${RA_NIC:-enp0s8}
+
+# Where the servers listen: the far address too in VM mode.
+if [[ $mode == ns ]]; then ike_addrs=$server_ip; l2tp_listen=$server_ip; pptp_bind="bind $server_ip"
+else ike_addrs="$server_ip, $far_ip"; l2tp_listen=0.0.0.0; pptp_bind=""; fi
 
 in_srv() { if [[ $mode == ns ]]; then ip netns exec rasrv "$@"; else "$@"; fi; }
 in_net() { if [[ $mode == ns ]]; then ip netns exec rainet "$@"; else "$@"; fi; }
@@ -63,6 +70,7 @@ up() {
     ip addr add 172.31.1.3/24 dev "$nic"
     ip addr add 10.200.0.2/32 dev lo
     ip addr add 203.0.113.10/32 dev lo
+    ip addr add "$far_ip/32" dev lo
     sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
     # As in the namespace lab: replies to IKEv2 virtual addresses carry the "inside" address.
     ip route add 10.201.0.0/24 via 172.31.1.1 dev "$nic" src 10.200.0.2 onlink
@@ -151,7 +159,7 @@ CONF
 connections {
   eap {
     version = 2
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     pools = pool-eap
     send_cert = always
     # The last proposals are what Windows' built-in IKEv2 client offers: it cannot be told to use more.
@@ -174,7 +182,7 @@ connections {
   }
   cert {
     version = 2
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     pools = pool-cert
     send_cert = always
     proposals = aes256-sha256-modp2048,aes128-sha256-modp2048
@@ -197,7 +205,7 @@ connections {
   }
   psk {
     version = 2
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     pools = pool-psk
     proposals = aes256-sha256-modp2048,aes128-sha256-modp2048
     local {
@@ -217,7 +225,7 @@ connections {
   }
   l2tp {
     version = 1
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     proposals = aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048,aes128-sha1-modp1024,3des-sha1-modp1024
     local {
       auth = psk
@@ -229,7 +237,7 @@ connections {
     children {
       l2tp {
         mode = transport
-        local_ts = $server_ip[udp/1701]
+        local_ts = dynamic[udp/1701]
         remote_ts = 0.0.0.0/0[udp/1701]
         esp_proposals = aes256-sha256,aes256-sha1,aes128-sha1,3des-sha1
       }
@@ -295,7 +303,7 @@ require-mppe-128
 CONF
   cat > "$dir/xl2tpd.conf" <<CONF
 [global]
-listen-addr = $server_ip
+listen-addr = $l2tp_listen
 port = 1701
 auth file = $dir/chap-secrets
 debug state = yes
@@ -315,7 +323,7 @@ CONF
 option $dir/options.pptpd
 localip 10.200.0.2
 remoteip 10.203.0.100-110
-bind $server_ip
+$pptp_bind
 pidfile $dir/pptpd.pid
 CONF
   # pppd reads its secrets from /etc/ppp/chap-secrets.
@@ -367,8 +375,9 @@ CHECK
     cat > "$dir/openvpn.conf" <<OVPN
 dev ovpn0
 dev-type tun
-proto udp
-local $server_ip
+# Every address, IPv4 and IPv6; replies leave from the address that was asked.
+proto udp6
+multihome
 port 1194
 topology subnet
 server 10.205.0.0 255.255.255.0
@@ -502,6 +511,7 @@ down() {
     ip route del 10.201.0.0/24 2>/dev/null || true
     ip addr del 10.200.0.2/32 dev lo 2>/dev/null || true
     ip addr del 203.0.113.10/32 dev lo 2>/dev/null || true
+    ip addr del "$far_ip/32" dev lo 2>/dev/null || true
     ip addr del "$server_ip/24" dev "$nic" 2>/dev/null || true
     ip xfrm policy flush 2>/dev/null || true
     ip xfrm state flush 2>/dev/null || true

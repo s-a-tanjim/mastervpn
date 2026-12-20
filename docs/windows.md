@@ -30,7 +30,7 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | --- | --- | --- |
 | 15 | permit | tunnel interface |
 | 14 | permit | loopback |
-| 13 | permit | server: WireGuard UDP endpoints and RAS ports (UDP 500, 4500, 1701, TCP 1723, GRE), any program; OpenVPN server, `mastervpn-service.exe` only |
+| 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, TCP 1723, GRE), any program; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers on port 53, `mastervpn-service.exe` only |
 | 12 | block | outbound port 53, 853, 5353, 5355; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
