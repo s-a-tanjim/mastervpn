@@ -17,6 +17,11 @@
 # charon for IKEv2 (build-strongswan.sh), as its own component
 # com.mastervpn.strongswan. UNVERIFIED: that path has never been built.
 # Without it the controller offers L2TP but not IKEv2.
+#
+# With MASTERVPN_BUNDLE_OPENVPN=1 the controller component also carries the
+# OpenVPN engine, libmastervpn_openvpn.dylib (build-openvpn.sh), beside the
+# controller. UNVERIFIED: that path has never been built. Without it the
+# controller does not offer OpenVPN.
 set -eu
 
 if [ -z "${MASTERVPN_MACOS_CLIENT_REQUIREMENT:-}" ]; then
@@ -42,6 +47,12 @@ mkdir -p "$stage/controller/Library/PrivilegedHelperTools" "$stage/controller/Li
 install -m 755 "$root/target/release/mastervpn-service" "$stage/controller/Library/PrivilegedHelperTools/mastervpn-service"
 install -m 755 "$root/packaging/macos/uninstall.sh" "$stage/controller/Library/PrivilegedHelperTools/mastervpn-uninstall.sh"
 install -m 644 "$root/packaging/macos/com.mastervpn.controller.plist" "$stage/controller/Library/LaunchDaemons/com.mastervpn.controller.plist"
+
+# 1a. Optional: the OpenVPN engine, loaded by the controller from beside itself.
+if [ "${MASTERVPN_BUNDLE_OPENVPN:-0}" = 1 ]; then
+  dylib="$("$root/packaging/macos/build-openvpn.sh" | tail -n 1)"
+  install -m 755 "$dylib" "$stage/controller/Library/PrivilegedHelperTools/libmastervpn_openvpn.dylib"
+fi
 
 # 1b. Optional: strongSwan's charon, a separate GPL program the controller starts.
 strongswan_choice=""

@@ -24,23 +24,34 @@
 //! | systemd unit | a launchd daemon (`packaging/macos`) |
 //! | private `charon-systemd` on an xfrm link | the bundled charon with kernel-libipsec on a utun ([`remote`]) |
 //! | charon + `xl2tpd` + `pppd` | a System Configuration L2TP service on a ppp link ([`remote`]) |
+//! | OpenVPN 3 Core on a TUN fd, socket marked | the same Core as a dylib on our utun, socket bound with `IP_BOUND_IF` ([`openvpn`]) |
+//! | `pppd` + `pptp` | our own client (`mastervpn-pptp`) on our utun ([`remote`]) |
+//! | DNS forwarder on a 127.77.x.y address; nftables sets; marked direct DNS | the same forwarder ([`crate::names`]) on the lo0 alias 127.77.77.53; pf tables; direct DNS bound to the physical interface and passed for root ([`names`]) |
 //!
-//! IKEv2 and L2TP are UNVERIFIED beyond type checks and the unit tests of
-//! `remote_access_macos`: CI has not built the bundled charon or run either
-//! against a server. Not built: OpenVPN, PPTP, name rules and split DNS.
-//! Requests that need them are refused.
+//! CI also runs OpenVPN (UDP and TCP, against an OpenVPN 2 server), PPTP
+//! (against the crate's test peer) and name rules, split DNS and blocking app
+//! DNS (mDNSResponder uses the loopback forwarder; pf's `user` match passes
+//! the controller's direct queries and blocks others') on the same runner.
+//! IKEv2 and L2TP are UNVERIFIED beyond type checks and unit tests: CI has not
+//! built the bundled charon or run either against a server.
 
 mod authorization;
 pub(crate) mod changes;
 mod commands;
+mod dylib;
 mod dynamic_store;
 mod guard;
+mod names;
 mod net;
+mod openvpn;
+mod openvpn_engine;
 mod remote;
 pub mod service;
 mod store;
 mod tunnel;
+mod utun;
 
+pub use openvpn::OpenVpnConfiguration;
 pub use tunnel::Configuration;
 
 /// Addresses on this computer's interfaces other than MasterVPN's own, for

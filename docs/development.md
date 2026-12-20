@@ -76,7 +76,7 @@ New Tauri commands go in `apps/desktop/src-tauri/build.rs`, which generates thei
 | Browser | `tests/ui` | `npm run test:e2e` |
 | Python fixtures | `scripts/test_*.py`, `scripts/linux/test_*.py` | `python3 <file>` |
 | Native OpenVPN | `experiments/openvpn` (CTest) | see below |
-| Privileged harnesses | `scripts/linux/*-smoke.sh`, `scripts/macos/smoke.py` | disposable VM or CI only |
+| Privileged harnesses | `scripts/linux/*-smoke.sh`, `scripts/macos/*smoke.py` | disposable VM or CI only |
 
 Tests use an injected credential store and never touch the real keychain.
 
@@ -144,7 +144,7 @@ bash scripts/linux/lab-bundle.sh   # target/mastervpn-lab.tar.gz for a VM on the
 | Workflow | Trigger | Does |
 | --- | --- | --- |
 | `check.yml` | pull requests (not docs), manual | Format, build, types, unit tests, Clippy, `npm audit --omit=dev` on Linux/Windows/macOS. Linux adds `linux-lab` desktop tests, dependency inventories, controller IPC smoke, package checks and Playwright. `windows-packages` builds the OpenVPN DLL and unsigned MSI. `linux-lab` runs the privileged WireGuard and OpenVPN harnesses, fuzzing and sanitizers |
-| `macos-smoke.yml` | PRs touching controller code | `scripts/macos/smoke.py` under sudo against a loopback WireGuard peer, then package install/update/uninstall |
+| `macos-smoke.yml` | PRs touching controller code | `scripts/macos/smoke.py` under sudo against a loopback WireGuard peer, then package install/update/uninstall. `openvpn` builds the OpenVPN dylib and runs `scripts/macos/openvpn-smoke.py` against a loopback OpenVPN server; `pptp` runs `scripts/macos/pptp-smoke.py` against the `pptp_peer` example |
 | `macos-probe.yml` | its own files, manual | Reports which privileged macOS operations work on a hosted runner |
 | `native-unverified.yml` | manual | Swift package build and tests in `native/macos` |
 | `release.yml` | `v*` tags, manual | Linux packages and APT repositories, macOS package, Windows MSI, install tests, signing, GitHub release |

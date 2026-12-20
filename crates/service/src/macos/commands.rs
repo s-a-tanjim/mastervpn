@@ -10,6 +10,9 @@ use tokio::process::Command;
 pub(super) const IFCONFIG: &str = "/sbin/ifconfig";
 pub(super) const ROUTE: &str = "/sbin/route";
 pub(super) const PFCTL: &str = "/sbin/pfctl";
+pub(super) const NETSTAT: &str = "/usr/sbin/netstat";
+pub(super) const DSCACHEUTIL: &str = "/usr/bin/dscacheutil";
+pub(super) const KILLALL: &str = "/usr/bin/killall";
 
 const LIMIT: Duration = Duration::from_secs(5);
 

@@ -130,8 +130,9 @@ describe("remote-access connect", () => {
   });
 
   it("shows why a profile cannot run here and disables Connect", () => {
-    const html = render(options("PPTP", { unavailable: "macOS has no PPTP." }));
-    expect(html).toContain("macOS has no PPTP.");
+    const reason = "Windows chooses its own IKEv2 algorithms.";
+    const html = render(options("IKEv2", { unavailable: reason }));
+    expect(html).toContain(reason);
     expect(html).toMatch(/<button[^>]*disabled[^>]*>.*Connect<\/button>/s);
   });
 

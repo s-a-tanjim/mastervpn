@@ -41,8 +41,16 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("{}", serde_json::to_string_pretty(&status)?);
         }
         ["logs"] | ["logs", "--follow"] => runtime()?.block_on(print_logs(args.len() == 2))?,
-        ["connect", "--profile-id", id, "--revision", revision] => {
+        [
+            "connect",
+            "--profile-id",
+            id,
+            "--revision",
+            revision,
+            options @ ..,
+        ] => {
             use std::io::Read;
+            let (destinations, dns, domains) = connect_options(options)?;
             let revision = revision.parse()?;
             mastervpn_core::connection::ProfileRef::new(id, revision)?;
             let mut source = zeroize::Zeroizing::new(String::new());
@@ -55,14 +63,14 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
             let status = runtime()?.block_on(mastervpn_ipc::client::request(
                 mastervpn_ipc::Command::Connect {
-                    dns: None,
+                    dns,
                     profile_id: (*id).into(),
                     profile_revision: revision,
                     source,
                     allow_bootstrap_dns: false,
-                    destinations: None,
+                    destinations,
                     allow_lan: false,
-                    domains: None,
+                    domains,
                 },
             ))?;
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -93,6 +101,68 @@ fn run() -> Result<(), Box<dyn Error>> {
                     profile_id: (*id).into(),
                     profile_revision: revision,
                     configuration,
+                },
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        [
+            "connect-remote-access",
+            "--profile-id",
+            id,
+            "--revision",
+            revision,
+        ] => {
+            use std::io::Read;
+            let revision = revision.parse()?;
+            mastervpn_core::connection::ProfileRef::new(id, revision)?;
+            let mut input = zeroize::Zeroizing::new(String::new());
+            let limit = mastervpn_ipc::frame::MAX_MESSAGE_BYTES;
+            std::io::stdin()
+                .lock()
+                .take((limit + 1) as u64)
+                .read_to_string(&mut input)?;
+            if input.len() > limit {
+                return Err("The remote-access input exceeds the message limit.".into());
+            }
+            let configuration =
+                serde_json::from_str(&input).map_err(|_| "Invalid remote-access input JSON.")?;
+            let status = runtime()?.block_on(mastervpn_ipc::client::request(
+                mastervpn_ipc::Command::ConnectRemoteAccess {
+                    profile_id: (*id).into(),
+                    profile_revision: revision,
+                    configuration,
+                },
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        ["authentication", "--session", id] => {
+            let prompt =
+                runtime()?.block_on(mastervpn_ipc::client::authentication((*id).into()))?;
+            println!("{}", serde_json::to_string_pretty(&prompt)?);
+        }
+        [
+            "answer-authentication",
+            "--session",
+            id,
+            "--challenge",
+            challenge,
+        ] => {
+            use std::io::Read;
+            let mut response = zeroize::Zeroizing::new(String::new());
+            std::io::stdin()
+                .lock()
+                .take(4097)
+                .read_to_string(&mut response)?;
+            if response.len() > 4096 {
+                return Err("The response exceeds 4 KiB.".into());
+            }
+            let response =
+                zeroize::Zeroizing::new(response.trim_end_matches(['\r', '\n']).to_owned());
+            let status = runtime()?.block_on(mastervpn_ipc::client::request(
+                mastervpn_ipc::Command::AnswerAuthentication {
+                    session_id: (*id).into(),
+                    challenge_id: (*challenge).into(),
+                    response,
                 },
             ))?;
             println!("{}", serde_json::to_string_pretty(&status)?);
@@ -219,7 +289,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         },
         ["--help"] | ["-h"] => println!(
-            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
+            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service authentication --session <uuid>\nmastervpn-service answer-authentication --session <uuid> --challenge <id> < response\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
         ),
         _ => {
             return Err(
@@ -292,4 +362,38 @@ fn maintenance_protocol() -> u32 {
     {
         0
     }
+}
+
+/// `connect`'s optional routing and DNS choices, as the desktop sends them.
+#[allow(clippy::type_complexity)]
+fn connect_options(
+    options: &[&str],
+) -> Result<
+    (
+        Option<Vec<String>>,
+        Option<mastervpn_core::model::DnsChoice>,
+        Option<mastervpn_ipc::DomainSelection>,
+    ),
+    Box<dyn Error>,
+> {
+    let mut destinations: Option<Vec<String>> = None;
+    let mut dns: Option<mastervpn_core::model::DnsChoice> = None;
+    let mut domains: Option<mastervpn_ipc::DomainSelection> = None;
+    let mut rest = options.iter();
+    while let Some(option) = rest.next() {
+        let mut value = || {
+            rest.next()
+                .map(|value| (*value).to_owned())
+                .ok_or_else(|| format!("{option} needs a value."))
+        };
+        match *option {
+            "--destination" => destinations.get_or_insert_default().push(value()?),
+            "--tunnel-name" => domains.get_or_insert_default().tunnel.push(value()?),
+            "--direct-name" => domains.get_or_insert_default().direct.push(value()?),
+            "--split-dns" => dns.get_or_insert_default().split = true,
+            "--block-app-dns" => dns.get_or_insert_default().block_app_dns = true,
+            _ => return Err(format!("Unknown option {option}.").into()),
+        }
+    }
+    Ok((destinations, dns, domains))
 }

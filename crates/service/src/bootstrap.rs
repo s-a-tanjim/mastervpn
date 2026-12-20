@@ -70,7 +70,7 @@ pub async fn resolve(
 
 /// The approved lookup for an OpenVPN remote that names its server: the first
 /// answer the remote's transport family allows, pinned for the session.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub async fn resolve_remote(
     remote: &mastervpn_core::openvpn::remote::Remote,
     cancel: &watch::Receiver<bool>,

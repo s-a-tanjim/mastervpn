@@ -14,12 +14,18 @@ use super::{
     commands::{self, PFCTL, run},
     store::write_private,
 };
+use crate::names::{
+    darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE, parse_table, table_file},
+    state::{DomainState, GuardSets, guard_sets},
+};
 use ipnet::IpNet;
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Evaluated by the stock `anchor "com.apple/*"` rule in `/etc/pf.conf`.
@@ -40,6 +46,10 @@ pub(super) struct Policy {
     pub scope: Scope,
     /// Peer endpoints, reachable on the physical network over UDP.
     pub endpoints: Vec<SocketAddr>,
+    /// Servers reached over TCP: OpenVPN over TCP, PPTP's control channel.
+    pub tcp_endpoints: Vec<SocketAddr>,
+    /// Hosts that GRE may reach (a PPTP server's data channel).
+    pub gre: Vec<IpAddr>,
     /// Hosts that ESP may reach unencapsulated (an L2TP server's IPsec).
     pub esp: Vec<IpAddr>,
     /// Local networks the user left off the tunnel.
@@ -47,6 +57,16 @@ pub(super) struct Policy {
     /// Resolver ports are blocked off the tunnel, before the local networks
     /// are passed, so a LAN resolver cannot answer: the tunnel has DNS.
     pub block_dns: bool,
+    /// Learned addresses kept in pf tables, for name rules and split DNS.
+    pub names: Option<Names>,
+}
+
+/// The forwarder's tables: tunnel-ruled addresses are blocked off the tunnel,
+/// direct-ruled ones pass outside it, and with split DNS root (the
+/// controller's forwarder) may ask this computer's own DNS servers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Names {
+    pub split: bool,
 }
 
 /// Classic DNS, DNS over TLS, multicast DNS and LLMNR, as on Linux and
@@ -108,12 +128,28 @@ pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
             endpoint.port()
         );
     }
-    for host in &policy.esp {
-        let family = if host.is_ipv4() { "inet" } else { "inet6" };
-        let _ = writeln!(rules, "pass out quick {family} proto esp to {host}");
+    for endpoint in &policy.tcp_endpoints {
+        let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
+        let _ = writeln!(
+            rules,
+            "pass out quick {family} proto tcp to {} port {}",
+            endpoint.ip(),
+            endpoint.port()
+        );
+    }
+    for (protocol, hosts) in [("esp", &policy.esp), ("gre", &policy.gre)] {
+        for host in hosts {
+            let family = if host.is_ipv4() { "inet" } else { "inet6" };
+            let _ = writeln!(rules, "pass out quick {family} proto {protocol} to {host}");
+        }
     }
     for tunnel in tunnels {
         let _ = writeln!(rules, "pass out quick on {tunnel} all");
+    }
+    // Tables are not declared: pf creates them when a rule names them, and a
+    // reload must not empty them. [`Guard`] re-asserts their contents.
+    if policy.names.is_some() {
+        let _ = writeln!(rules, "block drop out quick to <{TUNNEL_TABLE}>");
     }
     // With local network access the user wants the LAN, which on a Mac means
     // Bonjour: AirPlay, AirPrint and `.local` names. Only mDNS to its groups
@@ -132,11 +168,20 @@ pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
             );
         }
     }
+    if policy.names.is_some_and(|names| names.split) {
+        let _ = writeln!(
+            rules,
+            "pass out quick proto {{ udp tcp }} to <{DNS_TABLE}> port 53 user 0"
+        );
+    }
     if policy.block_dns {
         let _ = writeln!(
             rules,
             "block drop out quick proto {{ udp tcp }} to any port {DNS_PORTS}"
         );
+    }
+    if policy.names.is_some() {
+        let _ = writeln!(rules, "pass out quick to <{DIRECT_TABLE}>");
     }
     for network in &policy.local {
         let _ = writeln!(rules, "pass out quick {} to {network}", family(network));
@@ -202,6 +247,8 @@ pub(super) struct Guard {
     /// and normalises rules, so the listing is compared with itself, never with
     /// the text we wrote.
     loaded: String,
+    /// The session's learned addresses, which the tables must hold.
+    domains: Option<Arc<DomainState>>,
 }
 
 impl Guard {
@@ -214,6 +261,7 @@ impl Guard {
             policy: policy.clone(),
             tunnels: Vec::new(),
             loaded: String::new(),
+            domains: None,
         };
         if !anchor_evaluated().await? {
             return Err(GuardError::Platform(io::Error::other(
@@ -259,7 +307,62 @@ impl Guard {
             return Err(io::Error::other("pf did not report the rules it loaded"));
         }
         self.loaded = normalise(&shown.stdout);
+        self.reassert().await
+    }
+
+    /// Ties the tables to the session's learned addresses and fills them.
+    pub(super) async fn attach_domains(&mut self, state: Arc<DomainState>) -> io::Result<()> {
+        if self.policy.names.is_none() {
+            return Err(io::Error::other("the guard has no name-rule tables"));
+        }
+        self.domains = Some(state);
+        self.reassert().await
+    }
+
+    /// Replaces each table's contents with the learned sets, holding the
+    /// settled lock so no answer changes them meanwhile.
+    async fn reassert(&self) -> io::Result<()> {
+        let Some(state) = &self.domains else {
+            return Ok(());
+        };
+        let learned = state.lock().await;
+        let sets = guard_sets(&learned, state);
+        for (table, addresses) in tables(&sets) {
+            let path = self.directory.join(format!("table-{table}"));
+            write_private(&path, &table_file(addresses))?;
+            let file = path.to_string_lossy().into_owned();
+            let replaced = run(
+                PFCTL,
+                &["-a", ANCHOR, "-t", table, "-T", "replace", "-f", &file],
+            )
+            .await;
+            let _ = std::fs::remove_file(&path);
+            let replaced = replaced?;
+            if !replaced.success {
+                return Err(commands::failed("pfctl -T replace", &replaced));
+            }
+        }
         Ok(())
+    }
+
+    /// Each table holds exactly the learned sets.
+    async fn tables_match(&self, state: &DomainState) -> bool {
+        state
+            .read_consistent(|learned| {
+                let sets = guard_sets(&learned, state);
+                async move {
+                    for (table, addresses) in tables(&sets) {
+                        let shown = run(PFCTL, &["-a", ANCHOR, "-t", table, "-T", "show"]).await?;
+                        let wanted: BTreeSet<IpAddr> = addresses.iter().copied().collect();
+                        if !shown.success || parse_table(&shown.stdout) != Some(wanted) {
+                            return Ok(false);
+                        }
+                    }
+                    Ok::<_, io::Error>(true)
+                }
+            })
+            .await
+            .unwrap_or(false)
     }
 
     pub(super) async fn permit_tunnel(&mut self, interface: &str) -> io::Result<()> {
@@ -294,11 +397,23 @@ impl Guard {
             && normalise(&shown.stdout) == self.loaded
             && pf_enabled().await.unwrap_or(false)
             && anchor_evaluated().await.unwrap_or(false)
+            && match &self.domains {
+                Some(state) => self.tables_match(state).await,
+                None => true,
+            }
     }
 
     pub(super) async fn release(self) -> io::Result<()> {
         remove_owned(&self.directory).await
     }
+}
+
+fn tables(sets: &GuardSets) -> [(&'static str, &[IpAddr]); 3] {
+    [
+        (TUNNEL_TABLE, &sets.tunnel),
+        (DIRECT_TABLE, &sets.direct),
+        (DNS_TABLE, &sets.resolvers),
+    ]
 }
 
 /// A listing without blank lines or trailing space.
@@ -326,6 +441,9 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
         let _ = std::fs::remove_file(&token_path);
     }
     let _ = std::fs::remove_file(directory.join(RULES_FILE));
+    for table in [TUNNEL_TABLE, DIRECT_TABLE, DNS_TABLE] {
+        let _ = std::fs::remove_file(directory.join(format!("table-{table}")));
+    }
     Ok(())
 }
 
@@ -337,10 +455,46 @@ mod tests {
         Policy {
             scope,
             endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
+            tcp_endpoints: Vec::new(),
             esp: Vec::new(),
+            gre: Vec::new(),
             local: vec!["198.51.100.0/24".parse().unwrap()],
             block_dns: true,
+            names: None,
         }
+    }
+
+    #[test]
+    fn name_tables_block_tunnel_addresses_and_pass_direct_ones_in_order() {
+        let tunnel_block = "block drop out quick to <mvpn_tunnel>";
+        let direct_pass = "pass out quick to <mvpn_direct>";
+        let resolvers = "pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0";
+        let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
+
+        // No name rules: no tables.
+        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
+        assert!(!text.contains('<'));
+
+        let mut named = policy(Scope::Full);
+        named.names = Some(Names { split: false });
+        let text = render(&named, &["utun4".to_owned()]);
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("pass out quick on utun4 all") < at(tunnel_block));
+        assert!(at(tunnel_block) < at(dns_block));
+        assert!(at(dns_block) < at(direct_pass));
+        assert!(at(direct_pass) < at("pass out quick inet to 198.51.100.0/24"));
+        assert!(at(direct_pass) < at("block drop out quick all"));
+        assert!(!text.contains("mvpn_dns"));
+
+        // Split DNS: root may ask this computer's servers, before the block.
+        named.names = Some(Names { split: true });
+        let text = render(&named, &["utun4".to_owned()]);
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at(tunnel_block) < at(resolvers) && at(resolvers) < at(dns_block));
+
+        // Before the tunnel exists the tables are already in force.
+        let text = render(&named, &[]);
+        assert!(text.contains(tunnel_block) && text.contains(direct_pass));
     }
 
     #[test]
@@ -466,5 +620,26 @@ mod tests {
         policy.endpoints.push("[2001:db8::2]:443".parse().unwrap());
         let text = render(&policy, &[]);
         assert!(text.contains("pass out quick inet6 proto udp to 2001:db8::2 port 443"));
+    }
+
+    #[test]
+    fn tcp_servers_and_gre_hosts_pass_before_the_block_and_only_when_listed() {
+        let mut policy = policy(Scope::Full);
+        policy.endpoints.clear();
+        policy.tcp_endpoints = vec![
+            "192.0.2.1:1723".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ];
+        policy.gre = vec!["192.0.2.1".parse().unwrap()];
+        let text = render(&policy, &["utun4".to_owned()]);
+        let at = |needle: &str| text.find(needle).unwrap();
+        let block = at("block drop out quick all");
+        assert!(at("pass out quick inet proto tcp to 192.0.2.1 port 1723") < block);
+        assert!(at("pass out quick inet6 proto tcp to 2001:db8::1 port 443") < block);
+        assert!(at("pass out quick inet proto gre to 192.0.2.1") < block);
+        assert!(!text.contains("proto udp to 192.0.2"));
+
+        let plain = render(&super::tests::policy(Scope::Full), &[]);
+        assert!(!plain.contains("proto tcp to") && !plain.contains("proto gre"));
     }
 }

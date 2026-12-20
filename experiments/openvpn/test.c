@@ -117,6 +117,13 @@ int main(int argc, char **argv) {
     CHECK(mvp_ovpn_transport_approve_interface(client, 1, 0) == MVP_INVALID_ARGUMENT);
     CHECK(mvp_ovpn_transport_approve_interface(client, 1, 1) == MVP_INVALID_STATE);
     CHECK(mvp_ovpn_tun_approve_wintun(client, 1, &no_session) == MVP_INVALID_ARGUMENT);
+#elif defined(__APPLE__)
+    // macOS binds an interface like Windows and lends a utun descriptor like Linux.
+    CHECK(mvp_ovpn_transport_approve(client, 1, 1) == MVP_UNSUPPORTED);
+    CHECK(mvp_ovpn_transport_approve_interface(client, 1, 0) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_transport_approve_interface(client, 1, 1) == MVP_INVALID_STATE);
+    CHECK(mvp_ovpn_tun_approve(client, 1, 0) == MVP_INVALID_STATE);
+    CHECK(mvp_ovpn_tun_approve_wintun(client, 1, &no_session) == MVP_UNSUPPORTED);
 #else
     CHECK(mvp_ovpn_transport_approve_interface(client, 1, 1) == MVP_UNSUPPORTED);
     CHECK(mvp_ovpn_tun_approve_wintun(client, 1, &no_session) == MVP_UNSUPPORTED);

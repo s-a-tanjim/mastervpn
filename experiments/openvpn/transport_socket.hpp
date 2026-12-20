@@ -161,6 +161,91 @@ public:
     void close() { socket_ = INVALID_SOCKET; }
 };
 using PlatformTransportSocket = WindowsTransportSocket;
+#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <openvpn/common/scoped_fd.hpp>
+
+// Run by CI on a hosted Mac, not yet on a user's. As on Windows, the host binds the socket to the
+// physical interface it chose (IP_BOUND_IF / IPV6_BOUND_IF), so the transport
+// never enters the utun. Darwin has no SO_DOMAIN or SO_PROTOCOL: the family
+// comes from getsockname and the protocol from the socket type.
+class DarwinTransportSocket {
+    openvpn::ScopedFD fd_;
+    struct Facts {
+        int family = 0, type = 0, listening = 0;
+        unsigned int interface_index = 0;
+        bool socket = false, unconnected = false, unbound = false;
+    };
+    template<class T> static bool option(int fd, int level, int name, T &value) {
+        socklen_t length = sizeof(value);
+        return ::getsockopt(fd, level, name, &value, &length) == 0 && length == sizeof(value);
+    }
+    static bool inspect(int fd, Facts &out) {
+        out = {};
+        struct stat file{};
+        if (::fstat(fd, &file) < 0 || !S_ISSOCK(file.st_mode)) return false;
+        out.socket = true;
+        if (!option(fd, SOL_SOCKET, SO_TYPE, out.type)) return false;
+        // Darwin may not answer SO_ACCEPTCONN; a listening socket is bound to
+        // a port, which the unbound check below refuses anyway.
+        if (!option(fd, SOL_SOCKET, SO_ACCEPTCONN, out.listening)) {
+            if (errno != ENOPROTOOPT) return false;
+            out.listening = 0;
+        }
+        sockaddr_storage peer{};
+        socklen_t length = sizeof(peer);
+        out.unconnected = ::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) < 0 && errno == ENOTCONN;
+        sockaddr_storage local{};
+        length = sizeof(local);
+        if (::getsockname(fd, reinterpret_cast<sockaddr *>(&local), &length) < 0) return false;
+        out.family = local.ss_family;
+        if (local.ss_family == AF_INET && length >= sizeof(sockaddr_in)) {
+            sockaddr_in address{}; std::memcpy(&address, &local, sizeof(address));
+            out.unbound = !address.sin_port && address.sin_addr.s_addr == INADDR_ANY;
+            return option(fd, IPPROTO_IP, IP_BOUND_IF, out.interface_index);
+        }
+        if (local.ss_family == AF_INET6 && length >= sizeof(sockaddr_in6)) {
+            sockaddr_in6 address{}; std::memcpy(&address, &local, sizeof(address));
+            out.unbound = !address.sin6_port && !address.sin6_scope_id && !address.sin6_flowinfo
+                && IN6_IS_ADDR_UNSPECIFIED(&address.sin6_addr);
+            return option(fd, IPPROTO_IPV6, IPV6_BOUND_IF, out.interface_index);
+        }
+        return false;
+    }
+    static bool matches(const Facts &facts, const mvp_transport_target &target, unsigned int index = 0) {
+        const bool tcp = target.protocol == MVP_TRANSPORT_TCP;
+        return facts.socket && facts.unconnected && facts.unbound && !facts.listening
+            && facts.interface_index == index
+            && (tcp || target.protocol == MVP_TRANSPORT_UDP)
+            && facts.family == (target.remote.family == 4 ? AF_INET : AF_INET6)
+            && facts.type == (tcp ? SOCK_STREAM : SOCK_DGRAM);
+    }
+public:
+    bool capture(int fd, mvp_transport_offer &offer) {
+        int duplicate;
+        do { duplicate = ::fcntl(fd, F_DUPFD_CLOEXEC, 0); } while (duplicate < 0 && errno == EINTR);
+        if (duplicate < 0) return false;
+        fd_.reset(duplicate);
+        Facts facts;
+        if (!inspect(fd_(), facts) || !matches(facts, offer.target)) { close(); return false; }
+        return true;
+    }
+    // `index` is the physical interface the host chose; zero is refused.
+    bool approve(const mvp_transport_offer &offer, uint32_t index) {
+        Facts facts;
+        if (!index || !fd_.defined() || !inspect(fd_(), facts) || !matches(facts, offer.target)) return false;
+        const unsigned int value = index;
+        const bool ipv4 = facts.family == AF_INET;
+        if (::setsockopt(fd_(), ipv4 ? IPPROTO_IP : IPPROTO_IPV6, ipv4 ? IP_BOUND_IF : IPV6_BOUND_IF,
+                &value, sizeof(value)) < 0) return false;
+        return inspect(fd_(), facts) && matches(facts, offer.target, index);
+    }
+    void close() { fd_.reset(); }
+};
+using PlatformTransportSocket = DarwinTransportSocket;
 #else
 class UnsupportedTransportSocket {
 public:

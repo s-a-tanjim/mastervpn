@@ -50,18 +50,25 @@ const PLUGINS: &str = "random nonce openssl pem pkcs1 pkcs8 x509 revocation cons
     pubkey md4 des sha1 sha2 hmac gcm aes curve25519 kdf kernel-libipsec! \
     kernel-pfroute! socket-default! vici! updown! eap-identity eap-mschapv2";
 
-/// What a request needs that this controller does not build: name rules,
-/// split DNS, blocking app DNS and replacement DNS servers, as for WireGuard
-/// on macOS. Refused, never ignored.
+/// What a request needs that this controller does not build. Refused, never
+/// ignored.
 pub(crate) fn unsupported(request: &Request) -> Option<&'static str> {
-    if request.domains.is_some() || request.dns.split || request.dns.block_app_dns {
-        Some("Name rules and split DNS are not supported by this controller yet.")
-    } else if !request.dns_servers.is_empty() {
-        Some("Replacement DNS servers are not supported by this controller yet.")
-    } else if request.protocol() == RemoteProtocol::Pptp {
-        Some("macOS has no PPTP.")
+    // charon proposes only the selected networks (and DNS servers), so an
+    // IKEv2 tunnel can carry no other learned address.
+    if request.protocol() == RemoteProtocol::Ikev2 && request.routes.destinations().is_empty() {
+        Some("IKEv2 on this Mac carries only selected networks, so names alone cannot use it.")
     } else {
         None
+    }
+}
+
+/// The DNS servers a session asks for: the request's replacements, else the
+/// profile's own; empty leaves the server's choice.
+pub(crate) fn requested_dns(request: &Request) -> &[IpAddr] {
+    if request.dns_servers.is_empty() {
+        request.profile.dns_servers()
+    } else {
+        &request.dns_servers
     }
 }
 
@@ -77,24 +84,73 @@ pub(crate) fn is_session_dir(path: &str) -> bool {
         .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The guard's transport to the server: UDP endpoints, and the hosts ESP
-/// may go to unencapsulated.
+/// What the guard passes to the server outside the tunnel.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Transport {
+    pub udp: Vec<SocketAddr>,
+    pub tcp: Vec<SocketAddr>,
+    /// Hosts ESP may go to unencapsulated.
+    pub esp: Vec<IpAddr>,
+    /// Hosts of a PPTP data channel.
+    pub gre: Vec<IpAddr>,
+}
+
+/// The guard's transport to the server.
 pub(crate) fn transport(
     protocol: RemoteProtocol,
     server: IpAddr,
-) -> Result<(Vec<SocketAddr>, Vec<IpAddr>), FailureCode> {
+) -> Result<Transport, FailureCode> {
     let ike = |server: IpAddr| vec![SocketAddr::new(server, 500), SocketAddr::new(server, 4500)];
-    match protocol {
+    let ipv4 = || {
+        ipv4_server(server)
+            .map(IpAddr::V4)
+            .ok_or(FailureCode::UnsupportedConfiguration)
+    };
+    Ok(match protocol {
         // kernel-libipsec carries ESP in UDP only (`encap = yes`).
-        RemoteProtocol::Ikev2 => Ok((ike(server), Vec::new())),
+        RemoteProtocol::Ikev2 => Transport {
+            udp: ike(server),
+            ..Default::default()
+        },
         RemoteProtocol::L2tp => {
-            let server =
-                IpAddr::V4(ipv4_server(server).ok_or(FailureCode::UnsupportedConfiguration)?);
-            let mut endpoints = ike(server);
-            endpoints.push(SocketAddr::new(server, 1701));
-            Ok((endpoints, vec![server]))
+            let server = ipv4()?;
+            let mut udp = ike(server);
+            udp.push(SocketAddr::new(server, 1701));
+            Transport {
+                udp,
+                esp: vec![server],
+                ..Default::default()
+            }
         }
-        RemoteProtocol::Pptp => Err(FailureCode::UnsupportedConfiguration),
+        RemoteProtocol::Pptp => {
+            let server = ipv4()?;
+            Transport {
+                tcp: vec![SocketAddr::new(server, 1723)],
+                gre: vec![server],
+                ..Default::default()
+            }
+        }
+    })
+}
+
+/// The failure a PPTP session ended with, as the connection model reports it.
+pub(crate) fn pptp_failure(failure: mastervpn_pptp::Failure) -> FailureCode {
+    use mastervpn_pptp::Failure;
+    match failure {
+        // A server that cannot prove the password may be an impostor; to the
+        // user it is a failed sign-in either way.
+        Failure::AuthenticationRejected | Failure::ServerNotProven => {
+            FailureCode::AuthenticationRejected
+        }
+        Failure::Credentials | Failure::AuthenticationMethod | Failure::Encryption => {
+            FailureCode::UnsupportedConfiguration
+        }
+        // A busy server, or one that went quiet, may answer a retry.
+        Failure::ControlRefused(_) | Failure::CallRefused(_) | Failure::PeerUnreachable => {
+            FailureCode::PeerUnreachable
+        }
+        Failure::PeerClosed | Failure::Protocol => FailureCode::Transport,
+        Failure::Negotiation => FailureCode::EngineFailed,
     }
 }
 
@@ -716,6 +772,15 @@ mod tests {
     }
 
     fn request(protocol: &str, dns: Option<DnsChoice>) -> Request {
+        request_with(protocol, dns, &["0.0.0.0/0", "::/0"], None)
+    }
+
+    fn request_with(
+        protocol: &str,
+        dns: Option<DnsChoice>,
+        destinations: &[&str],
+        domains: Option<mastervpn_ipc::DomainSelection>,
+    ) -> Request {
         let mut document = json!({
             "format": "mastervpn-remote-access", "version": 1,
             "protocol": protocol, "server": "192.0.2.1",
@@ -732,8 +797,8 @@ mod tests {
                 // PPTP is always legacy.
                 allow_legacy_crypto: protocol == "PPTP",
                 allow_lan: false,
-                destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
-                domains: None,
+                destinations: destinations.iter().map(|value| (*value).into()).collect(),
+                domains,
                 dns,
                 username: Zeroizing::new("alice".into()),
                 password: Zeroizing::new("secret".into()),
@@ -745,41 +810,88 @@ mod tests {
     }
 
     #[test]
-    fn requests_needing_unbuilt_features_are_refused() {
+    fn only_names_alone_over_ikev2_are_refused() {
         assert_eq!(unsupported(&request("IKEv2", None)), None);
         assert_eq!(unsupported(&request("L2TP", None)), None);
-        assert!(unsupported(&request("PPTP", None)).is_some());
+        assert_eq!(unsupported(&request("PPTP", None)), None);
         let split = DnsChoice {
             split: true,
             ..Default::default()
         };
-        assert!(unsupported(&request("IKEv2", Some(split))).is_some());
+        assert_eq!(unsupported(&request("IKEv2", Some(split))), None);
+        // Names alone: not over IKEv2, whose selectors are the networks.
+        let names = || {
+            Some(mastervpn_ipc::DomainSelection {
+                tunnel: vec!["example.com".into()],
+                ..Default::default()
+            })
+        };
+        assert!(unsupported(&request_with("IKEv2", None, &[], names())).is_some());
+        assert_eq!(unsupported(&request_with("L2TP", None, &[], names())), None);
+        assert_eq!(unsupported(&request_with("PPTP", None, &[], names())), None);
+        assert_eq!(
+            unsupported(&request_with("IKEv2", None, &["198.51.100.0/24"], names())),
+            None
+        );
         let servers = DnsChoice {
             servers: vec!["192.0.2.53".into()],
             ..Default::default()
         };
-        assert!(unsupported(&request("IKEv2", Some(servers))).is_some());
+        let replaced = request("IKEv2", Some(servers));
+        assert_eq!(unsupported(&replaced), None);
+        assert_eq!(
+            requested_dns(&replaced),
+            ["192.0.2.53".parse::<IpAddr>().unwrap()]
+        );
+        assert!(requested_dns(&request("IKEv2", None)).is_empty());
     }
 
     #[test]
-    fn the_guard_passes_ike_and_for_l2tp_its_own_transport_and_esp() {
-        let server: IpAddr = "192.0.2.1".parse().unwrap();
-        let (endpoints, esp) = transport(RemoteProtocol::Ikev2, server).unwrap();
+    fn pptp_failures_map_to_what_the_user_can_act_on() {
+        use mastervpn_pptp::Failure;
         assert_eq!(
-            endpoints,
+            pptp_failure(Failure::ServerNotProven),
+            FailureCode::AuthenticationRejected
+        );
+        assert_eq!(
+            pptp_failure(Failure::Encryption),
+            FailureCode::UnsupportedConfiguration
+        );
+        assert_eq!(
+            pptp_failure(Failure::CallRefused(3)),
+            FailureCode::PeerUnreachable
+        );
+        assert_eq!(pptp_failure(Failure::PeerClosed), FailureCode::Transport);
+    }
+
+    #[test]
+    fn the_guard_passes_each_protocols_own_transport() {
+        let server: IpAddr = "192.0.2.1".parse().unwrap();
+        let ikev2 = transport(RemoteProtocol::Ikev2, server).unwrap();
+        assert_eq!(
+            ikev2.udp,
             [
                 "192.0.2.1:500".parse().unwrap(),
                 "192.0.2.1:4500".parse().unwrap()
             ]
         );
-        assert!(esp.is_empty());
-        let (endpoints, esp) = transport(RemoteProtocol::L2tp, server).unwrap();
-        assert!(endpoints.contains(&"192.0.2.1:1701".parse().unwrap()));
-        assert_eq!(endpoints.len(), 3);
-        assert_eq!(esp, [server]);
-        assert!(transport(RemoteProtocol::L2tp, "2001:db8::1".parse().unwrap()).is_err());
+        assert!(ikev2.esp.is_empty() && ikev2.tcp.is_empty() && ikev2.gre.is_empty());
+        let l2tp = transport(RemoteProtocol::L2tp, server).unwrap();
+        assert!(l2tp.udp.contains(&"192.0.2.1:1701".parse().unwrap()));
+        assert_eq!(l2tp.udp.len(), 3);
+        assert_eq!(l2tp.esp, [server]);
+        assert_eq!(
+            transport(RemoteProtocol::Pptp, server).unwrap(),
+            Transport {
+                tcp: vec!["192.0.2.1:1723".parse().unwrap()],
+                gre: vec![server],
+                ..Default::default()
+            }
+        );
+        for protocol in [RemoteProtocol::L2tp, RemoteProtocol::Pptp] {
+            assert!(transport(protocol, "2001:db8::1".parse().unwrap()).is_err());
+        }
         assert!(transport(RemoteProtocol::Ikev2, "2001:db8::1".parse().unwrap()).is_ok());
-        assert!(transport(RemoteProtocol::Pptp, server).is_err());
     }
 
     #[test]

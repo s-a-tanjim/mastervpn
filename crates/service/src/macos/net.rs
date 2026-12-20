@@ -105,6 +105,22 @@ pub(super) async fn add_route(interface: &str, destination: IpNet) -> io::Result
     Ok(())
 }
 
+/// A host route into the tunnel, for a tunnel-ruled address the tunnel's
+/// routes do not carry. A route left by a crashed run is changed, not kept.
+pub(super) async fn add_tunnel_host(interface: &str, host: IpAddr) -> io::Result<()> {
+    require_link(interface)?;
+    let flag = if host.is_ipv4() { "-inet" } else { "-inet6" };
+    let host = host.to_string();
+    let mut failure = None;
+    for verb in ["add", "change"] {
+        match check_route(&["-n", verb, flag, "-host", &host, "-interface", interface]).await {
+            Ok(()) => return Ok(()),
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
+}
+
 /// Whether the endpoint needs a route around the tunnel. Loopback never uses
 /// the default route, and its own host route must not be touched.
 pub(super) fn needs_endpoint_route(endpoint: IpAddr) -> bool {
@@ -199,6 +215,14 @@ pub(super) async fn delete_recorded_endpoint_routes(directory: &Path) -> io::Res
         delete_endpoint_route(endpoint).await?;
     }
     record_endpoint_routes(directory, &[])
+}
+
+/// The kernel's index for an interface name, for `IP_BOUND_IF`.
+pub(super) fn interface_index(name: &str) -> io::Result<std::num::NonZeroU32> {
+    let text = std::ffi::CString::new(name).map_err(|_| io::Error::other("bad interface name"))?;
+    // SAFETY: NUL-terminated name; the call only reads it.
+    let index = unsafe { libc::if_nametoindex(text.as_ptr()) };
+    std::num::NonZeroU32::new(index).ok_or_else(io::Error::last_os_error)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

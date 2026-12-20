@@ -105,7 +105,7 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 
 ## 8. DNS
 
-Look in `crates/service/src/wireguard` (`dns.rs`, `forwarder.rs`), `crates/core/src/domain.rs`, and each platform's `net.rs` or `dynamic_store.rs`.
+Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service/src/wireguard/dns.rs`, `crates/core/src/domain.rs`, and each platform's `net.rs` or `dynamic_store.rs`.
 
 - **DNS-1** While connected, DNS outside the tunnel is blocked on ports 53, 853, 5353 and 5355, TCP and UDP, both families, in every routing mode. Only the service's own marked or bound sockets reach direct resolvers. (macOS passes mDNS to Bonjour's groups when local network access is on.)
 - **DNS-2** The tunnel's resolvers are always routed through the tunnel. DNS settings go only on the owned interface or entry, and their removal is verified at cleanup.

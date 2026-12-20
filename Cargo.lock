@@ -973,6 +973,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "des"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffdd80ce8ce993de27e9f063a444a4d53ce8e8db4c1f00cc03af5ad5a9867a1e"
+dependencies = [
+ "cipher 0.4.4",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2628,6 +2637,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastervpn-pptp"
+version = "0.2.1"
+dependencies = [
+ "des",
+ "libc",
+ "md4",
+ "rc4",
+ "sha1",
+ "socket2",
+ "zeroize",
+]
+
+[[package]]
 name = "mastervpn-service"
 version = "0.2.1"
 dependencies = [
@@ -2640,6 +2662,7 @@ dependencies = [
  "libc",
  "mastervpn-core",
  "mastervpn-ipc",
+ "mastervpn-pptp",
  "rtnetlink",
  "security-framework 3.7.0",
  "serde",
@@ -2653,6 +2676,15 @@ dependencies = [
  "windows-sys 0.61.2",
  "zbus 4.4.0",
  "zeroize",
+]
+
+[[package]]
+name = "md4"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da5ac363534dce5fabf69949225e174fbf111a498bf0ff794c8ea1fba9f3dda"
+dependencies = [
+ "digest 0.10.7",
 ]
 
 [[package]]
@@ -3558,6 +3590,15 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+[[package]]
+name = "rc4"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f1256e23efe6097f27aa82d6ca6889361c001586ae0f6917cbad072f05eb275"
+dependencies = [
+ "cipher 0.4.4",
+]
 
 [[package]]
 name = "redox_syscall"

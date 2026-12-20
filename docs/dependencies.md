@@ -23,7 +23,7 @@ What the inventories are not:
 
 - Not a list of code in a binary. Cargo's workspace resolution unifies features, and build dependencies and macros may not ship.
 - Not a license review. Declared SPDX expressions are copied; legacy `MIT/Apache-2.0` forms are marked for review; missing declarations stay missing.
-- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence.
+- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows and macOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library.
 
 ## OpenVPN Core
 
@@ -43,6 +43,7 @@ Declared for `cfg(target_os = "macos")` in `crates/service/Cargo.toml`. Linux-ge
 | `system-configuration` | 0.8 | MIT OR Apache-2.0 | DNS entry, console session list |
 | `core-foundation` | 0.10 | MIT OR Apache-2.0 | Property lists and audit tokens |
 | `security-framework` | 3 | MIT OR Apache-2.0 | Caller code-signature check |
+| `mastervpn-pptp` | workspace | workspace | PPTP client; brings `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require |
 
 ## Known advisories
 

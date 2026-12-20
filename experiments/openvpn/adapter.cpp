@@ -566,8 +566,8 @@ extern "C" int mvp_ovpn_transport_reject(mvp_ovpn *client, uint64_t generation) 
 }
 extern "C" int mvp_ovpn_transport_approve(mvp_ovpn *client, uint64_t generation, uint32_t mark) {
     if (!client || !generation || !mark) return MVP_INVALID_ARGUMENT;
-#if defined(_WIN32)
-    return MVP_UNSUPPORTED; // Windows binds an interface instead of a mark.
+#if defined(_WIN32) || defined(__APPLE__)
+    return MVP_UNSUPPORTED; // Windows and macOS bind an interface instead of a mark.
 #else
     try { return client->transport.approve(generation, mark); }
     catch (...) { return MVP_ENGINE_ERROR; }
@@ -575,7 +575,7 @@ extern "C" int mvp_ovpn_transport_approve(mvp_ovpn *client, uint64_t generation,
 }
 extern "C" int mvp_ovpn_transport_approve_interface(mvp_ovpn *client, uint64_t generation, uint32_t interface_index) {
     if (!client || !generation || !interface_index) return MVP_INVALID_ARGUMENT;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     try { return client->transport.approve(generation, interface_index); }
     catch (...) { return MVP_ENGINE_ERROR; }
 #else

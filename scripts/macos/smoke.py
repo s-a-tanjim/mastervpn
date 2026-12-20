@@ -23,6 +23,10 @@ ANCHOR = "com.apple/250.mastervpn"
 INTERNET_PROBE = "1.1.1.1"
 ROUTE_PROBE = "8.8.8.8"
 DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
+# The DNS forwarder's lo0 alias, and what the peer's DNS server answers.
+FORWARDER = "127.77.77.53"
+PEER_ANSWER = "198.18.77.1"
+DNS_LOG = None
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-smoke-"))
 report = []
 
@@ -124,7 +128,8 @@ def pf_status():
 def tunnel_packets_out(interface):
     """Packets the host has sent into the tunnel: the first (link) row of netstat."""
     rows = sh("netstat", "-I", interface, "-b", "-n").splitlines()[1:]
-    return int(rows[0].split()[-5])
+    # With -b the last columns are Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll.
+    return int(rows[0].split()[-4])
 
 
 def interface_for(address):
@@ -170,6 +175,166 @@ def stop_daemon(pid, sig):
     wait_for(lambda: daemon.poll() is not None, "the daemon to exit", 20)
 
 
+def peer_asked(name):
+    return DNS_LOG.exists() and name in DNS_LOG.read_text().split()
+
+
+def lookup(name):
+    """Addresses the system resolver returns for `name`, through mDNSResponder."""
+    try:
+        out = sh("dscacheutil", "-q", "host", "-a", "name", name, check=False, timeout=25)
+    except subprocess.TimeoutExpired:
+        return []
+    return [line.split(":", 1)[1].strip() for line in out.splitlines() if line.startswith("ip_address:")]
+
+
+def own_resolver():
+    """This Mac's own first DNS server, as scutil lists it, not ours."""
+    for line in sh("scutil", "--dns").splitlines():
+        if line.strip().startswith("nameserver["):
+            server = line.split(":", 1)[1].strip()
+            if server not in (FORWARDER, "198.51.100.1"):
+                return server
+    return None
+
+
+def table(name):
+    # pfctl also prints ALTQ notices; only the addresses count.
+    out = subprocess.run(["sudo", "-n", "pfctl", "-a", ANCHOR, "-t", name, "-T", "show"],
+                         capture_output=True, text=True, timeout=30).stdout
+    return out.split()
+
+
+def host_route(address):
+    """The interface of a host route to `address`, if there is one."""
+    for line in sh("netstat", "-rn", "-f", "inet").splitlines():
+        words = line.split()
+        if len(words) >= 4 and words[0] == address and "H" in words[2]:
+            return words[3]
+    return None
+
+
+def retry_keeps_learned_routes(session):
+    """A silent peer ends the attempt; the guarded retry inside the session
+    must route the addresses learned before it again (the kernel removed the
+    old utun's routes). Takes about four minutes: the handshake must expire."""
+    os.kill(peer.pid, signal.SIGSTOP)
+    try:
+        deadline = time.time() + 330
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            while snapshot()["phase"] != "reconnecting":
+                require(time.time() < deadline, f"No retry after the peer went silent: {snapshot()}")
+                # Traffic waiting for a handshake is what marks the peer lost.
+                probe.sendto(b"mastervpn-ci", ("198.51.100.7", 9))
+                time.sleep(2)
+    finally:
+        os.kill(peer.pid, signal.SIGCONT)
+    note("names: retry", "the silent peer ended the attempt; retrying in the same session")
+    state = wait_for(lambda: settled(("connected", "failed", "disconnected")), "the retry to connect", 120)
+    require(state["phase"] == "connected" and state["session"]["id"] == session,
+            f"After the retry: {state['phase']} failure={state.get('failure')}")
+    require(PEER_ANSWER in table("mvpn_tunnel"), f"mvpn_tunnel after the retry: {table('mvpn_tunnel')}")
+    via = host_route(PEER_ANSWER)
+    require(via and via.startswith("utun"), f"After the retry {PEER_ANSWER} leaves by {via}")
+    note("names: retry", f"reconnected; the learned {PEER_ANSWER} is routed via {via} again")
+
+
+def names_cycle(profile_id, profile, local, leak_before):
+    """Split DNS, blocking app DNS and a tunnel rule: the forwarder is the
+    tunnel's DNS, the VPN's names and ruled names go to the peer, other names
+    to this Mac's own server, and DNS-over-HTTPS hosts get no answer."""
+    features = cli("status").get("supportedFeatures", [])
+    require(all(feature in features for feature in ("nameRules", "splitDns", "blockAppDns")),
+            f"Features: {features}")
+    resolver = own_resolver()
+    cli("connect", "--profile-id", profile_id, "--revision", "1",
+        "--destination", "198.51.100.0/24", "--tunnel-name", "ruled.example",
+        "--split-dns", "--block-app-dns", stdin=profile.read_text())
+    state = wait_for(lambda: settled(("connected", "failed")), "a connection result", 90)
+    require(state["phase"] == "connected", f"names: {state['phase']} failure={state.get('failure')} history={state.get('history')}")
+    session = state["session"]["id"]
+    entry = sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False)
+    require(FORWARDER in entry and "198.51.100.1" not in entry, f"Published DNS:\n{entry}")
+    require(f"inet {FORWARDER} " in sh("ifconfig", "lo0"), "The forwarder's lo0 alias is missing.")
+    rules = anchor_rules()
+    require("<mvpn_dns>" in rules and "<mvpn_tunnel>" in rules and "<mvpn_direct>" in rules, f"Guard rules:\n{rules}")
+    print(f"--- names: guard rules ---\n{rules}", flush=True)
+    dns_table = sudo("pfctl", "-a", ANCHOR, "-t", "mvpn_dns", "-T", "show", check=False)
+    note("names: connected", f"forwarder published; own resolver {resolver}; table mvpn_dns: {dns_table.split()}")
+
+    # The VPN's own names go to the peer through the tunnel.
+    answers = lookup("host.corp.example")
+    require(PEER_ANSWER in answers and peer_asked("host.corp.example"),
+            f"host.corp.example: {answers}; peer asked: {peer_asked('host.corp.example')}")
+    note("names: vpn name", f"host.corp.example answered {answers} by the peer")
+    # A tunnel-ruled name: its address is protected, then routed into the tunnel.
+    answers = lookup("ruled.example")
+    require(PEER_ANSWER in answers and peer_asked("ruled.example"), f"ruled.example: {answers}")
+    require(PEER_ANSWER in table("mvpn_tunnel"), f"mvpn_tunnel: {table('mvpn_tunnel')}")
+    via = host_route(PEER_ANSWER)
+    require(via and via.startswith("utun"), f"{PEER_ANSWER} leaves by {via}")
+    note("names: tunnel rule", f"ruled.example -> {PEER_ANSWER}, in mvpn_tunnel, routed via {via}")
+    # Everything else goes to this Mac's own server, never to the peer.
+    answers = lookup("example.com")
+    require(not peer_asked("example.com"), "example.com was asked through the tunnel.")
+    require(answers and PEER_ANSWER not in answers, f"example.com: {answers}")
+    note("names: other name", f"example.com answered {answers} directly")
+    # DNS-over-HTTPS hosts get no answer, from anyone.
+    answers = lookup("dns.google")
+    require(not answers and not peer_asked("dns.google"), f"dns.google: {answers}")
+    note("names: app dns", "dns.google got no answer")
+    # Only the controller may ask this Mac's server; an ordinary user may not.
+    if resolver:
+        try:
+            out = sh("dig", "+time=2", "+tries=1", f"@{resolver}", "example.com", check=False, timeout=15)
+        except subprocess.TimeoutExpired:
+            out = "timed out"
+        require("ANSWER SECTION" not in out, f"An ordinary user reached {resolver} directly:\n{out}")
+        note("names: own resolver", f"an ordinary user's query to {resolver} was blocked")
+    if leak_before:
+        # Only 198.51.100.0/24 is selected: everything else leaves directly.
+        require(reachable(INTERNET_PROBE, 80, bind=local), "Unselected traffic was blocked.")
+        note("names: unselected traffic", "leaves directly")
+    retry_keeps_learned_routes(session)
+
+    cli("disconnect", "--session", session)
+    state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)
+    require(state["protection"] == "off" and not state["cleanupRequired"], f"After disconnect: {state}")
+    require(f"inet {FORWARDER} " not in sh("ifconfig", "lo0"), "The forwarder's lo0 alias remains.")
+    require(not anchor_rules(), "The pf anchor still holds rules.")
+    require("No such key" in sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False), "The DNS entry remains.")
+    note("names: disconnect", "alias, tables, rules and DNS removed")
+    require(host_route(PEER_ANSWER) is None, "The tunnel rule's host route remains.")
+    direct_cycle(profile_id, profile)
+
+
+def direct_cycle(profile_id, profile):
+    """A direct rule over a full tunnel: the answer's address passes outside
+    the tunnel by a recorded host route, which outlives a killed controller
+    and goes with Disconnect."""
+    cli("connect", "--profile-id", profile_id, "--revision", "1",
+        "--direct-name", "direct.example", stdin=profile.read_text())
+    state = wait_for(lambda: settled(("connected", "failed")), "a connection result", 90)
+    require(state["phase"] == "connected", f"direct: {state['phase']} failure={state.get('failure')} history={state.get('history')}")
+    session = state["session"]["id"]
+    answers = lookup("direct.example")
+    require(PEER_ANSWER in answers, f"direct.example: {answers}")
+    require(PEER_ANSWER in table("mvpn_direct"), f"mvpn_direct: {table('mvpn_direct')}")
+    via = host_route(PEER_ANSWER)
+    require(via and not via.startswith("utun"), f"{PEER_ANSWER} leaves by {via}")
+    note("direct: rule", f"direct.example -> {PEER_ANSWER}, in mvpn_direct, routed via {via}")
+    stop_daemon(daemon_pid, "KILL")
+    require(host_route(PEER_ANSWER) == via, "The direct route went with the killed controller.")
+    start_daemon()
+    cli("disconnect", "--session", session)
+    state = wait_for(lambda: settled(("disconnected",)), "disconnect", 30)
+    require(state["protection"] == "off" and not state["cleanupRequired"], f"After disconnect: {state}")
+    require(host_route(PEER_ANSWER) is None, "The recorded direct route remains after Disconnect.")
+    require(f"inet {FORWARDER} " not in sh("ifconfig", "lo0"), "The forwarder's lo0 alias remains.")
+    require(not anchor_rules(), "The pf anchor still holds rules.")
+    note("direct: sigkill and disconnect", "the recorded route survives the kill and goes with Disconnect")
+
+
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
     require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p mastervpn-service --bins --examples")
@@ -180,9 +345,10 @@ def main():
     leak_before = reachable(INTERNET_PROBE, 80, bind=local)
     note("baseline", f"{interface} {local}; pf {baseline_pf}; outbound reachable before: {leak_before}")
 
-    global peer
+    global peer, DNS_LOG
     profile = WORK / "client.conf"
-    peer = subprocess.Popen([str(PEER), "51820", str(profile)], stdout=subprocess.PIPE, text=True)
+    DNS_LOG = WORK / "peer-dns.log"
+    peer = subprocess.Popen([str(PEER), "51820", str(profile), str(DNS_LOG)], stdout=subprocess.PIPE, text=True)
     require(peer.stdout.readline().strip() == "ready", "The test peer did not start.")
     note("peer", "WireGuard peer listening on 127.0.0.1:51820")
 
@@ -277,7 +443,10 @@ def main():
         if leak_before:
             require(reachable(INTERNET_PROBE, 80, bind=local), "Connectivity did not return after disconnect.")
 
-    stop_daemon(pid, "TERM")
+    names_cycle(profile_id, profile, local, leak_before)
+
+    # The names cycles restart the daemon.
+    stop_daemon(daemon_pid, "TERM")
     require(not SOCKET.exists(), "The socket was left behind.")
     note("shutdown", "SIGTERM removes the socket")
 

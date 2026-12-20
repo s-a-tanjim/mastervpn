@@ -1,5 +1,6 @@
 #pragma once
 #include "adapter.h"
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -13,6 +14,17 @@
 #include <sys/stat.h>
 #include <openvpn/common/scoped_fd.hpp>
 #include "linux_tun_format.hpp"
+#elif defined(__APPLE__)
+#include <fcntl.h>
+#include <net/if.h>
+#include <net/if_utun.h>
+#include <sys/kern_control.h>
+#include <sys/socket.h>
+#include <sys/sys_domain.h>
+#include <openvpn/common/scoped_fd.hpp>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
+#define MVP_OVPN_TUN_FD 1
 #endif
 
 // Core calls the builder on its worker. The host sees only a sealed proposal.
@@ -25,7 +37,7 @@ class NegotiatingClient : public openvpn::ClientAPI::OpenVPNClient {
     unsigned fields = 0;
     const std::chrono::milliseconds review_timeout;
     std::chrono::steady_clock::time_point review_deadline;
-#if defined(__linux__)
+#if defined(MVP_OVPN_TUN_FD)
     openvpn::ScopedFD pending_fd;
 #endif
 #if defined(_WIN32)
@@ -34,7 +46,7 @@ class NegotiatingClient : public openvpn::ClientAPI::OpenVPNClient {
     enum Field { Layer = 1, Mtu = 2, Remote = 4, Families4 = 8, Families6 = 16, LocalDns = 32 };
 
     void finish_locked(uint32_t state, uint32_t error = MVP_TUN_NO_ERROR) {
-#if defined(__linux__)
+#if defined(MVP_OVPN_TUN_FD)
         pending_fd.reset();
 #endif
 #if defined(_WIN32)
@@ -70,6 +82,22 @@ class NegotiatingClient : public openvpn::ClientAPI::OpenVPNClient {
         return result;
     }
     static bool valid_prefix(int prefix, bool ipv6) { return prefix >= 0 && prefix <= (ipv6 ? 128 : 32); }
+#if defined(__APPLE__)
+    // A read-write utun control socket: Core then reads and writes packets
+    // behind the 4-byte address-family header (tun_prefix on macOS).
+    static bool utun_device(int fd) {
+        const int flags = ::fcntl(fd, F_GETFL);
+        if (flags < 0 || (flags & O_ACCMODE) != O_RDWR) return false;
+        sockaddr_ctl peer{};
+        socklen_t length = sizeof(peer);
+        if (::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) < 0 || length < sizeof(peer)
+            || peer.sc_family != AF_SYSTEM || peer.ss_sysaddr != AF_SYS_CONTROL) return false;
+        char name[IFNAMSIZ + 1] = {};
+        length = IFNAMSIZ;
+        return ::getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, name, &length) == 0
+            && std::strncmp(name, "utun", 4) == 0;
+    }
+#endif
     bool route(const std::string &value, int prefix, int metric, bool ipv6, bool exclude) {
         return edit([&] {
             if (!valid_prefix(prefix, ipv6) || metric < -1 || metric > 1000000) return fail(MVP_TUN_BAD_VALUE);
@@ -136,6 +164,21 @@ public:
                 || !linux_tun::raw_ip_device(candidate(), info))
                 return MVP_UNSUPPORTED;
         }
+        if (std::chrono::steady_clock::now() >= review_deadline) {
+            finish_locked(MVP_TUN_TIMED_OUT);
+            return MVP_INVALID_STATE;
+        }
+        pending_fd = std::move(candidate);
+        draft.state = MVP_TUN_APPROVED;
+        offer_changed.notify_all();
+        return MVP_OK;
+#elif defined(__APPLE__)
+        (void)test_pipe;
+        int duplicate;
+        do { duplicate = ::fcntl(fd, F_DUPFD_CLOEXEC, 0); } while (duplicate < 0 && errno == EINTR);
+        if (duplicate < 0) return errno == EBADF ? MVP_INVALID_ARGUMENT : MVP_ENGINE_ERROR;
+        openvpn::ScopedFD candidate(duplicate);
+        if (!utun_device(candidate())) return MVP_UNSUPPORTED;
         if (std::chrono::steady_clock::now() >= review_deadline) {
             finish_locked(MVP_TUN_TIMED_OUT);
             return MVP_INVALID_STATE;
@@ -306,7 +349,7 @@ public:
         std::unique_lock<std::mutex> lock(offer_mutex);
         uint64_t generation = 0;
         if (!await_review(lock, generation)) return -1;
-#if defined(__linux__)
+#if defined(MVP_OVPN_TUN_FD)
         const int fd = pending_fd.release();
         finish_locked(MVP_TUN_HANDED_OFF);
         return fd;

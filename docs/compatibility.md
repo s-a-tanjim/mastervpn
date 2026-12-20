@@ -6,16 +6,16 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 
 | | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| WireGuard | Works (kernel WireGuard) | In development (WireGuardNT) | CI only (gotatun on utun) |
-| OpenVPN | Works (OpenVPN 3 Core) | In development (OpenVPN 3 Core over Wintun) | Refused |
-| IKEv2, L2TP, PPTP | In development ([details](remote-access.md)) | In development | IKEv2 and L2TP in development; no PPTP |
+| WireGuard | Works (kernel WireGuard) | Works (WireGuardNT) | CI only (gotatun on utun) |
+| OpenVPN | Works (OpenVPN 3 Core) | Works (OpenVPN 3 Core over Wintun) | CI only (OpenVPN 3 Core on utun) |
+| IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | PPTP CI only; others in development |
 | Traffic guard | nftables | WFP | pf anchor |
-| Domain rules, split DNS | Yes | No | No |
+| Domain rules, split DNS | Yes | No | CI only |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
 
-- **Works:** connects and passes leak tests in Linux VMs.
+- **Works:** connects and passes leak tests in Linux and Windows VMs.
 - **In development:** compiled and unit-tested by CI; never connected to a server.
-- **CI only:** a hosted Mac runs `scripts/macos/smoke.py` against a loopback WireGuard peer. Never run on a real Mac.
+- **CI only:** a hosted Mac runs the smoke scripts in `scripts/macos` against test servers on the same machine. Never run on a real Mac.
 - A routing map with hostnames is not offered on Connect when the controller lacks name rules. A map of networks only still is.
 
 ## Desktop features
@@ -28,7 +28,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | Hostname servers | Looked up through the system resolver only after the user approves it on Connect. One address per server is pinned for the session; no re-resolution while connected. |
 | Connect options | Saved [routing map](routing-map.md), all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations. |
 | Exclude mode | "Everything else through the tunnel, these direct" compiles to at most 256 tunnel prefixes. |
-| OpenVPN authentication | Username/password, certificate, static challenge and dynamic (CRV1) challenge. Prompts expire and expired input is cleared. |
+| OpenVPN authentication | Username/password, certificate, static challenge and dynamic (CRV1) challenge. Windows refuses CRV1. Prompts expire and expired input is cleared. |
 | Tray / menu bar | Connection state, saved profiles, three recent connections, open window, quit. Linux needs AppIndicator support; the window works without it. |
 | Close | Closing the window never disconnects. |
 | Statistics | Totals, rates, connected time and a five-minute chart from engine counters. |

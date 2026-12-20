@@ -15,7 +15,8 @@ if [ -x "$BIN" ] && ! "$BIN" macos-restore-networking; then
   exit 1
 fi
 rm -f "/Library/LaunchDaemons/$LABEL.plist" "$BIN" \
-  /Library/PrivilegedHelperTools/mastervpn-charon /Library/PrivilegedHelperTools/mastervpn-remote-hook
+  /Library/PrivilegedHelperTools/mastervpn-charon /Library/PrivilegedHelperTools/mastervpn-remote-hook \
+  /Library/PrivilegedHelperTools/libmastervpn_openvpn.dylib
 rm -rf /Library/PrivilegedHelperTools/mastervpn-strongswan
 rm -rf /var/run/mastervpn "/Library/Application Support/MasterVPN" /Library/Logs/MasterVPN /Applications/MasterVPN.app
 pkgutil --forget com.mastervpn.controller >/dev/null 2>&1 || true

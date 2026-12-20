@@ -1,29 +1,42 @@
 //! The validated, pinned input for one WireGuard session, shared by the
 //! Windows and macOS controllers. Linux has its own richer configuration.
 //!
-//! Name rules (domain routing), split DNS and replacement DNS servers are not
-//! built for these controllers. [`FEATURES`] is what they report in Status;
-//! a request that needs anything else is refused, never ignored.
+//! Windows builds none of the optional features; macOS builds them all, as
+//! Linux does (replacement DNS servers only for OpenVPN and remote access).
+//! [`FEATURES`] is what each reports in Status; a request that needs anything
+//! else is refused, never ignored. WireGuard refuses replacement servers on
+//! every platform: its profiles name their own.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
+use crate::names::state::{DomainState, LookupPolicy};
 use ipnet::IpNet;
 use mastervpn_core::{
     config::parse_profile,
     connection::model::FailureCode,
+    domain::{Carriable, DomainRules},
     policy::{RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
-use mastervpn_ipc::ControllerFeature;
+use mastervpn_ipc::{ControllerFeature, DomainSelection};
 use std::{
     error::Error,
     net::{IpAddr, SocketAddr},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 use zeroize::Zeroizing;
 
-/// The features the Windows and macOS controllers build, reported in Status
-/// and enforced by [`refuse_unsupported`].
-pub(crate) const FEATURES: &[ControllerFeature] = &[];
+/// The features the Windows controller builds.
+pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[];
+/// The features the macOS controller builds.
+pub(crate) const MACOS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
+
+/// This platform's features, reported in Status and enforced by
+/// [`refuse_unsupported`]. Hosts without either controller test the Windows list.
+pub(crate) const FEATURES: &[ControllerFeature] = if cfg!(target_os = "macos") {
+    MACOS_FEATURES
+} else {
+    WINDOWS_FEATURES
+};
 
 /// Refuse a request that needs a feature outside `supported`. The desktop
 /// does not send those; this is the backstop.
@@ -61,26 +74,103 @@ pub struct Session {
     /// `Prepare`; never replaced afterwards.
     pub(crate) endpoints: OnceLock<Vec<SocketAddr>>,
     pub(crate) local: Vec<IpNet>,
+    /// Name rules and how names are looked up; present only when the
+    /// session needs the DNS forwarder. Windows refuses what would set it.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) domains: Option<Arc<DomainState>>,
 }
 
 impl Session {
     /// Same validation as the Linux `Configuration::parse_excluding`, minus the
-    /// features these controllers do not build.
+    /// features this controller does not build.
     pub fn parse_excluding(
         source: Zeroizing<String>,
         allow_bootstrap_dns: bool,
         destinations: Option<Vec<String>>,
         local: &[IpNet],
-        domains: Option<mastervpn_ipc::DomainSelection>,
+        domains: Option<DomainSelection>,
         dns: Option<mastervpn_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
-        refuse_unsupported(FEATURES, domains.as_ref(), dns.as_ref())?;
+        Self::parse_supported(
+            FEATURES,
+            source,
+            allow_bootstrap_dns,
+            destinations,
+            local,
+            domains,
+            dns,
+        )
+    }
+
+    /// [`Self::parse_excluding`] for a given feature list, so each platform's
+    /// is tested on any host.
+    fn parse_supported(
+        supported: &[ControllerFeature],
+        source: Zeroizing<String>,
+        allow_bootstrap_dns: bool,
+        destinations: Option<Vec<String>>,
+        local: &[IpNet],
+        domains: Option<DomainSelection>,
+        dns: Option<mastervpn_core::model::DnsChoice>,
+    ) -> Result<Self, Box<dyn Error>> {
+        refuse_unsupported(supported, domains.as_ref(), dns.as_ref())?;
+        if dns
+            .as_ref()
+            .is_some_and(|choice| !choice.servers.is_empty())
+        {
+            // As on Linux: replacement servers are an OpenVPN and remote-access
+            // option; WireGuard profiles name their own.
+            return Err("WireGuard profiles name their own DNS servers.".into());
+        }
         let profile = parse_profile(source)?;
-        let selection = RouteSelection::from_request(destinations.as_deref(), false)?;
+        let selection = RouteSelection::from_request(
+            destinations.as_deref(),
+            DomainSelection::has_tunnel_names(domains.as_ref()),
+        )?;
         let (routes, resolvers) = RoutePlan::compile(&profile.wireguard, selection)?
             .excluding(local)?
             .with_profile_resolvers(&profile.wireguard)?;
+        let lookup = dns
+            .as_ref()
+            .map(|choice| LookupPolicy {
+                split: choice.split,
+                block_app_dns: choice.block_app_dns,
+            })
+            .unwrap_or_default();
         let dns = resolvers.servers().to_vec();
+        // Only patterns need the forwarder; fixed networks alone change nothing.
+        let rules = domains
+            .filter(|selection| !selection.tunnel.is_empty() || !selection.direct.is_empty())
+            .map(|selection| {
+                DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
+                    .map(|rules| rules.with_fixed(local))
+            })
+            .transpose()?;
+        let domains = if rules.is_some() || lookup.split || lookup.block_app_dns {
+            if dns.is_empty() {
+                return Err("The profile names no DNS servers to look names up through.".into());
+            }
+            // Peers authorize what the tunnel can carry, separately from routes.
+            let authorized = profile
+                .wireguard
+                .peers()
+                .iter()
+                .flat_map(|peer| peer.allowed_ips().iter().copied())
+                .collect();
+            let state = DomainState::with_lookup(
+                rules.unwrap_or_else(|| DomainRules::none(local)),
+                routes.clone(),
+                Some(Carriable::new(
+                    profile.wireguard.addresses(),
+                    Some(authorized),
+                )),
+                lookup,
+            );
+            state.set_profile_names(profile.wireguard.dns_search_domains().to_vec());
+            Some(state)
+        } else {
+            None
+        };
         let numeric = profile
             .wireguard
             .peers()
@@ -106,6 +196,7 @@ impl Session {
             dns,
             endpoints,
             local: local.to_vec(),
+            domains,
         })
     }
 
@@ -249,9 +340,18 @@ pub(crate) mod tests {
                 dns.clone(),
             )
             .is_err();
-            assert_eq!(refused, !FEATURES.contains(&feature), "{feature:?}");
+            let wireguard_refuses = feature == ControllerFeature::DnsServers;
+            assert_eq!(
+                refused,
+                wireguard_refuses || !FEATURES.contains(&feature),
+                "{feature:?}"
+            );
             assert!(
                 refuse_unsupported(ControllerFeature::ALL, domains.as_ref(), dns.as_ref()).is_ok()
+            );
+            assert!(
+                refuse_unsupported(MACOS_FEATURES, domains.as_ref(), dns.as_ref()).is_ok(),
+                "macOS {feature:?}"
             );
         }
         // What the desktop sends to a controller without these features:
@@ -271,5 +371,86 @@ pub(crate) mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn split_dns_and_blocked_app_dns_build_the_forwarders_state() {
+        use mastervpn_core::model::DnsChoice;
+        let parse = |source: Zeroizing<String>, dns: Option<DnsChoice>| {
+            Session::parse_supported(MACOS_FEATURES, source, false, None, &[], None, dns)
+        };
+        // Nothing to look up differently: no forwarder.
+        let plain = parse(source("192.0.2.2"), Some(DnsChoice::default())).unwrap();
+        assert!(plain.domains.is_none());
+
+        for (split, block_app_dns) in [(true, false), (false, true), (true, true)] {
+            let session = parse(
+                source("192.0.2.2"),
+                Some(DnsChoice {
+                    split,
+                    block_app_dns,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let state = session.domains.as_ref().unwrap();
+            assert_eq!(
+                state.lookup(),
+                LookupPolicy {
+                    split,
+                    block_app_dns
+                }
+            );
+            assert!(state.rules().is_empty());
+        }
+
+        // Without the profile's DNS servers there is nothing to forward to.
+        let without = source("192.0.2.2")
+            .lines()
+            .filter(|line| !line.starts_with("DNS"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            parse(
+                without.into(),
+                Some(DnsChoice {
+                    split: true,
+                    ..Default::default()
+                })
+            )
+            .is_err()
+        );
+
+        // Fixed networks alone, as the desktop sends them: no forwarder.
+        let fixed = Session::parse_supported(
+            ControllerFeature::ALL,
+            source("192.0.2.2"),
+            false,
+            None,
+            &[],
+            Some(mastervpn_ipc::DomainSelection {
+                fixed: vec!["198.51.100.0/24".into()],
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(fixed.domains.is_none());
+
+        // Name rules build their rules (once a platform reports the feature).
+        let named = Session::parse_supported(
+            ControllerFeature::ALL,
+            source("192.0.2.2"),
+            false,
+            None,
+            &[],
+            Some(mastervpn_ipc::DomainSelection {
+                tunnel: vec!["example.com".into()],
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(!named.domains.unwrap().rules().is_empty());
     }
 }

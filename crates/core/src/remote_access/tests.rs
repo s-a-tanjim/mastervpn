@@ -334,7 +334,7 @@ fn pptp_always_needs_consent() {
 #[test]
 fn platform_limits() {
     let pptp = parse_consented(&document("PPTP")).unwrap();
-    assert!(pptp.unsupported_on(Platform::MacOs).is_some());
+    assert!(pptp.unsupported_on(Platform::MacOs).is_none());
     assert!(pptp.unsupported_on(Platform::Windows).is_none());
     assert!(pptp.unsupported_on(Platform::Linux).is_none());
     let eap = parse(&document("IKEv2")).unwrap();

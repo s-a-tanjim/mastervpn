@@ -11,7 +11,11 @@ on:
       - crates/service/**
       - crates/ipc/**
       - crates/core/**
+      - crates/pptp/**
       - scripts/macos/smoke.py
+      - scripts/macos/openvpn-smoke.py
+      - scripts/macos/pptp-smoke.py
+      - experiments/openvpn/**
       - packaging/macos/**
       - scripts/macos/package-smoke.sh
       - .github/workflows/macos-smoke.yml
@@ -53,3 +57,58 @@ jobs:
           name: mastervpn-macos-unsigned
           path: target/release-artifacts
           if-no-files-found: error
+
+  # The OpenVPN engine: the adapter dylib built against the pinned vcpkg
+  # packages, its ABI test, the controller loading it, then a connection to an
+  # OpenVPN server on an lo0 alias.
+  openvpn:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # vcpkg reuses the packages it built before when their ABI is unchanged;
+      # the runner image is in the key so a new Xcode saves a fresh set.
+      - name: Prepare the vcpkg binary cache
+        id: vcpkg
+        run: |
+          dir="$RUNNER_TEMP/vcpkg-archives"
+          mkdir -p "$dir"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$dir" >> "$GITHUB_ENV"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "image=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.vcpkg.outputs.dir }}
+          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/macos/build-openvpn.sh') }}
+          restore-keys: vcpkg-
+      - name: Build and test the OpenVPN engine dylib
+        run: |
+          set -o pipefail
+          dylib=$(./packaging/macos/build-openvpn.sh --test | tail -n 1)
+          [ -f "$dylib" ]
+          echo "MASTERVPN_OPENVPN_DYLIB=$dylib" >> "$GITHUB_ENV"
+      - name: Load the engine from the service
+        run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dylib
+      - name: Build the controller and install the test server
+        run: |
+          cargo build -p mastervpn-service --bins --locked
+          brew install openvpn
+      - name: Run the OpenVPN smoke test
+        run: python3 scripts/macos/openvpn-smoke.py
+
+  # PPTP: our own client against the crate's test peer on an lo0 alias.
+  pptp:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the controller and the test peer
+        run: |
+          cargo build -p mastervpn-service --bins --locked
+          cargo build -p mastervpn-pptp --example pptp_peer --features test-peer --locked
+      - name: Run the PPTP smoke test
+        run: python3 scripts/macos/pptp-smoke.py
