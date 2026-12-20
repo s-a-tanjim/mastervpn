@@ -90,4 +90,4 @@ L2TP and PPTP are offered on every Mac; IKEv2 only with the bundled charon insta
 - **Names.** Name rules, split DNS and Block app DNS run the [shared forwarder](macos.md#names) on the link. IKEv2 carries only its selectors, so a tunnel-ruled address outside the selection is held, and a map of names only is refused.
 - **Recovery.** `remote-access.json` records charon's PID and start time, the session directory and the L2TP service ID; Disconnect and `macos-restore-networking` remove them.
 
-Open: `build-strongswan.sh` has never run; PPTP against a real server (pptpd, Windows RRAS, MikroTik) and through NAT, where GRE often fails; macOS L2TP picks its own IKEv1 proposals; whether the start options carry the secrets (a wrong shared secret may read as `peerUnreachable`); ESP behind NAT; sleep and wake.
+Open: IKEv2 against a server on another host; PPTP against a real server (pptpd, Windows RRAS, MikroTik) and through NAT, where GRE often fails; macOS L2TP picks its own IKEv1 proposals; whether the start options carry the secrets (a wrong shared secret may read as `peerUnreachable`); ESP behind NAT; sleep and wake.

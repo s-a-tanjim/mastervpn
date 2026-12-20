@@ -8,7 +8,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | --- | --- | --- | --- |
 | WireGuard | Works (kernel WireGuard) | Works (WireGuardNT) | CI only (gotatun on utun) |
 | OpenVPN | Works (OpenVPN 3 Core) | Works (OpenVPN 3 Core over Wintun) | CI only (OpenVPN 3 Core on utun) |
-| IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | PPTP CI only; others in development |
+| IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | IKEv2 and PPTP CI only; L2TP in development |
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | In development | CI only |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |

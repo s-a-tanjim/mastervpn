@@ -1,6 +1,7 @@
 #!/bin/sh
 # Reports an IKEv2 CHILD_SA's virtual addresses and DNS servers to the
-# MasterVPN controller. UNVERIFIED on a real Mac: see docs/remote-access.md.
+# MasterVPN controller. Run by CI (the ikev2 job of macos-smoke.yml); never on
+# a real Mac: see docs/remote-access.md.
 #
 # The bundled charon runs it as its updown script, with the session directory
 # as its argument. It writes report-up or report-down into that directory and

@@ -12,7 +12,7 @@ A rich desktop VPN client with custom routing support.
 | ----------- | -------------- | -------------- | -------------- |
 | WireGuard   | Works          | Works          | CI only        |
 | OpenVPN     | Works          | Works          | CI only        |
-| IKEv2/IPsec | Works          | Works          | In development |
+| IKEv2/IPsec | Works          | Works          | CI only        |
 | L2TP/IPsec  | Works          | Works          | In development |
 | PPTP        | Works          | Works          | CI only        |
 
