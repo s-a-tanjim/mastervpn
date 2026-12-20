@@ -170,6 +170,11 @@ pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
     kernel-pfroute {{
       mtu = {mtu}
     }}
+    # The hook reads the server's DNS from PLUTO_DNS4_n, which the updown
+    # plugin sets, and asks for, only as the DNS attribute handler.
+    updown {{
+      dns_handler = yes
+    }}
   }}
 }}
 "
@@ -899,6 +904,7 @@ mod tests {
         assert!(!text.contains("kernel-netlink") && !text.contains("stroke"));
         assert!(text.contains("install_routes = no"));
         assert!(text.contains("install_virtual_ip = yes"));
+        assert!(text.contains("updown {\n      dns_handler = yes\n    }"));
         assert!(text.contains("port = 0\n") && text.contains("port_nat_t = 0"));
     }
 
