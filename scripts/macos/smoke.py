@@ -19,9 +19,14 @@ TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "de
 SERVICE, PEER = TARGET / "mastervpn-service", TARGET / "examples" / "macos_peer"
 SOCKET = pathlib.Path("/var/run/mastervpn/control.sock")
 ANCHOR = "com.apple/250.mastervpn"
-# A public, always-reachable host is needed because documentation ranges are unroutable.
-INTERNET_PROBE = "1.1.1.1"
-ROUTE_PROBE = "8.8.8.8"
+# A reserved documentation domain that really serves pages, looked up at start,
+# before any guard exists. Unresolvable: an unroutable address skips the leak checks.
+try:
+    INTERNET_PROBE = socket.gethostbyname("example.com")
+except OSError:
+    INTERNET_PROBE = "192.0.2.1"
+# Only looked up in the routing table, never sent to.
+ROUTE_PROBE = "203.0.113.7"
 DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 # The DNS forwarder's lo0 alias, and what the peer's DNS server answers.
 FORWARDER = "127.77.77.53"

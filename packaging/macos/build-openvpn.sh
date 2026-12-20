@@ -1,5 +1,5 @@
 #!/bin/sh
-# UNVERIFIED on a real Mac, and not yet run by CI: see docs/macos.md.
+# Run by CI (macos-smoke.yml, release.yml); never on a real Mac: see docs/macos.md.
 #
 # Builds libmastervpn_openvpn.dylib, the OpenVPN 3 Core adapter in
 # experiments/openvpn, for Apple silicon with static OpenSSL, LZ4 and Asio

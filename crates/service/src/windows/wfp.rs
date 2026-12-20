@@ -1,5 +1,4 @@
-//! Traffic guard through the Windows Filtering Platform. UNVERIFIED: see the
-//! module root.
+//! Traffic guard through the Windows Filtering Platform.
 //!
 //! Mirrors the Linux nftables guard (`crates/service/src/wireguard/firewall.rs`):
 //! armed **before** the adapter exists, kept through failures and guarded
@@ -20,15 +19,23 @@
 //! | --- | --- | --- | --- |
 //! | 15 | permit | local interface = tunnel LUID | all four |
 //! | 14 | permit | loopback flag | all four |
-//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports and GRE, any program | connect (+ recv for UDP and IP protocols) of its family |
+//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program | connect (+ recv for UDP and IP protocols) of its family |
+//! | 13 | permit | name sets, split DNS: this computer's own DNS servers, port 53, UDP or TCP, the service only | all four |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
+//! | 12 | block | name sets: learned tunnel-ruled addresses | all four |
 //! | 11 | permit | DHCPv4 (UDP 68→67), DHCPv6 (UDP 546→547), NDP (ICMPv6 133–137) | connect + recv |
 //! | 10 | permit | remote address in a local network the user left off the tunnel | connect + recv |
+//! | 10 | permit | name sets: learned direct-ruled addresses | all four |
 //! | 1 | block | remote address in the protected set (split mode) | connect + recv |
 //! | 0 | block | everything (full tunnel) | all four |
 //!
 //! A block in any sublayer beats a permit in ours, so this only ever narrows
 //! what Windows Firewall or other products allow. It does not override them.
+//!
+//! The name sets ([`NameSets`]) change while connected, as the DNS forwarder
+//! learns addresses. They carry a mark in their provider data, so each
+//! change replaces exactly them; releasing the guard removes them with the
+//! rest.
 //!
 //! # Lifetime: the important decision
 //!
@@ -46,7 +53,12 @@
 //! guarantee. Which one ships is a qualification decision (docs/windows.md).
 
 use ipnet::IpNet;
-use std::{io, mem, net::SocketAddr, path::Path, ptr};
+use std::{
+    io, mem,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    ptr,
+};
 use windows_sys::{
     Win32::{
         Foundation::HANDLE,
@@ -214,6 +226,14 @@ fn check(code: u32) -> io::Result<()> {
 
 struct Engine(HANDLE);
 
+// SAFETY: a Base Filtering Engine session handle has no thread affinity; the
+// API is RPC to BFE. Users serialize their transactions (`NameSets` sits
+// behind a mutex).
+unsafe impl Send for Engine {}
+
+/// Provider data that marks a name-set filter.
+const NAMES_MARK: u8 = b'N';
+
 impl Engine {
     fn open(persistence: Persistence) -> io::Result<Self> {
         // SAFETY: an all-zero session is valid; only flags are set.
@@ -281,6 +301,12 @@ impl Engine {
     }
 
     fn add(&self, rule: &Rule) -> io::Result<u64> {
+        self.add_marked(rule, false)
+    }
+
+    /// [`Self::add`], marking the filter as a name set's when `marked`.
+    fn add_marked(&self, rule: &Rule, marked: bool) -> io::Result<u64> {
+        let mut mark = [NAMES_MARK];
         let mut storage = Storage::default();
         let mut conditions: Vec<FWPM_FILTER_CONDITION0> = rule
             .conditions
@@ -294,9 +320,16 @@ impl Engine {
         filter.displayData.name = name.as_mut_ptr();
         filter.flags = FWPM_FILTER_FLAG_NONE;
         filter.providerKey = &mut provider_key;
-        filter.providerData = FWP_BYTE_BLOB {
-            size: 0,
-            data: ptr::null_mut(),
+        filter.providerData = if marked {
+            FWP_BYTE_BLOB {
+                size: 1,
+                data: mark.as_mut_ptr(),
+            }
+        } else {
+            FWP_BYTE_BLOB {
+                size: 0,
+                data: ptr::null_mut(),
+            }
         };
         filter.layerKey = rule.layer.key;
         filter.subLayerKey = SUBLAYER_KEY;
@@ -342,6 +375,20 @@ impl Engine {
 
     /// IDs of every filter carrying our provider key, in all four layers.
     fn owned(&self) -> io::Result<Vec<u64>> {
+        self.owned_where(|_| true)
+    }
+
+    /// IDs of our filters that are a name set's.
+    fn marked(&self) -> io::Result<Vec<u64>> {
+        self.owned_where(|filter| {
+            filter.providerData.size == 1
+                && !filter.providerData.data.is_null()
+                // SAFETY: one byte, as `size` says.
+                && unsafe { *filter.providerData.data } == NAMES_MARK
+        })
+    }
+
+    fn owned_where(&self, keep: impl Fn(&FWPM_FILTER0) -> bool) -> io::Result<Vec<u64>> {
         let mut ids = Vec::new();
         for layer in LAYERS {
             let mut provider_key = PROVIDER_KEY;
@@ -365,7 +412,10 @@ impl Engine {
                 // SAFETY: `returned` filter pointers.
                 unsafe {
                     for index in 0..returned as usize {
-                        ids.push((**entries.add(index)).filterId);
+                        let filter = &**entries.add(index);
+                        if keep(filter) {
+                            ids.push(filter.filterId);
+                        }
                     }
                     if !entries.is_null() {
                         FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast());
@@ -739,6 +789,115 @@ impl Guard {
     }
 }
 
+/// Addresses per name-set filter: WFP ORs conditions on one field.
+const SET_CHUNK: usize = 512;
+
+/// The name sets' filters for `sets`: learned tunnel-ruled addresses blocked
+/// off the tunnel, learned direct ones permitted, and under split DNS this
+/// computer's own DNS servers permitted on port 53 to the service only.
+fn name_rules(sets: &crate::names::state::GuardSets, application: &[u8]) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    for layer in LAYERS {
+        let family = |addresses: &[IpAddr]| -> Vec<IpAddr> {
+            addresses
+                .iter()
+                .filter(|address| address.is_ipv6() == layer.v6)
+                .copied()
+                .collect()
+        };
+        for chunk in family(&sets.tunnel).chunks(SET_CHUNK) {
+            rules.push(Rule {
+                name: "MasterVPN block learned tunnel addresses outside the tunnel",
+                layer,
+                weight: 12,
+                action: FWP_ACTION_BLOCK,
+                conditions: chunk
+                    .iter()
+                    .map(|address| Condition::RemoteNetwork(IpNet::from(*address)))
+                    .collect(),
+            });
+        }
+        for chunk in family(&sets.direct).chunks(SET_CHUNK) {
+            rules.push(Rule {
+                name: "MasterVPN permit learned direct addresses",
+                layer,
+                weight: 10,
+                action: FWP_ACTION_PERMIT,
+                conditions: chunk
+                    .iter()
+                    .map(|address| Condition::RemoteNetwork(IpNet::from(*address)))
+                    .collect(),
+            });
+        }
+        let resolvers = family(&sets.resolvers);
+        if !resolvers.is_empty() {
+            let mut conditions: Vec<Condition> = resolvers
+                .iter()
+                .map(|address| Condition::RemoteNetwork(IpNet::from(*address)))
+                .collect();
+            conditions.extend([
+                Condition::RemotePort(53),
+                Condition::Protocol(IPPROTO_UDP as u8),
+                Condition::Protocol(IPPROTO_TCP as u8),
+                Condition::Application(application.to_vec()),
+            ]);
+            rules.push(Rule {
+                name: "MasterVPN permit this computer's DNS servers to the service",
+                layer,
+                weight: 13,
+                action: FWP_ACTION_PERMIT,
+                conditions,
+            });
+        }
+    }
+    rules
+}
+
+/// The guard's name sets, kept beside it by the DNS forwarder's host. Their
+/// filters outlive a crash with the guard's and go with its release.
+pub struct NameSets {
+    engine: Engine,
+    application: Vec<u8>,
+    /// How many filters the last replacement installed.
+    installed: usize,
+}
+
+impl NameSets {
+    /// `application` is the service's WFP application ID: only its sockets
+    /// may reach this computer's own DNS servers.
+    pub fn open(persistence: Persistence, application: Vec<u8>) -> io::Result<Self> {
+        Ok(Self {
+            engine: Engine::open(persistence)?,
+            application,
+            installed: 0,
+        })
+    }
+
+    /// Replaces every name-set filter, an earlier attempt's included, with
+    /// ones for `sets`, in one transaction.
+    pub fn replace(&mut self, sets: &crate::names::state::GuardSets) -> io::Result<()> {
+        let rules = name_rules(sets, &self.application);
+        self.engine.transaction(|engine| {
+            for id in engine.marked()? {
+                engine.delete(id)?;
+            }
+            for rule in &rules {
+                engine.add_marked(rule, true)?;
+            }
+            Ok(())
+        })?;
+        self.installed = rules.len();
+        Ok(())
+    }
+
+    /// The name sets' filters are all still there.
+    pub fn verify(&self) -> bool {
+        self.engine
+            .marked()
+            .is_ok_and(|ids| ids.len() == self.installed)
+    }
+}
+
 fn remove_all(engine: &Engine) -> io::Result<()> {
     // Name the failing call: BFE's codes alone do not say which one it was.
     let step = |what: &'static str| {
@@ -872,5 +1031,38 @@ mod tests {
             .find(|rule| rule.name == "MasterVPN block off-tunnel DNS")
             .unwrap();
         assert!(permit.weight > block.weight);
+    }
+
+    #[test]
+    fn name_sets_rank_against_the_guard_and_stay_bounded() {
+        let address = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let sets = crate::names::state::GuardSets {
+            tunnel: (0..600u32)
+                .map(|n| IpAddr::from(std::net::Ipv4Addr::from(0xc612_0000 + n)))
+                .collect(),
+            direct: vec![address("203.0.113.7"), address("2001:db8::7")],
+            resolvers: vec![address("192.0.2.53")],
+        };
+        let rules = name_rules(&sets, &[1, 2, 3]);
+        // 600 IPv4 addresses: two filters in each of the two IPv4 layers.
+        let tunnel: Vec<_> = rules.iter().filter(|rule| rule.weight == 12).collect();
+        assert_eq!(tunnel.len(), 4);
+        assert!(tunnel.iter().all(|rule| !rule.layer.v6
+            && rule.action == FWP_ACTION_BLOCK
+            && rule.conditions.len() <= SET_CHUNK));
+        // Direct addresses outrank the guard's blocks but not its DNS block.
+        let direct: Vec<_> = rules.iter().filter(|rule| rule.weight == 10).collect();
+        assert_eq!(direct.len(), 4);
+        assert!(direct.iter().all(|rule| rule.action == FWP_ACTION_PERMIT));
+        // The resolver permit outranks the DNS block, for the service only.
+        let resolvers: Vec<_> = rules.iter().filter(|rule| rule.weight == 13).collect();
+        assert_eq!(resolvers.len(), 2);
+        assert!(resolvers.iter().all(|rule| {
+            rule.conditions.contains(&Condition::RemotePort(53))
+                && rule
+                    .conditions
+                    .contains(&Condition::Application(vec![1, 2, 3]))
+        }));
+        assert!(name_rules(&Default::default(), &[1]).is_empty());
     }
 }

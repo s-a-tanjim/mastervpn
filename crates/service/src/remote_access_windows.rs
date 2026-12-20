@@ -5,11 +5,8 @@
 //!
 //! Compiled on every platform so its tests run on Linux. `windows/ras.rs`
 //! checks the constants below against `windows-sys` at compile time.
-//! UNVERIFIED: the choices are read from the RAS documentation; none has met
-//! a server (docs/remote-access.md).
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use crate::remote_access::Request;
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
@@ -214,45 +211,32 @@ fn dns_name(name: &str) -> bool {
 pub enum Carrier {
     Udp(u16),
     Tcp(u16),
-    /// An IP protocol without ports (GRE is 47).
+    /// An IP protocol without ports (ESP is 50, GRE 47).
     Ip(u8),
 }
 
-/// IKE on UDP 500 and 4500 (ESP travels inside UDP 4500 behind NAT); L2TP
-/// adds its UDP 1701, which IPsec protects in transport mode; PPTP is TCP
-/// 1723 and GRE. The Windows sockets that carry them belong to system
-/// services and drivers, so the permits name no program.
+/// IKE on UDP 500 and 4500, and ESP: in UDP 4500 behind NAT, its own IP
+/// protocol otherwise. L2TP adds its UDP 1701, which IPsec protects in
+/// transport mode; PPTP is TCP 1723 and GRE. The Windows sockets that carry
+/// them belong to system services and drivers, so the permits name no program.
+/// IPsec's Encapsulating Security Payload.
+const ESP: u8 = 50;
+
 pub fn server_transports(protocol: RemoteProtocol) -> &'static [Carrier] {
     match protocol {
-        RemoteProtocol::Ikev2 => &[Carrier::Udp(500), Carrier::Udp(4500)],
-        RemoteProtocol::L2tp => &[Carrier::Udp(500), Carrier::Udp(4500), Carrier::Udp(1701)],
+        RemoteProtocol::Ikev2 => &[Carrier::Udp(500), Carrier::Udp(4500), Carrier::Ip(ESP)],
+        RemoteProtocol::L2tp => &[
+            Carrier::Udp(500),
+            Carrier::Udp(4500),
+            Carrier::Ip(ESP),
+            Carrier::Udp(1701),
+        ],
         RemoteProtocol::Pptp => &[Carrier::Tcp(1723), Carrier::Ip(47)],
     }
 }
 
-/// Why this request cannot run on Windows, which builds none of the
-/// controller features (`session_config::FEATURES`): the backstop for a
-/// desktop that sent them anyway.
-pub fn unsupported_request(request: &Request) -> Option<&'static str> {
-    if request
-        .domains
-        .as_ref()
-        .is_some_and(|rules| !rules.is_empty())
-    {
-        Some("Name rules are not supported by this controller yet.")
-    } else if request.dns.split {
-        Some("Split DNS is not supported by this controller yet.")
-    } else if request.dns.block_app_dns {
-        Some("Blocking app DNS is not supported by this controller yet.")
-    } else if !request.dns_servers.is_empty() {
-        Some("Replacement DNS servers are not supported by this controller yet.")
-    } else {
-        None
-    }
-}
-
-/// The link's DNS servers: the profile's when it names any, else those the
-/// server assigned, keeping only families the tunnel carries. `None` when
+/// The link's DNS servers: the requested ones ([`crate::remote_access::Request::requested_dns`])
+/// when there are any, else those the server assigned, keeping only families the tunnel carries. `None` when
 /// nothing reachable is left (`dnsMissing`).
 pub fn dns_servers(
     replacement: &[IpAddr],
@@ -442,6 +426,7 @@ pub fn hosts_with_pin(text: &[u8], address: IpAddr, name: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::remote_access::Request;
     use mastervpn_core::{model::DnsChoice, remote_access::Platform};
     use mastervpn_ipc::RemoteAccessInput;
     use serde_json::json;
@@ -598,9 +583,13 @@ mod tests {
     fn the_guard_admits_each_protocols_transports() {
         assert_eq!(
             server_transports(RemoteProtocol::Ikev2),
-            &[Carrier::Udp(500), Carrier::Udp(4500)]
+            &[Carrier::Udp(500), Carrier::Udp(4500), Carrier::Ip(50)]
         );
-        assert!(server_transports(RemoteProtocol::L2tp).contains(&Carrier::Udp(1701)));
+        // Without NAT, ESP is its own IP protocol: a server off the local
+        // network gets no traffic without it.
+        for carrier in [Carrier::Ip(50), Carrier::Udp(1701)] {
+            assert!(server_transports(RemoteProtocol::L2tp).contains(&carrier));
+        }
         assert_eq!(
             server_transports(RemoteProtocol::Pptp),
             &[Carrier::Tcp(1723), Carrier::Ip(47)]
@@ -608,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_needing_controller_features_are_refused() {
+    fn requested_dns_replaces_the_assigned_servers() {
         let source = json!({
             "format": "mastervpn-remote-access",
             "version": 1,
@@ -628,23 +617,12 @@ mod tests {
             password: Zeroizing::new("secret".into()),
         };
         let parse = |dns| Request::parse(input(dns), &[], Platform::Windows).unwrap();
-        assert_eq!(unsupported_request(&parse(None)), None);
-        for choice in [
-            DnsChoice {
-                split: true,
-                ..Default::default()
-            },
-            DnsChoice {
-                block_app_dns: true,
-                ..Default::default()
-            },
-            DnsChoice {
-                servers: vec!["192.0.2.53".into()],
-                ..Default::default()
-            },
-        ] {
-            assert!(unsupported_request(&parse(Some(choice))).is_some());
-        }
+        assert!(parse(None).requested_dns().is_empty());
+        let replaced = parse(Some(DnsChoice {
+            servers: vec!["192.0.2.53".into()],
+            ..Default::default()
+        }));
+        assert_eq!(replaced.requested_dns(), [address("192.0.2.53")]);
     }
 
     #[test]

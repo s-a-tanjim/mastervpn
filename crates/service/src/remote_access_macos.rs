@@ -62,16 +62,6 @@ pub(crate) fn unsupported(request: &Request) -> Option<&'static str> {
     }
 }
 
-/// The DNS servers a session asks for: the request's replacements, else the
-/// profile's own; empty leaves the server's choice.
-pub(crate) fn requested_dns(request: &Request) -> &[IpAddr] {
-    if request.dns_servers.is_empty() {
-        request.profile.dns_servers()
-    } else {
-        &request.dns_servers
-    }
-}
-
 /// The session's directory under [`RUN_ROOT`].
 pub(crate) fn session_dir(id: uuid::Uuid) -> PathBuf {
     Path::new(RUN_ROOT).join(format!("s{}", id.simple()))
@@ -179,6 +169,11 @@ pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
     }}
     kernel-pfroute {{
       mtu = {mtu}
+    }}
+    # The hook reads the server's DNS from PLUTO_DNS4_n, which the updown
+    # plugin sets, and asks for, only as the DNS attribute handler.
+    updown {{
+      dns_handler = yes
     }}
   }}
 }}
@@ -840,10 +835,10 @@ mod tests {
         let replaced = request("IKEv2", Some(servers));
         assert_eq!(unsupported(&replaced), None);
         assert_eq!(
-            requested_dns(&replaced),
+            replaced.requested_dns(),
             ["192.0.2.53".parse::<IpAddr>().unwrap()]
         );
-        assert!(requested_dns(&request("IKEv2", None)).is_empty());
+        assert!(request("IKEv2", None).requested_dns().is_empty());
     }
 
     #[test]
@@ -909,6 +904,7 @@ mod tests {
         assert!(!text.contains("kernel-netlink") && !text.contains("stroke"));
         assert!(text.contains("install_routes = no"));
         assert!(text.contains("install_virtual_ip = yes"));
+        assert!(text.contains("updown {\n      dns_handler = yes\n    }"));
         assert!(text.contains("port = 0\n") && text.contains("port_nat_t = 0"));
     }
 

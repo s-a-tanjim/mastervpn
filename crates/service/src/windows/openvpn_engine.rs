@@ -1,6 +1,5 @@
 //! The OpenVPN 3 Core adapter (`mastervpn_openvpn.dll`, built from
-//! `experiments/openvpn` with MSVC), loaded at run time. UNVERIFIED: see the
-//! module root.
+//! `experiments/openvpn` with MSVC), loaded at run time.
 //!
 //! Loading at run time keeps the default build and WireGuard independent of
 //! the C++ engine: without the DLL the service simply offers no OpenVPN. The
@@ -42,6 +41,8 @@ type TunApproveWintun = unsafe extern "C" fn(Handle, u64, *const wintun::Io) -> 
 type SnapshotRead = unsafe extern "C" fn(Handle, *mut Snapshot) -> i32;
 type FailureReason = unsafe extern "C" fn(Handle, *mut u8, usize) -> i32;
 type AuthRead = unsafe extern "C" fn(Handle, *mut AuthOffer) -> i32;
+type AuthJoin = unsafe extern "C" fn(Handle, u64) -> i32;
+type AuthReply = unsafe extern "C" fn(Handle, u64, Handle, *const u8, usize) -> i32;
 type Destroy = unsafe extern "C" fn(Handle) -> i32;
 
 pub struct Library {
@@ -58,6 +59,8 @@ pub struct Library {
     snapshot: SnapshotRead,
     failure_reason: FailureReason,
     auth_read: AuthRead,
+    auth_join: AuthJoin,
+    auth_reply: AuthReply,
     destroy: Destroy,
 }
 
@@ -103,6 +106,8 @@ impl Library {
             snapshot: dll::export!(module, "mvp_ovpn_snapshot", SnapshotRead),
             failure_reason: dll::export!(module, "mvp_ovpn_failure_reason", FailureReason),
             auth_read: dll::export!(module, "mvp_ovpn_auth_read", AuthRead),
+            auth_join: dll::export!(module, "mvp_ovpn_auth_join", AuthJoin),
+            auth_reply: dll::export!(module, "mvp_ovpn_auth_reply", AuthReply),
             destroy: dll::export!(module, "mvp_ovpn_destroy", Destroy),
             _module: module,
         }))
@@ -139,6 +144,35 @@ pub struct Engine {
 
 impl Engine {
     pub fn create(library: Arc<Library>, input: &Start<'_>) -> Result<Self, Refused> {
+        let (engine, info) = Self::pinned(library, input)?;
+        if info.static_challenge != 0 && input.response.is_empty() {
+            return Err(Refused);
+        }
+        if info.requires_password != 0 || info.static_challenge != 0 {
+            // SAFETY: borrowed, length-delimited buffers; the engine copies them.
+            checked(unsafe {
+                (engine.library.credentials)(
+                    engine.ptr(),
+                    input.username.as_ptr(),
+                    input.username.len(),
+                    input.password.as_ptr(),
+                    input.password.len(),
+                    input.response.as_ptr(),
+                    input.response.len(),
+                )
+            })?;
+        }
+        Ok(engine)
+    }
+
+    /// A pinned handle without credentials, to take the answer to a joined
+    /// handle's challenge ([`Engine::answer_authentication`]). Only the
+    /// profile, target and remote of `input` are used.
+    pub fn create_for_answer(library: Arc<Library>, input: &Start<'_>) -> Result<Self, Refused> {
+        Self::pinned(library, input).map(|(engine, _)| engine)
+    }
+
+    fn pinned(library: Arc<Library>, input: &Start<'_>) -> Result<(Self, Info), Refused> {
         let mut handle: Handle = std::ptr::null_mut();
         let mut info = Info::default();
         // SAFETY: the profile is borrowed for the call; `handle` and `info` are out-pointers.
@@ -162,28 +196,39 @@ impl Engine {
                 None => (engine.library.pin)(engine.ptr(), &input.target),
             }
         })?;
-        if info.static_challenge != 0 && input.response.is_empty() {
-            return Err(Refused);
-        }
-        if info.requires_password != 0 || info.static_challenge != 0 {
-            // SAFETY: borrowed, length-delimited buffers; the engine copies them.
-            checked(unsafe {
-                (engine.library.credentials)(
-                    engine.ptr(),
-                    input.username.as_ptr(),
-                    input.username.len(),
-                    input.password.as_ptr(),
-                    input.password.len(),
-                    input.response.as_ptr(),
-                    input.response.len(),
-                )
-            })?;
-        }
-        Ok(engine)
+        Ok((engine, info))
     }
 
     fn ptr(&self) -> Handle {
         self.handle.as_ptr()
+    }
+
+    /// Join a finished handle that asked a dynamic challenge, keeping the
+    /// challenge for [`Engine::answer_authentication`].
+    pub fn join_authentication(&mut self, generation: u64) -> Result<(), Refused> {
+        // SAFETY: live handle.
+        checked(unsafe { (self.library.auth_join)(self.ptr(), generation) })
+    }
+
+    /// Answer this joined handle's challenge into `next`, a fresh handle from
+    /// the same profile and target ([`Engine::create_for_answer`]). The
+    /// response is copied; nothing starts.
+    pub fn answer_authentication(
+        &mut self,
+        generation: u64,
+        next: &mut Engine,
+        response: &str,
+    ) -> Result<(), Refused> {
+        // SAFETY: two live handles; the response is borrowed for the call.
+        checked(unsafe {
+            (self.library.auth_reply)(
+                self.ptr(),
+                generation,
+                next.ptr(),
+                response.as_ptr(),
+                response.len(),
+            )
+        })
     }
 
     pub fn start(&mut self) -> Result<(), Refused> {

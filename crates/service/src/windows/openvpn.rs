@@ -1,5 +1,4 @@
-//! OpenVPN session adapter for Windows. UNVERIFIED: built and unit-tested by
-//! CI, never run against a server (docs/windows.md).
+//! OpenVPN session adapter for Windows.
 //!
 //! [`WindowsOpenVpn`] implements the executor's `Platform` trait like the
 //! WireGuard [`super::tunnel::WindowsTunnel`], with the OpenVPN 3 Core engine
@@ -28,24 +27,35 @@
 //!    adapter (Windows removes its addresses and routes), withdraw the tunnel
 //!    permit, and release the guard only on an explicit Disconnect.
 //!
-//! Not built: dynamic (CRV1) and pending (web) authentication, which fail as
+//! A dynamic (CRV1) challenge, as on Linux and macOS: the asking handle is
+//! joined with its challenge kept, the tunnel is removed under the retained
+//! guard, and the prompt is published. The answer goes to a fresh handle
+//! without credentials, which is then armed and started. After a challenge,
+//! failures end the attempt: the original credentials are never replayed.
+//!
+//! Not built: pending (web) authentication, which fails as
 //! `unsupportedConfiguration`; name rules and split DNS, refused at parse time
 //! (`openvpn_session_config.rs`); a reconnect inside one engine handle, which
 //! fails the attempt so the executor's guarded retry starts a fresh one.
 use super::{
+    names::{self, WinHost},
     net,
     openvpn_engine::{self, Engine, Library},
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope, Transport},
     wintun,
 };
-use crate::executor::Depth;
+use crate::{
+    executor::Depth,
+    names::{forwarder::Forwarder, state::DomainState},
+};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::{
         Action, CounterSample, Effect, Event, ProfileRef, Verification,
-        model::{FailureCode, ProtectionState, SessionRouting},
+        model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
     },
+    domain::Carriable,
     model::Protocol,
     openvpn::{
         TunPlan, TunPolicyError,
@@ -57,8 +67,8 @@ use mastervpn_core::{
     },
     policy::PolicyError,
 };
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
-use tokio::sync::watch;
+use std::{net::IpAddr, num::NonZeroU32, sync::Arc, time::Duration};
+use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::{
     Win32::{
         NetworkManagement::Ndis::NET_LUID_LH,
@@ -126,18 +136,48 @@ fn policy(config: &OpenVpnConfiguration, target: TransportTarget, application: &
     }
 }
 
-/// The adapter lent to the engine. Field order is drop order: the session
-/// ends before the adapter closes.
+/// The adapter lent to the engine. Field order is drop order: the forwarder
+/// (which relays through the adapter) stops first, and the session ends
+/// before the adapter closes.
 struct Tunnel {
+    forwarder: Option<Forwarder<WinHost>>,
+    /// Ruled names looked up once the engine has the adapter.
+    priming: Option<JoinHandle<()>>,
     session: wintun::Session,
     adapter: wintun::Adapter,
     generation: u64,
     routes: Vec<IpNet>,
 }
 
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some(priming) = self.priming.take() {
+            priming.abort();
+        }
+    }
+}
+
+/// A joined handle that asked a dynamic challenge: the only holder of the
+/// server's state for the answer. It has no network activity.
+struct Pending {
+    engine: Engine,
+    generation: u64,
+}
+
+/// What one poll of the engine found.
+enum Progress {
+    Observed(EngineObservation),
+    /// The server asked a dynamic challenge.
+    Challenged,
+}
+
 pub struct WindowsOpenVpn {
     // Field order is drop order: the engine joins before its tunnel goes.
     engine: Option<Engine>,
+    pending: Option<Pending>,
+    /// A challenge was asked in this session: failures end it, never retry
+    /// with the original credentials.
+    authentication_seen: bool,
     tunnel: Option<Tunnel>,
     /// The physical interface the transport socket is bound to.
     bound: Option<(u32, NET_LUID_LH)>,
@@ -146,12 +186,16 @@ pub struct WindowsOpenVpn {
     libraries: Libraries,
     journal: Option<Journal>,
     persistence: Persistence,
+    /// Where learned direct routes are recorded.
+    directory: std::path::PathBuf,
 }
 
 impl WindowsOpenVpn {
     pub fn new(libraries: Libraries, journal: Option<Journal>) -> Self {
         Self {
             engine: None,
+            pending: None,
+            authentication_seen: false,
             tunnel: None,
             bound: None,
             guard: None,
@@ -160,6 +204,7 @@ impl WindowsOpenVpn {
             journal,
             // As for WireGuard: protection outlives a crash (see wfp.rs).
             persistence: Persistence::UntilReboot,
+            directory: super::store::directory_path(),
         }
     }
 
@@ -180,6 +225,10 @@ impl WindowsOpenVpn {
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
         }
+        if clean {
+            self.authentication_seen = false;
+            self.pending = None;
+        }
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
             return Err(FailureCode::CleanupIncomplete);
@@ -191,6 +240,9 @@ impl WindowsOpenVpn {
             journal
                 .write(&record)
                 .map_err(|_| FailureCode::CleanupIncomplete)?;
+            // Before any filter exists: the installer refuses to replace the
+            // service while it is set.
+            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
         }
         // A fresh, unstarted handle for every attempt.
         self.engine = None;
@@ -243,10 +295,7 @@ impl WindowsOpenVpn {
 
     /// One poll of the engine: reviews whatever it proposes and reports its
     /// state. Errors are the failure to report.
-    fn progress(
-        &mut self,
-        config: &OpenVpnConfiguration,
-    ) -> Result<EngineObservation, FailureCode> {
+    async fn progress(&mut self, config: &OpenVpnConfiguration) -> Result<Progress, FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
         let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
         let observation =
@@ -265,11 +314,14 @@ impl WindowsOpenVpn {
             })?
             .state()
         {
-            // Not built on Windows yet: a challenge cannot be answered here.
-            AuthState::Dynamic | AuthState::Waiting | AuthState::Static => {
+            AuthState::Dynamic => {
+                self.authentication_seen = true;
+                return Ok(Progress::Challenged);
+            }
+            AuthState::Waiting | AuthState::Static => {
                 crate::log_warn!(
                     "engine",
-                    "The server asked for an interactive sign-in, which Windows does not support yet."
+                    "The server asked for a web or pending sign-in, which Windows does not support yet."
                 );
                 return Err(FailureCode::UnsupportedConfiguration);
             }
@@ -300,7 +352,7 @@ impl WindowsOpenVpn {
             return Err(FailureCode::ProtectionLost);
         }
         self.review_transport()?;
-        self.review_tunnel(config)?;
+        self.review_tunnel(config).await?;
         if observation.connected() {
             let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
             let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
@@ -309,7 +361,7 @@ impl WindowsOpenVpn {
                 return Err(FailureCode::Transport);
             }
         }
-        Ok(observation)
+        Ok(Progress::Observed(observation))
     }
 
     /// Bind a pending transport socket to the interface that reaches the
@@ -348,7 +400,7 @@ impl WindowsOpenVpn {
 
     /// Check a pending tunnel proposal, build the adapter it describes and
     /// lend it to the engine. Later proposals end the attempt.
-    fn review_tunnel(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+    async fn review_tunnel(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
         let offer = engine.tun_offer().map_err(|_| FailureCode::EngineFailed)?;
         if let Some(tunnel) = &self.tunnel {
@@ -363,10 +415,10 @@ impl WindowsOpenVpn {
             return Ok(());
         }
         let target = self.target.ok_or(FailureCode::EngineFailed)?;
-        let tunnel = self.build_tunnel(config, &offer, target)?;
+        let tunnel = self.build_tunnel(config, &offer, target).await?;
         let generation = tunnel.generation;
         self.tunnel = Some(tunnel);
-        let tunnel = self.tunnel.as_ref().expect("just set");
+        let tunnel = self.tunnel.as_mut().expect("just set");
         self.engine
             .as_mut()
             .ok_or(FailureCode::EngineFailed)?
@@ -374,32 +426,41 @@ impl WindowsOpenVpn {
             .map_err(|error| {
                 crate::log_error!("engine", "The engine refused the tunnel session: {error:?}");
                 FailureCode::PolicyVerificationFailed
-            })
+            })?;
+        if let Some(state) = &config.domains {
+            tunnel.priming = Some(names::prime(state.clone()));
+        }
+        Ok(())
     }
 
-    fn build_tunnel(
+    async fn build_tunnel(
         &mut self,
         config: &OpenVpnConfiguration,
         offer: &TunOffer,
         target: TransportTarget,
     ) -> Result<Tunnel, FailureCode> {
-        let plan = TunPlan::compile(offer, config.routes.destinations(), target.address().ip())
-            .map_err(|error| match error {
-                TunPolicyError::Policy(PolicyError::DnsRequired) => {
-                    crate::log_error!(
-                        "engine",
-                        "The server assigned no DNS server the tunnel carries."
-                    );
-                    FailureCode::DnsMissing
-                }
-                error => {
-                    crate::log_error!(
-                        "engine",
-                        "The server's tunnel settings were refused: {error}"
-                    );
-                    FailureCode::PolicyVerificationFailed
-                }
-            })?;
+        let plan = TunPlan::compile_with_dns(
+            offer,
+            config.routes.destinations(),
+            target.address().ip(),
+            &config.dns_servers,
+        )
+        .map_err(|error| match error {
+            TunPolicyError::Policy(PolicyError::DnsRequired) => {
+                crate::log_error!(
+                    "engine",
+                    "The server assigned no DNS server the tunnel carries."
+                );
+                FailureCode::DnsMissing
+            }
+            error => {
+                crate::log_error!(
+                    "engine",
+                    "The server's tunnel settings were refused: {error}"
+                );
+                FailureCode::PolicyVerificationFailed
+            }
+        })?;
         if let Some(note) = plan.unoffered() {
             crate::log_warn!("engine", "{note}");
         }
@@ -438,7 +499,37 @@ impl WindowsOpenVpn {
         for destination in routes.destinations() {
             net::add_route(luid, *destination).map_err(failed)?;
         }
-        net::set_dns(luid, plan.dns().servers()).map_err(failed)?;
+        let mut forwarder = None;
+        let mut published = plan.dns().servers().to_vec();
+        if let Some(state) = &config.domains {
+            let logged = |error: std::io::Error| {
+                crate::log_error!("engine", "The DNS forwarder could not start: {error}");
+                FailureCode::PolicyVerificationFailed
+            };
+            let addresses: Vec<IpNet> = plan
+                .addresses()
+                .iter()
+                .map(|address| address.address)
+                .collect();
+            state.set_carriable(Carriable::new(&addresses, None));
+            state.set_vpn_names(plan.domains().to_vec());
+            let host = WinHost::new(
+                luid,
+                net::index_of(luid).map_err(logged)?,
+                (plan.carries(true), plan.carries(false)),
+                names::application_id().map_err(logged)?,
+                self.persistence,
+                &self.directory,
+            )
+            .map_err(logged)?;
+            forwarder = Some(
+                names::start_forwarder(state, plan.dns().servers(), host)
+                    .await
+                    .map_err(logged)?,
+            );
+            published = vec![IpAddr::V4(names::LISTEN)];
+        }
+        net::set_dns(luid, &published).map_err(failed)?;
         let session = adapter.start_session().map_err(|error| {
             crate::log_error!("engine", "The tunnel session could not start: {error}");
             FailureCode::EngineFailed
@@ -449,6 +540,8 @@ impl WindowsOpenVpn {
             .permit_tunnel(luid)
             .map_err(|_| FailureCode::ProtectionLost)?;
         Ok(Tunnel {
+            forwarder,
+            priming: None,
             session,
             adapter,
             generation: plan.generation(),
@@ -457,9 +550,16 @@ impl WindowsOpenVpn {
     }
 
     /// Routes on the adapter, the guard and the transport's interface.
-    fn verify_host(&self) -> Result<(), FailureCode> {
+    async fn verify_host(&self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
+        }
+        if let Some(state) = &config.domains {
+            let forwarder = self
+                .tunnel
+                .as_ref()
+                .and_then(|tunnel| tunnel.forwarder.as_ref());
+            names::check(state, forwarder).await?;
         }
         let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
         let present = net::routes_on(tunnel.adapter.luid())
@@ -483,9 +583,12 @@ impl WindowsOpenVpn {
     ) -> Result<Event, FailureCode> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         loop {
-            let observation = self.progress(config)?;
+            let observation = match self.progress(config).await? {
+                Progress::Observed(observation) => observation,
+                Progress::Challenged => return self.suspend_authentication(&mut cancel).await,
+            };
             if observation.connected() {
-                self.verify_host()?;
+                self.verify_host(config).await?;
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     routes_verified: true,
@@ -507,11 +610,142 @@ impl WindowsOpenVpn {
         }
     }
 
+    /// Keep the engine that asked a dynamic challenge, joined, and remove the
+    /// tunnel under the retained guard; then the prompt can be published.
+    async fn suspend_authentication(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
+        if self.pending.is_some() {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+        let raw = engine.auth_offer().map_err(|_| FailureCode::EngineFailed)?;
+        let auth = AuthStatus::read(&raw).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if auth.state() != AuthState::Dynamic {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        let challenge = auth
+            .challenge()
+            .ok_or(FailureCode::PolicyVerificationFailed)?
+            .clone();
+        let generation = auth.generation();
+        // Core can publish the challenge just before its worker exits. Wait
+        // for that; never cancel the worker, which would discard the challenge.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if !self.guard_intact() {
+                return Err(FailureCode::ProtectionLost);
+            }
+            let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
+            let raw = engine.snapshot().map_err(|_| FailureCode::EngineFailed)?;
+            let value = EngineObservation::compile(&raw)
+                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            if let Some(cause) = value.failure() {
+                return Err(cause);
+            }
+            if value.generation() > 1 {
+                return Err(FailureCode::PolicyVerificationFailed);
+            }
+            if matches!(value.phase(), EnginePhase::Finished | EnginePhase::Failed) {
+                engine.join_authentication(generation).map_err(|_| {
+                    crate::log_error!("engine", "The engine could not keep its challenge.");
+                    FailureCode::PolicyVerificationFailed
+                })?;
+                break;
+            }
+            if value.phase() != EnginePhase::Running || value.connected() {
+                return Err(FailureCode::PolicyVerificationFailed);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(FailureCode::PeerUnreachable);
+            }
+            tokio::select! {
+                _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+        let engine = self.engine.take().ok_or(FailureCode::EngineFailed)?;
+        let pending = Pending { engine, generation };
+        // A prompt never hides incomplete cleanup: on error the joined
+        // handle is dropped with its challenge.
+        let protection = self
+            .reconcile(false)
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
+        if protection != ProtectionState::Blocking {
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        self.pending = Some(pending);
+        crate::log_info!("engine", "The server asked a sign-in challenge.");
+        Ok(Event::AuthenticationRequired {
+            challenge,
+            resources_removed: true,
+            protection: ProtectionState::Blocking,
+        })
+    }
+
+    /// Answer the kept challenge into a fresh handle and start it. The
+    /// original credentials are not submitted again.
+    fn resume_authentication(
+        &mut self,
+        config: Option<&OpenVpnConfiguration>,
+        response: zeroize::Zeroizing<String>,
+    ) -> Result<(), FailureCode> {
+        // Taken once: a failed answer needs a new attempt.
+        let mut pending = self
+            .pending
+            .take()
+            .ok_or(FailureCode::PolicyVerificationFailed)?;
+        let config = config.ok_or(FailureCode::UnsupportedConfiguration)?;
+        config
+            .profile()
+            .validate_at(std::time::SystemTime::now())
+            .map_err(|_| FailureCode::CertificateRejected)?;
+        let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
+        let input = openvpn_engine::Start {
+            profile: config.profile().source().as_bytes(),
+            target: target.to_abi(),
+            resolved_remote: config.resolved_remote(),
+            username: "",
+            password: "",
+            response: "",
+        };
+        let mut next = Engine::create_for_answer(self.libraries.engine.clone(), &input)
+            .map_err(|_| FailureCode::UnsupportedConfiguration)?;
+        pending
+            .engine
+            .answer_authentication(pending.generation, &mut next, &response)
+            .map_err(|_| {
+                crate::log_error!("engine", "The engine refused the challenge answer.");
+                FailureCode::PolicyVerificationFailed
+            })?;
+        drop(response);
+        // The asking handle is destroyed before the new one starts.
+        drop(pending);
+        self.engine = Some(next);
+        self.arm(config)?;
+        self.start()?;
+        Ok(())
+    }
+
+    /// After a challenge, a failure ends the session instead of retrying.
+    fn failed_event(&self, code: FailureCode) -> Event {
+        if self.authentication_seen {
+            Event::AuthenticationFailed(code)
+        } else {
+            Event::Failed(code)
+        }
+    }
+
     /// Remove owned tunnel resources; keep the guard unless told to release.
     fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        // A kept challenge goes with any cleanup.
+        self.pending = None;
         // Join the engine before its session ends and its adapter closes.
         self.engine = None;
         self.tunnel = None;
+        // Learned direct routes are on the physical interface.
+        names::remove_owned(&self.directory)?;
         self.bound = None;
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel()?;
@@ -545,7 +779,30 @@ impl crate::executor::Platform for WindowsOpenVpn {
     type Configuration = OpenVpnConfiguration;
 
     fn routing(config: &OpenVpnConfiguration) -> Option<SessionRouting> {
-        Some(config.routes.summary())
+        if let Some(state) = &config.domains {
+            return Some(DomainState::session_routing(
+                &config.routes,
+                Some(state),
+                &config.dns_servers,
+            ));
+        }
+        let mut routing = config.routes.summary();
+        // Replacement servers are known before the tunnel is up; pushed ones
+        // are not.
+        if !config.dns_servers.is_empty() {
+            routing.dns = Some(SessionDns {
+                tunnel: config
+                    .dns_servers
+                    .iter()
+                    .map(|address| ResolverActivity {
+                        address: address.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        Some(routing)
     }
 
     fn retry_policy(config: &OpenVpnConfiguration) -> mastervpn_core::connection::RetryPolicy {
@@ -593,7 +850,14 @@ impl crate::executor::Platform for WindowsOpenVpn {
             self.target = None;
             let _ = self.forget_session();
         }
-        result.unwrap_or_else(Event::Failed)
+        // Challenges surface only while verifying or observing.
+        result.unwrap_or_else(|code| {
+            if matches!(effect.action, Action::VerifyPolicy) {
+                self.failed_event(code)
+            } else {
+                Event::Failed(code)
+            }
+        })
     }
 
     async fn inspect(
@@ -610,14 +874,63 @@ impl crate::executor::Platform for WindowsOpenVpn {
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;
-        let observation = self.progress(config)?;
+        // A challenge while connected is published by `observe`.
+        let Progress::Observed(observation) = self.progress(config).await? else {
+            return Err(FailureCode::PolicyVerificationFailed);
+        };
         if !observation.connected() {
             return Err(FailureCode::PeerUnreachable);
         }
         if depth == Depth::Full {
-            self.verify_host()?;
+            self.verify_host(config).await?;
         }
         Ok(observation.statistics())
+    }
+
+    async fn observe(
+        &mut self,
+        depth: Depth,
+        config: Option<&OpenVpnConfiguration>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Event {
+        let result = async {
+            if depth == Depth::Full && !self.guard_intact() {
+                return Err(FailureCode::ProtectionLost);
+            }
+            let config = config.ok_or(FailureCode::CleanupIncomplete)?;
+            let observation = match self.progress(config).await? {
+                Progress::Observed(observation) => observation,
+                Progress::Challenged => return self.suspend_authentication(&mut cancel).await,
+            };
+            if !observation.connected() {
+                return Err(FailureCode::PeerUnreachable);
+            }
+            if depth == Depth::Full {
+                self.verify_host(config).await?;
+            }
+            Ok(match observation.statistics() {
+                Some(sample) => Event::Observed(sample),
+                None => Event::StatisticsUnavailable,
+            })
+        }
+        .await;
+        result.unwrap_or_else(|code| self.failed_event(code))
+    }
+
+    async fn answer_authentication(
+        &mut self,
+        _: &Effect,
+        config: Option<&OpenVpnConfiguration>,
+        response: zeroize::Zeroizing<String>,
+        _: watch::Receiver<bool>,
+    ) -> Event {
+        match self.resume_authentication(config, response) {
+            Ok(()) => Event::AuthenticationResumed,
+            Err(code) => {
+                crate::log_warn!("engine", "Answering the sign-in challenge failed: {code:?}");
+                Event::Failed(code)
+            }
+        }
     }
 }
 

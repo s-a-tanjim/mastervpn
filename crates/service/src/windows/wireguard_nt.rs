@@ -1,4 +1,4 @@
-//! Thin FFI to WireGuardNT (`wireguard.dll`). UNVERIFIED: see the module root.
+//! Thin FFI to WireGuardNT (`wireguard.dll`).
 //!
 //! # Why WireGuardNT through our own FFI
 //!

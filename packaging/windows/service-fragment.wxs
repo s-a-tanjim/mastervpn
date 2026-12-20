@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  UNVERIFIED: built by CI (release.yml) but never installed on Windows. See docs/windows.md.
-
   WiX v3 fragment (Tauri 2's MSI bundler uses WiX v3) that adds the MasterVPN
   networking service and WireGuardNT to the Tauri-built MSI. Wire it in through
   tauri.conf.json:

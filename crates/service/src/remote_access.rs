@@ -134,6 +134,16 @@ impl Request {
         })
     }
 
+    /// The DNS servers a session asks for: the request's replacements, else
+    /// the profile's own; empty leaves the server's choice.
+    pub fn requested_dns(&self) -> &[IpAddr] {
+        if self.dns_servers.is_empty() {
+            self.profile.dns_servers()
+        } else {
+            &self.dns_servers
+        }
+    }
+
     pub fn protocol(&self) -> RemoteProtocol {
         self.profile.protocol()
     }

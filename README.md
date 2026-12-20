@@ -12,7 +12,7 @@ A rich desktop VPN client with custom routing support.
 | ----------- | -------------- | -------------- | -------------- |
 | WireGuard   | Works          | Works          | CI only        |
 | OpenVPN     | Works          | Works          | CI only        |
-| IKEv2/IPsec | Works          | Works          | In development |
+| IKEv2/IPsec | Works          | Works          | CI only        |
 | L2TP/IPsec  | Works          | Works          | In development |
 | PPTP        | Works          | Works          | CI only        |
 
@@ -21,7 +21,7 @@ A rich desktop VPN client with custom routing support.
 - **In development:** written and unit-tested, never connected to a server.
 - PPTP is insecure; use it only when nothing else is offered.
 - Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [IKEv2, L2TP and PPTP](docs/remote-access.md).
-- Routing by hostname and split DNS work on Linux and pass CI on macOS; Windows lacks them.
+- Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows both pass in the VM.
 
 ## Install or update
 

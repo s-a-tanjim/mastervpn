@@ -1,6 +1,3 @@
-# UNVERIFIED on a real Windows machine: built and tested by CI (check.yml
-# windows-packages), never run against a server. See docs/windows.md.
-#
 # Builds mastervpn_openvpn.dll, the OpenVPN 3 Core adapter in experiments\openvpn,
 # with MSVC, a static C runtime and static OpenSSL/LZ4 from a pinned vcpkg, then
 # runs its portable ABI test. Prints the DLL's path as the last line.

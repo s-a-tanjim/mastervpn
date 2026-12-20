@@ -29,10 +29,12 @@ rtnetlink = "0.24"
 futures-util = "0.3"
 zbus = { version = "4.4", default-features = false, features = ["tokio"] }
 
-# UNVERIFIED Windows service (src/windows, docs/windows.md). Never built for
-# Windows by this repository; declared per target so Linux builds are unchanged.
+# The Windows service (src/windows, docs/windows.md), declared per target so
+# Linux builds are unchanged.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+futures-util = "0.3"
+socket2 = { version = "0.6", features = ["all"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

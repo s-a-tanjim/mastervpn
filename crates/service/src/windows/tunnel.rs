@@ -1,4 +1,4 @@
-//! WireGuard session adapter for Windows. UNVERIFIED: see the module root.
+//! WireGuard session adapter for Windows.
 //!
 //! [`WindowsTunnel`] implements the executor's `Platform` trait, so the shared
 //! connection state machine in `mastervpn_core::connection` drives it the same
@@ -18,13 +18,17 @@
 //!    and routes), withdraw the tunnel permit, and release the guard only when
 //!    the state machine asks (explicit Disconnect).
 //!
-//! Name rules (domain routing), split DNS and replacement DNS servers are not
-//! built on Windows; a request that needs them is refused, never ignored.
+//! With name rules, split DNS or blocking app DNS the forwarder
+//! ([`crate::names::forwarder`], host [`super::names`]) is the only published
+//! DNS server and relays to the profile's servers through the tunnel; it is
+//! started before DNS is published and stopped before the adapter closes.
+//! WireGuard profiles name their own DNS servers, so replacements are refused.
 //!
 //! The Win32 calls are short and synchronous; they run on the executor task.
 //! A WFP transaction can wait up to five seconds for another holder.
 
 use super::{
+    names::{self, WinHost},
     net,
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope},
@@ -33,16 +37,19 @@ use super::{
 use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
+    names::{forwarder::Forwarder, state::DomainState},
 };
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
     model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
 };
 use std::{
+    net::IpAddr,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 use windows_sys::{
     Win32::Networking::WinSock::{AF_INET, AF_INET6},
     core::GUID,
@@ -75,6 +82,16 @@ impl Configuration {
                 .map(|endpoints| endpoints.iter().copied().map(Endpoint::wireguard).collect())
                 .unwrap_or_default(),
             local: self.local.clone(),
+        }
+    }
+
+    /// What is published as the tunnel's DNS: the forwarder, else the
+    /// profile's servers.
+    fn published(&self) -> Vec<IpAddr> {
+        if self.domains.is_some() {
+            vec![IpAddr::V4(names::LISTEN)]
+        } else {
+            self.dns.clone()
         }
     }
 
@@ -115,6 +132,12 @@ pub struct WindowsTunnel {
     /// Handshake details from the last full check, shown between full checks.
     handshake: Option<HandshakeSample>,
     liveness: Liveness,
+    /// The DNS forwarder, with name rules, split DNS or blocking app DNS.
+    forwarder: Option<Forwarder<WinHost>>,
+    /// Flushing the system's cache and looking up ruled names at connect.
+    priming: Option<JoinHandle<()>>,
+    /// Where learned direct routes are recorded.
+    directory: PathBuf,
 }
 
 impl WindowsTunnel {
@@ -129,7 +152,19 @@ impl WindowsTunnel {
             journal,
             handshake: None,
             liveness: Liveness::default(),
+            forwarder: None,
+            priming: None,
+            directory: super::store::directory_path(),
         }
+    }
+
+    /// Stops the forwarder (its upstream sockets use the adapter) and the
+    /// lookups at connect.
+    fn stop_names(&mut self) {
+        if let Some(priming) = self.priming.take() {
+            priming.abort();
+        }
+        self.forwarder = None;
     }
 
     fn prepare(
@@ -149,6 +184,9 @@ impl WindowsTunnel {
             journal
                 .write(&record)
                 .map_err(|_| FailureCode::CleanupIncomplete)?;
+            // Before any filter exists: the installer refuses to replace the
+            // service while it is set.
+            super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
         }
         if self.library.is_none() {
             let library =
@@ -192,10 +230,13 @@ impl WindowsTunnel {
         Ok(Event::ProtectionArmed)
     }
 
-    fn start(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
-        let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
+    async fn start(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
+        if self.guard.is_none() {
+            return Err(FailureCode::ProtectionLost);
+        }
         let library = self.library.clone().ok_or(FailureCode::EngineFailed)?;
         // A retained adapter from a failed attempt is replaced, never reused.
+        self.stop_names();
         self.adapter = None;
         self.liveness = Liveness::default();
         self.handshake = None;
@@ -221,14 +262,43 @@ impl WindowsTunnel {
         for destination in config.routes.destinations() {
             net::add_route(luid, *destination).map_err(failed)?;
         }
-        net::set_dns(luid, &config.dns).map_err(failed)?;
+        if let Some(state) = &config.domains {
+            let logged = |error: std::io::Error| {
+                crate::log_error!("tunnel", "The DNS forwarder could not start: {error}");
+                FailureCode::PolicyVerificationFailed
+            };
+            let addresses = config.wireguard.addresses();
+            let host = WinHost::new(
+                luid,
+                net::index_of(luid).map_err(logged)?,
+                (
+                    addresses.iter().any(|a| a.addr().is_ipv4()),
+                    addresses.iter().any(|a| a.addr().is_ipv6()),
+                ),
+                names::application_id().map_err(logged)?,
+                self.persistence,
+                &self.directory,
+            )
+            .map_err(logged)?;
+            self.forwarder = Some(
+                names::start_forwarder(state, &config.dns, host)
+                    .await
+                    .map_err(logged)?,
+            );
+        }
+        net::set_dns(luid, &config.published()).map_err(failed)?;
         adapter
             .set_up(true)
             .map_err(|_| FailureCode::EngineFailed)?;
-        guard
+        self.guard
+            .as_mut()
+            .ok_or(FailureCode::ProtectionLost)?
             .permit_tunnel(luid)
             .map_err(|_| FailureCode::ProtectionLost)?;
         self.adapter = Some(adapter);
+        if let Some(state) = &config.domains {
+            self.priming = Some(names::prime(state.clone()));
+        }
         Ok(Event::TunnelStarted)
     }
 
@@ -237,6 +307,11 @@ impl WindowsTunnel {
         loop {
             match self.check(config) {
                 Ok(Some(statistics)) => {
+                    if let Some(state) = &config.domains
+                        && let Err(code) = names::check(state, self.forwarder.as_ref()).await
+                    {
+                        return Event::Failed(code);
+                    }
                     self.liveness = Liveness::default();
                     self.handshake = statistics.handshake;
                     return Event::Verified(Verification {
@@ -317,8 +392,11 @@ impl WindowsTunnel {
 
     /// Remove owned tunnel resources; keep the guard unless told to release.
     fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        self.stop_names();
         // Closing the adapter removes its addresses, routes and DNS settings.
         self.adapter = None;
+        // Learned direct routes are on the physical interface.
+        names::remove_owned(&self.directory)?;
         self.handshake = None;
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel()?;
@@ -354,6 +432,13 @@ impl crate::executor::Platform for WindowsTunnel {
     type Configuration = Configuration;
 
     fn routing(config: &Configuration) -> Option<SessionRouting> {
+        if let Some(state) = &config.domains {
+            return Some(DomainState::session_routing(
+                &config.routes,
+                Some(state),
+                &config.dns,
+            ));
+        }
         let mut routing = config.routes.summary();
         routing.dns = Some(SessionDns {
             tunnel: config
@@ -396,7 +481,7 @@ impl crate::executor::Platform for WindowsTunnel {
                 Err(code) => Err(code),
             },
             Action::ArmProtection => self.arm(config),
-            Action::StartTunnel => self.start(config),
+            Action::StartTunnel => self.start(config).await,
             Action::VerifyPolicy => return self.verify(config, cancel).await,
             // The executor owns timers and response dispatch; WireGuard has no prompts.
             _ => Err(FailureCode::UnsupportedConfiguration),
@@ -440,6 +525,9 @@ impl crate::executor::Platform for WindowsTunnel {
             .all(|destination| routes.contains(destination))
         {
             return Err(FailureCode::PolicyVerificationFailed);
+        }
+        if let Some(state) = &config.domains {
+            names::check(state, self.forwarder.as_ref()).await?;
         }
         let handshake = sample.handshake.ok_or(FailureCode::PeerUnreachable)?;
         if handshake.handshaken_peers == 0

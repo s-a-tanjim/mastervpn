@@ -34,8 +34,12 @@ CHALLENGE_PROMPT, CHALLENGE_CODE = "Enter the CI code", "246810"
 LISTEN = "198.18.203.1"
 # A selected destination inside the tunnel; the counters show it went in.
 TUNNELED = "198.51.100.7"
-# A public, always-reachable host is needed because documentation ranges are unroutable.
-INTERNET_PROBE = "1.1.1.1"
+# A reserved documentation domain that really serves pages, looked up at start,
+# before any guard exists. Unresolvable: an unroutable address skips the leak checks.
+try:
+    INTERNET_PROBE = socket.gethostbyname("example.com")
+except OSError:
+    INTERNET_PROBE = "192.0.2.1"
 USERNAME, PASSWORD = "mastervpn-ci-user", "ephemeral-ci-password"
 WORK = pathlib.Path(tempfile.mkdtemp(prefix="mastervpn-openvpn-smoke-"))
 INSTALL = pathlib.Path("/private/var/tmp") / f"mastervpn-openvpn-smoke-{uuid.uuid4().hex[:8]}"

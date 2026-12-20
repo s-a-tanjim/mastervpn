@@ -1,4 +1,4 @@
-//! Named-pipe transport for the controller. UNVERIFIED: see the module root.
+//! Named-pipe transport for the controller.
 //!
 //! Same envelope as the Linux socket: one request per connection, a four-byte
 //! big-endian length, then UTF-8 JSON ([`mastervpn_ipc::frame`]). Limits match

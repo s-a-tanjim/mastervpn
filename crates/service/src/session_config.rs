@@ -1,8 +1,8 @@
 //! The validated, pinned input for one WireGuard session, shared by the
 //! Windows and macOS controllers. Linux has its own richer configuration.
 //!
-//! Windows builds none of the optional features; macOS builds them all, as
-//! Linux does (replacement DNS servers only for OpenVPN and remote access).
+//! Windows and macOS build every feature, as Linux does (replacement DNS
+//! servers only for OpenVPN and remote access).
 //! [`FEATURES`] is what each reports in Status; a request that needs anything
 //! else is refused, never ignored. WireGuard refuses replacement servers on
 //! every platform: its profiles name their own.
@@ -26,7 +26,7 @@ use std::{
 use zeroize::Zeroizing;
 
 /// The features the Windows controller builds.
-pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[];
+pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
 /// The features the macOS controller builds.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
 

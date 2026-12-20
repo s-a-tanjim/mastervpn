@@ -5,8 +5,12 @@ runner); it creates a utun device, a route, a pf anchor and a DNS entry, and
 removes them again. Every step is recorded and none stops the others."""
 import fcntl, json, os, platform, socket, struct, subprocess, sys, tempfile
 
-# A public, always-reachable host is needed because documentation ranges are unroutable.
-INTERNET_PROBE = "1.1.1.1"
+# A reserved documentation domain that really serves pages, looked up at start,
+# before any guard exists. Unresolvable: an unroutable address skips the leak checks.
+try:
+    INTERNET_PROBE = socket.gethostbyname("example.com")
+except OSError:
+    INTERNET_PROBE = "192.0.2.1"
 
 results = []
 

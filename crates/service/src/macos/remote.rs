@@ -500,13 +500,13 @@ impl MacRemote {
         let carries_v6 = protocol.carries_ipv6() && interface_for(&up.links, false).is_some();
         // The request's replacements, else the profile's own, replace the
         // server's.
-        let dns = plan::dns_servers(plan::requested_dns(config), &up.dns, carries_v4, carries_v6)
+        let dns = plan::dns_servers(config.requested_dns(), &up.dns, carries_v4, carries_v6)
             .inspect_err(|_| {
-            crate::log_error!(
-                "engine",
-                "The server assigned no DNS server the tunnel carries."
-            )
-        })?;
+                crate::log_error!(
+                    "engine",
+                    "The server assigned no DNS server the tunnel carries."
+                )
+            })?;
         let routes = config
             .routes
             .clone()
@@ -517,7 +517,7 @@ impl MacRemote {
             // charon tunnels and routes only what it proposed: a resolver
             // outside that is unreachable.
             let proposed: Vec<ipnet::IpNet> =
-                plan::remote_selectors(&config.routes, plan::requested_dns(config))
+                plan::remote_selectors(&config.routes, config.requested_dns())
                     .iter()
                     .filter_map(|selector| selector.parse().ok())
                     .collect();
@@ -570,7 +570,7 @@ impl MacRemote {
                 .collect();
             // charon tunnels only what it proposed.
             let authorized = (protocol == RemoteProtocol::Ikev2).then(|| {
-                plan::remote_selectors(&config.routes, plan::requested_dns(config))
+                plan::remote_selectors(&config.routes, config.requested_dns())
                     .iter()
                     .filter_map(|selector| selector.parse().ok())
                     .collect()
@@ -821,7 +821,8 @@ impl crate::executor::Platform for MacRemote {
     fn routing(config: &Request) -> Option<SessionRouting> {
         let mut routing = config.routes.summary();
         routing.dns = Some(SessionDns {
-            tunnel: plan::requested_dns(config)
+            tunnel: config
+                .requested_dns()
                 .iter()
                 .map(|address| ResolverActivity {
                     address: address.to_string(),

@@ -26,6 +26,9 @@ set -euo pipefail
 dir=/var/tmp/ra-peer
 here=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")")
 server_ip=172.31.1.2
+# VM mode: the servers also answer on an address behind the client's default gateway (this VM),
+# which a full tunnel's own routes cover. The client must keep its carrier off the tunnel.
+far_ip=198.18.0.2
 client_ip=172.31.1.1
 nat_ip=172.31.1.77
 server_name=vpn.lab.test
@@ -33,12 +36,25 @@ user=alice
 password='lab-password-1'
 psk='lab-shared-secret-1'
 wrong_password='not-the-password'
+challenge_user=bob
+challenge_prompt='Enter the lab code'
+challenge_code=246810
 
 mode=${RA_MODE:-ns}
 nic=${RA_NIC:-enp0s8}
 
+# Where the servers listen: the far address too in VM mode.
+if [[ $mode == ns ]]; then ike_addrs=$server_ip; l2tp_listen=$server_ip; pptp_bind="bind $server_ip"
+else ike_addrs="$server_ip, $far_ip"; l2tp_listen=0.0.0.0; pptp_bind=""; fi
+
 in_srv() { if [[ $mode == ns ]]; then ip netns exec rasrv "$@"; else "$@"; fi; }
 in_net() { if [[ $mode == ns ]]; then ip netns exec rainet "$@"; else "$@"; fi; }
+# A recorded pid is the shell that ran in_srv or in_net in the background; the service is its child.
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+  kill "$1" 2>/dev/null || true
+}
 
 up() {
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
@@ -54,6 +70,7 @@ up() {
     ip addr add 172.31.1.3/24 dev "$nic"
     ip addr add 10.200.0.2/32 dev lo
     ip addr add 203.0.113.10/32 dev lo
+    ip addr add "$far_ip/32" dev lo
     sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
     # As in the namespace lab: replies to IKEv2 virtual addresses carry the "inside" address.
     ip route add 10.201.0.0/24 via 172.31.1.1 dev "$nic" src 10.200.0.2 onlink
@@ -95,7 +112,9 @@ NFT
   head -c 8388608 /dev/urandom > "$dir/www/big.bin"
   sha256sum < "$dir/www/big.bin" | cut -d' ' -f1 > "$dir/www/big.sha256"
   (in_srv python3 -m http.server 8080 --bind 10.200.0.2 --directory "$dir/www" > "$dir/inside.log" 2>&1 & echo $! > "$dir/inside.pid")
-  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
+  # In VM mode the Windows harness also asks the gateway address 172.31.1.3 directly (split DNS).
+  also=(); [[ $mode == ns ]] || also=(--also 172.31.1.3)
+  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" "${also[@]}" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
   cat > "$dir/echo.py" <<'PY'
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
@@ -140,7 +159,7 @@ CONF
 connections {
   eap {
     version = 2
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     pools = pool-eap
     send_cert = always
     # The last proposals are what Windows' built-in IKEv2 client offers: it cannot be told to use more.
@@ -163,7 +182,7 @@ connections {
   }
   cert {
     version = 2
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     pools = pool-cert
     send_cert = always
     proposals = aes256-sha256-modp2048,aes128-sha256-modp2048
@@ -186,7 +205,7 @@ connections {
   }
   psk {
     version = 2
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     pools = pool-psk
     proposals = aes256-sha256-modp2048,aes128-sha256-modp2048
     local {
@@ -206,7 +225,7 @@ connections {
   }
   l2tp {
     version = 1
-    local_addrs = $server_ip
+    local_addrs = $ike_addrs
     proposals = aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048,aes128-sha1-modp1024,3des-sha1-modp1024
     local {
       auth = psk
@@ -218,7 +237,7 @@ connections {
     children {
       l2tp {
         mode = transport
-        local_ts = $server_ip[udp/1701]
+        local_ts = dynamic[udp/1701]
         remote_ts = 0.0.0.0/0[udp/1701]
         esp_proposals = aes256-sha256,aes256-sha1,aes128-sha1,3des-sha1
       }
@@ -284,7 +303,7 @@ require-mppe-128
 CONF
   cat > "$dir/xl2tpd.conf" <<CONF
 [global]
-listen-addr = $server_ip
+listen-addr = $l2tp_listen
 port = 1701
 auth file = $dir/chap-secrets
 debug state = yes
@@ -304,7 +323,7 @@ CONF
 option $dir/options.pptpd
 localip 10.200.0.2
 remoteip 10.203.0.100-110
-bind $server_ip
+$pptp_bind
 pidfile $dir/pptpd.pid
 CONF
   # pppd reads its secrets from /etc/ppp/chap-secrets.
@@ -337,11 +356,61 @@ Endpoint = $server_ip:51820
 PersistentKeepalive = 0
 WG
   fi
+  # An OpenVPN 2 server for the Windows qualification (VM mode, openvpn installed) on UDP 1194,
+  # pool 10.205.0.0/24. User $user signs in with the password; user $challenge_user gets a dynamic
+  # (CRV1) challenge through deferred authentication, and only its answer signs in.
+  if [[ $mode != ns ]] && command -v openvpn >/dev/null; then
+    cat > "$dir/openvpn-check.sh" <<CHECK
+#!/bin/sh
+name=\$(sed -n 1p "\$1"); pass=\$(sed -n 2p "\$1")
+[ "\$name" = "$user" ] && [ "\$pass" = "$password" ] && exit 0
+[ "\$name" = "$challenge_user" ] || exit 1
+[ "\$pass" = "CRV1::lab-state::$challenge_code" ] && exit 0
+[ "\$pass" = "$password" ] || exit 1
+printf '%s' 'CRV1:R,E:lab-state:$(printf %s "$challenge_user" | base64):$challenge_prompt' > "\$auth_failed_reason_file"
+printf 0 > "\$auth_control_file"
+exit 2
+CHECK
+    chmod 755 "$dir/openvpn-check.sh"
+    cat > "$dir/openvpn.conf" <<OVPN
+dev ovpn0
+dev-type tun
+# Every address, IPv4 and IPv6; replies leave from the address that was asked.
+proto udp6
+multihome
+port 1194
+topology subnet
+server 10.205.0.0 255.255.255.0
+dh none
+data-ciphers AES-256-GCM
+auth SHA256
+tls-version-min 1.2
+verify-client-cert none
+username-as-common-name
+keepalive 5 30
+push "dhcp-option DNS 10.200.0.2"
+script-security 2
+auth-user-pass-verify $dir/openvpn-check.sh via-file
+tmp-dir $dir
+ca $dir/ca.pem
+cert $dir/server.pem
+key $dir/server.key
+writepid $dir/openvpn.pid
+log $dir/openvpn.log
+verb 3
+OVPN
+    openvpn --config "$dir/openvpn.conf" --daemon
+    for _ in $(seq 30); do grep -q 'Initialization Sequence Completed' "$dir/openvpn.log" 2>/dev/null && break; sleep 1; done
+    ip route replace 10.205.0.0/24 dev ovpn0 src 10.200.0.2
+    # The client's profile: the password or the challenge user signs in with it.
+    printf 'client\ndev tun\nproto udp\nremote %s 1194\nnobind\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\nauth-user-pass\n<ca>\n%s\n</ca>\n' \
+      "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"
+  fi
   echo "peer up: server $server_ip ($server_name) user $user; state in $dir"
 }
 
 # The VPN servers stop answering: every packet of a VPN carrier (IKE, ESP, L2TP,
-# PPTP and its GRE, WireGuard) is dropped in both directions. Everything else
+# PPTP and its GRE, OpenVPN, WireGuard) is dropped in both directions. Everything else
 # still flows, so traffic that leaves a client outside its tunnel reaches the
 # "internet" page and shows there as a direct exit.
 outage() {
@@ -352,13 +421,13 @@ table inet raoutage {
   chain in {
     type filter hook input priority -300;
     meta l4proto { esp, gre } drop
-    udp dport { 500, 4500, 1701, 51820 } drop
+    udp dport { 500, 4500, 1701, 1194, 51820 } drop
     tcp dport 1723 drop
   }
   chain out {
     type filter hook output priority -300;
     meta l4proto { esp, gre } drop
-    udp sport { 500, 4500, 1701, 51820 } drop
+    udp sport { 500, 4500, 1701, 1194, 51820 } drop
     tcp sport 1723 drop
   }
 }
@@ -409,8 +478,18 @@ down() {
   outage off 2>/dev/null || true
   in_srv nft delete table ip ranat 2>/dev/null || true
   for name in inside dns echo charon; do
-    [[ -f $dir/$name.pid ]] && kill "$(cat "$dir/$name.pid")" 2>/dev/null || true
+    [[ -f $dir/$name.pid ]] && kill_tree "$(cat "$dir/$name.pid")"
   done
+  if [[ $mode != ns ]]; then
+    # Services an earlier down left running (it once killed only the wrapping shell), known by this
+    # directory in their command line or, for charon, its configuration.
+    pkill -f "dns-fixture.py serve $dir/" 2>/dev/null || true
+    pkill -f "$dir/echo.py" 2>/dev/null || true
+    pkill -f "http.server 8080 --bind 10.200.0.2 --directory $dir/www" 2>/dev/null || true
+    for pid in $(pgrep -x charon-systemd); do
+      tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "STRONGSWAN_CONF=$dir/strongswan.conf" && kill "$pid" || true
+    done
+  fi
   if [[ $mode == ns ]]; then
     ip netns pids rasrv 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns pids rainet 2>/dev/null | xargs -r kill 2>/dev/null || true
@@ -424,6 +503,7 @@ down() {
   else
     pkill -f "$dir/xl2tpd.conf" 2>/dev/null || true
     pkill -f "$dir/pptpd.conf" 2>/dev/null || true
+    if [[ -f $dir/openvpn.pid ]]; then kill "$(cat "$dir/openvpn.pid")" 2>/dev/null || true; fi
     ip link del wg0 2>/dev/null || true
     ip addr del 172.31.1.3/24 dev "$nic" 2>/dev/null || true
     sleep 0.5
@@ -431,6 +511,7 @@ down() {
     ip route del 10.201.0.0/24 2>/dev/null || true
     ip addr del 10.200.0.2/32 dev lo 2>/dev/null || true
     ip addr del 203.0.113.10/32 dev lo 2>/dev/null || true
+    ip addr del "$far_ip/32" dev lo 2>/dev/null || true
     ip addr del "$server_ip/24" dev "$nic" 2>/dev/null || true
     ip xfrm policy flush 2>/dev/null || true
     ip xfrm state flush 2>/dev/null || true

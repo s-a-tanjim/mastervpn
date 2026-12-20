@@ -1,5 +1,4 @@
-//! The service's private data directory and its session journal. UNVERIFIED:
-//! see the module root.
+//! The service's private data directory and its session journal.
 //!
 //! `%ProgramData%\MasterVPN` holds the session journal and the service log. It
 //! is created with a protected DACL that grants only LocalSystem and

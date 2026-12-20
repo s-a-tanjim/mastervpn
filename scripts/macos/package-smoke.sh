@@ -2,6 +2,8 @@
 # Installs the built package on a disposable Mac, checks that launchd runs the
 # controller and it answers over its socket, then uninstalls and checks that
 # nothing is left. Run with passwordless sudo after packaging/macos/build-pkg.sh.
+# MASTERVPN_EXPECT_PROTOCOLS ("OpenVPN IKEv2 ..."), when set, names protocols
+# the installed controller must offer: a package built with the bundled engines.
 set -eu
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -22,6 +24,9 @@ done
 status="$(sudo -n "$bin" status)" || fail "status failed"
 echo "$status" | grep -q '"phase": "disconnected"' || fail "unexpected status: $status"
 sudo -n "$bin" macos-session-active || fail "the installer check reports a session while idle"
+for protocol in ${MASTERVPN_EXPECT_PROTOCOLS:-}; do
+  echo "$status" | grep -q "\"$protocol\"" || fail "the controller does not offer $protocol: $status"
+done
 echo "[ok] installed; launchd runs the controller and it answers"
 
 echo "Reinstalling over the running controller"
@@ -33,6 +38,9 @@ sudo -n /Library/PrivilegedHelperTools/mastervpn-uninstall.sh
 [ ! -e "$bin" ] || fail "the controller binary remains"
 [ ! -e /Applications/MasterVPN.app ] || fail "the app remains"
 [ ! -e /Library/LaunchDaemons/$label.plist ] || fail "the launch daemon plist remains"
+for helper in libmastervpn_openvpn.dylib mastervpn-charon mastervpn-remote-hook mastervpn-strongswan; do
+  [ ! -e "/Library/PrivilegedHelperTools/$helper" ] || fail "$helper remains"
+done
 [ ! -S /var/run/mastervpn/control.sock ] || fail "the socket remains"
 [ ! -e /Library/Logs/MasterVPN ] || fail "the log directory remains"
 if sudo -n launchctl print "system/$label" >/dev/null 2>&1; then fail "launchd still has $label"; fi

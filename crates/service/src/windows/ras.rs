@@ -1,6 +1,5 @@
 //! Remote Access Service calls for the IKEv2, L2TP and PPTP engine
-//! ([`super::remote`]), and the hosts-file pin. UNVERIFIED: see the module
-//! root; written from the RAS documentation and type-checked only.
+//! ([`super::remote`]), and the hosts-file pin.
 //!
 //! The service keeps one private phonebook, `%ProgramData%\MasterVPN\ras\
 //! session.pbk`, with one entry, [`plan::ENTRY`]. It is written afresh for
@@ -468,6 +467,10 @@ pub fn owned_connections(phonebook: &Path) -> io::Result<Vec<HRASCONN>> {
 pub struct Adapter {
     pub view: AdapterView,
     pub dns: Vec<IpAddr>,
+    /// Its interface index (IPv4's, else IPv6's).
+    pub index: u32,
+    /// Its connection-specific DNS suffix, if any.
+    pub suffix: String,
 }
 
 impl Adapter {
@@ -541,11 +544,18 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
                     dns.extend(socket_address((*server).Address.lpSockaddr));
                     server = (*server).Next;
                 }
-                let name = if row.FriendlyName.is_null() {
-                    String::new()
-                } else {
-                    let length = (0..).take_while(|&i| *row.FriendlyName.add(i) != 0).count();
-                    String::from_utf16_lossy(std::slice::from_raw_parts(row.FriendlyName, length))
+                let text = |wide: *const u16| {
+                    if wide.is_null() {
+                        String::new()
+                    } else {
+                        let length = (0..).take_while(|&i| *wide.add(i) != 0).count();
+                        String::from_utf16_lossy(std::slice::from_raw_parts(wide, length))
+                    }
+                };
+                let name = text(row.FriendlyName);
+                let index = match row.Anonymous1.Anonymous.IfIndex {
+                    0 => row.Ipv6IfIndex,
+                    index => index,
                 };
                 adapters.push(Adapter {
                     view: AdapterView {
@@ -556,6 +566,8 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
                         addresses,
                     },
                     dns,
+                    index,
+                    suffix: text(row.DnsSuffix),
                 });
                 current = row.Next;
             }

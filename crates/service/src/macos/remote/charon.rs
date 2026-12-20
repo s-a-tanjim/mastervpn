@@ -256,7 +256,7 @@ impl Charon {
                 return Err(FailureCode::UnsupportedConfiguration);
             }
         }
-        let selectors = plan::remote_selectors(&config.routes, plan::requested_dns(config));
+        let selectors = plan::remote_selectors(&config.routes, config.requested_dns());
         let connection = plan::connection(
             &config.profile,
             server,
