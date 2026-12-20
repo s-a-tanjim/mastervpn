@@ -42,6 +42,12 @@ nic=${RA_NIC:-enp0s8}
 
 in_srv() { if [[ $mode == ns ]]; then ip netns exec rasrv "$@"; else "$@"; fi; }
 in_net() { if [[ $mode == ns ]]; then ip netns exec rainet "$@"; else "$@"; fi; }
+# A recorded pid is the shell that ran in_srv or in_net in the background; the service is its child.
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
+  kill "$1" 2>/dev/null || true
+}
 
 up() {
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
@@ -461,8 +467,18 @@ down() {
   outage off 2>/dev/null || true
   in_srv nft delete table ip ranat 2>/dev/null || true
   for name in inside dns echo charon; do
-    [[ -f $dir/$name.pid ]] && kill "$(cat "$dir/$name.pid")" 2>/dev/null || true
+    [[ -f $dir/$name.pid ]] && kill_tree "$(cat "$dir/$name.pid")"
   done
+  if [[ $mode != ns ]]; then
+    # Services an earlier down left running (it once killed only the wrapping shell), known by this
+    # directory in their command line or, for charon, its configuration.
+    pkill -f "dns-fixture.py serve $dir/" 2>/dev/null || true
+    pkill -f "$dir/echo.py" 2>/dev/null || true
+    pkill -f "http.server 8080 --bind 10.200.0.2 --directory $dir/www" 2>/dev/null || true
+    for pid in $(pgrep -x charon-systemd); do
+      tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "STRONGSWAN_CONF=$dir/strongswan.conf" && kill "$pid" || true
+    done
+  fi
   if [[ $mode == ns ]]; then
     ip netns pids rasrv 2>/dev/null | xargs -r kill 2>/dev/null || true
     ip netns pids rainet 2>/dev/null | xargs -r kill 2>/dev/null || true

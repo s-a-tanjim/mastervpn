@@ -151,7 +151,8 @@ impl HostRoute {
 }
 
 /// The default route of this family on an interface that is not loopback
-/// and not in `exclude` (LUID values): the lowest route metric wins.
+/// and not in `exclude` (LUID values), on a connected interface. As Windows
+/// ranks them, the lowest route metric plus interface metric wins.
 /// Returns the interface's LUID value and the next hop (unspecified when the
 /// route is on-link, as on a PPP link).
 pub fn physical_default(ipv6: bool, exclude: &[u64]) -> io::Result<Option<(u64, IpAddr)>> {
@@ -175,13 +176,28 @@ pub fn physical_default(ipv6: bool, exclude: &[u64]) -> io::Result<Option<(u64, 
             let Some(next_hop) = from_sockaddr(&row.NextHop) else {
                 continue;
             };
-            if best.is_none_or(|(metric, ..)| row.Metric < metric) {
-                best = Some((row.Metric, luid, next_hop));
+            let Some(interface) = connected_metric(row.InterfaceLuid, family) else {
+                continue;
+            };
+            let metric = row.Metric.saturating_add(interface);
+            if best.is_none_or(|(known, ..)| metric < known) {
+                best = Some((metric, luid, next_hop));
             }
         }
         FreeMibTable(table.cast());
     }
     Ok(best.map(|(_, luid, next_hop)| (luid, next_hop)))
+}
+
+/// The interface's metric for `family`, if it is connected.
+fn connected_metric(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> Option<u32> {
+    // SAFETY: Initialize* then Get* fill the row for this interface/family.
+    let mut row: MIB_IPINTERFACE_ROW = unsafe { mem::zeroed() };
+    unsafe { InitializeIpInterfaceEntry(&mut row) };
+    row.Family = family;
+    row.InterfaceLuid = luid;
+    check(unsafe { GetIpInterfaceEntry(&mut row) }).ok()?;
+    row.Connected.then_some(row.Metric)
 }
 
 /// Adds a host route outside the tunnel. An identical one is accepted.
