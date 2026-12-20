@@ -21,7 +21,7 @@ A rich desktop VPN client with custom routing support.
 - **In development:** written and unit-tested, never connected to a server.
 - PPTP is insecure; use it only when nothing else is offered.
 - Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [IKEv2, L2TP and PPTP](docs/remote-access.md).
-- Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows they are in development.
+- Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows routing by hostname works and split DNS is in development.
 
 ## Install or update
 

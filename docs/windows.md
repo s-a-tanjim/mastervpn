@@ -42,7 +42,7 @@ The guard is armed before the adapter exists and released only by Disconnect; re
 
 ## Names
 
-The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `windows/names.rs` supplies the platform side. Never run.
+The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `windows/names.rs` supplies the platform side. In the VM, tunnel and direct name rules pass for all five protocols (`names-tunnel`, `names-direct` in [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py)).
 
 - **Listener:** `127.77.77.53:53` (all of 127/8 is loopback), set as the tunnel interface's only DNS server.
 - **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
@@ -83,7 +83,7 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 
 1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
 2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters.
-3. Names: that Windows uses `127.77.77.53` as an interface DNS server and nothing else holds port 53 on it; the name sets and learned routes in a leak test.
+3. Names: split DNS and Block app DNS; learned routes across network changes.
 4. DNS: OS DoH. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
 5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
 6. Service lifecycle, sleep/wake, upgrade refusal, data-directory planting.
