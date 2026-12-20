@@ -42,7 +42,7 @@ The guard is armed before the adapter exists and released only by Disconnect; re
 
 ## Names
 
-The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `windows/names.rs` supplies the platform side. In the VM, tunnel and direct name rules pass for all five protocols (`names-tunnel`, `names-direct` in [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py)).
+The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `windows/names.rs` supplies the platform side. In the VM, name rules, split DNS (split and full tunnel, and a resolver change mid-session) and Block app DNS pass for all five protocols (`names-*`, `split-dns*`, `block-app-dns` in [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py)).
 
 - **Listener:** `127.77.77.53:53` (all of 127/8 is loopback), set as the tunnel interface's only DNS server.
 - **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
@@ -54,7 +54,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 
 - **Start** matches retained filters with `session.json`: both recover the session (Disconnect releases it); filters alone get a fresh session ID; a journal alone is deleted. A RAS connection from the service's phonebook counts as retained.
 - **Crash or error stop** restarts the service after 5 s.
-- **Install and upgrade** are refused while a session exists (`HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive`, read by the MSI).
+- **Install and upgrade** are refused while a session exists: each engine sets the volatile `HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive` when it journals a session, and the MSI reads it.
 - **Uninstall** runs `mastervpn-service.exe windows-restore-networking`; failure rolls it back. Administrators can run it any time.
 - **Data directory** (SYSTEM and Administrators only) is opened without following reparse points. A planted or foreign-owned object is renamed `MasterVPN.untrusted-<uuid>`; after three, the service refuses to start.
 
@@ -68,6 +68,7 @@ The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenS
 - `packaging/windows/build-installer.ps1` fetches WireGuardNT 1.1 and Wintun 0.14.1 by SHA-256 and checks their signatures, builds the OpenVPN DLL (`build-openvpn.ps1`, pinned vcpkg, `x64-windows-static`), rejects VC++ runtime imports, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs only with `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL`; otherwise the MSI ships unsigned.
 - DLLs load only from beside the service (`dll.rs`); other libraries only from System32.
 - `scripts/install.ps1` installs the latest release MSI after checking `SHA256SUMS`.
+- [`installer-smoke.py`](../scripts/windows/installer-smoke.py) passes in the VM: install, upgrade from the previous release, refusal while connected, upgrade after Disconnect, and uninstall while connected (WireGuard, IKEv2) leaving no service, filters, routes, adapter or RAS connection. `%ProgramData%\MasterVPN` keeps `service.log` and the empty `ras` directory.
 
 CI (`windows-latest` in `check.yml`) runs clippy and unit tests, builds the OpenVPN DLL with its ABI test, and builds the MSI. Type-check on Linux:
 
@@ -83,10 +84,10 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 
 1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
 2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters.
-3. Names: split DNS and Block app DNS; learned routes across network changes.
+3. Names: learned routes across network changes.
 4. DNS: OS DoH. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
 5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
-6. Service lifecycle, sleep/wake, upgrade refusal, data-directory planting.
-7. Installer install, upgrade, uninstall and restore.
+6. Service lifecycle, sleep/wake, data-directory planting.
+7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
 9. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants; see [IKEv2, L2TP and PPTP](remote-access.md#windows).

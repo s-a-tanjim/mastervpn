@@ -564,14 +564,18 @@ def case_split_dns(case):
         expect(fetch(INTERNET).startswith(TUNNEL_PREFIX[case]), "the ruled name's address is not routed into the tunnel")
         # The network hands out another resolver: the service follows it at its next check.
         own_dns(OWN_DNS_LATER)
-        deadline, own = time.time() + 45, []
-        while time.time() < deadline:
+        deadline, switched = time.time() + 45, False
+        while not switched and time.time() < deadline:
             probe = f"change-{int(time.time())}.mastervpn.test"
             _, own = split_lookups([OWN_DNS, OWN_DNS_LATER], {probe: None})
-            if (OWN_DNS_LATER, probe) in own:
-                break
-            time.sleep(5)
-        expect(own and all(server == OWN_DNS_LATER for server, _ in own), f"lookups after the change went to {own}")
+            switched = (OWN_DNS_LATER, probe) in own
+            time.sleep(0 if switched else 5)
+        expect(switched, "the service kept asking the old resolver")
+        # The capture that saw the switch also holds lookups sent before it; a fresh one may not.
+        probe = f"after-{int(time.time())}.mastervpn.test"
+        _, own = split_lookups([OWN_DNS, OWN_DNS_LATER], {probe: None})
+        expect((OWN_DNS_LATER, probe) in own and all(server == OWN_DNS_LATER for server, _ in own),
+               f"lookups after the change went to {own}")
         expect(OTHER_ADDRESS not in lookup(OTHER, OWN_DNS_LATER), "an app reached the new resolver directly")
         names_done()
     finally:

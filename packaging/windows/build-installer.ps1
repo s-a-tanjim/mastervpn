@@ -1,6 +1,3 @@
-# UNVERIFIED on a real Windows machine: built by CI (release.yml), never installed.
-# See docs/windows.md.
-#
 # Builds the Windows x64 MSI: the desktop app (Tauri), the networking service,
 # the pinned WireGuardNT and Wintun driver libraries and the OpenVPN engine, into
 #   target\release-artifacts\mastervpn-<version>-windows-x64.msi

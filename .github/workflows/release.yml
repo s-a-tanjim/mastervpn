@@ -60,7 +60,7 @@ jobs:
           path: target/release-artifacts
           if-no-files-found: error
 
-  # Builds the Windows x64 MSI (unverified: never installed on Windows). It is
+  # Builds the Windows x64 MSI (qualified in a VM by scripts/windows/installer-smoke.py). It is
   # signed only when MASTERVPN_SIGN_CERT_SHA1 and MASTERVPN_TIMESTAMP_URL are set
   # as repository secrets and the certificate is on the runner; otherwise it is
   # unsigned and the artifact name says so.
