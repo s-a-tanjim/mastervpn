@@ -12,7 +12,9 @@ import {
   connectionFailure,
   connectionLabel,
   installPlan,
+  pauseLeft,
   protectionLabel,
+  standingGuard,
   unavailableReason,
   unavailableRemedy,
   unavailableTag,
@@ -46,6 +48,7 @@ export function Overview({
   onDiagnostics,
   onConnect,
   onDisconnect,
+  onPauseLockdown,
   onImport,
 }: {
   profiles?: ProfileRecord[];
@@ -60,6 +63,8 @@ export function Overview({
   onDiagnostics: () => void;
   onConnect: () => void;
   onDisconnect: () => void;
+  /** Lets traffic through lockdown for `seconds`; 0 blocks again. */
+  onPauseLockdown?: (seconds: number) => void;
   onImport: () => void;
 }) {
   const connection = status?.connection;
@@ -151,6 +156,8 @@ export function Overview({
         ? control.reason || connectionDescription(status)
         : "The controller has not confirmed an idle connection.";
   const failure = connectionFailure(connection);
+  // With no session, lockdown's standing guard is the protection to show.
+  const standing = standingGuard(status);
   const domains = active ? connection?.routing?.domains : undefined;
   return (
     <div className="flex flex-col gap-4">
@@ -219,14 +226,44 @@ export function Overview({
                   <Badge
                     variant="outline"
                     className="gap-1.5 font-normal text-muted-foreground"
+                    data-lockdown={standing?.state}
                   >
-                    <ProtectionDot protection={connection.protection} />
-                    <span>{protectionLabel(connection)}</span>
+                    <ProtectionDot
+                      protection={
+                        standing?.state === "blocking"
+                          ? "blocking"
+                          : standing?.state === "attention"
+                            ? "degraded"
+                            : connection.protection
+                      }
+                    />
+                    <span>
+                      {standing?.state === "blocking"
+                        ? "Blocking"
+                        : standing?.state === "paused"
+                          ? `Blocking paused · ${pauseLeft(standing.pausedSeconds)}`
+                          : standing?.state === "attention"
+                            ? "Blocking not in place"
+                            : protectionLabel(connection)}
+                    </span>
                   </Badge>
                 )}
               </div>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {standing &&
+                standing.state !== "attention" &&
+                onPauseLockdown && (
+                  <Button
+                    variant="outline"
+                    disabled={pending}
+                    onClick={() =>
+                      onPauseLockdown(standing.state === "paused" ? 0 : 300)
+                    }
+                  >
+                    {standing.state === "paused" ? "Block now" : "Allow 5 min"}
+                  </Button>
+                )}
               {controllable ? (
                 <Button
                   variant={

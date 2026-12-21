@@ -1,0 +1,45 @@
+[Unit]
+Description=MasterVPN traffic blocking without VPN
+Documentation=file:/usr/share/doc/mastervpn-controller/README
+# Lockdown blocks traffic outside a VPN session from boot, before any network
+# comes up; the controller takes over once it starts. Does nothing while
+# lockdown is off. To turn it off: mastervpn-service lockdown off
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+ExecStart=/usr/lib/mastervpn/mastervpn-service lockdown restore
+UMask=0077
+NoNewPrivileges=yes
+# NET_ADMIN: the nftables table that blocks traffic.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateNetwork=no
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap
+MemoryMax=64M
+
+[Install]
+WantedBy=sysinit.target

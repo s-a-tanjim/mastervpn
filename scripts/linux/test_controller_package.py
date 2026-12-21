@@ -57,6 +57,14 @@ class NetworkArchive(unittest.TestCase):
         self.assertIn('SystemCallErrorNumber=EPERM\n', unit)
         self.assertIn('SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap\n',
                       unit)
+        self.assertIn('StateDirectory=mastervpn\nStateDirectoryMode=0700\n', unit)
+        lockdown = self.files['usr/lib/systemd/system/mastervpn-lockdown.service']
+        self.assertEqual((lockdown[0].mode, lockdown[0].uid, lockdown[0].gid), (0o644, 0, 0))
+        boot = lockdown[1].decode()
+        self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service lockdown restore\n', boot)
+        self.assertIn('DefaultDependencies=no\n', boot)
+        self.assertIn('Before=network-pre.target', boot)
+        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN\n', boot)
         hook =self.files['usr/lib/mastervpn/remote-hook'][0]
         self.assertEqual((hook.mode, hook.uid, hook.gid), (0o755, 0, 0))
         for name in package.REMOTE_HOOK_LINKS:
@@ -94,6 +102,10 @@ class NetworkArchive(unittest.TestCase):
         prerm = self.control['prerm'][1].decode()
         body = prerm[prerm.index('case "${1:-}" in'):]
         self.assertLess(body.index('stop_idle_service /run'), body.index('begin_maintenance /run'))
+        # Removal turns lockdown off once nothing can start the controller again.
+        self.assertLess(body.index('begin_maintenance /run'),
+                        body.index('/usr/lib/mastervpn/mastervpn-service lockdown off --offline'))
+        self.assertIn('deb-systemd-helper enable mastervpn-lockdown.service', postinst)
 
     def test_controller_without_origin_runpath_is_refused(self):
         copied = self.directory / 'relinked'
@@ -411,6 +423,31 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
                 result = self.shell(mock_functions + (package.ROOT / 'packaging/linux' / name).read_text(), mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.log.read_text(), '')
+
+    def test_networking_package_removal_masks_and_purge_forgets_lockdown(self):
+        # A fake rm: the test must never touch this computer's /var/lib.
+        rm = self.commands / 'rm'
+        rm.write_text('#!/bin/sh\nprintf "rm %s\\n" "$*" >> "$TEST_LOG"\n')
+        rm.chmod(0o755)
+        functions = ("reload_manager() { printf 'reload\\n' >> \"$TEST_LOG\"; }\n"
+                     "finish_maintenance() { printf 'finish %s\\n' \"$*\" >> \"$TEST_LOG\"; }\n")
+        source = functions + (package.ROOT / 'packaging/linux/network-postrm').read_text()
+        cases = {'remove': ['deb-systemd-helper mask mastervpn.service',
+                            'deb-systemd-helper mask mastervpn-lockdown.service', 'reload', 'finish /run'],
+                 'purge': ['deb-systemd-helper purge mastervpn.service',
+                           'deb-systemd-helper unmask mastervpn.service',
+                           'deb-systemd-helper purge mastervpn-lockdown.service',
+                           'deb-systemd-helper unmask mastervpn-lockdown.service',
+                           'rm -rf -- /var/lib/mastervpn', 'reload', 'finish /run']}
+        for mode, expected in cases.items():
+            with self.subTest(mode=mode):
+                self.log.write_text('')
+                result = self.shell(source, mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.log.read_text().splitlines(), expected)
+        # The controller's state directory is the one purge removes.
+        self.assertIn('pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";',
+                      (package.ROOT / 'crates/service/src/lockdown.rs').read_text())
 
     def test_marker_is_idempotent_and_never_replaces_the_lock_inode(self):
         def invoke(action):

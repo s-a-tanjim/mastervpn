@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import type { LockdownStatus } from "../bindings/models";
 export type Theme = "light" | "dark" | "system";
 
 const themes = [
@@ -20,6 +21,10 @@ export function Settings({
   setTheme,
   blockAppDns,
   onBlockAppDns,
+  lockdown,
+  lockdownPending = false,
+  onLockdown,
+  onLockdownLan,
   closeToTray,
   trayName = "tray",
   onCloseToTray,
@@ -30,6 +35,11 @@ export function Settings({
    * Absent when the controller does not build it. */
   blockAppDns?: boolean;
   onBlockAppDns: (value: boolean) => void;
+  /** Null when the controller does not build lockdown; absent while unknown. */
+  lockdown?: LockdownStatus | null;
+  lockdownPending?: boolean;
+  onLockdown?: (enabled: boolean) => void;
+  onLockdownLan?: (allowLan: boolean) => void;
   /** Absent when no tray icon could bring a hidden window back. */
   closeToTray?: boolean;
   trayName?: string;
@@ -37,6 +47,8 @@ export function Settings({
 }) {
   const blockId = useId();
   const trayId = useId();
+  const lockdownId = useId();
+  const lanId = useId();
   return (
     // One list of rows: each names its own setting, so no section titles.
     <Card>
@@ -104,8 +116,44 @@ export function Settings({
         )}
         <Separator />
         <PlannedRow title="Auto-connect" />
-        <Separator />
-        <PlannedRow title="Kill switch" />
+        {lockdown === null && (
+          <>
+            <Separator />
+            <PlannedRow title="Block traffic without VPN" />
+          </>
+        )}
+        {lockdown && onLockdown && onLockdownLan && (
+          <>
+            <Separator />
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2">
+                <Label htmlFor={lockdownId}>Block traffic without VPN</Label>
+                {lockdown.enabled && !lockdown.enforced && (
+                  <Badge variant="destructive">Not in place</Badge>
+                )}
+              </div>
+              <Switch
+                id={lockdownId}
+                checked={lockdown.enabled}
+                disabled={lockdownPending}
+                onCheckedChange={onLockdown}
+              />
+            </div>
+            {lockdown.enabled && (
+              <div className="flex items-center justify-between gap-4 pl-4">
+                <Label htmlFor={lanId} className="font-normal">
+                  Allow local network
+                </Label>
+                <Switch
+                  id={lanId}
+                  checked={lockdown.allowLan}
+                  disabled={lockdownPending}
+                  onCheckedChange={onLockdownLan}
+                />
+              </div>
+            )}
+          </>
+        )}
       </CardContent>
     </Card>
   );

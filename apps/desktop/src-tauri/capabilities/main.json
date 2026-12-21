@@ -32,6 +32,8 @@
     "allow-remote-access-connection-options",
     "allow-connect-remote-access-profile",
     "allow-disconnect-session",
+    "allow-set-lockdown",
+    "allow-pause-lockdown",
     "allow-authentication-prompt",
     "allow-answer-authentication",
     "allow-diagnostics-report",

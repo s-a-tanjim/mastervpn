@@ -17,6 +17,7 @@ import {
 import { FormError, FormField } from "@/components/app/form-field";
 import { Input } from "@/components/ui/input";
 import { backend, errorMessage } from "./bridge";
+import { loadLockdownAllowLan, storeLockdownAllowLan } from "./lan-access";
 import {
   authenticationSession,
   connectionControl,
@@ -254,6 +255,8 @@ export function App() {
           await connect(profile);
         } else if (action.type === "disconnect") {
           await controller.disconnect(action.sessionId);
+        } else if (action.type === "pauseLockdown") {
+          await controller.pauseLockdown(action.seconds);
         } else {
           setAuthentication({
             sessionId: action.sessionId,
@@ -650,6 +653,9 @@ export function App() {
                   const session = status?.connection?.session;
                   if (session) void controller.disconnect(session.id);
                 }}
+                onPauseLockdown={(seconds) =>
+                  void controller.pauseLockdown(seconds)
+                }
                 onImport={() => setImporting(true)}
               />
             )}
@@ -741,6 +747,19 @@ export function App() {
                 onBlockAppDns={(blockAppDns) =>
                   changeDns({ ...dnsSettings, blockAppDns })
                 }
+                lockdown={
+                  status?.controllerReachable
+                    ? (status.lockdown ?? null)
+                    : undefined
+                }
+                lockdownPending={connecting || busy}
+                onLockdown={(enabled) =>
+                  void controller.setLockdown(enabled, loadLockdownAllowLan())
+                }
+                onLockdownLan={(allowLan) => {
+                  storeLockdownAllowLan(allowLan);
+                  void controller.setLockdown(true, allowLan);
+                }}
                 closeToTray={closeToTray ?? undefined}
                 trayName={status?.platform === "macos" ? "menu bar" : "tray"}
                 onCloseToTray={(enabled) => {

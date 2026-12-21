@@ -4,11 +4,12 @@ pub mod frame;
 use mastervpn_core::connection::model::ConnectionSnapshot;
 pub use mastervpn_core::model::ControllerFeature;
 pub use mastervpn_core::model::DnsChoice;
+pub use mastervpn_core::model::LockdownStatus;
 use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 26;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -94,6 +95,19 @@ pub enum Command {
     Logs {
         #[serde(default)]
         after: Option<u64>,
+    },
+    /// Block all traffic outside a connected session, or stop blocking.
+    /// Kept by the controller across restarts and reboots.
+    SetLockdown {
+        enabled: bool,
+        /// Leave the networks this computer is attached to reachable.
+        allow_lan: bool,
+    },
+    /// Let traffic through the standing guard for `seconds`, at most
+    /// `MAX_LOCKDOWN_PAUSE_SECONDS`; 0 ends a pause. The controller ends
+    /// it by itself.
+    PauseLockdown {
+        seconds: u32,
     },
 }
 
@@ -217,6 +231,9 @@ pub struct ControllerStatus {
     pub supported_features: Vec<ControllerFeature>,
     pub checks: Vec<ReadinessCheck>,
     pub connection: ConnectionSnapshot,
+    /// Present when `supported_features` lists lockdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockdown: Option<LockdownStatus>,
 }
 
 /// The features a connect request needs: name rules only when it lists names,

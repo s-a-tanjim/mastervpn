@@ -115,7 +115,7 @@ impl Kernel {
 /// The routing mark that takes a socket around the session's tunnel routes
 /// (the owned rule skips marked packets) and that the guard's split-DNS
 /// exception requires.
-fn set_mark(fd: RawFd, mark: u32) -> io::Result<()> {
+pub(super) fn set_mark(fd: RawFd, mark: u32) -> io::Result<()> {
     // SAFETY: a valid descriptor and a live u32 of the given size.
     let result = unsafe {
         libc::setsockopt(

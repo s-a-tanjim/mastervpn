@@ -3,6 +3,15 @@ case "${1:-}" in
         # Upgrades stop an idle controller themselves; postinst starts it again.
         stop_idle_service /run
         begin_maintenance /run
+        # Removal must not leave traffic blocked with nothing to unblock it.
+        # Upgrades keep lockdown, and its guard holds while they run.
+        if [ "$1" = remove ]; then
+            /usr/lib/mastervpn/mastervpn-service lockdown off --offline || {
+                printf '%s
+' 'Could not turn off blocking traffic without VPN. Run: mastervpn-service lockdown off' >&2
+                exit 1
+            }
+        fi
         ;;
     *) exit 1 ;;
 esac

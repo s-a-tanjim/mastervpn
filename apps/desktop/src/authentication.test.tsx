@@ -36,6 +36,7 @@ function runtime(
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     checks: [],
+    lockdown: null,
     message: "Lab",
     connection: {
       phase,
@@ -68,6 +69,8 @@ function transport() {
     status: vi.fn().mockResolvedValue(runtime()),
     connect: vi.fn(),
     disconnect: vi.fn().mockResolvedValue(runtime("disconnected", "2")),
+    setLockdown: vi.fn(),
+    pauseLockdown: vi.fn(),
     authentication: vi.fn().mockResolvedValue(prompt()),
     answerAuthentication: vi.fn(),
   };

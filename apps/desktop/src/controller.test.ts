@@ -19,6 +19,7 @@ function runtime(
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     controllerReachable: true,
     checks: [],
+    lockdown: null,
     message: "Lab",
     connection: {
       phase,
@@ -60,6 +61,8 @@ function transportFor(status: () => RuntimeStatus) {
     status: vi.fn(async () => status()),
     connect: vi.fn(async () => runtime("preparing", "2")),
     disconnect: vi.fn(),
+    setLockdown: vi.fn(),
+    pauseLockdown: vi.fn(),
   };
 }
 
@@ -80,6 +83,8 @@ describe("controller snapshot ownership", () => {
       authentication: vi.fn(),
       answerAuthentication: vi.fn(),
       disconnect: vi.fn(),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
       status: vi.fn().mockResolvedValue(runtime("preparing")),
       connect: vi.fn().mockReturnValue(reply.promise),
     };
@@ -139,6 +144,8 @@ describe("controller snapshot ownership", () => {
         },
       ),
       disconnect: vi.fn(),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
     };
     const controller = new ControllerState(transport);
     const input = {
@@ -210,6 +217,8 @@ describe("controller snapshot ownership", () => {
         .mockResolvedValue(measured("3", "200")),
       connect: vi.fn().mockResolvedValue(measured("2", "100")),
       disconnect: vi.fn(),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
     };
     const controller = new ControllerState(transport);
     const reading = controller.refresh();
@@ -240,6 +249,8 @@ describe("controller snapshot ownership", () => {
         .mockResolvedValue(runtime("connected", "100")),
       connect: vi.fn().mockResolvedValue(runtime("preparing")),
       disconnect: vi.fn(),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
     };
     const controller = new ControllerState(transport);
     const phases: Array<string | null> = [];
@@ -269,6 +280,8 @@ describe("controller snapshot ownership", () => {
       status: vi.fn().mockResolvedValue(runtime("connected")),
       connect: vi.fn(),
       disconnect: vi.fn().mockReturnValue(reply.promise),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
     };
     const controller = new ControllerState(transport);
     const states: Array<RuntimeStatus | null> = [];
@@ -307,6 +320,8 @@ describe("controller snapshot ownership", () => {
         .mockResolvedValue(runtime("disconnected")),
       connect: vi.fn(),
       disconnect: vi.fn(),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
     };
     const controller = new ControllerState(transport);
     const stopFirst = controller.subscribe(() => {});
@@ -338,6 +353,8 @@ describe("controller snapshot ownership", () => {
         .mockRejectedValue(new Error("unreachable")),
       connect: vi.fn(),
       disconnect: vi.fn(),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
     };
     const controller = new ControllerState(transport);
     await controller.refresh();
@@ -358,6 +375,8 @@ describe("controller snapshot ownership", () => {
         .mockResolvedValue(runtime("disconnected")),
       connect: vi.fn(),
       disconnect: vi.fn(),
+      setLockdown: vi.fn(),
+      pauseLockdown: vi.fn(),
     };
     const controller = new ControllerState(transport);
     await controller.refresh();

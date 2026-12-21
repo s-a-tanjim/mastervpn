@@ -9,6 +9,7 @@ use mastervpn_ipc::{Command, ControllerStatus, DomainSelection, client::ClientEr
 use std::future::Future;
 use uuid::Uuid;
 pub(super) mod authentication;
+pub(super) mod lockdown;
 pub(super) mod openvpn;
 pub(super) mod remote_access;
 

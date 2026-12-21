@@ -397,6 +397,7 @@ mod tests {
                     supported_features: Vec::new(),
                     checks: vec![],
                     connection: Default::default(),
+                    lockdown: None,
                 }))),
             };
             assert!(validate_response(response, 1).is_err());

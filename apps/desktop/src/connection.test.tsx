@@ -42,6 +42,7 @@ function runtime(
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     controllerReachable: Boolean(connection),
     checks: [],
+    lockdown: null,
     message: "Test",
   };
 }

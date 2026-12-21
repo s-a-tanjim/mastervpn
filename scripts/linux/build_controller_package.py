@@ -118,6 +118,8 @@ def build(binary, output, epoch, openvpn_library=None):
         if network:
             # polkit authorizes users; there is no UID to configure.
             write(f'usr/share/polkit-1/actions/{POLICY}', (sources / POLICY).read_text())
+            write('usr/lib/systemd/system/mastervpn-lockdown.service',
+                  (sources / 'mastervpn-lockdown.service').read_text())
             # Reports IKEv2, L2TP and PPTP links; pppd runs it through two names.
             write('usr/lib/mastervpn/remote-hook', (sources / 'remote-hook').read_text(), 0o755)
             for name in REMOTE_HOOK_LINKS:

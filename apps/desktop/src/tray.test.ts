@@ -53,6 +53,7 @@ function status(active = false): RuntimeStatus {
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     checks: [],
+    lockdown: null,
     message: "Test",
     connection: {
       session: active

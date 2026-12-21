@@ -35,6 +35,7 @@ fn runtime() -> RuntimeStatus {
         checks: vec![],
         message: "unused".into(),
         connection: Some(ConnectionSnapshot::default()),
+        lockdown: None,
     }
 }
 fn session(
@@ -231,4 +232,66 @@ fn recent_entries_are_bounded_sanitized_and_survive_temporary_metadata_unavailab
     assert!(menu_name(&"é".repeat(90)).chars().count() <= 60);
     model.layout(Some(&status), Some(&[]));
     assert!(model.recent.is_empty());
+}
+
+#[test]
+fn lockdown_offers_a_pause_after_the_profiles_and_names_its_state() {
+    use mastervpn_core::model::LockdownStatus;
+    let office = profile(1, Protocol::WireGuard);
+    let mut status = runtime();
+    status.lockdown = Some(LockdownStatus {
+        enabled: true,
+        allow_lan: true,
+        paused_seconds: None,
+        enforced: true,
+    });
+    let mut model = Model::default();
+    let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));
+    assert_eq!(layout.protection, Some("Blocking traffic"));
+    let last = layout.entries.last().unwrap();
+    assert_eq!(last.label, "Allow traffic for 5 minutes");
+    assert_eq!(
+        last.action,
+        Some(TrayAction::PauseLockdown { seconds: 300 })
+    );
+    // Connecting is still offered first.
+    assert!(matches!(
+        layout.entries[0].action,
+        Some(TrayAction::Connect { .. })
+    ));
+
+    status.lockdown.as_mut().unwrap().paused_seconds = Some(120);
+    let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));
+    assert_eq!(layout.protection, Some("Blocking paused"));
+    assert_eq!(
+        layout.entries.last().unwrap().action,
+        Some(TrayAction::PauseLockdown { seconds: 0 })
+    );
+
+    status.lockdown.as_mut().unwrap().paused_seconds = None;
+    status.lockdown.as_mut().unwrap().enforced = false;
+    let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));
+    assert_eq!(layout.protection, Some("Protection needs attention"));
+
+    // A session's own guard decides while it exists: no pause is offered.
+    session(
+        &mut status,
+        9,
+        &office,
+        Phase::Connected,
+        Protection::Enforcing,
+    );
+    let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));
+    assert_eq!(layout.protection, Some("Protection on"));
+    assert!(
+        !layout
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.action, Some(TrayAction::PauseLockdown { .. })))
+    );
+
+    status.lockdown = None;
+    status.connection = Some(ConnectionSnapshot::default());
+    let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));
+    assert_eq!(layout.protection, Some("Protection off"));
 }

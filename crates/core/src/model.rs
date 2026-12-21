@@ -48,6 +48,8 @@ pub enum ControllerFeature {
     BlockAppDns,
     /// `DnsChoice::servers` (OpenVPN).
     DnsServers,
+    /// Blocking traffic whenever no session is connected (`LockdownStatus`).
+    Lockdown,
 }
 
 impl ControllerFeature {
@@ -56,7 +58,34 @@ impl ControllerFeature {
         Self::SplitDns,
         Self::BlockAppDns,
         Self::DnsServers,
+        Self::Lockdown,
     ];
+    /// The options a connect request can carry.
+    pub const CONNECTION: &'static [Self] = &[
+        Self::NameRules,
+        Self::SplitDns,
+        Self::BlockAppDns,
+        Self::DnsServers,
+    ];
+}
+
+/// The longest pause of lockdown one request may ask for, for signing in
+/// to a network (hotel, train) whose sign-in page lies outside any VPN.
+pub const MAX_LOCKDOWN_PAUSE_SECONDS: u32 = 300;
+
+/// "Block traffic without VPN": the controller's standing guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LockdownStatus {
+    pub enabled: bool,
+    /// The networks this computer is attached to stay reachable.
+    pub allow_lan: bool,
+    /// Seconds left of a pause; absent when not paused.
+    pub paused_seconds: Option<u32>,
+    /// The standing guard is in place as the setting says. False while it
+    /// could not be installed or checked; traffic is then still blocked
+    /// wherever a part of it is in place.
+    pub enforced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -105,6 +134,10 @@ pub enum TrayAction {
     },
     Authentication {
         session_id: String,
+    },
+    /// Let traffic through lockdown for `seconds`; 0 blocks again.
+    PauseLockdown {
+        seconds: u32,
     },
 }
 
@@ -407,6 +440,8 @@ pub struct RuntimeStatus {
     pub unavailable_protocols: Vec<UnavailableProtocol>,
     pub supported_features: Vec<ControllerFeature>,
     pub connection: Option<ConnectionSnapshot>,
+    /// Absent when the controller is unreachable or does not build lockdown.
+    pub lockdown: Option<LockdownStatus>,
     pub checks: Vec<ReadinessCheck>,
     pub message: String,
 }

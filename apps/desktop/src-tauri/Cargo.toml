@@ -32,6 +32,7 @@ zeroize.workspace = true
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-notification = "2"
 
 [dev-dependencies]
 tauri = { version = "2.12.5", features = ["test"] }

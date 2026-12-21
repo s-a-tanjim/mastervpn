@@ -70,6 +70,7 @@ export const backend = {
           supportedFeatures: [],
           controllerReachable: false,
           connection: null,
+          lockdown: null,
           checks: [],
           message:
             "This is a preview. Open the desktop app to import and securely store profiles.",
@@ -113,6 +114,11 @@ export const backend = {
       : desktopOnly(),
   disconnect: (sessionId: string): Promise<RuntimeStatus> =>
     isDesktop() ? invoke("disconnect_session", { sessionId }) : desktopOnly(),
+  setLockdown: (enabled: boolean, allowLan: boolean): Promise<RuntimeStatus> =>
+    isDesktop() ? invoke("set_lockdown", { enabled, allowLan }) : desktopOnly(),
+  /** 0 blocks again at once. */
+  pauseLockdown: (seconds: number): Promise<RuntimeStatus> =>
+    isDesktop() ? invoke("pause_lockdown", { seconds }) : desktopOnly(),
   authentication: (sessionId: string): Promise<AuthenticationPrompt> =>
     isDesktop()
       ? invoke("authentication_prompt", { sessionId })

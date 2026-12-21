@@ -112,6 +112,31 @@ export function authenticationSession(
     : null;
 }
 
+/**
+ * Lockdown's standing guard while no session holds networking: blocking,
+ * paused (with the seconds left), or not in place as set. Null when
+ * lockdown is off, unknown, or a session's own guard decides.
+ */
+export function standingGuard(status: RuntimeStatus | null): {
+  state: "blocking" | "paused" | "attention";
+  pausedSeconds: number;
+} | null {
+  const lockdown = status?.controllerReachable ? status.lockdown : null;
+  const connection = status?.connection;
+  if (!lockdown?.enabled || !connection || connection.session) return null;
+  if (lockdown.pausedSeconds !== null)
+    return { state: "paused", pausedSeconds: lockdown.pausedSeconds };
+  return {
+    state: lockdown.enforced ? "blocking" : "attention",
+    pausedSeconds: 0,
+  };
+}
+
+/** "4 min" or "45 s", rounded up. */
+export function pauseLeft(seconds: number): string {
+  return seconds >= 60 ? `${Math.ceil(seconds / 60)} min` : `${seconds} s`;
+}
+
 export function protectionLabel(
   snapshot?: Pick<ConnectionSnapshot, "protection"> | null,
 ): string {

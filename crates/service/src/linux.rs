@@ -166,6 +166,10 @@ pub async fn serve_network(
     };
     let uid = controller.executor_owner();
     let runtime = Runtime::new()?;
+    // The host's own networking only: lab controllers never enforce lockdown.
+    if deployment == crate::wireguard::Deployment::System {
+        crate::wireguard::lockdown::start(crate::lockdown::STATE_DIRECTORY.into()).await;
+    }
     let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);
     // Always attached, so a saved session is recovered even when its

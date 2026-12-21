@@ -15,6 +15,9 @@ ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network
 RuntimeDirectory=mastervpn pptp
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
+# The lockdown setting, which survives restarts and reboots.
+StateDirectory=mastervpn
+StateDirectoryMode=0700
 UMask=0077
 # A crashed controller leaves its blocking guard in place. Restart it so the
 # user can still Disconnect, which releases protection after verified cleanup.

@@ -288,8 +288,48 @@ fn run() -> Result<(), Box<dyn Error>> {
                 std::process::exit(2);
             }
         },
+        ["lockdown", "on" | "off", options @ ..] if matches!(options, [] | ["--allow-lan"]) => {
+            let enabled = args[1] == "on";
+            let status = runtime()?.block_on(mastervpn_ipc::client::request(
+                mastervpn_ipc::Command::SetLockdown {
+                    enabled,
+                    allow_lan: !options.is_empty(),
+                },
+            ));
+            match status {
+                Ok(status) => println!("{}", serde_json::to_string_pretty(&status.lockdown)?),
+                // No controller to ask: an administrator turns it off directly.
+                #[cfg(target_os = "linux")]
+                Err(mastervpn_ipc::client::ClientError::NotRunning) if !enabled => {
+                    mastervpn_service::linux::require_root()?;
+                    runtime()?.block_on(mastervpn_service::wireguard::lockdown::turn_off(
+                        std::path::Path::new(mastervpn_service::lockdown::STATE_DIRECTORY),
+                    ))?;
+                    println!("Blocking traffic without VPN is off.");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // For mastervpn-lockdown.service, before any network is up.
+        #[cfg(target_os = "linux")]
+        ["lockdown", "restore"] => {
+            mastervpn_service::linux::require_root()?;
+            if runtime()?.block_on(mastervpn_service::wireguard::lockdown::restore(
+                std::path::Path::new(mastervpn_service::lockdown::STATE_DIRECTORY),
+            ))? {
+                println!("Blocking traffic without VPN.");
+            }
+        }
+        // For package removal: the controller is already stopped.
+        #[cfg(target_os = "linux")]
+        ["lockdown", "off", "--offline"] => {
+            mastervpn_service::linux::require_root()?;
+            runtime()?.block_on(mastervpn_service::wireguard::lockdown::turn_off(
+                std::path::Path::new(mastervpn_service::lockdown::STATE_DIRECTORY),
+            ))?;
+        }
         ["--help"] | ["-h"] => println!(
-            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service authentication --session <uuid>\nmastervpn-service answer-authentication --session <uuid> --challenge <id> < response\nmastervpn-service disconnect --session <uuid>\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection."
+            "mastervpn-service --build-info\nmastervpn-service doctor\nmastervpn-service status\nmastervpn-service logs [--follow]\nmastervpn-service connect --profile-id <uuid> --revision <number> [--destination <network>]... [--tunnel-name <pattern>]... [--direct-name <pattern>]... [--split-dns] [--block-app-dns] < profile.conf\nmastervpn-service connect-openvpn --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service connect-remote-access --profile-id <uuid> --revision <number> < private-input.json\nmastervpn-service authentication --session <uuid>\nmastervpn-service answer-authentication --session <uuid> --challenge <id> < response\nmastervpn-service disconnect --session <uuid>\nmastervpn-service lockdown on [--allow-lan]\nmastervpn-service lockdown off\nmastervpn-service serve --allow-uid <ordinary-user-uid>\nmastervpn-service serve-network [--lab] [--allow-uid <ordinary-user-uid>]\nmastervpn-service serve-lab --allow-uid <ordinary-test-uid>\nmastervpn-service wireguard-lab [--retry] < isolated-test-profile.conf\nmastervpn-service wireguard-lab --recover\nmastervpn-service openvpn-transport-lab --recover --owner <ordinary-test-uid>\nmastervpn-service wireguard-session-lab --owner <ordinary-test-uid> < isolated-test-profile.conf\n\nNormal serve is read-only. serve-network changes this computer's real devices, routes, DNS and firewall for connections that authorized users request: without --allow-uid, polkit action app.mastervpn.network-control decides (by default, users at the active local session), and any authorized user may disconnect a shared session; --lab restricts it to isolated namespaces. The lab entry points change devices, routes, DNS, and firewall rules only inside isolated namespaces; use the disposable-VM test script. WireGuard serve-lab and the separately linked OpenVPN --serve lab accept connection commands from their selected ordinary UID. Connect reads the secret profile from stdin. --retry accepts two SIGUSR1 signals: retain protection, then rebuild the tunnel. --recover explicitly releases journaled protection. lockdown blocks all traffic outside a connected session until turned off, across restarts; with no controller running, lockdown off run as root removes it directly."
         ),
         _ => {
             return Err(

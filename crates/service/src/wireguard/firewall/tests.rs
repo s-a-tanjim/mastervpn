@@ -127,11 +127,11 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
 }
 
 #[derive(Default)]
-struct FakeNft {
-    objects: RefCell<Vec<Value>>,
+pub(super) struct FakeNft {
+    pub(super) objects: RefCell<Vec<Value>>,
     next_handle: Cell<u64>,
-    lose_ack: Cell<bool>,
-    reject: Cell<bool>,
+    pub(super) lose_ack: Cell<bool>,
+    pub(super) reject: Cell<bool>,
     listings: RefCell<Vec<String>>,
 }
 

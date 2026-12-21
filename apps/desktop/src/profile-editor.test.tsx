@@ -118,6 +118,7 @@ describe("profile editing presentation", () => {
       supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
       controllerReachable: true,
       checks: [],
+      lockdown: null,
       message: "Lab",
       connection: {
         phase: "connected",

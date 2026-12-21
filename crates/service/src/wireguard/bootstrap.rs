@@ -1,12 +1,15 @@
 //! Explicit pre-protection endpoint lookup. No guard or resolver settings change.
-use super::{EngineError, dns::Resolved};
+use super::{EngineError, dns::Resolved, domains::DirectServer};
+use mastervpn_core::domain::message::{TYPE_A, TYPE_AAAA, address_query, inspect_answer};
 use mastervpn_core::openvpn::remote::{Remote, TransportTarget};
 use mastervpn_core::wireguard::WireGuardConfig;
 use std::{
-    net::{IpAddr, SocketAddr},
+    io,
+    net::{IpAddr, SocketAddr, SocketAddrV6},
+    os::fd::AsRawFd,
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{net::UdpSocket, sync::watch, time::Instant};
 
 pub(super) trait Lookup {
     async fn addresses(&self, hostname: &str) -> Result<Vec<IpAddr>, EngineError>;
@@ -105,6 +108,113 @@ impl Lookup for Resolved {
     async fn addresses(&self, hostname: &str) -> Result<Vec<IpAddr>, EngineError> {
         self.resolve_hostname(hostname).await
     }
+}
+
+/// How the controller looks up a server's name: through systemd-resolved,
+/// or, while lockdown blocks everything else, by asking this computer's own
+/// DNS servers itself. Its sockets carry a mark only root can set and are
+/// bound to the server's interface, so the standing guard lets out these
+/// queries and no one else's.
+pub(super) enum SystemLookup {
+    Resolver(Resolved),
+    Direct(Vec<DirectServer>),
+}
+
+/// Each of this computer's DNS servers gets this long, in turn.
+const DIRECT_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
+/// Once one family is answered, the other gets this much longer.
+const SECOND_FAMILY_GRACE: Duration = Duration::from_millis(500);
+
+impl SystemLookup {
+    pub(super) async fn connect() -> Result<Self, EngineError> {
+        let resolver = Resolved::connect().await?;
+        if !super::lockdown::enabled() {
+            return Ok(Self::Resolver(resolver));
+        }
+        // Every link's servers: no tunnel exists yet.
+        let (servers, _) = resolver.ordinary(0).await?;
+        if servers.is_empty() {
+            return Err(EngineError::DnsUnavailable);
+        }
+        Ok(Self::Direct(servers))
+    }
+}
+
+impl Lookup for SystemLookup {
+    async fn addresses(&self, hostname: &str) -> Result<Vec<IpAddr>, EngineError> {
+        match self {
+            Self::Resolver(resolver) => resolver.resolve_hostname(hostname).await,
+            Self::Direct(servers) => {
+                for server in servers {
+                    if let Ok(addresses) = ask_direct(server, hostname).await
+                        && !addresses.is_empty()
+                    {
+                        return Ok(addresses);
+                    }
+                }
+                Err(EngineError::DnsUnavailable)
+            }
+        }
+    }
+}
+
+/// One server's A and AAAA answers for `hostname`, IPv4 first.
+async fn ask_direct(server: &DirectServer, hostname: &str) -> io::Result<Vec<IpAddr>> {
+    let target = match server.address {
+        // A link-local server is only meaningful on its own link.
+        IpAddr::V6(address) if address.is_unicast_link_local() => {
+            SocketAddr::V6(SocketAddrV6::new(address, 53, 0, server.index))
+        }
+        address => SocketAddr::new(address, 53),
+    };
+    let socket = UdpSocket::bind(SocketAddr::new(
+        crate::names::forwarder::unspecified(target.ip()),
+        0,
+    ))
+    .await?;
+    crate::names::bind_to_index(socket.as_raw_fd(), server.index, target.is_ipv6())?;
+    super::names_host::set_mark(socket.as_raw_fd(), super::firewall::standing::LOOKUP_MARK)?;
+    socket.connect(target).await?;
+    let mut queries = Vec::new();
+    for qtype in [TYPE_A, TYPE_AAAA] {
+        let random = uuid::Uuid::new_v4();
+        let id = u16::from_be_bytes([random.as_bytes()[0], random.as_bytes()[1]]);
+        let (query, message) = address_query(id, hostname, qtype)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        socket.send(&message).await?;
+        queries.push(query);
+    }
+    let mut answers: [Option<Vec<IpAddr>>; 2] = [None, None];
+    let mut deadline = Instant::now() + DIRECT_SERVER_TIMEOUT;
+    let mut buffer = vec![0u8; 4096];
+    while answers.iter().any(Option::is_none) {
+        let Ok(received) = tokio::time::timeout_at(deadline, socket.recv(&mut buffer)).await else {
+            break;
+        };
+        let length = received?;
+        for (slot, query) in queries.iter().enumerate() {
+            if answers[slot].is_some() {
+                continue;
+            }
+            // Anything that does not answer one of the two questions is ignored.
+            if let Ok(answer) = inspect_answer(query, &buffer[..length]) {
+                let ipv4 = query.qtype == TYPE_A;
+                answers[slot] = Some(if answer.rcode == 0 && !answer.truncated {
+                    answer
+                        .addresses
+                        .iter()
+                        .map(|found| found.address)
+                        .filter(|address| address.is_ipv4() == ipv4)
+                        .collect()
+                } else {
+                    Vec::new()
+                });
+                deadline = deadline.min(Instant::now() + SECOND_FAMILY_GRACE);
+                break;
+            }
+        }
+    }
+    Ok(answers.into_iter().flatten().flatten().take(64).collect())
 }
 
 #[cfg(test)]

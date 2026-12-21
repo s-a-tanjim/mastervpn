@@ -13,6 +13,7 @@ const runtime: RuntimeStatus = {
   supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
   controllerReachable: true,
   checks: [],
+  lockdown: null,
   message: "Test",
   connection: {
     session: null,
