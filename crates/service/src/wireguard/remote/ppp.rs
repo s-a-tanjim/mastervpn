@@ -19,14 +19,18 @@ use zeroize::Zeroizing;
 
 const LAC: &str = "mastervpn";
 
+pub(super) const PPPD: &[&str] = &["/usr/sbin/pppd", "/sbin/pppd"];
+pub(super) const XL2TPD: &[&str] = &["/usr/sbin/xl2tpd", "/sbin/xl2tpd"];
+pub(super) const PPTP: &[&str] = &["/usr/sbin/pptp", "/sbin/pptp"];
+
 pub(super) fn pppd() -> Result<PathBuf, EngineError> {
-    trusted_setuid_program(&["/usr/sbin/pppd", "/sbin/pppd"])
+    trusted_setuid_program(PPPD)
 }
 pub(super) fn xl2tpd() -> Result<PathBuf, EngineError> {
-    trusted_program(&["/usr/sbin/xl2tpd", "/sbin/xl2tpd"])
+    trusted_program(XL2TPD)
 }
 pub(super) fn pptp() -> Result<PathBuf, EngineError> {
-    trusted_program(&["/usr/sbin/pptp", "/sbin/pptp"])
+    trusted_program(PPTP)
 }
 
 /// pppd's options: MS-CHAPv2 only, the session's link name, the hook as

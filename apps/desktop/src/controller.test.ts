@@ -15,6 +15,7 @@ function runtime(
     version: "test",
     controllerAvailable: true,
     supportedProtocols: ["WireGuard"],
+    unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     controllerReachable: true,
     checks: [],
@@ -123,6 +124,7 @@ describe("controller snapshot ownership", () => {
       status: vi.fn().mockResolvedValue({
         ...runtime("preparing"),
         supportedProtocols: ["OpenVPN"],
+        unavailableProtocols: [],
       }),
       connect: vi.fn(
         (

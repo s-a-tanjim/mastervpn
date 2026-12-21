@@ -30,6 +30,7 @@ fn runtime() -> RuntimeStatus {
         controller_available: true,
         controller_reachable: true,
         supported_protocols: vec![Protocol::WireGuard],
+        unavailable_protocols: Vec::new(),
         supported_features: Vec::new(),
         checks: vec![],
         message: "unused".into(),

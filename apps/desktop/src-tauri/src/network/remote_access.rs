@@ -257,6 +257,7 @@ mod tests {
                 version: "test".into(),
                 tunnel_available: true,
                 supported_protocols: self.protocols.clone(),
+                unavailable_protocols: Vec::new(),
                 supported_features: vec![],
                 checks: vec![],
                 connection: Default::default(),

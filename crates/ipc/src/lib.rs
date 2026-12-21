@@ -8,7 +8,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 24;
+pub const PROTOCOL_VERSION: u16 = 25;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -210,6 +210,9 @@ pub struct ControllerStatus {
     pub version: String,
     pub tunnel_available: bool,
     pub supported_protocols: Vec<mastervpn_core::model::Protocol>,
+    /// Why each protocol missing from `supported_protocols` is missing.
+    #[serde(default)]
+    pub unavailable_protocols: Vec<mastervpn_core::model::UnavailableProtocol>,
     /// What connections may ask for beyond routing; fixed per platform.
     pub supported_features: Vec<ControllerFeature>,
     pub checks: Vec<ReadinessCheck>,

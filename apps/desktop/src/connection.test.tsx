@@ -8,7 +8,10 @@ import type {
 import {
   ALL_FEATURES,
   connectionControl,
+  installCommand,
   supportedFeatures,
+  unavailableTag,
+  unavailableText,
 } from "./connection";
 import { Overview } from "./views/Overview";
 
@@ -35,6 +38,7 @@ function runtime(
     connection,
     controllerAvailable: available,
     supportedProtocols: available ? ["WireGuard"] : [],
+    unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     controllerReachable: Boolean(connection),
     checks: [],
@@ -89,6 +93,99 @@ const panel = (html: string) =>
     .slice(0, html.indexOf("</section>"))
     .replace(/<[^>]+>/g, " ")
     .replace(/\s+/g, " ");
+
+describe("protocols the controller cannot run", () => {
+  const missing = {
+    kind: "missingPackages" as const,
+    packages: ["charon-systemd", "xl2tpd"],
+  };
+
+  it("installs only the missing packages and stops the services they start", () => {
+    expect(installCommand(missing)).toBe(
+      "sudo apt install charon-systemd xl2tpd && sudo systemctl disable --now strongswan xl2tpd && sudo systemctl reset-failed xl2tpd",
+    );
+    expect(
+      installCommand({ kind: "missingPackages", packages: ["pptp-linux"] }),
+    ).toBe("sudo apt install pptp-linux");
+    // IKEv2 alone: strongswan stops cleanly, so there is nothing to reset.
+    expect(
+      installCommand({
+        kind: "missingPackages",
+        packages: ["charon-systemd", "libcharon-extra-plugins"],
+      }),
+    ).toBe(
+      "sudo apt install charon-systemd libcharon-extra-plugins && sudo systemctl disable --now strongswan",
+    );
+    expect(installCommand({ kind: "notInBuild" })).toBeUndefined();
+  });
+
+  it("names the reason once, as a tag or one line", () => {
+    expect(unavailableTag(missing)).toBe("Not installed");
+    expect(unavailableTag({ kind: "notInBuild" })).toBe("Not in this build");
+    expect(unavailableTag(undefined)).toBe("Unavailable");
+    expect(unavailableText("IKEv2", { kind: "notInBuild" })).toBe(
+      "IKEv2 is not in this build.",
+    );
+    expect(
+      unavailableText("L2TP", {
+        kind: "untrustedHelper",
+        path: "/usr/sbin/xl2tpd",
+      }),
+    ).toBe(
+      "/usr/sbin/xl2tpd must be owned by root and not writable by others.",
+    );
+  });
+
+  it("shows the install command on Overview instead of a sentence", () => {
+    const l2tp: ProfileRecord = {
+      ...profile,
+      summary: { ...profile.summary, protocol: "L2TP" },
+    };
+    const status = {
+      ...runtime(snapshot, true),
+      unavailableProtocols: [{ protocol: "L2TP" as const, reason: missing }],
+    };
+    expect(connectionControl(status, true, false, "L2TP")).toMatchObject({
+      disabled: true,
+      reason: "L2TP needs charon-systemd, xl2tpd.",
+    });
+    const html = renderToStaticMarkup(
+      <Overview
+        profileLoadState="ready"
+        onRetryProfiles={() => {}}
+        onDiagnostics={() => {}}
+        status={status}
+        selected={l2tp}
+        pending={false}
+        onConnect={() => {}}
+        onDisconnect={() => {}}
+        onImport={() => {}}
+      />,
+    );
+    const text = panel(html);
+    // The state is a tag beside the protocol; the command follows the status.
+    expect(text).toContain(" L2TP Not installed ");
+    expect(text).toContain(
+      "sudo apt install charon-systemd xl2tpd &amp;&amp; sudo systemctl disable --now strongswan xl2tpd &amp;&amp; sudo systemctl reset-failed xl2tpd Leaves the system strongswan and xl2tpd services off; MasterVPN runs its own. Copy install command",
+    );
+    // What is shown is what is copied.
+    const shown = [...html.matchAll(/<code[^>]*>(.*?)<\/code>/g)]
+      .map((match) => match[1].replace(/<[^>]+>/g, ""))
+      .join(" ")
+      .replaceAll("&amp;", "&");
+    expect(shown).toBe(installCommand(missing));
+    // Package names stand out on the install line only, not as service names.
+    expect(
+      [
+        ...html.matchAll(
+          /<span class="[^"]*text-foreground[^"]*">([^<]+)<\/span>/g,
+        ),
+      ].map((match) => match[1]),
+    ).toEqual(["charon-systemd", "xl2tpd"]);
+    expect(html).toContain('aria-describedby="protocol-state connection-note"');
+    expect(html).not.toContain("L2TP needs");
+  });
+});
 
 describe("controller features", () => {
   it("uses the reported list, and everything while the controller is unknown", () => {

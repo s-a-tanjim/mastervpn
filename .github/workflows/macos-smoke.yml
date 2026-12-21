@@ -59,12 +59,19 @@ jobs:
           path: target/release-artifacts
           if-no-files-found: error
 
-  # The OpenVPN engine: the adapter dylib built against the pinned vcpkg
-  # packages, its ABI test, the controller loading it, then a connection to an
-  # OpenVPN server on an lo0 alias.
-  openvpn:
+  # The other protocols, one after another on one runner so the controller is
+  # built once. Each test uses its own lo0 alias, addresses and work directory
+  # and restores what it changes; a later test still runs when an earlier one
+  # fails.
+  #   OpenVPN: the adapter dylib built against the pinned vcpkg packages, its
+  #     ABI test, the controller loading it, then an OpenVPN server.
+  #   PPTP: our own client against the crate's test peer.
+  #   IKEv2: the bundled charon (packaging/macos/build-strongswan.sh), installed
+  #     root-owned where the controller expects it, against Homebrew's
+  #     strongSwan. One host, so a split selection and one-way data only.
+  protocols:
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -84,7 +91,21 @@ jobs:
           path: ${{ steps.vcpkg.outputs.dir }}
           key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/macos/build-openvpn.sh') }}
           restore-keys: vcpkg-
+      # The pinned strongSwan source archives, checked by SHA-256 on every build.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/macos-strongswan/*.tar.gz
+            target/macos-strongswan/*.tar.bz2
+          key: strongswan-sources-${{ hashFiles('packaging/macos/build-strongswan.sh') }}
+      - name: Build the controller, the PPTP test peer and the test servers
+        id: build
+        run: |
+          cargo build -p mastervpn-service --bins --locked
+          cargo build -p mastervpn-pptp --example pptp_peer --features test-peer --locked
+          brew install openvpn strongswan
       - name: Build and test the OpenVPN engine dylib
+        id: openvpn
         run: |
           set -o pipefail
           dylib=$(./packaging/macos/build-openvpn.sh --test | tail -n 1)
@@ -92,46 +113,14 @@ jobs:
           echo "MASTERVPN_OPENVPN_DYLIB=$dylib" >> "$GITHUB_ENV"
       - name: Load the engine from the service
         run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dylib
-      - name: Build the controller and install the test server
-        run: |
-          cargo build -p mastervpn-service --bins --locked
-          brew install openvpn
       - name: Run the OpenVPN smoke test
         run: python3 scripts/macos/openvpn-smoke.py
-
-  # PPTP: our own client against the crate's test peer on an lo0 alias.
-  pptp:
-    runs-on: macos-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build the controller and the test peer
-        run: |
-          cargo build -p mastervpn-service --bins --locked
-          cargo build -p mastervpn-pptp --example pptp_peer --features test-peer --locked
       - name: Run the PPTP smoke test
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python3 scripts/macos/pptp-smoke.py
-
-  # IKEv2: the bundled charon (packaging/macos/build-strongswan.sh), installed
-  # root-owned where the controller expects it, against Homebrew's strongSwan
-  # on an lo0 alias. One host, so a split selection and one-way data only.
-  ikev2:
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The pinned source archives, checked by SHA-256 on every build.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            target/macos-strongswan/*.tar.gz
-            target/macos-strongswan/*.tar.bz2
-          key: strongswan-sources-${{ hashFiles('packaging/macos/build-strongswan.sh') }}
       - name: Build and install the bundled charon
+        id: charon
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           payload="$RUNNER_TEMP/strongswan-payload"
           ./packaging/macos/build-strongswan.sh "$payload"
@@ -144,9 +133,6 @@ jobs:
           sudo install -o root -g wheel -m 755 "$payload$helpers/mastervpn-charon" "$payload$helpers/mastervpn-remote-hook" "$helpers/"
           ls -ld "$helpers" "$helpers"/mastervpn-*
           otool -L "$helpers/mastervpn-charon"
-      - name: Build the controller and install the test server
-        run: |
-          cargo build -p mastervpn-service --bins --locked
-          brew install strongswan
       - name: Run the IKEv2 smoke test
+        if: ${{ !cancelled() && steps.charon.outcome == 'success' }}
         run: python3 scripts/macos/ikev2-smoke.py

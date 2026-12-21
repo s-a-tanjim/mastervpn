@@ -23,6 +23,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: Local MasterVPN build <root@localhost>
 Depends: libc6 (>= 2.39), wireguard-tools, polkitd
+Suggests: charon-systemd, xl2tpd
 Pre-Depends: util-linux
 Conflicts: mastervpn-controller-dev
 Replaces: mastervpn-controller-dev
@@ -95,6 +96,8 @@ class MergeTest(unittest.TestCase):
             self.assertEqual(field(deb, 'Depends'),
                              'libc6 (>= 2.39), wireguard-tools, polkitd, libgtk-3-0, libwebkit2gtk-4.1-0')
             self.assertEqual(field(deb, 'Pre-Depends'), 'util-linux')
+            self.assertEqual(field(deb, 'Suggests'), 'charon-systemd, xl2tpd')
+            self.assertEqual(field(deb, 'Recommends'), '')
             self.assertEqual(field(deb, 'Conflicts'), 'mastervpn-controller, master-vpn, mastervpn-controller-dev')
             self.assertEqual(field(deb, 'Installed-Size'), '300')
             listing = subprocess.run(['dpkg-deb', '--contents', deb], check=True, text=True,

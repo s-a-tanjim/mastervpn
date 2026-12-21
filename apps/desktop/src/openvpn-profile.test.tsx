@@ -27,6 +27,7 @@ const status: RuntimeStatus = {
   version: "test",
   controllerAvailable: true,
   supportedProtocols: ["WireGuard"],
+  unavailableProtocols: [],
   supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
   controllerReachable: true,
   checks: [],
@@ -92,6 +93,7 @@ describe("saved OpenVPN profile", () => {
     const openvpn: RuntimeStatus = {
       ...status,
       supportedProtocols: ["OpenVPN"],
+      unavailableProtocols: [],
     };
     expect(connectionControl(openvpn, true, false, "OpenVPN").disabled).toBe(
       false,

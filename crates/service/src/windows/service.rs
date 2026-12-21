@@ -211,10 +211,16 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             let recovered = recover(&journal)?;
             // OpenVPN is offered only when its engine and Wintun load; the
             // service and WireGuard run without them.
+            let mut unavailable = Vec::new();
             let libraries = match Libraries::load() {
                 Ok(libraries) => Some(libraries),
                 Err(error) => {
                     crate::log_warn!("service", "OpenVPN is unavailable: {error}");
+                    // The installer always carries both libraries.
+                    unavailable.push(mastervpn_core::model::UnavailableProtocol {
+                        protocol: Protocol::OpenVPN,
+                        reason: mastervpn_core::model::UnavailableReason::EngineNotLoaded,
+                    });
                     None
                 }
             };
@@ -261,8 +267,11 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 executor
             });
             controller.networks.remote = Some(remote_handle);
-            controller.networks.remote_protocols =
-                vec![Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP];
+            controller.networks.remote_protocols = crate::RemoteProtocols::Fixed(crate::Availability {
+                available: vec![Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP],
+                unavailable: Vec::new(),
+            });
+            controller.networks.unavailable = unavailable;
             let listener = pipe::bind()?;
             report(
                 &status,

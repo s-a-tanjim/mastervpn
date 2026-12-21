@@ -79,14 +79,24 @@ const POLL: Duration = Duration::from_millis(250);
 /// The protocols this Mac can run: IKEv2 only when the bundled charon and
 /// its hook are installed; L2TP (System Configuration) and PPTP (built in)
 /// always.
-pub(super) fn available_protocols() -> Vec<Protocol> {
-    let mut protocols = Vec::new();
+pub(super) fn availability() -> crate::Availability {
+    use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
+    let mut result = crate::Availability::default();
     if charon::available() {
-        protocols.push(Protocol::IKEv2);
+        result.available.push(Protocol::IKEv2);
+    } else {
+        result.unavailable.push(UnavailableProtocol {
+            protocol: Protocol::IKEv2,
+            reason: if charon::installed() {
+                UnavailableReason::EngineNotLoaded
+            } else {
+                UnavailableReason::NotInBuild
+            },
+        });
     }
-    protocols.push(Protocol::L2TP);
-    protocols.push(Protocol::PPTP);
-    protocols
+    result.available.push(Protocol::L2TP);
+    result.available.push(Protocol::PPTP);
+    result
 }
 
 /// Removes what a session left outside the guard: a recorded charon (only

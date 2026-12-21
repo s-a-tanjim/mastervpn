@@ -16,6 +16,9 @@ import {
 import { ModalFooter } from "./Modal";
 import { settingsList } from "./ProfileEditor";
 import { MAX_MATERIAL_BYTES, readUtf8 } from "./profile";
+import type { UnavailableProtocol } from "./bindings/models";
+import { installPlan, unavailableRemedy, unavailableTag } from "./connection";
+import { MissingPackages } from "@/components/app/install-command";
 
 export type RemoteProtocol = "IKEv2" | "L2TP" | "PPTP";
 export type Ikev2Auth = "eapMschapv2" | "certificate" | "psk";
@@ -120,17 +123,25 @@ export function RemoteAccessForm({
   error,
   onBack,
   onContinue,
+  unavailable,
 }: {
   busy: boolean;
   error: string;
   onBack: () => void;
   onContinue: (document: string, name: string) => void;
+  /** Protocols the controller cannot run; such a profile can still be saved. */
+  unavailable?: UnavailableProtocol[];
 }) {
   const [draft, setDraft] = useState(emptyDraft);
   const [localError, setLocalError] = useState("");
   const [showSecret, setShowSecret] = useState(false);
   const set = (next: Partial<RemoteAccessDraft>) =>
     setDraft((current) => ({ ...current, ...next }));
+  const missing = unavailable?.find(
+    (item) => item.protocol === draft.protocol,
+  )?.reason;
+  const plan = installPlan(missing);
+  const remedy = unavailableRemedy(missing);
   const usesPsk =
     draft.protocol === "L2TP" ||
     (draft.protocol === "IKEv2" && draft.auth === "psk");
@@ -177,6 +188,16 @@ export function RemoteAccessForm({
           )}
         </FormField>
       </div>
+      {plan ? (
+        <MissingPackages plan={plan} tag={unavailableTag(missing)} />
+      ) : (
+        missing && (
+          <p className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <Badge variant="secondary">{unavailableTag(missing)}</Badge>
+            {remedy}
+          </p>
+        )
+      )}
       {draft.protocol === "PPTP" && (
         <div>
           <Badge variant="secondary">Insecure</Badge>

@@ -554,3 +554,106 @@ fn failures_are_classified_from_logs_and_exit_codes() {
         Some(FailureCode::AuthenticationRejected)
     );
 }
+
+mod availability {
+    use super::super::{NEEDS, Need, assess};
+    use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
+
+    fn missing(protocol: Protocol, packages: &[&str]) -> UnavailableProtocol {
+        UnavailableProtocol {
+            protocol,
+            reason: UnavailableReason::MissingPackages {
+                packages: packages.iter().map(|package| package.to_string()).collect(),
+            },
+        }
+    }
+
+    /// Finds the needs whose first package is in `installed`; `present`
+    /// paths exist on disk but were refused.
+    fn run(installed: &[&str], present: &[&str]) -> crate::Availability {
+        assess(
+            &NEEDS,
+            |need: &Need| installed.contains(&need.packages[0]),
+            |path| present.contains(&path),
+        )
+    }
+
+    #[test]
+    fn a_desktop_with_only_ppp_and_pptp_names_the_strongswan_and_xl2tpd_packages() {
+        let result = run(&["ppp", "pptp-linux"], &[]);
+        assert_eq!(result.available, [Protocol::PPTP]);
+        let charon = [
+            "charon-systemd",
+            "libstrongswan-standard-plugins",
+            "libstrongswan-extra-plugins",
+        ];
+        assert_eq!(
+            result.unavailable,
+            [
+                missing(
+                    Protocol::IKEv2,
+                    &[
+                        &charon[..],
+                        &["libcharon-extauth-plugins", "libcharon-extra-plugins"]
+                    ]
+                    .concat()
+                ),
+                missing(Protocol::L2TP, &[&charon[..], &["xl2tpd"]].concat()),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_helper_installed_offers_all_three_in_order() {
+        let all = [
+            "charon-systemd",
+            "libcharon-extauth-plugins",
+            "libcharon-extra-plugins",
+            "ppp",
+            "xl2tpd",
+            "pptp-linux",
+        ];
+        let result = run(&all, &[]);
+        assert_eq!(
+            result.available,
+            [Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP]
+        );
+        assert!(result.unavailable.is_empty());
+    }
+
+    #[test]
+    fn charon_without_the_eap_plugins_still_runs_l2tp() {
+        let result = run(&["charon-systemd", "ppp", "xl2tpd"], &[]);
+        assert_eq!(result.available, [Protocol::L2TP]);
+        assert_eq!(
+            result.unavailable,
+            [
+                missing(
+                    Protocol::IKEv2,
+                    &["libcharon-extauth-plugins", "libcharon-extra-plugins"]
+                ),
+                missing(Protocol::PPTP, &["pptp-linux"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_helper_is_named_by_path_instead_of_a_package() {
+        let result = run(
+            &["charon-systemd", "ppp", "pptp-linux"],
+            &["/usr/sbin/xl2tpd"],
+        );
+        assert_eq!(
+            result
+                .unavailable
+                .iter()
+                .find(|item| item.protocol == Protocol::L2TP),
+            Some(&UnavailableProtocol {
+                protocol: Protocol::L2TP,
+                reason: UnavailableReason::UntrustedHelper {
+                    path: "/usr/sbin/xl2tpd".into()
+                },
+            })
+        );
+    }
+}

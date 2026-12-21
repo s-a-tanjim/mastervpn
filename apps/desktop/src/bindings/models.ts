@@ -281,6 +281,17 @@ export type DirectStatistics = {
   latency?: LatencyStatistics;
 };
 
+export type UnavailableReason =
+  | { kind: "missingPackages"; packages: Array<string> }
+  | { kind: "untrustedHelper"; path: string }
+  | { kind: "notInBuild" }
+  | { kind: "engineNotLoaded" };
+
+export type UnavailableProtocol = {
+  protocol: Protocol;
+  reason: UnavailableReason;
+};
+
 export type ReadinessCheck = {
   id: string;
   label: string;
@@ -479,6 +490,10 @@ export type RuntimeStatus = {
   controllerAvailable: boolean;
   controllerReachable: boolean;
   supportedProtocols: Array<Protocol>;
+  /**
+   * Why each protocol the controller does not offer is missing.
+   */
+  unavailableProtocols: Array<UnavailableProtocol>;
   supportedFeatures: Array<ControllerFeature>;
   connection: ConnectionSnapshot | null;
   checks: Array<ReadinessCheck>;

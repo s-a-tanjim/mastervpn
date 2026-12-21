@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the strongSwan charon the macOS controller runs for IKEv2, and stages
-# it under a package payload root. Run by CI (the ikev2 job of
+# it under a package payload root. Run by CI (the protocols job of
 # macos-smoke.yml); never on a real Mac: see docs/remote-access.md.
 #
 #   packaging/macos/build-strongswan.sh <payload root>

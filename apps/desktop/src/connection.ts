@@ -6,6 +6,7 @@ import type {
   ProtectionState,
   RuntimeStatus,
   Protocol,
+  UnavailableReason,
 } from "./bindings/models";
 
 const phases: Record<ConnectionPhase, string> = {
@@ -172,6 +173,127 @@ export function connectionDescription(status: RuntimeStatus | null): string {
   return connection?.session ? sessionDescriptions[connection.phase] : "";
 }
 
+/** Why the controller cannot run `protocol`, if it said. */
+export function unavailableReason(
+  status: RuntimeStatus | null | undefined,
+  protocol: Protocol,
+): UnavailableReason | undefined {
+  return status?.unavailableProtocols?.find(
+    (item) => item.protocol === protocol,
+  )?.reason;
+}
+
+function unavailableNote(status: RuntimeStatus, protocol: Protocol): string {
+  const reason = unavailableReason(status, protocol);
+  return reason
+    ? unavailableText(protocol, reason)
+    : `The connected controller does not support ${protocol}.`;
+}
+
+/** A tag for a protocol the controller cannot run. */
+export function unavailableTag(reason: UnavailableReason | undefined): string {
+  switch (reason?.kind) {
+    case "missingPackages":
+      return "Not installed";
+    case "notInBuild":
+      return "Not in this build";
+    case "engineNotLoaded":
+      return "Engine not loaded";
+    case "untrustedHelper":
+      return "Unsafe permissions";
+    default:
+      return "Unavailable";
+  }
+}
+
+/** One sentence, for places with no tag beside it (tray, connect errors). */
+export function unavailableText(
+  protocol: Protocol,
+  reason: UnavailableReason,
+): string {
+  switch (reason.kind) {
+    case "missingPackages":
+      return `${protocol} needs ${reason.packages.join(", ")}.`;
+    case "untrustedHelper":
+      return untrustedText(reason.path);
+    case "notInBuild":
+      return `${protocol} is not in this build.`;
+    case "engineNotLoaded":
+      return `The ${protocol} engine did not load. Reinstall MasterVPN.`;
+  }
+}
+
+const untrustedText = (path: string) =>
+  `${path} must be owned by root and not writable by others.`;
+
+/**
+ * What to do, beside a tag that already names the state: nothing for missing
+ * packages (their command is shown) or a build without the protocol.
+ */
+export function unavailableRemedy(
+  reason: UnavailableReason | undefined,
+): string | undefined {
+  switch (reason?.kind) {
+    case "untrustedHelper":
+      return untrustedText(reason.path);
+    case "engineNotLoaded":
+      return "Reinstall MasterVPN.";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The system services these packages start on install; MasterVPN runs its
+ * own. Unit names without `.service`, which systemctl assumes.
+ */
+const packageServices: Record<string, string> = {
+  "charon-systemd": "strongswan",
+  xl2tpd: "xl2tpd",
+};
+
+export type InstallPlan = {
+  packages: string[];
+  /** The system services the command stops and disables. */
+  services: string[];
+  /** One line each; each but the last ends in `&&` or `;`, so lines pasted as shown still run. */
+  steps: string[];
+  /** The steps on one line, as copied. */
+  command: string;
+};
+
+/**
+ * Installs the missing packages, then stops and disables the system services
+ * they start, since MasterVPN runs private copies. Only services of packages
+ * it installs, so an existing strongSwan setup is left alone.
+ */
+export function installPlan(
+  reason: UnavailableReason | undefined,
+): InstallPlan | undefined {
+  if (reason?.kind !== "missingPackages") return undefined;
+  const packages = reason.packages;
+  const install = `sudo apt install ${packages.join(" ")}`;
+  const services = packages.flatMap((name) =>
+    packageServices[name] ? [packageServices[name]] : [],
+  );
+  // xl2tpd exits 1 on SIGTERM, which leaves its unit "failed"; strongswan
+  // stops cleanly and is unloaded, so resetting it would fail the command.
+  const failing = services.filter((name) => name === "xl2tpd");
+  const steps = services.length
+    ? [
+        `${install} &&`,
+        `sudo systemctl disable --now ${services.join(" ")}${failing.length ? " &&" : ""}`,
+        ...(failing.length
+          ? [`sudo systemctl reset-failed ${failing.join(" ")}`]
+          : []),
+      ]
+    : [install];
+  return { packages, services, steps, command: steps.join(" ") };
+}
+
+export const installCommand = (reason: UnavailableReason | undefined) =>
+  installPlan(reason)?.command;
+
 export function connectionControl(
   status: RuntimeStatus | null,
   hasProfile: boolean,
@@ -190,7 +312,7 @@ export function connectionControl(
     : !status?.controllerAvailable
       ? "Connection controls are unavailable in this build or controller."
       : !active && hasProfile && !status.supportedProtocols.includes(protocol)
-        ? `The connected controller does not support ${protocol}.`
+        ? unavailableNote(status, protocol)
         : snapshot.phase === "disconnecting"
           ? "Waiting for the controller to finish cleanup."
           : !active && !hasProfile

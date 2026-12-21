@@ -37,8 +37,14 @@ const PLUGINS: &str = "random nonce aes des sha1 sha2 md4 md5 hmac gcm chapoly \
     gmp kdf xcbc cmac kernel-netlink! socket-default! vici! updown! \
     eap-identity eap-mschapv2";
 
+pub(super) const CHARON: &[&str] = &["/usr/sbin/charon-systemd", "/usr/lib/ipsec/charon-systemd"];
+/// The EAP plugins IKEv2's username sign-in needs; Debian and Ubuntu ship
+/// them apart from charon.
+pub(super) const EAP_MSCHAPV2: &[&str] = &["/usr/lib/ipsec/plugins/libstrongswan-eap-mschapv2.so"];
+pub(super) const EAP_IDENTITY: &[&str] = &["/usr/lib/ipsec/plugins/libstrongswan-eap-identity.so"];
+
 pub(super) fn charon() -> Result<PathBuf, EngineError> {
-    trusted_program(&["/usr/sbin/charon-systemd", "/usr/lib/ipsec/charon-systemd"])
+    trusted_program(CHARON)
 }
 
 /// strongswan.conf for one session: its own VICI socket, no routes or

@@ -986,22 +986,125 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
     }
 }
 
-/// The protocols whose helpers are installed, in the order the UI lists them.
-pub(crate) fn available_protocols() -> Vec<mastervpn_core::model::Protocol> {
-    use mastervpn_core::model::Protocol;
-    let mut protocols = Vec::new();
-    let charon = strongswan::charon().is_ok();
-    let pppd = ppp::pppd().is_ok();
-    if charon {
-        protocols.push(Protocol::IKEv2);
+/// What one helper needs: where it may be installed, and the Debian and
+/// Ubuntu packages that install it.
+struct Need {
+    found: fn() -> bool,
+    candidates: &'static [&'static str],
+    packages: &'static [&'static str],
+}
+
+const CHARON: Need = Need {
+    found: || strongswan::charon().is_ok(),
+    candidates: strongswan::CHARON,
+    // The lab qualified charon with both plugin sets; the crypto plugins it
+    // loads (aes, sha2, curve25519, gcm…) come from them, not from charon.
+    packages: &[
+        "charon-systemd",
+        "libstrongswan-standard-plugins",
+        "libstrongswan-extra-plugins",
+    ],
+};
+const EAP_MSCHAPV2: Need = Need {
+    found: || root_owned(strongswan::EAP_MSCHAPV2),
+    candidates: strongswan::EAP_MSCHAPV2,
+    packages: &["libcharon-extauth-plugins"],
+};
+const EAP_IDENTITY: Need = Need {
+    found: || root_owned(strongswan::EAP_IDENTITY),
+    candidates: strongswan::EAP_IDENTITY,
+    packages: &["libcharon-extra-plugins"],
+};
+const PPPD: Need = Need {
+    found: || ppp::pppd().is_ok(),
+    candidates: ppp::PPPD,
+    packages: &["ppp"],
+};
+const XL2TPD: Need = Need {
+    found: || ppp::xl2tpd().is_ok(),
+    candidates: ppp::XL2TPD,
+    packages: &["xl2tpd"],
+};
+const PPTP: Need = Need {
+    found: || ppp::pptp().is_ok(),
+    candidates: ppp::PPTP,
+    packages: &["pptp-linux"],
+};
+
+/// A plugin charon loads: present, root-owned and not writable by others.
+fn root_owned(candidates: &[&str]) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    candidates.iter().any(|candidate| {
+        std::fs::metadata(candidate).is_ok_and(|metadata| {
+            metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0
+        })
+    })
+}
+
+/// What each remote-access protocol needs, in the order the UI lists them.
+const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 3] = [
+    (
+        mastervpn_core::model::Protocol::IKEv2,
+        &[&CHARON, &EAP_MSCHAPV2, &EAP_IDENTITY],
+    ),
+    (
+        mastervpn_core::model::Protocol::L2TP,
+        &[&CHARON, &PPPD, &XL2TPD],
+    ),
+    (mastervpn_core::model::Protocol::PPTP, &[&PPPD, &PPTP]),
+];
+
+/// The protocols whose helpers are installed, and why each of the others is
+/// not. Cheap enough to run for every status.
+pub(crate) fn availability() -> crate::Availability {
+    assess(
+        &NEEDS,
+        |need| (need.found)(),
+        |path| std::path::Path::new(path).exists(),
+    )
+}
+
+/// A helper that is present but refused is reported by its path, since a
+/// package would not fix it; otherwise the missing packages are listed once
+/// each, in order.
+fn assess(
+    table: &[(mastervpn_core::model::Protocol, &[&Need])],
+    found: impl Fn(&Need) -> bool,
+    exists: impl Fn(&str) -> bool,
+) -> crate::Availability {
+    use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
+    let mut result = crate::Availability::default();
+    for (protocol, needs) in table {
+        let mut packages: Vec<String> = Vec::new();
+        let mut untrusted = None;
+        for need in needs.iter().filter(|need| !found(need)) {
+            match need.candidates.iter().find(|candidate| exists(candidate)) {
+                Some(path) => {
+                    untrusted.get_or_insert_with(|| (*path).to_string());
+                }
+                None => {
+                    for package in need.packages {
+                        if !packages.iter().any(|known| known == package) {
+                            packages.push((*package).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let reason = match untrusted {
+            Some(path) => UnavailableReason::UntrustedHelper { path },
+            None if packages.is_empty() => {
+                result.available.push(protocol.clone());
+                continue;
+            }
+            None => UnavailableReason::MissingPackages { packages },
+        };
+        result.unavailable.push(UnavailableProtocol {
+            protocol: protocol.clone(),
+            reason,
+        });
     }
-    if charon && pppd && ppp::xl2tpd().is_ok() {
-        protocols.push(Protocol::L2TP);
-    }
-    if pppd && ppp::pptp().is_ok() {
-        protocols.push(Protocol::PPTP);
-    }
-    protocols
+    result
 }
 
 /// The production factory: strongSwan for IKEv2 and L2TP's IPsec, pppd for

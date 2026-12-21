@@ -7,7 +7,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Process | Service `MasterVPN`, LocalSystem (`mastervpn-service windows-service`) |
 | Transport | `\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control`, length-prefixed JSON |
 | WireGuard | WireGuardNT (`wireguard.dll`) |
-| OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load |
+| OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
 | IKEv2, L2TP, PPTP | RAS; see [IKEv2, L2TP and PPTP](remote-access.md#windows) |
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
@@ -70,7 +70,7 @@ The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenS
 - `scripts/install.ps1` installs the latest release MSI after checking `SHA256SUMS`.
 - [`installer-smoke.py`](../scripts/windows/installer-smoke.py) passes in the VM: install, upgrade from the previous release, refusal while connected, upgrade after Disconnect, and uninstall while connected (WireGuard, IKEv2) leaving no service, filters, routes, adapter or RAS connection. `%ProgramData%\MasterVPN` keeps `service.log` and the empty `ras` directory.
 
-CI (`windows-latest` in `check.yml`) runs clippy and unit tests, builds the OpenVPN DLL with its ABI test, and builds the MSI. Type-check on Linux:
+CI runs clippy and unit tests on `windows-latest` in `check.yml`; its `windows-packages` job builds the OpenVPN DLL with its ABI test and the MSI when the engine or packaging inputs change. Type-check on Linux:
 
 ```sh
 printf '#!/bin/sh\nexit 0\n' > /tmp/fakecc && chmod +x /tmp/fakecc
