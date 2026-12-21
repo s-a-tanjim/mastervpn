@@ -216,15 +216,28 @@ pub enum Carrier {
 }
 
 /// IKE on UDP 500 and 4500, and ESP: in UDP 4500 behind NAT, its own IP
-/// protocol otherwise. L2TP adds its UDP 1701, which IPsec protects in
-/// transport mode; PPTP is TCP 1723 and GRE. The Windows sockets that carry
-/// them belong to system services and drivers, so the permits name no program.
+/// protocol otherwise. Windows sends an IKEv2 tunnel's packets to the server
+/// as IP in IP (4 for an IPv4 packet, 41 for IPv6) before IPsec protects
+/// them, and the guard sees that first. L2TP adds its UDP 1701, which IPsec
+/// protects in transport mode; PPTP is TCP 1723 and GRE. The Windows sockets
+/// that carry them belong to system services and drivers, so the permits name
+/// no program.
 /// IPsec's Encapsulating Security Payload.
 const ESP: u8 = 50;
+/// An IPv4 packet inside IP.
+const IPV4_IN_IP: u8 = 4;
+/// An IPv6 packet inside IP.
+const IPV6_IN_IP: u8 = 41;
 
 pub fn server_transports(protocol: RemoteProtocol) -> &'static [Carrier] {
     match protocol {
-        RemoteProtocol::Ikev2 => &[Carrier::Udp(500), Carrier::Udp(4500), Carrier::Ip(ESP)],
+        RemoteProtocol::Ikev2 => &[
+            Carrier::Udp(500),
+            Carrier::Udp(4500),
+            Carrier::Ip(ESP),
+            Carrier::Ip(IPV4_IN_IP),
+            Carrier::Ip(IPV6_IN_IP),
+        ],
         RemoteProtocol::L2tp => &[
             Carrier::Udp(500),
             Carrier::Udp(4500),
@@ -583,7 +596,14 @@ mod tests {
     fn the_guard_admits_each_protocols_transports() {
         assert_eq!(
             server_transports(RemoteProtocol::Ikev2),
-            &[Carrier::Udp(500), Carrier::Udp(4500), Carrier::Ip(50)]
+            // The tunnel's packets reach the guard as IP in IP, to the server only.
+            &[
+                Carrier::Udp(500),
+                Carrier::Udp(4500),
+                Carrier::Ip(50),
+                Carrier::Ip(4),
+                Carrier::Ip(41)
+            ]
         );
         // Without NAT, ESP is its own IP protocol: a server off the local
         // network gets no traffic without it.
