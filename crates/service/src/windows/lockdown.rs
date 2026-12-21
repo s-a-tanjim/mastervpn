@@ -19,13 +19,13 @@ use crate::lockdown::{self as setting, Settings};
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     io,
-    net::{IpAddr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, SocketAddr},
     os::windows::io::AsRawSocket,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tokio::{net::UdpSocket, sync::Notify, time::Instant};
+use tokio::{sync::Notify, time::Instant};
 
 /// How often the standing guard is checked and local networks and DNS
 /// servers read again.
@@ -340,37 +340,13 @@ pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    for server in names::host_servers()? {
-        let target = match server.address {
-            // A link-local server is only meaningful on its own link.
-            IpAddr::V6(address) if address.is_unicast_link_local() => {
-                SocketAddr::V6(SocketAddrV6::new(address, 53, 0, server.index))
-            }
-            address => SocketAddr::new(address, 53),
-        };
-        let Ok(addresses) = ask(target, server.index, host).await else {
-            continue;
-        };
-        if !addresses.is_empty() {
-            return Ok(addresses
-                .into_iter()
-                .map(|address| SocketAddr::new(address, port))
-                .collect());
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "No DNS server of this computer answered.",
-    ))
-}
-
-async fn ask(target: SocketAddr, index: u32, host: &str) -> io::Result<Vec<IpAddr>> {
-    let socket = UdpSocket::bind(SocketAddr::new(
-        crate::names::forwarder::unspecified(target.ip()),
-        0,
-    ))
-    .await?;
-    names::bind_to_index(socket.as_raw_socket(), index, target.is_ipv6())?;
-    socket.connect(target).await?;
-    crate::bootstrap::ask_server(&socket, host).await
+    let addresses =
+        crate::bootstrap::ask_servers(&names::host_servers()?, host, |socket, server, ipv6| {
+            names::bind_to_index(socket.as_raw_socket(), server.index, ipv6)
+        })
+        .await?;
+    Ok(addresses
+        .into_iter()
+        .map(|address| SocketAddr::new(address, port))
+        .collect())
 }

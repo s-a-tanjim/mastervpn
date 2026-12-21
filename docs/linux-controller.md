@@ -12,6 +12,7 @@ Reference for `mastervpn-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.
 | `doctor` | Unprivileged host checks (tools, WireGuard module, resolved, maintenance state). |
 | `status`, `logs [--follow]`, `disconnect --session <uuid>` | Client commands. |
 | `lockdown on [--allow-lan]`, `lockdown off` | Block traffic without VPN, or stop. As root, `lockdown off` also works with no controller running. |
+| `lockdown pause <seconds>` | Let traffic through for at most 300 seconds; 0 blocks again. |
 | `lockdown restore`, `lockdown off --offline` | Root only: the boot unit puts the saved guard back; package removal turns lockdown off. |
 | `connect` / `connect-openvpn --profile-id <uuid> --revision <n>` | Connect; the WireGuard profile or OpenVPN JSON `configuration` comes on stdin. |
 | `--build-info` | Version, IPC version, `networkProtocols`, maintenance protocol. |

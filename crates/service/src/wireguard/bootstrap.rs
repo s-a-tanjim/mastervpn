@@ -3,12 +3,11 @@ use super::{EngineError, dns::Resolved, domains::DirectServer};
 use mastervpn_core::openvpn::remote::{Remote, TransportTarget};
 use mastervpn_core::wireguard::WireGuardConfig;
 use std::{
-    io,
-    net::{IpAddr, SocketAddr, SocketAddrV6},
+    net::{IpAddr, SocketAddr},
     os::fd::AsRawFd,
     time::Duration,
 };
-use tokio::{net::UdpSocket, sync::watch};
+use tokio::sync::watch;
 
 pub(super) trait Lookup {
     async fn addresses(&self, hostname: &str) -> Result<Vec<IpAddr>, EngineError>;
@@ -139,37 +138,18 @@ impl Lookup for SystemLookup {
         match self {
             Self::Resolver(resolver) => resolver.resolve_hostname(hostname).await,
             Self::Direct(servers) => {
-                for server in servers {
-                    if let Ok(addresses) = ask_direct(server, hostname).await
-                        && !addresses.is_empty()
-                    {
-                        return Ok(addresses);
-                    }
-                }
-                Err(EngineError::DnsUnavailable)
+                crate::bootstrap::ask_servers(servers, hostname, |socket, server, ipv6| {
+                    crate::names::bind_to_index(socket.as_raw_fd(), server.index, ipv6)?;
+                    super::names_host::set_mark(
+                        socket.as_raw_fd(),
+                        super::firewall::standing::LOOKUP_MARK,
+                    )
+                })
+                .await
+                .map_err(|_| EngineError::DnsUnavailable)
             }
         }
     }
-}
-
-/// One server's A and AAAA answers for `hostname`, IPv4 first.
-async fn ask_direct(server: &DirectServer, hostname: &str) -> io::Result<Vec<IpAddr>> {
-    let target = match server.address {
-        // A link-local server is only meaningful on its own link.
-        IpAddr::V6(address) if address.is_unicast_link_local() => {
-            SocketAddr::V6(SocketAddrV6::new(address, 53, 0, server.index))
-        }
-        address => SocketAddr::new(address, 53),
-    };
-    let socket = UdpSocket::bind(SocketAddr::new(
-        crate::names::forwarder::unspecified(target.ip()),
-        0,
-    ))
-    .await?;
-    crate::names::bind_to_index(socket.as_raw_fd(), server.index, target.is_ipv6())?;
-    super::names_host::set_mark(socket.as_raw_fd(), super::firewall::standing::LOOKUP_MARK)?;
-    socket.connect(target).await?;
-    crate::bootstrap::ask_server(&socket, hostname).await
 }
 
 #[cfg(test)]

@@ -158,6 +158,8 @@ Changes replace the whole table in one nftables transaction, so there is never a
 
 **Windows** builds the same guard from WFP filters in their own provider and sublayer (`windows/wfp/standing.rs`, driven by `windows/lockdown.rs`); see [Windows](windows.md#lockdown). The filters are persistent, so they hold across reboots with no boot step; the session and pause pass is not. Server-name lookups go from the service's own sockets to this computer's DNS servers, which only the service running as LocalSystem may reach. The setting is `lockdown.json` in `%ProgramData%\MasterVPN`.
 
+**macOS** uses a second pf anchor, `com.apple/251.mastervpn.lockdown` (`macos/guard/standing.rs`, driven by `macos/lockdown.rs`), evaluated after the session's anchor; see [macOS](macos.md#lockdown). Its passes keep no state. The daemon loads it when launchd starts it, so there is a gap after boot. Server-name lookups go from root's sockets to this Mac's DNS servers (`user 0`).
+
 ## 4. How the code is split up
 
 Four Rust crates in one workspace, plus the React app. The two programs sit on top and never link each other.

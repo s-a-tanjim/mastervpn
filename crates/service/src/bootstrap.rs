@@ -1,6 +1,6 @@
 //! Endpoint lookup before protection, for profiles that name their server.
 //! Shared by the Windows and macOS controllers; Linux shares only
-//! [`ask_server`]. UNVERIFIED on macOS.
+//! [`ask_servers`]. UNVERIFIED on macOS.
 //!
 //! Runs only when the user approved it for this connection and only while no
 //! guard or tunnel exists, through the system resolver, like the Linux
@@ -9,7 +9,7 @@
 //!
 //! While lockdown blocks everything else, the system resolver's own queries
 //! are blocked too: the controller then asks this computer's DNS servers
-//! itself ([`ask_server`]), from sockets only its own guard lets out.
+//! itself ([`ask_servers`]), from sockets only its own guard lets out.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use mastervpn_core::{connection::model::FailureCode, wireguard::WireGuardConfig};
@@ -132,12 +132,16 @@ pub async fn resolve_host(
 }
 
 /// At most 65 answers for `host`, enough to tell more than 64 apart: from
-/// the system resolver, or under Windows lockdown from this computer's DNS
-/// servers, asked directly.
+/// the system resolver, or under lockdown from this computer's DNS servers,
+/// asked directly.
 async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     #[cfg(windows)]
     if crate::windows::lockdown::enabled() {
         return crate::windows::lockdown::lookup(host, port).await;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::macos::lockdown::enabled() {
+        return crate::macos::lockdown::lookup(host, port).await;
     }
     Ok(tokio::net::lookup_host((host, port))
         .await?
@@ -145,12 +149,55 @@ async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         .collect())
 }
 
-/// Asking one of this computer's DNS servers directly, under lockdown.
-#[cfg(any(target_os = "linux", windows))]
+/// Asking this computer's DNS servers directly, under lockdown.
 mod direct {
+    use crate::names::state::DirectServer;
     use mastervpn_core::domain::message::{TYPE_A, TYPE_AAAA, address_query, inspect_answer};
-    use std::{io, net::IpAddr, time::Duration};
+    use std::{
+        io,
+        net::{IpAddr, SocketAddr, SocketAddrV6},
+        time::Duration,
+    };
     use tokio::{net::UdpSocket, time::Instant};
+
+    /// Asks `servers` in turn for `hostname` and returns the first answer
+    /// with addresses. `prepare` readies each socket before it connects, so
+    /// the platform's guard lets it out: bound to the server's interface,
+    /// and marked where the platform needs it.
+    pub(crate) async fn ask_servers(
+        servers: &[DirectServer],
+        hostname: &str,
+        prepare: impl Fn(&UdpSocket, &DirectServer, bool) -> io::Result<()>,
+    ) -> io::Result<Vec<IpAddr>> {
+        for server in servers {
+            let target = match server.address {
+                // A link-local server is only meaningful on its own link.
+                IpAddr::V6(address) if address.is_unicast_link_local() => {
+                    SocketAddr::V6(SocketAddrV6::new(address, 53, 0, server.index))
+                }
+                address => SocketAddr::new(address, 53),
+            };
+            let asked = async {
+                let socket = UdpSocket::bind(SocketAddr::new(
+                    crate::names::forwarder::unspecified(target.ip()),
+                    0,
+                ))
+                .await?;
+                prepare(&socket, server, target.is_ipv6())?;
+                socket.connect(target).await?;
+                ask_server(&socket, hostname).await
+            };
+            if let Ok(addresses) = asked.await
+                && !addresses.is_empty()
+            {
+                return Ok(addresses);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No DNS server of this computer answered.",
+        ))
+    }
 
     /// Each of this computer's DNS servers gets this long, in turn.
     const DIRECT_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
@@ -160,7 +207,7 @@ mod direct {
     /// One DNS server's A and AAAA answers for `hostname`, IPv4 first, at most
     /// 64. `socket` is already connected to the server and readied so the
     /// platform's guard lets it out.
-    pub(crate) async fn ask_server(socket: &UdpSocket, hostname: &str) -> io::Result<Vec<IpAddr>> {
+    async fn ask_server(socket: &UdpSocket, hostname: &str) -> io::Result<Vec<IpAddr>> {
         let mut queries = Vec::new();
         for qtype in [TYPE_A, TYPE_AAAA] {
             let random = uuid::Uuid::new_v4();
@@ -204,8 +251,7 @@ mod direct {
         Ok(answers.into_iter().flatten().flatten().take(64).collect())
     }
 }
-#[cfg(any(target_os = "linux", windows))]
-pub(crate) use direct::ask_server;
+pub(crate) use direct::ask_servers;
 
 #[cfg(test)]
 mod tests {

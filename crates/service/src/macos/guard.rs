@@ -10,6 +10,9 @@
 //!
 //! The anchor sits under `com.apple/`, which the system's default ruleset
 //! already evaluates, so `/etc/pf.conf` is never edited.
+//!
+//! Lockdown ("Block traffic without VPN") is a second anchor after this one
+//! ([`standing`]).
 use super::{
     commands::{self, PFCTL, run},
     store::write_private,
@@ -27,6 +30,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+pub(super) mod standing;
 
 /// Evaluated by the stock `anchor "com.apple/*"` rule in `/etc/pf.conf`.
 pub(super) const ANCHOR: &str = "com.apple/250.mastervpn";
@@ -98,12 +103,8 @@ fn family(network: &IpNet) -> &'static str {
     }
 }
 
-/// The complete anchor text. Pure, so it is tested without a Mac.
-///
-/// `quick` rules decide at the first match, so order is the policy: what is
-/// always allowed, then the tunnel, then the block.
-pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
-    let mut rules = String::new();
+/// Loopback, DHCP and IPv6 neighbour discovery: always allowed.
+fn write_basic_rules(rules: &mut String) {
     let _ = writeln!(rules, "pass quick on lo0 all no state");
     // Without DHCP the lease lapses and the physical link is lost.
     let _ = writeln!(
@@ -119,6 +120,32 @@ pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
         rules,
         "pass out quick inet6 proto icmp6 icmp6-type {{ routersol, neighbrsol, neighbradv }} no state"
     );
+}
+
+/// With local network access the user wants the LAN, which on a Mac means
+/// Bonjour: AirPlay, AirPrint and `.local` names. Only mDNS to its groups
+/// passes, for each family `local` has; unicast DNS, DoT and LLMNR stay
+/// blocked. Without local access, discovered services would be unreachable,
+/// so mDNS stays blocked.
+fn write_bonjour_rules(rules: &mut String, local: &[IpNet]) {
+    for (ipv4, group) in [(true, MDNS_V4), (false, MDNS_V6)] {
+        if local.iter().any(|network| network.addr().is_ipv4() == ipv4) {
+            let family = if ipv4 { "inet" } else { "inet6" };
+            let _ = writeln!(
+                rules,
+                "pass out quick {family} proto udp to {group} port 5353 no state"
+            );
+        }
+    }
+}
+
+/// The complete anchor text. Pure, so it is tested without a Mac.
+///
+/// `quick` rules decide at the first match, so order is the policy: what is
+/// always allowed, then the tunnel, then the block.
+pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
+    let mut rules = String::new();
+    write_basic_rules(&mut rules);
     for endpoint in &policy.endpoints {
         let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
         let _ = writeln!(
@@ -151,23 +178,7 @@ pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
     if policy.names.is_some() {
         let _ = writeln!(rules, "block drop out quick to <{TUNNEL_TABLE}>");
     }
-    // With local network access the user wants the LAN, which on a Mac means
-    // Bonjour: AirPlay, AirPrint and `.local` names. Only mDNS to its groups
-    // passes; unicast DNS, DoT and LLMNR stay blocked. Without local access,
-    // discovered services would be unreachable, so mDNS stays blocked.
-    for (ipv4, group) in [(true, MDNS_V4), (false, MDNS_V6)] {
-        if policy
-            .local
-            .iter()
-            .any(|network| network.addr().is_ipv4() == ipv4)
-        {
-            let family = if ipv4 { "inet" } else { "inet6" };
-            let _ = writeln!(
-                rules,
-                "pass out quick {family} proto udp to {group} port 5353 no state"
-            );
-        }
-    }
+    write_bonjour_rules(&mut rules, &policy.local);
     if policy.names.is_some_and(|names| names.split) {
         let _ = writeln!(
             rules,
@@ -268,30 +279,12 @@ impl Guard {
                 "pf's main ruleset does not evaluate the com.apple anchors",
             )));
         }
-        guard.enable().await?;
+        take_pf_reference(&guard.directory.join(TOKEN_FILE)).await?;
         if let Err(error) = guard.load().await {
             let _ = guard.release().await;
             return Err(error.into());
         }
         Ok(guard)
-    }
-
-    /// Takes a pf reference once and keeps its token for the release.
-    async fn enable(&self) -> io::Result<()> {
-        let enabled = run(PFCTL, &["-E"]).await?;
-        // The token is printed on stderr as "Token : <number>".
-        let text = format!("{}\n{}", enabled.stderr, enabled.stdout);
-        let token = text
-            .lines()
-            .find_map(|line| line.split_once("Token").map(|(_, rest)| rest))
-            .map(|rest| rest.trim_start_matches([' ', ':']).trim().to_owned())
-            .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()));
-        match token {
-            Some(token) => write_private(&self.directory.join(TOKEN_FILE), &token),
-            // Already enabled by someone else: nothing of ours to give back.
-            None if enabled.success => Ok(()),
-            None => Err(commands::failed("pfctl -E", &enabled)),
-        }
     }
 
     async fn load(&mut self) -> io::Result<()> {
@@ -416,6 +409,37 @@ fn tables(sets: &GuardSets) -> [(&'static str, &[IpAddr]); 3] {
     ]
 }
 
+/// Takes a pf reference (`pfctl -E`) and keeps its token at `token_path`
+/// for [`return_pf_reference`].
+async fn take_pf_reference(token_path: &Path) -> io::Result<()> {
+    let enabled = run(PFCTL, &["-E"]).await?;
+    // The token is printed on stderr as "Token : <number>".
+    let text = format!("{}\n{}", enabled.stderr, enabled.stdout);
+    let token = text
+        .lines()
+        .find_map(|line| line.split_once("Token").map(|(_, rest)| rest))
+        .map(|rest| rest.trim_start_matches([' ', ':']).trim().to_owned())
+        .filter(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()));
+    match token {
+        Some(token) => write_private(token_path, &token),
+        // Already enabled by someone else: nothing of ours to give back.
+        None if enabled.success => Ok(()),
+        None => Err(commands::failed("pfctl -E", &enabled)),
+    }
+}
+
+/// Gives back the pf reference whose token is at `token_path`, if any: pf
+/// turns off when nobody else holds one.
+async fn return_pf_reference(token_path: &Path) {
+    if let Ok(token) = std::fs::read_to_string(token_path) {
+        let token = token.trim();
+        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+            let _ = run(PFCTL, &["-X", token]).await;
+        }
+        let _ = std::fs::remove_file(token_path);
+    }
+}
+
 /// A listing without blank lines or trailing space.
 fn normalise(listing: &str) -> String {
     listing
@@ -426,20 +450,14 @@ fn normalise(listing: &str) -> String {
         .join("\n")
 }
 
-/// Flush our anchor and return our pf reference. Touches nothing else.
+/// Flush the session anchor and return its pf reference. Touches nothing
+/// else, lockdown's anchor included.
 pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     let flushed = run(PFCTL, &["-a", ANCHOR, "-F", "all"]).await?;
     if !flushed.success {
         return Err(commands::failed("pfctl -F", &flushed));
     }
-    let token_path = directory.join(TOKEN_FILE);
-    if let Ok(token) = std::fs::read_to_string(&token_path) {
-        let token = token.trim();
-        if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
-            let _ = run(PFCTL, &["-X", token]).await;
-        }
-        let _ = std::fs::remove_file(&token_path);
-    }
+    return_pf_reference(&directory.join(TOKEN_FILE)).await;
     let _ = std::fs::remove_file(directory.join(RULES_FILE));
     for table in [TUNNEL_TABLE, DIRECT_TABLE, DNS_TABLE] {
         let _ = std::fs::remove_file(directory.join(format!("table-{table}")));

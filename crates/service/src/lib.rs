@@ -17,8 +17,7 @@ mod executor;
 pub mod linux;
 #[cfg(networked)]
 mod liveness;
-/// The lockdown setting kept across restarts; Linux and Windows enforce it.
-#[cfg(any(target_os = "linux", windows))]
+/// The lockdown setting kept across restarts, enforced on every platform.
 pub mod lockdown;
 /// Name rules and split DNS shared by the Linux and macOS controllers.
 mod names;
@@ -720,19 +719,26 @@ fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
     windows::lockdown::status()
 }
 
-#[cfg(all(networked, target_os = "macos"))]
-async fn set_lockdown(_: bool, _: bool) -> Result<(), ErrorCode> {
-    Err(ErrorCode::NetworkingUnavailable)
+#[cfg(target_os = "macos")]
+async fn set_lockdown(enabled: bool, allow_lan: bool) -> Result<(), ErrorCode> {
+    macos::lockdown::set(enabled, allow_lan)
+        .await
+        .map_err(|error| {
+            log_warn!("lockdown", "The setting could not be changed: {error}");
+            ErrorCode::NetworkingUnavailable
+        })
 }
 
-#[cfg(all(networked, target_os = "macos"))]
-async fn pause_lockdown(_: u32) -> Result<(), ErrorCode> {
-    Err(ErrorCode::NetworkingUnavailable)
+#[cfg(target_os = "macos")]
+async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
+    macos::lockdown::pause(seconds)
+        .await
+        .map_err(|_| ErrorCode::NetworkingUnavailable)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
 fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
-    None
+    macos::lockdown::status()
 }
 
 /// Linux builds every feature; the Windows and macOS controllers report and
