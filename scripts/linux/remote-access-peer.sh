@@ -43,9 +43,11 @@ challenge_code=246810
 mode=${RA_MODE:-ns}
 nic=${RA_NIC:-enp0s8}
 
-# Where the servers listen: the far address too in VM mode.
-if [[ $mode == ns ]]; then ike_addrs=$server_ip; l2tp_listen=$server_ip; pptp_bind="bind $server_ip"
-else ike_addrs="$server_ip, $far_ip"; l2tp_listen=0.0.0.0; pptp_bind=""; fi
+# Where the servers listen: the far address too in VM mode. xl2tpd answers
+# from the address the route picks, not the one asked, so each address gets
+# its own xl2tpd: a reply from the wrong one misses the IPsec transport SA.
+if [[ $mode == ns ]]; then ike_addrs=$server_ip; l2tp_addrs=$server_ip; pptp_bind="bind $server_ip"
+else ike_addrs="$server_ip, $far_ip"; l2tp_addrs="$server_ip $far_ip"; pptp_bind=""; fi
 
 in_srv() { if [[ $mode == ns ]]; then ip netns exec rasrv "$@"; else "$@"; fi; }
 in_net() { if [[ $mode == ns ]]; then ip netns exec rainet "$@"; else "$@"; fi; }
@@ -301,15 +303,19 @@ CONF
 $(cat "$dir/options.ppp")
 require-mppe-128
 CONF
-  cat > "$dir/xl2tpd.conf" <<CONF
+  # One instance per address, each with its own client range in 10.202.0.0/24.
+  local first=100 name
+  for address in $l2tp_addrs; do
+    if [[ $address == "$server_ip" ]]; then name=xl2tpd; else name=xl2tpd-far; fi
+    cat > "$dir/$name.conf" <<CONF
 [global]
-listen-addr = $l2tp_listen
+listen-addr = $address
 port = 1701
 auth file = $dir/chap-secrets
 debug state = yes
 debug tunnel = yes
 [lns default]
-ip range = 10.202.0.100-10.202.0.110
+ip range = 10.202.0.$first-10.202.0.$((first + 10))
 local ip = 10.200.0.2
 require authentication = yes
 refuse pap = yes
@@ -318,7 +324,9 @@ name = lab
 pppoptfile = $dir/options.ppp
 length bit = yes
 CONF
-  (in_srv xl2tpd -D -c "$dir/xl2tpd.conf" -C "$dir/l2tp-control" -p "$dir/xl2tpd.pid" > "$dir/xl2tpd.log" 2>&1 < /dev/null &)
+    (in_srv xl2tpd -D -c "$dir/$name.conf" -C "$dir/$name-control" -p "$dir/$name.pid" > "$dir/$name.log" 2>&1 < /dev/null &)
+    first=$((first + 20))
+  done
   cat > "$dir/pptpd.conf" <<CONF
 option $dir/options.pptpd
 localip 10.200.0.2
@@ -501,7 +509,7 @@ down() {
     ip link del rd0 2>/dev/null || true
     ip route del 203.0.113.0/24 2>/dev/null || true
   else
-    pkill -f "$dir/xl2tpd.conf" 2>/dev/null || true
+    pkill -f "$dir/xl2tpd" 2>/dev/null || true
     pkill -f "$dir/pptpd.conf" 2>/dev/null || true
     if [[ -f $dir/openvpn.pid ]]; then kill "$(cat "$dir/openvpn.pid")" 2>/dev/null || true; fi
     ip link del wg0 2>/dev/null || true

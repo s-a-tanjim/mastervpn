@@ -28,6 +28,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `transfer`: an 8 MiB download arrives whole.
 - `rekey` (IKEv2, L2TP): the server rekeys; the session stays connected and traffic continues.
 - `--nat` repeats connect, full, server-down, transfer and rekey for the IPsec protocols and requires ESP in UDP 4500.
+- `far-server` (Windows; `far-server-v6` for WireGuard and OpenVPN): full tunnel to the servers on an address behind the lab gateway (198.18.0.2, 2001:db8:98::2), which the tunnel's own routes cover, so the carriers pass only through the guard's server permit. In VM mode each server answers on that address too.
 
 Both platforms pass them all, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not covered: a real NAT router, other server software, the installer and the desktop app (the harnesses drive the controller).
 
