@@ -1,14 +1,20 @@
 //! Endpoint lookup before protection, for profiles that name their server.
-//! Shared by the Windows and macOS controllers. UNVERIFIED on both.
+//! Shared by the Windows and macOS controllers; Linux shares only
+//! [`ask_server`]. UNVERIFIED on macOS.
 //!
 //! Runs only when the user approved it for this connection and only while no
 //! guard or tunnel exists, through the system resolver, like the Linux
 //! bootstrap path. Answers are pinned for the whole session; a later retry
 //! never looks a name up again.
+//!
+//! While lockdown blocks everything else, the system resolver's own queries
+//! are blocked too: the controller then asks this computer's DNS servers
+//! itself ([`ask_server`]), from sockets only its own guard lets out.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use mastervpn_core::{connection::model::FailureCode, wireguard::WireGuardConfig};
 use std::{
+    io,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -49,12 +55,10 @@ pub async fn resolve(
         let port = endpoint.port();
         let answers = tokio::select! {
             _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-            found = tokio::time::timeout(remaining, tokio::net::lookup_host((host, port))) => {
+            found = tokio::time::timeout(remaining, lookup(&host, port)) => {
                 found
                     .map_err(|_| FailureCode::EndpointResolutionFailed)?
                     .map_err(|_| FailureCode::EndpointResolutionFailed)?
-                    .take(65)
-                    .collect::<Vec<_>>()
             }
         };
         if answers.is_empty()
@@ -83,12 +87,10 @@ pub async fn resolve_remote(
     let port = remote.endpoint().port();
     let answers = tokio::select! {
         _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-        found = tokio::time::timeout(OVERALL, tokio::net::lookup_host((host, port))) => {
+        found = tokio::time::timeout(OVERALL, lookup(&host, port)) => {
             found
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?
-                .take(65)
-                .collect::<Vec<_>>()
         }
     };
     if answers.is_empty() || answers.len() > 64 || answers.iter().any(|answer| !usable(answer.ip()))
@@ -112,12 +114,10 @@ pub async fn resolve_host(
     let mut cancel = cancel.clone();
     let answers = tokio::select! {
         _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-        found = tokio::time::timeout(OVERALL, tokio::net::lookup_host((host, 0))) => {
+        found = tokio::time::timeout(OVERALL, lookup(host, 0)) => {
             found
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?
-                .take(65)
-                .collect::<Vec<_>>()
         }
     };
     if answers.is_empty() || answers.len() > 64 || answers.iter().any(|answer| !usable(answer.ip()))
@@ -130,6 +130,82 @@ pub async fn resolve_host(
         .find(|address| accept(*address))
         .ok_or(FailureCode::EndpointResolutionFailed)
 }
+
+/// At most 65 answers for `host`, enough to tell more than 64 apart: from
+/// the system resolver, or under Windows lockdown from this computer's DNS
+/// servers, asked directly.
+async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(windows)]
+    if crate::windows::lockdown::enabled() {
+        return crate::windows::lockdown::lookup(host, port).await;
+    }
+    Ok(tokio::net::lookup_host((host, port))
+        .await?
+        .take(65)
+        .collect())
+}
+
+/// Asking one of this computer's DNS servers directly, under lockdown.
+#[cfg(any(target_os = "linux", windows))]
+mod direct {
+    use mastervpn_core::domain::message::{TYPE_A, TYPE_AAAA, address_query, inspect_answer};
+    use std::{io, net::IpAddr, time::Duration};
+    use tokio::{net::UdpSocket, time::Instant};
+
+    /// Each of this computer's DNS servers gets this long, in turn.
+    const DIRECT_SERVER_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Once one family is answered, the other gets this much longer.
+    const SECOND_FAMILY_GRACE: Duration = Duration::from_millis(500);
+
+    /// One DNS server's A and AAAA answers for `hostname`, IPv4 first, at most
+    /// 64. `socket` is already connected to the server and readied so the
+    /// platform's guard lets it out.
+    pub(crate) async fn ask_server(socket: &UdpSocket, hostname: &str) -> io::Result<Vec<IpAddr>> {
+        let mut queries = Vec::new();
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            let random = uuid::Uuid::new_v4();
+            let id = u16::from_be_bytes([random.as_bytes()[0], random.as_bytes()[1]]);
+            let (query, message) = address_query(id, hostname, qtype)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            socket.send(&message).await?;
+            queries.push(query);
+        }
+        let mut answers: [Option<Vec<IpAddr>>; 2] = [None, None];
+        let mut deadline = Instant::now() + DIRECT_SERVER_TIMEOUT;
+        let mut buffer = vec![0u8; 4096];
+        while answers.iter().any(Option::is_none) {
+            let Ok(received) = tokio::time::timeout_at(deadline, socket.recv(&mut buffer)).await
+            else {
+                break;
+            };
+            let length = received?;
+            for (slot, query) in queries.iter().enumerate() {
+                if answers[slot].is_some() {
+                    continue;
+                }
+                // Anything that does not answer one of the two questions is ignored.
+                if let Ok(answer) = inspect_answer(query, &buffer[..length]) {
+                    let ipv4 = query.qtype == TYPE_A;
+                    answers[slot] = Some(if answer.rcode == 0 && !answer.truncated {
+                        answer
+                            .addresses
+                            .iter()
+                            .map(|found| found.address)
+                            .filter(|address| address.is_ipv4() == ipv4)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    });
+                    deadline = deadline.min(Instant::now() + SECOND_FAMILY_GRACE);
+                    break;
+                }
+            }
+        }
+        Ok(answers.into_iter().flatten().flatten().take(64).collect())
+    }
+}
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use direct::ask_server;
 
 #[cfg(test)]
 mod tests {

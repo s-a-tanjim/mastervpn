@@ -220,12 +220,11 @@ impl WindowsTunnel {
 
     fn arm(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
-            let guard =
-                Guard::arm(&config.policy(), self.persistence).map_err(|error| match error {
+            super::lockdown::arm_session(&config.policy(), self.persistence, &mut self.guard)
+                .map_err(|error| match error {
                     GuardError::Retained => FailureCode::CleanupIncomplete,
                     GuardError::Platform(_) => FailureCode::ProtectionLost,
                 })?;
-            self.guard = Some(guard);
         }
         Ok(Event::ProtectionArmed)
     }
@@ -402,11 +401,8 @@ impl WindowsTunnel {
             guard.revoke_tunnel()?;
         }
         if release_protection {
-            match self.guard.take() {
-                Some(guard) => guard.release()?,
-                // A restarted service has no guard object, only filters.
-                None => wfp::remove_owned()?,
-            }
+            // Without a guard object (a restarted service), only filters remain.
+            super::lockdown::release_session(self.guard.take())?;
             self.forget_session()?;
             return Ok(ProtectionState::Off);
         }

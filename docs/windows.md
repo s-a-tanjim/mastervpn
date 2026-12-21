@@ -40,6 +40,26 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 
 The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
 
+## Lockdown
+
+"Block traffic without VPN" is a second guard (`wfp/standing.rs`, state in `lockdown.rs`): provider `54120230-cad2-4d45-a52d-44b84dc7217c`, sublayer `2f227dbe-286c-4447-a6a1-8a44ade88e8e`, in the same four layers. A block in either sublayer wins, so while a session's guard is armed the standing guard lets everything through and the session's guard decides alone.
+
+| Weight | Action | Match | Persistent |
+| --- | --- | --- | --- |
+| 15 | permit | everything, while a session's guard is armed or a pause runs | no |
+| 14 | permit | loopback | yes |
+| 13 | permit | UDP 53 to this computer's DNS servers, `mastervpn-service.exe` running as LocalSystem only | yes |
+| 11 | permit | DHCPv4, DHCPv6, ICMPv6 133–137 | yes |
+| 10 | permit | attached private subnets, when local networks are allowed | yes |
+| 0 | block | everything | yes |
+
+- **Reboot:** the provider, sublayer and persistent filters stay; the Base Filtering Engine enforces them when it starts, before the service. Nothing of ours is enforced before that. The pass at 15 is gone after a reboot.
+- **Sessions:** each engine arms its guard, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A pass whose session guard is gone is dropped at the next check.
+- **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all standing filters in one transaction if they or the setting changed, or a filter is missing.
+- **Server names:** with lockdown on, endpoint names are asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
+- **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. The service starts lockdown before it recovers any session.
+- **Off:** `SetLockdown` off; with the service stopped, `windows-restore-networking` (and so uninstall) removes the setting and the standing guard. A major upgrade keeps both.
+
 ## Names
 
 The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-domain-rules)); `windows/names.rs` supplies the platform side. In the VM, name rules, split DNS (split and full tunnel, and a resolver change mid-session) and Block app DNS pass for all five protocols (`names-*`, `split-dns*`, `block-app-dns` in [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py)).

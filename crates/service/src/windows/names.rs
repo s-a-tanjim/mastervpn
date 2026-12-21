@@ -277,7 +277,7 @@ impl Host for WinHost {
 
 /// Binds a socket's outgoing traffic to one interface. IPv4 takes the index
 /// in network byte order, IPv6 in host order.
-fn bind_to_index(socket: RawSock, index: u32, ipv6: bool) -> io::Result<()> {
+pub(super) fn bind_to_index(socket: RawSock, index: u32, ipv6: bool) -> io::Result<()> {
     let (level, option, value) = if ipv6 {
         (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
     } else {
@@ -400,6 +400,28 @@ fn ordinary(exclude: &[u64]) -> io::Result<(Vec<DirectServer>, Vec<String>)> {
         return Ok(servers_of(adapter));
     }
     Ok((Vec::new(), Vec::new()))
+}
+
+/// Every DNS server of this computer's own adapters, those of the physical
+/// default route first: what lockdown lets the service ask for a server's
+/// name while no tunnel exists.
+pub(super) fn host_servers() -> io::Result<Vec<DirectServer>> {
+    let own = own_adapters();
+    let (mut servers, _) = ordinary(&own)?;
+    for adapter in ras::adapters()? {
+        if own.contains(&adapter.view.luid) {
+            continue;
+        }
+        for server in servers_of(&adapter).0 {
+            if servers.len() == MAX_SERVERS {
+                return Ok(servers);
+            }
+            if !servers.contains(&server) {
+                servers.push(server);
+            }
+        }
+    }
+    Ok(servers)
 }
 
 fn servers_of(adapter: &ras::Adapter) -> (Vec<DirectServer>, Vec<String>) {

@@ -25,9 +25,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// The features the Windows controller builds: every connection option,
-/// no lockdown yet.
-pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = ControllerFeature::CONNECTION;
+/// The features the Windows controller builds: all of them.
+pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
 /// The features the macOS controller builds: every connection option,
 /// no lockdown yet.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = ControllerFeature::CONNECTION;

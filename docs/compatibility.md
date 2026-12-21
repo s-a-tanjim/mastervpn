@@ -11,7 +11,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | IKEv2 and PPTP CI only; L2TP in development |
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | Yes | CI only |
-| Block traffic without VPN | nftables, from boot | Not yet | Not yet |
+| Block traffic without VPN | nftables, from boot | WFP, persistent | Not yet |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs.
@@ -31,7 +31,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | Exclude mode | "Everything else through the tunnel, these direct" compiles to at most 256 tunnel prefixes. |
 | OpenVPN authentication | Username/password, certificate, static challenge and dynamic (CRV1) challenge. Prompts expire and expired input is cleared. Web sign-in (`AUTH_PENDING`) is refused: the guard blocks the sign-in page until the tunnel is up. |
 | Tray / menu bar | Connection state, saved profiles, three recent connections, open window, quit. Linux needs AppIndicator support; the window works without it. |
-| Block traffic without VPN | One switch in Settings, on at once. With no connection, traffic is blocked (tag **Blocking**) except the local network unless turned off there; "Allow 5 min" in the window and tray pauses it. When a connection ends, one system notification, unless the window is in front. Hostname servers still work. Turn off from a terminal with `mastervpn-service lockdown off`. |
+| Block traffic without VPN | One switch in Settings, on at once. With no connection, traffic is blocked (tag **Blocking**) except the local network unless turned off there; "Allow 5 min" in the window and tray pauses it. When a connection ends, one system notification, unless the window is in front. Hostname servers still work. Turn off from a terminal with `mastervpn-service lockdown off`; with the Windows service stopped, `windows-restore-networking` as administrator. |
 | Close | Closing the window never disconnects. |
 | Statistics | Totals, rates, connected time and a five-minute chart from engine counters. |
 | Diagnostics | Readiness checks, controller log and a redacted JSON report ([diagnostics](diagnostics.md)). |
