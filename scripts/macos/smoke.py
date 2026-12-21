@@ -373,8 +373,13 @@ def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
         cli("connect", "--profile-id", profile_id, "--revision", "1", stdin=profile.read_text())
         state = wait_for(lambda: settled(("connected", "failed")), "a connection under lockdown", 90)
         require(state["phase"] == "connected", f"Under lockdown: {state['phase']} failure={state.get('failure')}")
-        require(anchor_rules(LOCKDOWN_ANCHOR).splitlines()[:1] == ["pass out quick all no state"],
-                "The standing anchor does not let the session's guard decide.")
+        # pfctl's optimizer may reorder passes and drop those the open rule
+        # covers; the block stays last.
+        rules = anchor_rules(LOCKDOWN_ANCHOR)
+        require("pass out quick all no state" in rules.splitlines()
+                and rules.splitlines()[-1:] == ["block drop out quick all"],
+                f"The standing anchor does not let the session's guard decide:\n{rules}")
+        print(f"--- lockdown rules during a session ---\n{rules}", flush=True)
         if leak_before:
             require(not reachable(INTERNET_PROBE, 80, bind=local), "A connection bypassed the session's guard.")
         cli("disconnect", "--session", state["session"]["id"])
