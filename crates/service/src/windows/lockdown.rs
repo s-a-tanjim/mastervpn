@@ -333,18 +333,28 @@ pub(super) fn turn_off(directory: Option<&Path>) -> io::Result<()> {
     wfp::standing::remove_standing()
 }
 
-/// Under lockdown, the service's own lookup of a server's name: this
-/// computer's DNS servers, asked in turn from sockets bound to their
-/// adapter. The standing guard lets these out and no one else's.
+/// Under lockdown, the service's own lookup of a server's name: the hosts
+/// file first, as the system resolver would; otherwise this computer's DNS
+/// servers, asked in turn from sockets bound to their adapter. The standing guard lets these out and no one else's.
 pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    let addresses =
-        crate::bootstrap::ask_servers(&names::host_servers()?, host, |socket, server, ipv6| {
-            names::bind_to_index(socket.as_raw_socket(), server.index, ipv6)
-        })
-        .await?;
+    // A name the hosts file gives is answered there alone, as the system
+    // resolver would; a stale pin of our own is never an answer.
+    let mut addresses = crate::bootstrap::hosts_file_addresses(
+        super::ras::hosts_path(),
+        host,
+        Some(crate::remote_access_windows::HOSTS_MARKER),
+    )
+    .await;
+    if addresses.is_empty() {
+        addresses =
+            crate::bootstrap::ask_servers(&names::host_servers()?, host, |socket, server, ipv6| {
+                names::bind_to_index(socket.as_raw_socket(), server.index, ipv6)
+            })
+            .await?;
+    }
     Ok(addresses
         .into_iter()
         .map(|address| SocketAddr::new(address, port))

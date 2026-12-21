@@ -8,8 +8,9 @@
 //! never looks a name up again.
 //!
 //! While lockdown blocks everything else, the system resolver's own queries
-//! are blocked too: the controller then asks this computer's DNS servers
-//! itself ([`ask_servers`]), from sockets only its own guard lets out.
+//! are blocked too: the controller then reads this computer's hosts file
+//! ([`hosts_file_addresses`]) and otherwise asks its DNS servers itself
+//! ([`ask_servers`]), from sockets only its own guard lets out.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use mastervpn_core::{connection::model::FailureCode, wireguard::WireGuardConfig};
@@ -253,6 +254,120 @@ mod direct {
 }
 pub(crate) use direct::ask_servers;
 
+/// Reading the hosts file under lockdown, as the system resolver would
+/// first. Pure parsing is shared and tested on every host.
+mod hosts {
+    use std::{
+        fs::File,
+        io::{self, Read},
+        net::IpAddr,
+        path::Path,
+    };
+
+    /// A larger file is not read at all (large blocklists stay well under).
+    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    /// A longer line is skipped.
+    const MAX_LINE_BYTES: usize = 1024;
+    /// As many as one DNS answer may give.
+    const MAX_ADDRESSES: usize = 64;
+
+    /// The addresses `contents` gives `hostname`, IPv4 first; empty when no
+    /// line names it. Lines ending with `ignored_suffix` (MasterVPN's own
+    /// session pin) are skipped, as are lines whose first word is not an
+    /// address.
+    pub(crate) fn addresses_for(
+        contents: &[u8],
+        hostname: &str,
+        ignored_suffix: Option<&str>,
+    ) -> Vec<IpAddr> {
+        let wanted = hostname.trim_end_matches('.');
+        let contents = contents.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(contents);
+        let mut found: Vec<IpAddr> = Vec::new();
+        for line in contents.split(|&byte| byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.len() > MAX_LINE_BYTES
+                || ignored_suffix.is_some_and(|suffix| line.ends_with(suffix.as_bytes()))
+            {
+                continue;
+            }
+            let line = line.split(|&byte| byte == b'#').next().unwrap_or_default();
+            let mut words = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|word| !word.is_empty());
+            let Some(address) = words
+                .next()
+                .and_then(|word| std::str::from_utf8(word).ok())
+                .and_then(|word| word.parse::<IpAddr>().ok())
+            else {
+                continue;
+            };
+            let names_it = words.any(|name| {
+                let name = name.strip_suffix(b".").unwrap_or(name);
+                name.eq_ignore_ascii_case(wanted.as_bytes())
+            });
+            if names_it && !found.contains(&address) {
+                found.push(address);
+            }
+        }
+        // Stable: each family keeps the file's order.
+        found.sort_by_key(|address| address.is_ipv6());
+        found.truncate(MAX_ADDRESSES);
+        found
+    }
+
+    /// The hosts file at `path`, `None` when it cannot be read or is not an
+    /// ordinary file of at most [`MAX_FILE_BYTES`]: then the lookup goes on
+    /// to DNS, as it would without the file.
+    fn read(path: &Path) -> io::Result<Vec<u8>> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // A FIFO in its place must not hang the lookup.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let file: File = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+            return Err(io::Error::other("not an ordinary file of at most 16 MiB"));
+        }
+        let mut contents = Vec::new();
+        file.take(MAX_FILE_BYTES + 1).read_to_end(&mut contents)?;
+        if contents.len() as u64 > MAX_FILE_BYTES {
+            return Err(io::Error::other("larger than 16 MiB"));
+        }
+        Ok(contents)
+    }
+
+    /// The addresses this computer's hosts file gives `hostname`; empty when
+    /// it names none or cannot be read.
+    pub(crate) async fn hosts_file_addresses(
+        path: std::path::PathBuf,
+        hostname: &str,
+        ignored_suffix: Option<&'static str>,
+    ) -> Vec<IpAddr> {
+        let hostname = hostname.to_owned();
+        let read = tokio::task::spawn_blocking(move || {
+            read(&path)
+                .map(|contents| addresses_for(&contents, &hostname, ignored_suffix))
+                .map_err(|error| (path, error))
+        })
+        .await;
+        match read {
+            Ok(Ok(addresses)) => addresses,
+            Ok(Err((path, error))) => {
+                crate::log_warn!(
+                    "lockdown",
+                    "The hosts file {} was not read ({error}); asking DNS.",
+                    path.display()
+                );
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) use hosts::hosts_file_addresses;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +390,47 @@ mod tests {
         for text in ["192.0.2.10", "198.51.100.1", "2001:db8::1"] {
             assert!(usable(text.parse().unwrap()), "{text}");
         }
+    }
+
+    fn addresses(contents: &str, hostname: &str) -> Vec<String> {
+        hosts::addresses_for(contents.as_bytes(), hostname, Some("# MasterVPN session"))
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn the_hosts_file_names_a_server() {
+        let contents = "\u{feff}# comment vpn.example.test\r\n\
+            2001:db8::1\tvpn.example.test\r\n\
+            192.0.2.10 other.example.test VPN.Example.Test. # office\n\
+            192.0.2.10 vpn.example.test\n\
+            fe80::1%lo0 vpn.example.test\n\
+            not-an-address vpn.example.test\n\
+            198.51.100.9 vpn.example.test # MasterVPN session\n\
+            203.0.113.5 vpn.example.test.extra\n";
+        assert_eq!(
+            addresses(contents, "vpn.example.test."),
+            ["192.0.2.10", "2001:db8::1"]
+        );
+        assert!(addresses(contents, "missing.example.test").is_empty());
+        // The session pin alone is never an answer.
+        assert!(
+            addresses(
+                "198.51.100.9 a.example.test # MasterVPN session",
+                "a.example.test"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn long_lines_and_large_answers_are_bounded() {
+        let long = format!("192.0.2.1 {} a.example.test\n", "x".repeat(1100));
+        assert!(addresses(&long, "a.example.test").is_empty());
+        let many: String = (0..100)
+            .map(|index| format!("198.18.0.{index} a.example.test\n"))
+            .collect();
+        assert_eq!(addresses(&many, "a.example.test").len(), 64);
     }
 }

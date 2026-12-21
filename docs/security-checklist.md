@@ -117,7 +117,7 @@ Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service
 - **DNS-2** The tunnel's resolvers are always routed through the tunnel. DNS settings go only on the owned interface or entry, and their removal is verified at cleanup.
 - **DNS-3** The forwarder listens on loopback, answers local sources only, parses with fixed bounds, and bounds its tables, TCP connections and waits.
 - **DNS-4** A DNS answer cannot move traffic beyond the user's rules: a CNAME target inherits Direct only from the tunnel's resolvers, Direct never takes a private, CGNAT, link-local or unique-local address out of the tunnel, and server-pushed domains place only such local addresses.
-- **DNS-5** Under lockdown, the service looks up a server name only at this computer's configured resolvers, from its own sockets (marked on Linux, root's on macOS) bound to each resolver's link, with bounded waits and answers. On Windows the guard admits only those resolvers' addresses.
+- **DNS-5** Under lockdown, the service looks up a server name first in this computer's hosts file (Windows and macOS: fixed path, at most 16 MiB, lines over 1 KiB and MasterVPN's own session pin skipped; a name found there is never sent to DNS), then only at this computer's configured resolvers, from its own sockets (marked on Linux, root's on macOS) bound to each resolver's link, with bounded waits and answers. On Windows the guard admits only those resolvers' addresses. On Linux the lookup never uses the hosts file, with or without lockdown.
 
 ## 9. Routing
 

@@ -360,18 +360,23 @@ pub(super) async fn turn_off(directory: &Path) -> io::Result<()> {
     remove_standing(directory).await
 }
 
-/// Under lockdown, the daemon's own lookup of a server's name: this
-/// computer's DNS servers, asked in turn from root's sockets bound to their
-/// interface. The standing guard lets these out and no one else's.
+/// Under lockdown, the daemon's own lookup of a server's name: `/etc/hosts`
+/// first, as the system resolver would; otherwise this computer's DNS
+/// servers, asked in turn from root's sockets bound to their interface. The
+/// standing guard lets these out and no one else's.
 pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    let (servers, _) = names::ordinary()?;
-    let addresses = crate::bootstrap::ask_servers(&servers, host, |socket, server, ipv6| {
-        crate::names::bind_to_index(socket.as_raw_fd(), server.index, ipv6)
-    })
-    .await?;
+    let mut addresses =
+        crate::bootstrap::hosts_file_addresses(PathBuf::from("/etc/hosts"), host, None).await;
+    if addresses.is_empty() {
+        let (servers, _) = names::ordinary()?;
+        addresses = crate::bootstrap::ask_servers(&servers, host, |socket, server, ipv6| {
+            crate::names::bind_to_index(socket.as_raw_fd(), server.index, ipv6)
+        })
+        .await?;
+    }
     Ok(addresses
         .into_iter()
         .map(|address| SocketAddr::new(address, port))

@@ -71,7 +71,7 @@ With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With loc
 then blocks everything outbound. Every pass but the lookups is `no state`, so nothing let through during a pause or a split session keeps flowing after it.
 
 - **Boot:** pf forgets rules at a reboot; the daemon loads the anchor first thing when launchd starts it, before it recovers a session. Until then nothing of ours is enforced.
-- **Server names:** with lockdown on, endpoint names are asked of this Mac's DNS servers directly, from root's sockets bound to the primary interface, not through mDNSResponder, whose queries stay blocked.
+- **Server names:** with lockdown on, endpoint names are looked up in `/etc/hosts` first, then asked of this Mac's DNS servers directly, from root's sockets bound to the primary interface, not through mDNSResponder, whose queries stay blocked.
 - **Checks:** every 5 s the daemon re-reads local networks and DNS servers and reloads the anchor if they or the setting changed, if pf's listing differs, or if pf or `com.apple/*` evaluation is off.
 - **Setting:** `/Library/Application Support/MasterVPN/lockdown.json`, root-owned, mode 0600, opened without following links. Unreadable counts as on without local networks.
 - **Off:** `SetLockdown` off, or `macos-restore-networking` (and so uninstall), which also removes the setting. CI covers on, pause, a session, SIGKILL and off in [`smoke.py`](../scripts/macos/smoke.py).

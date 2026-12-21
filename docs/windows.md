@@ -56,7 +56,7 @@ The guard is armed before the adapter exists and released only by Disconnect; re
 - **Reboot:** the provider, sublayer and persistent filters stay; the Base Filtering Engine enforces them when it starts, before the service. Nothing of ours is enforced before that. The pass at 15 is gone after a reboot.
 - **Sessions:** each engine arms its guard, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A pass whose session guard is gone is dropped at the next check.
 - **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all standing filters in one transaction if they or the setting changed, or a filter is missing.
-- **Server names:** with lockdown on, endpoint names are asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
+- **Server names:** with lockdown on, endpoint names are looked up in the hosts file first (skipping MasterVPN's own session pin), then asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
 - **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. The service starts lockdown before it recovers any session.
 - **Off:** `SetLockdown` off; with the service stopped, `windows-restore-networking` (and so uninstall) removes the setting and the standing guard. A major upgrade keeps both.
 
