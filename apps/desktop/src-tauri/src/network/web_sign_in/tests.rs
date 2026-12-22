@@ -37,6 +37,7 @@ impl ControllerClient for Fake {
                 ..Default::default()
             },
             lockdown: None,
+            app_rules: None,
         })
     }
     async fn open_sign_in(

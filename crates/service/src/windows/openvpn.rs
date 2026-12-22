@@ -1000,6 +1000,7 @@ mod tests {
             allow_legacy_crypto: false,
             allow_lan,
             other_vpns: Vec::new(),
+            app_rules: None,
             destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
             domains: None,
             dns: None,

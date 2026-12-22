@@ -23,6 +23,7 @@ fn input(address: &str) -> OpenVpnInput {
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
         other_vpns: Vec::new(),
+        app_rules: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
@@ -216,6 +217,7 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
             destinations: None,
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
         });
         assert!(matches!(
             controller.handle(1000, wrong).await.result,

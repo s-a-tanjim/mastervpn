@@ -24,6 +24,8 @@ import type {
   AuthenticationResponse,
   DirectNetwork,
   DirectStatistics,
+  AppMode,
+  InstalledApp,
   HostConnectionChange,
   HostEditPreview,
   HostEditState,
@@ -126,6 +128,7 @@ export const backend = {
           controllerReachable: false,
           connection: null,
           lockdown: null,
+          appRules: null,
           checks: [],
           message:
             "This is a preview. Open the desktop app to import and securely store profiles.",
@@ -162,6 +165,23 @@ export const backend = {
   /** Live rates and gateway latency of that connection; null when unknown. */
   directStatistics: (): Promise<DirectStatistics | null> =>
     isDesktop() ? invoke("direct_statistics") : Promise.resolve(null),
+  /** The apps installed for this user, by name. */
+  apps: (): Promise<InstalledApp[]> =>
+    isDesktop() ? invoke("list_apps") : Promise.resolve([]),
+  /** A data URL. */
+  appIcon: (id: string): Promise<string | null> =>
+    isDesktop() ? invoke("app_icon", { id }) : Promise.resolve(null),
+  /** Those of `ids` that were not started with an exit of their own. */
+  appsOutside: (ids: string[], mode: AppMode): Promise<string[]> =>
+    isDesktop() ? invoke("apps_outside", { ids, mode }) : Promise.resolve([]),
+  /** The saved map's apps; Flatpak and Snap ones start apart from now on. */
+  placeApps: (ids: string[], mode: AppMode): Promise<void> =>
+    isDesktop() ? invoke("place_apps", { ids, mode }) : Promise.resolve(),
+  /** Has the controller find the apps' slice again. */
+  holdApps: (mode: AppMode): Promise<void> =>
+    isDesktop() ? invoke("hold_apps", { mode }) : Promise.resolve(),
+  openApp: (id: string, mode: AppMode): Promise<void> =>
+    isDesktop() ? invoke("open_app", { id, mode }) : desktopOnly(),
   profiles: (): Promise<ProfileRecord[]> =>
     isDesktop() ? invoke("list_profiles") : Promise.resolve([]),
   openVpnOptions: (

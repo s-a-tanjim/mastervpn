@@ -149,6 +149,10 @@ A session can run beside another program's VPN, such as Tailscale. The request n
 
 Tailscale's own encrypted packets then **leave outside the tunnel**, to its peers, relays and control server. The guard requires Tailscale's mark and a root socket together on Linux, the installed `tailscaled.exe` as LocalSystem on Windows, and has no such pass on macOS. Any other VPN's daemon has no exception: its packets go through the tunnel like all other traffic. Rules and limits: [Linux](linux-controller.md#other-vpn-software), [Windows](windows.md#other-vpn-software), [macOS](macos.md#other-vpn-software).
 
+### App rules
+
+On Linux a session can set chosen apps apart: they go direct while everything else uses the tunnel, or they alone use it. The desktop starts them in a systemd slice of the user's; a small BPF program on that slice marks their sockets, and policy rules and the guard go by the mark. The guard also requires the socket's user, so the mark alone opens nothing. Details: [Linux](linux-controller.md#app-rules).
+
 ### Lockdown
 
 "Block traffic without VPN" adds a **standing guard**, the nftables table `mvpn_lockdown` (`wireguard/firewall/standing.rs`, driven by `wireguard/lockdown.rs`). Its postrouting chain drops everything except loopback, DHCP and DHCPv6 from root's and systemd-networkd's sockets, IPv6 neighbour discovery, the controller's own server-name lookups (mark `0x6d000000` from root's sockets, UDP port 53; a mark alone proves nothing, since CAP_NET_RAW may set it), and, when local networks are allowed, the private subnets this computer is attached to plus link-scope discovery. The local subnets follow the interfaces: the controller re-checks and, if needed, replaces the table every 5 s.
@@ -209,6 +213,8 @@ Where to start reading:
 | `apps/desktop/src/auto-connect.ts` | When to connect or disconnect automatically: one pure function. `auto-connect-runner.ts` gathers its facts, acts, and has the backend notify once when only the user can go on. |
 | `apps/desktop/src-tauri/src/network_identity.rs` | Which network this computer is on, for trusted networks. |
 | `apps/desktop/src-tauri/src/host_network.rs` | This computer's own routes, policy rules, DNS servers and other VPNs, for the Routing page. |
+| `apps/desktop/src-tauri/src/apps.rs`, `apps/` | Installed apps, their slices and drop-ins, and opening one in its slice (Linux). |
+| `crates/service/src/wireguard/app_rules.rs` | The program that marks the sockets of apps set apart (Linux). |
 | `crates/core/src/other_vpn.rs`, `other_vpn/` | How other VPN software is recognised, for the controller and the desktop. |
 
 ## 5. Connection states

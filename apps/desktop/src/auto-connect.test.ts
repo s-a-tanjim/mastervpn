@@ -88,6 +88,7 @@ function status(
     supportedProtocols: ["WireGuard", "OpenVPN"],
     unavailableProtocols: [],
     supportedFeatures: ["lockdown"],
+    appRules: null,
     checks: [],
     message: "Test",
     lockdown: {
@@ -807,6 +808,7 @@ describe("choices", () => {
       allowBootstrapDns: false,
       allowLan: true,
       otherVpns: ["tailscale0"],
+      appRules: null,
       destinations: null,
       domains: null,
       dns: { ...dns, servers: [] },
@@ -819,6 +821,7 @@ describe("choices", () => {
       allowBootstrapDns: true,
       allowLan: true,
       otherVpns: ["tailscale0"],
+      appRules: null,
       ...mapped,
       dns,
       username: "",

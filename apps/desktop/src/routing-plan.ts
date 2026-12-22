@@ -1,4 +1,5 @@
 import type {
+  AppMode,
   ControllerFeature,
   DnsChoice,
   DomainRulesInput,
@@ -61,6 +62,9 @@ export type MapResolver = {
   exit: Exit;
 };
 
+/** An installed app, by its desktop entry's ID; the name is what it was called. */
+export type MapApp = { id: string; name: string };
+
 export type MapRule = {
   id: string;
   name: string;
@@ -80,6 +84,8 @@ export type RoutingMap = {
   resolvers?: MapResolver[];
   /** Who answers every other name; omitted when that follows its traffic. */
   fallbackResolver?: ResolverRef;
+  /** Apps that leave the other way than everything else; see `appMode`. */
+  apps?: MapApp[];
 };
 
 export type RoutingRule = {
@@ -186,14 +192,17 @@ export type ConnectRouting = {
   domains: DomainRulesInput | null;
   /** Absent when every lookup follows its traffic. */
   lookups?: DnsLookups;
+  /** Set when the map sets apps apart from everything else. */
+  appRules?: AppMode;
   /** Set when the map is not offered because it needs this feature. */
-  unsupported?: "nameRules" | "dnsRoutes";
+  unsupported?: "nameRules" | "dnsRoutes" | "appRules";
 };
 
 /** What a map needs and the controller does not build. */
 export const UNSUPPORTED = {
   nameRules: "Name rules unsupported",
   dnsRoutes: "DNS routes unsupported",
+  appRules: "App rules unsupported",
 };
 
 export const FALLBACK = "fallback";
@@ -210,6 +219,8 @@ export const MAX_RULE_GROUPS = 32;
 /** The controller's limits, as in crates/core/src/domain/lookup.rs. */
 export const MAX_RESOLVERS = 8;
 export const MAX_RESOLVER_SERVERS = 16;
+/** As in apps/desktop/src-tauri/src/apps.rs. */
+export const MAX_APPS = 64;
 
 export type Family = 4 | 6;
 export type Prefix = { family: Family; bits: bigint; length: number };
@@ -1813,6 +1824,19 @@ export function lookedUpThroughTunnel(map: RoutingMap): RoutingMap {
   return next;
 }
 
+/**
+ * Which way the map's apps go: around the tunnel when everything else uses
+ * one, through it when everything else goes direct.
+ */
+export const appMode = (map: RoutingMap): AppMode =>
+  map.fallback === DIRECT ? "tunnelOnly" : "direct";
+
+/** The map with these apps; none leaves no `apps` key, so maps compare equal. */
+export function withApps(map: RoutingMap, apps: MapApp[]): RoutingMap {
+  const { apps: _, ...rest } = map;
+  return apps.length > 0 ? { ...rest, apps } : rest;
+}
+
 /** Moves a destination one place; higher destinations win between groups. */
 export function moveRule(map: RoutingMap, id: string, by: -1 | 1): RoutingMap {
   const from = map.rules.findIndex((rule) => rule.id === id);
@@ -1831,6 +1855,7 @@ export function sameMap(a: RoutingMap, b: RoutingMap): boolean {
     groups,
     resolvers,
     fallbackResolver,
+    apps,
   }: RoutingMap) =>
     JSON.stringify([
       fallback,
@@ -1850,6 +1875,7 @@ export function sameMap(a: RoutingMap, b: RoutingMap): boolean {
         exit,
       ]),
       fallbackResolver,
+      apps?.map(({ id }) => id),
     ]);
   return text(a) === text(b);
 }
@@ -1876,9 +1902,11 @@ export const hasNames = (domains: DomainRulesInput | null) =>
 
 /** What a map needs and the controller does not build, if anything. */
 export function unsupportedFeature(
+  map: RoutingMap,
   compiled: CompiledRouting,
   features: readonly ControllerFeature[],
 ): keyof typeof UNSUPPORTED | null {
+  if (map.apps && !features.includes("appRules")) return "appRules";
   if (!features.includes("nameRules") && hasNames(compiled.domains))
     return "nameRules";
   return !features.includes("dnsRoutes") &&
@@ -1890,8 +1918,9 @@ export function unsupportedFeature(
 /**
  * What the map sends for `profile`, or null when it is not on the map. A map
  * with names is not offered when the controller lacks name rules, nor one
- * with resolver wires when it lacks DNS routes: sending it without them would
- * move traffic, or show names to a resolver the map does not choose.
+ * with resolver wires when it lacks DNS routes, nor one with apps when it lacks
+ * app rules: sending it without them would move traffic, or show names to a
+ * resolver the map does not choose.
  */
 export function connectRouting(
   map: RoutingMap | null,
@@ -1902,13 +1931,19 @@ export function connectRouting(
   if (!projected) return null;
   const compiled = compileRouting(projected.plan, profile.summary);
   if (!compiled.valid) return { destinations: null, domains: null };
-  const unsupported = unsupportedFeature(compiled, features);
+  const unsupported = unsupportedFeature(map, compiled, features);
   if (unsupported) return { destinations: null, domains: null, unsupported };
   const lookups = sentLookups(compiled, features.includes("splitDns"));
+  // Where another profile takes everything else, this one's apps already go
+  // the way of the rest.
+  const mode = appMode(map);
+  const apart =
+    map.apps && (mode === "direct") === (projected.plan.fallback === "tunnel");
   return {
     destinations: compiled.destinations,
     domains: compiled.domains,
     ...(lookups ? { lookups } : {}),
+    ...(apart ? { appRules: mode } : {}),
   };
 }
 
@@ -1971,6 +2006,24 @@ function readResolvers(value: unknown): MapResolver[] | null {
   return unique(read.map(({ id }) => id)) ? read : null;
 }
 
+function readApps(value: unknown): MapApp[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_APPS) return null;
+  const read: MapApp[] = [];
+  for (const app of value as Array<Record<string, unknown> | null>) {
+    if (
+      typeof app?.id !== "string" ||
+      typeof app.name !== "string" ||
+      app.id.length === 0 ||
+      app.id.length > 255 ||
+      app.name.length > 255
+    )
+      return null;
+    read.push({ id: app.id, name: app.name });
+  }
+  return unique(read.map(({ id }) => id)) ? read : null;
+}
+
 function readMap<T extends ExitId>(
   value: unknown,
   exitOk: (exit: unknown) => exit is T,
@@ -1980,20 +2033,22 @@ function readMap<T extends ExitId>(
   groups?: MapGroup[];
   resolvers?: MapResolver[];
   fallbackResolver?: ResolverRef;
+  apps?: MapApp[];
 } | null {
   if (typeof value !== "object" || value === null) return null;
-  const { fallback, rules, groups, resolvers, fallbackResolver } =
+  const { fallback, rules, groups, resolvers, fallbackResolver, apps } =
     value as Record<string, unknown>;
   if (!exitOk(fallback) || !Array.isArray(rules) || rules.length > MAX_RULES)
     return null;
   const custom = readGroups(groups);
   const added = readResolvers(resolvers);
+  const apart = readApps(apps);
   const wireOk = (resolver: unknown): resolver is ResolverRef | undefined =>
     resolver === undefined ||
     (typeof resolver === "string" &&
       resolver.length > 0 &&
       resolver.length <= 64);
-  if (!custom || !added || !wireOk(fallbackResolver)) return null;
+  if (!custom || !added || !apart || !wireOk(fallbackResolver)) return null;
   const read: Array<MapRule & { exit: T | null }> = [];
   for (const rule of rules as Array<Record<string, unknown> | null>) {
     const attached = rule?.groups;
@@ -2031,6 +2086,7 @@ function readMap<T extends ExitId>(
     ...(custom.length > 0 ? { groups: custom } : {}),
     ...(added.length > 0 ? { resolvers: added } : {}),
     ...(fallbackResolver ? { fallbackResolver } : {}),
+    ...(apart.length > 0 ? { apps: apart } : {}),
   };
 }
 
@@ -2125,7 +2181,7 @@ export function sameRouting(
   left: ConnectRouting,
   right: ConnectRouting,
 ): boolean {
-  const text = ({ destinations, domains, lookups }: ConnectRouting) =>
+  const text = ({ destinations, domains, lookups, appRules }: ConnectRouting) =>
     JSON.stringify([
       destinations,
       domains && [domains.tunnel, domains.direct, domains.fixed],
@@ -2144,6 +2200,7 @@ export function sameRouting(
             lookups.fallback,
           ]
         : null,
+      appRules ?? null,
     ]);
   return text(left) === text(right);
 }
@@ -2156,10 +2213,8 @@ export function loadApplied(): AppliedRouting | null {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(APPLIED_KEY) ?? "");
     if (typeof value !== "object" || value === null) return null;
-    const { session, destinations, domains, lookups } = value as Record<
-      string,
-      unknown
-    >;
+    const { session, destinations, domains, lookups, appRules } =
+      value as Record<string, unknown>;
     const rules = domains as Record<string, unknown> | null;
     if (
       typeof session !== "string" ||
@@ -2183,6 +2238,9 @@ export function loadApplied(): AppliedRouting | null {
       },
       // Only ever compared with what the map would send now.
       ...(isLookups(lookups) ? { lookups } : {}),
+      ...(appRules === "direct" || appRules === "tunnelOnly"
+        ? { appRules }
+        : {}),
     };
   } catch {
     return null;

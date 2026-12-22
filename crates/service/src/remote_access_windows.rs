@@ -768,6 +768,7 @@ mod tests {
             allow_legacy_crypto: true,
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns,

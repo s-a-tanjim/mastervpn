@@ -23,12 +23,13 @@ Look in `crates/ipc`, and in `crates/service/src`: `lib.rs`, `linux.rs`, `linux/
 - **IPC-4** A user cannot squat or replace the socket or pipe, and the client checks that the server is root or the installed service before it sends a secret.
 - **IPC-5** Frames are length-bounded, deadline-bound and strictly parsed (unknown fields and other protocol versions refused). Connections are capped per user with a reserve for root/LocalSystem, and no caller input ends the listener or the service. Status fits the client's reply limit whatever a server, a network or another program supplies, and Disconnect is sent without reading Status first.
 - **IPC-6** The service trusts nothing the desktop checked: it reparses the profile, recompiles the route and DNS plans, and rechecks consents and the profile revision.
+- **IPC-7** A request about apps with their own exit names a mode and nothing else: no path, unit, app or user. The controller takes the user from the peer credentials and builds the cgroup path itself, and root is refused. A session's app rules can be ensured only by the user it was started for.
 
 ## 2. Privileged process
 
 Look in `crates/service/src` and `packaging/`.
 
-- **PRV-1** Least privilege: the Linux unit keeps its sandbox (capability set, `NoNewPrivileges`, `ProtectSystem=strict`, device, address-family and syscall filters), and each capability has a stated need.
+- **PRV-1** Least privilege: the Linux unit keeps its sandbox (capability set, `NoNewPrivileges`, `ProtectSystem=strict`, device, address-family and syscall filters), and each capability has a stated need. `CAP_BPF` serves only LNX-4 (see PRV-9).
 - **PRV-2** Helpers and bundled engines (`wg`, `nft`, `ip`, `pfctl`, `route`, charon, `pppd`, `xl2tpd`, `pptp`) run from fixed absolute paths checked as root-owned and not writable by others, with argument arrays (no shell), a cleared environment, deadlines and bounded output.
 - **PRV-3** No string from a profile, caller or server reaches a command line, ruleset, helper configuration, phonebook or hosts file without validation that rules out newline, quote and directive injection.
 - **PRV-4** Privileged state (journals, session directories, logs) is in root/SYSTEM-only directories. Paths are opened without following symlinks, junctions or reparse points, owner and mode are checked, and a planted object is refused or moved aside.
@@ -36,6 +37,7 @@ Look in `crates/service/src` and `packaging/`.
 - **PRV-6** Installers and package scripts run nothing from a user-writable path as root/SYSTEM (install, repair, upgrade, uninstall), and installed binaries, units and plists are writable by administrators only.
 - **PRV-7** The app's only listeners are the IPC endpoint and the loopback DNS forwarder. Helpers are configured to accept nothing unsolicited from other hosts.
 - **PRV-8** No bundled library has a default path a user could create: OpenSSL's configuration, engine and module directories, and each engine's plugin and configuration directories, lie inside the install directory or are disabled. Check the built binary, not only the build script.
+- **PRV-9** `CAP_BPF` is usable by the controller alone: every helper it starts is denied `bpf(2)`, and every call of another architecture, by a seccomp filter installed before exec. All of them start through `process::command`, and one whose filter cannot be installed does not start.
 
 ## 3. Secrets
 
@@ -101,7 +103,7 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 
 - **GRD-1** The guard is installed and verified before any tunnel device, engine or helper starts. Only an explicit Disconnect releases it, after verified cleanup.
 - **GRD-2** Fail closed: tunnel loss, engine or service crash or kill, retry, failed cleanup, sleep/wake and network change all leave protected destinations blocked.
-- **GRD-3** Exceptions are exact: loopback, the pinned endpoint by address, port and protocol (tied to the service's mark or program where the OS allows), neighbour discovery, and DHCP where the platform needs it. No established-connection or mark-only pass. Other VPN software: GRD-17. Web sign-in: GRD-19.
+- **GRD-3** Exceptions are exact: loopback, the pinned endpoint by address, port and protocol (tied to the service's mark or program where the OS allows), neighbour discovery, and DHCP where the platform needs it. No established-connection or mark-only pass. Other VPN software: GRD-17. Web sign-in: GRD-19. Apps with their own exit: GRD-20.
 - **GRD-4** A selected address family the tunnel cannot carry is blocked, never sent direct.
 - **GRD-5** Tunnel permits, ours and other VPNs', name the device by kernel index or LUID, not by name alone. The guard is re-verified on a timer and on change events, and an unexplained change is `protectionLost`.
 - **GRD-6** Inner cleartext cannot leave: L2TP only through its IPsec SA, GRE and other carriers only to the pinned server.
@@ -119,6 +121,8 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 
 - **GRD-18** A switch between the Linux packages keeps lockdown on. When dpkg replaces the package itself, the standing guard holds throughout. apt removes the old package first, so removal turns lockdown off (GRD-14), and only a package configured in the same run of apt puts the setting and guard back; no later installation does.
 - **GRD-19** The web sign-in window (Linux) opens only on the user's request, from a verified blocking guard, and passes only TCP 443 to addresses its own resolver found for the page's host and the profile's sites, and that resolver's DNS queries. It passes nothing over another VPN found at Connect, and what refuses Connect (GRD-17) ends it. It lasts at most 5 minutes, counted through suspend; its passes also expire in the kernel, in time spent awake, it is never journaled, and the ordinary guard is verified again before the tunnel is negotiated and after every other end, a crash included.
+- **GRD-20** (Linux) A direct app passes the session's guard only with the direct mark and the session's own connection mark, which is set only on packets of the direct mark from a socket of the session's user. The pass comes after the DNS drops and every other-VPN rule, never applies on the tunnel, and is there only in a session that asked for it and only while its tunnel is up: before that, during a web sign-in (GRD-19) and while reconnecting the app is blocked like everything else. The mark alone opens nothing.
+- **GRD-21** (Linux) A tunnel-only app's packets leave through the tunnel, or to attached private networks when local networks are allowed, or not at all: also when the tunnel is down or lacks the address family, during a web sign-in, and after a crash of the controller. The standing guard has no pass for apps of either kind.
 
 ## 8. DNS
 
@@ -143,6 +147,7 @@ Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service
 - **RTE-2** Only the engine's own transport to the pinned endpoint bypasses the tunnel (mark, bound interface or host route).
 - **RTE-3** Only the app sets routes, DNS and firewall rules. Engines and OS clients are configured not to (no remote default gateway in RAS, `install_routes = no`, Core's own TUN setup not compiled in).
 - **RTE-4** On Linux, policy rules of other software are accepted only when they match a recognised set exactly (priority, mark, mask, table, action, no other condition); before Connect the set must be complete. Any other rule refuses Connect and fails a running session. Everywhere, networks handed to another VPN are the ones pinned at Connect, and the session installs no route inside them but for its own DNS servers.
+- **RTE-5** (Linux) App marks and their table lie outside the session range, Tailscale's bits and Mullvad's mark. Their policy rules match the whole mark, exist only during a session that asked for them, and are verified with the session's: a missing or altered one fails the check. A direct app without a route gets an error, not the tunnel.
 
 ## 10. Lifecycle and recovery
 
@@ -156,6 +161,7 @@ Look in `crates/core/src/connection`, and in `crates/service/src`: `executor.rs`
 - **LIF-6** Install and upgrade are refused while a session or retained guard exists. Uninstall restores networking first, removes only MasterVPN's objects, and deletes nothing if the restore fails.
 - **LIF-7** A resume from sleep runs the full check (guard, routes, DNS, tunnel) at once on Windows and macOS, and within the periodic check's 5 s on Linux. It changes nothing itself: a failed check takes the usual path, with the guard kept.
 - **LIF-8** The two Linux packages that carry the controller replace each other only while no session is journaled. A package takes over only files dpkg knows as another MasterVPN package's and the unit mask such a package left; a hand-made unit, override or binary, or an administrator's mask, is refused. Removing or purging the replaced package touches nothing of the one in use.
+- **LIF-9** (Linux) Disconnect, also of a session recovered after a crash, takes the app program, rules and table away. Until then the program stays attached. A slice made anew is found by the full check or on request, and Status says so while it is not.
 
 ## 11. Desktop app
 
@@ -170,6 +176,7 @@ Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `
 - **APP-7** This computer is on a trusted network only when every physical link with a default route, or routes to most of the Internet, in either family matches a saved entry in kind (wired or Wi-Fi), system identifier and gateway hardware address; anything unknown is untrusted. Links of MasterVPN and recognised VPNs do not count, nor do tunnels on macOS. Wi-Fi needs a system identifier and WPA security with a password or certificate: from NetworkManager on Linux, from the Network List Manager and the WLAN service on Windows, never on macOS. A wired network may lack an identifier, but its gateway address must not be one redundant routers share. The backend stores and matches entries and shows the window names only. Lockdown overrides trusted networks.
 - **APP-8** Auto-connect never ends a session the user started, stops after a user's disconnect until the next app start or another network, makes a bounded number of attempts, and does not drop the guard of a session that had connected while lockdown is off. The user is notified once when it gives up, when it cannot act for about 30 s, and when a trusted network ends a session.
 - **APP-9** The reader of this computer's routes, rules and DNS servers runs as the user, changes and sends nothing, and bounds every count and text. Interface and domain names lose control and bidirectional characters, and damaged kernel or registry data is skipped. Only the main window receives the result, as text; it enters no log, diagnostics report or stored file.
+- **APP-10** (Linux) The WebView names an app by its desktop entry's ID. Only the backend turns an installed entry into a command: an argument list, never a shell, run by the user's own systemd as that user. It writes only its own drop-in file, for Flatpak and Snap scopes, and opens an app only after the controller has confirmed the slice. An icon is a PNG or SVG file of at most 512 KiB from the icon theme directories, or from a package's directory if the entry names a path; the WebView shows it only as an image.
 
 ## 12. Logs and diagnostics
 
@@ -199,6 +206,7 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 - **LNX-2** D-Bus calls of the service and the desktop app use the fixed system-bus socket with no environment override. The service also verifies the peer's UID, unique name and network namespace.
 
 - **LNX-3** Another VPN is a TUN device or WireGuard interface with routes in the main table, or Tailscale's in table 52. TAP, PPP, GRE, IP-in-IP and IPsec interfaces are not listed and count as ordinary interfaces, as does a tunnel that carries the Internet. Passes and drops name the interface by index and by name. Tailscale's outer packets are TCP or UDP with its mark from any root process.
+- **LNX-4** The BPF program is a constant in the controller: it sets one of two marks and allows the socket. It is attached only to the two slices of the session's user, through directories opened without following links and checked for cgroup v2 and that owner. Another program found there is replaced or reported. No other program is loaded, and nothing is pinned.
 
 **Windows**
 

@@ -1,8 +1,10 @@
 # Per-app routing on Linux: the spike
 
-Throwaway measurements for the feature "this app goes direct, that app always uses the VPN"; not product code. `spike.py` answers the questions below in a disposable VM. [DESIGN.md](DESIGN.md) says what to build for each answer.
+Throwaway measurements for the feature "this app goes direct, that app always uses the VPN"; not product code. `spike.py` answers the questions below in a disposable VM. [DESIGN.md](DESIGN.md) is the design that followed.
 
-**Status: not run yet.** The "Expected" column comes from reading kernel, nftables, Flatpak and snapd source. It is not a result.
+**Outcome:** BPF, with the guard's `user+flow` condition. It is the only combination that passes every row about a direct app.
+
+Run in a VM with Ubuntu 24.04.5 (snapd 2.78, Flatpak 1.14.6, podman 4.9.3): 136 PASS, 27 FAIL, 32 INFO, no harness error. The "Expected" column was written before, from kernel, nftables, Flatpak and snapd source. Bold results are failures or differ from it.
 
 ## Method
 
@@ -50,57 +52,57 @@ The harness refuses to start outside a VM, beside a `mvpn_` table, an unknown po
 
 | Question | Expected | Result |
 |---|---|---|
-| `control.plain-app-uses-tunnel` | PASS | not yet run |
-| `a.nft-without-nat.{tcp,udp}` | FAIL: leaves the uplink with the tunnel's address (`ip_route_me_harder` keeps `saddr`) | not yet run |
-| `a.nft.{tcp,udp,udp-unconnected,ping,raw}` with masquerade | PASS | not yet run |
-| `a.bpf.{tcp,udp,udp-unconnected,ping,raw}` | PASS | not yet run |
-| `a.*.others-keep-tunnel` | PASS | not yet run |
+| `control.plain-app-uses-tunnel` | PASS | PASS |
+| `a.nft-without-nat.{tcp,udp}` | FAIL: leaves the uplink with the tunnel's address (`ip_route_me_harder` keeps `saddr`) | **FAIL**: left the uplink with the tunnel's address, timed out |
+| `a.nft.{tcp,udp,udp-unconnected,ping,raw}` with masquerade | PASS | PASS; ping unmeasured (`EACCES`, the VM's `ping_group_range` is empty) |
+| `a.bpf.{tcp,udp,udp-unconnected,ping,raw}` | PASS | PASS; ping unmeasured, as above |
+| `a.*.others-keep-tunnel` | PASS | PASS |
 
 ### b. What the rule is bound to (`binding`)
 
 | Question | Expected | Result |
 |---|---|---|
-| `b.loads-before-slice-exists` | FAIL: nft resolves the path with `stat` while parsing | not yet run |
-| `b.slice-outlives-its-last-app` | PASS: seen with systemd 259 on a desktop | not yet run |
-| `b.<m>.fresh-rule-matches` | PASS | not yet run |
-| `b.<m>.recreated-slice-not-direct` | PASS: a stale id matches nothing | not yet run |
-| `b.<m>.stale-rule-is-visible` | PASS: nft lists a number in place of the path | not yet run |
-| `b.<m>.reload-matches-again` | PASS | not yet run |
-| `b.<m>.new-login-not-direct` | PASS | not yet run |
-| `b.<m>.recreated-tunnel-only-slice` | FAIL: for a tunnel-only app "matches nothing" means direct | not yet run |
-| `b.socket-of-a-removed-slice` | INFO: still matched, since the socket holds its cgroup | not yet run |
-| `b.ids-are-not-reused` | PASS | not yet run |
+| `b.loads-before-slice-exists` | FAIL: nft resolves the path with `stat` while parsing | **FAIL**: `cgroupv2 path fails: No such file or directory` |
+| `b.slice-outlives-its-last-app` | PASS: seen with systemd 259 on a desktop | PASS: the same id |
+| `b.<m>.fresh-rule-matches` | PASS | PASS |
+| `b.<m>.recreated-slice-not-direct` | PASS: a stale id matches nothing | PASS |
+| `b.<m>.stale-rule-is-visible` | PASS: nft lists a number in place of the path | PASS |
+| `b.<m>.reload-matches-again` | PASS | PASS |
+| `b.<m>.new-login-not-direct` | PASS | PASS |
+| `b.<m>.recreated-tunnel-only-slice` | FAIL: for a tunnel-only app "matches nothing" means direct | **FAIL** for both: left by the uplink |
+| `b.socket-of-a-removed-slice` | INFO: still matched, since the socket holds its cgroup | Still matched |
+| `b.ids-are-not-reused` | PASS | PASS: 3000 ids for 3000 cgroups |
 
 ### c. Levels (`levels`)
 
 | Question | Expected | Result |
 |---|---|---|
-| `c.slice-path` | INFO: `…/mastervpn.slice/mastervpn-direct.slice`, level 5 | not yet run |
-| `c.<m>.includes-{service,nested-slice,scope}` | PASS | not yet run |
-| `c.<m>.excludes-{common-prefix,parent-slice,other-user,same-tail}` | PASS | not yet run |
+| `c.slice-path` | INFO: `…/mastervpn.slice/mastervpn-direct.slice`, level 5 | As expected |
+| `c.<m>.includes-{service,nested-slice,scope}` | PASS | PASS |
+| `c.<m>.excludes-{common-prefix,parent-slice,other-user,same-tail}` | PASS | PASS |
 
 ### d. Sockets (`sockets`)
 
 | Question | Expected | Result |
 |---|---|---|
-| `d.<m>.process-can-move-in` | PASS | not yet run |
-| `d.<m>.socket-from-before-the-move` | INFO: tunnel; a socket keeps the cgroup it was created in | not yet run |
-| `d.<m>.socket-from-after-the-move` | PASS | not yet run |
-| `d.<m>.inherited-over-exec` | PASS | not yet run |
-| `d.<m>.passed-out-of-the-slice`, `passed-into-the-slice` | INFO: uplink, tunnel | not yet run |
-| `d.<m>.open-connection-stays-put` | nft FAIL: it switches exits and dies; bpf PASS | not yet run |
-| `d.<m>.no-tunnel-address-on-uplink` | bpf PASS; nft depends on whether conntrack already knew the flow | not yet run |
+| `d.<m>.process-can-move-in` | PASS | PASS |
+| `d.<m>.socket-from-before-the-move` | INFO: tunnel; a socket keeps the cgroup it was created in | Tunnel |
+| `d.<m>.socket-from-after-the-move` | PASS | PASS |
+| `d.<m>.inherited-over-exec` | PASS | PASS |
+| `d.<m>.passed-out-of-the-slice`, `passed-into-the-slice` | INFO: uplink, tunnel | Uplink, tunnel: the creator's exit |
+| `d.<m>.open-connection-stays-put` | nft FAIL: it switches exits and dies; bpf PASS | nft **FAIL** (`ECONNRESET`); bpf PASS |
+| `d.<m>.no-tunnel-address-on-uplink` | bpf PASS; nft depends on whether conntrack already knew the flow | PASS for both |
 
 ### e. Who gets matched (`trust`)
 
 | Question | Expected | Result |
 |---|---|---|
-| `e.other-user-cannot-{make-a-cgroup-in-it,move-itself-in,move-others}` | PASS | not yet run |
-| `e.slice-owner` | INFO | not yet run |
-| `e.nft.cgroup.forged-mark-*`, `e.bpf.{cgroup,user,user+flow}.forged-mark-*` | PASS | not yet run |
-| `e.ping-can-set-the-mark` | INFO: varies with the ping version | not yet run |
-| `e.<m>.{unshare,bwrap}-in-the-slice-stays` | PASS, or INFO where AppArmor forbids user namespaces | not yet run |
-| `e.<m>.{unshare,bwrap}-outside-cannot-mark` | PASS: `SO_MARK` needs a capability over the network namespace | not yet run |
+| `e.other-user-cannot-{make-a-cgroup-in-it,move-itself-in,move-others}` | PASS | PASS (`EACCES`) |
+| `e.slice-owner` | INFO | The user |
+| `e.nft.cgroup.forged-mark-*`, `e.bpf.{cgroup,user,user+flow}.forged-mark-*` | PASS | PASS |
+| `e.ping-can-set-the-mark` | INFO: varies with the ping version | No, with Ubuntu 24.04's ping |
+| `e.<m>.{unshare,bwrap}-in-the-slice-stays` | PASS, or INFO where AppArmor forbids user namespaces | Unmeasured: AppArmor forbade the user namespace |
+| `e.<m>.{unshare,bwrap}-outside-cannot-mark` | PASS: `SO_MARK` needs a capability over the network namespace | Unmeasured, for the same reason |
 
 ### f. Flatpak, Snap, containers (`launchers`)
 
@@ -108,16 +110,18 @@ The Flatpak app and its runtime are built on the spot around busybox; nothing is
 
 | Question | Expected | Result |
 |---|---|---|
-| `f.flatpak.started-in-the-slice` | FAIL: `flatpak run` always makes its own scope | not yet run |
-| `f.flatpak.own-scope-of-its-name` | FAIL | not yet run |
-| `f.flatpak.attached-after-start` | PASS for connections made after the move | not yet run |
-| `f.flatpak.slice-by-drop-in` | PASS | not yet run |
-| `f.snap.started-in-the-slice` | FAIL | not yet run |
-| `f.snap.own-scope-of-its-name` | PASS: `snap run` keeps a scope that carries its name | not yet run |
-| `f.snap.attached-after-start` | PASS for connections made after the move | not yet run |
-| `f.snap.slice-by-drop-in` | PASS | not yet run |
-| `f.podman.network-{host,private}` | FAIL: podman makes its own scope | not yet run |
-| `f.scope-ids-in-a-set` | PASS | not yet run |
+| `f.flatpak.started-in-the-slice` | FAIL: `flatpak run` always makes its own scope | **FAIL**: `app.slice/app-flatpak-….scope` |
+| `f.flatpak.own-scope-of-its-name` | FAIL | **FAIL** |
+| `f.flatpak.attached-after-start` | PASS for connections made after the move | PASS: the earlier connection stayed in the tunnel |
+| `f.flatpak.slice-by-drop-in` | PASS | PASS |
+| `f.snap.started-in-the-slice` | FAIL | **FAIL**: `app.slice/snap.….scope` |
+| `f.snap.own-scope-of-its-name` | PASS: `snap run` keeps a scope that carries its name | PASS |
+| `f.snap.attached-after-start` | PASS for connections made after the move | PASS: the earlier connection stayed in the tunnel |
+| `f.snap.slice-by-drop-in` | PASS | PASS |
+| `f.podman.network-host` | FAIL: podman makes its own scope | **FAIL**: tunnel |
+| `f.podman.network-private` | FAIL: podman makes its own scope | **Differs**: uplink. Podman's network helper stays in the slice, and its sockets carry the traffic |
+| `f.podman.network-private-outside` | PASS: tunnel | Not measured: added after the run |
+| `f.scope-ids-in-a-set` | PASS | PASS |
 
 If a launcher is reported as `INFO`, check by hand: start the app with `systemd-run --user --slice=mastervpn-direct.slice flatpak run <app>` (or `snap run <app>`) and read `/proc/<pid>/cgroup` of its process.
 
@@ -125,55 +129,55 @@ If a launcher is reported as `INFO`, check by hand: start the app with `systemd-
 
 | Question | Expected | Result |
 |---|---|---|
-| `g.<m>.guard-drops-without-accept` | PASS: the `protected` rule drops it | not yet run |
-| `g.<m>.v6-when-tunnel-has-none` | nft FAIL: `connect()` meets the session's unreachable route before any packet exists; bpf PASS | not yet run |
-| `g.<m>.v6-of-others-stays-blocked` | PASS | not yet run |
-| `g.<m>.own-dns-refused-{tcp,udp}` | PASS | not yet run |
-| `g.<m>.lookup-by-mark` | INFO | not yet run |
-| `g.<m>.direct-app-to-split-net` | PASS | not yet run |
-| `g.<m>.split.plain-app-direct`, `tunnel-only-app`, `tunnel-only-udp`, `direct-app` | PASS | not yet run |
-| `g.<m>.split.outside-allowed-ips` | PASS: an error, nothing direct | not yet run |
-| `g.<m>.split.tunnel-only-without-tunnel` | PASS: an error, nothing direct | not yet run |
-| `g.<m>.direct-while-tunnel-is-down` | PASS | not yet run |
-| `g.<m>.cgroup.data-after-close` | PASS | not yet run |
-| `g.<m>.user.data-after-close` | FAIL: a closed socket has no owner to match | not yet run |
-| `g.bpf.user+flow.data-after-close` | PASS | not yet run |
-| `g.<m>.cgroup.inbound-to-a-direct-app` | FAIL: a SYN-ACK has no full socket, and `socket cgroupv2` needs one | not yet run |
-| `g.nft.user.inbound-to-a-direct-app` | FAIL: the SYN-ACK is never marked | not yet run |
-| `g.bpf.{user,user+flow}.inbound-to-a-direct-app` | PASS: `meta skuid` looks through to the listener | not yet run |
-| `g.<m>.<auth>.reset-without-a-socket` | INFO: only bpf with user+flow sends it out by the uplink | not yet run |
-| `g.<m>.rp_filter-{2,1}` | INFO: works; replies dropped | not yet run |
-| `g.no-route-does-not-mean-tunnel` | PASS | not yet run |
-| `g.dns-follows-the-map`, `g.then-connects-direct` | PASS; INFO | not yet run |
+| `g.<m>.guard-drops-without-accept` | PASS: the `protected` rule drops it | PASS |
+| `g.<m>.v6-when-tunnel-has-none` | nft FAIL: `connect()` meets the session's unreachable route before any packet exists; bpf PASS | nft **FAIL** (`EHOSTUNREACH`); bpf PASS |
+| `g.<m>.v6-of-others-stays-blocked` | PASS | PASS |
+| `g.<m>.own-dns-refused-{tcp,udp}` | PASS | PASS |
+| `g.<m>.lookup-by-mark` | INFO | Uplink, with the uplink's address |
+| `g.<m>.direct-app-to-split-net` | PASS | PASS |
+| `g.<m>.split.plain-app-direct`, `tunnel-only-app`, `tunnel-only-udp`, `direct-app` | PASS | bpf PASS. nft **differs**: `tunnel-only-app` and `tunnel-only-udp` left by the tunnel and timed out, v4 and v6 |
+| `g.<m>.split.outside-allowed-ips` | PASS: an error, nothing direct | PASS (`EHOSTUNREACH`) |
+| `g.<m>.split.tunnel-only-without-tunnel` | PASS: an error, nothing direct | PASS |
+| `g.<m>.direct-while-tunnel-is-down` | PASS | PASS |
+| `g.<m>.cgroup.data-after-close` | PASS | PASS |
+| `g.<m>.user.data-after-close` | FAIL: a closed socket has no owner to match | **FAIL** for both: the server never got the end |
+| `g.bpf.user+flow.data-after-close` | PASS | PASS |
+| `g.<m>.cgroup.inbound-to-a-direct-app` | FAIL: a SYN-ACK has no full socket, and `socket cgroupv2` needs one | **FAIL** |
+| `g.nft.user.inbound-to-a-direct-app` | FAIL: the SYN-ACK is never marked | **FAIL** |
+| `g.bpf.{user,user+flow}.inbound-to-a-direct-app` | PASS: `meta skuid` looks through to the listener | PASS |
+| `g.<m>.<auth>.reset-without-a-socket` | INFO: only bpf with user+flow sends it out by the uplink | As expected |
+| `g.<m>.rp_filter-{2,1}` | INFO: works; replies dropped | As expected |
+| `g.no-route-does-not-mean-tunnel` | PASS | PASS |
+| `g.dns-follows-the-map`, `g.then-connects-direct` | PASS; INFO | PASS: systemd-resolved is the sender; uplink |
 
 ### h. Lockdown and other marks (`lockdown`)
 
 | Question | Expected | Result |
 |---|---|---|
-| `h.<m>.lockdown-without-session` | PASS: blocked | not yet run |
-| `h.<m>.lockdown-with-session` | PASS: the session's guard decides | not yet run |
-| `h.<m>.beside-tailscale-rules`, `tailscale-rules-others` | PASS | not yet run |
-| `h.marks-do-not-collide` | PASS | not yet run |
+| `h.<m>.lockdown-without-session` | PASS: blocked | PASS |
+| `h.<m>.lockdown-with-session` | PASS: the session's guard decides | PASS |
+| `h.<m>.beside-tailscale-rules`, `tailscale-rules-others` | PASS | PASS |
+| `h.marks-do-not-collide` | PASS | PASS |
 
 ### i. Versions and detection (`floor`)
 
 | Question | Expected | Result |
 |---|---|---|
-| `i.versions` | INFO | not yet run |
-| `i.check-accepts` | PASS | not yet run |
-| `i.check-asks-the-kernel` | PASS: `socket` is refused in postrouting | not yet run |
-| `i.check-changes-nothing` | PASS | not yet run |
-| `i.json-writes-the-match` | FAIL: nft's JSON parser has no `cgroupv2` key | not yet run |
-| `i.json-writes-the-flow-mark` | PASS | not yet run |
-| `i.json-lists-the-level` | FAIL | not yet run |
-| `i.bpf-loads` | PASS | not yet run |
+| `i.versions` | INFO | Ubuntu 24.04.5, kernel 6.8.0-155, nftables 1.0.9, systemd 255 |
+| `i.check-accepts` | PASS | PASS |
+| `i.check-asks-the-kernel` | PASS: `socket` is refused in postrouting | **FAIL**, which differs: accepted. `--check` cannot detect support |
+| `i.check-changes-nothing` | PASS | PASS |
+| `i.json-writes-the-match` | FAIL: nft's JSON parser has no `cgroupv2` key | **FAIL**: `Invalid socket key value` |
+| `i.json-writes-the-flow-mark` | PASS | PASS |
+| `i.json-lists-the-level` | FAIL | **FAIL**: the level is missing |
+| `i.bpf-loads` | PASS | PASS |
 
 ### j. Cost (`cost`)
 
 | Question | Expected | Result |
 |---|---|---|
-| `j.nft.lookups-of-matched-packets` | INFO: at least one per datagram | not yet run |
-| `j.nft.lookups-of-other-packets`, `j.bpf.*` | INFO: none beyond the first | not yet run |
+| `j.nft.lookups-of-matched-packets` | INFO: at least one per datagram | 100 for 50 datagrams |
+| `j.nft.lookups-of-other-packets`, `j.bpf.*` | INFO: none beyond the first | None |
 
 ## What each outcome means
 

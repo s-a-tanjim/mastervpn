@@ -12,7 +12,8 @@ export type ControllerFeature =
   | "otherVpns"
   | "dnsRoutes"
   | "hostNetwork"
-  | "webSignIn";
+  | "webSignIn"
+  | "appRules";
 
 export type LockdownStatus = {
   enabled: boolean;
@@ -30,6 +31,28 @@ export type LockdownStatus = {
    * wherever a part of it is in place.
    */
   enforced: boolean;
+};
+
+export type AppMode = "direct" | "tunnelOnly";
+
+export type AppRulesStatus = {
+  mode: AppMode;
+  /**
+   * False once the slice is gone or was made anew: apps started in it are
+   * treated like any other until the controller has found it again.
+   */
+  attached: boolean;
+};
+
+export type AppKind = "native" | "flatpak" | "snap";
+
+export type AppRefusal = "terminal" | "notStartable";
+
+export type InstalledApp = {
+  id: string;
+  name: string;
+  kind: AppKind;
+  refusal: AppRefusal | null;
 };
 
 export type RoutingMode =
@@ -317,6 +340,10 @@ export type WireGuardConnectInput = {
    */
   otherVpns: Array<string>;
   /**
+   * The apps set apart: those in this mode's slice.
+   */
+  appRules: AppMode | null;
+  /**
    * Only with `destinations` from the same routing map.
    */
   domains: DomainRulesInput | null;
@@ -378,6 +405,10 @@ export type OpenVpnConnectInput = {
    * The interfaces of other VPN software to keep reachable.
    */
   otherVpns: Array<string>;
+  /**
+   * The apps set apart: those in this mode's slice.
+   */
+  appRules: AppMode | null;
   domains: DomainRulesInput | null;
   dns: DnsChoice | null;
   username: string;
@@ -421,6 +452,10 @@ export type RemoteAccessConnectInput = {
    * The interfaces of other VPN software to keep reachable.
    */
   otherVpns: Array<string>;
+  /**
+   * The apps set apart: those in this mode's slice.
+   */
+  appRules: AppMode | null;
   domains: DomainRulesInput | null;
   dns: DnsChoice | null;
   username: string;
@@ -1197,6 +1232,10 @@ export type RuntimeStatus = {
    * Absent when the controller is unreachable or does not build lockdown.
    */
   lockdown: LockdownStatus | null;
+  /**
+   * Present while a session has app rules.
+   */
+  appRules: AppRulesStatus | null;
   checks: Array<ReadinessCheck>;
   message: string;
 };

@@ -24,7 +24,7 @@ pub use pptp::{pptp_control, pptp_packet, pptp_session};
 pub use profiles::{
     certificate_der, certificate_pem, openvpn_profile, remote_access_profile, wireguard_profile,
 };
-pub use routing::{claimed_names, connect_map, other_vpns};
+pub use routing::{app_rules, claimed_names, connect_map, other_vpns};
 pub use sstp::{sstp_packet, sstp_reply, sstp_session};
 pub use vici::vici_packet;
 
@@ -53,6 +53,7 @@ const MATERIAL: usize = 16 * 1024 + 1;
 const DNS: usize = mastervpn_core::domain::message::MAX_MESSAGE + 1;
 
 targets! {
+    app_rules: 16 * 1024,
     certificate_der: MATERIAL,
     certificate_pem: MATERIAL,
     claimed_names: 8 * 1024,

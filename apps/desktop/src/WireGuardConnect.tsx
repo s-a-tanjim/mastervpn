@@ -116,6 +116,7 @@ export function WireGuardConnect({
                   ? settingsList(destinations)
                   : null,
             domains: mode === "map" ? (routing?.domains ?? null) : null,
+            appRules: mode === "map" ? (routing?.appRules ?? null) : null,
             dns: {
               ...dns,
               ...(mode === "map" ? routing?.lookups : null),

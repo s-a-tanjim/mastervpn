@@ -32,6 +32,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
         other_vpns: Vec::new(),
+        app_rules: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: if static_challenge {
@@ -80,6 +81,7 @@ pub(super) fn check() {
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
         other_vpns: Vec::new(),
+        app_rules: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: "synthetic-code".to_owned().into(),
@@ -109,6 +111,7 @@ pub(super) fn check() {
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),

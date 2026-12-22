@@ -761,6 +761,7 @@ mod tests {
                 allow_legacy_crypto: protocol == "PPTP",
                 allow_lan: false,
                 other_vpns: Vec::new(),
+                app_rules: None,
                 destinations: destinations.iter().map(|value| (*value).into()).collect(),
                 domains,
                 dns,

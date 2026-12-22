@@ -37,6 +37,7 @@ impl ControllerClient for Fake {
             Command::Status {} => self.calls.lock().unwrap().push("status"),
             Command::Logs { .. } => panic!("log reads do not go through request"),
             Command::HostNetwork { .. } => panic!("edits do not go through request"),
+            Command::EnsureAppRules {} => panic!("connecting names the apps' mode itself"),
             Command::SetLockdown { .. } | Command::PauseLockdown { .. } => {
                 panic!("lockdown is not part of connecting")
             }
@@ -83,6 +84,7 @@ impl ControllerClient for Fake {
             checks: vec![],
             connection: snapshot.clone(),
             lockdown: None,
+            app_rules: None,
         })
     }
 }
@@ -116,6 +118,7 @@ fn input() -> OpenVpnConnectInput {
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
         other_vpns: Vec::new(),
+        app_rules: None,
         domains: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),

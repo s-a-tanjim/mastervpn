@@ -2,6 +2,9 @@
 use super::{EngineError, backend::trusted_program, process::run_helper_bounded, routing};
 use crate::other_vpns::{MAX_FOUND, OtherVpn};
 use ipnet::IpNet;
+use mastervpn_core::app_rules::{
+    APP_MARK, AppMode, AppRules, DIRECT_MARK, FLOW_BITS, TUNNEL_ONLY_MARK,
+};
 use mastervpn_core::domain::DomainRules;
 use mastervpn_core::openvpn::remote::{TransportProtocol, TransportTarget};
 use mastervpn_core::other_vpn::{OtherVpnProgram, TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK};
@@ -23,6 +26,8 @@ const CHAIN: &str = "egress";
 /// Marks the packets of IKEv2/L2TP/PPTP helpers that cannot mark their own
 /// sockets (xl2tpd, pptp), so they route off the tunnel (see `GuardRemote`).
 const MARK_CHAIN: &str = "mark_helpers";
+/// Notes the flows of apps that go direct (see `app_flows`).
+const APP_CHAIN: &str = "app_flows";
 /// The GRE protocol number, which PPTP's data channel uses.
 const GRE: u8 = 47;
 /// Answers this host's own off-tunnel DNS at once (see `reject_local_dns`).
@@ -86,6 +91,9 @@ pub(super) struct GuardPolicy {
     /// recovery always installs the guard without it.
     #[serde(skip)]
     sign_in: bool,
+    /// The user's apps set apart. Absent in older journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_rules: Option<AppRules>,
 }
 
 /// What an IKEv2, L2TP or PPTP session adds to the guard.
@@ -242,6 +250,7 @@ impl GuardPolicy {
             remote: None,
             other_vpns: Vec::new(),
             sign_in: false,
+            app_rules: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -261,6 +270,7 @@ impl GuardPolicy {
             remote: None,
             other_vpns: Vec::new(),
             sign_in: false,
+            app_rules: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -289,6 +299,7 @@ impl GuardPolicy {
             remote: Some(remote),
             other_vpns: Vec::new(),
             sign_in: false,
+            app_rules: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -347,6 +358,17 @@ impl GuardPolicy {
         self.other_vpns = pinned;
         self.validate()?;
         Ok(self)
+    }
+
+    /// Sets the user's apps apart; `None` for none.
+    pub fn with_app_rules(mut self, rules: Option<AppRules>) -> Result<Self, EngineError> {
+        self.app_rules = rules;
+        self.validate()?;
+        Ok(self)
+    }
+
+    pub fn app_rules(&self) -> Option<&AppRules> {
+        self.app_rules.as_ref()
     }
 
     /// Let the forwarder reach DNS servers outside the tunnel.
@@ -449,6 +471,9 @@ impl GuardPolicy {
                     .any(|other| other.interface == vpn.interface || other.index == vpn.index)
             })
         {
+            return Err(EngineError::InvalidConfiguration);
+        }
+        if self.app_rules.as_ref().is_some_and(|rules| !rules.valid()) {
             return Err(EngineError::InvalidConfiguration);
         }
         if let Some(domains) = &self.domains
@@ -586,6 +611,16 @@ impl GuardPolicy {
             );
         }
         if let Some(index) = index {
+            if self.app_mode() == Some(AppMode::Direct) {
+                rule(
+                    "app-direct",
+                    vec![
+                        equal(meta("mark"), json!(DIRECT_MARK)),
+                        equal(meta("oif"), json!(index)),
+                        json!({"drop": null}),
+                    ],
+                );
+            }
             let mut expressions = vec![equal(meta("oif"), json!(index))];
             if let Some(link) = self.link_name(id) {
                 expressions.push(equal(meta("oifname"), json!(link)));
@@ -634,6 +669,10 @@ impl GuardPolicy {
         for (tag, expressions) in self.other_vpn_rules() {
             rule(tag, expressions);
         }
+        for (tag, expressions) in self.app_mark_rules(id, index) {
+            rule(tag, expressions);
+        }
+        // After the apps' rules: a tunnel-only app does not use the window.
         if self.sign_in {
             for expressions in sign_in::pages() {
                 rule("sign-in", expressions);
@@ -741,7 +780,88 @@ impl GuardPolicy {
             self.accounting(&mut objects, id, index);
         }
         self.mark_helpers(&mut objects, id);
+        self.app_flows(&mut objects, id);
         objects
+    }
+
+    fn app_mode(&self) -> Option<AppMode> {
+        self.app_rules.as_ref().map(|rules| rules.mode)
+    }
+
+    /// Apps set apart, after the DNS drops and the other VPNs' rules, which
+    /// hold for them too. A mark alone passes nothing (CAP_NET_RAW is enough
+    /// to set one): a direct app's packet must belong to a flow `app_flows`
+    /// noted, and passes only while the session has its tunnel: until then, a
+    /// sign-in window included, the app is blocked like everything else. A
+    /// tunnel-only app's packet that did not leave through the tunnel goes
+    /// nowhere but to the networks left reachable.
+    fn app_mark_rules(&self, id: Uuid, index: Option<u32>) -> Vec<(&'static str, Vec<Value>)> {
+        let Some(apps) = &self.app_rules else {
+            return Vec::new();
+        };
+        match apps.mode {
+            AppMode::Direct if index.is_none() => Vec::new(),
+            AppMode::Direct => vec![(
+                "app-direct",
+                vec![
+                    equal(meta("mark"), json!(DIRECT_MARK)),
+                    equal(connection_mark(), json!(flow_mark(id))),
+                    json!({"accept": null}),
+                ],
+            )],
+            AppMode::TunnelOnly => {
+                let marked = || equal(meta("mark"), json!(TUNNEL_ONLY_MARK));
+                let mut rules: Vec<_> = apps
+                    .local
+                    .iter()
+                    .map(|network| {
+                        let family = if network.addr().is_ipv4() {
+                            "ip"
+                        } else {
+                            "ip6"
+                        };
+                        (
+                            "app-local",
+                            vec![
+                                marked(),
+                                equal(payload(family, "daddr"), element(*network)),
+                                json!({"accept": null}),
+                            ],
+                        )
+                    })
+                    .collect();
+                rules.push(("app-tunnel-only", vec![marked(), json!({"drop": null})]));
+                rules
+            }
+        }
+    }
+
+    /// Notes each flow in which a socket of the session's user sends with the
+    /// direct mark. The egress chain goes by that note rather than by the
+    /// socket's user, because the kernel still sends what an app wrote after
+    /// the app has closed its socket, and by then the packet has no user.
+    fn app_flows(&self, objects: &mut Vec<Value>, id: Uuid) {
+        let Some(apps) = self
+            .app_rules
+            .as_ref()
+            .filter(|apps| apps.mode == AppMode::Direct)
+        else {
+            return;
+        };
+        let table = table_name(id);
+        objects.push(
+            json!({"chain": {"family": "inet", "table": table, "name": APP_CHAIN,
+                "type": "filter", "hook": "output", "prio": -150, "policy": "accept"}}),
+        );
+        objects.push(json!({"rule": {
+            "family": "inet", "table": table, "chain": APP_CHAIN,
+            "comment": format!("mastervpn:{id}:app-flow"),
+            "expr": [
+                equal(meta("mark"), json!(DIRECT_MARK)),
+                equal(meta("skuid"), json!(apps.user)),
+                {"mangle": {"key": connection_mark(), "value": flow_mark(id)}},
+            ]
+        }}));
     }
 
     /// Mark helper transports early in output, so routing sends them off
@@ -1282,6 +1402,13 @@ pub(super) fn table_name(id: Uuid) -> String {
 
 fn meta(key: &str) -> Value {
     json!({"meta": {"key": key}})
+}
+fn connection_mark() -> Value {
+    json!({"ct": {"key": "mark"}})
+}
+/// The connection mark of this session's direct apps.
+fn flow_mark(id: Uuid) -> u32 {
+    APP_MARK | (routing::table_id(id).get() & FLOW_BITS)
 }
 fn payload(protocol: &str, field: &str) -> Value {
     json!({"payload": {"protocol": protocol, "field": field}})

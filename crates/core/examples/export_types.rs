@@ -1,3 +1,4 @@
+use mastervpn_core::app_rules::{AppKind, AppMode, AppRefusal, AppRulesStatus, InstalledApp};
 use mastervpn_core::connection::model::*;
 use mastervpn_core::domain::DomainExit;
 use mastervpn_core::host_edit::{self, *};
@@ -13,6 +14,11 @@ fn main() {
         Protocol::decl(),
         ControllerFeature::decl(),
         LockdownStatus::decl(),
+        AppMode::decl(),
+        AppRulesStatus::decl(),
+        AppKind::decl(),
+        AppRefusal::decl(),
+        InstalledApp::decl(),
         RoutingMode::decl(),
         StorageMode::decl(),
         ProxySummary::decl(),

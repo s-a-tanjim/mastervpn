@@ -118,6 +118,7 @@ mod tests {
                 checks: Vec::new(),
                 connection: Default::default(),
                 lockdown: lockdown.clone(),
+                app_rules: None,
             })
         }
     }

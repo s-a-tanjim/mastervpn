@@ -54,6 +54,7 @@ macro_rules! replays {
 }
 
 replays! {
+    app_rules,
     certificate_der,
     certificate_pem,
     claimed_names,

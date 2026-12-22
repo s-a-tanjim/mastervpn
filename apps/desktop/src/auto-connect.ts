@@ -497,6 +497,7 @@ export function autoConnectInput(
     allowLan: settings.allowLan,
     otherVpns,
     domains: mapped ? (routing?.domains ?? null) : null,
+    appRules: mapped ? (routing?.appRules ?? null) : null,
   };
   const choice = { ...dns, ...(mapped ? routing?.lookups : null) };
   const destinations = {

@@ -1,6 +1,7 @@
 use crate::input::Input;
 use ipnet::IpNet;
 use mastervpn_core::{
+    app_rules::{AppMode, AppRules},
     domain::{
         AutomaticNames, DomainExit, DomainPattern, DomainRules,
         lookup::{BLOCKED_ID, LookupRoutes, LookupTarget, NETWORK_ID, TUNNEL_ID},
@@ -11,7 +12,7 @@ use mastervpn_core::{
         Link, LinkRoute, MAX_PREFIXES, OtherVpnProgram, TAILSCALE_TABLE, detect, registry_name,
         takes_internet, valid_interface,
     },
-    policy::{RoutePlan, RouteSelection},
+    policy::{RoutePlan, RouteSelection, is_local_address},
 };
 use mastervpn_ipc::DomainSelection;
 use std::net::IpAddr;
@@ -202,4 +203,25 @@ pub fn other_vpns(data: &[u8]) -> bool {
         }
     }
     !found.is_empty()
+}
+
+/// Input: a session's app rules as JSON, as its journal keeps them. Accepted
+/// ones name an ordinary user and leave a tunnel-only app no public address.
+pub fn app_rules(data: &[u8]) -> bool {
+    let Ok(rules) = serde_json::from_slice::<AppRules>(data) else {
+        return false;
+    };
+    if !rules.valid() {
+        return false;
+    }
+    assert!(rules.user != 0);
+    assert!(rules.mode == AppMode::TunnelOnly || rules.local.is_empty());
+    for network in &rules.local {
+        assert!(is_local_address(network.network()) && is_local_address(network.broadcast()));
+    }
+    assert_eq!(
+        AppRules::new(rules.mode, rules.user, &rules.local).as_ref(),
+        Some(&rules)
+    );
+    true
 }

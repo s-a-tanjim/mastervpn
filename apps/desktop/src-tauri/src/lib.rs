@@ -1,3 +1,4 @@
+mod apps;
 mod auto_connect;
 mod background;
 mod controller_watch;
@@ -377,6 +378,7 @@ async fn connect_profile(
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
     if let Some(input) = input {
+        apps::prepare(input.app_rules).await?;
         network::connect_reviewed(state.inner().clone(), id, input).await
     } else {
         network::connect(state.inner().clone(), id).await
@@ -407,6 +409,7 @@ async fn connect_openvpn_profile(
     input: mastervpn_core::model::OpenVpnConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
+    apps::prepare(input.app_rules).await?;
     network::openvpn::connect(state.inner().clone(), id, input).await
 }
 
@@ -425,6 +428,7 @@ async fn connect_remote_access_profile(
     input: mastervpn_core::model::RemoteAccessConnectInput,
     state: State<'_, SharedState>,
 ) -> Result<RuntimeStatus, String> {
+    apps::prepare(input.app_rules).await?;
     network::remote_access::connect(state.inner().clone(), id, input).await
 }
 
@@ -511,6 +515,7 @@ fn controller_status(
         .as_ref()
         .ok()
         .and_then(|status| status.lockdown.clone());
+    let app_rules = result.as_ref().ok().and_then(|status| status.app_rules);
     let (connection, mut checks, controller_check) = match result {
         Ok(status) => (
             Some(status.connection),
@@ -557,6 +562,7 @@ fn controller_status(
         supported_features,
         connection,
         lockdown,
+        app_rules,
         checks,
         message: if available { "MasterVPN can connect through the system controller." }
             else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
@@ -665,7 +671,13 @@ pub fn run() {
             pause_lockdown,
             authentication_prompt,
             answer_authentication,
-            open_sign_in
+            open_sign_in,
+            apps::list_apps,
+            apps::app_icon,
+            apps::apps_outside,
+            apps::place_apps,
+            apps::hold_apps,
+            apps::open_app
         ])
         .build(tauri::generate_context!())
         .expect("MasterVPN could not start")
@@ -730,6 +742,7 @@ mod tests {
             checks: vec![],
             connection: reported.clone(),
             lockdown: None,
+            app_rules: None,
         }));
         assert!(status.controller_reachable);
         assert_eq!(

@@ -75,6 +75,7 @@ impl ControllerClient for Fake {
             checks: vec![],
             connection: self.snapshot.clone(),
             lockdown: None,
+            app_rules: None,
         })
     }
     async fn authentication(

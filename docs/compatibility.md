@@ -13,12 +13,14 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | Yes | CI only |
 | Beside another VPN | [See below](#other-vpn-software) | Not yet run | Not yet run |
+| Apps with their own exit | cgroup v2, kernel 5.8 or later, systemd user session ([details](routing-map.md#apps)) | Not planned | Not planned |
 | Block traffic without VPN | nftables, from boot | WFP, persistent | CI only (pf anchor, from daemon start) |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs.
 - **In development:** compiled and unit-tested by CI; never connected to a server.
 - **CI only:** a hosted Mac runs the smoke scripts in `scripts/macos` against test servers on the same machine. Never run on a real Mac.
+- Apps with their own exit need a signed kernel driver on Windows, because WFP filters can block an app's traffic but not send it another way, and Apple's Network Extension entitlement on macOS.
 - A routing map with hostnames is not offered on Connect when the controller lacks name rules. A map of networks only still is.
 
 ## Desktop features

@@ -5,10 +5,11 @@ use crate::other_vpns::Yield;
 use futures_util::{Stream, StreamExt};
 use ipnet::IpNet;
 use mastervpn_core::{
+    app_rules::{APP_RULE_PROTOCOL, AppMode, TUNNEL_ONLY_MARK},
     other_vpn::{
-        self, Detected, LinkRoute, PolicyRule, RuleSet, SESSION_PRIORITY, SESSION_PROTOCOL,
-        SESSION_TABLE, SESSION_TABLE_MASK, STRONGSWAN_TABLE, TAILSCALE_BYPASS_MARK,
-        TAILSCALE_MARK_MASK, TAILSCALE_SUBNET_MARK,
+        self, Detected, LinkRoute, MULLVAD_MARK, PolicyRule, RuleSet, SESSION_PRIORITY,
+        SESSION_PROTOCOL, SESSION_TABLE, SESSION_TABLE_MASK, STRONGSWAN_TABLE,
+        TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK, TAILSCALE_SUBNET_MARK,
     },
     policy::RoutePlan,
 };
@@ -40,24 +41,61 @@ const MAIN_TABLE: u32 = 254;
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(SESSION_PROTOCOL);
 const MAX_INSPECTED: usize = 8192;
 const DEADLINE: Duration = Duration::from_secs(5);
+/// The routing table of tunnel-only apps, and the metric of the unreachable
+/// default there: last, and still in place when the tunnel's link is gone.
+const APP_TABLE: u32 = TUNNEL_ONLY_MARK;
+const LAST_METRIC: u32 = u32::MAX;
+const APP_PROTOCOL: RouteProtocol = RouteProtocol::Other(APP_RULE_PROTOCOL);
 
 pub(super) fn table_id(id: Uuid) -> NonZeroU32 {
     NonZeroU32::new(SESSION_TABLE | (id.as_u128() as u32 & !SESSION_TABLE_MASK)).unwrap()
 }
 
 /// A new session's identity. Its mark never carries one of Tailscale's, which
-/// would take our transport for tailscaled's own packets.
+/// would take our transport for tailscaled's own packets, and is not
+/// Mullvad's.
 pub(super) fn session_id() -> Uuid {
     loop {
         let id = Uuid::new_v4();
-        if !carries_tailscale_mark(table_id(id).get()) {
+        if !taken(table_id(id).get()) {
             return id;
         }
     }
 }
 
-fn carries_tailscale_mark(mark: u32) -> bool {
-    [TAILSCALE_BYPASS_MARK, TAILSCALE_SUBNET_MARK].contains(&(mark & TAILSCALE_MARK_MASK))
+fn taken(mark: u32) -> bool {
+    mark == MULLVAD_MARK
+        || [TAILSCALE_BYPASS_MARK, TAILSCALE_SUBNET_MARK].contains(&(mark & TAILSCALE_MARK_MASK))
+}
+
+/// How the packets of apps set apart are routed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AppRoutes {
+    pub mode: AppMode,
+    /// The families the tunnel has an address in; a tunnel-only app has no
+    /// other way out.
+    pub ipv4: bool,
+    pub ipv6: bool,
+    /// What a tunnel-only app reaches as every other app does: the local
+    /// networks and those of other VPNs left reachable.
+    pub thrown: Vec<IpNet>,
+}
+
+impl AppRoutes {
+    fn carries(&self, family: AddressFamily) -> bool {
+        if family == AddressFamily::Inet {
+            self.ipv4
+        } else {
+            self.ipv6
+        }
+    }
+
+    /// One family's networks that leave the table of tunnel-only apps.
+    fn thrown(&self, family: AddressFamily) -> impl Iterator<Item = &IpNet> {
+        self.thrown
+            .iter()
+            .filter(move |network| address_family(network.addr()) == family)
+    }
 }
 
 /// Every rule and route the kernel listed for one check, per family.
@@ -154,11 +192,18 @@ impl LinuxRoutes {
     }
 
     /// Whether a session may start beside the rules and routes in place.
-    pub async fn available(&self, table: u32, plan: &RoutePlan) -> Result<(), EngineError> {
-        if plan
-            .destinations()
-            .iter()
-            .any(|prefix| prefix.addr().is_ipv4())
+    /// `apps`: whether it sets apps apart.
+    pub async fn available(
+        &self,
+        table: u32,
+        plan: &RoutePlan,
+        apps: bool,
+    ) -> Result<(), EngineError> {
+        if apps
+            || plan
+                .destinations()
+                .iter()
+                .any(|prefix| prefix.addr().is_ipv4())
         {
             check_reverse_path_filtering()?;
         }
@@ -174,7 +219,10 @@ impl LinuxRoutes {
             {
                 return Err(EngineError::RoutingConflict);
             }
-            if routes.iter().any(|route| route_table(route) == table) {
+            if routes
+                .iter()
+                .any(|route| [table, APP_TABLE].contains(&route_table(route)))
+            {
                 return Err(EngineError::RoutingConflict);
             }
             inventory.add(rules, routes);
@@ -274,6 +322,7 @@ impl LinuxRoutes {
         plan: &RoutePlan,
         learned: Option<&LearnedRoutes>,
         yielded: &Yield,
+        apps: Option<&AppRoutes>,
     ) -> Result<(), EngineError> {
         // Populate the table before making it reachable from policy rules.
         for network in yielded.thrown() {
@@ -291,20 +340,49 @@ impl LinuxRoutes {
             let message = blocked_route_message(table, prefix.addr(), prefix.prefix_len())?;
             self.add_route(message, true).await?;
         }
+        if let Some(apps) = apps {
+            self.apply_apps(index, apps).await?;
+        }
         for (_, family) in families() {
             if needs_rule(plan, learned.is_some(), family) {
-                let mut request = self.handle.rule().add();
-                *request.message_mut() = rule_message(family, table);
-                self.bounded(
-                    async { request.execute().await.map_err(|_| EngineError::Netlink) },
-                    true,
-                )
-                .await?;
+                self.add_rule(rule_message(family, table)).await?;
             }
         }
-        self.verify(index, table, plan, learned, yielded)
+        self.verify(index, table, plan, learned, yielded, apps)
             .await
             .map(|_| ())
+    }
+
+    async fn add_rule(&self, message: RuleMessage) -> Result<(), EngineError> {
+        let mut request = self.handle.rule().add();
+        *request.message_mut() = message;
+        self.bounded(
+            async { request.execute().await.map_err(|_| EngineError::Netlink) },
+            true,
+        )
+        .await
+    }
+
+    /// The marked packets' rules, and the table of tunnel-only apps first.
+    async fn apply_apps(&self, index: u32, apps: &AppRoutes) -> Result<(), EngineError> {
+        for (_, family) in families() {
+            if apps.mode == AppMode::TunnelOnly {
+                let default = default_network(family);
+                self.add_route(last_route_message(default)?, true).await?;
+                for network in apps.thrown(family) {
+                    self.add_route(throw_route_message(APP_TABLE, *network)?, true)
+                        .await?;
+                }
+                if apps.carries(family) {
+                    let message = route_message(index, APP_TABLE, default.addr(), 0)?;
+                    self.add_route(message, true).await?;
+                }
+            }
+            for rule in apps.mode.rules() {
+                self.add_rule(app_rule_message(family, rule)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Host routes for addresses the forwarder learned: through the tunnel,
@@ -334,11 +412,13 @@ impl LinuxRoutes {
         plan: &RoutePlan,
         learned: Option<&LearnedRoutes>,
         yielded: &Yield,
+        apps: Option<&AppRoutes>,
     ) -> Result<Inventory, EngineError> {
-        if plan
-            .destinations()
-            .iter()
-            .any(|prefix| prefix.addr().is_ipv4())
+        if apps.is_some()
+            || plan
+                .destinations()
+                .iter()
+                .any(|prefix| prefix.addr().is_ipv4())
         {
             check_reverse_path_filtering()?;
         }
@@ -376,11 +456,17 @@ impl LinuxRoutes {
             // Tailscale's own rules may come and go: whatever they divert, the
             // guard lets out only what it pinned.
             if foreign_rules(
-                rules.iter().filter(|rule| !owns_rule(rule, table)),
+                rules.iter().filter(|rule| {
+                    !owns_rule(rule, table)
+                        && !apps.is_some_and(|apps| owns_app_rule(rule, apps.mode))
+                }),
                 ipsec_idle(&all_routes),
             )
             .is_none()
             {
+                return Err(EngineError::RoutingVerification);
+            }
+            if !apps_match(&rules, &all_routes, index, family, apps) {
                 return Err(EngineError::RoutingVerification);
             }
             let relevant: Vec<_> = rules
@@ -474,8 +560,8 @@ impl LinuxRoutes {
     }
 
     /// Removes the owned policy rules, then the owned unreachable and throw
-    /// routes, which are not tied to a link. Tunnel routes disappear with
-    /// their link instead.
+    /// routes, which are not tied to a link, those for apps included. Tunnel
+    /// routes disappear with their link instead.
     pub async fn remove_rules(&self, table: u32) -> Result<(), EngineError> {
         self.remove_policy_rules(table).await?;
         for (_, family) in families() {
@@ -483,7 +569,7 @@ impl LinuxRoutes {
                 .routes(family, false)
                 .await?
                 .into_iter()
-                .filter(|route| owns_blocked_route(route, table))
+                .filter(|route| outlives_link(route, table))
                 .collect();
             for route in blocked {
                 let result = self
@@ -507,7 +593,7 @@ impl LinuxRoutes {
                 .routes(family, false)
                 .await?
                 .iter()
-                .any(|route| owns_blocked_route(route, table))
+                .any(|route| outlives_link(route, table))
             {
                 return Err(EngineError::CleanupIncomplete);
             }
@@ -520,9 +606,12 @@ impl LinuxRoutes {
             let rules = self.rules(version.clone(), false).await?;
             let relevant: Vec<_> = rules
                 .into_iter()
-                .filter(|rule| rule_table(rule) == table)
+                .filter(|rule| of_session(rule, table))
                 .collect();
-            if relevant.iter().any(|rule| !owns_rule(rule, table)) {
+            if relevant
+                .iter()
+                .any(|rule| rule_table(rule) == table && !owns_rule(rule, table))
+            {
                 return Err(EngineError::OwnershipChanged);
             }
             for rule in relevant {
@@ -544,7 +633,7 @@ impl LinuxRoutes {
                         .rules(version.clone(), false)
                         .await?
                         .iter()
-                        .any(|rule| rule_table(rule) == table)
+                        .any(|rule| of_session(rule, table))
                 {
                     return result;
                 }
@@ -553,7 +642,7 @@ impl LinuxRoutes {
                 .rules(version, false)
                 .await?
                 .iter()
-                .any(|rule| rule_table(rule) == table)
+                .any(|rule| of_session(rule, table))
             {
                 return Err(EngineError::CleanupIncomplete);
             }
@@ -567,12 +656,12 @@ impl LinuxRoutes {
                 .rules(version, false)
                 .await?
                 .iter()
-                .any(|rule| rule_table(rule) == table)
+                .any(|rule| of_session(rule, table))
                 || self
                     .routes(family, false)
                     .await?
                     .iter()
-                    .any(|route| route_table(route) == table)
+                    .any(|route| [table, APP_TABLE].contains(&route_table(route)))
             {
                 // Routes attached to our link disappear with that link. Anything
                 // remaining is an unexpected object; preserve it for inspection.
@@ -642,6 +731,131 @@ fn rule_message(family: AddressFamily, table: u32) -> RuleMessage {
     message
 }
 
+fn app_rule_message(family: AddressFamily, rule: &PolicyRule) -> RuleMessage {
+    let mut message = RuleMessage::default();
+    message.header.family = family;
+    message.attributes = vec![
+        RuleAttribute::Priority(rule.priority),
+        RuleAttribute::Protocol(APP_PROTOCOL),
+    ];
+    if let Some((mark, mask)) = rule.mark {
+        message.attributes.push(RuleAttribute::FwMark(mark));
+        message.attributes.push(RuleAttribute::FwMask(mask));
+    }
+    match rule.action {
+        other_vpn::RuleAction::Lookup(table) => {
+            message.header.action = RuleAction::ToTable;
+            message.attributes.push(RuleAttribute::Table(table));
+        }
+        other_vpn::RuleAction::Unreachable => message.header.action = RuleAction::Unreachable,
+    }
+    message
+}
+
+/// One of the rules `mode` adds.
+fn owns_app_rule(rule: &RuleMessage, mode: AppMode) -> bool {
+    app_policy(rule).is_some_and(|policy| mode.rules().contains(&policy))
+}
+
+fn app_policy(rule: &RuleMessage) -> Option<PolicyRule> {
+    let view = RuleView::parse(rule)?;
+    if view.protocol != Some(APP_PROTOCOL) {
+        return None;
+    }
+    view.policy(rule)
+}
+
+/// A rule cleanup takes away: the session's own, or one for apps, whichever
+/// kind an earlier run set apart.
+fn of_session(rule: &RuleMessage, table: u32) -> bool {
+    rule_table(rule) == table
+        || owns_app_rule(rule, AppMode::Direct)
+        || owns_app_rule(rule, AppMode::TunnelOnly)
+}
+
+/// One family's rules and table for apps are exactly what `apps` asks for.
+fn apps_match(
+    rules: &[RuleMessage],
+    routes: &[RouteMessage],
+    index: u32,
+    family: AddressFamily,
+    apps: Option<&AppRoutes>,
+) -> bool {
+    let routes: Vec<_> = routes
+        .iter()
+        .filter(|route| route_table(route) == APP_TABLE)
+        .collect();
+    let Some(apps) = apps else {
+        return routes.is_empty();
+    };
+    let present: Vec<PolicyRule> = rules
+        .iter()
+        .filter_map(app_policy)
+        .filter(|rule| apps.mode.rules().contains(rule))
+        .collect();
+    if present.len() != apps.mode.rules().len()
+        || !apps.mode.rules().iter().all(|rule| present.contains(rule))
+    {
+        return false;
+    }
+    if apps.mode == AppMode::Direct {
+        return routes.is_empty();
+    }
+    let default = default_network(family);
+    let ipv4 = default.addr().is_ipv4();
+    let is_default = |identity: Option<(Option<IpAddr>, bool, u8)>| {
+        identity.is_some_and(|(destination, of_ipv4, length)| {
+            of_ipv4 == ipv4
+                && length == 0
+                && destination.is_none_or(|address| address == default.addr())
+        })
+    };
+    let (last, rest): (Vec<&RouteMessage>, Vec<&RouteMessage>) =
+        routes.into_iter().partition(|route| {
+            route.header.kind == RouteType::Unreachable
+                && is_default(detached_route_identity(route, APP_TABLE, LAST_METRIC))
+        });
+    let thrown: Vec<IpNet> = apps.thrown(family).copied().collect();
+    let tunnel: &[IpNet] = if apps.carries(family) {
+        &[default]
+    } else {
+        &[]
+    };
+    last.len() == 1
+        && table_matches(
+            &rest,
+            index,
+            APP_TABLE,
+            &Wanted {
+                expected: tunnel,
+                blocked: &[],
+                tunnel: &[],
+                direct: &[],
+                handed_back: &thrown,
+            },
+        )
+}
+
+fn default_network(family: AddressFamily) -> IpNet {
+    let address: IpAddr = if family == AddressFamily::Inet {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    };
+    IpNet::new(address, 0).expect("a zero-length prefix")
+}
+
+/// The end of the table of tunnel-only apps.
+fn last_route_message(default: IpNet) -> Result<RouteMessage, EngineError> {
+    let mut message = blocked_route_message(APP_TABLE, default.addr(), 0)?;
+    for attribute in &mut message.attributes {
+        if let RouteAttribute::Priority(metric) = attribute {
+            *metric = LAST_METRIC;
+        }
+    }
+    Ok(message)
+}
+
 fn route_message(
     index: u32,
     table: u32,
@@ -687,6 +901,11 @@ fn owns_blocked_route(route: &RouteMessage, table: u32) -> bool {
         && route.header.protocol == PROTOCOL
 }
 
+/// Such a route in the session's table or in that of tunnel-only apps.
+fn outlives_link(route: &RouteMessage, table: u32) -> bool {
+    owns_blocked_route(route, table) || owns_blocked_route(route, APP_TABLE)
+}
+
 fn needs_rule(plan: &RoutePlan, domains: bool, family: AddressFamily) -> bool {
     domains
         || plan
@@ -726,7 +945,11 @@ fn matches_blocked_route(route: &RouteMessage, table: u32, address: IpAddr, pref
 
 #[cfg(test)]
 fn matches_detached_route(route: &RouteMessage, table: u32, address: IpAddr, prefix: u8) -> bool {
-    identity_is(detached_route_identity(route, table), address, prefix)
+    identity_is(
+        detached_route_identity(route, table, METRIC),
+        address,
+        prefix,
+    )
 }
 
 /// One family's routes the session table must hold, exactly.
@@ -798,7 +1021,7 @@ fn route_key(route: &RouteMessage, index: u32, table: u32) -> Option<RouteKey> {
     if let Some((destination, ipv4, prefix)) = tunnel_route_identity(route, index, table) {
         return Some((RouteKind::Tunnel, ipv4, prefix, destination));
     }
-    let (destination, ipv4, prefix) = detached_route_identity(route, table)?;
+    let (destination, ipv4, prefix) = detached_route_identity(route, table, METRIC)?;
     let kind = match route.header.kind {
         RouteType::Throw => RouteKind::Throw,
         RouteType::Unreachable => RouteKind::Unreachable,
@@ -876,7 +1099,11 @@ fn tunnel_route_identity(
 }
 
 /// Like [`tunnel_route_identity`], for an owned unreachable or throw route.
-fn detached_route_identity(route: &RouteMessage, table: u32) -> Option<(Option<IpAddr>, bool, u8)> {
+fn detached_route_identity(
+    route: &RouteMessage,
+    table: u32,
+    wanted_metric: u32,
+) -> Option<(Option<IpAddr>, bool, u8)> {
     let ipv4 = route_family(route)?;
     if !owns_blocked_route(route, table)
         || route.header.source_prefix_length != 0
@@ -908,7 +1135,7 @@ fn detached_route_identity(route: &RouteMessage, table: u32) -> Option<(Option<I
         }
     }
     let prefix = route.header.destination_prefix_length;
-    (metric == Some(METRIC) && (destination.is_some() || prefix == 0)).then_some((
+    (metric == Some(wanted_metric) && (destination.is_some() || prefix == 0)).then_some((
         destination,
         ipv4,
         prefix,

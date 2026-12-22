@@ -53,7 +53,7 @@ The package installs the desktop app and the MasterVPN service, which owns route
 
 1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add IKEv2, L2TP, PPTP or SSTP**. Keys and passwords go to the system keychain.
 2. **Connect** with your saved routing map, all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations.
-3. **Route** (optional). On **Routing**, send hostnames, networks or [service groups](docs/routing-groups.md) through the tunnel, a specific profile or direct ([routing map](docs/routing-map.md)).
+3. **Route** (optional). On **Routing**, send hostnames, networks or [service groups](docs/routing-groups.md) through the tunnel, a specific profile or direct ([routing map](docs/routing-map.md)). On Linux, chosen apps can have an exit of their own.
 
 While connected, a firewall guard keeps protected traffic inside the tunnel. If the connection drops, that traffic stays blocked while MasterVPN retries, up to five times.
 

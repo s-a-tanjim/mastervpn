@@ -1,5 +1,6 @@
 //! Linux networking adapters and lifecycle execution, exposed only through
 //! isolated labs until native qualification and production IPC integration.
+pub(crate) mod app_rules;
 pub(crate) mod backend;
 mod bootstrap;
 mod deployment;
@@ -29,6 +30,7 @@ use crate::other_vpns::{OtherVpn, OtherVpns};
 use firewall::GuardPolicy;
 use journal::Journal;
 use mastervpn_core::{
+    app_rules::AppRules,
     policy::{DnsPlan, RoutePlan, RouteSelection},
     wireguard::WireGuardConfig,
 };
@@ -113,6 +115,8 @@ pub enum EngineError {
     OtherVpnChanged,
     #[error("A VPN to keep reachable takes too many networks or too much of the Internet.")]
     OtherVpnTooWide,
+    #[error("The sockets of the apps set apart could not be marked.")]
+    AppRules,
     #[error("The nftables helper is missing or fails ownership/permissions checks.")]
     FirewallHelperUnavailable,
     #[error("The existing firewall state conflicts with the requested traffic guard.")]
@@ -239,6 +243,16 @@ trait Backend {
     /// The other VPNs the next connection keeps reachable. Test backends
     /// ignore them.
     fn set_other_vpns(&mut self, _others: std::sync::Arc<OtherVpns>) {}
+    /// The apps the next connection sets apart; `None` for none. Test
+    /// backends ignore them.
+    fn set_app_rules(&mut self, _rules: Option<AppRules>) {}
+    /// Those apps, for the session's guard.
+    fn app_rules(&self) -> Option<AppRules> {
+        None
+    }
+    /// The tunnel's own addresses, before its routes: a tunnel-only app can
+    /// use no other family.
+    fn app_families(&mut self, _addresses: &[ipnet::IpNet]) {}
     /// Finds other VPN software and pins what the session's guard says about
     /// each; the same answer for every retry of a connection. Every engine
     /// calls it before it looks up the server's name, which other software
@@ -421,7 +435,11 @@ impl<B: Backend> Device<B> {
             self.backend.routes_available(table.get(), plan).await?;
         }
         let guard = match guard {
-            Some(guard) => Some(guard.with_other_vpns(self.backend.pin_other_vpns().await?)?),
+            Some(guard) => Some(
+                guard
+                    .with_other_vpns(self.backend.pin_other_vpns().await?)?
+                    .with_app_rules(self.backend.app_rules())?,
+            ),
             None => None,
         };
         if retry && (guard.is_none() || guard != self.guard) {
@@ -503,6 +521,7 @@ impl<B: Backend> Device<B> {
             self.index = Some(identity.index);
             self.journal.record_index(identity.index)?;
             self.backend.configure(&self.name, payload).await?;
+            self.backend.app_families(&addresses);
             // Every later mutation addresses the checked kernel index, not an
             // interface name that another network manager could have replaced.
             for address in addresses {

@@ -455,6 +455,7 @@ fn request(document: serde_json::Value) -> Configuration {
             allow_legacy_crypto: false,
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             destinations: vec!["0.0.0.0/0".into()],
             domains: None,
             dns: None,

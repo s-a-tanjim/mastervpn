@@ -110,6 +110,7 @@ Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads u
 | `connect_map` | The routing map of a connect request: names, networks, resolvers and what is wired to them |
 | `host_edit` | The wanted settings of one of this computer's connections |
 | `claimed_names` | Domains that a VPN server, a DHCP server or another VPN claims |
+| `app_rules` | Whose apps a session sets apart, as its journal keeps it |
 | `other_vpns` | Interfaces and routes of other VPN software |
 | `dns_query`, `dns_answer` | Messages the DNS forwarder reads |
 | `vici_packet` | charon's replies and events |
@@ -186,6 +187,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard and OpenVPN |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
 | [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
+| [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |
 | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `gateway-change`, `os-doh*` |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe and the data directory against other local users |
@@ -204,6 +206,14 @@ For a Windows client VM, on the host and on the server VM (`RA_MODE=vm`):
 scripts/windows/router-vms.py create chr && scripts/windows/router-vms.py start chr   # host
 sudo RA_MODE=vm python3 independent-peer.py up --server chr > up.log 2>&1              # server VM
 scripts/windows/router-vms.py clean                                                   # host, at the end
+```
+
+**App rules.** Runs the installed controller between two exits in namespaces, with apps of two test users, and reads from packet sockets which link each probe left by. It turns lockdown on for one case and kills the controller in another. `--desktop-tests` adds the desktop's own way to open an app, `--service-tests` a helper's try at `bpf(2)`. The cases `engines` and `sign_in` start `remote-access-peer.sh` themselves; `list` names the cases and `clean` undoes a run that was interrupted.
+
+```sh
+cargo test -p mastervpn-desktop -p mastervpn-service --lib --locked --no-run   # prints the paths of the test programs
+sudo scripts/linux/app-rules-smoke.py run --desktop-tests target/debug/deps/mastervpn_desktop_lib-<hash> \
+  --service-tests target/debug/deps/mastervpn_service-<hash> --output /var/tmp/app-rules-results
 ```
 
 Changes to these need the platform's other smokes too, since every session uses them:

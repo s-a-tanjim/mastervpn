@@ -77,6 +77,7 @@ async function fixture(page: Page) {
       supportedProtocols: ["OpenVPN"],
       unavailableProtocols: [],
       supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+      appRules: null,
       checks: [],
       message: "Experimental Linux lab mode.",
       connection: structuredClone(snapshot),

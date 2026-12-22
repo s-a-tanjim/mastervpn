@@ -247,7 +247,11 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.policy = self.journal.prepare_remote_retry()?;
         } else {
             let pinned = self.backend.pin_other_vpns().await?;
-            self.policy = self.policy.clone().with_other_vpns(pinned)?;
+            self.policy = self
+                .policy
+                .clone()
+                .with_other_vpns(pinned)?
+                .with_app_rules(self.backend.app_rules())?;
             self.backend.guard_available(self.id).await?;
             self.current()?;
             let remote = RemoteRecord {
@@ -764,6 +768,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
         };
         LinkBackend::set_cancellation(backend, cancel.clone());
         backend.set_other_vpns(config.other_vpns.clone());
+        backend.set_app_rules(config.app_rules.clone());
         backend.pin_other_vpns().await?;
         let server = self.server(config, clean, &cancel).await?;
         let fresh = match &self.state {

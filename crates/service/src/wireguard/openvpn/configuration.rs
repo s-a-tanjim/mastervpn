@@ -28,6 +28,8 @@ pub struct Configuration {
     pub(super) domains: Option<Arc<DomainState>>,
     /// Other VPN software to keep reachable.
     pub(super) other_vpns: Arc<OtherVpns>,
+    /// The user's apps set apart; set by the controller, which knows the user.
+    pub(crate) app_rules: Option<mastervpn_core::app_rules::AppRules>,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
     pub(super) dns_servers: Vec<std::net::IpAddr>,
     username: Zeroizing<String>,
@@ -149,6 +151,7 @@ impl Configuration {
             routes,
             domains,
             other_vpns,
+            app_rules: None,
             dns_servers,
             username: input.username,
             password: input.password,
@@ -285,6 +288,7 @@ mod tests {
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),

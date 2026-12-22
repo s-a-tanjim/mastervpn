@@ -62,6 +62,7 @@ const failed: RuntimeStatus = {
   supportedProtocols: ["WireGuard"],
   unavailableProtocols: [],
   supportedFeatures: [],
+  appRules: null,
   checks: [],
   message: "Test",
   lockdown: null,

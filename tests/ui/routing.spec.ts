@@ -1,5 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type {
+  AppMode,
+  AppRulesStatus,
   ConnectionSnapshot,
   DnsChoice,
   DomainRulesInput,
@@ -7,6 +9,7 @@ import type {
   HostEditState,
   HostNetwork,
   HostRoute,
+  InstalledApp,
   RuntimeStatus,
   SessionDns,
 } from "../../apps/desktop/src/bindings/models";
@@ -20,7 +23,17 @@ declare global {
       domains: DomainRulesInput | null;
       dns: DnsChoice;
       otherVpns: string[];
+      appRules: AppMode | null;
     }>;
+    /** A controller that sets apps apart, and this computer's apps. */
+    __APPS__?: {
+      installed: InstalledApp[];
+      /** By app; the others have none. */
+      icons: Record<string, string>;
+      outside: string[];
+      calls: [command: string, args: unknown][];
+      status: AppRulesStatus | null;
+    };
     /** The DNS a session reports; none unless a test sets it. */
     __SESSION_DNS__?: SessionDns;
     /** A controller that builds no DNS routes. */
@@ -112,7 +125,9 @@ async function routingFixture(page: Page, others: string[] = []) {
         "dnsServers",
         "otherVpns",
         ...(window.__NO_DNS_ROUTES__ ? [] : ["dnsRoutes"]),
+        ...(window.__APPS__ ? ["appRules"] : []),
       ],
+      appRules: window.__APPS__?.status ?? null,
       controllerReachable: true,
       checks: [],
       connection: structuredClone(snapshot),
@@ -139,6 +154,17 @@ async function routingFixture(page: Page, others: string[] = []) {
               };
             case "host_network":
               return structuredClone(window.__HOST_NETWORK__ ?? null);
+            case "list_apps":
+              return structuredClone(window.__APPS__!.installed);
+            case "app_icon":
+              return window.__APPS__?.icons[String(args?.id)] ?? null;
+            case "apps_outside":
+              return structuredClone(window.__APPS__!.outside);
+            case "place_apps":
+            case "hold_apps":
+            case "open_app":
+              window.__APPS__!.calls.push([command, structuredClone(args)]);
+              return null;
             case "direct_statistics":
               return {
                 interface: "eth0",
@@ -160,6 +186,7 @@ async function routingFixture(page: Page, others: string[] = []) {
                 domains: DomainRulesInput | null;
                 dns: DnsChoice;
                 otherVpns: string[];
+                appRules: AppMode | null;
               };
               if (!byId(args.id) || input.expectedRevision !== 1)
                 throw "Review the current profile first.";
@@ -168,6 +195,7 @@ async function routingFixture(page: Page, others: string[] = []) {
                 domains: input.domains,
                 dns: input.dns,
                 otherVpns: input.otherVpns,
+                appRules: input.appRules,
               });
               snapshot = {
                 ...idle,
@@ -2098,4 +2126,201 @@ test("nothing in the editor, its review or the countdown is cut off", async ({
   await computer.getByRole("button", { name: "Apply" }).click();
   await expect(computer.getByRole("status")).toBeVisible();
   await fits();
+});
+
+/** Apps of every kind, on a controller that can set them apart. */
+async function appsFixture(page: Page) {
+  await routingFixture(page);
+  await page.addInitScript(() => {
+    const app = (
+      id: string,
+      name: string,
+      kind: InstalledApp["kind"] = "native",
+      refusal: InstalledApp["refusal"] = null,
+    ) => ({ id, name, kind, refusal });
+    window.__APPS__ = {
+      installed: [
+        app("org.example.Browser", "Browser"),
+        app("org.example.Chat", "Chat", "flatpak"),
+        app("player_player", "Music player with a rather long name", "snap"),
+        app("org.example.Monitor", "System monitor", "native", "terminal"),
+      ],
+      icons: {
+        "org.example.Browser": `data:image/svg+xml;base64,${btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="teal"/></svg>')}`,
+      },
+      outside: [],
+      calls: [],
+      status: null,
+    };
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  return page.getByRole("region", { name: "Routing map" });
+}
+const appCalls = (page: Page) => page.evaluate(() => window.__APPS__!.calls);
+
+test("chosen apps leave the other way than everything else", async ({
+  page,
+}) => {
+  const map = await appsFixture(page);
+  await map.getByRole("button", { name: "Add app" }).click();
+  const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
+  const installed = apps.getByRole("group", { name: "Installed apps" });
+  await expect(installed.getByRole("button")).toHaveCount(4);
+  await expect(installed.locator("img")).toHaveCount(1);
+  await expect(
+    installed.getByRole("button", { name: "System monitor" }),
+  ).toBeDisabled();
+  await installed.getByRole("button", { name: "Browser" }).click();
+  await apps.getByLabel("Add app").fill("cha");
+  await apps.getByLabel("Add app").press("Enter");
+  const chosen = apps.getByRole("group", { name: "Chosen apps" });
+  await expect(chosen.locator(".routing-app")).toHaveCount(2);
+  await expect(apps.locator(".routing-via")).toHaveText("Direct");
+  await expect(map.locator('.routing-wire[data-exit="direct"]')).toHaveCount(1);
+  // Only the saved map decides where an app opens.
+  const open = apps.getByRole("button", { name: "Open Browser" });
+  await expect(open).toBeDisabled();
+  await map.getByRole("button", { name: "Save routing" }).click();
+  await expect
+    .poll(async () => (await appCalls(page)).at(-1))
+    .toEqual([
+      "place_apps",
+      { ids: ["org.example.Browser", "org.example.Chat"], mode: "direct" },
+    ]);
+  if ((await apps.getAttribute("data-open")) === null)
+    await apps.locator(".routing-node-face").click();
+  await open.click();
+  await expect
+    .poll(async () => (await appCalls(page)).at(-1))
+    .toEqual(["open_app", { id: "org.example.Browser", mode: "direct" }]);
+  await page.evaluate(() => (window.__APPS__!.outside = ["org.example.Chat"]));
+  await expect(chosen.getByText("Restart needed")).toHaveCount(1, {
+    timeout: 8000,
+  });
+
+  // Everything else direct: the same apps now use the tunnel alone.
+  await map
+    .locator(".routing-fallback")
+    .getByRole("button", { name: /Everything else/ })
+    .click();
+  await map.getByRole("radio", { name: "Direct" }).click();
+  await expect(apps.locator(".routing-via")).toHaveText("Tunnel");
+});
+
+test("a connection says which apps are set apart, and lost apps are held again", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      "mastervpn-routing-map",
+      JSON.stringify({
+        fallback: "direct",
+        rules: [
+          { id: "lab", name: "Lab", networks: "10.8.0.0/16", exit: "tunnel" },
+        ],
+        apps: [{ id: "org.example.Browser", name: "Browser" }],
+      }),
+    ),
+  );
+  const map = await appsFixture(page);
+  const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
+  await expect(apps).toContainText("Open from MasterVPN");
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await page.evaluate(
+    () => (window.__APPS__!.status = { mode: "tunnelOnly", attached: false }),
+  );
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+  expect(call.appRules).toBe("tunnelOnly");
+  await expect
+    .poll(async () => (await appCalls(page)).map(([command]) => command))
+    .toContain("hold_apps");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  // Only once asking again has not helped.
+  await expect(apps.getByText("Not applied")).toBeVisible({ timeout: 9000 });
+  await page.evaluate(() => (window.__APPS__!.status!.attached = true));
+  await expect(apps.getByText("Not applied")).toBeHidden({ timeout: 9000 });
+  await expect(
+    map.locator(".routing-state").getByText("In use", { exact: true }),
+  ).toBeVisible();
+});
+
+test("without the feature a map with apps is not used, and they can be removed", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      "mastervpn-routing-map",
+      JSON.stringify({
+        fallback: "tunnel",
+        rules: [],
+        apps: [{ id: "org.example.Browser", name: "Browser" }],
+      }),
+    ),
+  );
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  await expect(
+    map.locator(".routing-state").getByText("App rules unsupported"),
+  ).toBeVisible();
+  const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
+  await expect(apps.getByText("App rules unsupported")).toBeVisible();
+  await apps.locator(".routing-node-face").click();
+  await expect(apps.getByLabel("Add app")).toHaveCount(0);
+  await expect(apps.getByRole("button", { name: /^Open/ })).toHaveCount(0);
+  await expect(apps.getByText("Not installed")).toHaveCount(0);
+  await apps.getByRole("button", { name: "Remove Browser" }).click();
+  await expect(apps).toHaveCount(0);
+  await expect(map.getByText("App rules unsupported")).toHaveCount(0);
+  await expect(map.getByRole("button", { name: /app/i })).toHaveCount(0);
+});
+
+test("the apps card fits every width", async ({ page }) => {
+  const map = await appsFixture(page);
+  await map.getByRole("button", { name: "Add app" }).click();
+  const apps = map.locator(".routing-rule").filter({ hasText: "Apps" });
+  for (const name of ["Browser", "cha", "mus"]) {
+    await apps.getByLabel("Add app").fill(name);
+    await apps.getByLabel("Add app").press("Enter");
+  }
+  await page.evaluate(
+    () =>
+      (window.__APPS__!.outside = [
+        "org.example.Browser",
+        "org.example.Chat",
+        "player_player",
+      ]),
+  );
+  await map.getByRole("button", { name: "Save routing" }).click();
+  if ((await apps.getAttribute("data-open")) === null)
+    await apps.locator(".routing-node-face").click();
+  await expect(apps.getByText("Restart needed")).toHaveCount(3, {
+    timeout: 8000,
+  });
+  for (const width of [1180, 900, 780, 480]) {
+    await page.setViewportSize({ width, height: 900 });
+    const cut = await apps.evaluate((card) => {
+      const edge = card.getBoundingClientRect().right;
+      return [...card.querySelectorAll<HTMLElement>(".routing-app *")]
+        .filter((item) => item.getBoundingClientRect().right > edge)
+        .map((item) => item.textContent);
+    });
+    expect(cut, `at ${width}`).toEqual([]);
+    // A name keeps 88px, or all it needs, whatever tags it has.
+    const names = await apps
+      .locator(".routing-app-name")
+      .evaluateAll((all) =>
+        all.map((name) => name.clientWidth >= Math.min(88, name.scrollWidth)),
+      );
+    expect(names, `at ${width}`).toEqual([true, true, true]);
+    await apps.screenshot({
+      path: test.info().outputPath(`apps-${width}.png`),
+    });
+  }
 });

@@ -34,6 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import independent_cases  # noqa: E402
 import independent_servers  # noqa: E402
+import app_leftovers  # noqa: E402
 import ipc_client  # noqa: E402
 import router_cases  # noqa: E402
 import split_dns_cases  # noqa: E402
@@ -255,7 +256,7 @@ def leftovers():
     state = sh("ip", "xfrm", "state").strip()
     if state:
         problems.append(f"xfrm state: {state[:160]}")
-    return problems
+    return problems + app_leftovers.found()
 
 
 def download(url, timeout=90):

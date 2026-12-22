@@ -793,15 +793,17 @@ fn a_yielded_network_leaves_the_tunnel_table_but_the_sessions_resolver_stays() {
 }
 
 #[test]
-fn a_sessions_mark_is_never_one_of_tailscales() {
+fn a_sessions_mark_is_never_one_of_tailscales_or_mullvads() {
     for id in [0x0008_1234u128, 0x0004_0000] {
-        assert!(carries_tailscale_mark(table_id(Uuid::from_u128(id)).get()));
+        assert!(taken(table_id(Uuid::from_u128(id)).get()));
     }
-    assert!(!carries_tailscale_mark(
-        table_id(Uuid::from_u128(0x0018_0000)).get()
-    ));
+    let mullvad = Uuid::from_u128((MULLVAD_MARK & !SESSION_TABLE_MASK).into());
+    assert_eq!(table_id(mullvad).get(), MULLVAD_MARK);
+    assert!(taken(MULLVAD_MARK));
+    assert!(!taken(MULLVAD_MARK + 1));
+    assert!(!taken(table_id(Uuid::from_u128(0x0018_0000)).get()));
     for _ in 0..2000 {
-        assert!(!carries_tailscale_mark(table_id(session_id()).get()));
+        assert!(!taken(table_id(session_id()).get()));
     }
 }
 
@@ -843,4 +845,115 @@ fn an_added_resolvers_link_is_the_main_tables_best_route_and_never_a_vpns() {
     assert_eq!(link("203.0.113.53"), Some(2));
     assert_eq!(link("2001:db8::53"), Some(5));
     assert_eq!(link("2001:db9::53"), None);
+}
+
+/// One family's rules and routes for `apps`, as the kernel would list them.
+fn app_state(family: AddressFamily, apps: &AppRoutes) -> (Vec<RuleMessage>, Vec<RouteMessage>) {
+    let rules = apps
+        .mode
+        .rules()
+        .iter()
+        .map(|rule| app_rule_message(family, rule))
+        .collect();
+    let mut routes = Vec::new();
+    if apps.mode == AppMode::TunnelOnly {
+        let default = default_network(family);
+        routes.push(last_route_message(default).unwrap());
+        for network in apps.thrown(family) {
+            routes.push(throw_route_message(APP_TABLE, *network).unwrap());
+        }
+        if apps.carries(family) {
+            routes.push(route_message(42, APP_TABLE, default.addr(), 0).unwrap());
+        }
+    }
+    (rules, routes)
+}
+
+fn app_routes(mode: AppMode, ipv6: bool) -> AppRoutes {
+    AppRoutes {
+        mode,
+        ipv4: true,
+        ipv6,
+        thrown: vec![
+            "192.168.1.0/24".parse().unwrap(),
+            "fd00:1::/64".parse().unwrap(),
+        ],
+    }
+}
+
+#[test]
+fn rules_and_table_for_apps_must_be_exactly_the_sessions() {
+    let table = table_id(Uuid::from_u128(7)).get();
+    for (_, family) in families() {
+        for mode in [AppMode::Direct, AppMode::TunnelOnly] {
+            for ipv6 in [true, false] {
+                let apps = app_routes(mode, ipv6);
+                let (rules, routes) = app_state(family, &apps);
+                let matches = |rules: &[RuleMessage], routes: &[RouteMessage]| {
+                    apps_match(rules, routes, 42, family, Some(&apps))
+                };
+                assert!(matches(&rules, &routes));
+                assert!(!matches(&rules[1..], &routes));
+                assert!(!apps_match(&rules, &routes, 43, family, Some(&apps)) || routes.len() < 3);
+                for left_out in 0..routes.len() {
+                    let mut fewer = routes.clone();
+                    fewer.remove(left_out);
+                    assert!(!matches(&rules, &fewer));
+                }
+                // A session without app rules has none of it.
+                assert_eq!(
+                    apps_match(&[], &routes, 42, family, None),
+                    mode == AppMode::Direct
+                );
+                // Cleanup knows each rule, and each route that outlives the link.
+                assert!(rules.iter().all(|rule| of_session(rule, table)));
+                let left = routes.iter().filter(|route| outlives_link(route, table));
+                let tunnel = usize::from(mode == AppMode::TunnelOnly && apps.carries(family));
+                assert_eq!(left.count(), routes.len() - tunnel);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tunnel_without_ipv6_gives_a_tunnel_only_app_none() {
+    let (_, routes) = app_state(
+        AddressFamily::Inet6,
+        &app_routes(AppMode::TunnelOnly, false),
+    );
+    assert!(
+        routes
+            .iter()
+            .all(|route| route.header.kind != RouteType::Unicast)
+    );
+    assert!(routes.iter().any(|route| {
+        route.header.kind == RouteType::Unreachable && route.header.destination_prefix_length == 0
+    }));
+}
+
+#[test]
+fn rules_for_apps_are_foreign_without_their_session_and_exact() {
+    let family = AddressFamily::Inet;
+    for mode in [AppMode::Direct, AppMode::TunnelOnly] {
+        let mut rules = default_rules(family);
+        for rule in mode.rules() {
+            rules.push(app_rule_message(family, rule));
+        }
+        assert!(!accepted(rules.iter(), true));
+        assert!(accepted(
+            rules.iter().filter(|rule| !owns_app_rule(rule, mode)),
+            true
+        ));
+        // Another program's rule with our mark is not ours.
+        let mut other = app_rule_message(family, &mode.rules()[0]);
+        for attribute in &mut other.attributes {
+            if let RuleAttribute::Protocol(protocol) = attribute {
+                *protocol = RouteProtocol::Static;
+            }
+        }
+        assert!(!of_session(&other, 7));
+        let mut inverted = app_rule_message(family, &mode.rules()[0]);
+        inverted.header.flags = RuleFlags::Invert;
+        assert!(!owns_app_rule(&inverted, mode));
+    }
 }

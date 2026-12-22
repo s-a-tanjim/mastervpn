@@ -6,12 +6,14 @@ import {
   DIRECT,
   FALLBACK,
   NO_DNS_ROUTES,
+  MAX_APPS,
   MAX_GROUP_TEXT,
   MAX_GROUPS,
   MAX_NAME,
   MAX_RULE_GROUPS,
   MAX_RULES,
   TUNNEL,
+  appMode,
   appliedLookups,
   applyFix,
   builtinGroups,
@@ -35,6 +37,7 @@ import {
   sameRouting,
   storeApplied,
   storeMap,
+  withApps,
   withGroup,
   withLookup,
   withRuleGroups,
@@ -1787,5 +1790,84 @@ describe("resolver wires", () => {
     expect(
       appliedLookups({ ...plain, ...NO_DNS_ROUTES }, ALL_FEATURES),
     ).toEqual({});
+  });
+});
+
+describe("apps set apart", () => {
+  beforeEach(() => {
+    const items = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => items.set(key, value),
+      removeItem: (key: string) => items.delete(key),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const browser = { id: "org.example.Browser", name: "Browser" };
+  const lab = rule("lab", "10.8.0.0/16", "tunnel");
+  const full = withApps({ fallback: TUNNEL, rules: [] }, [browser]);
+  const split = withApps({ fallback: DIRECT, rules: [lab] }, [browser]);
+  const sent = (map: RoutingMap, id = "work", features = ALL_FEATURES) =>
+    connectRouting(map, record(id, "Work"), features);
+
+  it("leave the other way than everything else", () => {
+    expect(appMode(full)).toBe("direct");
+    expect(appMode(split)).toBe("tunnelOnly");
+    expect(sent(full)?.appRules).toBe("direct");
+    expect(sent(split)?.appRules).toBe("tunnelOnly");
+    expect(sent(withApps(full, []))).not.toHaveProperty("appRules");
+  });
+
+  it("are left alone where another profile takes everything else", () => {
+    const map: RoutingMap = {
+      ...full,
+      fallback: "home",
+      rules: [{ ...lab, exit: "work" }],
+    };
+    expect(sent(map, "home")?.appRules).toBe("direct");
+    expect(sent(map, "work")?.destinations).toEqual(["10.8.0.0/16"]);
+    expect(sent(map, "work")).not.toHaveProperty("appRules");
+  });
+
+  it("need a controller that can tell them apart", () => {
+    const features = ALL_FEATURES.filter((name) => name !== "appRules");
+    expect(sent(split, "work", features)).toEqual({
+      destinations: null,
+      domains: null,
+      unsupported: "appRules",
+    });
+  });
+
+  it("are part of the map and of what a session was started with", () => {
+    expect(sameMap(full, withApps(full, []))).toBe(false);
+    expect(withApps(full, [])).not.toHaveProperty("apps");
+    expect(storeMap(split)).toBe(true);
+    expect(loadMap()).toEqual(split);
+    const applied = { session: "session", ...sent(split)! };
+    storeApplied(applied);
+    expect(loadApplied()).toEqual(applied);
+    expect(sameRouting(applied, sent(split)!)).toBe(true);
+    expect(sameRouting(applied, sent(withApps(split, []))!)).toBe(false);
+  });
+
+  it("are read back only when they are well formed", () => {
+    for (const apps of [
+      {},
+      [null],
+      [{ id: "", name: "" }],
+      [{ id: "app" }],
+      [browser, browser],
+      Array.from({ length: MAX_APPS + 1 }, (_, index) => ({
+        id: `app-${index}`,
+        name: "",
+      })),
+    ]) {
+      localStorage.setItem(
+        "mastervpn-routing-map",
+        JSON.stringify({ ...full, apps }),
+      );
+      expect(loadMap(), JSON.stringify(apps).slice(0, 60)).toBeNull();
+    }
   });
 });

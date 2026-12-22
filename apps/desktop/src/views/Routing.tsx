@@ -81,6 +81,7 @@ export function Routing({
   dns,
   onDns,
   features,
+  appsDetached = false,
   session,
   host,
   others,
@@ -109,6 +110,8 @@ export function Routing({
   onDns: (dns: DnsSettings) => void;
   /** What the controller builds; controls for the rest are hidden. */
   features: readonly ControllerFeature[];
+  /** The controller lost the slice of the session's apps. */
+  appsDetached?: boolean;
   /** The session of the profile `connectedId` names. */
   session?: LiveSession;
   /** This computer's own network; null until it is read. */
@@ -170,7 +173,7 @@ export function Routing({
   const unsupported = Object.values(check.uses)
     .map((use) =>
       use.kind === "map" && use.compiled.valid
-        ? unsupportedFeature(use.compiled, features)
+        ? unsupportedFeature(map, use.compiled, features)
         : null,
     )
     .find((feature) => feature !== null);
@@ -303,6 +306,8 @@ export function Routing({
         onDns={onDns}
         features={features}
         map={map}
+        saved={saved}
+        appsDetached={appsDetached}
         check={check}
         issues={issues}
         hostRouting={hostRouting}

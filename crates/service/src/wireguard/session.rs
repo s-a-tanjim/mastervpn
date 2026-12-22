@@ -10,6 +10,7 @@ use crate::{
     other_vpns::OtherVpns,
 };
 use mastervpn_core::{
+    app_rules::AppRules,
     config::{MAX_PROFILE_BYTES, parse_profile},
     connection::{
         Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, Verification,
@@ -43,6 +44,8 @@ pub(crate) struct Configuration {
     local: Vec<ipnet::IpNet>,
     /// Other VPN software to keep reachable.
     other_vpns: Arc<OtherVpns>,
+    /// The user's apps set apart.
+    app_rules: Option<AppRules>,
 }
 
 impl Configuration {
@@ -113,6 +116,7 @@ impl Configuration {
             domains,
             local: local.to_vec(),
             other_vpns: Default::default(),
+            app_rules: None,
         })
     }
 
@@ -155,6 +159,11 @@ impl Configuration {
         state.set_profile_names(self.wireguard.dns_search_domains().to_vec());
         self.domains = Some(state);
         Ok(self)
+    }
+
+    pub(crate) fn with_app_rules(mut self, rules: Option<AppRules>) -> Self {
+        self.app_rules = rules;
+        self
     }
 
     /// Other VPN software to keep reachable, after the DNS choice: its names
@@ -302,6 +311,7 @@ impl Platform for LinuxPlatform {
                 Action::Prepare { profile } => {
                     self.device.backend.enable_configuration()?;
                     self.device.backend.set_other_vpns(config.other_vpns.clone());
+                    self.device.backend.set_app_rules(config.app_rules.clone());
                     self.device.backend.pin_other_vpns().await?;
                     let endpoints = config.endpoints(self.device.journal.record().is_none() && !self.device.retry_ready && self.device.guard.is_none(), &cancel).await?;
                     self.device.journal.session(SessionOwner::new(self.owner, effect.attempt.session_id(), profile)?)?;

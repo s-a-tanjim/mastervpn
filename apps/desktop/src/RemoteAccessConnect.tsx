@@ -123,6 +123,7 @@ export function RemoteAccessConnect({
       otherVpns,
       destinations: remoteDestinations(mode, ipv6, mapped, destinations),
       domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
+      appRules: mode === "map" && mapped ? (routing?.appRules ?? null) : null,
       dns: {
         ...dns,
         ...(mode === "map" && mapped ? routing?.lookups : null),

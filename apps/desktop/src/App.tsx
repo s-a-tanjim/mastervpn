@@ -52,6 +52,7 @@ import {
 } from "./other-vpns";
 import { directMonitor } from "./direct-statistics";
 import type {
+  AppMode,
   AutoConnectCandidate,
   AutoConnectInput,
   DnsChoice,
@@ -82,6 +83,7 @@ import { Settings, type Theme } from "./views/Settings";
 import { Routing } from "./views/Routing";
 import {
   TUNNEL,
+  appMode,
   appliedLookups,
   connectRouting,
   loadApplied,
@@ -206,6 +208,40 @@ export function App() {
       current,
       routingMap ? routingMap.fallbackResolver === TUNNEL : oldTunnelDns,
     );
+  // Flatpak and Snap start their apps themselves, so they are told apart
+  // before one starts.
+  const setsAppsApart =
+    Boolean(status?.controllerReachable) && features.includes("appRules");
+  useEffect(() => {
+    if (!setsAppsApart) return;
+    const ids = routingMap?.apps?.map(({ id }) => id) ?? [];
+    backend
+      .placeApps(ids, routingMap ? appMode(routingMap) : "direct")
+      .catch((err) => setError(errorMessage(err)));
+  }, [setsAppsApart, routingMap]);
+  // The slice is gone after signing in again. It is put back at once; only
+  // where that does not help does the Routing page say so.
+  const detachedApps =
+    status?.appRules && !status.appRules.attached ? status.appRules.mode : null;
+  const [appsLost, setAppsLost] = useState(false);
+  useEffect(() => {
+    if (!detachedApps) return;
+    let left = false;
+    const hold = () =>
+      void backend.holdApps(detachedApps).catch(() => {
+        if (!left) setAppsLost(true);
+      });
+    hold();
+    const timer = setInterval(() => {
+      setAppsLost(true);
+      hold();
+    }, 5000);
+    return () => {
+      left = true;
+      clearInterval(timer);
+      setAppsLost(false);
+    };
+  }, [detachedApps]);
   const connection = status?.connection;
   const sessionVpns = connection?.session
     ? connection.routing?.otherVpns
@@ -413,6 +449,7 @@ export function App() {
         destinations: input.destinations,
         domains: input.domains,
         dns: input.dns,
+        appRules: input.appRules,
       };
       await controller.connect(id, input);
       const current = controller.getSnapshot();
@@ -577,13 +614,17 @@ export function App() {
   /** Remembers what a new session was started with, for the Routing page. */
   function noteRouting(
     session: string,
-    input: ConnectRouting & { dns: DnsChoice | null },
+    input: Omit<ConnectRouting, "appRules"> & {
+      dns: DnsChoice | null;
+      appRules: AppMode | null;
+    },
   ) {
     const applied = {
       session,
       destinations: input.destinations,
       domains: input.domains,
       ...appliedLookups(input.dns, features),
+      ...(input.appRules ? { appRules: input.appRules } : {}),
     };
     setAppliedRouting(applied);
     storeApplied(applied);
@@ -941,6 +982,7 @@ export function App() {
                 dns={dnsSettings}
                 onDns={changeDns}
                 features={features}
+                appsDetached={appsLost}
                 session={
                   status?.connection?.session
                     ? {

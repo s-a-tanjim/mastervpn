@@ -16,6 +16,13 @@ mastervpn-fuzz-targets = { path = "../crates/fuzz-targets" }
 [workspace]
 
 [[bin]]
+name = "app_rules"
+path = "fuzz_targets/app_rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "certificate_der"
 path = "fuzz_targets/certificate_der.rs"
 test = false

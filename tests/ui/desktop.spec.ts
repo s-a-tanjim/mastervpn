@@ -216,6 +216,7 @@ async function desktopFixture(
                     "blockAppDns",
                     "dnsServers",
                   ],
+                  appRules: null,
                   controllerReachable: noSstp,
                   connection: null,
                   checks: [

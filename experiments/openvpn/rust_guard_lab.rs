@@ -94,6 +94,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             destinations: input.destinations,
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             username: input.username,
             password: input.password,
             response: input.response,

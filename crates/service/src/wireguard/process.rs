@@ -1,5 +1,5 @@
 use super::{EngineError, backend::cancelled};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{io, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -8,6 +8,96 @@ use tokio::{
 use zeroize::Zeroizing;
 
 const MAX_OUTPUT: usize = 64 * 1024;
+
+/// `AUDIT_ARCH_*` of linux/audit.h: the ELF machine, 64-bit, little endian.
+#[cfg(target_arch = "x86_64")]
+const NATIVE: u32 = libc::EM_X86_64 as u32 | 0xc000_0000;
+#[cfg(target_arch = "aarch64")]
+const NATIVE: u32 = libc::EM_AARCH64 as u32 | 0xc000_0000;
+/// Set in the number of an x32 call, which x86-64 reports as its own.
+const X32: u32 = 0x4000_0000;
+
+const fn load(offset: usize) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k: offset as u32,
+    }
+}
+
+const fn jump(test: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_JMP | libc::BPF_K | test) as u16,
+        jt,
+        jf,
+        k,
+    }
+}
+
+const fn answer(k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: (libc::BPF_RET | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+/// Refuses `bpf(2)`, and every call of another architecture, whose numbers
+/// mean something else. Jumps count from the next instruction.
+static NO_BPF: [libc::sock_filter; 7] = [
+    load(std::mem::offset_of!(libc::seccomp_data, arch)),
+    jump(libc::BPF_JEQ, NATIVE, 0, 4),
+    load(std::mem::offset_of!(libc::seccomp_data, nr)),
+    jump(libc::BPF_JSET, X32, 2, 0),
+    jump(libc::BPF_JEQ, libc::SYS_bpf as u32, 1, 0),
+    answer(libc::SECCOMP_RET_ALLOW),
+    answer(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+];
+
+/// Puts `filter` on this process and what it starts, for good. Makes only
+/// system calls, so it may run between fork and exec.
+fn confine(filter: &'static [libc::sock_filter]) -> io::Result<()> {
+    let program = libc::sock_fprog {
+        len: filter.len() as libc::c_ushort,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    let unused: libc::c_ulong = 0;
+    // SAFETY: the kernel only reads the program, which outlives the call.
+    // Without new privileges a filter needs no capability.
+    unsafe {
+        if libc::prctl(
+            libc::PR_SET_NO_NEW_PRIVS,
+            1 as libc::c_ulong,
+            unused,
+            unused,
+            unused,
+        ) != 0
+            || libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                &raw const program,
+                unused,
+                unused,
+            ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Every program the controller starts begins here: a clean environment, and
+/// no `bpf(2)`. The unit's CAP_BPF is for the controller alone, but a root
+/// child gets it too. A child that cannot be confined is not started.
+pub(crate) fn command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env_clear().env("LC_ALL", "C");
+    // SAFETY: `confine` makes only system calls and does not allocate.
+    unsafe { command.pre_exec(|| confine(&NO_BPF)) };
+    command
+}
 
 pub(super) async fn run_helper(
     program: &Path,
@@ -30,11 +120,9 @@ pub(crate) async fn run_helper_bounded(
     if *cancellation.borrow() {
         return Err(EngineError::Cancelled);
     }
-    let mut command = Command::new(program);
+    let mut command = command(program);
     command
         .args(args)
-        .env_clear()
-        .env("LC_ALL", "C")
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -49,16 +137,6 @@ pub(crate) async fn run_helper_bounded(
     // non-allocating OS errors after fork, without locks or Rust allocation.
     unsafe {
         command.pre_exec(move || {
-            if libc::prctl(
-                libc::PR_SET_NO_NEW_PRIVS,
-                1 as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-                0 as libc::c_ulong,
-            ) != 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
             if libc::prctl(
                 libc::PR_SET_PDEATHSIG,
                 libc::SIGKILL as libc::c_ulong,
@@ -201,6 +279,125 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&*output, b"9\n");
+    }
+
+    /// What `filter` answers, as the kernel would run it.
+    fn verdict(filter: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
+        let (mut at, mut value) = (0, 0);
+        loop {
+            let step = filter[at];
+            at += 1;
+            let code = u32::from(step.code);
+            let taken = match code & 0x07 {
+                libc::BPF_LD => {
+                    value = match step.k {
+                        0 => nr,
+                        4 => arch,
+                        other => panic!("reads seccomp_data at {other}"),
+                    };
+                    continue;
+                }
+                libc::BPF_RET => return step.k,
+                libc::BPF_JMP => match code & 0xf0 {
+                    libc::BPF_JEQ => value == step.k,
+                    libc::BPF_JSET => value & step.k != 0,
+                    other => panic!("jump {other:#x}"),
+                },
+                other => panic!("class {other:#x}"),
+            };
+            at += usize::from(if taken { step.jt } else { step.jf });
+        }
+    }
+
+    #[test]
+    fn the_filter_refuses_bpf_and_foreign_calls_alone() {
+        let bpf = libc::SYS_bpf as u32;
+        let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        assert_eq!(verdict(&NO_BPF, NATIVE, bpf), refused);
+        for allowed in (0..1024).filter(|nr| *nr != bpf) {
+            assert_eq!(verdict(&NO_BPF, NATIVE, allowed), libc::SECCOMP_RET_ALLOW);
+            assert_eq!(verdict(&NO_BPF, NATIVE, allowed | X32), refused);
+            // i386, where 357 is bpf, and arm.
+            for foreign in [0x4000_0003, 0x4000_0028] {
+                assert_eq!(verdict(&NO_BPF, foreign, allowed), refused);
+            }
+        }
+        assert_eq!(verdict(&NO_BPF, NATIVE, bpf | X32), refused);
+        assert_eq!(verdict(&NO_BPF, 0x4000_0003, 357), refused);
+    }
+
+    #[tokio::test]
+    async fn a_helper_and_its_children_run_under_the_filter() {
+        // An unprivileged bpf(2) may be refused anyway, so the filters count.
+        let filters = |status: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Seccomp_filters:"))
+                .and_then(|count| count.trim().parse::<u32>().ok())
+                .unwrap()
+        };
+        let helper = Helper::new(&format!(
+            "/bin/cat /proc/self/status\nexec /usr/bin/python3 -c 'import ctypes; libc = ctypes.CDLL(None, use_errno=True); print(\"bpf\", libc.syscall({}, 0, None, 0), ctypes.get_errno())'",
+            libc::SYS_bpf
+        ));
+        let (_sender, receiver) = watch::channel(false);
+        let output = run_helper(&helper.path, &[], None, receiver, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        let own = fs::read_to_string("/proc/self/status").unwrap();
+        assert_eq!(filters(output), filters(&own) + 1);
+        assert!(output.ends_with(&format!("bpf -1 {}\n", libc::EPERM)));
+    }
+
+    /// The product's own Linux code: without tests and the other systems'.
+    fn sources(directory: &Path, found: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            if name.ends_with("tests") || name.ends_with("macos") || name.ends_with("windows") {
+                continue;
+            }
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                let product = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
+                found.push((path, product.to_string()));
+            }
+        }
+    }
+
+    #[test]
+    fn every_program_starts_through_command() {
+        let root = &Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        sources(root, &mut found);
+        let starts: Vec<_> = found
+            .iter()
+            .flat_map(|(path, source)| {
+                ["Command::new", "libc::fork", "libc::exec", "posix_spawn"]
+                    .iter()
+                    .flat_map(|start| source.matches(start))
+                    .map(move |start| (path.strip_prefix(root).unwrap(), start))
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            [(Path::new("wireguard/process.rs"), "Command::new")]
+        );
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_confined_does_not_start() {
+        let mut command = std::process::Command::new("/bin/true");
+        assert!(command.status().unwrap().success());
+        // SAFETY: as in `command`.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || confine(&[])) };
+        assert_eq!(
+            command.status().unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
     }
 
     #[tokio::test]

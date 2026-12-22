@@ -57,6 +57,7 @@ import {
   MAX_RULES,
   NETWORK_DNS,
   TUNNEL,
+  appMode,
   applyFix,
   groupLabel,
   moveRule,
@@ -91,6 +92,7 @@ import {
 } from "./HostRouting";
 import { LensBar, useLens, type Step, type WhereLine } from "./LensBar";
 import { OtherVpnExit, OtherVpnRow } from "./OtherVpns";
+import { APPS_ROW, AppsNode } from "./RoutingApps";
 import { Issues } from "./RoutingIssues";
 import {
   APP_DNS_TITLE,
@@ -164,6 +166,8 @@ export function RoutingGraph({
   onDns,
   features,
   map,
+  saved,
+  appsDetached,
   check,
   issues,
   hostRouting,
@@ -181,6 +185,9 @@ export function RoutingGraph({
   onDns: (dns: DnsSettings) => void;
   features: readonly ControllerFeature[];
   map: RoutingMap;
+  /** The map connections use, if one is saved. */
+  saved?: RoutingMap;
+  appsDetached: boolean;
   check: MapCheck;
   /** The map's issues as shown, see `shownIssues`. */
   issues: MapIssue[];
@@ -596,12 +603,17 @@ export function RoutingGraph({
           ? { ...issue, fix: undefined }
           : issue,
       );
+  const canSetApart = features.includes("appRules");
+  // Apps take the other way than everything else.
+  const appExit = appMode(map) === "direct" ? DIRECT : vpn;
   const exitOf = (id: string) =>
     id === FALLBACK
       ? map.fallback
-      : (automatic.find((row) => row.id === id)?.exit ??
-        map.rules.find((rule) => rule.id === id)?.exit ??
-        null);
+      : id === APPS_ROW
+        ? appExit
+        : (automatic.find((row) => row.id === id)?.exit ??
+          map.rules.find((rule) => rule.id === id)?.exit ??
+          null);
   const wire = (id: string, exit: ExitId | null) =>
     onChange(
       id === FALLBACK
@@ -756,6 +768,7 @@ export function RoutingGraph({
   const source = ports.source;
   const nodes = [
     ...(lens === "traffic" ? others.map(({ id }) => id) : []),
+    ...(lens === "traffic" && (canSetApart || map.apps) ? [APPS_ROW] : []),
     ...map.rules.map((rule) => rule.id),
     ...automatic.map((row) => row.id),
     ...(lens === "dns" && lookups.rows[APP_DNS_ROW] ? [APP_DNS_ROW] : []),
@@ -949,6 +962,22 @@ export function RoutingGraph({
                       />
                     );
                   })}
+                {lens === "traffic" &&
+                  (map.apps || (canSetApart && open === APPS_ROW)) && (
+                    <AppsNode
+                      map={map}
+                      saved={saved}
+                      exit={appExit}
+                      look={look(APPS_ROW, appExit)}
+                      supported={canSetApart}
+                      detached={appsDetached}
+                      open={open === APPS_ROW}
+                      onToggle={() =>
+                        setOpen(open === APPS_ROW ? null : APPS_ROW)
+                      }
+                      onMap={onChange}
+                    />
+                  )}
                 {map.rules.map((rule, index) => (
                   <RuleNode
                     key={rule.id}
@@ -1003,6 +1032,18 @@ export function RoutingGraph({
                       )}
                     </span>
                   </button>
+                  {lens === "traffic" &&
+                    canSetApart &&
+                    !map.apps &&
+                    open !== APPS_ROW && (
+                      <button
+                        className="routing-add-button"
+                        onClick={() => setOpen(APPS_ROW)}
+                      >
+                        <Plus size={15} />
+                        <strong>Add app</strong>
+                      </button>
+                    )}
                 </li>
                 {automatic.map((row) => (
                   <AutomaticNode
@@ -1238,6 +1279,7 @@ export function RoutingGraph({
             ? ["Longest name", "Everything else"]
             : [
                 ...(others.length > 0 ? ["Other VPNs"] : []),
+                ...(canSetApart && map.apps ? ["Apps"] : []),
                 "Narrowest network",
                 "Longest name",
                 "Everything else",

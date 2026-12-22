@@ -12,6 +12,7 @@ fn status() -> ControllerStatus {
         checks: vec![],
         connection: ConnectionSnapshot::default(),
         lockdown: None,
+        app_rules: None,
     }
 }
 

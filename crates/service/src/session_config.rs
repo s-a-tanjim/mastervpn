@@ -58,7 +58,7 @@ pub(crate) fn refuse_unsupported(
     other_vpns: &[String],
     web_sign_in: bool,
 ) -> Result<(), Box<dyn Error>> {
-    match mastervpn_ipc::required_features(domains, dns, other_vpns, web_sign_in)
+    match mastervpn_ipc::required_features(domains, dns, other_vpns, web_sign_in, None)
         .into_iter()
         .find(|feature| !supported.contains(feature))
     {
@@ -83,6 +83,10 @@ pub(crate) fn refuse_unsupported(
         }
         Some(ControllerFeature::WebSignIn) => {
             Err("Web sign-in is not supported by this controller yet.".into())
+        }
+        // Refused before a request is parsed (`request_app_rules`).
+        Some(ControllerFeature::AppRules) => {
+            Err("Apps cannot have their own exit on this platform.".into())
         }
         // Not a connection option: `required_features` never names it.
         Some(ControllerFeature::Lockdown | ControllerFeature::HostNetwork) => {

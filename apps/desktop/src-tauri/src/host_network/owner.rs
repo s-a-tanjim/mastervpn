@@ -28,6 +28,7 @@ fn from_origin(origin: HostRouteOrigin) -> HostOwner {
 pub(super) mod linux {
     use super::*;
     use mastervpn_core::{
+        app_rules::{DIRECT_MARK, TUNNEL_ONLY_MARK},
         model::HostMark,
         other_vpn::{
             OtherVpnProgram, SESSION_LINKS, SESSION_PROTOCOL, SESSION_TABLE, SESSION_TABLE_MASK,
@@ -49,7 +50,8 @@ pub(super) mod linux {
     }
 
     fn is_session(table: u32, protocol: u8) -> bool {
-        protocol == SESSION_PROTOCOL && table & SESSION_TABLE_MASK == SESSION_TABLE
+        protocol == SESSION_PROTOCOL
+            && (table & SESSION_TABLE_MASK == SESSION_TABLE || table == TUNNEL_ONLY_MARK)
     }
 
     pub(crate) fn interface(name: &str) -> Option<HostOwner> {
@@ -87,7 +89,11 @@ pub(super) mod linux {
             mark.mask == TAILSCALE_MARK_MASK
                 && [TAILSCALE_BYPASS_MARK, TAILSCALE_SUBNET_MARK].contains(&mark.value)
         });
-        if table.is_some_and(|table| is_session(table, protocol)) {
+        let of_apps = protocol == SESSION_PROTOCOL
+            && mark.is_some_and(|mark| {
+                mark.mask == u32::MAX && [DIRECT_MARK, TUNNEL_ONLY_MARK].contains(&mark.value)
+            });
+        if of_apps || table.is_some_and(|table| is_session(table, protocol)) {
             HostOwner::MasterVpn
         } else if table == Some(TAILSCALE_TABLE) || marked {
             HostOwner::Tailscale
@@ -177,6 +183,7 @@ mod tests {
         // A blackhole has no interface.
         assert_eq!(linux::route(None, 254, 4), HostOwner::Static);
         assert_eq!(linux::route(None, 0x6d00_0001, 253), HostOwner::MasterVpn);
+        assert_eq!(linux::route(None, 0x6e00_0002, 253), HostOwner::MasterVpn);
     }
 
     #[test]
@@ -191,6 +198,15 @@ mod tests {
                 253,
                 HostOwner::MasterVpn,
             ),
+            // A session's rules for apps with an exit of their own.
+            (
+                Some(254),
+                mark(0x6e00_0001, u32::MAX),
+                253,
+                HostOwner::MasterVpn,
+            ),
+            (None, mark(0x6e00_0001, u32::MAX), 253, HostOwner::MasterVpn),
+            (Some(254), mark(0x6e00_0001, u32::MAX), 3, HostOwner::Static),
             (Some(52), None, 3, HostOwner::Tailscale),
             (Some(254), mark(0x80000, 0xff0000), 3, HostOwner::Tailscale),
             (None, mark(0x80000, 0xff0000), 3, HostOwner::Tailscale),

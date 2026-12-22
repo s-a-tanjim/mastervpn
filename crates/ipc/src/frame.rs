@@ -199,6 +199,7 @@ mod tests {
             result: Ok(crate::Reply::Status(Box::new(crate::ControllerStatus {
                 network_changes: 0,
                 version: "test".into(),
+                app_rules: None,
                 tunnel_available: true,
                 supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
                 unavailable_protocols: Vec::new(),
@@ -260,6 +261,7 @@ mod tests {
                 destinations: None,
                 allow_lan: false,
                 other_vpns: Vec::new(),
+                app_rules: None,
             },
         };
         let encoded = encode(&request).unwrap();
@@ -372,6 +374,7 @@ mod tests {
                     destinations: vec!["10.0.0.0/8".into(), "fd00::/8".into()],
                     allow_lan: false,
                     other_vpns: Vec::new(),
+                    app_rules: None,
                     username: "synthetic-user".to_owned().into(),
                     password: "synthetic-password".to_owned().into(),
                     response: "synthetic-code".to_owned().into(),

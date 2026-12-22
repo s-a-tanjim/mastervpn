@@ -112,6 +112,7 @@ export const ALL_FEATURES: ControllerFeature[] = [
   "dnsServers",
   "otherVpns",
   "dnsRoutes",
+  "appRules",
 ];
 
 /**
@@ -121,7 +122,12 @@ export const ALL_FEATURES: ControllerFeature[] = [
 export function supportedFeatures(
   status: RuntimeStatus | null,
 ): ControllerFeature[] {
-  return status?.controllerReachable ? status.supportedFeatures : ALL_FEATURES;
+  if (status?.controllerReachable) return status.supportedFeatures;
+  // Only Linux can tell apps apart.
+  return ALL_FEATURES.filter(
+    (feature) =>
+      feature !== "appRules" || !status || status.platform === "linux",
+  );
 }
 
 export function authenticationSession(

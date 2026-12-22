@@ -65,6 +65,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             }
             backend.set_cancellation(cancel.clone());
             backend.set_other_vpns(config.other_vpns.clone());
+            backend.set_app_rules(config.app_rules.clone());
             backend.pin_other_vpns().await?;
             let target = config.prepare_target(true, &cancel).await?;
             let policy = config.guard_policy(&target)?;

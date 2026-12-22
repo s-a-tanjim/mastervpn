@@ -213,6 +213,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     config.profile().validate_at(std::time::SystemTime::now())
                         .map_err(|_| FailureCode::CertificateRejected)?;
                     self.host.backend.set_other_vpns(config.other_vpns.clone());
+                    self.host.backend.set_app_rules(config.app_rules.clone());
                     self.host.backend.pin_other_vpns().await.map_err(failure)?;
                     let target = config.prepare_target(
                         self.host.journal.record().is_none() && !self.host.guard_armed

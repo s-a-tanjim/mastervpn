@@ -32,6 +32,9 @@ pub const TAILSCALE_TABLE: u32 = 52;
 pub const TAILSCALE_MARK_MASK: u32 = 0x00ff_0000;
 /// tailscaled's own packets, which must not enter its tunnel.
 pub const TAILSCALE_BYPASS_MARK: u32 = 0x0008_0000;
+/// Mullvad's mark, also its routing table (talpid-core, `TUNNEL_FWMARK`):
+/// among the values a session's table can take.
+pub const MULLVAD_MARK: u32 = 0x6d6f_6c65;
 /// Packets a subnet router forwards.
 pub const TAILSCALE_SUBNET_MARK: u32 = 0x0004_0000;
 

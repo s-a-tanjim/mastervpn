@@ -321,6 +321,7 @@ fn settings_follow_the_profile_and_ask_for_the_systems_roots_only_when_needed() 
             allow_legacy_crypto: false,
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             destinations: vec!["0.0.0.0/0".into()],
             domains: None,
             dns: None,

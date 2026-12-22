@@ -417,10 +417,10 @@ impl Controller {
             self.host_network(peer, request).await
         } else {
             match self.access {
-                Access::User(uid) => self.command(uid, request.command).await,
+                Access::User(uid) => self.command(uid, peer.uid, request.command).await,
                 Access::Shared(authorize) => {
                     if matches!(request.command, Command::Status {}) {
-                        self.command(SHARED_OWNER, request.command).await
+                        self.command(SHARED_OWNER, peer.uid, request.command).await
                     } else if authorize(peer).await {
                         // Log reads repeat every second while someone watches.
                         if !matches!(request.command, Command::Logs { .. }) {
@@ -431,7 +431,7 @@ impl Controller {
                                 peer.uid
                             );
                         }
-                        self.command(SHARED_OWNER, request.command).await
+                        self.command(SHARED_OWNER, peer.uid, request.command).await
                     } else {
                         log_warn!(
                             "request",
@@ -495,7 +495,8 @@ impl Controller {
         false
     }
 
-    async fn command(&self, peer_uid: u32, command: Command) -> Result<Reply, ErrorCode> {
+    /// `owner` is whose session it is, `caller` the user who asks.
+    async fn command(&self, owner: u32, caller: u32, command: Command) -> Result<Reply, ErrorCode> {
         if let Command::Logs { after } = command {
             return Ok(Reply::Logs(logging::read(after)));
         }
@@ -513,6 +514,7 @@ impl Controller {
                     destinations,
                     allow_lan,
                     other_vpns,
+                    app_rules,
                     domains,
                     dns,
                 } => {
@@ -527,6 +529,9 @@ impl Controller {
                     } else {
                         Vec::new()
                     };
+                    let app_rules = app_rules
+                        .map(|mode| request_app_rules(mode, caller, &local))
+                        .transpose()?;
                     log_info!(
                         "request",
                         "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} other VPNs, {} name rules.",
@@ -555,9 +560,13 @@ impl Controller {
                         log_warn!("request", "Refused the WireGuard profile: {error}");
                         ErrorCode::InvalidProfile
                     })?;
+                    #[cfg(target_os = "linux")]
+                    let config = config.with_app_rules(app_rules);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = app_rules;
                     let _exclusive = networks.begin_connect(Engine::WireGuard).await?;
                     handle
-                        .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
+                        .connect(owner, profile, ProtectionMode::WhileActive, config)
                         .await
                         .map_err(control_error)?
                 }
@@ -577,6 +586,10 @@ impl Controller {
                     } else {
                         Vec::new()
                     };
+                    let app_rules = configuration
+                        .app_rules
+                        .map(|mode| request_app_rules(mode, caller, &local))
+                        .transpose()?;
                     log_info!(
                         "request",
                         "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} other VPNs, {} name rules.",
@@ -595,13 +608,14 @@ impl Controller {
                             .as_ref()
                             .map_or(0, |d| d.tunnel.len() + d.direct.len()),
                     );
-                    let config = parse_openvpn(configuration, &local).map_err(|error| {
-                        log_warn!("request", "Refused the OpenVPN profile: {error}");
-                        ErrorCode::InvalidProfile
-                    })?;
+                    let config =
+                        parse_openvpn(configuration, &local, app_rules).map_err(|error| {
+                            log_warn!("request", "Refused the OpenVPN profile: {error}");
+                            ErrorCode::InvalidProfile
+                        })?;
                     let _exclusive = networks.begin_connect(Engine::OpenVpn).await?;
                     handle
-                        .connect(peer_uid, profile, ProtectionMode::WhileActive, config)
+                        .connect(owner, profile, ProtectionMode::WhileActive, config)
                         .await
                         .map_err(control_error)?
                 }
@@ -621,15 +635,15 @@ impl Controller {
                     } else {
                         Vec::new()
                     };
-                    let request = remote_access::Request::parse(
-                        configuration,
-                        &local,
-                        mastervpn_core::remote_access::Platform::current(),
-                    )
-                    .map_err(|error| {
-                        log_warn!("request", "Refused the remote-access profile: {error}");
-                        ErrorCode::InvalidProfile
-                    })?;
+                    let app_rules = configuration
+                        .app_rules
+                        .map(|mode| request_app_rules(mode, caller, &local))
+                        .transpose()?;
+                    let request =
+                        parse_remote_access(configuration, &local, app_rules).map_err(|error| {
+                            log_warn!("request", "Refused the remote-access profile: {error}");
+                            ErrorCode::InvalidProfile
+                        })?;
                     let protocol = request.protocol().model();
                     if !networks
                         .remote_protocols
@@ -658,14 +672,14 @@ impl Controller {
                     );
                     let _exclusive = networks.begin_connect(Engine::RemoteAccess).await?;
                     handle
-                        .connect(peer_uid, profile, ProtectionMode::WhileActive, request)
+                        .connect(owner, profile, ProtectionMode::WhileActive, request)
                         .await
                         .map_err(control_error)?
                 }
                 Command::Disconnect { session_id } => {
                     log_info!("request", "Disconnect session {session_id}.");
                     networks
-                        .disconnect(peer_uid, session_id)
+                        .disconnect(owner, session_id)
                         .await
                         .map_err(control_error)?
                 }
@@ -674,7 +688,7 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     let offer = handle
-                        .authentication(peer_uid, session_id.clone())
+                        .authentication(owner, session_id.clone())
                         .await
                         .map_err(control_error)?;
                     return Ok(Reply::Authentication(
@@ -702,7 +716,7 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     handle
-                        .answer_authentication(peer_uid, session_id, challenge_id, response)
+                        .answer_authentication(owner, session_id, challenge_id, response)
                         .await
                         .map_err(control_error)?
                 }
@@ -715,7 +729,7 @@ impl Controller {
                         return Err(ErrorCode::NetworkingUnavailable);
                     };
                     let page = handle
-                        .open_sign_in(peer_uid, session_id, host, approve)
+                        .open_sign_in(caller, session_id, host, approve)
                         .await
                         .map_err(control_error)?;
                     return Ok(Reply::SignIn(mastervpn_ipc::SignInUrl {
@@ -731,6 +745,10 @@ impl Controller {
                     pause_lockdown(seconds).await?;
                     networks.current()?
                 }
+                Command::EnsureAppRules {} => {
+                    ensure_app_rules(caller)?;
+                    networks.current()?
+                }
                 Command::HostNetwork { .. } => return Err(ErrorCode::NetworkingUnavailable),
             };
             return Ok(Reply::Status(Box::new(status(
@@ -743,7 +761,7 @@ impl Controller {
                 self.edits_host_network().await,
             ))));
         }
-        let _ = peer_uid;
+        let _ = (owner, caller);
         match command {
             Command::Status {} => Ok(Reply::Status(Box::new(status(
                 ConnectionSnapshot::default(),
@@ -793,6 +811,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Logs { .. } => "logs",
         Command::SetLockdown { .. } => "set-lockdown",
         Command::PauseLockdown { .. } => "pause-lockdown",
+        Command::EnsureAppRules {} => "ensure-app-rules",
         Command::HostNetwork { .. } => "host-network",
     }
 }
@@ -859,6 +878,71 @@ fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
     macos::lockdown::status()
 }
 
+/// What each platform's engine takes for the apps of a connection.
+#[cfg(target_os = "linux")]
+type SessionApps = mastervpn_core::app_rules::AppRules;
+#[cfg(any(windows, target_os = "macos"))]
+enum SessionApps {}
+
+/// The apps `mode` sets apart for `user`, whose slice is looked up here.
+#[cfg(target_os = "linux")]
+fn request_app_rules(
+    mode: mastervpn_ipc::AppMode,
+    user: u32,
+    local: &[ipnet::IpNet],
+) -> Result<SessionApps, ErrorCode> {
+    wireguard::app_rules::request(mode, user, local).map_err(app_rules_error)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_app_rules(user: u32) -> Result<(), ErrorCode> {
+    wireguard::app_rules::ensure(user).map_err(app_rules_error)
+}
+
+#[cfg(target_os = "linux")]
+fn app_rules_error(refused: wireguard::app_rules::Refused) -> ErrorCode {
+    use wireguard::app_rules::Refused;
+    match refused {
+        Refused::Unsupported => ErrorCode::AppRulesUnavailable,
+        Refused::SliceMissing => ErrorCode::AppSliceMissing,
+        Refused::OtherUser => ErrorCode::AppRulesOtherUser,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn app_rules_status() -> Option<mastervpn_ipc::AppRulesStatus> {
+    wireguard::app_rules::status()
+}
+
+#[cfg(target_os = "linux")]
+fn sets_apps_apart() -> bool {
+    wireguard::app_rules::supported()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn request_app_rules(
+    _: mastervpn_ipc::AppMode,
+    _: u32,
+    _: &[ipnet::IpNet],
+) -> Result<SessionApps, ErrorCode> {
+    Err(ErrorCode::AppRulesUnavailable)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn ensure_app_rules(_: u32) -> Result<(), ErrorCode> {
+    Err(ErrorCode::AppRulesUnavailable)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn app_rules_status() -> Option<mastervpn_ipc::AppRulesStatus> {
+    None
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn sets_apps_apart() -> bool {
+    false
+}
+
 /// Linux builds every feature; the Windows and macOS controllers report and
 /// enforce the lists in `session_config`.
 #[cfg(target_os = "linux")]
@@ -879,20 +963,23 @@ fn status(
         tunnel_available: !protocols.available.is_empty(),
         supported_protocols: protocols.available,
         unavailable_protocols: protocols.unavailable,
-        // Lockdown only where this controller enforces it (not in labs), and
-        // edits only while NetworkManager runs.
+        // Lockdown only where this controller enforces it (not in labs), edits
+        // only while NetworkManager runs, and app rules only where the kernel
+        // took the program.
         supported_features: SUPPORTED_FEATURES
             .iter()
             .copied()
             .filter(|feature| match feature {
                 mastervpn_ipc::ControllerFeature::Lockdown => lockdown.is_some(),
                 mastervpn_ipc::ControllerFeature::HostNetwork => edits_host_network,
+                mastervpn_ipc::ControllerFeature::AppRules => sets_apps_apart(),
                 _ => true,
             })
             .collect(),
         checks: host_checks(),
         connection,
         lockdown,
+        app_rules: app_rules_status(),
         network_changes,
     }
 }
@@ -916,15 +1003,20 @@ fn local_networks() -> Vec<ipnet::IpNet> {
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
+    app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
-    Ok(openvpn::Configuration::parse_excluding(input, local)?)
+    let mut config = openvpn::Configuration::parse_excluding(input, local)?;
+    config.app_rules = app_rules;
+    Ok(config)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
+    app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
+    let _ = app_rules;
     OpenVpnConfiguration::parse_excluding(input, local)
 }
 
@@ -968,6 +1060,27 @@ fn parse_wireguard(
         dns,
     )
     .and_then(|config| config.with_other_vpns(other_vpns))
+}
+
+#[cfg(networked)]
+fn parse_remote_access(
+    input: mastervpn_ipc::RemoteAccessInput,
+    local: &[ipnet::IpNet],
+    app_rules: Option<SessionApps>,
+) -> Result<RemoteAccessConfiguration, remote_access::RequestError> {
+    let request = remote_access::Request::parse(
+        input,
+        local,
+        mastervpn_core::remote_access::Platform::current(),
+    )?;
+    #[cfg(target_os = "linux")]
+    let request = remote_access::Request {
+        app_rules,
+        ..request
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = app_rules;
+    Ok(request)
 }
 
 #[cfg(networked)]
@@ -1093,6 +1206,7 @@ mod tests {
                 destinations: None,
                 allow_lan: false,
                 other_vpns: Vec::new(),
+                app_rules: None,
                 domains: None,
             },
             Command::Disconnect {

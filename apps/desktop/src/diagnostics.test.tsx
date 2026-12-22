@@ -11,6 +11,7 @@ const runtime: RuntimeStatus = {
   supportedProtocols: ["WireGuard"],
   unavailableProtocols: [],
   supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+  appRules: null,
   controllerReachable: true,
   checks: [],
   lockdown: null,

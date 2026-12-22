@@ -84,6 +84,7 @@ fn connect() -> Request {
         destinations: None,
         allow_lan: false,
         other_vpns: Vec::new(),
+        app_rules: None,
         source: zeroize::Zeroizing::new(
             include_str!("../../../tests/fixtures/wireguard-test.conf")
                 .replace("vpn.example.com", "192.0.2.2"),
@@ -317,6 +318,7 @@ fn connect_openvpn() -> Request {
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
@@ -383,12 +385,27 @@ async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
         idle.supported_protocols,
         [Protocol::WireGuard, Protocol::OpenVPN]
     );
-    // Lockdown is enforced only by the system controller, never by a test.
-    assert_eq!(
-        idle.supported_features,
-        mastervpn_ipc::ControllerFeature::CONNECTION
-    );
+    // Lockdown is enforced only by the system controller, never by a test,
+    // and no test has the kernel take the program that marks apps' sockets.
+    let connection: Vec<_> = mastervpn_ipc::ControllerFeature::CONNECTION
+        .iter()
+        .copied()
+        .filter(|feature| *feature != mastervpn_ipc::ControllerFeature::AppRules)
+        .collect();
+    assert_eq!(idle.supported_features, connection);
     assert!(idle.lockdown.is_none());
+    assert!(idle.app_rules.is_none());
+    let mut apart = connect();
+    if let Command::Connect { app_rules, .. } = &mut apart.command {
+        *app_rules = Some(mastervpn_ipc::AppMode::Direct);
+    }
+    for request in [apart, request(Command::EnsureAppRules {})] {
+        assert!(matches!(
+            controller.handle(1000, request).await.result,
+            Err(ErrorCode::AppRulesUnavailable)
+        ));
+    }
+    *controller.last_connect.lock().unwrap() = None;
     for command in [
         Command::SetLockdown {
             enabled: true,

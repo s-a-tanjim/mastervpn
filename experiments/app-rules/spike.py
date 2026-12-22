@@ -1086,11 +1086,14 @@ def section_trust():
                 with App(slice=DIRECT_SLICE, wrapper=wrapper) as app:
                     result = probe(app)
                     row(f"e.{how}.{name}-in-the-slice-stays", took(result, "uplink", 4), f"sees cgroup {app.cgroup!r}: {show(result)}")
+            except HarnessError as error:
+                row(f"e.{how}.{name}-in-the-slice-stays", "INFO", f"no user namespace here: {error}")
+            try:
                 with App(wrapper=wrapper) as app:
                     result = probe(app, mark=DIRECT)
                     row(f"e.{how}.{name}-outside-cannot-mark", result[0].get("error") == "EPERM", show(result))
             except HarnessError as error:
-                row(f"e.{how}.{name}-in-the-slice", "INFO", f"no user namespace here: {error}")
+                row(f"e.{how}.{name}-outside-cannot-mark", "INFO", f"no user namespace here: {error}")
 
 
 def section_guard():
@@ -1289,6 +1292,7 @@ def make_flatpak():
     runtime, app = home / "runtime", home / "app"
     home.mkdir()
     busybox_tree(runtime)
+    (runtime / "files").mkdir()  # Flatpak 1.14 wants it even with --runtime.
     reference = f"{RUNTIME_ID}/{architecture}/1"
     (runtime / "metadata").write_text(f"[Runtime]\nname={RUNTIME_ID}\nruntime={reference}\nsdk={reference}\n")
     (app / "files/bin").mkdir(parents=True)
@@ -1421,14 +1425,26 @@ def section_launchers(download=False):
             f"{path}: before {show(before)}; after {show(after)}")
 
 
-def launcher_row(question, prefix, command, meanwhile):
+def launcher_row(question, prefix, command, meanwhile, exit="uplink"):
     try:
         cgroup, exits, note = launched(prefix, command, meanwhile)
     except (HarnessError, subprocess.TimeoutExpired) as error:
         row(question, "INFO", f"did not run: {error}")
         return
-    row(question, exits[-1:] == ["uplink"],
+    row(question, exits[-1:] == [exit],
         f"{'in' if direct_path() in cgroup else 'NOT in'} the slice: {cgroup}; connections left by {exits}; {note}")
+
+
+def network_helpers(_):
+    """Where the process runs whose sockets carry a private-network container's traffic."""
+    found = []
+    for directory in Path("/proc").iterdir():
+        if directory.name.isdigit():
+            with contextlib.suppress(OSError):
+                name = (directory / "comm").read_text().strip()
+                if name.startswith(("slirp4netns", "pasta")):
+                    found.append(f"{name} {(directory / 'cgroup').read_text().strip().removeprefix('0::/')}")
+    return f"network helper: {found or 'none'}"
 
 
 def podman_row(prefix):
@@ -1441,10 +1457,13 @@ def podman_row(prefix):
         (root / "bin").symlink_to("usr/bin")
         run("chown", "-Rh", f"{USERS[0]}:", root)
         connect = f"timeout 4 nc {WIDE_HOST[4]} $1 </dev/null"
-        for network in ("host", "private"):
-            launcher_row(f"f.podman.network-{network}", prefix, lambda port, marker: [
+        # Podman moves the container to a scope of its own. With a private network the traffic is that of a
+        # helper podman starts, which stays where podman was started: that place decides, not the container's.
+        for name, network, start, exit in (("host", "host", prefix, "uplink"), ("private", "private", prefix, "uplink"),
+                                           ("private-outside", "private", systemd_run(), "tunnel")):
+            launcher_row(f"f.podman.network-{name}", start, lambda port, marker: [
                 "podman", "run", "--rm", f"--network={network}", "--rootfs", str(root), "/bin/sh", "-c",
-                launch_script(connect), "sh", str(port), marker], None)
+                launch_script(connect), "sh", str(port), marker], network_helpers, exit)
     except (HarnessError, OSError) as error:
         row("f.podman", "INFO", f"no test container: {error}")
 

@@ -44,6 +44,7 @@ function status(
     supportedProtocols: ["WireGuard"],
     unavailableProtocols: [],
     supportedFeatures: ["lockdown"],
+    appRules: null,
     controllerReachable: true,
     checks: [],
     lockdown,

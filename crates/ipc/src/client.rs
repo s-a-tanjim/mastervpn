@@ -59,6 +59,12 @@ pub enum ClientError {
     HostChangePending,
     #[error("The network change failed.")]
     HostChangeFailed,
+    #[error("Apps cannot have their own exit on this system.")]
+    AppRulesUnavailable,
+    #[error("Your systemd user session is missing. Sign out and in again.")]
+    AppSliceMissing,
+    #[error("Another user's connection sets apps apart.")]
+    AppRulesOtherUser,
 }
 
 /// Reads the controller's answer to request `request_id`: one frame of at most
@@ -102,6 +108,9 @@ fn validate_response(response: Response, request_id: u64) -> Result<Reply, Clien
         ErrorCode::InvalidHostChange => ClientError::InvalidHostChange,
         ErrorCode::HostChangePending => ClientError::HostChangePending,
         ErrorCode::HostChangeFailed => ClientError::HostChangeFailed,
+        ErrorCode::AppRulesUnavailable => ClientError::AppRulesUnavailable,
+        ErrorCode::AppSliceMissing => ClientError::AppSliceMissing,
+        ErrorCode::AppRulesOtherUser => ClientError::AppRulesOtherUser,
     })
 }
 
@@ -480,6 +489,7 @@ mod tests {
                     checks: vec![],
                     connection: Default::default(),
                     lockdown: None,
+                    app_rules: None,
                 }))),
             };
             assert!(validate_response(response, 1).is_err());

@@ -216,6 +216,7 @@ async fn connect_using(
                 allow_legacy_crypto: record.summary.legacy_crypto,
                 allow_lan: input.allow_lan,
                 other_vpns: input.other_vpns,
+                app_rules: input.app_rules,
                 destinations: routes
                     .destinations()
                     .iter()
@@ -264,6 +265,7 @@ mod tests {
                 checks: vec![],
                 connection: Default::default(),
                 lockdown: None,
+                app_rules: None,
             })
         }
     }
@@ -312,6 +314,7 @@ mod tests {
             destinations: vec!["0.0.0.0/0".into()],
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             domains: None,
             dns: None,
             username: "alice".to_owned().into(),

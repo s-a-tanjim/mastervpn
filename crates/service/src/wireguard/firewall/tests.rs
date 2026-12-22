@@ -16,6 +16,7 @@ fn policy() -> GuardPolicy {
         remote: None,
         other_vpns: Vec::new(),
         sign_in: false,
+        app_rules: None,
     }
 }
 
@@ -325,6 +326,8 @@ struct Packet {
     udp_port: u16,
     tcp_port: u16,
     uid: u32,
+    /// The connection mark of its flow.
+    flow: u32,
 }
 
 fn interface_name(index: u32) -> Option<&'static str> {
@@ -388,6 +391,8 @@ fn passes(
                 } else if let Some(masked) = left.get("&") {
                     assert_eq!(masked[0], meta("mark"));
                     right == packet.mark & masked[1].as_u64().unwrap() as u32
+                } else if *left == connection_mark() {
+                    right == packet.flow
                 } else {
                     let payload = &left["payload"];
                     match (
@@ -483,6 +488,7 @@ fn protects_both_families_and_requires_the_exact_transport_exception() {
                         udp_port: 0,
                         tcp_port: 0,
                         uid: 1000,
+                        flow: 0,
                     }
                 ),
                 expected
@@ -507,6 +513,7 @@ fn protects_both_families_and_requires_the_exact_transport_exception() {
                     udp_port: port,
                     tcp_port: 0,
                     uid: 1000,
+                    flow: 0,
                 }
             ),
             expected
@@ -532,6 +539,7 @@ fn protects_both_families_and_requires_the_exact_transport_exception() {
                     udp_port: 0,
                     tcp_port: 0,
                     uid: 1000,
+                    flow: 0,
                 }
             ),
             expected
@@ -695,6 +703,7 @@ fn global_dns_blocks_bypassed_dns_transports_in_split_mode() {
                                 udp_port: if tcp { 0 } else { port },
                                 tcp_port: if tcp { port } else { 0 },
                                 uid: 1000,
+                                flow: 0,
                             }
                         ),
                         expected
@@ -714,6 +723,7 @@ fn global_dns_blocks_bypassed_dns_transports_in_split_mode() {
             udp_port: 0,
             tcp_port: 443,
             uid: 1000,
+            flow: 0,
         }
     ));
 }
@@ -733,6 +743,7 @@ fn ipv4_only_plans_block_ipv6_except_the_link_the_tunnel_and_the_transport() {
         udp_port,
         tcp_port: 0,
         uid: 1000,
+        flow: 0,
     };
     for (destination, interface, mark, port, expected) in [
         // Public IPv6, NAT64 and ULA outside the selection never leave directly.
@@ -804,6 +815,7 @@ fn packet(destination: &str, interface: u32, udp_port: u16) -> Packet {
         udp_port,
         tcp_port: 0,
         uid: 1000,
+        flow: 0,
     }
 }
 
@@ -1113,6 +1125,7 @@ fn local_dns_is_refused_at_once_but_never_more_than_postrouting_drops() {
                                 udp_port,
                                 tcp_port,
                                 uid: 1000,
+                                flow: 0,
                             };
                             let sets = DomainElements::default();
                             if !passes(policy, id, index, &packet, &sets, LOCAL_CHAIN) {
@@ -1385,6 +1398,7 @@ fn split_dns_lets_only_the_forwarders_marked_sockets_reach_this_computers_resolv
         udp_port,
         tcp_port,
         uid: 0,
+        flow: 0,
     };
     for chain in [CHAIN, LOCAL_CHAIN] {
         for (udp, tcp) in [(53, 0), (0, 53)] {
@@ -2360,6 +2374,7 @@ fn tailscaleds_packets_need_its_mark_and_root() {
         udp_port,
         tcp_port,
         uid,
+        flow: 0,
     };
     let open = beside(true, false, &["0.0.0.0/0", "::/0"]);
     for (udp, tcp) in [(41641, 0), (0, 443)] {
@@ -2408,6 +2423,7 @@ fn another_vpns_resolver_is_asked_only_by_the_forwarder_on_its_link() {
         udp_port,
         tcp_port,
         uid,
+        flow: 0,
     };
     let sets = DomainElements::default();
     let open = beside(true, true, &["0.0.0.0/0", "::/0"]);
@@ -2506,6 +2522,7 @@ fn a_tunnel_resolver_inside_another_vpn_gets_lookups_and_nothing_else() {
             udp_port,
             tcp_port,
             uid: 1000,
+            flow: 0,
         };
         allowed(policy, id, Some(42), packet)
     };
@@ -2633,6 +2650,7 @@ fn a_sign_in_window_opens_https_to_its_sites_and_lookups_for_its_own_sockets() {
         destination: destination.parse().unwrap(),
         interface,
         mark: 0,
+        flow: 0,
         udp_port,
         tcp_port,
         uid: 1000,
@@ -2776,4 +2794,209 @@ async fn a_sign_in_window_holds_only_its_own_ending_passes_and_leaves_the_guard_
     firewall.permit(id, &policy, 42).await.unwrap();
     firewall.end_left_sign_in(id, &policy).await.unwrap();
     firewall.verify(id, &policy, Some(42)).await.unwrap();
+}
+
+fn set_apart(mode: AppMode, local: &[&str], destinations: &[&str]) -> GuardPolicy {
+    let local: Vec<IpNet> = local.iter().map(|net| net.parse().unwrap()).collect();
+    beside(true, false, destinations)
+        .with_app_rules(AppRules::new(mode, 1000, &local))
+        .unwrap()
+}
+
+fn from_app(destination: &str, interface: u32, mark: u32, flow: u32) -> Packet {
+    Packet {
+        mark,
+        flow,
+        uid: 1000,
+        ..packet(destination, interface, 443)
+    }
+}
+
+/// The connection mark the guard gives a packet's flow.
+fn noted(policy: &GuardPolicy, id: Uuid, mark: u32, uid: u32) -> Option<u32> {
+    let objects = policy.objects(id, Some(42));
+    let rule = objects
+        .iter()
+        .filter_map(|object| object.get("rule"))
+        .find(|rule| rule["chain"] == APP_CHAIN)?;
+    let [marked, user, note] = &rule["expr"].as_array().unwrap()[..] else {
+        panic!("one rule notes flows");
+    };
+    (*marked == equal(meta("mark"), json!(mark)) && *user == equal(meta("skuid"), json!(uid)))
+        .then(|| note["mangle"]["value"].as_u64().unwrap() as u32)
+}
+
+#[test]
+fn a_direct_app_leaves_only_in_a_flow_of_the_sessions_user() {
+    let id = Uuid::new_v4();
+    let flow = flow_mark(id);
+    let policy = set_apart(AppMode::Direct, &[], &["0.0.0.0/0", "::/0"]);
+    assert_eq!(noted(&policy, id, DIRECT_MARK, 1000), Some(flow));
+    assert_eq!(noted(&policy, id, DIRECT_MARK, 1001), None);
+    assert_eq!(noted(&policy, id, 0, 1000), None);
+    let passes = |packet| allowed(&policy, id, Some(42), packet);
+    for destination in ["203.0.113.7", "2001:db8::7"] {
+        assert!(passes(from_app(destination, 2, DIRECT_MARK, flow)));
+        // Not before the tunnel is up, nor while it is made again.
+        assert!(!allowed(
+            &policy,
+            id,
+            None,
+            from_app(destination, 2, DIRECT_MARK, flow)
+        ));
+        // The app closed its socket: the packet has the flow, no user.
+        assert!(passes(Packet {
+            uid: u32::MAX,
+            ..from_app(destination, 2, DIRECT_MARK, flow)
+        }));
+        // The mark alone, the flow alone, and another session's flow.
+        assert!(!passes(from_app(destination, 2, DIRECT_MARK, 0)));
+        assert!(!passes(from_app(destination, 2, 0, flow)));
+        assert!(!passes(from_app(destination, 2, DIRECT_MARK, flow ^ 1)));
+        assert!(!passes(from_app(destination, 2, TUNNEL_ONLY_MARK, flow)));
+        // Never through the tunnel, nor a VPN left blocked.
+        assert!(!passes(from_app(destination, 42, DIRECT_MARK, flow)));
+        assert!(!passes(from_app(destination, 7, DIRECT_MARK, flow)));
+    }
+    // Its own DNS stays inside.
+    for port in [53, 853] {
+        assert!(!passes(Packet {
+            udp_port: port,
+            ..from_app("203.0.113.53", 2, DIRECT_MARK, flow)
+        }));
+    }
+    // Another connection's flows get another mark.
+    assert_eq!(flow & !FLOW_BITS, APP_MARK);
+    assert_ne!(flow_mark(Uuid::from_u128(1)), flow_mark(Uuid::from_u128(2)));
+}
+
+#[test]
+fn a_tunnel_only_app_leaves_through_the_tunnel_or_to_the_local_network() {
+    let id = Uuid::new_v4();
+    let policy = set_apart(AppMode::TunnelOnly, &["192.168.1.0/24"], &["10.0.0.0/8"]);
+    assert_eq!(noted(&policy, id, DIRECT_MARK, 1000), None);
+    let app = |destination, interface| from_app(destination, interface, TUNNEL_ONLY_MARK, 0);
+    let passes = |index, packet| allowed(&policy, id, index, packet);
+    // Everyone else goes direct in this session.
+    assert!(passes(Some(42), from_app("203.0.113.7", 2, 0, 0)));
+    for index in [None, Some(42)] {
+        assert!(!passes(index, app("203.0.113.7", 2)));
+        assert!(!passes(index, app("2001:db8::7", 2)));
+        assert!(passes(index, app("192.168.1.9", 2)));
+        assert!(!passes(index, app("192.168.2.9", 2)));
+    }
+    assert!(passes(Some(42), app("203.0.113.7", 42)));
+    // Another VPN left reachable takes its own networks from it too.
+    assert!(passes(Some(42), app("100.64.1.2", 5)));
+    // A name wired direct moves everyone else only.
+    let sets = DomainElements {
+        direct: vec!["203.0.113.7".parse().unwrap()],
+        ..Default::default()
+    };
+    assert!(!allowed_with(
+        &policy,
+        id,
+        Some(42),
+        app("203.0.113.7", 2),
+        &sets
+    ));
+}
+
+#[tokio::test]
+async fn app_rules_verify_and_survive_the_journal() {
+    for mode in [AppMode::Direct, AppMode::TunnelOnly] {
+        let id = Uuid::new_v4();
+        let policy = set_apart(mode, &["192.168.1.0/24", "fd00:1::/64"], &["10.0.0.0/8"]);
+        let restored: GuardPolicy =
+            serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
+        assert_eq!(restored, policy);
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+            elements: None,
+        };
+        firewall.arm(id, &policy).await.unwrap();
+        firewall.permit(id, &policy, 42).await.unwrap();
+        firewall.verify(id, &policy, Some(42)).await.unwrap();
+        // A guard without them is another guard.
+        let without = policy.clone().with_app_rules(None).unwrap();
+        assert!(firewall.verify(id, &without, Some(42)).await.is_err());
+        assert!(
+            !serde_json::to_string(&without)
+                .unwrap()
+                .contains("appRules")
+        );
+        firewall.block(id, &policy, Some(42)).await.unwrap();
+        firewall.verify(id, &policy, None).await.unwrap();
+        firewall.release(id).await.unwrap();
+    }
+    let mut root = serde_json::to_value(set_apart(AppMode::Direct, &[], &["10.0.0.0/8"])).unwrap();
+    root["appRules"]["user"] = json!(0);
+    let root: GuardPolicy = serde_json::from_value(root).unwrap();
+    assert!(root.validate().is_err());
+}
+
+#[tokio::test]
+async fn a_sign_in_window_opens_nothing_more_to_apps_set_apart() {
+    let id = Uuid::new_v4();
+    let flow = flow_mark(id);
+    // The evaluator reads the window's sites from `tunnel`.
+    let sets = DomainElements {
+        tunnel: vec!["203.0.113.9".parse().unwrap()],
+        resolvers: vec!["192.0.2.53".parse().unwrap()],
+        ..Default::default()
+    };
+    for (mode, mark, site) in [
+        (AppMode::Direct, DIRECT_MARK, true),
+        (AppMode::TunnelOnly, TUNNEL_ONLY_MARK, false),
+    ] {
+        let policy = set_apart(mode, &[], &["0.0.0.0/0", "::/0"]);
+        let window = policy.signing_in();
+        let passes = |packet| allowed_with(&window, id, None, packet, &sets);
+        let app = |destination, tcp_port, udp_port| Packet {
+            tcp_port,
+            udp_port,
+            ..from_app(destination, 2, mark, flow)
+        };
+        // A direct app gets the listed sites, as every program does; one
+        // bound to the tunnel does not get even those.
+        assert_eq!(passes(app("203.0.113.9", 443, 0)), site);
+        assert!(!passes(app("203.0.113.9", 80, 0)));
+        assert!(!passes(app("203.0.113.9", 0, 443)));
+        assert!(!passes(app("203.0.113.10", 443, 0)));
+        assert!(!passes(app("2001:db8::10", 443, 0)));
+        assert!(!passes(app("192.0.2.53", 0, 53)));
+
+        // Every state of the guard is the one its check and the journal know.
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+            elements: None,
+        };
+        let journaled: GuardPolicy =
+            serde_json::from_value(serde_json::to_value(&window).unwrap()).unwrap();
+        assert_eq!(journaled, policy);
+        let lookups = sign_in::Passes::new(vec!["192.0.2.53".parse().unwrap()]);
+        firewall.arm(id, &policy).await.unwrap();
+        firewall
+            .open_sign_in(id, &policy, &lookups, Duration::from_secs(90))
+            .await
+            .unwrap();
+        firewall
+            .verify_sign_in(id, &policy, &lookups)
+            .await
+            .unwrap();
+        assert!(
+            firewall
+                .verify_sign_in(id, &policy.clone().with_app_rules(None).unwrap(), &lookups)
+                .await
+                .is_err()
+        );
+        firewall.end_left_sign_in(id, &journaled).await.unwrap();
+        firewall.verify(id, &policy, None).await.unwrap();
+        firewall.permit(id, &policy, 42).await.unwrap();
+        firewall.verify(id, &journaled, Some(42)).await.unwrap();
+        assert_eq!(
+            allowed_with(&policy, id, Some(42), app("203.0.113.10", 443, 0), &sets),
+            mode == AppMode::Direct
+        );
+    }
 }

@@ -317,6 +317,7 @@ async fn connect_using(
                 web_sign_in: record.summary.web_sign_in,
                 allow_lan: input.allow_lan,
                 other_vpns: input.other_vpns,
+                app_rules: input.app_rules,
                 destinations: routes
                     .destinations()
                     .iter()

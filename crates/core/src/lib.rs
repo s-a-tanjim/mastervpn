@@ -1,3 +1,4 @@
+pub mod app_rules;
 pub mod authentication;
 pub mod config;
 pub mod connection;

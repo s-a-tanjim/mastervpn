@@ -40,6 +40,7 @@ function runtime(
     supportedProtocols: available ? ["WireGuard"] : [],
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+    appRules: null,
     controllerReachable: Boolean(connection),
     checks: [],
     lockdown: null,
@@ -192,7 +193,13 @@ describe("controller features", () => {
   it("uses the reported list, and everything while the controller is unknown", () => {
     expect(supportedFeatures(null)).toEqual(ALL_FEATURES);
     const unreachable = { ...runtime(null), supportedFeatures: [] };
-    expect(supportedFeatures(unreachable)).toEqual(ALL_FEATURES);
+    expect(supportedFeatures({ ...unreachable, platform: "linux" })).toEqual(
+      ALL_FEATURES,
+    );
+    // Only Linux can have it, so elsewhere it is not unknown.
+    expect(
+      supportedFeatures({ ...unreachable, platform: "macos" }),
+    ).not.toContain("appRules");
     const reachable = { ...runtime(snapshot, true), supportedFeatures: [] };
     expect(supportedFeatures(reachable)).toEqual([]);
   });

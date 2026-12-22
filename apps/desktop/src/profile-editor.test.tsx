@@ -196,6 +196,7 @@ describe("profile editing presentation", () => {
       supportedProtocols: ["WireGuard"],
       unavailableProtocols: [],
       supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+      appRules: null,
       controllerReachable: true,
       checks: [],
       lockdown: null,

@@ -82,6 +82,8 @@ pub enum ControllerFeature {
     HostNetwork,
     /// Signing in at the server's web page before an OpenVPN tunnel is up.
     WebSignIn,
+    /// Apps with an exit of their own (`app_rules`).
+    AppRules,
 }
 
 impl ControllerFeature {
@@ -95,6 +97,7 @@ impl ControllerFeature {
         Self::DnsRoutes,
         Self::HostNetwork,
         Self::WebSignIn,
+        Self::AppRules,
     ];
     /// The options a connect request can carry.
     pub const CONNECTION: &'static [Self] = &[
@@ -105,6 +108,7 @@ impl ControllerFeature {
         Self::OtherVpns,
         Self::DnsRoutes,
         Self::WebSignIn,
+        Self::AppRules,
     ];
 }
 
@@ -486,6 +490,9 @@ pub struct WireGuardConnectInput {
     /// The interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,
+    /// The apps set apart: those in this mode's slice.
+    #[serde(default)]
+    pub app_rules: Option<crate::app_rules::AppMode>,
     /// Only with `destinations` from the same routing map.
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
@@ -564,6 +571,9 @@ pub struct OpenVpnConnectInput {
     /// The interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,
+    /// The apps set apart: those in this mode's slice.
+    #[serde(default)]
+    pub app_rules: Option<crate::app_rules::AppMode>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]
@@ -617,6 +627,9 @@ pub struct RemoteAccessConnectInput {
     /// The interfaces of other VPN software to keep reachable.
     #[serde(default)]
     pub other_vpns: Vec<String>,
+    /// The apps set apart: those in this mode's slice.
+    #[serde(default)]
+    pub app_rules: Option<crate::app_rules::AppMode>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]
@@ -705,6 +718,8 @@ pub struct RuntimeStatus {
     pub connection: Option<ConnectionSnapshot>,
     /// Absent when the controller is unreachable or does not build lockdown.
     pub lockdown: Option<LockdownStatus>,
+    /// Present while a session has app rules.
+    pub app_rules: Option<crate::app_rules::AppRulesStatus>,
     pub checks: Vec<ReadinessCheck>,
     pub message: String,
 }

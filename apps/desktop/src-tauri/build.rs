@@ -63,6 +63,12 @@ fn main() {
             "profile_storage_status",
             "cleanup_profile_credentials",
             "open_project_page",
+            "list_apps",
+            "app_icon",
+            "apps_outside",
+            "place_apps",
+            "hold_apps",
+            "open_app",
         ]),
     ))
     .expect("failed to build desktop permissions");

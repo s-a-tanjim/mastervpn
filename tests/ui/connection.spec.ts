@@ -122,6 +122,7 @@ async function networkFixture(
             "dnsServers",
             "lockdown",
           ],
+          appRules: null,
           controllerReachable: true,
           checks: [],
           connection,
@@ -230,7 +231,7 @@ async function networkFixture(
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,otherVpns,password,proxyPassword,proxyUsername,rememberCredentials,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,appRules,destinations,dns,domains,expectedRevision,otherVpns,password,proxyPassword,proxyUsername,rememberCredentials,remote,response,username" ||
                     typeof input.allowLan !== "boolean" ||
                     typeof input.rememberCredentials !== "boolean" ||
                     !dnsChoice(input.dns, true) ||
@@ -264,7 +265,7 @@ async function networkFixture(
                     args.id !== id ||
                     input?.expectedRevision !== records[0]?.revision ||
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,otherVpns" ||
+                      "allowBootstrapDns,allowLan,appRules,destinations,dns,domains,expectedRevision,otherVpns" ||
                     typeof input.allowBootstrapDns !== "boolean" ||
                     !dnsChoice(input.dns, false) ||
                     typeof input.allowLan !== "boolean" ||
@@ -443,6 +444,8 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
         destinations: ["10.8.0.0/24", "fd00::/64"],
         domains: null,
         otherVpns: [],
+        appRules: null,
+        appRules: null,
         dns: DEFAULT_DNS_CHOICE,
       },
     },
@@ -493,6 +496,8 @@ test("hostname lookup is ticked to begin with and a WireGuard connect request ne
           destinations: null,
           domains: null,
           otherVpns: [],
+          appRules: null,
+          appRules: null,
           dns: DEFAULT_DNS_CHOICE,
         },
       },
@@ -599,6 +604,8 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
           destinations: null,
           domains: null,
           otherVpns: [],
+          appRules: null,
+          appRules: null,
           dns: DEFAULT_DNS_CHOICE,
         },
       },
@@ -757,6 +764,8 @@ test("a marked profile connects at start with its stored choices, and not again 
           destinations: null,
           domains: null,
           otherVpns: [],
+          appRules: null,
+          appRules: null,
           dns: DEFAULT_DNS_CHOICE,
         },
       },
@@ -1191,6 +1200,8 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
         domains: null,
         otherVpns: [],
+        appRules: null,
+        appRules: null,
         dns: DEFAULT_DNS_CHOICE,
         username: "synthetic-user",
         password: "synthetic-password",
@@ -1260,6 +1271,8 @@ test("connects by profile ID, polls verified state, and can disconnect after del
           destinations: null,
           domains: null,
           otherVpns: [],
+          appRules: null,
+          appRules: null,
           dns: DEFAULT_DNS_CHOICE,
         },
       },

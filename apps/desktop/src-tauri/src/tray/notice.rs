@@ -80,6 +80,7 @@ mod tests {
                 ..ConnectionSnapshot::default()
             }),
             lockdown,
+            app_rules: None,
         }
     }
 

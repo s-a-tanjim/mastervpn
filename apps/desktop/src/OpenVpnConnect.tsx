@@ -139,6 +139,7 @@ export function OpenVpnConnect({
               ? ["0.0.0.0/0"]
               : ["0.0.0.0/0", "::/0"],
       domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
+      appRules: mode === "map" && mapped ? (routing?.appRules ?? null) : null,
       dns: {
         ...dns,
         ...(mode === "map" && mapped ? routing?.lookups : null),

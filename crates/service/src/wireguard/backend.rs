@@ -2,12 +2,14 @@ use super::{
     Backend, EngineError, LinkIdentity,
     domains::{self, DomainState},
     firewall::{Firewall, GuardPolicy},
-    routing::{Inventory, LinuxRoutes},
+    routing::{AppRoutes, Inventory, LinuxRoutes},
     stats::{DeviceStats, parse_stats},
 };
 use crate::other_vpns::{OtherVpn, OtherVpns, Yield};
 use futures_util::TryStreamExt;
-use mastervpn_core::{domain::DomainExit, other_vpn::Detected, policy::RoutePlan};
+use mastervpn_core::{
+    app_rules::AppRules, domain::DomainExit, other_vpn::Detected, policy::RoutePlan,
+};
 use rtnetlink::{
     Handle, LinkUnspec, LinkWireguard,
     packet_route::{
@@ -40,6 +42,9 @@ pub(super) struct LinuxBackend {
     resolver: Option<super::dns::Resolved>,
     pub(super) domains: Option<Arc<DomainState>>,
     pub(super) others: Option<Arc<OtherVpns>>,
+    apps: Option<AppRules>,
+    /// Whether the tunnel has an IPv4 and an IPv6 address, for the apps.
+    app_families: (bool, bool),
     /// Every other VPN's interface at the last look: none of their DNS
     /// servers are this computer's own.
     pub(super) other_links: Vec<u32>,
@@ -92,6 +97,8 @@ impl LinuxBackend {
             resolver: None,
             domains: None,
             others: None,
+            apps: None,
+            app_families: (false, false),
             other_links: Vec::new(),
             forwarder: None,
             priming: None,
@@ -202,6 +209,17 @@ impl LinuxBackend {
                 })
                 .unwrap_or_default(),
         }
+    }
+
+    fn app_routes(&self, yielded: &Yield) -> Option<AppRoutes> {
+        let apps = self.apps.as_ref()?;
+        let (ipv4, ipv6) = self.app_families;
+        Some(AppRoutes {
+            mode: apps.mode,
+            ipv4,
+            ipv6,
+            thrown: ipnet::IpNet::aggregate(&[&apps.local[..], &yielded.networks].concat()),
+        })
     }
 
     /// Other VPN software among `inventory`'s routes and rules.
@@ -490,6 +508,8 @@ impl Backend for LinuxBackend {
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         let (routes, yielded) = (self.routes(), self.yielded());
+        let apps = self.app_routes(&yielded);
+        let apps = apps.as_ref();
         let inventory = match &self.domains {
             Some(state) => {
                 state
@@ -498,13 +518,17 @@ impl Backend for LinuxBackend {
                         async move {
                             let learned = domains::learned_routes(&learned);
                             routes
-                                .verify(index, table, plan, Some(&learned), yielded)
+                                .verify(index, table, plan, Some(&learned), yielded, apps)
                                 .await
                         }
                     })
                     .await
             }
-            None => routes.verify(index, table, plan, None, &yielded).await,
+            None => {
+                routes
+                    .verify(index, table, plan, None, &yielded, apps)
+                    .await
+            }
         }?;
         // What is new or different stays as the guard has it, and is reported.
         if let Some(others) = self.others.clone() {
@@ -564,6 +588,20 @@ impl Backend for LinuxBackend {
     fn set_other_vpns(&mut self, others: Arc<OtherVpns>) {
         self.others = Some(others);
         self.other_links.clear();
+    }
+    fn set_app_rules(&mut self, rules: Option<AppRules>) {
+        self.apps = rules;
+    }
+    fn app_rules(&self) -> Option<AppRules> {
+        self.apps.clone()
+    }
+    fn app_families(&mut self, addresses: &[ipnet::IpNet]) {
+        let of = |ipv4| {
+            addresses
+                .iter()
+                .any(|address| address.addr().is_ipv4() == ipv4)
+        };
+        self.app_families = (of(true), of(false));
     }
     async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
         let Some(others) = self.others.clone() else {
@@ -647,6 +685,7 @@ impl Backend for LinuxBackend {
         self.latency.as_ref().and_then(|probe| probe.latest())
     }
     fn tunnel_addresses(&mut self, addresses: &[ipnet::IpNet]) {
+        self.app_families(addresses);
         if let Some(state) = &self.domains {
             state.set_carriable(mastervpn_core::domain::Carriable::new(addresses, None));
         }
@@ -676,6 +715,9 @@ impl Backend for LinuxBackend {
             Some(state) => Some(state.lock().await),
             None => None,
         };
+        if let Some(apps) = policy.app_rules() {
+            super::app_rules::start(apps)?;
+        }
         self.firewall(learned.as_deref()).arm(id, policy).await?;
         // Only now may lockdown's standing guard let this session's traffic on.
         super::lockdown::session_armed(id).await
@@ -701,7 +743,11 @@ impl Backend for LinuxBackend {
         policy: &super::firewall::GuardPolicy,
         index: Option<u32>,
     ) -> Result<(), EngineError> {
-        // Every full check also follows changes to this computer's networks.
+        // Every full check also follows the apps' slice, and changes to this
+        // computer's networks.
+        if let Some(apps) = policy.app_rules() {
+            super::app_rules::hold(apps)?;
+        }
         if let Some(index) = index
             && self.forwarder.is_some()
         {
@@ -743,9 +789,12 @@ impl Backend for LinuxBackend {
     async fn release_guard(
         &mut self,
         id: uuid::Uuid,
-        _: &super::firewall::GuardPolicy,
+        policy: &super::firewall::GuardPolicy,
     ) -> Result<(), EngineError> {
         self.sign_in = None;
+        if let Some(apps) = policy.app_rules() {
+            super::app_rules::stop(apps);
+        }
         // Lockdown's standing guard blocks again before this guard goes.
         super::lockdown::session_releasing(id).await?;
         super::firewall::Firewall::new(self.cancelled.clone())
@@ -910,7 +959,9 @@ impl Backend for LinuxBackend {
     }
 
     async fn routes_available(&mut self, table: u32, plan: &RoutePlan) -> Result<(), EngineError> {
-        self.routes().available(table, plan).await
+        self.routes()
+            .available(table, plan, self.apps.is_some())
+            .await
     }
 
     async fn apply_routes(
@@ -920,16 +971,18 @@ impl Backend for LinuxBackend {
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         let (routes, yielded) = (self.routes(), self.yielded());
+        let apps = self.app_routes(&yielded);
+        let apps = apps.as_ref();
         match &self.domains {
             // Re-adds learned host routes on a guarded retry's new link.
             Some(state) => {
                 let learned = state.lock().await;
                 let learned = domains::learned_routes(&learned);
                 routes
-                    .apply(index, table, plan, Some(&learned), &yielded)
+                    .apply(index, table, plan, Some(&learned), &yielded, apps)
                     .await
             }
-            None => routes.apply(index, table, plan, None, &yielded).await,
+            None => routes.apply(index, table, plan, None, &yielded, apps).await,
         }
     }
 

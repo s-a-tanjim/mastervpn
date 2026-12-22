@@ -1,6 +1,6 @@
 //! Helper processes, the session directory and the hook's reports.
 use super::{Configuration, Engine, EngineError, FailureCode, Session, ppp, sstp, strongswan};
-use crate::wireguard::journal::ChildRecord;
+use crate::wireguard::{journal::ChildRecord, process};
 use mastervpn_core::remote_access::RemoteProtocol;
 use std::{
     ffi::OsStr,
@@ -12,7 +12,7 @@ use std::{
     process::{ExitStatus, Stdio},
     time::Duration,
 };
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 /// Where the report hook is installed. charon runs it as an updown script
 /// with the session directory as its argument; pppd runs it as ip-up and
@@ -186,7 +186,7 @@ pub(super) struct Helper {
     status: Option<ExitStatus>,
 }
 
-/// Starts `program` with a clean environment. `unconfined` asks AppArmor to
+/// Starts `program` as `process::command` says. `unconfined` asks AppArmor to
 /// run it without the package's profile, whose paths exclude the session
 /// directory; a system without AppArmor ignores the request.
 pub(super) fn spawn(
@@ -195,11 +195,9 @@ pub(super) fn spawn(
     env: &[(&str, &OsStr)],
     unconfined: bool,
 ) -> Result<Helper, EngineError> {
-    let mut command = Command::new(program);
+    let mut command = process::command(program);
     command
         .args(args)
-        .env_clear()
-        .env("LC_ALL", "C")
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .stdin(Stdio::null())
         .stdout(Stdio::null())

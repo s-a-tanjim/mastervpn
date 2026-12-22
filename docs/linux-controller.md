@@ -53,7 +53,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (34). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (35). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -64,10 +64,10 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (34). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":34,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":35,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
-- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`, `webSignIn`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
-- The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)).
+- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`, `webSignIn`, `appRules`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
+- The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)), and `appRules`: `direct`, `tunnelOnly` or nothing ([below](#app-rules)).
 - `setLockdown {enabled, allowLan}` and `pauseLockdown {seconds}` (≤300; 0 ends a pause) are authorized like Connect and reply with the snapshot.
 - `hostNetwork {request}` ([requests](host-network.md)): `state`, `unlock`, `lock`, `preview {connections}`, `apply {review}`, `keep {change}`, `revert {change}`, `restoreOriginal`. Replies with `hostNetwork`, or `hostPreview` for a preview; the client waits 6 s.
 - Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
@@ -75,7 +75,7 @@ Request `{"protocolVersion":34,"requestId":42,"command":{"type":"status"}}`; the
 - `openSignIn {sessionId, host, approve}` opens the [sign-in window](#web-sign-in) and returns the page's address, which is never in Status, logs or journals. It names the host that Status showed; one the profile does not list needs `approve`.
 - `logs`: 2,000 records kept, ≤500 or 128 KiB per reply, also on stderr with syslog priorities (`journalctl -u mastervpn -p warning`). No secrets.
 
-Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `signInNotApproved`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`, `administratorRequired`, `locked`, `staleReview`, `invalidHostChange`, `hostChangePending`, `hostChangeFailed`.
+Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `signInNotApproved`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`, `administratorRequired`, `locked`, `staleReview`, `invalidHostChange`, `hostChangePending`, `hostChangeFailed`, `appRulesUnavailable`, `appSliceMissing`, `appRulesOtherUser`.
 
 ## Engines
 
@@ -117,6 +117,27 @@ Prepare detects other VPNs itself (`crates/core/src/other_vpn.rs`, `other_vpns.r
 - Refused at Prepare, before the server's name is looked up, and a failure while connected: an eighth or more of either family's Internet in table 52, a default route included (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns` on Tailscale's, `otherDns` on any other), unless it is a local network's.
 - The health check compares each pinned VPN with what is there. New or changed networks, a new interface index or a missing tunnel set `changed` in `routing.otherVpns` and log one line; nothing new is let through before the next Connect. A VPN started during a session is not pinned: the guard blocks what the session protects, and the rest is ordinary direct traffic. Stopping tailscaled removes its policy rules, which the session tolerates; started again it has a new interface index. An unrecognised policy rule still fails the session.
 - Lockdown's standing guard has no such exception.
+
+## App rules
+
+Apps with an exit of their own (`crates/core/src/app_rules.rs`, `wireguard/app_rules.rs`), with every engine. A session has one mode:
+
+| `appRules` | Meaning | Slice | Mark |
+|---|---|---|---|
+| `direct` | Chosen apps go direct | `mastervpn-direct.slice` | `0x6e000001` |
+| `tunnelOnly` | Chosen apps use the tunnel and nothing else | `mastervpn-tunnel.slice` | `0x6e000002`, also its routing table |
+
+An app counts by the systemd slice it runs in, in the user's own manager: `user.slice/user-<uid>.slice/user@<uid>.service/mastervpn.slice/<slice>`. The desktop starts apps there. The request names a mode only; the UID is the caller's, from the socket.
+
+- **Marking.** A constant four-instruction `cgroup/sock_create` program, loaded with `bpf(2)`, sets the mark on every socket made in the slice or below. A socket keeps the mark it was made with, so a running app keeps its exit until it is restarted. The slice is opened one directory at a time without following links, and must be on cgroup v2 and owned by that user.
+- **Rules, both families.** `direct`: 9990 looks up the main table, 9991 is unreachable, so an app without a route gets an error and not the tunnel. `tunnelOnly`: 9992 looks up a table of its own with a default route to the tunnel and an unreachable default behind it, which stays when the link goes.
+- **Guard.** The chain `app_flows` (output, -150) sets a connection mark, `0x6e` and 24 bits of the session's own, on flows whose packets have the direct mark *and* belong to a socket of the session's user. The postrouting chain drops the direct mark on the tunnel, and accepts it elsewhere only with that connection mark, after the DNS drops and other VPNs' rules, and only while the session has its tunnel: before that, during a [web sign-in](#web-sign-in) and while reconnecting, a direct app is blocked like everything else. Packets with the tunnel-only mark go through the tunnel, or to attached private networks when local networks are allowed, or are dropped, during a web sign-in too: a browser among these apps cannot load the page.
+- **IPv6.** Where the tunnel has none, a direct app uses the uplink's and a tunnel-only app has none.
+- **DNS** follows the map, not the app: systemd-resolved sends the lookups of every app. A direct app's own queries to port 53 are dropped like any other's.
+- **A slice made anew** (stopped, or the user signed in again) has no program. Status then says `attached: false`. Each full check attaches it again, and so does `ensureAppRules`, which the desktop sends before it starts an app; from another user it is `appRulesOtherUser`.
+- **Crash.** The program is attached without flags, so it stays when the controller dies, as the guard, rules and routes do: tunnel-only apps stay closed. Disconnect takes it off, also after a restart. Without a session's rules a mark means nothing.
+- **Lockdown** has no exception for apps. Without a session they are blocked like the rest.
+- **Reported** as `appRules` in `supportedFeatures` only if the program loads at start and cgroup v2 is the only hierarchy. A user without the slice gets `appSliceMissing`. Strict `rp_filter` refuses Connect, since it would drop the replies.
 
 ## Lockdown
 
@@ -192,7 +213,8 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 `packaging/linux/mastervpn-network.service`, installed as `mastervpn.service` ([package rules](../packaging/linux/README.md)).
 
-- Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (namespace links only), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE).
+- Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (namespace links only), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE), `CAP_BPF` ([app rules](#app-rules): loads and attaches one constant program).
+- Helpers (`wg`, `ip`, `nft`, charon, `pppd`, `xl2tpd`) start through `wireguard/process.rs` under a seccomp filter that refuses `bpf(2)` and calls of another architecture with `EPERM`. Their children inherit it.
 - Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.
 - Native system calls only; `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` fail with `EPERM` for the controller and its helpers.
 - `RuntimeDirectoryPreserve=yes`, `Restart=on-failure`, `KillMode=mixed`, `TimeoutStopSec=45`, `MemoryMax=256M`, `TasksMax=256`.

@@ -211,7 +211,11 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             .await?;
         } else {
             let pinned = self.backend.pin_other_vpns().await?;
-            self.policy = self.policy.clone().with_other_vpns(pinned)?;
+            self.policy = self
+                .policy
+                .clone()
+                .with_other_vpns(pinned)?
+                .with_app_rules(self.backend.app_rules())?;
             self.backend.guard_available(self.id).await?;
         }
         self.current()?;

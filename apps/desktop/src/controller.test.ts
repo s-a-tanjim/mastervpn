@@ -18,6 +18,7 @@ function runtime(
     supportedProtocols: ["WireGuard"],
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+    appRules: null,
     controllerReachable: true,
     checks: [],
     lockdown: null,
@@ -95,6 +96,7 @@ describe("controller snapshot ownership", () => {
       allowBootstrapDns: true,
       allowLan: false,
       otherVpns: [],
+      appRules: null,
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
       dns: {
@@ -116,6 +118,7 @@ describe("controller snapshot ownership", () => {
       allowBootstrapDns: true,
       allowLan: false,
       otherVpns: [],
+      appRules: null,
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
       dns: { split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES },
@@ -162,6 +165,7 @@ describe("controller snapshot ownership", () => {
       allowBootstrapDns: true,
       allowLan: false,
       otherVpns: [],
+      appRules: null,
       destinations: ["0.0.0.0/0", "::/0"],
       domains: null,
       dns: {

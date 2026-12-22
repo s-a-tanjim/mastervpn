@@ -38,6 +38,10 @@ pub struct Request {
     pub local: Vec<ipnet::IpNet>,
     /// Other VPN software to keep reachable.
     pub(crate) other_vpns: Arc<OtherVpns>,
+    /// The user's apps set apart; set by the Linux controller, which knows
+    /// the user.
+    #[cfg(target_os = "linux")]
+    pub(crate) app_rules: Option<mastervpn_core::app_rules::AppRules>,
     pub allow_bootstrap_dns: bool,
     /// The server's address: the profile's, or the one lookup's answer,
     /// kept for every retry of this connection.
@@ -143,6 +147,8 @@ impl Request {
             domains,
             local,
             other_vpns,
+            #[cfg(target_os = "linux")]
+            app_rules: None,
             allow_bootstrap_dns: input.allow_bootstrap_dns,
             server: profile_server,
             username: input.username,
@@ -204,6 +210,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_lan: false,
             other_vpns: Vec::new(),
+            app_rules: None,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns: None,

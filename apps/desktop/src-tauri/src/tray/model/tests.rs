@@ -39,6 +39,7 @@ fn runtime() -> RuntimeStatus {
         message: "unused".into(),
         connection: Some(ConnectionSnapshot::default()),
         lockdown: None,
+        app_rules: None,
     }
 }
 fn session(

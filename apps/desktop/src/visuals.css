@@ -641,6 +641,10 @@ button.routing-node-face {
     color 0.12s;
 }
 
+.routing-add-button + .routing-add-button {
+  margin-top: 8px;
+}
+
 .routing-add-button svg {
   margin-top: 3px;
 }
@@ -684,6 +688,48 @@ button.routing-node-face {
 
 .routing-issue[data-blocking] {
   color: var(--danger);
+}
+
+/* One line per app: icon, name, tags, then what can be done with it. The tags
+   go below the name only where they would leave it less than 88px. */
+.routing-app {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  font-size: 13px;
+}
+
+.routing-app-text {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.routing-app > img,
+.routing-app > svg {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+}
+
+.routing-app > svg {
+  padding: 2px;
+  color: var(--ink-muted);
+}
+
+.routing-app-name {
+  flex: 1 1 88px;
+  overflow: hidden;
+  max-width: max-content;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* A select is as wide as its longest option, a profile name here. */
