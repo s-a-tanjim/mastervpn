@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "host_edit"
+path = "fuzz_targets/host_edit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ipc_reply"
 path = "fuzz_targets/ipc_reply.rs"
 test = false

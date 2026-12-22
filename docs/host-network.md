@@ -10,7 +10,7 @@ Active connections of type Ethernet, Wi-Fi, mobile broadband, bond, bridge and V
 |---|---|
 | Connections listed, and changed at once | 16 |
 | Static routes | 32 per IP version. No default route or large part of one, loopback, link-local or multicast. A gateway must be on the connection's own networks |
-| Metric | 0 to 65535, or automatic |
+| Metric | 1 to 65535, or automatic |
 | DNS servers, search domains | 8 and 16 per IP version |
 
 Routes with options MasterVPN does not edit are listed read-only and kept. More than 64 routes in one IP version make it read-only.

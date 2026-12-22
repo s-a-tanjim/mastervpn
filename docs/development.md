@@ -107,6 +107,7 @@ Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads u
 | `certificate_pem`, `certificate_der` | Certificates and private keys, in every role a profile gives them |
 | `openvpn_tun_offer`, `openvpn_records` | What the engine reports: pushed settings, prompts, state, sockets |
 | `connect_map` | The routing map of a connect request: names, networks, resolvers and what is wired to them |
+| `host_edit` | The wanted settings of one of this computer's connections |
 | `claimed_names` | Domains that a VPN server, a DHCP server or another VPN claims |
 | `other_vpns` | Interfaces and routes of other VPN software |
 | `dns_query`, `dns_answer` | Messages the DNS forwarder reads |
@@ -118,7 +119,7 @@ rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz -
 bash scripts/fuzz.sh all 600
 ```
 
-A failing input is minimised into `fuzz/regressions/<target>/`; commit it with the fix and a unit test. Seeds are small and synthetic. A new target needs an entry in `TARGETS`, in `tests/replay.rs` and in `fuzz/Cargo.toml`, a wrapper in `fuzz/fuzz_targets` and a corpus with an accepted and a refused seed.
+A failing input is minimised into `fuzz/regressions/<target>/`; commit it with the fix and a unit test. Seeds are small and synthetic. A new target needs an entry in `TARGETS`, in `tests/replay.rs` and in `fuzz/Cargo.toml`, a wrapper in `fuzz/fuzz_targets` and a corpus with an accepted and a refused seed. When `PROTOCOL_VERSION` changes, change it in the seeds of `ipc_request` and `ipc_reply` too.
 
 OpenVPN Core's own profile parser and the filter for pushed options are C++: `openvpn_profile_fuzz` and `openvpn_push_fuzz` in `experiments/openvpn` ([Linux controller](linux-controller.md#openvpn-engine)).
 

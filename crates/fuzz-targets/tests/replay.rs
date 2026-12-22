@@ -60,6 +60,7 @@ replays! {
     connect_map,
     dns_answer,
     dns_query,
+    host_edit,
     ipc_reply,
     ipc_request,
     openvpn_profile,

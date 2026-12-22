@@ -68,6 +68,10 @@ pub fn ipc_request(data: &[u8]) -> bool {
             "/command/configuration/dns",
             "/command/configuration/dns/resolvers/0",
             "/command/configuration/dns/assignments/0",
+            "/command/request",
+            "/command/request/connections/0",
+            "/command/request/connections/0/ipv4",
+            "/command/request/connections/0/ipv4/routes/0",
         ],
     ) {
         assert!(frame::decode::<Request>(&changed).is_err());

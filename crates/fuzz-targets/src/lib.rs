@@ -4,6 +4,7 @@
 //! (`tests/replay.rs`). Functions enter where an attacker's bytes do, not at
 //! a helper below.
 mod dns;
+mod host_edit;
 mod input;
 mod ipc;
 mod openvpn_engine;
@@ -13,6 +14,7 @@ mod routing;
 mod vici;
 
 pub use dns::{dns_answer, dns_query};
+pub use host_edit::host_edit;
 pub use ipc::{ipc_reply, ipc_request};
 pub use openvpn_engine::{openvpn_records, openvpn_tun_offer};
 pub use pptp::{pptp_control, pptp_packet, pptp_session};
@@ -53,6 +55,7 @@ targets! {
     connect_map: 64 * 1024,
     dns_answer: DNS,
     dns_query: DNS,
+    host_edit: 64 * 1024,
     ipc_reply: 4 + mastervpn_ipc::frame::MAX_LOG_BYTES + 1,
     ipc_request: 4 + mastervpn_ipc::frame::MAX_MESSAGE_BYTES + 1,
     openvpn_profile: PROFILE,

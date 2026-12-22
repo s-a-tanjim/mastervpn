@@ -444,6 +444,14 @@ class Maintenance(unittest.TestCase):
         state = self.root / 'state'
         state.mkdir(mode=0o700)
         setting = state / 'lockdown.json'
+        # An edit of this computer's network that waits to be kept, and the
+        # originals: every step leaves them alone.
+        network = state / 'host-network'
+        network.mkdir(mode=0o700)
+        edits = {'pending.json': '{"version":1}', 'original.json': '{"connections":{}}'}
+        for name, content in edits.items():
+            (network / name).write_text(content)
+            (network / name).chmod(0o600)
         # The controller is not installed here: a stand-in records the call.
         source = self.source.replace('/usr/lib/mastervpn/mastervpn-service lockdown restore', 'systemctl restore')
         self.assertNotEqual(source, self.source)
@@ -480,8 +488,10 @@ class Maintenance(unittest.TestCase):
         forget()
         self.log.unlink()
         run('hand_over_lockdown', 'take_over_lockdown')
-        self.assertEqual(list(state.iterdir()), [])
+        self.assertEqual(list(state.iterdir()), [network])
         self.assertFalse(self.log.exists())
+        self.assertEqual({path.name: path.read_text() for path in network.iterdir()}, edits)
+        self.assertEqual({path.stat().st_mode & 0o7777 for path in network.iterdir()}, {0o600})
 
     def test_lifecycle_dispatch_cannot_bypass_guard_on_upgrade_fallback(self):
         # Test script dispatch separately; real filesystem/manager checks above

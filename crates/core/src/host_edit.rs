@@ -221,9 +221,16 @@ pub fn validate(
             let same = |other: &HostStaticRoute, route: &HostStaticRoute| {
                 other.destination == route.destination && other.metric == route.metric
             };
+            // As often as the connection already has it.
+            let kept = |route: &HostStaticRoute| {
+                let times = |routes: &[HostStaticRoute]| {
+                    routes.iter().filter(|other| *other == route).count()
+                };
+                times(&checked.routes) < times(&had.routes)
+            };
             match route {
                 Ok(route)
-                    if !had.routes.contains(&route)
+                    if !kept(&route)
                         && checked
                             .routes
                             .iter()
@@ -744,6 +751,28 @@ mod tests {
         };
         assert_eq!(check(&odd, &has, false), Ok(odd.clone()));
         assert_eq!(check(&odd, &current(), false).unwrap_err().len(), 4);
+    }
+
+    #[test]
+    fn a_route_the_connection_already_has_is_not_added_again() {
+        let had = |count| HostIpSettings {
+            values: HostIpEdit {
+                routes: vec![route("10.1.0.0/16", None); count],
+                ..Default::default()
+            },
+            ..current()
+        };
+        let twice = had(2).values;
+        assert_eq!(check(&twice, &had(2), false).unwrap(), twice);
+        let refused = check(&twice, &had(1), false).unwrap_err();
+        assert_eq!(
+            refused,
+            [Refusal {
+                field: HostEditField::Route,
+                index: Some(1),
+                reason: HostEditReason::Duplicate,
+            }]
+        );
     }
 
     #[test]
