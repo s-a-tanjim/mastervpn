@@ -8,10 +8,16 @@ use std::{
     time::SystemTime,
 };
 use x509_cert::{
-    Certificate,
-    crl::CertificateList,
-    der::{Decode, Encode, asn1::ObjectIdentifier, oid::AssociatedOid},
+    AlgorithmIdentifier, Certificate, Version,
+    crl::{CertificateList, RevokedCert, TbsCertList},
+    der::{
+        self, Decode, Encode, Reader, SliceReader, Tag,
+        asn1::{BitString, ObjectIdentifier},
+        oid::AssociatedOid,
+    },
     ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage},
+    name::Name,
+    time::Time,
 };
 use zeroize::Zeroizing;
 
@@ -137,9 +143,41 @@ fn certificate(der: &[u8], line: usize, usage: Usage) -> Result<CertificateDates
     Ok(dates)
 }
 
+/// A version 1 list has no version field, which [`CertificateList`] requires,
+/// and no extensions, neither its own nor in an entry (RFC 5280, 5.1.2).
+fn revocation_list_v1(der: &[u8]) -> der::Result<CertificateList> {
+    let mut reader = SliceReader::new(der)?;
+    let list = reader.sequence(|list| {
+        let tbs_cert_list = list.sequence(|tbs| {
+            let tbs = TbsCertList {
+                version: Version::V1,
+                signature: AlgorithmIdentifier::decode(tbs)?,
+                issuer: Name::decode(tbs)?,
+                this_update: Time::decode(tbs)?,
+                next_update: Option::decode(tbs)?,
+                revoked_certificates: Option::<Vec<RevokedCert>>::decode(tbs)?,
+                crl_extensions: None,
+            };
+            let mut entries = tbs.revoked_certificates.iter().flatten();
+            if entries.any(|entry| entry.crl_entry_extensions.is_some()) {
+                return Err(der::Error::from(Tag::Sequence.value_error()));
+            }
+            Ok(tbs)
+        })?;
+        Ok::<_, der::Error>(CertificateList {
+            tbs_cert_list,
+            signature_algorithm: AlgorithmIdentifier::decode(list)?,
+            signature: BitString::decode(list)?,
+        })
+    })?;
+    reader.finish()?;
+    Ok(list)
+}
+
 fn revocation_list(der: &[u8], line: usize) -> Result<CertificateDates, ImportError> {
-    let list: CertificateList =
-        CertificateList::from_der(der).map_err(|_| invalid(line, "Invalid revocation list."))?;
+    let list = CertificateList::from_der(der)
+        .or_else(|_| revocation_list_v1(der))
+        .map_err(|_| invalid(line, "Invalid revocation list."))?;
     let from = list.tbs_cert_list.this_update.to_system_time();
     let until = list
         .tbs_cert_list
@@ -231,6 +269,43 @@ pub(super) fn validate(
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+
+    /// A version 1 list has no version field to say that it may have extensions.
+    #[test]
+    fn a_version_1_revocation_list_has_no_extensions() {
+        let source = include_str!("../../../../tests/fixtures/openvpn/v1.crl");
+        let v1 = &pem::decode("crl-verify", source, 1).unwrap()[0];
+        let crl_number = || {
+            Some(vec![x509_cert::ext::Extension {
+                extn_id: ObjectIdentifier::new_unwrap("2.5.29.20"),
+                critical: false,
+                extn_value: der::asn1::OctetString::new([2, 1, 1]).unwrap(),
+            }])
+        };
+        // Encodes the list as version 2 and takes the version out.
+        let accepted = |in_entry, in_list| {
+            let mut list = revocation_list_v1(&v1.der).unwrap();
+            list.tbs_cert_list.version = Version::V2;
+            list.tbs_cert_list.crl_extensions = in_list;
+            let revoked = list.tbs_cert_list.revoked_certificates.as_mut().unwrap();
+            revoked[0].crl_entry_extensions = in_entry;
+            let sequence = |contents: Vec<u8>| {
+                der::Any::new(Tag::Sequence, contents)
+                    .unwrap()
+                    .to_der()
+                    .unwrap()
+            };
+            let tbs = list.tbs_cert_list.to_der().unwrap();
+            let tbs = der::Any::from_der(&tbs).unwrap();
+            let mut body = sequence(tbs.value().strip_prefix(&[2, 1, 1]).unwrap().to_vec());
+            body.extend(list.signature_algorithm.to_der().unwrap());
+            body.extend(list.signature.to_der().unwrap());
+            revocation_list(&sequence(body), 1).is_ok()
+        };
+        assert!(accepted(None, None));
+        assert!(!accepted(crl_number(), None));
+        assert!(!accepted(None, crl_number()));
+    }
 
     #[test]
     fn validity_bounds_are_inclusive() {

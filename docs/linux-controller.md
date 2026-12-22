@@ -14,6 +14,7 @@ Reference for `mastervpn-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.
 | `lockdown on [--allow-lan]`, `lockdown off` | Block traffic without VPN, or stop. As root, `lockdown off` also works with no controller running. |
 | `lockdown pause <seconds>` | Let traffic through for at most 300 seconds; 0 blocks again. |
 | `restore-host-network` | Root only: puts back the connection settings from before the first [edit](host-network.md#original-settings). |
+| `restore-host-network --unkept` | Root only, with no controller running: reverts only the change nobody kept. Package removal runs it. |
 | `lockdown restore`, `lockdown off --offline` | Root only: the boot unit puts the saved guard back; package removal turns lockdown off. |
 | `connect` / `connect-openvpn --profile-id <uuid> --revision <n>` | Connect; the WireGuard profile or OpenVPN JSON `configuration` comes on stdin. |
 | `--build-info` | Version, IPC version, `networkProtocols`, maintenance protocol. |
@@ -229,10 +230,11 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 `experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 15 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
 
 - **Pin**: [3.11.8](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, archive SHA-256 `522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef`.
-- **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) hash-checks five headers and writes patched copies to the build directory. A changed hash stops the build; rebuild with `--clean-first` after adding one.
+- **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) hash-checks six headers and writes patched copies to the build directory. A changed hash stops the build; rebuild with `--clean-first` after adding one.
   - `cliproto.hpp`: runs the push allowlist on decrypted control text. Core's pull filters match prefixes and rewrite `PUSH_UPDATE` first, so they cannot do this.
   - `clicreds.hpp`: a challenge response serves one TLS authentication; later ones need a server auth token.
   - `httpcli.hpp`: acts on a proxy's refusal once its header is complete, never offers NTLM, and replaces the proxy's words with fixed texts.
+  - `proto.hpp`: switches to a ready key when the server starts the next renewal. Core alone would send with the old one for 60 s, which a server that renews more often has dropped.
   - `hwaddr.hpp`: returns no hardware address, so `push-peer-info` cannot send one.
   - `unicode.hpp`: fixes a heap over-read in `utf8_length()` on truncated UTF-8, found by fuzzing.
 - **Boundary**: no C++ objects, exceptions or free text cross it. Sockets and the TUN descriptor are approved by the host only after it verifies the guard, routes and DNS; the TUN is raw-IP, single-queue, non-persistent.
@@ -262,7 +264,7 @@ Push allowlist ([`push_policy.hpp`](../experiments/openvpn/push_policy.hpp)); an
 
 | Category | Accepted |
 |---|---|
-| Interface | `topology subnet`/`net30`, `ifconfig`, `ifconfig-ipv6`, `route-gateway`, `tun-mtu` 576–9000 |
+| Interface | `topology subnet`/`net30`, `ifconfig`, `ifconfig-ipv6`, `route-gateway`, `tun-mtu` 576–9000 (above 1600 lowered to it) |
 | Routes | `route`, `route-ipv6`, `route-metric`, `redirect-gateway def1 ipv6 !ipv4` |
 | DNS | `dhcp-option DNS/DNS6/DOMAIN/DOMAIN-SEARCH` or `dns server N address`; `block-outside-dns` |
 | Crypto | AES-GCM, CHACHA20-POLY1305; SHA256/384/512; `key-derivation tls-ekm`; `protocol-flags`; `peer-id`; `ping`, `ping-restart`; `comp-lzo no`, `compress stub`/`stub-v2` |
@@ -297,7 +299,7 @@ cargo build -p mastervpn-service --locked
 | `wireguard-smoke.sh [service] [tests]` | WireGuard routes, guard, DNS leaks, retry, recovery, IPC, domain rules (`MASTERVPN_SMOKE_ONLY=domains`), desktop (`MASTERVPN_DESKTOP`) |
 | `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules, profile options and HTTP proxy (`MASTERVPN_SMOKE_ONLY=advanced`), web sign-in (`MASTERVPN_SMOKE_ONLY=sign-in`; its lockdown case needs a service built with `openvpn-native`) |
 | `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
-| `host-network-smoke.py run`, then `arm-reboot`, `after-reboot` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
+| `host-network-smoke.py run`, then `arm-reboot`, `after-reboot`, then `purge DEB` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
 | `remote-access-smoke.py` with `remote-access-peer.sh up` | Every protocol against servers in namespaces: leaks, split DNS, a NAT router, changing uplinks, a frozen controller ([cases](remote-access.md#qualification)) |
 | `remote-access-smoke.py --server chr --router openwrt` with `independent-peer.py up` | The same against [servers and a router that are not ours](remote-access.md#independent-servers) |
 | `openvpn-guard-smoke.sh`, `openvpn-tun-smoke.sh` | Socket approval; real TUN through Core |

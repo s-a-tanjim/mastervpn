@@ -122,6 +122,9 @@ class NetworkArchive(unittest.TestCase):
         prerm = self.control['prerm'][1].decode()
         body = prerm[prerm.index('case "${1:-}" in'):]
         self.assertLess(body.index('stop_idle_service /run'), body.index('begin_maintenance /run'))
+        # The command takes the startup lock, which begin_maintenance then holds.
+        self.assertLess(body.index('stop_idle_service /run'), body.index('revert_unkept_network_change '))
+        self.assertLess(body.index('revert_unkept_network_change '), body.index('begin_maintenance /run'))
         # Removal turns lockdown off once nothing can start the controller again.
         self.assertLess(body.index('begin_maintenance /run'),
                         body.index('/usr/lib/mastervpn/mastervpn-service lockdown off --offline'))
@@ -545,13 +548,10 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
                 self.assertEqual(self.log.read_text(), '')
 
     def test_networking_package_removal_masks_and_purge_forgets_lockdown(self):
-        # A fake rm: the test must never touch this computer's /var/lib.
-        rm = self.commands / 'rm'
-        rm.write_text('#!/bin/sh\nprintf "rm %s\\n" "$*" >> "$TEST_LOG"\n')
-        rm.chmod(0o755)
         functions = ("reload_manager() { printf 'reload\\n' >> \"$TEST_LOG\"; }\n"
                      "finish_maintenance() { printf 'finish %s\\n' \"$*\" >> \"$TEST_LOG\"; }\n")
         functions += 'packaged_controller() { return "$TEST_RESULT"; }\n'
+        functions += "forget_state() { printf 'forget %s\\n' \"$*\" >> \"$TEST_LOG\"; }\n"
         source = functions + (package.ROOT / 'packaging/linux/network-postrm').read_text()
         self.env['TEST_RESULT'] = '1'
         cases = {'remove': ['deb-systemd-helper mask mastervpn.service',
@@ -560,7 +560,7 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
                            'deb-systemd-helper unmask mastervpn.service',
                            'deb-systemd-helper purge mastervpn-lockdown.service',
                            'deb-systemd-helper unmask mastervpn-lockdown.service',
-                           'rm -rf -- /var/lib/mastervpn', 'reload', 'finish /run']}
+                           'forget /var/lib/mastervpn', 'reload', 'finish /run']}
         for mode, expected in cases.items():
             with self.subTest(mode=mode):
                 self.log.write_text('')
@@ -579,6 +579,64 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
         # The controller's state directory is the one purge removes.
         self.assertIn('pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";',
                       (package.ROOT / 'crates/service/src/lockdown.rs').read_text())
+
+    def test_purge_keeps_the_way_back_from_network_edits_and_removal_reverts_unkept_ones(self):
+        state = self.root / 'state'
+        network = state / 'host-network'
+        library = self.root / 'library'
+        library.mkdir()
+        controller = library / 'mastervpn-service'
+        controller.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$TEST_LOG"\n'
+                              '[ "$TEST_RESULT" = 0 ] || { echo "Error: no NetworkManager" >&2; exit 1; }\n')
+        controller.chmod(0o755)
+        self.log.write_text('')
+
+        def edited(*names):
+            shutil.rmtree(state, ignore_errors=True)
+            network.mkdir(parents=True)
+            network.chmod(0o700)
+            (state / 'lockdown.json').write_text('{}')
+            (state / '.hidden').mkdir()
+            for name in names:
+                (network / name).write_text(name)
+                (network / name).chmod(0o600)
+
+        def do(action):
+            result = self.shell(action, state, library)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result
+
+        revert, purge = 'revert_unkept_network_change "$1" "$2"', 'forget_state "$1"'
+        for names in ((), ('original.json',)):
+            edited(*names)
+            do(revert)
+            self.assertEqual(self.log.read_text(), '')
+        edited('original.json', 'pending.json')
+        self.assertEqual(do(revert).stderr, '')
+        self.assertEqual(self.log.read_text(), 'restore-host-network --unkept\n')
+        self.env['TEST_RESULT'] = '1'
+        self.assertEqual(do(revert).stderr, 'A network change that was not kept could not be reverted. '
+                                            f'Its previous settings are in {network}/pending.json\n')
+
+        # Purge runs nothing: the controller is gone by then.
+        self.log.write_text('')
+        for names in (('original.json',), ('pending.json',), ('original.json', 'pending.json')):
+            with self.subTest(names=names):
+                edited(*names)
+                said = do(purge).stdout
+                self.assertEqual(said.count('\n'), 1)
+                self.assertIn(f'{network}. ', said)
+                self.assertIn('install MasterVPN again', said)
+                self.assertEqual(list(state.iterdir()), [network])
+                self.assertEqual(network.stat().st_mode & 0o7777, 0o700)
+                self.assertEqual({path.name: path.read_text() for path in network.iterdir()},
+                                 {name: name for name in names})
+                self.assertEqual({path.stat().st_mode & 0o7777 for path in network.iterdir()}, {0o600})
+        edited()
+        self.assertEqual(do(purge).stdout, '')
+        self.assertFalse(state.exists())
+        do(purge)
+        self.assertEqual(self.log.read_text(), '')
 
     def test_marker_is_idempotent_and_never_replaces_the_lock_inode(self):
         def invoke(action):

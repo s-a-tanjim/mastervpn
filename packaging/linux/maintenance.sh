@@ -264,6 +264,31 @@ take_over_lockdown() {
     rm -rf -- "$1/switch"
 }
 
+network_edits() {
+    # Edits of this computer's connections that can still be undone.
+    present "$1/host-network/original.json" || present "$1/host-network/pending.json"
+}
+
+revert_unkept_network_change() {
+    # The stopping controller reverts it. This is for one that was not running,
+    # or could not: nothing would revert it after the removal.
+    present "$1/host-network/pending.json" || return 0
+    timeout 60 "$2/mastervpn-service" restore-host-network --unkept 2>/dev/null ||
+        printf '%s\n' "A network change that was not kept could not be reverted. Its previous settings are in $1/host-network/pending.json" >&2
+}
+
+forget_state() {
+    # A kept edit is the user's own. What undoes it outlives the package.
+    if ! network_edits "$1"; then
+        rm -rf -- "$1"
+        return
+    fi
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ "${entry##*/}" = host-network ] || rm -rf -- "$entry"
+    done
+    printf '%s\n' "The original settings of this computer's edited connections stay in $1/host-network. To undo the edits, install MasterVPN again and run: sudo /usr/lib/mastervpn/mastervpn-service restore-host-network"
+}
+
 reload_manager() {
     if [ -d /run/systemd/system ]; then
         timeout 10 systemctl daemon-reload

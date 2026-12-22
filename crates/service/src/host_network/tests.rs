@@ -1007,10 +1007,6 @@ async fn a_connection_made_later_joins_the_backup_before_its_first_edit() {
 async fn an_unsafe_or_unreadable_journal_stops_edits_until_a_restore() {
     let lab = Lab::new();
     lab.unlock().await;
-    let pending = lab.apply(vec![route_to(OFFICE, "10.8.0.0/16")]).await;
-    lab.state(HostNetworkRequest::Keep { change: pending.id })
-        .await
-        .unwrap();
     let journal = lab.directory.file("pending.json");
     let elsewhere = lab.directory.0.join("elsewhere");
     fs::write(&elsewhere, "{}").unwrap();
@@ -1026,6 +1022,10 @@ async fn an_unsafe_or_unreadable_journal_stops_edits_until_a_restore() {
         },
     ];
     for plant in plant {
+        let pending = lab.apply(vec![route_to(OFFICE, "10.8.0.0/16")]).await;
+        lab.state(HostNetworkRequest::Keep { change: pending.id })
+            .await
+            .unwrap();
         plant();
         let updates = lab.manager.world().updates;
         let review = lab.preview(vec![route_to(OFFICE, "10.9.0.0/16")]).await;
@@ -1045,6 +1045,74 @@ async fn an_unsafe_or_unreadable_journal_stops_edits_until_a_restore() {
         assert!(fs::symlink_metadata(&journal).is_err());
     }
     assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "{}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_by_root_that_misses_nothing_forgets_the_backup() {
+    let lab = Lab::new();
+    let before = lab.manager.world().fields(OFFICE);
+    lab.unlock().await;
+    let file = lab.directory.file("original.json");
+    for _ in 0..2 {
+        let pending = lab.apply(vec![route_to(OFFICE, "10.8.0.0/16")]).await;
+        lab.state(HostNetworkRequest::Keep { change: pending.id })
+            .await
+            .unwrap();
+        assert!(file.exists());
+        lab.ask(ROOT, HostNetworkRequest::RestoreOriginal {})
+            .await
+            .unwrap();
+        assert_eq!(lab.manager.world().fields(OFFICE), before);
+        assert!(!file.exists());
+    }
+}
+
+/// Purging the package leaves this directory for the next installation.
+#[test]
+fn a_directory_left_by_an_earlier_installation_must_be_private_to_be_used() {
+    type Spoil<'a> = (&'a str, &'a dyn Fn(&Directory));
+    let backup = Backup::new(serde_json::Value::Null);
+    let spoil: [Spoil; 7] = [
+        ("state directory open to others", &|left| {
+            fs::set_permissions(&left.0, fs::Permissions::from_mode(0o770)).unwrap();
+        }),
+        ("directory writable by the group", &|left| {
+            let directory = left.0.join("host-network");
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o720)).unwrap();
+        }),
+        ("directory writable by all", &|left| {
+            let directory = left.0.join("host-network");
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o702)).unwrap();
+        }),
+        ("directory behind a link", &|left| {
+            let (directory, moved) = (left.0.join("host-network"), left.0.join("moved"));
+            fs::rename(&directory, &moved).unwrap();
+            symlink(&moved, &directory).unwrap();
+        }),
+        ("file open to others", &|left| {
+            let file = left.file("original.json");
+            fs::set_permissions(file, fs::Permissions::from_mode(0o640)).unwrap();
+        }),
+        ("file behind a link", &|left| {
+            let (file, moved) = (left.file("original.json"), left.0.join("moved"));
+            fs::rename(&file, &moved).unwrap();
+            symlink(&moved, &file).unwrap();
+        }),
+        ("file with a second name", &|left| {
+            fs::hard_link(left.file("original.json"), left.0.join("second")).unwrap();
+        }),
+    ];
+    for (what, spoil) in spoil {
+        let left = Directory::new();
+        left.store().save_backup(&backup).unwrap();
+        assert_eq!(left.store().backup().unwrap().as_ref(), Some(&backup));
+        let owner = fs::metadata(&left.0).unwrap().uid();
+        assert!(Store::new(&left.0, owner + 1).backup().is_err());
+        let saved = fs::read(left.file("original.json")).unwrap();
+        spoil(&left);
+        assert!(left.store().backup().is_err(), "{what}");
+        assert_eq!(fs::read(left.file("original.json")).unwrap(), saved);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -7,6 +7,7 @@ seat (seat0 with virtual terminals) and an SSH server, disconnected:
     host-network-smoke.py run             # everything that needs no reboot
     host-network-smoke.py arm-reboot      # keeps one change, leaves one waiting, and resets the VM
     host-network-smoke.py after-reboot    # what the reset must have left, then cleans up
+    host-network-smoke.py purge DEB       # removes, purges and installs DEB, purges again, then cleans up
     host-network-smoke.py clean           # after a failure
 
 Only the connection `host-smoke` on its own veth pair is edited; the VM's other
@@ -409,10 +410,10 @@ def check_cut(client, before):
     return client
 
 
-def check_session(client):
+def check_session(client, before):
     key = run("wg", "genkey").strip()
     peer = run("wg", "pubkey", stdin=run("wg", "genkey")).strip()
-    profile = (f"[Interface]\nPrivateKey = {key}\nAddress = 10.99.0.2/32\n\n[Peer]\nPublicKey = {peer}\n"
+    profile = (f"[Interface]\nPrivateKey = {key}\nAddress = 10.99.0.2/32\nDNS = 10.99.0.1\n\n[Peer]\nPublicKey = {peer}\n"
                "AllowedIPs = 10.99.0.0/24\nEndpoint = 203.0.113.7:51820\n")
     connect = {"type": "connect", "profileId": PROFILE_ID, "profileRevision": 1, "source": profile, "allowLan": True,
                "destinations": None, "otherVpns": [], "domains": None, "dns": None}
@@ -422,6 +423,9 @@ def check_session(client):
     client.ok("revert", change=change)
     wait(lambda: not journal().exists(), 10, "Revert")
 
+    # A kept change, so that restoring the original has something to change.
+    client.ok("keep", change=client.apply(metric=500))
+    kept = saved_settings()
     review = client.review(routes=[route(metric=77)])
     time.sleep(0.6)  # The controller takes one Connect per 500 ms.
     answer = ask(connect)
@@ -430,12 +434,18 @@ def check_session(client):
         wait(lambda: status()["connection"]["phase"] not in ("disconnected", "preparing"), 20, "Connect")
         client.refused("busy", "apply", review=review)
         client.refused("busy", "restoreOriginal")
+        require(saved_settings() == kept, "A refused restore changed the connection.")
     finally:
         session = status()["connection"]["session"]
         if session:
             ask({"type": "disconnect", "sessionId": session["id"]})
         wait(lambda: status()["connection"]["phase"] == "disconnected", 60, "Disconnect")
     step("Connect waits for a change, and no change is made beside a session")
+
+    client.ok("keep", change=client.ok("restoreOriginal")["pending"]["id"])
+    require(saved_settings() == before, "The original was not restored after the session.")
+    require(client.ok("restoreOriginal")["pending"] is None, "Restoring the original twice left a change waiting.")
+    step("restoring what is already original changes nothing")
 
 
 def check_keep_and_restore(client, before):
@@ -482,7 +492,7 @@ def run_all():
     check_validation(client)
     check_changes(client, before)
     client = check_cut(client, before)
-    check_session(client)
+    check_session(client, before)
     check_keep_and_restore(client, before)
     check_logs(since)
     require(other_connections() == others, "Another connection of this VM changed.")
@@ -490,7 +500,7 @@ def run_all():
     clean()
 
 
-def arm_reboot():
+def keep_one_change():
     prepare()
     RULE.write_text(RULE_TEXT)
     RULE.chmod(0o644)
@@ -499,7 +509,11 @@ def arm_reboot():
     client = at_terminal(USERS[0], 7)
     client.ok("unlock")
     client.ok("keep", change=client.apply(metric=500))
-    kept = saved_settings()
+    return client, before, saved_settings()
+
+
+def arm_reboot():
+    client, before, kept = keep_one_change()
     SAVED.write_text(json.dumps({"before": before, "kept": kept, "others": other_connections()}))
     run("sync")
     client.apply(routes=[route(DEAD)])
@@ -507,6 +521,49 @@ def arm_reboot():
     print("Resetting the VM. Then: host-network-smoke.py after-reboot", flush=True)
     # Without stopping services: only the journal can revert.
     run("systemctl", "reboot", "--force", "--force")
+
+
+def purge(archive):
+    archive = Path(archive).resolve(strict=True)
+    package = run("dpkg-query", "--search", SERVICE).split(":")[0]
+    client, before, kept = keep_one_change()
+    others = other_connections()
+    client.apply(routes=[route(DEAD)])
+    waiting = journal().read_text()
+    run("systemctl", "stop", "mastervpn")
+    require(saved_settings() == kept and not journal().exists(), "Stopping the controller did not revert the change.")
+    # As a controller that crashed would leave it.
+    run("nmcli", "connection", "modify", UUID, "ipv4.routes", f"{FAR_NET} {DEAD}")
+    run("nmcli", "connection", "up", UUID)
+    journal().write_text(waiting)
+    journal().chmod(0o600)
+    require(not reachable(), "The change did not cut the test link.")
+
+    print(run("dpkg", "--remove", package, timeout=180).strip())
+    wait(lambda: saved_settings() == kept and reachable() and not journal().exists(), 5, "The revert by the removal")
+    step("removal reverts the change nobody kept and leaves the kept one")
+    said = run("dpkg", "--purge", package, timeout=180)
+    require([str(STATE) in line and "install MasterVPN again" in line for line in said.splitlines()].count(True) == 1,
+            f"Purge did not say once where the originals are: {said}")
+    require(saved_settings() == kept and reachable(), "Purge changed the kept edit.")
+    require(list(STATE.parent.iterdir()) == [STATE] and [path.name for path in STATE.iterdir()] == ["original.json"],
+            "Purge did not leave the originals alone.")
+    private(STATE, 0o700)
+    private(STATE / "original.json", 0o600)
+    step("purge leaves the kept edit and its originals, and says where they are")
+
+    run("dpkg", "--install", str(archive), timeout=180)
+    controller_is_back()
+    require(saved_settings() == kept, "Installing the package changed the kept edit.")
+    print(run(SERVICE, "restore-host-network").strip())
+    original_is_back(before, 5, "restore-host-network")
+    step("a new installation undoes the edit from them")
+    said = run("dpkg", "--purge", package, timeout=180)
+    require(str(STATE) not in said and not STATE.parent.exists(), "The second purge left something.")
+    require(saved_settings() == before, "The second purge changed the connection.")
+    require(other_connections() == others, "Another connection of this VM changed.")
+    step("a purge with nothing to undo leaves nothing")
+    clean()
 
 
 def after_reboot():
@@ -524,13 +581,19 @@ def after_reboot():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("phase", choices=("run", "arm-reboot", "after-reboot", "clean", "client"))
-    parser.add_argument("path", nargs="?", help=argparse.SUPPRESS)
+    parser.add_argument("phase", choices=("run", "arm-reboot", "after-reboot", "purge", "clean", "client"))
+    parser.add_argument("path", nargs="?", metavar="DEB", help="the package that `purge` installs again")
     options = parser.parse_args()
     if options.phase == "client":
         serve_client(options.path)
+    elif options.phase == "purge":
+        if not options.path:
+            parser.error("purge needs the package to install again")
+        purge(options.path)
+        print("done")
     else:
-        {"run": run_all, "arm-reboot": arm_reboot, "after-reboot": after_reboot, "clean": clean}[options.phase]()
+        phases = {"run": run_all, "arm-reboot": arm_reboot, "after-reboot": after_reboot, "clean": clean}
+        phases[options.phase]()
         print("done")
 
 

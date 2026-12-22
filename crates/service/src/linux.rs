@@ -257,8 +257,23 @@ async fn serve_with_edits(
 /// puts back the connection settings from before the first edit. Returns the
 /// connections it could not restore.
 pub async fn restore_host_network() -> Result<Vec<String>, Box<dyn std::error::Error>> {
-    use crate::wireguard::Deployment;
     let _runtime = Runtime::new()?;
+    require_no_saved_session()?;
+    let state = Path::new(crate::lockdown::STATE_DIRECTORY);
+    Ok(crate::host_network::restore_directly(state).await?)
+}
+
+/// `mastervpn-service restore-host-network --unkept` while the controller is
+/// stopped: reverts only the change that nobody kept.
+pub async fn revert_unkept_host_change() -> Result<(), Box<dyn std::error::Error>> {
+    let _runtime = Runtime::new()?;
+    require_no_saved_session()?;
+    let state = Path::new(crate::lockdown::STATE_DIRECTORY);
+    Ok(crate::host_network::revert_directly(state).await?)
+}
+
+fn require_no_saved_session() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::wireguard::Deployment;
     let system = Deployment::System;
     for journal in [
         system.wireguard_journal(),
@@ -272,8 +287,7 @@ pub async fn restore_host_network() -> Result<Vec<String>, Box<dyn std::error::E
             );
         }
     }
-    let state = Path::new(crate::lockdown::STATE_DIRECTORY);
-    Ok(crate::host_network::restore_directly(state).await?)
+    Ok(())
 }
 
 #[cfg(test)]

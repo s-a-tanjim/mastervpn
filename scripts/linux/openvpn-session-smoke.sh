@@ -159,7 +159,7 @@ for _ in {1..100}; do
 done
 [[ $resolver_ready == true ]] || fail 'The private resolver did not become ready.'
 
-ip netns exec mvovpn-server python3 "$root/scripts/linux/dns-fixture.py" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" > "$workdir/dns.log" 2>&1 &
+ip netns exec mvovpn-server python3 "$root/scripts/linux/dns-fixture.py" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" --names "$workdir/dns.names" > "$workdir/dns.log" 2>&1 &
 dns_pid=$!
 for _ in {1..100}; do
   [[ -f $workdir/dns.ready ]] && break

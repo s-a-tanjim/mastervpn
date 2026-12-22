@@ -71,7 +71,8 @@ SUSPEND = False
 # valid certificate of its own, and one with the SHA-1 crypto binding only.
 SSTP_OTHER_NAME, SSTP_RELAY, SSTP_SHA1 = 4431, 4432, 4434
 SSTP_LOG = PEER / "sstp.log"
-HOSTS = Path("/etc/hosts")
+# The network's DNS server, which knows the servers' name; in VM mode it is the servers' own.
+NAME_SERVER = "172.31.3.2" if Path("/sys/class/net/rd0").exists() else SERVER
 
 
 def pem(name):
@@ -644,22 +645,28 @@ def case_rekey(case):
     expect(not leftovers(), f"left behind: {leftovers()}")
 
 
+NAMED = []
+
+
 @contextlib.contextmanager
 def resolved(address):
-    """The server's name leads to `address`, through this disposable machine's hosts file."""
-    before = HOSTS.read_text()
-
-    def write(text):
-        HOSTS.write_text(text)
-        # systemd-resolved looks at the file again after two seconds.
-        time.sleep(3)
-
-    others = [line for line in before.splitlines() if NAME not in line.split()]
-    write("\n".join([*others, f"{address} {NAME}", ""]))
+    """The server's name leads to `address` in the lab's DNS: the controller asks DNS alone for a
+    server, never the hosts file. The outermost use sends the lab's domain to that DNS server."""
+    link = json.loads(sh("ip", "-j", "route", "get", NAME_SERVER, check=True))[0]["dev"]
+    NAMED.append(address)
     try:
+        peer("name", address)
+        if len(NAMED) == 1:
+            sh("resolvectl", "dns", link, NAME_SERVER, check=True)
+            sh("resolvectl", "domain", link, f"~{NAME.partition('.')[2]}", check=True)
+        sh("resolvectl", "flush-caches", check=True)
         yield
     finally:
-        write(before)
+        NAMED.pop()
+        if not NAMED:
+            sh("resolvectl", "revert", link)
+        peer("name", NAMED[-1] if NAMED else SERVER)
+        sh("resolvectl", "flush-caches")
 
 
 def case_other_name(case):
@@ -724,7 +731,8 @@ def case_leak(case):
     seen = []
     for capture in captures:
         capture.terminate()
-        seen.append(capture.communicate()[0].splitlines())
+        # A capture that ends without a packet can still print an empty line.
+        seen.append([line for line in capture.communicate()[0].splitlines() if line])
     # tcpdump -nn: "TIME IP SOURCE.PORT > ADDRESS.PORT: ..."; ARP and neighbour discovery are not captured.
     stray = [line for line in seen[0] if not any(f"> {SERVER}.{port}:" in line for _, port in CARRIERS[case])] + seen[1]
     expect(not stray, f"left outside the tunnel: {stray[:3]}")

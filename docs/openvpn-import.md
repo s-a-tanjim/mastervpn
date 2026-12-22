@@ -23,7 +23,7 @@ A profile needs `client`, `dev tun`, at least one `remote`, CA material and a se
 | `tls-version-min` | `1.2` or `1.3`. |
 | `static-challenge` | Prompt of at most 1024 bytes, no control characters, then echo flag `0` or `1`. |
 | `key-direction` | `0` or `1`, only with `tls-auth`. |
-| `tun-mtu` | 1280–1500. A pushed `tun-mtu` still overrides it. |
+| `tun-mtu` | 1280–1500. A pushed `tun-mtu` replaces it, and servers from 2.6 always push theirs: 576 (1280 with IPv6) to 1600, with up to 9000 lowered to 1600. Others end the session. |
 | `mssfix` | 576–1500, optionally followed by `mtu` or `fixed`. |
 | `reneg-sec` | `0` (the server decides; Core renews after 7 days at most) or 300–86400 seconds. |
 | `server-poll-timeout` | 5–120 seconds for a whole connection attempt. |
@@ -67,7 +67,7 @@ Blocks: `<ca>`, `<cert>`, `<key>`, `<extra-certs>`, `<crl-verify>`, `<tls-auth>`
 | `<cert>` | Up to 16 PEM certificates. The first is an end-entity certificate allowed for TLS client authentication; the rest are CAs allowed for client authentication. |
 | `<key>` | One unencrypted PKCS#8, PKCS#1 or SEC1 key: RSA 2048–8192, ECDSA P-256/P-384/P-521 or Ed25519. Its public key must match the first `<cert>` exactly. |
 | `<extra-certs>` | CA certificates, stored at the end of `<cert>`, whose limits apply. |
-| `<crl-verify>` | Current X.509 revocation lists. A revoked server certificate fails with `certificateRejected`. |
+| `<crl-verify>` | Current X.509 revocation lists, version 1 or 2. A revoked server certificate fails with `certificateRejected`. |
 | `<tls-auth>`, `<tls-crypt>` | OpenVPN Static key V1, exactly 512 hex characters. |
 | `<tls-crypt-v2>` | One OpenVPN tls-crypt-v2 client key. |
 

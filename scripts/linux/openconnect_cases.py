@@ -20,12 +20,13 @@ from pathlib import Path
 
 import ipc_client
 import lab_capture
+import split_dns_cases
 
 ANYCONNECT = {"anyconnect", "anyconnect-tls", "anyconnect-cert"}
 MAIN, OTP, CERTIFICATE, SPLIT, HOSTILE, OTHER_NAME, GROUPS, SSO, HELLO = 4440, 4441, 4442, 4443, 4444, 4445, 4446, 4447, 4448
 DTLS_PORT = 443
 USER, OTP_SECRET = "mastervpn-openconnect", b"lab-otp-secret-1"
-LOGIN, LOGIN_ADDRESS = "login.lab.test", "203.0.113.10"
+LOGIN = "login.lab.test"
 CALLBACK = ("::1", 29786)
 HELLO_TEXT = "hello through remote access"
 
@@ -229,18 +230,6 @@ def case_server_restart(lab, case):
     lab.expect(not stray, f"traffic left outside the tunnel: {sorted(stray)}")
 
 
-@contextlib.contextmanager
-def named(lab, name, address):
-    """`name` leads to `address` in this disposable machine's hosts file."""
-    before = lab.HOSTS.read_text()
-    lab.HOSTS.write_text(f"{before.rstrip()}\n{address} {name}\n")
-    time.sleep(3)
-    try:
-        yield
-    finally:
-        lab.HOSTS.write_text(before)
-
-
 def visit(lab, url):
     """What the browser is told to load next; None when the page cannot be reached."""
     parts = urllib.parse.urlsplit(url)
@@ -283,7 +272,8 @@ def ask_for_sign_in(lab, case):
 def case_browser_sign_in(lab, case):
     """The page is out of reach until the user opens it, a stray request does not end the wait, a
     token of another attempt does not sign in, and the right one does; then the window is shut."""
-    with named(lab, LOGIN, LOGIN_ADDRESS):
+    # The window asks the network's own servers for the page, so the lab's must be the only one.
+    with split_dns_cases.network_dns(lab, split_dns_cases.NETWORK):
         press = ask_for_sign_in(lab, case)
         lab.expect(visit(lab, f"https://{LOGIN}/done") is None and lab.fetch(lab.INTERNET, 3).startswith("ERR"),
                    "the internet was in reach before the user opened the page")

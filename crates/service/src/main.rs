@@ -335,6 +335,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 println!("Not restored: {name}");
             }
         }
+        // For package removal.
+        #[cfg(target_os = "linux")]
+        ["restore-host-network", "--unkept"] => {
+            runtime()?.block_on(mastervpn_service::linux::revert_unkept_host_change())?;
+            println!("The network change that was not kept was reverted.");
+        }
         ["lockdown", "pause", seconds] => {
             let seconds: u32 = seconds
                 .parse()

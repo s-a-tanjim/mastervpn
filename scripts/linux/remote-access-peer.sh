@@ -13,6 +13,7 @@
 #   remote-access-peer.sh wg-peer         the WireGuard server forgets the client's last handshake
 #   remote-access-peer.sh mppe 128|40|none   the encryption the PPTP server takes from now on
 #   remote-access-peer.sh ocserv NAME restart   an AnyConnect server starts again and forgets its sessions
+#   remote-access-peer.sh name ADDRESS    the servers' name leads to ADDRESS in the lab's DNS
 #   remote-access-peer.sh router on|off   namespace mode: the servers' far address and the
 #                                         "internet" lie behind a NAT router with two uplinks
 #   remote-access-peer.sh uplink a|b v4|v6|dual|none [HOST]   the client leaves by this uplink alone,
@@ -30,7 +31,8 @@
 #   rasrv --rs0/rs1-- rainet (the servers NAT client pools to 172.31.4.1)
 # A page fetched directly shows exit=172.31.3.1, through a tunnel exit=172.31.4.1.
 # Tunnels of IKEv2, WireGuard and OpenVPN carry IPv6 too, NATed to 2001:db8:4::1. The network
-# has a DNS server of its own on 172.31.3.2 and 2001:db8:3::2.
+# has a DNS server of its own on 172.31.3.2 and 2001:db8:3::2. It knows the servers by name; in VM
+# mode the servers' own at 172.31.1.2 does.
 #
 # With the router on, everything but the client's attached networks goes through it:
 #   main --ru0/ru1-- rarouter   uplink a: 172.31.5.0/24, 2001:db8:5::/64
@@ -293,12 +295,13 @@ NFT
     (in_srv python3 -m http.server 8080 --bind fdc0:200::2 --directory "$dir/www" > "$dir/inside6.log" 2>&1 & echo $! > "$dir/inside6.pid")
   fi
   (in_srv python3 -m http.server 8080 --bind 10.200.0.2 --directory "$dir/www" > "$dir/inside.log" 2>&1 & echo $! > "$dir/inside.pid")
+  name "$server_ip"
   # In VM mode the Windows harness also asks the gateway address 172.31.1.3 directly (split DNS).
   if [[ $mode == ns ]]; then also=(--also 10.210.0.53 --also fdc0:210::53); else also=(--also 172.31.1.3); fi
-  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" --names "$dir/dns.names" "${also[@]}" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
+  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" --names "$dir/dns.names" --hosts "$dir/hosts" "${also[@]}" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
   # The network's own DNS server gives the same answers: only who was asked tells them apart.
   if [[ $mode == ns ]]; then
-    (cd "$here" && in_net python3 dns-fixture.py serve "$dir/network-dns.ready" --names "$dir/network-dns.names" --also 203.0.113.53 \
+    (cd "$here" && in_net python3 dns-fixture.py serve "$dir/network-dns.ready" --names "$dir/network-dns.names" --hosts "$dir/hosts" --also 203.0.113.53 \
       > "$dir/network-dns.log" 2>&1 & echo $! > "$dir/network-dns.pid")
   fi
   cat > "$dir/echo.py" <<'PY'
@@ -755,6 +758,12 @@ table inet raoutage {
 NFT
 }
 
+name() {
+  # Replaced whole: the DNS servers read it at any time. The browser sign-in's page never moves.
+  printf '%s %s\n' "$1" "$server_name" 203.0.113.10 login.lab.test > "$dir/hosts.new"
+  mv "$dir/hosts.new" "$dir/hosts"
+}
+
 # The servers see the client's IKE packets from another address, as they would
 # behind a NAT router (the client still reaches the server at its own address).
 # Both ends detect it and move IKE and ESP into UDP 4500. Old flows are
@@ -860,10 +869,14 @@ uplink)
     { echo "usage (as root): $0 uplink a|b v4|v6|dual|none [HOST]" >&2; exit 2; }
   uplink "$2" "$3" "${4:-2}"
   ;;
+name)
+  [[ $EUID -eq 0 && ${2:-} =~ ^[0-9.]+$ ]] || { echo "usage (as root): $0 name ADDRESS" >&2; exit 2; }
+  name "$2"
+  ;;
 wg-peer) wg_peer ;;
 mppe)
   [[ $EUID -eq 0 && ${2:-} =~ ^(128|40|none)$ ]] || { echo "usage (as root): $0 mppe 128|40|none" >&2; exit 2; }
   mppe "$2"
   ;;
-*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|ocserv NAME restart|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
+*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|name ADDRESS|ocserv NAME restart|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
 esac

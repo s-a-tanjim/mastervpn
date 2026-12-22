@@ -490,6 +490,9 @@ impl Shared {
                 .clear_journal()
                 .map_err(|_| ErrorCode::HostChangeFailed)?;
         }
+        if !trial {
+            forget_restored(&self.store, &restoration);
+        }
         self.state().not_restored = restoration.missing.clone();
         Ok(restoration.missing)
     }
@@ -905,6 +908,19 @@ async fn restoration(
     Ok(Some(restoration))
 }
 
+/// The backup has served once root restored all of it: a later edit starts a
+/// new one, and purging the package has nothing left to keep.
+fn forget_restored(store: &Store, restoration: &Restoration) {
+    if restoration.missing.is_empty()
+        && let Err(error) = store.clear_backup()
+    {
+        crate::log_warn!(
+            "host-network",
+            "The original settings were restored, but their copy stays: {error}."
+        );
+    }
+}
+
 fn log_steps(done: &str, steps: &[Step]) {
     for step in steps {
         crate::log_info!(
@@ -916,12 +932,23 @@ fn log_steps(done: &str, steps: &[Step]) {
     }
 }
 
+fn failed(error: HostError) -> String {
+    format!("The connections were not restored: {error}.")
+}
+
+/// Reverts the change that nobody kept, under the same conditions as
+/// [`restore_directly`].
+pub(crate) async fn revert_directly(state: &Path) -> Result<(), String> {
+    go_back(&NetworkManager, &Store::new(state, 0))
+        .await
+        .map_err(failed)
+}
+
 /// `mastervpn-service restore-host-network` while no controller runs. The
 /// caller holds the controller's locks and made sure that no session is saved.
 pub(crate) async fn restore_directly(state: &Path) -> Result<Vec<String>, String> {
     let store = Store::new(state, 0);
     let manager = NetworkManager;
-    let failed = |error: HostError| format!("The connections were not restored: {error}.");
     // An unreadable change is replaced by the backup's settings below.
     if store.journal().is_ok() {
         go_back(&manager, &store).await.map_err(failed)?;
@@ -938,6 +965,7 @@ pub(crate) async fn restore_directly(state: &Path) -> Result<Vec<String>, String
         .clear_journal()
         .map_err(|error| failed(storage(error)))?;
     log_steps("Restored", &restoration.steps);
+    forget_restored(&store, &restoration);
     Ok(restoration.missing)
 }
 

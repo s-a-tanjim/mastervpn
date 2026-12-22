@@ -110,10 +110,7 @@ impl Store {
     }
 
     pub(super) fn clear_journal(&self) -> io::Result<()> {
-        match private_file::remove(&self.directory, PENDING, self.owner) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
+        self.clear(PENDING)
     }
 
     pub(super) fn backup(&self) -> io::Result<Option<Backup>> {
@@ -125,8 +122,22 @@ impl Store {
         self.save(ORIGINAL, backup)
     }
 
+    pub(super) fn clear_backup(&self) -> io::Result<()> {
+        self.clear(ORIGINAL)
+    }
+
+    fn clear(&self, name: &str) -> io::Result<()> {
+        match private_file::remove(&self.directory, name, self.owner) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     fn load<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
-        match private_file::read(&self.directory, name, self.owner, MAX_BYTES) {
+        // Both directories may be left over from an earlier installation.
+        let contents = private_file::require_private_directory(&self.state, self.owner)
+            .and_then(|()| private_file::read(&self.directory, name, self.owner, MAX_BYTES));
+        match contents {
             Ok(Some(contents)) => Ok(Some(serde_json::from_slice(&contents)?)),
             Ok(None) => Ok(None),
             // Nothing was ever edited here.

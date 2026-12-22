@@ -11,19 +11,32 @@ import openvpn_proxy_fixture as proxy_fixture
 
 UDP, TCP = 0, 1  # Indices into lab.PROTOCOLS, IPv4.
 SECOND_PORT = 1195
+# What the profile says about key renewal while the server renews every 10 seconds.
+RENEWALS = {'rekey': 'reneg-sec 300', 'rekey-silent-profile': None}
+# The server's MTU and the device's: Core's buffers end at 1600, the push allowlist at 9000.
+MTUS = {'mtu': (1400, 1400), 'mtu-lowered': (9000, 1600), 'mtu-refused': (9001, None)}
+# Whether the server is revoked, and the list's X.509 version.
+REVOCATION_LISTS = {'crl': (False, 1), 'crl-v2': (False, 2), 'crl-revoked': (True, 1), 'crl-revoked-v2': (True, 2)}
+OPTIONS = (*RENEWALS, 'tls-crypt-v2', *MTUS, 'stub-compression', *REVOCATION_LISTS)
 
 
 def block(name, path):
     return f'<{name}>\n{path.read_text()}</{name}>\n'
 
 
-def revocation_list(lab, directory, revoked):
-    """A current list of the lab CA, with or without its server certificate."""
+def revocation_list(lab, directory, revoked, version=1):
+    """A current list of the lab CA, with or without its server certificate. A CRL number makes
+    openssl write version 2."""
     stamp = lambda days: (datetime.now(timezone.utc) + timedelta(days=days)).strftime('%y%m%d%H%M%SZ')
     index = directory / 'crl-index.txt'
     index.write_text(f'R\t{stamp(2)}\t{stamp(0)}\t0A\tunknown\t/CN=mastervpn-lab-server\n' if revoked else '')
     config = directory / 'crl.cnf'
-    config.write_text(f'[ca]\ndefault_ca=lab\n[lab]\ndatabase={index}\ndefault_md=sha256\ndefault_crl_days=2\n')
+    options = f'[ca]\ndefault_ca=lab\n[lab]\ndatabase={index}\ndefault_md=sha256\ndefault_crl_days=2\n'
+    if version == 2:
+        number = directory / 'crlnumber'
+        number.write_text('01\n')
+        options += f'crlnumber={number}\n'
+    config.write_text(options)
     path = directory / ('revoked.crl' if revoked else 'empty.crl')
     lab.run('openssl', 'ca', '-gencrl', '-config', str(config), '-cert', str(directory / 'ca.crt'),
             '-keyfile', str(directory / 'ca.key'), '-out', str(path))
@@ -43,21 +56,24 @@ def option_request(lab, directory, name):
     request = lab.profile(directory, lab.PROTOCOLS[UDP], False)
     server = ''
     first = lambda directive: request.update(profile=f'{directive}\n{request["profile"]}')
-    if name == 'rekey':
+    if name in RENEWALS:
         # The profile's own minimum is 300 seconds; the server renews sooner.
-        first('reneg-sec 300')
+        if RENEWALS[name]:
+            first(RENEWALS[name])
         server = 'reneg-sec 10\n'
     elif name == 'tls-crypt-v2':
         key, client = tls_crypt_v2(lab, directory)
         request['profile'] += block('tls-crypt-v2', client)
         server = f'tls-crypt-v2 "{key}"\n'
-    elif name == 'mtu':
+    elif name in MTUS:
+        # A 2.6 server always pushes its own MTU.
         first('tun-mtu 1300')
+        server = f'tun-mtu {MTUS[name][0]}\n'
     elif name == 'stub-compression':
         first('compress stub-v2')
         server = 'compress stub-v2\npush "compress stub-v2"\nallow-compression no\n'
-    elif name in ('crl', 'crl-revoked'):
-        request['profile'] += block('crl-verify', revocation_list(lab, directory, name == 'crl-revoked'))
+    elif name in REVOCATION_LISTS:
+        request['profile'] += block('crl-verify', revocation_list(lab, directory, *REVOCATION_LISTS[name]))
     elif name == 'remote-random':
         first(f'remote-random\nremote {lab.UNDERLAY[0]} {SECOND_PORT}')
         request['randomRemote'] = True
@@ -168,19 +184,25 @@ class Session:
 def option_case(lab, binary, service, directory, name):
     request, server = option_request(lab, directory, name)
     with Session(lab, binary, service, directory, f'option-{name}', lab.PROTOCOLS[UDP], request, server) as session:
-        if name == 'crl-revoked':
+        if name in ('crl-revoked', 'crl-revoked-v2'):
             session.refused('certificateRejected')
             return
+        if name == 'mtu-refused':
+            session.refused('policyVerificationFailed')
+            return
         record = session.connected()
-        if name == 'mtu':
+        if name in MTUS:
             device = next(link for link in lab.capture(*lab.CLIENT, 'ip', '-j', 'link', 'show') if link['ifindex'] == record['interfaceIndex'])
-            lab.require(device['mtu'] == 1300, 'The device ignored the profile MTU.')
-        if name == 'rekey':
+            lab.require(device['mtu'] == MTUS[name][1], f'The device has MTU {device["mtu"]}.')
+        if name in RENEWALS:
             renewals = lambda: session.server_log.read_text(errors='replace').count('soft reset')
-            lab.wait_for(session.client, lambda: renewals() >= 2, seconds=45)
-            time.sleep(2)
-            for address in lab.PROTECTED:
-                lab.ping(address)
+            # The server drops the first key at the second renewal.
+            for count in range(1, 6):
+                lab.wait_for(session.client, lambda: renewals() >= count, seconds=20)
+                time.sleep(2)
+                lab.require(session.client.poll() is None, 'The session ended before the keys were renewed five times.')
+                for address in lab.PROTECTED:
+                    lab.ping(address)
             seen = lab.events(session.log, True)
             lab.require(set(seen[seen.index('connected'):]) == {'connected'}, 'A key renewal interrupted the session.')
         session.finish()
@@ -236,9 +258,16 @@ def random_remote_case(lab, binary, service, directory):
         lab.run(*lab.SERVER, 'nft', 'delete', 'table', 'inet', 'second_port', check=False)
 
 
+def looked_up(queries, name):
+    """The queries, as dns-fixture.py lists them, for `name` or a name below it. The resolver's own,
+    such as its probes for the root, are none of these."""
+    return [query for query in queries if f'.{query.split()[1]}'.endswith(f'.{name}')]
+
+
 def proxy_case(lab, binary, service, directory, mode, wrong_password=False):
     label = f'proxy-{mode}{"-wrong-password" if wrong_password else ""}'
-    names_before = lab.dns_counts(directory / 'dns.counts')
+    names = directory / 'dns.names'
+    asked_before = len(names.read_text().splitlines())
     request = proxy_request(lab, directory, mode, wrong_password)
     with Session(lab, binary, service, directory, label, lab.PROTOCOLS[TCP], request, proxy=mode) as session:
         if wrong_password:
@@ -255,15 +284,14 @@ def proxy_case(lab, binary, service, directory, mode, wrong_password=False):
     # A password goes out only in answer to the proxy's own request for one.
     expected = ['none'] if mode == 'none' else ['none', mode]
     lab.require(state['schemes'] == expected and state['connects'] == (0 if wrong_password else 1), f'Proxy requests: {state}')
-    after = lab.dns_counts(directory / 'dns.counts')
-    lab.require(all(after[name] == names_before[name] for name in ('endpoint', 'prefixed', 'other')),
+    lab.require(not looked_up(names.read_text().splitlines()[asked_before:], proxy_fixture.SERVER_NAME),
                 'The server behind the proxy was looked up locally.')
     logs = ''.join(path.read_text(errors='replace') for path in (session.log, session.log.with_suffix('.error')))
     lab.require(proxy_fixture.PASSWORD not in logs and proxy_fixture.USERNAME not in logs, 'Proxy credentials reached the client log.')
 
 
 def run_all(lab, binary, service, directory):
-    for name in ('rekey', 'tls-crypt-v2', 'mtu', 'stub-compression', 'crl', 'crl-revoked'):
+    for name in OPTIONS:
         option_case(lab, binary, service, directory, name)
     one_time_code_case(lab, binary, service, directory)
     random_remote_case(lab, binary, service, directory)

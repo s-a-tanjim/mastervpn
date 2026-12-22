@@ -21,7 +21,7 @@ Checked by the [import parser](openvpn-import.md#accepted-configuration) on save
 | --- | --- |
 | Gateway port, TCP | Per server |
 | Renegotiation interval | 0 or 300–86400 s |
-| Tunnel MTU | 1280–1500 |
+| Tunnel MTU | 1280–1500; the server's, if it pushes one ([limits](openvpn-import.md#accepted-configuration)) |
 | Restrict MSS | 576–1500 |
 | Randomize remote hosts | One server is chosen per session and pinned |
 | Prefix remote name with random string | 12 random hex digits; not with a proxy |

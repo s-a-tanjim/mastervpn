@@ -271,7 +271,7 @@ class Harness(unittest.TestCase):
                 session.run('openvpn', '--config', str(config), '--show-ciphers')
 
     def test_option_profiles_and_server_options_use_actual_parsers(self):
-        for name in ('rekey', 'tls-crypt-v2', 'mtu', 'stub-compression', 'crl', 'crl-revoked'):
+        for name in advanced.OPTIONS:
             with self.subTest(name=name):
                 request, extra = advanced.option_request(session, self.directory, name)
                 source = request['profile'].encode()
@@ -306,8 +306,10 @@ class Harness(unittest.TestCase):
                                      f'client-pending-auth 4 1 "WEB_AUTH::{sign_in.URL}" 60\nclient-auth-nt 4 1\n')
 
     def test_revocation_list_revokes_only_when_asked(self):
-        for revoked in (False, True):
-            path = advanced.revocation_list(session, self.directory, revoked)
+        for revoked, version in advanced.REVOCATION_LISTS.values():
+            path = advanced.revocation_list(session, self.directory, revoked, version)
+            text = session.run('openssl', 'crl', '-in', str(path), '-noout', '-text').stdout
+            self.assertIn(f'Version {version} ', text)
             result = session.run('openssl', 'verify', '-crl_check', '-CAfile', str(self.directory / 'ca.crt'),
                                  '-CRLfile', str(path), str(self.directory / 'server.crt'), check=False)
             self.assertEqual(result.returncode == 0, not revoked)
@@ -318,6 +320,11 @@ class Harness(unittest.TestCase):
             self.assertIn(f'remote {proxy_fixture.SERVER_NAME} 1194', request['profile'])
             self.assertEqual('proxyPassword' in request, mode != 'none')
             self.assertEqual(request.get('allowProxyBasic', False), mode == 'basic')
+
+    def test_only_lookups_of_the_server_behind_the_proxy_count(self):
+        name = proxy_fixture.SERVER_NAME
+        queries = [f'any {name}', f'any 0123456789ab.{name}', 'any .', f'any x{name}', 'any endpoint.mastervpn.test']
+        self.assertEqual(advanced.looked_up(queries, name), queries[:2])
 
     def test_proxy_fixture_accepts_only_its_own_credentials(self):
         target = f'{proxy_fixture.SERVER_NAME}:1194'

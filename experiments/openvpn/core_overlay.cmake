@@ -178,3 +178,31 @@ namespace openvpn {
 inline std::string get_hwaddr(IP::Addr) { return {}; }
 }
 ]=] @ONLY)
+
+# Rekeying: Core keeps sending with the old key for hand-window (60 s) after a
+# new one is ready, and a renewal the server starts meanwhile discards the new
+# key. A server renewing more often than that has long dropped the old key, so
+# nothing sent arrives while its pings keep the session alive. When the server
+# asks for the next key, switch to the ready one first, as OpenVPN 2 does.
+set(proto_header "${OPENVPN3_SOURCE_DIR}/openvpn/ssl/proto.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${proto_header}")
+file(SHA256 "${proto_header}" proto_header_hash)
+if(NOT proto_header_hash STREQUAL "f36354f3ff93b11b17217b906189a7f97f5ac5770c6fbae1dff903de66a38bdf")
+  message(FATAL_ERROR "OpenVPN rekey patch requires the verified 3.11.8 proto.hpp")
+endif()
+file(READ "${proto_header}" proto_header_text)
+set(rekey_anchor "        {\n            new_secondary_key(false);\n            return true;\n")
+string(FIND "${proto_header_text}" "${rekey_anchor}" rekey_anchor_at)
+if(rekey_anchor_at EQUAL -1)
+  message(FATAL_ERROR "OpenVPN rekey patch anchor not found")
+endif()
+string(REPLACE "${rekey_anchor}" [=[
+        {
+            // MasterVPN: never discard an established key for one still in negotiation.
+            if (secondary && secondary->data_channel_ready() && !secondary->invalidated())
+                promote_secondary_to_primary();
+            new_secondary_key(false);
+            return true;
+]=] proto_header_text "${proto_header_text}")
+file(MAKE_DIRECTORY "${core_overlay}/openvpn/ssl")
+file(CONFIGURE OUTPUT "${core_overlay}/openvpn/ssl/proto.hpp" CONTENT "${proto_header_text}" @ONLY)

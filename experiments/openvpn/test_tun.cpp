@@ -164,6 +164,16 @@ int main(int argc, char **argv) {
     CHECK(mvp_ovpn_tun_reject(&client, net30.generation) == MVP_OK);
     engine.join();
 
+    // The profile's tun-mtu holds only when the server pushes none.
+    for (const auto &[pushed, mtu] : std::vector<std::pair<std::string, uint32_t>>{{"", 1300}, {"tun-mtu 1400\n", 1400}}) {
+        configure_test_tun(client, "ifconfig 10.8.0.6 10.8.0.5\ndhcp-option DNS 10.8.0.1\n" + pushed, 1300);
+        engine = std::thread([&] { CHECK(client.tun_builder_establish() == -1); });
+        const auto sized = review(&client);
+        CHECK(sized.mtu == mtu);
+        CHECK(mvp_ovpn_tun_reject(&client, sized.generation) == MVP_OK);
+        engine.join();
+    }
+
     TimedClient timed;
     configure_test_tun(timed);
     CHECK(timed.tun_builder_establish() == -1 && timed.read_offer().state == MVP_TUN_TIMED_OUT);

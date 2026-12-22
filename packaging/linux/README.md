@@ -140,11 +140,12 @@ so `apt` can only reach mirrors the VPN's DNS server resolves. If a connection s
 refused and the controller is started again.
 Upgrades keep "Block traffic without VPN" on, and its guard holds while they run. Removal turns it off
 (`mastervpn-service lockdown off --offline`) and fails, leaving the package in
-place, if that does not work. Purge also deletes `/var/lib/mastervpn`.
-Removal leaves [edits of this computer's connections](../../docs/host-network.md)
-in place, except one that nobody kept yet; run
-`sudo /usr/lib/mastervpn/mastervpn-service restore-host-network` before it to
-undo them. Purge deletes the saved originals with the rest of the directory.
+place, if that does not work. Removal leaves [edits of this computer's connections](../../docs/host-network.md)
+in place, except one that nobody kept yet. Purge deletes `/var/lib/mastervpn`,
+but keeps the originals of such edits in `/var/lib/mastervpn/host-network` and
+says so. `sudo /usr/lib/mastervpn/mastervpn-service restore-host-network` undoes
+the edits, before the removal or after installing the package again; a purge
+then leaves nothing.
 
 **Switching between `mastervpn` and `mastervpn-controller`.** Install the other
 package with `apt install` or `dpkg -i`; like an upgrade it is refused while a

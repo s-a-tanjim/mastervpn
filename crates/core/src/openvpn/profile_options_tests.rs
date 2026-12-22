@@ -13,6 +13,7 @@ const CERT: &str = include_str!("../../../../tests/fixtures/openvpn/ed25519.crt"
 const KEY: &str = include_str!("../../../../tests/fixtures/openvpn/ed25519.key");
 const CLIENT_CA: &str = include_str!("../../../../tests/fixtures/openvpn/client-ca.crt");
 const CRL: &str = include_str!("../../../../tests/fixtures/openvpn/current.crl");
+const V1_CRL: &str = include_str!("../../../../tests/fixtures/openvpn/v1.crl");
 const EXPIRED_CRL: &str = include_str!("../../../../tests/fixtures/openvpn/expired.crl");
 
 fn import(directives: &str) -> Result<OpenVpnProfile, ImportError> {
@@ -232,9 +233,13 @@ fn revocation_lists_are_checked_for_form_and_age() {
     let block = |list: &str| format!("<crl-verify>\n{list}</crl-verify>");
     let day = Duration::from_secs(86_400);
     let in_2028 = UNIX_EPOCH + day * 21_300;
-    let current = import(&block(CRL)).unwrap();
-    current.validate_at(in_2028).unwrap();
-    stored(&current);
+    // `openssl ca -gencrl` writes version 1 unless its configuration has a CRL number.
+    for list in [CRL, V1_CRL] {
+        let current = import(&block(list)).unwrap();
+        current.validate_at(in_2028).unwrap();
+        assert!(current.validate_at(UNIX_EPOCH).is_err());
+        stored(&current);
+    }
     let expired = import(&block(EXPIRED_CRL)).unwrap();
     let error = expired.validate_at(in_2028).err().unwrap().message;
     assert!(error.contains("revocation list is out of date"), "{error}");
@@ -242,6 +247,8 @@ fn revocation_lists_are_checked_for_form_and_age() {
         block(CERT),
         block(&format!("{CRL}{CRL}")),
         block(&CRL.replacen("MI", "MA", 1)),
+        block(&V1_CRL.replacen("MI", "MA", 1)),
+        block(&format!("{V1_CRL}{V1_CRL}")),
         "<crl-verify>\n</crl-verify>".into(),
         format!("{}\n{}", block(CRL), block(CRL)),
     ] {

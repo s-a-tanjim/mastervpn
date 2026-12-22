@@ -17,7 +17,7 @@ case "${1:-}" in
         fi
         # The lockdown setting; prerm already turned lockdown off.
         if [ "$1" = purge ]; then
-            rm -rf -- /var/lib/mastervpn
+            forget_state /var/lib/mastervpn
         fi
         reload_manager
         finish_maintenance /run

@@ -2,6 +2,10 @@ case "${1:-}" in
     remove|upgrade|deconfigure|failed-upgrade)
         # Upgrades stop an idle controller themselves; postinst starts it again.
         stop_idle_service /run
+        # The command takes the startup lock itself, so before this script does.
+        if [ "$1" = remove ] && ! replaced_by_other_package "$@"; then
+            revert_unkept_network_change /var/lib/mastervpn /usr/lib/mastervpn
+        fi
         begin_maintenance /run
         # Removal must not leave traffic blocked with nothing to unblock it.
         # Upgrades and a switch to the other package by dpkg keep lockdown, and

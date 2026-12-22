@@ -64,6 +64,17 @@ class CounterFiles(unittest.TestCase):
             dns.response(packet(name), counts)
         self.assertEqual(controller.dns_counts(self.path), {"probe": 0, "endpoint": 0, "prefixed": 1, "other": 2})
 
+    def test_a_hosts_file_adds_ipv4_names_and_is_read_for_each_query(self):
+        hosts = self.path.with_name("hosts")
+        name, look = "vpn.lab.test", lambda name: dns.hosted(hosts, name)
+        for address in ("198.51.100.7", "198.51.100.8"):
+            hosts.write_text(f"{address} {name}\n")
+            query = packet(name)
+            dns.validate_reply(dns.response(query, hosts=look), query, 1, {1: address})
+        for asked, code in ((packet(name, 28), 0), (packet(f"other.{name}"), 3)):
+            _, flags, _, answers, _, _ = struct.unpack("!6H", dns.response(asked, hosts=look)[:12])
+            self.assertEqual((flags & 15, answers), (code, 0))
+
     def test_malformed_packets_cannot_invent_observed_queries(self):
         counts = dns.Counts(self.path)
         header = struct.pack("!6H", 42, 0x0100, 1, 0, 0, 0)

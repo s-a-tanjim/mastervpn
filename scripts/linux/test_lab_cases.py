@@ -196,6 +196,22 @@ class AnyConnect(unittest.TestCase):
                     self.assertEqual(b'id="success"' in answer, accepted)
 
 
+class ServerName(unittest.TestCase):
+    def test_a_nested_use_gives_back_the_name_and_only_the_outermost_the_resolver(self):
+        calls = []
+        with mock.patch.object(smoke, "peer", lambda *words: calls.append(words)), \
+                mock.patch.object(smoke, "sh", lambda *words, **_: calls.append(words[1:]) or '[{"dev": "rd0"}]'), \
+                self.assertRaises(smoke.Failure):
+            with smoke.resolved(smoke.SERVER):
+                with smoke.resolved(smoke.FAR_SERVER):
+                    pass
+                raise smoke.Failure("a case failed")
+        names = [words[1] for words in calls if words[0] == "name"]
+        self.assertEqual(names, [smoke.SERVER, smoke.FAR_SERVER, smoke.SERVER, smoke.SERVER])
+        resolver = [words for words in calls if words[0] in ("dns", "domain", "revert")]
+        self.assertEqual(resolver, [("dns", "rd0", smoke.NAME_SERVER), ("domain", "rd0", "~lab.test"), ("revert", "rd0")])
+
+
 class Watching(unittest.TestCase):
     def watch(self, *events):
         history = [{"sequence": "9", "phase": "connected", "protection": "enforcing", "failure": None}]
