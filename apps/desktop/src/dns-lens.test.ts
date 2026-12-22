@@ -216,6 +216,7 @@ describe("this computer's resolvers", () => {
       ],
       rules: [],
       resolvers,
+      vpns: [],
       incomplete: false,
     });
 

@@ -630,6 +630,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_legacy_crypto: true,
             allow_lan: false,
+            other_vpns: Vec::new(),
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns,

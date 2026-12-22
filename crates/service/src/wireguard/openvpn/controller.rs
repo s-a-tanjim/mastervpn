@@ -67,12 +67,13 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             let engine = create(config)?;
             let (mut backend, journal, create) = *context.take().unwrap();
             backend.set_domains(config.domains.clone());
+            backend.set_other_vpns(config.other_vpns.clone());
             self.state = State::Active(Box::new(Session::new(
                 Protected {
                     engine: Some(engine),
                     backend,
                     journal,
-                    id: Uuid::new_v4(),
+                    id: routing::session_id(),
                     target,
                     routes: config.routes.clone(),
                     dns_servers: config.dns_servers.clone(),
@@ -99,11 +100,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(crate::wireguard::domains::DomainState::session_routing(
-            &config.routes,
-            config.domains.as_deref(),
-            &config.dns_servers,
-        ))
+        Some(config.session_routing())
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()

@@ -155,8 +155,15 @@ async fn connect_with_input(
         .as_ref()
         .is_some_and(|input| input.allow_bootstrap_dns);
     let allow_lan = input.as_ref().is_some_and(|input| input.allow_lan);
-    let (destinations, domains, dns) = input
-        .map(|input| (input.destinations, input.domains, input.dns))
+    let (destinations, domains, dns, other_vpns) = input
+        .map(|input| {
+            (
+                input.destinations,
+                input.domains,
+                input.dns,
+                input.other_vpns,
+            )
+        })
         .unwrap_or_default();
     if domains.is_some() && destinations.is_none() {
         return Err("Domain rules need the destinations of the same routing map.".into());
@@ -193,6 +200,7 @@ async fn connect_with_input(
             allow_bootstrap_dns,
             destinations,
             allow_lan,
+            other_vpns,
             domains,
             dns,
         })

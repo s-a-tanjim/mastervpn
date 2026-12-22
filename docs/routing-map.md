@@ -26,13 +26,23 @@ The Direct exit opens into **This computer**: the default route and every networ
 - **Source.** Linux: every routing table and policy rule, and systemd-resolved, else `/etc/resolv.conf`. Windows: the routing table, adapters and name resolution policy. macOS: the routing table and the dynamic store. Read without privileges.
 - **Refresh.** When the page opens, on every network or session change, and when the window gains focus.
 - **Left out.** Link-local, multicast and loopback networks, and a session's own entries. macOS does not say which `utun` is whose: a session's routes there show as unknown. Windows and macOS list the route to a session's server as an ordinary one.
-- **Incomplete** means a limit was reached (2048 routes, 256 rules, 128 resolvers) or something was unreadable.
+- **Incomplete** means a limit was reached (2048 routes, 256 rules, 128 resolvers, 32 other VPNs) or something was unreadable.
 
 **When you connect** compares each destination of the profile's plan now and after Connect (`host-routes.ts`). Rules are followed as the system does: by priority, then the longest prefix, then the metric. The lookup is that of ordinary application traffic: rules for marked traffic, or for a source address, an interface, another user or a port, are passed over. Networks of this computer that connecting moves have rows of their own; changed rows come first.
 
 - On Linux a session's routes come before the main table, so an attached network inside a tunnelled one uses the tunnel. On Windows and macOS its own, longer route still wins and the guard blocks it. Either way, **Allow local network** keeps attached private networks as they are.
 - A Linux rule with a priority below 10000 is tried before a session's, so what it decides does not change.
 - A hostname shows its exit only. Nothing is looked up.
+
+## Other VPNs
+
+On Linux, a VPN another program runs is an exit of its own, named after the program (**Tailscale**, **Twingate**, else **Other VPN (interface)**) with **Managed by …** under the name (`other-vpns.ts`, `views/OtherVpns.tsx`). Its networks are a read-only row above the map's destinations, because the system applies them first. Neither can be wired or edited.
+
+- **Reachable while connected** is on by default and remembered per program, or per interface for an unknown one (`mastervpn.blockedVpns`). Off, the exit is tagged **Blocked while connected**. At most 4 are kept reachable.
+- While connected the tags show what the session holds; a changed switch, or **Routes changed**, takes effect with the next connection.
+- **When you connect** lists its networks with their own exit or Blocked. A blocked unknown VPN's networks follow the map where it sends them to the tunnel. The row's badge and wire say where most of its networks go, from the same rows.
+- A Tailscale exit node, or other software that answers all DNS, claims Everything else: the row says what to turn off, **When you connect** shows only that, and Connect is disabled with the same sentence.
+- Without `otherVpns` from the controller there is no switch, and the exits are tagged **Blocked while connected**.
 
 ## DNS lens
 
@@ -48,7 +58,7 @@ The Direct exit opens into **This computer**: the default route and every networ
 
 The field above the graph takes a hostname, an address or a URL, lights its row, wire and exit or resolver in the lens in use, and prints the matching row, the resolver and the exit (`where-it-goes.ts`). For an address it adds what the computer does without the VPN. Nothing is looked up.
 
-It answers for the connected VPN if that is on the map, else for the selected one. The order is the controller's: Block app DNS, the map's longest name, names the session added, then Everything else. `tests/fixtures/domain-routing.json` holds cases that this code and `crates/core/src/domain.rs` must both pass. A name that reaches a ruled name through a CNAME can differ in a session.
+It answers for the connected VPN if that is on the map, else for the selected one. The order is the controller's: Block app DNS, the map's longest name, other VPNs' names, names the session added, then Everything else. `tests/fixtures/domain-routing.json` holds cases that this code and `crates/core/src/domain.rs` must both pass. A name that reaches a ruled name through a CNAME can differ in a session.
 
 ## Saving and connecting
 
@@ -80,4 +90,4 @@ On Connect, a map that names hostnames is not offered when the controller does n
 - An older per-profile record (`mastervpn-routing`) is migrated once and removed on the next save. Several old plans become one map whose rules keep their profiles; their Direct rules then apply to every profile.
 - A map applies when a connection starts. The app records what each session was sent (`mastervpn-routing-applied`). If the saved map now offers something different, the page says the profile is connected without this map.
 
-Tests: `apps/desktop/src/routing-plan.test.ts`, `host-routes.test.ts`, `host-routing.test.tsx`, `routing.test.tsx`, `dns-lens.test.ts`, `where-it-goes.test.ts`, `tests/ui/routing.spec.ts`.
+Tests: `apps/desktop/src/routing-plan.test.ts`, `host-routes.test.ts`, `host-routing.test.tsx`, `other-vpns.test.tsx`, `routing.test.tsx`, `dns-lens.test.ts`, `where-it-goes.test.ts`, `tests/ui/routing.spec.ts`.

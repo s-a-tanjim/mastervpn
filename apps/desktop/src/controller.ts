@@ -203,12 +203,14 @@ export class ControllerState {
         ? {
             ...input,
             destinations: [...input.destinations],
+            otherVpns: [...input.otherVpns],
             domains: copyDomains(input.domains),
             dns: copyDns(input.dns),
           }
         : {
             ...input,
             destinations: input.destinations ? [...input.destinations] : null,
+            otherVpns: [...input.otherVpns],
             domains: copyDomains(input.domains),
             dns: copyDns(input.dns),
           }

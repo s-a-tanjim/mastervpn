@@ -8,11 +8,16 @@ import {
   ShieldCheck,
   Waypoints,
 } from "lucide-react";
-import type { ControllerFeature, ProfileRecord } from "../bindings/models";
-import { useHostNetwork } from "../host-network";
+import type {
+  ControllerFeature,
+  HostNetwork,
+  ProfileRecord,
+} from "../bindings/models";
 import { HostRouting } from "../host-routes";
 import { loadAllowLan } from "../lan-access";
 import type { DnsSettings } from "../dns-settings";
+import { failureLabel } from "../connection";
+import { vpnConflict, type OtherVpn } from "../other-vpns";
 import {
   checkMap,
   connectRouting,
@@ -74,6 +79,9 @@ export function Routing({
   onDns,
   features,
   session,
+  host,
+  others,
+  onReachable,
   onEditProfile,
 }: {
   profiles: ProfileRecord[];
@@ -98,6 +106,10 @@ export function Routing({
   features: readonly ControllerFeature[];
   /** The session of the profile `connectedId` names. */
   session?: LiveSession;
+  /** This computer's own network; null until it is read. */
+  host: HostNetwork | null;
+  others: OtherVpn[];
+  onReachable: (vpn: OtherVpn, reachable: boolean) => void;
   /** Opens a profile's settings, for problems only the profile can fix. */
   onEditProfile?: (id: string) => void;
 }) {
@@ -108,7 +120,6 @@ export function Routing({
   const base = useMemo(() => saved ?? defaultMap(profiles), [saved, profiles]);
   const map = draft ?? base;
   const check = useMemo(() => checkMap(map, profiles), [map, profiles]);
-  const host = useHostNetwork();
   const hostRouting = useMemo(() => host && new HostRouting(host), [host]);
   const connected = profiles.find((profile) => profile.id === connectedId);
   const offered = useMemo(
@@ -272,6 +283,8 @@ export function Routing({
         check={check}
         issues={issues}
         hostRouting={hostRouting}
+        others={others}
+        onReachable={onReachable}
         onChange={change}
         onEditProfile={onEditProfile}
       />
@@ -292,6 +305,12 @@ export function Routing({
         nameRules={features.includes("nameRules")}
         check={check}
         hostRouting={hostRouting}
+        others={others}
+        allowLan={
+          (selected.id === connectedId
+            ? session?.localNetworksExcluded
+            : undefined) ?? loadAllowLan(selected.id)
+        }
         connected={connectedId !== undefined}
         onSelect={(id) => {
           setMessage("");
@@ -345,6 +364,8 @@ function Outcome({
   nameRules,
   check,
   hostRouting,
+  others,
+  allowLan,
   connected,
   onSelect,
 }: {
@@ -356,6 +377,9 @@ function Outcome({
   nameRules: boolean;
   check: MapCheck;
   hostRouting: HostRouting | null;
+  others: OtherVpn[];
+  /** Local networks stay reachable around the selected profile's tunnel. */
+  allowLan: boolean;
   /** Whether any session is running. */
   connected: boolean;
   onSelect: (id: string) => void;
@@ -366,18 +390,22 @@ function Outcome({
   const marked =
     check.issues.some((issue) => issue.blocking && !issue.fit) ||
     (!several && !compiled?.valid);
-  const result = !marked && compiled?.valid ? compiled : null;
+  // While Connect is refused there is no session to describe.
+  const conflict = vpnConflict(hostRouting?.host ?? null);
+  const result = !conflict && !marked && compiled?.valid ? compiled : null;
   const unsupported = !nameRules && !!result && hasNames(result.domains);
   const general = check.issues.filter((issue) => issue.target === "plan");
   // The breakdown says what a fitting map sends; a sentence only says why
   // there is none.
-  const note = marked
-    ? "Fix the marked parts of the map to see what it sends."
-    : !compiled
-      ? `${selected.name} is not on the map. It connects with the profile's own routing.`
-      : !compiled.valid
-        ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
-        : null;
+  const note = conflict
+    ? null
+    : marked
+      ? "Fix the marked parts of the map to see what it sends."
+      : !compiled
+        ? `${selected.name} is not on the map. It connects with the profile's own routing.`
+        : !compiled.valid
+          ? `The map does not fit ${selected.name}, so it connects with the profile's own routing.`
+          : null;
   return (
     <Card
       className="routing-outcome gap-4"
@@ -413,10 +441,11 @@ function Outcome({
         )}
       </CardHeader>
       <CardContent className="grid gap-4">
+        {conflict && <FormError>{failureLabel(conflict)}</FormError>}
         {general.map((issue) => (
           <FormError key={issue.message}>{issue.message}</FormError>
         ))}
-        {!marked && compiled && !compiled.valid && (
+        {!conflict && !marked && compiled && !compiled.valid && (
           <div className="routing-misfit overflow-hidden rounded-lg border">
             <Issues
               issues={compiled.issues.filter((issue) => issue.blocking)}
@@ -430,7 +459,8 @@ function Outcome({
             routing={hostRouting}
             map={map}
             compiled={result}
-            allowLan={loadAllowLan(selected.id)}
+            allowLan={allowLan}
+            others={others}
             connected={connected}
           />
         )}

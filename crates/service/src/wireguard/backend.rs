@@ -2,10 +2,12 @@ use super::{
     Backend, EngineError, LinkIdentity,
     domains::{self, DomainState},
     firewall::{Firewall, GuardPolicy},
+    routing::{Inventory, LinuxRoutes, Yield},
     stats::{DeviceStats, parse_stats},
 };
+use crate::other_vpns::{OtherVpn, OtherVpns};
 use futures_util::TryStreamExt;
-use mastervpn_core::policy::RoutePlan;
+use mastervpn_core::{other_vpn::Detected, policy::RoutePlan};
 use rtnetlink::{
     Handle, LinkUnspec, LinkWireguard,
     packet_route::{
@@ -37,6 +39,10 @@ pub(super) struct LinuxBackend {
     cancelled: watch::Receiver<bool>,
     resolver: Option<super::dns::Resolved>,
     domains: Option<Arc<DomainState>>,
+    others: Option<Arc<OtherVpns>>,
+    /// Every other VPN's interface at the last look: none of their DNS
+    /// servers are this computer's own.
+    other_links: Vec<u32>,
     forwarder: Option<crate::names::forwarder::Forwarder<super::names_host::Kernel>>,
     priming: Option<JoinHandle<()>>,
     latency: Option<super::latency::Probe>,
@@ -84,6 +90,8 @@ impl LinuxBackend {
             cancelled,
             resolver: None,
             domains: None,
+            others: None,
+            other_links: Vec::new(),
             forwarder: None,
             priming: None,
             latency: None,
@@ -127,7 +135,9 @@ impl LinuxBackend {
         if !state.lookup().split || !policy.domains().is_some_and(|domains| domains.split()) {
             return Ok(());
         }
-        let Ok((servers, names)) = self.resolver().await?.ordinary(tunnel).await else {
+        let mut excluded = self.other_links.clone();
+        excluded.push(tunnel);
+        let Ok((servers, names)) = self.resolver().await?.ordinary(&excluded).await else {
             return Ok(());
         };
         let old = state.direct_servers();
@@ -159,8 +169,40 @@ impl LinuxBackend {
         Ok(())
     }
 
-    /// Routing domains the tunnel link takes beyond the root: this
-    /// computer's own search domains, while the forwarder runs split DNS.
+    fn routes(&self) -> LinuxRoutes {
+        LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
+    }
+
+    /// What the session's table leaves to other VPNs the user keeps
+    /// reachable.
+    fn yielded(&self) -> Yield {
+        let networks: Vec<_> = self
+            .others
+            .iter()
+            .filter_map(|others| others.pinned())
+            .flatten()
+            .flat_map(|vpn| vpn.handed_back().iter().copied())
+            .collect();
+        Yield {
+            networks: ipnet::IpNet::aggregate(&networks),
+            resolvers: self
+                .domains
+                .as_ref()
+                .map(|state| state.tunnel_servers())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Other VPN software among `inventory`'s routes and rules.
+    async fn detect(&mut self, inventory: &Inventory) -> Result<Vec<Detected>, EngineError> {
+        let links = self.routes().links().await?;
+        let found = inventory.other_vpns(&links);
+        self.other_links = found.iter().map(|vpn| vpn.index).collect();
+        Ok(found)
+    }
+
+    /// Routing domains the tunnel link takes beyond the root while the
+    /// forwarder runs (see [`DomainState::link_domains`]).
     fn link_domains(&self) -> Vec<String> {
         match (&self.domains, &self.forwarder) {
             (Some(state), Some(_)) => state.link_domains(),
@@ -416,9 +458,7 @@ impl Backend for LinuxBackend {
         index: u32,
         addresses: &[ipnet::IpNet],
     ) -> Result<(), EngineError> {
-        super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
-            .verify_addresses(index, addresses)
-            .await
+        self.routes().verify_addresses(index, addresses).await
     }
     async fn verify_routes(
         &mut self,
@@ -426,27 +466,32 @@ impl Backend for LinuxBackend {
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
-        let routes = super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone());
-        match &self.domains {
+        let (routes, yielded) = (self.routes(), self.yielded());
+        let inventory = match &self.domains {
             Some(state) => {
                 state
                     .read_consistent(|learned| {
-                        let routes = &routes;
+                        let (routes, yielded) = (&routes, &yielded);
                         async move {
+                            let learned = domains::learned_routes(&learned);
                             routes
-                                .verify_with(
-                                    index,
-                                    table,
-                                    plan,
-                                    Some(&domains::learned_routes(&learned)),
-                                )
+                                .verify(index, table, plan, Some(&learned), yielded)
                                 .await
                         }
                     })
                     .await
             }
-            None => routes.verify(index, table, plan).await,
+            None => routes.verify(index, table, plan, None, &yielded).await,
+        }?;
+        // What is new or different stays as the guard has it, and is reported.
+        if let Some(others) = self.others.clone() {
+            let found = self.detect(&inventory).await?;
+            others.set_changed(super::other_vpns::changed(
+                others.pinned().unwrap_or_default(),
+                &found,
+            ));
         }
+        Ok(())
     }
     async fn dns_available(&mut self) -> Result<(), EngineError> {
         super::dns::Resolver::context(self.resolver().await?, 0).await
@@ -480,6 +525,45 @@ impl Backend for LinuxBackend {
     }
     fn set_domains(&mut self, state: Option<Arc<DomainState>>) {
         self.domains = state;
+    }
+    fn set_other_vpns(&mut self, others: Arc<OtherVpns>) {
+        self.others = Some(others);
+        self.other_links.clear();
+    }
+    async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
+        let Some(others) = self.others.clone() else {
+            return Ok(Vec::new());
+        };
+        if let Some(pinned) = others.pinned() {
+            self.other_links = pinned.iter().map(|vpn| vpn.index).collect();
+            return Ok(pinned.to_vec());
+        }
+        // An exit node, or a DNS server that answers every name, refuses the
+        // connection before anything is sent. The exit node goes first: it
+        // may be what answers all DNS.
+        let inventory = self.routes().inventory().await?;
+        inventory.exit_node()?;
+        self.dns_available().await?;
+        let found = self.detect(&inventory).await?;
+        let names = if found.is_empty() {
+            Vec::new()
+        } else {
+            self.resolver().await?.links().await?
+        };
+        let pinned = super::other_vpns::pin(others.allowed(), found, &names)?;
+        for vpn in &pinned {
+            crate::log_info!(
+                "routing",
+                "Another VPN on {}: {}.",
+                vpn.interface,
+                match &vpn.reachable {
+                    Some(open) => format!("reachable, {} networks", open.networks.len()),
+                    None => "blocked while connected".into(),
+                }
+            );
+        }
+        others.pin(pinned.clone());
+        Ok(pinned)
     }
     async fn start_forwarder(
         &mut self,
@@ -794,9 +878,7 @@ impl Backend for LinuxBackend {
     }
 
     async fn routes_available(&mut self, table: u32, plan: &RoutePlan) -> Result<(), EngineError> {
-        super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
-            .available(table, plan)
-            .await
+        self.routes().available(table, plan).await
     }
 
     async fn apply_routes(
@@ -805,29 +887,26 @@ impl Backend for LinuxBackend {
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
-        let routes = super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone());
+        let (routes, yielded) = (self.routes(), self.yielded());
         match &self.domains {
             // Re-adds learned host routes on a guarded retry's new link.
             Some(state) => {
                 let learned = state.lock().await;
+                let learned = domains::learned_routes(&learned);
                 routes
-                    .apply_with(index, table, plan, Some(&domains::learned_routes(&learned)))
+                    .apply(index, table, plan, Some(&learned), &yielded)
                     .await
             }
-            None => routes.apply(index, table, plan).await,
+            None => routes.apply(index, table, plan, None, &yielded).await,
         }
     }
 
     async fn remove_rules(&mut self, table: u32) -> Result<(), EngineError> {
-        super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
-            .remove_rules(table)
-            .await
+        self.routes().remove_rules(table).await
     }
 
     async fn verify_routes_removed(&mut self, table: u32) -> Result<(), EngineError> {
-        super::routing::LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
-            .verify_removed(table)
-            .await
+        self.routes().verify_removed(table).await
     }
 }
 

@@ -6,6 +6,7 @@ pub mod import;
 pub mod logs;
 pub mod model;
 pub mod openvpn;
+pub mod other_vpn;
 pub mod policy;
 pub mod readiness;
 pub mod remote_access;

@@ -1,7 +1,10 @@
 //! Per-link resolved settings only; ordinary-link and global settings are read-only.
 pub(crate) mod changes;
 use super::EngineError;
-use mastervpn_core::policy::DnsPlan;
+use mastervpn_core::{
+    other_vpn::{OtherVpnProgram, named_program},
+    policy::DnsPlan,
+};
 use std::{
     fs,
     future::Future,
@@ -225,20 +228,31 @@ impl Resolved {
     }
 
     /// This computer's own DNS servers and search domains (see
-    /// [`ordinary_from`]), every link but `tunnel`'s.
+    /// [`ordinary_from`]), every link but `excluded`.
     pub(super) async fn ordinary(
         &self,
-        tunnel: u32,
+        excluded: &[u32],
     ) -> Result<(Vec<super::domains::DirectServer>, Vec<String>), EngineError> {
-        self.stable_owner().await?;
-        let manager: OrdinaryProperties = self.properties(PATH, MANAGER).await?;
-        self.stable_owner().await?;
+        let manager = self.link_settings().await?;
         Ok(ordinary_from(
             manager.servers,
             manager.domains,
-            tunnel,
+            excluded,
             interface_name,
         ))
+    }
+
+    /// The DNS servers and domains of every link that has any.
+    pub(super) async fn links(&self) -> Result<Vec<super::other_vpns::LinkNames>, EngineError> {
+        let manager = self.link_settings().await?;
+        Ok(links_from(manager.servers, manager.domains))
+    }
+
+    async fn link_settings(&self) -> Result<OrdinaryProperties, EngineError> {
+        self.stable_owner().await?;
+        let manager = self.properties(PATH, MANAGER).await?;
+        self.stable_owner().await?;
+        Ok(manager)
     }
 
     /// Drops cached answers, so names looked up before a session started are
@@ -427,41 +441,74 @@ struct OrdinaryProperties {
     domains: Vec<(i32, String, bool)>,
 }
 
+/// One DNS server the resolver lists: (link, address), for plain DNS on port
+/// 53 at an address a query can be sent to.
+fn plain_server(
+    (link, family, bytes, port, name): (i32, i32, Vec<u8>, u16, String),
+) -> Option<(u32, IpAddr)> {
+    let link = u32::try_from(link).ok().filter(|link| *link > 0)?;
+    if !matches!(port, 0 | 53) || !name.is_empty() {
+        return None;
+    }
+    let address = match family {
+        libc::AF_INET => IpAddr::from(<[u8; 4]>::try_from(bytes).ok()?),
+        libc::AF_INET6 => IpAddr::from(<[u8; 16]>::try_from(bytes).ok()?),
+        _ => return None,
+    };
+    (!address.is_loopback() && !address.is_unspecified() && !address.is_multicast())
+        .then_some((link, address))
+}
+
+fn links_from(
+    servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
+    domains: Vec<(i32, String, bool)>,
+) -> Vec<super::other_vpns::LinkNames> {
+    let mut links = std::collections::BTreeMap::<u32, super::other_vpns::LinkNames>::new();
+    for (link, address) in servers.into_iter().filter_map(plain_server) {
+        links.entry(link).or_default().servers.push(address);
+    }
+    for (link, domain, _) in domains {
+        if let Ok(link) = u32::try_from(link)
+            && link > 0
+            && domain != "."
+            && domain.len() <= 253
+        {
+            links.entry(link).or_default().domains.push(domain);
+        }
+    }
+    links
+        .into_iter()
+        .map(|(index, link)| super::other_vpns::LinkNames { index, ..link })
+        .collect()
+}
+
 /// This computer's own DNS servers and search domains: those of every link
-/// but the tunnel's. Global servers (resolved.conf `DNS=`) belong to no link,
+/// but the tunnel's and other VPNs', whose servers answer for them alone
+/// (`excluded`). Global servers (resolved.conf `DNS=`) belong to no link,
 /// so the forwarder could not bind to one; they are left out.
 pub(super) fn ordinary_from(
     servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
     domains: Vec<(i32, String, bool)>,
-    tunnel: u32,
+    excluded: &[u32],
     interface: impl Fn(u32) -> Option<String>,
 ) -> (Vec<super::domains::DirectServer>, Vec<String>) {
-    let other = |link: i32| link > 0 && link as u32 != tunnel;
+    // By name too, for one started since the last look.
+    let other = |link: u32| {
+        link > 0
+            && !excluded.contains(&link)
+            && interface(link).is_none_or(|name| named_program(&name).is_none())
+    };
     let mut found = Vec::new();
-    for (link, family, bytes, port, name) in servers {
-        if !other(link) || !matches!(port, 0 | 53) || !name.is_empty() {
+    for (link, address) in servers.into_iter().filter_map(plain_server) {
+        if !other(link) {
             continue;
         }
-        let address = match family {
-            libc::AF_INET => <[u8; 4]>::try_from(bytes)
-                .ok()
-                .map(|b| IpAddr::V4(b.into())),
-            libc::AF_INET6 => <[u8; 16]>::try_from(bytes)
-                .ok()
-                .map(|b| IpAddr::V6(b.into())),
-            _ => None,
-        };
-        let Some(address) = address.filter(|address| {
-            !address.is_loopback() && !address.is_unspecified() && !address.is_multicast()
-        }) else {
-            continue;
-        };
-        let Some(interface) = interface(link as u32) else {
+        let Some(interface) = interface(link) else {
             continue;
         };
         let server = super::domains::DirectServer {
             address,
-            index: link as u32,
+            index: link,
             interface,
         };
         if !found.contains(&server) && found.len() < 16 {
@@ -470,7 +517,9 @@ pub(super) fn ordinary_from(
     }
     let mut names: Vec<String> = domains
         .into_iter()
-        .filter(|(link, domain, _)| other(*link) && domain != "." && domain.len() <= 253)
+        .filter(|(link, domain, _)| {
+            u32::try_from(*link).is_ok_and(other) && domain != "." && domain.len() <= 253
+        })
         .map(|(_, domain, _)| domain)
         .collect();
     names.sort();
@@ -528,6 +577,7 @@ impl Resolver for Resolved {
             &manager.tls,
             &manager.domains,
             index,
+            interface_name,
         )?;
         self.stable_owner().await
     }
@@ -640,22 +690,37 @@ fn check_context(
     tls: &str,
     domains: &[(i32, String, bool)],
     index: u32,
+    interface: impl Fn(u32) -> Option<String>,
 ) -> Result<(), EngineError> {
     if !matches!(mode, "stub" | "static")
         || stub != "yes"
         || tls != "no"
         || domains.len() > 1024
-        // A catch-all on another link or globally would compete with the tunnel
-        // for every name. More specific search or routing domains elsewhere, as
-        // DHCP and NetworkManager set on ordinary networks, cannot leak: the guard
-        // drops off-tunnel DNS ports, so their names only fail while connected.
-        || domains.iter().any(|(link, domain, route_only)| {
-            *link < 0 || (domain == "." && (*link as u32 != index || !route_only))
-        })
+        || domains.iter().any(|(link, _, _)| *link < 0)
     {
-        Err(EngineError::DnsConflict)
-    } else {
-        Ok(())
+        return Err(EngineError::DnsConflict);
+    }
+    // A catch-all on another link or globally would compete with the tunnel
+    // for every name. More specific search or routing domains elsewhere, as
+    // DHCP, NetworkManager and Tailscale's MagicDNS set, cannot leak: the guard
+    // drops off-tunnel DNS ports, so their names fail while connected unless
+    // the forwarder may ask that VPN's own server.
+    match domains
+        .iter()
+        .find(|(link, domain, route_only)| {
+            domain == "." && (*link == 0 || *link as u32 != index || !route_only)
+        })
+        .map(|(link, _, _)| *link as u32)
+    {
+        None => Ok(()),
+        Some(link) if link == 0 || link == index => Err(EngineError::DnsConflict),
+        Some(link)
+            if interface(link).and_then(|name| named_program(&name))
+                == Some(OtherVpnProgram::Tailscale) =>
+        {
+            Err(EngineError::TailscaleDns)
+        }
+        Some(_) => Err(EngineError::OtherDns),
     }
 }
 

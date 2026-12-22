@@ -143,12 +143,9 @@ fn domain_state(config: &Configuration) -> Option<Arc<DomainState>> {
         split: config.dns.split,
         block_app_dns: config.dns.block_app_dns,
     };
-    Some(DomainState::with_lookup(
-        rules,
-        config.routes.clone(),
-        None,
-        lookup,
-    ))
+    let state = DomainState::with_lookup(rules, config.routes.clone(), None, lookup);
+    state.set_other_vpns(config.other_vpns.clone());
+    Some(state)
 }
 
 struct Link {
@@ -234,6 +231,8 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.retry_ready = false;
             self.policy = self.journal.prepare_remote_retry()?;
         } else {
+            let pinned = self.backend.pin_other_vpns().await?;
+            self.policy = self.policy.clone().with_other_vpns(pinned)?;
             self.backend.guard_available(self.id).await?;
             self.current()?;
             let remote = RemoteRecord {
@@ -754,7 +753,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
                         (backend, journal)
                     }
                 };
-            let id = Uuid::new_v4();
+            let id = routing::session_id();
             let domains = domain_state(config);
             let policy = match guard_policy(
                 config.protocol(),
@@ -771,6 +770,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
             };
             LinkBackend::set_cancellation(&mut backend, cancel.clone());
             backend.set_domains(domains);
+            backend.set_other_vpns(config.other_vpns.clone());
             self.state = State::Active(Box::new(Host {
                 engine: None,
                 backend,
@@ -819,7 +819,10 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
         } else {
             &config.dns_servers
         };
-        Some(DomainState::session_routing(&config.routes, None, servers))
+        Some(mastervpn_core::connection::model::SessionRouting {
+            other_vpns: config.other_vpns.summary(),
+            ..DomainState::session_routing(&config.routes, None, servers)
+        })
     }
 
     async fn execute(

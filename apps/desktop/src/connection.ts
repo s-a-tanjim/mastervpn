@@ -68,6 +68,10 @@ const failures: Record<FailureCode, string> = {
     "Routing, DNS, IPv6, or traffic protection could not be verified.",
   dnsMissing:
     "The server assigned no DNS server. Add DNS servers for this profile.",
+  tailscaleExitNode: "Tailscale exit node is on. Turn it off to connect.",
+  tailscaleDns: "Tailscale answers all DNS. Turn off its DNS to connect.",
+  otherDns: "Another program answers all DNS. Turn off its DNS to connect.",
+  otherVpnChanged: "The other VPN changed. Connect again.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:
     "Networking cleanup is incomplete. Restore networking before reconnecting.",
@@ -86,6 +90,7 @@ export const ALL_FEATURES: ControllerFeature[] = [
   "splitDns",
   "blockAppDns",
   "dnsServers",
+  "otherVpns",
 ];
 
 /**

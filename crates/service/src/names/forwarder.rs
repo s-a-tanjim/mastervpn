@@ -285,6 +285,15 @@ async fn answer<H: Host>(shared: &Shared<H>, message: &[u8], tcp: bool) -> Optio
     {
         return Some(reply_with(&query, message, RCODE_NXDOMAIN));
     }
+    if let Some((index, servers)) = name
+        .as_deref()
+        .and_then(|name| state.other_vpn_servers(name))
+    {
+        // Its own servers or nobody: no other resolver learns the name.
+        let upstreams = directly(servers.iter().map(|server| (*server, index)));
+        let reply = ask(shared, &upstreams, &AtomicUsize::new(0), None, message, tcp).await;
+        return Some(reply.unwrap_or_else(|| reply_with(&query, message, RCODE_SERVFAIL)));
+    }
     let via = state.lookup_exit(name.as_deref()).await;
     let Some((used, mut reply)) = relay(shared, via, message, tcp).await else {
         return Some(reply_with(&query, message, RCODE_SERVFAIL));
@@ -388,6 +397,10 @@ pub(crate) fn decide(
     for found in addresses {
         // The forwarder's own upstream must keep using the tunnel.
         if upstream.contains(&found.address) {
+            continue;
+        }
+        // Another VPN's networks come before every rule of ours.
+        if state.other_vpn_takes(found.address) {
             continue;
         }
         let placement = learned.placement_of(found.address).unwrap_or_else(|| {
@@ -780,19 +793,38 @@ async fn relay<H: Host>(
             .collect();
         (DomainExit::Tunnel, upstreams, &shared.preferred)
     } else {
-        let upstreams: Vec<_> = direct
-            .iter()
-            .map(|server| Upstream {
-                target: direct_target(server.address, server.index),
-                index: server.index,
-                direct: true,
-            })
-            .collect();
+        let upstreams = directly(direct.iter().map(|server| (server.address, server.index)));
         (DomainExit::Direct, upstreams, &shared.direct_preferred)
     };
+    let reply = ask(shared, &upstreams, preferred, Some(used), message, tcp).await?;
+    Some((used, reply))
+}
+
+/// Servers reached around the tunnel, each through its own interface.
+fn directly(servers: impl Iterator<Item = (IpAddr, u32)>) -> Vec<Upstream> {
+    servers
+        .map(|(address, index)| Upstream {
+            target: direct_target(address, index),
+            index,
+            direct: true,
+        })
+        .collect()
+}
+
+/// The first reply of `upstreams`, asked from the one that answered last.
+/// `counted` is the exit whose status figures the queries belong to.
+async fn ask<H: Host>(
+    shared: &Shared<H>,
+    upstreams: &[Upstream],
+    preferred: &AtomicUsize,
+    counted: Option<DomainExit>,
+    message: &[u8],
+    tcp: bool,
+) -> Option<Vec<u8>> {
     if upstreams.is_empty() {
         return None;
     }
+    let context = &shared.context;
     let start = preferred.load(Ordering::Relaxed) % upstreams.len();
     let state = &context.state;
     let (server, reply) = hedged(upstreams.len(), start, |position| {
@@ -804,13 +836,15 @@ async fn relay<H: Host>(
             } else {
                 relay_udp(host, upstream, message).await
             };
-            state.count(used, upstream.target.ip(), result.is_ok());
+            if let Some(exit) = counted {
+                state.count(exit, upstream.target.ip(), result.is_ok());
+            }
             result
         }
     })
     .await?;
     preferred.store(server, Ordering::Relaxed);
-    Some((used, reply))
+    Some(reply)
 }
 
 /// A link-local server is only meaningful on its own link.

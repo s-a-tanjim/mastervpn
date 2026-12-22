@@ -5,12 +5,15 @@ use super::{
     journal::{Journal, SessionOwner},
     lab,
 };
-use crate::executor::{Depth, Executor, Platform};
+use crate::{
+    executor::{Depth, Executor, Platform},
+    other_vpns::OtherVpns,
+};
 use mastervpn_core::{
     config::{MAX_PROFILE_BYTES, parse_profile},
     connection::{
         Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, Verification,
-        model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
+        model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState, SessionRouting},
     },
     domain::{Carriable, DomainRules},
     policy::{RoutePlan, RouteSelection},
@@ -38,6 +41,8 @@ pub(crate) struct Configuration {
     domains: Option<Arc<DomainState>>,
     /// Networks left off the tunnel (local network access).
     local: Vec<ipnet::IpNet>,
+    /// Other VPN software to keep reachable.
+    other_vpns: Arc<OtherVpns>,
 }
 
 impl Configuration {
@@ -107,6 +112,7 @@ impl Configuration {
             endpoints: pinned,
             domains,
             local: local.to_vec(),
+            other_vpns: Default::default(),
         })
     }
 
@@ -144,6 +150,28 @@ impl Configuration {
         let state = DomainState::with_lookup(rules, self.routes.clone(), Some(carriable), lookup);
         state.set_profile_names(self.wireguard.dns_search_domains().to_vec());
         self.domains = Some(state);
+        Ok(self)
+    }
+
+    /// Other VPN software to keep reachable, after the DNS choice: its names
+    /// go to its own DNS servers, so the forwarder runs for it alone too.
+    pub(crate) fn with_other_vpns(mut self, allowed: Vec<String>) -> Result<Self, Box<dyn Error>> {
+        self.other_vpns = OtherVpns::new(allowed).ok_or(EngineError::InvalidConfiguration)?;
+        if self.domains.is_none() && !self.other_vpns.allowed().is_empty() {
+            let state = DomainState::new(
+                DomainRules::none(&self.local),
+                self.routes.clone(),
+                Some(Carriable::new(
+                    self.wireguard.addresses(),
+                    Some(self.authorized()),
+                )),
+            );
+            state.set_profile_names(self.wireguard.dns_search_domains().to_vec());
+            self.domains = Some(state);
+        }
+        if let Some(state) = &self.domains {
+            state.set_other_vpns(self.other_vpns.clone());
+        }
         Ok(self)
     }
 
@@ -240,14 +268,15 @@ impl LinuxPlatform {
 impl Platform for LinuxPlatform {
     type Configuration = Configuration;
 
-    fn routing(
-        config: &Configuration,
-    ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(DomainState::session_routing(
-            &config.routes,
-            config.domains.as_deref(),
-            config.wireguard.dns_servers(),
-        ))
+    fn routing(config: &Configuration) -> Option<SessionRouting> {
+        Some(SessionRouting {
+            other_vpns: config.other_vpns.summary(),
+            ..DomainState::session_routing(
+                &config.routes,
+                config.domains.as_deref(),
+                config.wireguard.dns_servers(),
+            )
+        })
     }
 
     async fn execute(
@@ -271,6 +300,7 @@ impl Platform for LinuxPlatform {
                     let endpoints = config.endpoints(self.device.journal.record().is_none() && !self.device.retry_ready && self.device.guard.is_none(), &cancel).await?;
                     self.device.journal.session(SessionOwner::new(self.owner, effect.attempt.session_id(), profile)?)?;
                     self.device.set_domains(config.domains.clone());
+                    self.device.backend.set_other_vpns(config.other_vpns.clone());
                     self.device.prepare(&config.wireguard, endpoints, Some(&config.routes), self.device.retry_ready).await?;
                     Ok(Event::Prepared)
                 }
@@ -412,6 +442,10 @@ pub(super) fn failure(error: EngineError) -> FailureCode {
         EngineError::OpenVpnFailure(cause) | EngineError::RemoteFailure(cause) => cause,
         // The connection ended; the executor's retry policy decides what next.
         EngineError::OpenVpnTunnelClosed => FailureCode::Transport,
+        EngineError::TailscaleExitNode => FailureCode::TailscaleExitNode,
+        EngineError::TailscaleDns => FailureCode::TailscaleDns,
+        EngineError::OtherDns => FailureCode::OtherDns,
+        EngineError::OtherVpnChanged => FailureCode::OtherVpnChanged,
         EngineError::Netlink
         | EngineError::NotRunning
         | EngineError::HelperFailed

@@ -70,6 +70,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     allow_bootstrap_dns: false,
                     destinations,
                     allow_lan: false,
+                    other_vpns: Vec::new(),
                     domains,
                 },
             ))?;

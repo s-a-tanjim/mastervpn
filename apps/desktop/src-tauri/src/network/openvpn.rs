@@ -227,6 +227,7 @@ async fn connect_using(
                 allow_bootstrap_dns: input.allow_bootstrap_dns,
                 allow_legacy_crypto: record.summary.legacy_crypto,
                 allow_lan: input.allow_lan,
+                other_vpns: input.other_vpns,
                 destinations: routes
                     .destinations()
                     .iter()

@@ -35,6 +35,7 @@ const routing = (routes: HostRoute[], rest: Partial<HostNetwork> = {}) =>
     routes,
     rules: [],
     resolvers: [],
+    vpns: [],
     incomplete: false,
     ...rest,
   });
@@ -126,6 +127,7 @@ describe("now and after Connect", () => {
         map={plan}
         compiled={compileRouting(plan, summary)}
         allowLan={false}
+        others={[]}
         connected={connected}
       />,
     );

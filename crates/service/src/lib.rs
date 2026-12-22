@@ -26,6 +26,8 @@ mod network_changes;
 #[cfg(any(windows, target_os = "macos", test))]
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
+mod other_vpns;
+#[cfg(any(networked, test))]
 pub mod remote_access;
 /// The macOS remote-access engine's pure parts, tested on every Unix host.
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -429,6 +431,7 @@ impl Controller {
                     allow_bootstrap_dns,
                     destinations,
                     allow_lan,
+                    other_vpns,
                     domains,
                     dns,
                 } => {
@@ -445,7 +448,7 @@ impl Controller {
                     };
                     log_info!(
                         "request",
-                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} name rules.",
+                        "Connect WireGuard profile {profile_id} revision {profile_revision}: {}, local networks {}, {} other VPNs, {} name rules.",
                         destinations
                             .as_ref()
                             .map_or("profile routes".into(), |d| format!(
@@ -453,6 +456,7 @@ impl Controller {
                                 d.len()
                             )),
                         if allow_lan { "direct" } else { "tunneled" },
+                        other_vpns.len(),
                         domains
                             .as_ref()
                             .map_or(0, |d| d.tunnel.len() + d.direct.len()),
@@ -464,6 +468,7 @@ impl Controller {
                         &local,
                         domains,
                         dns,
+                        other_vpns,
                     )
                     .map_err(|error| {
                         log_warn!("request", "Refused the WireGuard profile: {error}");
@@ -493,7 +498,7 @@ impl Controller {
                     };
                     log_info!(
                         "request",
-                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} name rules.",
+                        "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} other VPNs, {} name rules.",
                         configuration.remote,
                         configuration.destinations.len(),
                         if configuration.allow_lan {
@@ -501,6 +506,7 @@ impl Controller {
                         } else {
                             "tunneled"
                         },
+                        configuration.other_vpns.len(),
                         configuration
                             .domains
                             .as_ref()
@@ -557,7 +563,7 @@ impl Controller {
                     }
                     log_info!(
                         "request",
-                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}.",
+                        "Connect {} profile {profile_id} revision {profile_revision}: {} destinations, local networks {}, {} other VPNs.",
                         request.protocol().label(),
                         request.routes.destinations().len(),
                         if request.local.is_empty() {
@@ -565,6 +571,7 @@ impl Controller {
                         } else {
                             "direct"
                         },
+                        request.other_vpns.allowed().len(),
                     );
                     let _exclusive = networks.begin_connect(Engine::RemoteAccess).await?;
                     handle
@@ -749,7 +756,7 @@ fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
 }
 
 /// Linux builds every feature; the Windows and macOS controllers report and
-/// enforce the list in `session_config` (one constant for both).
+/// enforce the lists in `session_config`.
 #[cfg(target_os = "linux")]
 const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] =
     mastervpn_ipc::ControllerFeature::ALL;
@@ -821,6 +828,7 @@ fn parse_wireguard(
     local: &[ipnet::IpNet],
     domains: Option<mastervpn_ipc::DomainSelection>,
     dns: Option<mastervpn_core::model::DnsChoice>,
+    other_vpns: Vec<String>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
     wireguard::Configuration::parse_excluding(
         source,
@@ -830,6 +838,7 @@ fn parse_wireguard(
         domains,
     )
     .and_then(|config| config.with_dns_choice(dns))
+    .and_then(|config| config.with_other_vpns(other_vpns))
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -840,7 +849,9 @@ fn parse_wireguard(
     local: &[ipnet::IpNet],
     domains: Option<mastervpn_ipc::DomainSelection>,
     dns: Option<mastervpn_core::model::DnsChoice>,
+    other_vpns: Vec<String>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
+    session_config::refuse_unsupported(SUPPORTED_FEATURES, None, None, &other_vpns)?;
     WireGuardConfiguration::parse_excluding(
         source,
         allow_bootstrap_dns,
@@ -972,6 +983,7 @@ mod tests {
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
                 domains: None,
             },
             Command::Disconnect {

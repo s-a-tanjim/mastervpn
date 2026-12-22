@@ -36,6 +36,7 @@ export function WireGuardConnect({
   options,
   routing = null,
   dns,
+  otherVpns,
   unavailable,
   onClose,
   onConnect,
@@ -45,6 +46,8 @@ export function WireGuardConnect({
   routing?: ConnectRouting | null;
   /** The DNS choices from Routing and Settings, sent with every connection. */
   dns: DnsChoice;
+  /** Interfaces of other VPN software to keep reachable. */
+  otherVpns: string[];
   unavailable: string;
   onClose: () => void;
   onConnect: (input: WireGuardConnectInput) => Promise<string | null>;
@@ -102,6 +105,7 @@ export function WireGuardConnect({
             expectedRevision: options.profile.revision,
             allowBootstrapDns: options.requiresBootstrapDns && allowed,
             allowLan,
+            otherVpns,
             destinations:
               mode === "map"
                 ? mapped

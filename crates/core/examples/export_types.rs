@@ -2,6 +2,7 @@ use mastervpn_core::connection::model::*;
 use mastervpn_core::import::ImportMaterial;
 use mastervpn_core::logs::{LogBatch, LogLevel, LogRecord};
 use mastervpn_core::model::*;
+use mastervpn_core::other_vpn::{self, OtherVpnProgram};
 use ts_rs::TS;
 
 fn main() {
@@ -59,6 +60,8 @@ fn main() {
         HostMark::decl(),
         HostResolver::decl(),
         HostDomain::decl(),
+        OtherVpnProgram::decl(),
+        HostVpn::decl(),
         DirectStatistics::decl(),
         UnavailableReason::decl(),
         UnavailableProtocol::decl(),
@@ -76,6 +79,7 @@ fn main() {
         DomainActivity::decl(),
         ResolverActivity::decl(),
         SessionDns::decl(),
+        SessionOtherVpn::decl(),
         SessionRouting::decl(),
         ConnectionSnapshot::decl(),
         RuntimeStatus::decl(),
@@ -85,4 +89,11 @@ fn main() {
     ] {
         println!("export {declaration}\n");
     }
+    println!("/** The priority of a session's policy rule on Linux. */");
+    println!(
+        "export const SESSION_PRIORITY = {};\n",
+        other_vpn::SESSION_PRIORITY
+    );
+    println!("/** How many other VPNs one connection may leave reachable. */");
+    println!("export const MAX_OTHER_VPNS = {};", other_vpn::MAX_ALLOWED);
 }

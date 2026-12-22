@@ -159,6 +159,7 @@ mod store {
                 .filter_map(|service| service.dns)
                 .collect(),
             rules: Vec::new(),
+            vpns: Vec::new(),
         })
     }
 

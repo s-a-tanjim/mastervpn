@@ -125,7 +125,7 @@ impl SystemLookup {
             return Ok(Self::Resolver(resolver));
         }
         // Every link's servers: no tunnel exists yet.
-        let (servers, _) = resolver.ordinary(0).await?;
+        let (servers, _) = resolver.ordinary(&[]).await?;
         if servers.is_empty() {
             return Err(EngineError::DnsUnavailable);
         }

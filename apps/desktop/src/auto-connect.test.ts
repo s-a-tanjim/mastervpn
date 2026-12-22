@@ -538,6 +538,7 @@ describe("choices", () => {
         profile("OpenVPN"),
         routing,
         status(),
+        null,
       );
     expect(problem({})).toBeNull();
     expect(problem({ block: "passwordNotSaved" })).toBe("Password not saved");
@@ -546,9 +547,18 @@ describe("choices", () => {
       "Lookup not allowed",
     );
     expect(problem({ traffic: "map" })).toBe("Not on the routing map");
-    expect(autoConnectProblem(settings, undefined, null, status())).toBe(
+    expect(autoConnectProblem(settings, undefined, null, status(), null)).toBe(
       "Profile missing",
     );
+    expect(
+      autoConnectProblem(
+        settings,
+        profile("OpenVPN"),
+        null,
+        status(),
+        "tailscaleExitNode",
+      ),
+    ).toBe("Tailscale exit node on");
     expect(candidateTag(null, "L2TP", status())).toBe("Unavailable");
     expect(candidateTag(null, "L2TP", null)).toBeNull();
     expect(candidateTag("sessionOnly", "WireGuard", null)).toBe("Session only");
@@ -567,11 +577,13 @@ describe("choices", () => {
         requiresPassword,
         mapped,
         dns,
+        ["tailscale0"],
       );
     expect(input("WireGuard", { traffic: "profile" })).toEqual({
       expectedRevision: 3,
       allowBootstrapDns: false,
       allowLan: true,
+      otherVpns: ["tailscale0"],
       destinations: null,
       domains: null,
       dns: { ...dns, servers: [] },
@@ -583,6 +595,7 @@ describe("choices", () => {
       remote: 0,
       allowBootstrapDns: true,
       allowLan: true,
+      otherVpns: ["tailscale0"],
       ...mapped,
       dns,
       username: "",

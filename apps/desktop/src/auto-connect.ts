@@ -4,6 +4,7 @@ import type {
   AutoConnectSettings,
   AutoConnectTraffic,
   ConnectionHistory,
+  FailureCode,
   DnsChoice,
   NetworkState,
   ProfileRecord,
@@ -285,6 +286,7 @@ export function autoConnectProblem(
   profile: ProfileRecord | undefined,
   routing: ConnectRouting | null,
   status: RuntimeStatus | null,
+  conflict: FailureCode | null,
 ): string | null {
   if (!profile) return "Profile missing";
   // A locked keychain may be open by the next attempt; attempts are bounded.
@@ -295,6 +297,10 @@ export function autoConnectProblem(
     return "Lookup not allowed";
   if (settings.traffic === "map" && !routing?.destinations)
     return "Not on the routing map";
+  if (conflict)
+    return conflict === "tailscaleExitNode"
+      ? "Tailscale exit node on"
+      : "Other DNS on";
   return null;
 }
 
@@ -380,12 +386,14 @@ export function autoConnectInput(
   requiresPassword: boolean,
   routing: ConnectRouting | null,
   dns: DnsChoice,
+  otherVpns: string[],
 ): ConnectInput {
   const mapped = settings.traffic === "map";
   const common = {
     expectedRevision: profile.revision,
     allowBootstrapDns: settings.lookupApproved,
     allowLan: settings.allowLan,
+    otherVpns,
     domains: mapped ? (routing?.domains ?? null) : null,
   };
   const destinations = {

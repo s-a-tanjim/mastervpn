@@ -792,6 +792,7 @@ mod tests {
                 // PPTP is always legacy.
                 allow_legacy_crypto: protocol == "PPTP",
                 allow_lan: false,
+                other_vpns: Vec::new(),
                 destinations: destinations.iter().map(|value| (*value).into()).collect(),
                 domains,
                 dns,

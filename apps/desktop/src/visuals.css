@@ -160,9 +160,21 @@ dialog.modal[open] {
   stroke-width: 1.8;
 }
 
-.routing-wire[data-path="blocked"] {
-  stroke: var(--line-strong);
+.routing-wire[data-path="other"] {
+  stroke: var(--ink-muted);
   stroke-width: 2;
+}
+
+/* Dashed like a wire being dragged: it carries nothing. */
+.routing-wire[data-path="blocked"] {
+  stroke: var(--ink-muted);
+  stroke-width: 2;
+  stroke-dasharray: 2 7;
+  animation: none;
+}
+
+.routing-wire[data-conflict] {
+  stroke: var(--danger);
 }
 
 /* A question lights its row, its wire and where that ends. */
@@ -372,7 +384,7 @@ button.routing-node-face:hover {
   background: var(--surface-subtle);
 }
 
-/* Rows the session adds: read-only, so their dots cannot be dragged. */
+/* Rows the session or another VPN adds: read-only, so their dots cannot be dragged. */
 .routing-automatic {
   border-style: dashed;
   background: var(--surface-subtle);
@@ -584,6 +596,11 @@ button.routing-node-face:hover {
 
 /* A value with its qualifier beside it: an endpoint's transport, an
    address's interface. */
+/* As small as the tag before it, so both fit one line of the card. */
+.routing-exit-line small {
+  font-size: 11px;
+}
+
 .routing-tagged,
 .routing-tagged > span {
   display: flex;

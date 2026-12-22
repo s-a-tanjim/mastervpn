@@ -1,8 +1,8 @@
 //! The validated, pinned input for one WireGuard session, shared by the
 //! Windows and macOS controllers. Linux has its own richer configuration.
 //!
-//! Windows and macOS build every feature, as Linux does (replacement DNS
-//! servers only for OpenVPN and remote access).
+//! Windows and macOS build every feature Linux does (replacement DNS servers
+//! only for OpenVPN and remote access) except keeping other VPNs reachable.
 //! [`FEATURES`] is what each reports in Status; a request that needs anything
 //! else is refused, never ignored. WireGuard refuses replacement servers on
 //! every platform: its profiles name their own.
@@ -25,10 +25,17 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// The features the Windows controller builds: all of them.
-pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
-/// The features the macOS controller builds: all of them.
-pub(crate) const MACOS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
+/// The features the Windows controller builds: all but keeping other VPN
+/// software reachable.
+pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[
+    ControllerFeature::NameRules,
+    ControllerFeature::SplitDns,
+    ControllerFeature::BlockAppDns,
+    ControllerFeature::DnsServers,
+    ControllerFeature::Lockdown,
+];
+/// The features the macOS controller builds: the same.
+pub(crate) const MACOS_FEATURES: &[ControllerFeature] = WINDOWS_FEATURES;
 
 /// This platform's features, reported in Status and enforced by
 /// [`refuse_unsupported`]. Hosts without either controller test the Windows list.
@@ -44,8 +51,9 @@ pub(crate) fn refuse_unsupported(
     supported: &[ControllerFeature],
     domains: Option<&mastervpn_ipc::DomainSelection>,
     dns: Option<&mastervpn_core::model::DnsChoice>,
+    other_vpns: &[String],
 ) -> Result<(), Box<dyn Error>> {
-    match mastervpn_ipc::required_features(domains, dns)
+    match mastervpn_ipc::required_features(domains, dns, other_vpns)
         .into_iter()
         .find(|feature| !supported.contains(feature))
     {
@@ -61,6 +69,9 @@ pub(crate) fn refuse_unsupported(
         }
         Some(ControllerFeature::DnsServers) => {
             Err("Replacement DNS servers are not supported by this controller yet.".into())
+        }
+        Some(ControllerFeature::OtherVpns) => {
+            Err("Keeping other VPNs reachable is not supported by this controller yet.".into())
         }
         // Not a connection option: `required_features` never names it.
         Some(ControllerFeature::Lockdown) => Err("Lockdown is not a connection option.".into()),
@@ -115,7 +126,7 @@ impl Session {
         domains: Option<DomainSelection>,
         dns: Option<mastervpn_core::model::DnsChoice>,
     ) -> Result<Self, Box<dyn Error>> {
-        refuse_unsupported(supported, domains.as_ref(), dns.as_ref())?;
+        refuse_unsupported(supported, domains.as_ref(), dns.as_ref(), &[])?;
         if dns
             .as_ref()
             .is_some_and(|choice| !choice.servers.is_empty())
@@ -349,12 +360,16 @@ pub(crate) mod tests {
                 "{feature:?}"
             );
             assert!(
-                refuse_unsupported(ControllerFeature::ALL, domains.as_ref(), dns.as_ref()).is_ok()
+                refuse_unsupported(ControllerFeature::ALL, domains.as_ref(), dns.as_ref(), &[])
+                    .is_ok()
             );
             assert!(
-                refuse_unsupported(MACOS_FEATURES, domains.as_ref(), dns.as_ref()).is_ok(),
+                refuse_unsupported(MACOS_FEATURES, domains.as_ref(), dns.as_ref(), &[]).is_ok(),
                 "macOS {feature:?}"
             );
+        }
+        for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
+            assert!(refuse_unsupported(supported, None, None, &["wg0".into()]).is_err());
         }
         // What the desktop sends to a controller without these features:
         // empty rule lists, fixed networks and a neutral DNS choice.

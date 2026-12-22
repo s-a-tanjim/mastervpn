@@ -215,6 +215,7 @@ async fn connect_using(
                 allow_bootstrap_dns: input.allow_bootstrap_dns,
                 allow_legacy_crypto: record.summary.legacy_crypto,
                 allow_lan: input.allow_lan,
+                other_vpns: input.other_vpns,
                 destinations: routes
                     .destinations()
                     .iter()
@@ -310,6 +311,7 @@ mod tests {
             allow_bootstrap_dns: false,
             destinations: vec!["0.0.0.0/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
             domains: None,
             dns: None,
             username: "alice".to_owned().into(),

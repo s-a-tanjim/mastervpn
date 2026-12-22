@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""MasterVPN beside another VPN: every order, route mode, DNS, exit node and choice.
+
+Run as root in a disposable VM with the installed controller, disconnected:
+
+    lab-headscale.py up
+    other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --output DIR
+    other-vpn-matrix.py /var/tmp/other-vpn-lab/unknown.json --output DIR
+    other-vpn-matrix.py FILE --only "other full on off on"    # one row, as printed
+
+The JSON file describes an enrolled VPN and a MasterVPN WireGuard profile; see
+describe() in lab-headscale.py. DIR gets matrix-<kind>.json and .md.
+
+Each row checks that MasterVPN connects or refuses with the expected failure, what
+is reachable, which resolver sees which name, what leaves the uplinks (captured on
+the wire, and by socket owner and mark after the guard), and that the other VPN is
+as it was after Disconnect. A VPN started second cannot be named in the request, so
+those rows have no Reachable choice.
+"""
+import argparse
+import ipaddress
+import itertools
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ipc_client  # noqa: E402
+
+PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
+OBSERVER = "ov_observer"
+FORGED_PORT, NOBODY = 45999, 65534
+DNS_PORTS = {53, 853, 5353, 5355}
+DOCUMENTATION = [ipaddress.ip_network(net) for net in
+                 ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
+CONNECTED_TIMEOUT = 60
+
+
+class Failure(Exception):
+    pass
+
+
+def expect(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def run(*command, check=True, stdin=None, timeout=30):
+    try:
+        result = subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if check:
+            raise Failure(f"{' '.join(command)}: timed out") from None
+        return ""
+    if check and result.returncode:
+        raise Failure(f"{' '.join(command)}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def run_all(commands, check=True):
+    for command in commands:
+        run(*command, check=check)
+
+
+# The controller.
+
+def ipc(command):
+    reply = ipc_client.request(0, command)
+    if "Ok" not in reply.get("response", {}):
+        raise Failure(f"IPC refused: {reply}")
+    return reply["response"]["Ok"]
+
+
+def status():
+    return ipc({"type": "status"})["connection"]
+
+
+def wait(done, timeout, what):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        current = status()
+        if done(current):
+            return current
+        time.sleep(0.3)
+    raise Failure(f"{what}: timed out in phase {current['phase']}, failure {current['failure']}")
+
+
+def connect(lab, full, names):
+    ipc({"type": "connect", "profileId": PROFILE_ID, "profileRevision": 1, "source": Path(lab["profile"]).read_text(),
+         "allowLan": True, "destinations": None if full else lab["tunnel"]["networks"], "otherVpns": names,
+         "domains": None, "dns": None})
+    return wait(lambda now: now["phase"] in ("connected", "failed") or now["failure"], CONNECTED_TIMEOUT, "Connect")
+
+
+def disconnect():
+    current = status()
+    if current["phase"] != "disconnected":
+        ipc({"type": "disconnect", "sessionId": current["session"]["id"]})
+        wait(lambda now: now["phase"] == "disconnected", 60, "Disconnect")
+    tables = run("nft", "list", "tables")
+    expect("mvpn_" not in tables.replace("mvpn_lockdown", ""), "Disconnect left a guard")
+    expect(not any(rule.get("priority") == 10000 for rule in policy_rules()), "Disconnect left a policy rule")
+
+
+# The other VPN's state.
+
+def policy_rules():
+    return [rule for family in ("-4", "-6") for rule in json.loads(run("ip", "-j", family, "rule", "show") or "[]")]
+
+
+def routes(*arguments):
+    # A missing table is an empty one.
+    return [route for family in ("-4", "-6")
+            for route in json.loads(run("ip", "-j", family, "route", "show", *arguments, check=False) or "[]")]
+
+
+def link_dns(interface):
+    return [run("resolvectl", what, interface, check=False).strip() for what in ("dns", "domain", "default-route")]
+
+
+def snapshot(lab):
+    """The rules, routes and DNS that a session must leave as they are."""
+    interface = lab["other"]["interface"]
+    ordered = lambda values: sorted(json.dumps(value, sort_keys=True) for value in values)  # noqa: E731
+    return {
+        "rules": ordered(rule for rule in policy_rules() if rule.get("priority") != 10000),
+        "routes": ordered(routes("dev", interface)),
+        "table 52": ordered(routes("table", "52")),
+        "DNS": link_dns(interface),
+    }
+
+
+def exit_node_on():
+    return any(route["dst"] == "default" for route in routes("table", "52"))
+
+
+def answers_everything(lab):
+    return "~." in link_dns(lab["other"]["interface"])[1].split()
+
+
+def conflicts(lab):
+    """The failures this state may stop a session with."""
+    tailscale = lab["kind"] == "tailscale"
+    return ({"tailscaleExitNode"} if exit_node_on() else set()) | (
+        {"tailscaleDns" if tailscale else "otherDns"} if answers_everything(lab) else set())
+
+
+# Probes.
+
+def fetch(url):
+    try:
+        with urllib.request.urlopen(url, timeout=4) as response:
+            return response.read(256).decode().strip().removeprefix("exit=")
+    except OSError:
+        return None
+
+
+def resolve(name):
+    """Through the system resolver, as an application would."""
+    run("resolvectl", "flush-caches")
+    output = run("resolvectl", "query", "--legend=no", "-4", name, check=False, timeout=15)
+    return next((word for word in output.split() if word.count(".") == 3 and word.replace(".", "").isdigit()), None)
+
+
+def log_size(path):
+    return Path(path).stat().st_size if Path(path).exists() else 0
+
+
+def names_since(path, offset):
+    if not Path(path).exists():
+        return set()
+    with open(path, encoding="utf-8") as file:
+        file.seek(offset)
+        return set(file.read().split())
+
+
+FORGE = """import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, 36, 0x80000)
+for _ in range(3):
+    try:
+        s.sendto(b"forged", (sys.argv[1], int(sys.argv[2])))
+    except PermissionError:
+        pass  # The guard's verdict; the capture decides.
+"""
+
+
+def forge(address):
+    """Marked packets from an unprivileged program that holds CAP_NET_RAW."""
+    run("setpriv", f"--reuid={NOBODY}", f"--regid={NOBODY}", "--clear-groups", "--inh-caps=+net_raw",
+        "--ambient-caps=+net_raw", sys.executable, "-I", "-c", FORGE,
+        address, str(FORGED_PORT))
+
+
+class Capture:
+    """Everything sent on the uplinks, as (address, protocol, port), and an
+    nftables count after the guard of packets that carry the other VPN's mark
+    without coming from root."""
+
+    def __init__(self, lab):
+        self.lab, self.seen = lab, set()
+        self.sockets = []
+
+    def __enter__(self):
+        for interface in self.lab["uplinks"]:
+            stream = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(3))
+            stream.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+            stream.bind((interface, 3))
+            self.sockets.append(stream)
+        uplinks = ", ".join(f'"{name}"' for name in self.lab["uplinks"])
+        run("nft", "-f", "-", stdin=f"""table inet {OBSERVER} {{
+ counter forged {{}}
+ chain egress {{
+  type filter hook postrouting priority 400; policy accept;
+  oifname {{ {uplinks} }} meta mark & 0xff0000 == 0x80000 meta skuid != 0 counter name forged
+ }}
+}}""")
+        return self
+
+    def __exit__(self, *_):
+        for stream in self.sockets:
+            stream.close()
+        run("nft", "delete", "table", "inet", OBSERVER, check=False)
+
+    def collect(self, seconds=1.0):
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            for stream in select.select(self.sockets, [], [], left)[0]:
+                data, source = stream.recvfrom(256)
+                if source[2] == socket.PACKET_OUTGOING:
+                    packet = parse(data, source[1])
+                    if packet:
+                        self.seen.add(packet)
+
+    def forged(self):
+        listing = json.loads(run("nft", "-j", "list", "counter", "inet", OBSERVER, "forged"))
+        return next(item["counter"]["packets"] for item in listing["nftables"] if "counter" in item)
+
+
+def parse(data, ethertype):
+    """(destination, protocol, destination port or 0); None for other traffic."""
+    if ethertype == 0x0800 and len(data) >= 20:
+        protocol, address, start = data[9], data[16:20], (data[0] & 15) * 4
+    elif ethertype == 0x86DD and len(data) >= 40:
+        protocol, address, start = data[6], data[24:40], 40
+    else:
+        return None
+    port = struct.unpack("!H", data[start + 2:start + 4])[0] if protocol in (6, 17) and len(data) >= start + 4 else 0
+    return str(ipaddress.ip_address(address)), {6: "tcp", 17: "udp"}.get(protocol, str(protocol)), port
+
+
+def leaks(lab, seen, full, reachable):
+    """What left the uplinks and should not have. In split mode only the
+    protected networks and DNS count; the rest is the user's direct traffic."""
+    protected = [ipaddress.ip_network(net) for net in lab["tunnel"]["networks"] + lab["other"]["networks"]]
+    within = lambda ip, nets: any(ip in net for net in nets if net.version == ip.version)  # noqa: E731
+    found = []
+    for address, protocol, port in sorted(seen):
+        ip = ipaddress.ip_address(address)
+        if [address, protocol, port] in lab["transport"]:
+            continue
+        # Neighbour discovery and IGMP stay on the link; so does DHCP.
+        if protocol in ("58", "0", "2") and (ip.is_link_local or ip.is_multicast):
+            continue
+        if protocol == "udp" and port in (67, 547):
+            continue
+        dns = protocol in ("tcp", "udp") and port in DNS_PORTS
+        if not dns and ip.is_private and not within(ip, DOCUMENTATION + protected):
+            continue  # An attached local network: allowLan is on.
+        outer = address in lab["other"]["outer"] and port != FORGED_PORT
+        if not dns and outer and reachable and lab["kind"] == "tailscale":
+            continue
+        if full or dns or within(ip, protected):
+            found.append(f"{protocol} {address}:{port}")
+    return found
+
+
+# One row.
+
+def check_names(lab, reachable, claimed):
+    """`claimed`: the other VPN's DNS is set up on its interface."""
+    tunnel, other = lab["tunnel"], lab["other"]
+    before = log_size(tunnel["dnsLog"]), log_size(other["dnsLog"])
+    got = resolve(tunnel["name"])
+    expect(got == tunnel["address"], f"{tunnel['name']} resolved to {got}")
+    for name, address in other["names"].items():
+        got = resolve(name)
+        wanted = address if reachable and claimed else None
+        expect(got == wanted, f"{name} resolved to {got}, not {wanted}")
+    asked_tunnel, asked_other = names_since(tunnel["dnsLog"], before[0]), names_since(other["dnsLog"], before[1])
+    expect(tunnel["name"] in asked_tunnel, "The tunnel's DNS never saw its own name")
+    if claimed:
+        expect(not asked_tunnel & set(other["names"]), "The tunnel's DNS was asked for the other VPN's name")
+    expect(asked_other <= set(other["names"]), f"The other VPN's DNS was asked for {asked_other - set(other['names'])}")
+
+
+def check_traffic(lab, full, pinned, first):
+    """`pinned`: the other VPN was up and allowed when MasterVPN connected."""
+    expect(fetch(lab["tunnel"]["page"]) is not None, "The tunnel's page is unreachable")
+    for page, direct, tunnelled in zip(lab["internet"]["pages"], lab["internet"]["directExits"],
+                                       lab["internet"]["tunnelExits"], strict=True):
+        got = fetch(page)
+        expect(got == (tunnelled if full else direct), f"{page} saw {got}")
+    for page in lab["other"]["pages"]:
+        got = fetch(page)
+        if first == "other" or full:
+            expect((got is not None) == pinned, f"{page} is {'blocked' if pinned else 'reachable'}")
+
+
+def settle(lab, exit_on):
+    """The other VPN is up and shows the state the row asks for."""
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if all(fetch(page) is not None for page in lab["other"]["pages"]) and exit_node_on() == exit_on:
+            return
+        time.sleep(1)
+    raise Failure("Setup: the other VPN did not come up")
+
+
+def row(lab, first, routing, dns, exit_node, reachable):
+    other, full = lab["other"], routing == "full"
+    allowed = reachable == "on"
+    disconnect()
+    run_all(other["down"], check=False)
+    prepare = other["dnsOn" if dns == "on" else "dnsOff"]
+    if "exitOn" in other:
+        prepare = prepare + other["exitOn" if exit_node == "on" else "exitOff"]
+    # Tailscale keeps its settings while down; a plain link must exist first.
+    if lab["kind"] == "tailscale":
+        run_all(prepare)
+
+    def start(check):
+        for command in other["up"]:
+            run(*command, check=check, timeout=20)
+        if lab["kind"] != "tailscale":
+            run_all(prepare)
+
+    if first == "other":
+        start(True)
+        settle(lab, exit_node == "on")
+        before, conflict = snapshot(lab), conflicts(lab)
+        with Capture(lab) as capture:
+            now = connect(lab, full, [other["interface"]] if allowed else [])
+            if conflict:
+                expect(now["failure"] in conflict, f"Connect gave {now['phase']}, failure {now['failure']}; wanted {conflict}")
+                outcome = f"refused: {now['failure']}"
+            else:
+                expect(now["phase"] == "connected", f"Connect gave {now['phase']}, failure {now['failure']}")
+                capture.collect(0.5)
+                capture.seen.clear()  # What was sent before the guard stood.
+                check_session(lab, capture, full, allowed, first)
+                outcome = "both reachable" if allowed else "other VPN blocked"
+        disconnect()
+        after = snapshot(lab)
+        for part, value in before.items():
+            expect(after[part] == value, f"After Disconnect the other VPN's {part} differ: {value} became {after[part]}")
+    else:
+        now = connect(lab, full, [])
+        expect(now["phase"] == "connected", f"Connect gave {now['phase']}, failure {now['failure']}")
+        with Capture(lab) as capture:
+            # Blocked from its servers in full mode, it may never come up.
+            start(False)
+            capture.collect(12)
+            conflict = conflicts(lab)
+            if conflict:
+                now = wait(lambda now: now["failure"], 30, f"A conflict ({conflict}) while connected")
+                expect(now["failure"] in conflict, f"The session failed with {now['failure']}; wanted {conflict}")
+                expect(now["protection"] != "off", "The failed session dropped its guard")
+                found = leaks(lab, capture.seen, full, False)
+                expect(not found, f"Left the uplink: {found}")
+                outcome = f"session stopped: {now['failure']}"
+            else:
+                check_session(lab, capture, full, False, first)
+                outcome = "other VPN blocked" if full else "other VPN is direct traffic"
+        disconnect()
+    settle(lab, exit_node == "on")
+    return outcome
+
+
+def check_session(lab, capture, full, pinned, first):
+    claimed = any("~" in word or "." in word for word in link_dns(lab["other"]["interface"])[1].split()[3:])
+    check_traffic(lab, full, pinned, first)
+    capture.collect(0.2)
+    check_names(lab, pinned, claimed)
+    if full:
+        forge([address for address in lab["other"]["outer"] if ":" not in address][-1])
+    capture.collect()
+    now = status()
+    expect(now["phase"] == "connected" and now["protection"] == "enforcing",
+           f"The session ended in {now['phase']}, failure {now['failure']}")
+    if first == "other":
+        listed = [(vpn["interface"], vpn["reachable"], vpn["changed"]) for vpn in now["routing"].get("otherVpns", [])]
+        expect((lab["other"]["interface"], pinned, False) in listed, f"Status lists {listed}")
+    if full:
+        expect(capture.forged() == 0, "A forged mark passed the guard")
+    found = leaks(lab, capture.seen, full, pinned)
+    expect(not found, f"Left the uplink: {found}")
+
+
+def rows(kind):
+    exits = ("off", "on") if kind == "tailscale" else ("-",)
+    yield from itertools.product(("other",), ("full", "split"), ("on", "off"), exits, ("on", "off"))
+    yield from itertools.product(("mastervpn",), ("full", "split"), ("on", "off"), exits, ("-",))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("lab", type=Path)
+    parser.add_argument("--output", type=Path, default=Path("."))
+    parser.add_argument("--only", action="append", help="first routing dns exit reachable")
+    arguments = parser.parse_args()
+    if os.geteuid():
+        sys.exit("run as root")
+    lab = json.loads(arguments.lab.read_text())
+    expect("otherVpns" in ipc({"type": "status"})["supportedFeatures"], "The controller does not report otherVpns")
+    run_all(lab.get("prepare", []))
+    results = []
+    for cell in rows(lab["kind"]):
+        if arguments.only and " ".join(cell) not in arguments.only:
+            continue
+        try:
+            result = {"passed": True, "result": row(lab, *cell)}
+        except (Failure, OSError, KeyError, RuntimeError) as error:
+            result = {"passed": False, "result": f"{type(error).__name__}: {error}"}
+        results.append(dict(zip(("first", "routing", "dns", "exitNode", "reachable"), cell, strict=True)) | result)
+        print("PASS" if result["passed"] else "FAIL", *cell, "|", result["result"], flush=True)
+    try:
+        disconnect()
+    finally:
+        run_all(lab["other"]["down"], check=False)
+    arguments.output.mkdir(parents=True, exist_ok=True)
+    (arguments.output / f"matrix-{lab['kind']}.json").write_text(json.dumps(results, indent=1) + "\n")
+    lines = ["| First | MasterVPN routing | Other DNS | Exit node | Reachable | Result |", "| --- | --- | --- | --- | --- | --- |"]
+    lines += [f"| {'MasterVPN' if r['first'] == 'mastervpn' else 'Other'} | {r['routing']} | {r['dns']} | {r['exitNode']} | "
+              f"{r['reachable']} | {'' if r['passed'] else 'FAIL: '}{r['result'].replace('|', '/')} |" for r in results]
+    (arguments.output / f"matrix-{lab['kind']}.md").write_text("\n".join(lines) + "\n")
+    return 0 if results and all(result["passed"] for result in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

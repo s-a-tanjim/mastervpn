@@ -131,6 +131,15 @@ sudo env MASTERVPN_DESKTOP=target/debug/mastervpn-desktop MASTERVPN_TAURI_DRIVER
 sudo bash scripts/linux/openvpn-live-smoke.sh target/openvpn/openvpn_guard_lab profile.ovpn [--allow-legacy-crypto] [--dual-stack]
 ```
 
+**Other VPN software.** Runs the installed controller beside a tailnet of the VM's own (headscale, no account) and beside a plain WireGuard interface. `dns override` makes the tailnet answer every name, which must refuse Connect.
+
+```sh
+sudo scripts/linux/lab-headscale.py up
+sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --output /var/tmp/other-vpn-results
+sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/unknown.json --output /var/tmp/other-vpn-results
+sudo scripts/linux/lab-headscale.py down
+```
+
 **Interactive lab.** Runs the `linux-lab` desktop and a lab controller together in a NAT'd namespace. Start it as your ordinary user from the VM's graphical session; it asks for sudo. Quit disconnects and removes the namespace. Logs: `/var/tmp/mastervpn-desktop-lab/`.
 
 ```sh

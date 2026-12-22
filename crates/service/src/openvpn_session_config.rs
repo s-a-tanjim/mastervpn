@@ -82,6 +82,7 @@ impl OpenVpnSession {
             supported,
             input.domains.as_ref(),
             input.dns.as_ref(),
+            &input.other_vpns,
         )?;
         let names_only = input.destinations.is_empty();
         if names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()) {
@@ -248,6 +249,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan: false,
+            other_vpns: Vec::new(),
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns: None,
@@ -281,6 +283,9 @@ mod tests {
             let refused = OpenVpnSession::parse_excluding(request, &[]).is_err();
             assert_eq!(refused, !FEATURES.contains(&feature), "{feature:?}");
         }
+        let mut other = input(fixture());
+        other.other_vpns = vec!["wg0".into()];
+        assert!(OpenVpnSession::parse_excluding(other, &[]).is_err());
         let mut neutral = input(fixture());
         neutral.dns = Some(Default::default());
         assert!(OpenVpnSession::parse_excluding(neutral, &[]).is_ok());
@@ -301,7 +306,8 @@ mod tests {
                 Some(&mastervpn_core::model::DnsChoice {
                     servers: vec!["192.0.2.53".into()],
                     ..Default::default()
-                })
+                }),
+                &[],
             )
             .is_ok()
         );

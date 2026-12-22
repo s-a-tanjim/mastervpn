@@ -11,6 +11,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | IKEv2 and PPTP CI only; L2TP in development |
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | Yes | CI only |
+| Beside another VPN | [See below](#other-vpn-software) | No | No |
 | Block traffic without VPN | nftables, from boot | WFP, persistent | CI only (pf anchor, from daemon start) |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
 
@@ -37,6 +38,70 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | Diagnostics | Readiness checks, controller log and a redacted JSON report ([diagnostics](diagnostics.md)). |
 
 DNS and domain rules on Linux: [ARCHITECTURE.md, section 7](ARCHITECTURE.md#7-dns-and-domain-rules).
+
+## Other VPN software
+
+Linux only. Each other VPN is an exit on the [routing map](routing-map.md#other-vpns), reachable while connected unless switched off.
+
+| Software | Recognised | Tested |
+| --- | --- | --- |
+| Tailscale 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode) | Yes | not yet run |
+| A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN** | not yet run |
+| Twingate | By its `sdwan` interface | Untested |
+
+- Tailscale's own encrypted packets leave outside MasterVPN's tunnel while it is kept reachable. Any other VPN's go through the tunnel.
+- **Block traffic without VPN** blocks other VPN software too while MasterVPN is not connected.
+- Connect is refused while a Tailscale exit node is on, or while other software answers all DNS.
+- Networks another VPN adds while connected stay blocked until the next connection. A VPN started after MasterVPN reaches only what MasterVPN leaves direct.
+- Tailscale's rules on OpenWrt with mwan3 and on UBNT devices are not recognised, so Connect is refused there.
+
+Results of [`other-vpn-matrix.py`](../scripts/linux/other-vpn-matrix.py) in the lab of [`lab-headscale.py`](../scripts/linux/lab-headscale.py). "First" is the VPN started first; one started after MasterVPN has no switch in that connection.
+
+Tailscale:
+
+| First | MasterVPN routing | Other DNS | Exit node | Reachable | Result |
+| --- | --- | --- | --- | --- | --- |
+| Other | full | on | off | on | not yet run |
+| Other | full | on | off | off | not yet run |
+| Other | full | on | on | on | not yet run |
+| Other | full | on | on | off | not yet run |
+| Other | full | off | off | on | not yet run |
+| Other | full | off | off | off | not yet run |
+| Other | full | off | on | on | not yet run |
+| Other | full | off | on | off | not yet run |
+| Other | split | on | off | on | not yet run |
+| Other | split | on | off | off | not yet run |
+| Other | split | on | on | on | not yet run |
+| Other | split | on | on | off | not yet run |
+| Other | split | off | off | on | not yet run |
+| Other | split | off | off | off | not yet run |
+| Other | split | off | on | on | not yet run |
+| Other | split | off | on | off | not yet run |
+| MasterVPN | full | on | off | - | not yet run |
+| MasterVPN | full | on | on | - | not yet run |
+| MasterVPN | full | off | off | - | not yet run |
+| MasterVPN | full | off | on | - | not yet run |
+| MasterVPN | split | on | off | - | not yet run |
+| MasterVPN | split | on | on | - | not yet run |
+| MasterVPN | split | off | off | - | not yet run |
+| MasterVPN | split | off | on | - | not yet run |
+
+A plain WireGuard interface:
+
+| First | MasterVPN routing | Other DNS | Exit node | Reachable | Result |
+| --- | --- | --- | --- | --- | --- |
+| Other | full | on | - | on | not yet run |
+| Other | full | on | - | off | not yet run |
+| Other | full | off | - | on | not yet run |
+| Other | full | off | - | off | not yet run |
+| Other | split | on | - | on | not yet run |
+| Other | split | on | - | off | not yet run |
+| Other | split | off | - | on | not yet run |
+| Other | split | off | - | off | not yet run |
+| MasterVPN | full | on | - | - | not yet run |
+| MasterVPN | full | off | - | - | not yet run |
+| MasterVPN | split | on | - | - | not yet run |
+| MasterVPN | split | off | - | - | not yet run |
 
 ## WireGuard subset
 

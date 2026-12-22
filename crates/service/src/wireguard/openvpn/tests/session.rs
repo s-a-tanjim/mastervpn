@@ -220,6 +220,7 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: "synthetic-code".to_owned().into(),

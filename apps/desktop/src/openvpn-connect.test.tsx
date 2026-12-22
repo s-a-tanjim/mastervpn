@@ -53,6 +53,7 @@ describe("OpenVPN connection review", () => {
             },
           }}
           dns={{ split: true, blockAppDns: true, servers: [] }}
+          otherVpns={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}
@@ -72,6 +73,7 @@ describe("OpenVPN connection review", () => {
       <OpenVpnConnect
         options={options}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -109,6 +111,7 @@ describe("OpenVPN connection review", () => {
       <OpenVpnConnect
         options={{ ...options, remotes: options.remotes.slice(1) }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -125,6 +128,7 @@ describe("OpenVPN connection review", () => {
       <OpenVpnConnect
         options={{ ...options, requiresPassword: false }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}
@@ -150,6 +154,7 @@ describe("OpenVPN remembered credentials", () => {
       <OpenVpnConnect
         options={options}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -160,6 +165,7 @@ describe("OpenVPN remembered credentials", () => {
       <OpenVpnConnect
         options={kept}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -177,6 +183,7 @@ describe("OpenVPN remembered credentials", () => {
       <OpenVpnConnect
         options={{ ...kept, savedUsername: "synthetic-user" }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -204,6 +211,7 @@ describe("OpenVPN legacy encryption reminder", () => {
             },
           }}
           dns={{ split: true, blockAppDns: true, servers: [] }}
+          otherVpns={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}

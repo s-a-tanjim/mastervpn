@@ -573,6 +573,11 @@ impl RoutePlan {
         &self.blocked
     }
 
+    /// Whether aggregated `prefixes` take most of either family's Internet.
+    pub fn carries_internet(prefixes: &[IpNet]) -> bool {
+        Self::carries_ipv4_internet(prefixes) || Self::carries_ipv6_internet(prefixes)
+    }
+
     fn mode(&self) -> crate::model::RoutingMode {
         use crate::model::RoutingMode;
         let default = |ipv4: bool| {
@@ -599,6 +604,7 @@ impl RoutePlan {
             local_networks_excluded: self.before_local.is_some(),
             domains: None,
             dns: None,
+            other_vpns: Vec::new(),
         }
     }
 

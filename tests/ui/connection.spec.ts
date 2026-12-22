@@ -212,7 +212,7 @@ async function networkFixture(
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,password,rememberCredentials,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,otherVpns,password,rememberCredentials,remote,response,username" ||
                     typeof input.allowLan !== "boolean" ||
                     typeof input.rememberCredentials !== "boolean" ||
                     !dnsChoice(input.dns, true) ||
@@ -244,7 +244,7 @@ async function networkFixture(
                     args.id !== id ||
                     input?.expectedRevision !== records[0]?.revision ||
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,otherVpns" ||
                     typeof input.allowBootstrapDns !== "boolean" ||
                     !dnsChoice(input.dns, false) ||
                     typeof input.allowLan !== "boolean" ||
@@ -415,6 +415,7 @@ test("WireGuard selected destinations are reviewed, reset on cancel, and shown a
         allowLan: false,
         destinations: ["10.8.0.0/24", "fd00::/64"],
         domains: null,
+        otherVpns: [],
         dns: DEFAULT_DNS_CHOICE,
       },
     },
@@ -464,6 +465,7 @@ test("hostname lookup is ticked to begin with and a WireGuard connect request ne
           allowLan: false,
           destinations: null,
           domains: null,
+          otherVpns: [],
           dns: DEFAULT_DNS_CHOICE,
         },
       },
@@ -569,6 +571,7 @@ test("tray WireGuard actions connect once and refuse cleanup of a replacement se
           allowLan: false,
           destinations: null,
           domains: null,
+          otherVpns: [],
           dns: DEFAULT_DNS_CHOICE,
         },
       },
@@ -725,6 +728,7 @@ test("a marked profile connects at start with its stored choices, and not again 
           allowLan: true,
           destinations: null,
           domains: null,
+          otherVpns: [],
           dns: DEFAULT_DNS_CHOICE,
         },
       },
@@ -1089,6 +1093,7 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         allowLan: false,
         destinations: ["10.20.0.0/16", "2001:db8:20::/48"],
         domains: null,
+        otherVpns: [],
         dns: DEFAULT_DNS_CHOICE,
         username: "synthetic-user",
         password: "synthetic-password",
@@ -1155,6 +1160,7 @@ test("connects by profile ID, polls verified state, and can disconnect after del
           allowLan: false,
           destinations: null,
           domains: null,
+          otherVpns: [],
           dns: DEFAULT_DNS_CHOICE,
         },
       },

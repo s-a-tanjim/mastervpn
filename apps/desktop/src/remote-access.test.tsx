@@ -42,6 +42,7 @@ const render = (value: RemoteAccessConnectionOptions, unavailable = "") =>
     <RemoteAccessConnect
       options={value}
       dns={{ split: false, blockAppDns: false, servers: [] }}
+      otherVpns={[]}
       unavailable={unavailable}
       onClose={() => {}}
       onConnect={async () => null}

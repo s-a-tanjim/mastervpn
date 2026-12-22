@@ -1,11 +1,14 @@
 //! Routes and policy rules from rtnetlink, DNS from systemd-resolved over the
 //! system bus. Dumps need no privilege.
-use super::{interface_text, network_text, owner, resolver, without_repeats};
+use super::{MAX_VPNS, interface_text, network_text, owner, resolver, without_repeats};
 use crate::system_bus::{self, network_manager};
 use gio::{glib::Variant, prelude::*};
-use mastervpn_core::model::{
-    HostMark, HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin,
-    HostRule, HostRuleAction,
+use mastervpn_core::{
+    model::{
+        HostMark, HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin,
+        HostRule, HostRuleAction, HostVpn,
+    },
+    other_vpn::{self, Link, LinkRoute, PolicyRule, RuleSet},
 };
 use rtnetlink::{
     packet_core::{
@@ -13,6 +16,7 @@ use rtnetlink::{
     },
     packet_route::{
         AddressFamily, RouteNetlinkMessage,
+        link::{InfoKind, LinkAttribute, LinkInfo, LinkLayerType, LinkMessage},
         route::{
             RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RouteNextHopFlags, RouteType,
             RouteVia,
@@ -76,6 +80,16 @@ pub(super) fn read() -> Option<HostNetwork> {
         return None;
     }
     host.routes = without_repeats(host.routes);
+    if let Some((messages, whole)) = dump(
+        &socket,
+        RouteNetlinkMessage::GetLink(LinkMessage::default()),
+    ) {
+        let links: Vec<_> = messages.iter().filter_map(link).collect();
+        host.vpns = vpns(&links, &host.routes, &host.rules);
+        host.incomplete |= !whole;
+    } else {
+        host.incomplete = true;
+    }
     let bus = system_bus::connect();
     if let Some(bus) = &bus {
         name_managed_routes(&mut host.routes, |interface| managed(bus, interface));
@@ -87,6 +101,81 @@ pub(super) fn read() -> Option<HostNetwork> {
         host.resolvers = resolv_conf(&text).unwrap_or_default();
     }
     Some(host)
+}
+
+/// As the controller's `link_view` (crates/service/src/wireguard/routing.rs).
+fn link(message: &RouteNetlinkMessage) -> Option<Link> {
+    let RouteNetlinkMessage::NewLink(message) = message else {
+        return None;
+    };
+    // A TUN device carries bare packets; a TAP one has Ethernet's type.
+    let bare = message.header.link_layer_type == LinkLayerType::None;
+    let mut found = Link {
+        index: message.header.index,
+        name: String::new(),
+        tunnel: false,
+    };
+    for attribute in &message.attributes {
+        match attribute {
+            LinkAttribute::IfName(name) => found.name = name.clone(),
+            LinkAttribute::LinkInfo(info) => {
+                found.tunnel = info.iter().any(|value| match value {
+                    LinkInfo::Kind(InfoKind::Wireguard) => true,
+                    LinkInfo::Kind(InfoKind::Tun) => bare,
+                    _ => false,
+                });
+            }
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
+fn vpns(links: &[Link], routes: &[HostRoute], rules: &[HostRule]) -> Vec<HostVpn> {
+    let routes: Vec<_> = routes
+        .iter()
+        .filter(|route| route.kind == HostRouteKind::Unicast)
+        .filter_map(|route| {
+            let interface = route.interface.as_ref()?;
+            Some(LinkRoute {
+                table: route.table,
+                index: links.iter().find(|link| link.name == *interface)?.index,
+                destination: route.destination.parse().ok()?,
+            })
+        })
+        .collect();
+    let rules: Vec<_> = rules
+        .iter()
+        .filter(|rule| {
+            !rule.ipv6
+                && !rule.inverted
+                && !rule.limited
+                && rule.destination.is_none()
+                && rule.suppress_prefix_length.is_none()
+        })
+        .filter_map(|rule| {
+            Some(PolicyRule {
+                priority: rule.priority,
+                mark: rule.mark.map(|mark| (mark.value, mark.mask)),
+                action: match rule.action {
+                    HostRuleAction::Lookup => other_vpn::RuleAction::Lookup(rule.table?),
+                    HostRuleAction::Unreachable => other_vpn::RuleAction::Unreachable,
+                    _ => return None,
+                },
+            })
+        })
+        .collect();
+    let tailscale = other_vpn::holds_all(&rules, RuleSet::Tailscale);
+    other_vpn::detect(links, &routes, tailscale)
+        .into_iter()
+        .take(MAX_VPNS)
+        .map(|vpn| HostVpn {
+            interface: vpn.interface,
+            program: vpn.program,
+            destinations: vpn.destinations.iter().map(ToString::to_string).collect(),
+            everything: vpn.everything,
+        })
+        .collect()
 }
 
 #[derive(Default)]

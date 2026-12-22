@@ -10,6 +10,7 @@ import {
   type HostRouting,
   type RouteChange,
 } from "../host-routes";
+import { reachableVpns, type OtherVpn } from "../other-vpns";
 import {
   FALLBACK,
   type CompiledRouting,
@@ -177,7 +178,11 @@ function HostRow({
   );
 }
 
-function afterText({ now, after }: RouteChange): string {
+function afterText({ now, after }: RouteChange, others: OtherVpn[]): string {
+  const other =
+    after.kind === "via" &&
+    others.find((vpn) => vpn.interface === after.route.interface);
+  if (other) return other.name;
   if (after.kind === "tunnel") return "Tunnel";
   if (after.kind === "blocked") return "Blocked";
   if (now?.kind === "via") return "Direct";
@@ -190,6 +195,7 @@ export function NowAndAfter({
   map,
   compiled,
   allowLan,
+  others,
   connected,
 }: {
   routing: HostRouting;
@@ -197,12 +203,13 @@ export function NowAndAfter({
   compiled: CompiledRouting;
   /** Local networks stay reachable around the tunnel. */
   allowLan: boolean;
+  others: OtherVpn[];
   /** A session is running, so traffic does not take the first path now. */
   connected: boolean;
 }) {
   const rows = useMemo(
-    () => compareRoutes(routing, compiled, allowLan),
-    [routing, compiled, allowLan],
+    () => compareRoutes(routing, compiled, allowLan, reachableVpns(others)),
+    [routing, compiled, allowLan, others],
   );
   const changed = rows.filter((row) => row.changed).length;
   const long = changed > 0 && rows.length > SHOWN_ROWS;
@@ -253,7 +260,7 @@ export function NowAndAfter({
                     row.changed ? "font-medium" : "text-muted-foreground",
                   )}
                 >
-                  {afterText(row)}
+                  {afterText(row, others)}
                 </td>
               </tr>
             ))}

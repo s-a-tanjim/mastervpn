@@ -16,6 +16,7 @@ declare global {
       destinations: string[] | null;
       domains: DomainRulesInput | null;
       dns: DnsChoice;
+      otherVpns: string[];
     }>;
     /** The DNS a session reports; none unless a test sets it. */
     __SESSION_DNS__?: SessionDns;
@@ -88,7 +89,13 @@ async function routingFixture(page: Page, others: string[] = []) {
       controllerAvailable: true,
       supportedProtocols: ["WireGuard"],
       unavailableProtocols: [],
-      supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
+      supportedFeatures: [
+        "nameRules",
+        "splitDns",
+        "blockAppDns",
+        "dnsServers",
+        "otherVpns",
+      ],
       controllerReachable: true,
       checks: [],
       connection: structuredClone(snapshot),
@@ -135,6 +142,7 @@ async function routingFixture(page: Page, others: string[] = []) {
                 destinations: string[] | null;
                 domains: DomainRulesInput | null;
                 dns: DnsChoice;
+                otherVpns: string[];
               };
               if (!byId(args.id) || input.expectedRevision !== 1)
                 throw "Review the current profile first.";
@@ -142,6 +150,7 @@ async function routingFixture(page: Page, others: string[] = []) {
                 destinations: input.destinations,
                 domains: input.domains,
                 dns: input.dns,
+                otherVpns: input.otherVpns,
               });
               snapshot = {
                 ...idle,
@@ -920,6 +929,7 @@ function hostNetwork(): HostNetwork {
     ],
     rules: [rule(0, 255), rule(5270, 52), rule(32766, 254)],
     resolvers: [],
+    vpns: [],
     incomplete: false,
   };
 }
@@ -978,6 +988,175 @@ test("this computer's routes and what connecting changes, read again on a networ
   await page.reload();
   await page.getByRole("button", { name: "Routing", exact: true }).click();
   await expect(computer.getByRole("row")).toHaveCount(3);
+});
+
+test("another VPN is a read-only exit with one remembered switch", async ({
+  page,
+}) => {
+  const tailnet = "100.64.0.0/10";
+  await routingFixture(page);
+  await page.addInitScript(
+    (host) => {
+      window.__HOST_NETWORK__ = host;
+    },
+    {
+      ...hostNetwork(),
+      routes: hostNetwork().routes.map((route) =>
+        route.interface === "tailscale0"
+          ? { ...route, destination: tailnet }
+          : route,
+      ),
+      vpns: [
+        {
+          interface: "tailscale0",
+          program: "tailscale" as const,
+          destinations: [tailnet],
+          everything: false,
+        },
+      ],
+    },
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  // Above the map's own destinations, as the system applies them first.
+  const first = map.getByRole("list", { name: "Destinations" }).locator("li");
+  await expect(first.first()).toContainText("Tailscale");
+  await expect(first.first()).toContainText(tailnet);
+  await expect(first.first()).toContainText("Own exit");
+  await first.first().getByRole("button").click();
+  await expect(first.first().getByRole("button")).toHaveCount(1);
+  const exit = map.locator('.routing-exit[data-exit="other:tailscale0"]');
+  await expect(exit).toContainText("Managed by Tailscale");
+  const reachable = exit.getByLabel("Reachable while connected");
+  await expect(reachable).toBeChecked();
+  await expect(exit).not.toContainText("Blocked while connected");
+  const row = outcomeOf(page)
+    .getByRole("region", { name: "Now and after Connect" })
+    .locator("tbody tr")
+    .filter({ hasText: tailnet });
+  await expect(row).toHaveText(/tailscale0.*Tailscale$/);
+
+  await reachable.click();
+  await expect(exit).toContainText("Blocked while connected");
+  await expect(row).toHaveText(/tailscale0.*Blocked$/);
+  await expect(first.first().locator(".routing-via")).toHaveText("Blocked");
+  await page.reload();
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await expect(reachable).not.toBeChecked();
+
+  const sent = async () => {
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Connect", exact: true })
+      .click();
+    await expect
+      .poll(() => page.evaluate(() => window.__ROUTING_CALLS__.length))
+      .toBe(1);
+    return page.evaluate(() => window.__ROUTING_CALLS__[0].otherVpns);
+  };
+  expect(await sent()).toEqual([]);
+  await page.reload();
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await reachable.click();
+  expect(await sent()).toEqual(["tailscale0"]);
+});
+
+test("a blocked unknown VPN's networks are wired to where they go", async ({
+  page,
+}) => {
+  const network = "198.51.100.0/24";
+  await routingFixture(page);
+  await page.addInitScript(
+    ({ host, network }) => {
+      localStorage.setItem("mastervpn.blockedVpns", '["interface:wg0"]');
+      window.__HOST_NETWORK__ = {
+        ...host,
+        routes: [
+          ...host.routes,
+          {
+            ...host.routes[0],
+            destination: network,
+            gateway: null,
+            interface: "wg0",
+          },
+        ],
+        vpns: [
+          {
+            interface: "wg0",
+            program: "unknown" as const,
+            destinations: [network],
+            everything: false,
+          },
+        ],
+      };
+    },
+    { host: hostNetwork(), network },
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const exit = map.locator('.routing-exit[data-exit="other:wg0"]');
+  await expect(exit.getByText("Other VPN (wg0)")).toBeVisible();
+  await expect(exit).toContainText("Blocked while connected");
+  await expect(
+    map.locator('li[data-exit="other:wg0"] .routing-via'),
+  ).toHaveText("Tunnel");
+  await expect(map.locator('path[data-exit="other:wg0"]')).toHaveCount(0);
+  await expect(
+    outcomeOf(page).locator("tbody tr").filter({ hasText: network }),
+  ).toHaveText(/wg0.*Tunnel$/);
+});
+
+test("an exit node marks everything else and disables Connect in the same words", async ({
+  page,
+}) => {
+  const conflict = "Tailscale exit node is on. Turn it off to connect.";
+  await routingFixture(page);
+  await page.addInitScript(
+    (host) => {
+      window.__HOST_NETWORK__ = host;
+    },
+    {
+      ...hostNetwork(),
+      vpns: [
+        {
+          interface: "tailscale0",
+          program: "tailscale" as const,
+          destinations: ["100.64.0.0/10"],
+          everything: true,
+        },
+      ],
+    },
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const fallback = map.locator("li.routing-fallback");
+  await expect(fallback).toContainText(conflict);
+  await expect(map.locator("path[data-conflict]")).toHaveCount(1);
+  // Nothing describes a session that cannot start.
+  const outcome = outcomeOf(page);
+  await expect(outcome.getByRole("alert")).toHaveText(conflict);
+  await expect(outcome).not.toContainText("Through the tunnel");
+  await expect(outcome.getByRole("table")).toHaveCount(0);
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText(conflict);
+  await expect(
+    dialog.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeDisabled();
+
+  await page.evaluate(() => {
+    window.__HOST_NETWORK__!.vpns[0].everything = false;
+    window.__QUIT__.wake();
+  });
+  await expect(
+    dialog.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
 });
 
 test("a host whose routes cannot be read shows neither list", async ({

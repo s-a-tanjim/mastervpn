@@ -3,11 +3,13 @@ import type {
   HostNetwork,
   HostRoute,
   HostRule,
+  HostVpn,
   ProfileSummary,
 } from "./bindings/models";
 import {
   HostRouting,
   compareRoutes,
+  otherVpnOutcome,
   hostEntries,
   type HostAnswer,
   type RouteChange,
@@ -58,7 +60,8 @@ const STANDARD = both([
 const host = (
   routes: HostRoute[],
   rules: HostRule[] = STANDARD,
-): HostNetwork => ({ routes, rules, resolvers: [], incomplete: false });
+  vpns: HostVpn[] = [],
+): HostNetwork => ({ routes, rules, resolvers: [], vpns, incomplete: false });
 
 const DEFAULT = route("0.0.0.0/0", "eth0", { gateway: "192.0.2.1" });
 const LAN = route("192.168.1.0/24", "eth0");
@@ -311,16 +314,48 @@ const summary: ProfileSummary = {
 const rows = (
   network: HostNetwork,
   plan: RoutingPlan,
-  { allowLan = false, profile = summary } = {},
+  { allowLan = false, profile = summary, reachable = [] as string[] } = {},
 ) =>
   compareRoutes(
     new HostRouting(network),
     compileRouting(plan, profile),
     allowLan,
+    reachable,
   ).map(
     (row) =>
       `${row.changed ? "*" : " "}${row.rule ?? "-"} ${row.destinations.join(",")}: ${text(row.now)} > ${text(row.after)}`,
   );
+
+describe("what becomes of another VPN's networks", () => {
+  const via = (name: string): HostAnswer => ({
+    kind: "via",
+    route: route("198.51.100.0/24", name),
+  });
+  const row = (
+    now: HostAnswer,
+    after: RouteChange["after"],
+    count: number,
+    rule: string | null = null,
+  ): RouteChange => ({
+    rule,
+    destinations: Array.from({ length: count }, (_, n) => `192.0.2.${n}/32`),
+    now,
+    after,
+    changed: true,
+  });
+
+  it("is where most of them go, or the one that reaches less", () => {
+    const wg = via("wg0");
+    const outcome = (...rows: RouteChange[]) => otherVpnOutcome(rows, "wg0");
+    expect(outcome(row(wg, wg, 1))).toBe("own");
+    const tunnel = row(wg, { kind: "tunnel" }, 2);
+    expect(outcome(tunnel, row(wg, { kind: "blocked" }, 1))).toBe("tunnel");
+    expect(outcome(tunnel, row(wg, { kind: "blocked" }, 2))).toBe("blocked");
+    expect(outcome(row(via("eth0"), via("eth0"), 1))).toBeNull();
+    // An exit node's hold on everything else says nothing about them.
+    expect(outcome(row(wg, wg, 1, "fallback"))).toBeNull();
+  });
+});
 
 describe("now and after", () => {
   const full: RoutingPlan = { fallback: "tunnel", rules: [] };
@@ -471,5 +506,44 @@ describe("now and after", () => {
     const started = performance.now();
     expect(rows(host([DEFAULT, ...many]), full)).toHaveLength(9);
     expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("gives another VPN's networks their own exit, or blocks them", () => {
+    const vpn = (iface: string, program: HostVpn["program"]): HostVpn => ({
+      interface: iface,
+      program,
+      destinations: [],
+      everything: false,
+    });
+    const network = host(
+      [
+        DEFAULT,
+        route("100.64.0.0/10", "tailscale0", { table: 52 }),
+        route("198.51.100.0/24", "wg0"),
+      ],
+      both([
+        rule(0, { table: 255 }),
+        rule(5270, { table: 52, owner: "tailscale" }),
+        rule(32766),
+      ]),
+      [vpn("tailscale0", "tailscale"), vpn("wg0", "unknown")],
+    );
+    const full: RoutingPlan = { fallback: "tunnel", rules: [] };
+    expect(
+      rows(network, full, { reachable: ["tailscale0", "wg0"] }).filter((row) =>
+        row.slice(1).startsWith("- "),
+      ),
+    ).toEqual([
+      " - 100.64.0.0/10: tailscale0 > tailscale0",
+      " - 198.51.100.0/24: wg0 > wg0",
+    ]);
+    // Tailscale's rule comes before the session's, so the guard decides. An
+    // unknown tunnel's routes come after it: the map takes them.
+    const closed = rows(network, full);
+    expect(closed).toContain("*- 100.64.0.0/10: tailscale0 > blocked");
+    expect(closed).toContain("*- 198.51.100.0/24: wg0 > tunnel");
+    expect(rows(network, { fallback: "direct", rules: [] })).toContain(
+      "*- 198.51.100.0/24: wg0 > blocked",
+    );
   });
 });

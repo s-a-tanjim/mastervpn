@@ -13,6 +13,7 @@ mod latency;
 pub mod lockdown;
 mod names_host;
 pub mod openvpn;
+mod other_vpns;
 mod process;
 pub(crate) mod remote;
 mod routing;
@@ -25,6 +26,7 @@ pub use lab::{recover_lab, run_lab};
 pub use session::run_session_lab;
 pub(crate) use session::{Configuration, controller};
 
+use crate::other_vpns::{OtherVpn, OtherVpns};
 use firewall::GuardPolicy;
 use journal::Journal;
 use mastervpn_core::{
@@ -102,6 +104,14 @@ pub enum EngineError {
         "Strict reverse-path filtering is not supported by the current routing adapter. Host settings were not changed."
     )]
     ReversePathFiltering,
+    #[error("A Tailscale exit node takes everything else.")]
+    TailscaleExitNode,
+    #[error("Tailscale's DNS server answers every name.")]
+    TailscaleDns,
+    #[error("Another interface's DNS servers answer every name.")]
+    OtherDns,
+    #[error("A VPN to keep reachable has no tunnel this session can pin.")]
+    OtherVpnChanged,
     #[error("The nftables helper is missing or fails ownership/permissions checks.")]
     FirewallHelperUnavailable,
     #[error("The existing firewall state conflicts with the requested traffic guard.")]
@@ -216,6 +226,14 @@ trait Backend {
     /// Domain rules: the session state the Linux backend's route and guard
     /// operations include. Test backends ignore it.
     fn set_domains(&mut self, _state: Option<std::sync::Arc<domains::DomainState>>) {}
+    /// The other VPNs the next connection keeps reachable. Test backends
+    /// ignore them.
+    fn set_other_vpns(&mut self, _others: std::sync::Arc<OtherVpns>) {}
+    /// Finds other VPN software and pins what the session's guard says about
+    /// each; the same answer for every retry of a connection.
+    async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
+        Ok(Vec::new())
+    }
     /// Serves the domain-rule forwarder on the tunnel at `index`.
     async fn start_forwarder(
         &mut self,
@@ -271,7 +289,7 @@ struct Prepared {
 impl<B: Backend> Device<B> {
     fn new(backend: B, journal: Journal) -> Self {
         let record = journal.record();
-        let id = record.map_or_else(Uuid::new_v4, |record| record.device_id);
+        let id = record.map_or_else(routing::session_id, |record| record.device_id);
         let interface_id = record.and_then(|record| record.interface_id).unwrap_or(id);
         let index = record.and_then(|record| record.interface_index.map(NonZeroU32::get));
         let creation_attempted = record.is_some();
@@ -382,9 +400,6 @@ impl<B: Backend> Device<B> {
         let payload = config
             .device_config(endpoints, routes.map(|_| table))
             .map_err(|_| EngineError::InvalidConfiguration)?;
-        if retry && (guard.is_none() || guard != self.guard) {
-            return Err(EngineError::InvalidConfiguration);
-        }
         let interface_id = if retry { Uuid::new_v4() } else { self.id };
         let name = format!("mvpn{}", &interface_id.simple().to_string()[..11]);
         if self.backend.find(&name, None).await?.is_some() {
@@ -392,6 +407,13 @@ impl<B: Backend> Device<B> {
         }
         if let Some(plan) = routes {
             self.backend.routes_available(table.get(), plan).await?;
+        }
+        let guard = match guard {
+            Some(guard) => Some(guard.with_other_vpns(self.backend.pin_other_vpns().await?)?),
+            None => None,
+        };
+        if retry && (guard.is_none() || guard != self.guard) {
+            return Err(EngineError::InvalidConfiguration);
         }
         if let Some(guard) = &guard {
             self.backend.dns_available().await?;
@@ -604,7 +626,7 @@ impl<B: Backend> Device<B> {
         self.peers.clear();
         // Never reuse a recovered device's name: a helper orphaned by a hard
         // process crash must not be able to address the next connection.
-        self.id = Uuid::new_v4();
+        self.id = routing::session_id();
         self.name = format!("mvpn{}", &self.id.simple().to_string()[..11]);
         self.alias = format!("mastervpn:{}", self.id);
         Ok(())

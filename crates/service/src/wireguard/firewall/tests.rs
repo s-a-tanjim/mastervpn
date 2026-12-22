@@ -14,6 +14,7 @@ fn policy() -> GuardPolicy {
         prefix_sets: true,
         accounting: true,
         remote: None,
+        other_vpns: Vec::new(),
     }
 }
 
@@ -322,6 +323,17 @@ struct Packet {
     mark: u32,
     udp_port: u16,
     tcp_port: u16,
+    uid: u32,
+}
+
+fn interface_name(index: u32) -> Option<&'static str> {
+    match index {
+        1 => Some("lo"),
+        // tailscale0 is index 5 at Connect; a restarted daemon's is 8.
+        5 | 8 => Some("tailscale0"),
+        7 => Some("wg0"),
+        _ => None,
+    }
 }
 
 // A small evaluator of the emitted match/drop/accept subset checks packet-policy
@@ -359,16 +371,22 @@ fn passes(
                 let right = &condition["right"];
                 let matches = if let Some(meta) = left.get("meta") {
                     match meta["key"].as_str().unwrap() {
-                        "oifname" => packet.interface == 1,
+                        "oifname" => {
+                            interface_name(packet.interface).is_some_and(|name| right == name)
+                        }
+                        "skuid" => right == packet.uid,
                         "oif" => right == packet.interface,
                         "mark" => right == packet.mark,
                         "nfproto" => right == if packet.destination.is_ipv4() { 2 } else { 10 },
                         "l4proto" => {
-                            (right == "udp" && packet.udp_port != 0)
-                                || (right == "tcp" && packet.tcp_port != 0)
+                            (right == libc::IPPROTO_UDP && packet.udp_port != 0)
+                                || (right == libc::IPPROTO_TCP && packet.tcp_port != 0)
                         }
                         _ => panic!("Unexpected meta match"),
                     }
+                } else if let Some(masked) = left.get("&") {
+                    assert_eq!(masked[0], meta("mark"));
+                    right == packet.mark & masked[1].as_u64().unwrap() as u32
                 } else {
                     let payload = &left["payload"];
                     match (
@@ -395,7 +413,15 @@ fn passes(
                                 } else if let Some(name) =
                                     right.as_str().and_then(|text| text.strip_prefix('@'))
                                 {
-                                    if PREFIX_SETS.contains(&name) {
+                                    if let Some((_, _, networks)) = policy
+                                        .other_vpn_sets()
+                                        .iter()
+                                        .find(|(set, _, _)| set == name)
+                                    {
+                                        networks
+                                            .iter()
+                                            .any(|network| network.contains(&packet.destination))
+                                    } else if PREFIX_SETS.contains(&name) {
                                         policy.prefix_sets().iter().any(|(set, _, prefixes)| {
                                             *set == name
                                                 && prefixes.iter().any(|prefix| {
@@ -452,7 +478,8 @@ fn protects_both_families_and_requires_the_exact_transport_exception() {
                         interface: output,
                         mark: 0,
                         udp_port: 0,
-                        tcp_port: 0
+                        tcp_port: 0,
+                        uid: 1000,
                     }
                 ),
                 expected
@@ -475,7 +502,8 @@ fn protects_both_families_and_requires_the_exact_transport_exception() {
                     interface: 2,
                     mark,
                     udp_port: port,
-                    tcp_port: 0
+                    tcp_port: 0,
+                    uid: 1000,
                 }
             ),
             expected
@@ -499,7 +527,8 @@ fn protects_both_families_and_requires_the_exact_transport_exception() {
                     interface: 2,
                     mark: 0,
                     udp_port: 0,
-                    tcp_port: 0
+                    tcp_port: 0,
+                    uid: 1000,
                 }
             ),
             expected
@@ -662,6 +691,7 @@ fn global_dns_blocks_bypassed_dns_transports_in_split_mode() {
                                 mark: 0,
                                 udp_port: if tcp { 0 } else { port },
                                 tcp_port: if tcp { port } else { 0 },
+                                uid: 1000,
                             }
                         ),
                         expected
@@ -679,7 +709,8 @@ fn global_dns_blocks_bypassed_dns_transports_in_split_mode() {
             interface: 2,
             mark: 0,
             udp_port: 0,
-            tcp_port: 443
+            tcp_port: 443,
+            uid: 1000,
         }
     ));
 }
@@ -698,6 +729,7 @@ fn ipv4_only_plans_block_ipv6_except_the_link_the_tunnel_and_the_transport() {
         mark,
         udp_port,
         tcp_port: 0,
+        uid: 1000,
     };
     for (destination, interface, mark, port, expected) in [
         // Public IPv6, NAT64 and ULA outside the selection never leave directly.
@@ -768,6 +800,7 @@ fn packet(destination: &str, interface: u32, udp_port: u16) -> Packet {
         mark: 0,
         udp_port,
         tcp_port: 0,
+        uid: 1000,
     }
 }
 
@@ -1076,6 +1109,7 @@ fn local_dns_is_refused_at_once_but_never_more_than_postrouting_drops() {
                                 mark,
                                 udp_port,
                                 tcp_port,
+                                uid: 1000,
                             };
                             let sets = DomainElements::default();
                             if !passes(policy, id, index, &packet, &sets, LOCAL_CHAIN) {
@@ -1347,6 +1381,7 @@ fn split_dns_lets_only_the_forwarders_marked_sockets_reach_this_computers_resolv
         mark,
         udp_port,
         tcp_port,
+        uid: 1000,
     };
     for chain in [CHAIN, LOCAL_CHAIN] {
         for (udp, tcp) in [(53, 0), (0, 53)] {
@@ -2121,5 +2156,223 @@ mod remote_access {
         };
         firewall.arm(id, &policy).await.unwrap();
         firewall.verify(id, &policy, None).await.unwrap();
+    }
+}
+
+fn other_vpn(
+    index: u32,
+    interface: &str,
+    program: OtherVpnProgram,
+    reachable: Option<(&[&str], &[&str])>,
+) -> OtherVpn {
+    OtherVpn {
+        index,
+        interface: interface.into(),
+        program,
+        reachable: reachable.map(|(networks, resolvers)| crate::other_vpns::Reachable {
+            networks: networks.iter().map(|n| n.parse().unwrap()).collect(),
+            resolvers: resolvers.iter().map(|r| r.parse().unwrap()).collect(),
+        }),
+        domains: vec!["corp.example.com".into()],
+    }
+}
+
+fn beside(tailscale: bool, wireguard: bool, destinations: &[&str]) -> GuardPolicy {
+    let tailnet: (&[&str], &[&str]) =
+        (&["100.64.0.0/10", "2001:db8:52::/48"], &["100.100.100.100"]);
+    let lab: (&[&str], &[&str]) = (&["198.51.100.0/24"], &["198.51.100.53"]);
+    domain_policy(destinations)
+        .with_other_vpns(vec![
+            other_vpn(
+                5,
+                "tailscale0",
+                OtherVpnProgram::Tailscale,
+                tailscale.then_some(tailnet),
+            ),
+            other_vpn(7, "wg0", OtherVpnProgram::Unknown, wireguard.then_some(lab)),
+        ])
+        .unwrap()
+}
+
+#[test]
+fn a_reachable_vpn_takes_only_what_it_was_pinned_with() {
+    let id = Uuid::new_v4();
+    let passes = |policy: &GuardPolicy, destination: &str, interface: u32| {
+        allowed(policy, id, Some(42), packet(destination, interface, 443))
+    };
+    for destinations in [&["0.0.0.0/0", "::/0"][..], &["10.0.0.0/8"]] {
+        let open = beside(true, true, destinations);
+        assert!(passes(&open, "100.64.1.2", 5));
+        assert!(passes(&open, "2001:db8:52::2", 5));
+        assert!(passes(&open, "198.51.100.9", 7));
+        // A network it takes later, another VPN's, and an interface that
+        // came back under the same name.
+        assert!(!passes(&open, "203.0.113.9", 5));
+        assert!(!passes(&open, "198.51.100.9", 5));
+        assert!(!passes(&open, "100.64.1.2", 8));
+        // Off: nothing leaves through it, in a split session either.
+        let closed = beside(false, false, destinations);
+        assert!(!passes(&closed, "100.64.1.2", 5));
+        assert!(!passes(&closed, "198.51.100.9", 7));
+        // One switch opens one VPN.
+        let one = beside(false, true, destinations);
+        assert!(!passes(&one, "100.64.1.2", 5));
+        assert!(passes(&one, "198.51.100.9", 7));
+    }
+    // The networks stay protected on the physical interface.
+    assert!(!passes(
+        &beside(true, true, &["0.0.0.0/0"]),
+        "100.64.1.2",
+        2
+    ));
+    // A name rule cannot widen it.
+    let sets = DomainElements {
+        direct: vec!["203.0.113.9".parse().unwrap()],
+        ..Default::default()
+    };
+    let open = beside(true, true, &["0.0.0.0/0"]);
+    let to = |interface| packet("203.0.113.9", interface, 443);
+    assert!(allowed_with(&open, id, Some(42), to(2), &sets));
+    assert!(!allowed_with(&open, id, Some(42), to(5), &sets));
+}
+
+#[test]
+fn tailscaleds_packets_need_its_mark_and_root() {
+    let id = Uuid::new_v4();
+    let outer = |mark, uid, udp_port, tcp_port| Packet {
+        destination: "203.0.113.7".parse().unwrap(),
+        interface: 2,
+        mark,
+        udp_port,
+        tcp_port,
+        uid,
+    };
+    let open = beside(true, false, &["0.0.0.0/0", "::/0"]);
+    for (udp, tcp) in [(41641, 0), (0, 443)] {
+        // Tailscale owns only its byte of the mark.
+        for mark in [0x80000, 0x1200_0000 | 0x80000 | 0x34] {
+            assert!(allowed(&open, id, Some(42), outer(mark, 0, udp, tcp)));
+            assert!(!allowed(&open, id, Some(42), outer(mark, 1000, udp, tcp)));
+        }
+        for mark in [0, 0x40000, 0xc0000] {
+            assert!(!allowed(&open, id, Some(42), outer(mark, 0, udp, tcp)));
+        }
+        // Blocked, or only another program's VPN reachable: no exception.
+        for policy in [
+            beside(false, false, &["0.0.0.0/0", "::/0"]),
+            beside(false, true, &["0.0.0.0/0", "::/0"]),
+        ] {
+            assert!(!allowed(&policy, id, Some(42), outer(0x80000, 0, udp, tcp)));
+        }
+    }
+    // Neither DNS nor anything but TCP and UDP.
+    assert!(!allowed(&open, id, Some(42), outer(0x80000, 0, 53, 0)));
+    assert!(!allowed(&open, id, Some(42), outer(0x80000, 0, 0, 853)));
+    assert!(!allowed(&open, id, Some(42), outer(0x80000, 0, 0, 0)));
+
+    // By the rules themselves: every accept that looks at Tailscale's mark
+    // also asks for root's socket.
+    let mut found = 0;
+    for object in open.objects(id, Some(42)) {
+        let rule = object["rule"]["expr"].to_string();
+        if rule.contains("16711680") && rule.contains("accept") {
+            found += 1;
+            assert!(rule.contains(&equal(meta("skuid"), json!(0)).to_string()));
+        }
+    }
+    assert_eq!(found, 2);
+}
+
+#[test]
+fn another_vpns_resolver_is_asked_only_by_the_forwarder_on_its_link() {
+    let id = Uuid::new_v4();
+    let mark = routing::table_id(id).get();
+    let query = |destination: &str, interface, mark, uid, udp_port, tcp_port| Packet {
+        destination: destination.parse().unwrap(),
+        interface,
+        mark,
+        udp_port,
+        tcp_port,
+        uid,
+    };
+    let sets = DomainElements::default();
+    let open = beside(true, true, &["0.0.0.0/0", "::/0"]);
+    let closed = beside(false, false, &["0.0.0.0/0", "::/0"]);
+    for chain in [CHAIN, LOCAL_CHAIN] {
+        let ask = |policy: &GuardPolicy, packet: Packet| {
+            passes(policy, id, Some(42), &packet, &sets, chain)
+        };
+        for (udp, tcp) in [(53, 0), (0, 53)] {
+            let (magic, lab) = ("100.100.100.100", "198.51.100.53");
+            assert!(ask(&open, query(magic, 5, mark, 0, udp, tcp)));
+            assert!(ask(&open, query(lab, 7, mark, 0, udp, tcp)));
+            // Any other socket, link, server or port.
+            assert!(!ask(&open, query(magic, 5, 0, 1000, udp, tcp)));
+            assert!(!ask(&open, query(lab, 2, mark, 0, udp, tcp)));
+            assert!(!ask(&open, query("198.51.100.54", 7, mark, 0, udp, tcp)));
+            assert!(!ask(&closed, query(magic, 5, mark, 0, udp, tcp)));
+            // tailscaled passes a tailnet's split names on, as root.
+            assert!(ask(&open, query("100.64.0.9", 5, 0, 0, udp, tcp)));
+            assert!(!ask(&open, query("198.51.100.54", 7, 0, 0, udp, tcp)));
+            assert!(!ask(&open, query("203.0.113.9", 5, 0, 0, udp, tcp)));
+        }
+        assert!(!ask(&open, query("100.100.100.100", 5, mark, 0, 853, 0)));
+    }
+}
+
+#[tokio::test]
+async fn other_vpns_verify_by_coverage_and_survive_the_journal() {
+    let id = Uuid::new_v4();
+    let policy = beside(true, true, &["0.0.0.0/0", "::/0"]);
+    let restored: GuardPolicy =
+        serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
+    assert_eq!(restored, policy);
+    let without = domain_policy(&["0.0.0.0/0", "::/0"]);
+    assert!(
+        !serde_json::to_string(&without)
+            .unwrap()
+            .contains("otherVpns")
+    );
+
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.permit(id, &policy, 42).await.unwrap();
+    let set = |objects: &mut Vec<Value>, elements: Value| {
+        objects
+            .iter_mut()
+            .find(|object| object["set"]["name"] == "other_vpn0_4")
+            .unwrap()["set"]["elem"] = elements;
+    };
+    set(
+        &mut firewall.nft.objects.borrow_mut(),
+        json!([{"range": ["100.64.0.0", "100.127.255.255"]}]),
+    );
+    firewall.verify(id, &policy, Some(42)).await.unwrap();
+    set(
+        &mut firewall.nft.objects.borrow_mut(),
+        json!([{"prefix": {"addr": "100.0.0.0", "len": 8}}]),
+    );
+    assert!(firewall.verify(id, &policy, Some(42)).await.is_err());
+    // A changed guard is replaced whole, and released whole.
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    firewall.release(id).await.unwrap();
+
+    let twice = |vpn: OtherVpn| policy.clone().with_other_vpns(vec![vpn.clone(), vpn]);
+    assert!(twice(other_vpn(5, "wg1", OtherVpnProgram::Unknown, None)).is_err());
+    for bad in [
+        other_vpn(5, "mvpn0", OtherVpnProgram::Unknown, None),
+        other_vpn(5, "wg*", OtherVpnProgram::Unknown, None),
+        other_vpn(
+            5,
+            "wg1",
+            OtherVpnProgram::Unknown,
+            Some((&["0.0.0.0/0"], &[])),
+        ),
+    ] {
+        assert!(policy.clone().with_other_vpns(vec![bad]).is_err());
     }
 }

@@ -44,6 +44,15 @@ pub enum FailureCode {
     /// The server assigned no DNS server the tunnel can reach; the profile
     /// needs DNS servers of its own.
     DnsMissing,
+    /// A Tailscale exit node takes everything else.
+    TailscaleExitNode,
+    /// Tailscale's DNS server answers every name.
+    TailscaleDns,
+    /// Another interface's DNS servers answer every name.
+    OtherDns,
+    /// A VPN the request keeps reachable is not there, or not as a tunnel
+    /// beside ours.
+    OtherVpnChanged,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,
@@ -162,6 +171,23 @@ pub struct SessionRouting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub dns: Option<SessionDns>,
+    /// The other VPNs the session found when it connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<SessionOtherVpn>>", optional)]
+    pub other_vpns: Vec<SessionOtherVpn>,
+}
+
+/// Another VPN beside the session, as pinned when it connected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionOtherVpn {
+    pub interface: String,
+    pub program: crate::other_vpn::OtherVpnProgram,
+    /// Off: the session's guard drops everything that would leave through it.
+    pub reachable: bool,
+    /// Its interface, networks or rules are not the ones pinned; what is new
+    /// stays blocked until the next connection.
+    pub changed: bool,
 }
 
 /// Where the session sends name lookups.

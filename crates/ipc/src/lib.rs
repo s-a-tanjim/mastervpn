@@ -9,7 +9,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 27;
+pub const PROTOCOL_VERSION: u16 = 28;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -61,6 +61,9 @@ pub enum Command {
         /// Leave the networks this computer is attached to off the tunnel.
         #[serde(default)]
         allow_lan: bool,
+        /// Interfaces of other VPN software to keep reachable.
+        #[serde(default)]
+        other_vpns: Vec<String>,
         /// Hostname rules, bound to this request's profile revision.
         #[serde(default)]
         domains: Option<DomainSelection>,
@@ -147,6 +150,9 @@ pub struct OpenVpnInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Interfaces of other VPN software to keep reachable.
+    #[serde(default)]
+    pub other_vpns: Vec<String>,
     pub destinations: Vec<String>,
     /// Hostname rules, bound to this request's profile revision.
     #[serde(default)]
@@ -175,6 +181,9 @@ pub struct RemoteAccessInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// Interfaces of other VPN software to keep reachable.
+    #[serde(default)]
+    pub other_vpns: Vec<String>,
     pub destinations: Vec<String>,
     /// Hostname rules, bound to this request's profile revision.
     #[serde(default)]
@@ -241,12 +250,17 @@ pub struct ControllerStatus {
 }
 
 /// The features a connect request needs: name rules only when it lists names,
-/// and each DNS option only when it is turned on.
+/// each DNS option only when it is turned on, and other VPNs only when it
+/// keeps any reachable.
 pub fn required_features(
     domains: Option<&DomainSelection>,
     dns: Option<&DnsChoice>,
+    other_vpns: &[String],
 ) -> Vec<ControllerFeature> {
     let mut needed = Vec::new();
+    if !other_vpns.is_empty() {
+        needed.push(ControllerFeature::OtherVpns);
+    }
     if domains.is_some_and(|names| !names.tunnel.is_empty() || !names.direct.is_empty()) {
         needed.push(ControllerFeature::NameRules);
     }
@@ -291,7 +305,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            required_features(Some(&names), None),
+            required_features(Some(&names), None, &[]),
             [ControllerFeature::NameRules]
         );
         let choice = |split, block_app_dns, servers: &[&str]| DnsChoice {
@@ -300,22 +314,26 @@ mod tests {
             servers: servers.iter().map(|s| (*s).to_owned()).collect(),
         };
         assert_eq!(
-            required_features(None, Some(&choice(true, false, &[]))),
+            required_features(None, Some(&choice(true, false, &[])), &[]),
             [ControllerFeature::SplitDns]
         );
         assert_eq!(
-            required_features(None, Some(&choice(false, true, &[]))),
+            required_features(None, Some(&choice(false, true, &[])), &[]),
             [ControllerFeature::BlockAppDns]
         );
         assert_eq!(
-            required_features(None, Some(&choice(false, false, &["192.0.2.53"]))),
+            required_features(None, Some(&choice(false, false, &["192.0.2.53"])), &[]),
             [ControllerFeature::DnsServers]
         );
         let fixed = DomainSelection {
             fixed: vec!["198.51.100.0/24".into()],
             ..Default::default()
         };
-        assert!(required_features(Some(&fixed), Some(&choice(false, false, &[]))).is_empty());
-        assert!(required_features(None, None).is_empty());
+        assert!(required_features(Some(&fixed), Some(&choice(false, false, &[])), &[]).is_empty());
+        assert!(required_features(None, None, &[]).is_empty());
+        assert_eq!(
+            required_features(None, None, &["wg0".into()]),
+            [ControllerFeature::OtherVpns]
+        );
     }
 }

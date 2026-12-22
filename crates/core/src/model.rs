@@ -50,6 +50,8 @@ pub enum ControllerFeature {
     DnsServers,
     /// Blocking traffic whenever no session is connected (`LockdownStatus`).
     Lockdown,
+    /// Other VPN software kept reachable while connected (`other_vpns`).
+    OtherVpns,
 }
 
 impl ControllerFeature {
@@ -59,6 +61,7 @@ impl ControllerFeature {
         Self::BlockAppDns,
         Self::DnsServers,
         Self::Lockdown,
+        Self::OtherVpns,
     ];
     /// The options a connect request can carry.
     pub const CONNECTION: &'static [Self] = &[
@@ -66,6 +69,7 @@ impl ControllerFeature {
         Self::SplitDns,
         Self::BlockAppDns,
         Self::DnsServers,
+        Self::OtherVpns,
     ];
 }
 
@@ -261,6 +265,9 @@ pub struct WireGuardConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// The interfaces of other VPN software to keep reachable.
+    #[serde(default)]
+    pub other_vpns: Vec<String>,
     /// Only with `destinations` from the same routing map.
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
@@ -323,6 +330,9 @@ pub struct OpenVpnConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// The interfaces of other VPN software to keep reachable.
+    #[serde(default)]
+    pub other_vpns: Vec<String>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]
@@ -366,6 +376,9 @@ pub struct RemoteAccessConnectInput {
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
+    /// The interfaces of other VPN software to keep reachable.
+    #[serde(default)]
+    pub other_vpns: Vec<String>,
     #[serde(default)]
     pub domains: Option<DomainRulesInput>,
     #[serde(default)]
@@ -563,6 +576,8 @@ pub struct HostNetwork {
     /// has one routing table and no rules.
     pub rules: Vec<HostRule>,
     pub resolvers: Vec<HostResolver>,
+    /// Other VPN software with a tunnel here. Linux only.
+    pub vpns: Vec<HostVpn>,
     /// Something was left out: over a limit, or not readable.
     pub incomplete: bool,
 }
@@ -671,6 +686,18 @@ pub struct HostRule {
 pub struct HostMark {
     pub value: u32,
     pub mask: u32,
+}
+
+/// Another program's tunnel and the networks it takes, read as the
+/// controller reads them when it connects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostVpn {
+    pub interface: String,
+    pub program: crate::other_vpn::OtherVpnProgram,
+    pub destinations: Vec<String>,
+    /// It takes everything else too: a Tailscale exit node is on.
+    pub everything: bool,
 }
 
 /// DNS servers and the names they are asked for.

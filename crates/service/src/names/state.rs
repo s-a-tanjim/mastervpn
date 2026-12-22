@@ -9,6 +9,7 @@
 //! seqlock-style counter or [`DomainState::lock`], which only returns once
 //! nothing is in flight, so a check never sees an address recorded but not
 //! yet installed (or removed from the sets but still in the kernel).
+use crate::other_vpns::OtherVpns;
 use mastervpn_core::{
     connection::model::{DomainActivity, ResolverActivity, SessionDns},
     domain::{
@@ -17,7 +18,7 @@ use mastervpn_core::{
     policy::RoutePlan,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::IpAddr,
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
@@ -111,6 +112,7 @@ pub(crate) struct DomainState {
     direct_servers: RwLock<Vec<DirectServer>>,
     counters: std::sync::Mutex<Counters>,
     carriable: OnceLock<Carriable>,
+    other_vpns: OnceLock<Arc<OtherVpns>>,
     learned: Mutex<Learned>,
     /// Never held across an await, so unruled queries do not wait behind an
     /// address being installed or verified.
@@ -181,6 +183,7 @@ impl DomainState {
             direct_servers: RwLock::default(),
             counters: std::sync::Mutex::default(),
             carriable: OnceLock::new(),
+            other_vpns: OnceLock::new(),
             learned: Mutex::new(Learned::default()),
             aliases: std::sync::Mutex::default(),
             generation: watch::Sender::new(0),
@@ -314,20 +317,31 @@ impl DomainState {
             .unwrap_or_else(PoisonError::into_inner) = AutomaticNames::new(&sources.0, &sources.1);
     }
 
-    /// This computer's search domains the forwarder accepts, for the tunnel
-    /// link's routing domains (empty without split DNS).
+    /// The domains the forwarder accepts besides the root, for the tunnel
+    /// link's routing domains: those of other VPNs the session keeps
+    /// reachable, and under split DNS this computer's search domains.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn link_domains(&self) -> Vec<String> {
+        let mut names: BTreeSet<String> = self
+            .other_vpns
+            .get()
+            .iter()
+            .flat_map(|others| others.link_domains())
+            .cloned()
+            .collect();
         if !self.lookup.split {
-            return Vec::new();
+            return names.into_iter().collect();
         }
-        self.automatic
+        let network = self
+            .automatic
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .network()
             .iter()
             .map(|pattern| pattern.name().to_owned())
-            .collect()
+            .collect::<Vec<_>>();
+        names.extend(network);
+        names.into_iter().collect()
     }
 
     /// This computer's own search domains; their names go direct. Ignored
@@ -490,6 +504,28 @@ impl DomainState {
         let _ = self.carriable.set(carriable);
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_other_vpns(&self, others: Arc<OtherVpns>) {
+        let _ = self.other_vpns.set(others);
+    }
+
+    /// Whether another VPN the session keeps reachable takes `address`.
+    pub fn other_vpn_takes(&self, address: IpAddr) -> bool {
+        self.other_vpns
+            .get()
+            .is_some_and(|others| others.takes(address))
+    }
+
+    /// The other VPN `name` belongs to: its interface and the servers that
+    /// may be asked, none while it is blocked. A user's rule for the name
+    /// comes first.
+    pub fn other_vpn_servers(&self, name: &str) -> Option<(u32, &[IpAddr])> {
+        if self.rules.exit_for(name).is_some() {
+            return None;
+        }
+        self.other_vpns.get()?.resolvers_for(name)
+    }
+
     /// Until the tunnel's addresses are known nothing can be carried, so
     /// tunnel-ruled answers are withheld rather than sent direct.
     pub fn carriable(&self) -> Carriable {
@@ -647,7 +683,7 @@ pub(crate) fn learned_routes(learned: &Learned) -> LearnedRoutes {
 
 /// Loopback addresses a forwarder may use; never resolved's own 127.0.0.53/54.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) const FORWARDER_RANGE: [u8; 2] = [127, 77];
+pub(crate) use mastervpn_core::other_vpn::FORWARDER_RANGE;
 
 /// A fresh per-session loopback address for the forwarder. Nothing off this
 /// computer can reach 127.0.0.0/8, and systemd-resolved accepts it as a

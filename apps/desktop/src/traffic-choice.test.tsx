@@ -89,6 +89,7 @@ describe("remembered traffic choice", () => {
             mapped ? { destinations: ["198.51.100.0/24"], domains: null } : null
           }
           dns={dns}
+          otherVpns={[]}
           unavailable=""
           onClose={() => {}}
           onConnect={async () => null}

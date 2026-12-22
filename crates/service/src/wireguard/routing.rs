@@ -2,7 +2,15 @@
 use super::domains::LearnedRoutes;
 use super::{EngineError, backend::cancelled};
 use futures_util::{Stream, StreamExt};
-use mastervpn_core::policy::RoutePlan;
+use ipnet::IpNet;
+use mastervpn_core::{
+    other_vpn::{
+        self, Detected, LinkRoute, PolicyRule, RuleSet, SESSION_PRIORITY, SESSION_PROTOCOL,
+        SESSION_TABLE, SESSION_TABLE_MASK, STRONGSWAN_TABLE, TAILSCALE_BYPASS_MARK,
+        TAILSCALE_MARK_MASK, TAILSCALE_SUBNET_MARK,
+    },
+    policy::RoutePlan,
+};
 use rtnetlink::{
     Handle, IpVersion, RouteMessageBuilder,
     packet_core::{
@@ -11,6 +19,7 @@ use rtnetlink::{
     packet_route::{
         AddressFamily, RouteNetlinkMessage,
         address::{AddressAttribute, AddressFlags, AddressMessage},
+        link::{InfoKind, LinkAttribute, LinkInfo, LinkLayerType, LinkMessage},
         route::{RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType},
         rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage},
     },
@@ -24,14 +33,86 @@ use uuid::Uuid;
 
 // These identifiers are part of journal schema 2. Do not change their derivation
 // without retaining the ability to recover records written by that schema.
-const PRIORITY: u32 = 10_000;
+const PRIORITY: u32 = SESSION_PRIORITY;
 const METRIC: u32 = 100;
-const PROTOCOL: RouteProtocol = RouteProtocol::Other(253);
+const PROTOCOL: RouteProtocol = RouteProtocol::Other(SESSION_PROTOCOL);
 const MAX_INSPECTED: usize = 8192;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 pub(super) fn table_id(id: Uuid) -> NonZeroU32 {
-    NonZeroU32::new(0x6d00_0000 | (id.as_u128() as u32 & 0x00ff_ffff)).unwrap()
+    NonZeroU32::new(SESSION_TABLE | (id.as_u128() as u32 & !SESSION_TABLE_MASK)).unwrap()
+}
+
+/// A new session's identity. Its mark never carries one of Tailscale's, which
+/// would take our transport for tailscaled's own packets.
+pub(super) fn session_id() -> Uuid {
+    loop {
+        let id = Uuid::new_v4();
+        if !carries_tailscale_mark(table_id(id).get()) {
+            return id;
+        }
+    }
+}
+
+fn carries_tailscale_mark(mark: u32) -> bool {
+    [TAILSCALE_BYPASS_MARK, TAILSCALE_SUBNET_MARK].contains(&(mark & TAILSCALE_MARK_MASK))
+}
+
+/// What the session's table holds besides the plan: networks handed back to
+/// the main table, where another VPN's routes take them, and the resolvers
+/// inside them that must stay on the tunnel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Yield {
+    pub networks: Vec<IpNet>,
+    pub resolvers: Vec<IpAddr>,
+}
+
+impl Yield {
+    fn takes(&self, prefix: &IpNet) -> bool {
+        self.networks.iter().any(|network| network.contains(prefix))
+    }
+
+    /// The plan's tunnel routes without what lies in another VPN's networks,
+    /// except the session's own resolvers.
+    fn destinations(&self, plan: &RoutePlan) -> Vec<IpNet> {
+        let mut routes = self.outside(plan.destinations());
+        for server in &self.resolvers {
+            let host = IpNet::from(*server);
+            if self.takes(&host) && !routes.contains(&host) {
+                routes.push(host);
+            }
+        }
+        routes
+    }
+
+    fn outside(&self, prefixes: &[IpNet]) -> Vec<IpNet> {
+        prefixes
+            .iter()
+            .filter(|prefix| !self.takes(prefix))
+            .copied()
+            .collect()
+    }
+
+    /// The networks, without one that is itself such a resolver.
+    fn thrown(&self) -> Vec<IpNet> {
+        self.networks
+            .iter()
+            .filter(|network| {
+                !self
+                    .resolvers
+                    .iter()
+                    .any(|server| IpNet::from(*server) == **network)
+            })
+            .copied()
+            .collect()
+    }
+}
+
+/// Every rule and route the kernel listed for one check, per family.
+#[derive(Default)]
+pub(super) struct Inventory {
+    rules: Vec<RuleMessage>,
+    routes: Vec<RouteMessage>,
 }
 
 pub(super) struct LinuxRoutes {
@@ -120,6 +201,7 @@ impl LinuxRoutes {
             .await
     }
 
+    /// Whether a session may start beside the rules and routes in place.
     pub async fn available(&self, table: u32, plan: &RoutePlan) -> Result<(), EngineError> {
         if plan
             .destinations()
@@ -128,21 +210,54 @@ impl LinuxRoutes {
         {
             check_reverse_path_filtering()?;
         }
+        let mut inventory = Inventory::default();
         for (version, family) in families() {
             let routes = self.routes(family, true).await?;
             let rules = self.rules(version, true).await?;
-            if !standard_rules(rules.iter(), ipsec_idle(&routes)) {
+            let foreign = foreign_rules(rules.iter(), ipsec_idle(&routes))
+                .ok_or(EngineError::RoutingConflict)?;
+            // All of Tailscale's rules or none: a part is not its set.
+            if foreign.iter().any(|(set, _)| *set == RuleSet::Tailscale)
+                && !holds_tailscale(&foreign)
+            {
                 return Err(EngineError::RoutingConflict);
             }
             if routes.iter().any(|route| route_table(route) == table) {
                 return Err(EngineError::RoutingConflict);
             }
+            inventory.add(rules, routes);
         }
-        Ok(())
+        inventory.exit_node()
     }
 
-    pub async fn apply(&self, index: u32, table: u32, plan: &RoutePlan) -> Result<(), EngineError> {
-        self.apply_with(index, table, plan, None).await
+    /// The rules and routes in place, unjudged.
+    pub async fn inventory(&self) -> Result<Inventory, EngineError> {
+        let mut inventory = Inventory::default();
+        for (version, family) in families() {
+            inventory.add(
+                self.rules(version, true).await?,
+                self.routes(family, true).await?,
+            );
+        }
+        Ok(inventory)
+    }
+
+    /// The links other VPN software could use.
+    pub async fn links(&self) -> Result<Vec<other_vpn::Link>, EngineError> {
+        let links = self
+            .dump(
+                RouteNetlinkMessage::GetLink(LinkMessage::default()),
+                |message| {
+                    if let RouteNetlinkMessage::NewLink(link) = message {
+                        Some(link)
+                    } else {
+                        None
+                    }
+                },
+                true,
+            )
+            .await?;
+        Ok(links.iter().map(link_view).collect())
     }
 
     async fn add_route(&self, message: RouteMessage, cancellable: bool) -> Result<(), EngineError> {
@@ -163,35 +278,29 @@ impl LinuxRoutes {
     /// `learned` is present while domain rules are active: their host routes
     /// join the table, and both families' policy rules exist so an answer of
     /// either family can be routed.
-    pub async fn apply_with(
+    pub async fn apply(
         &self,
         index: u32,
         table: u32,
         plan: &RoutePlan,
         learned: Option<&LearnedRoutes>,
+        yielded: &Yield,
     ) -> Result<(), EngineError> {
         // Populate the table before making it reachable from policy rules.
-        for prefix in plan.destinations() {
+        for network in yielded.thrown() {
+            let message = throw_route_message(table, network)?;
+            self.add_route(message, true).await?;
+        }
+        for prefix in yielded.destinations(plan) {
             let message = route_message(index, table, prefix.addr(), prefix.prefix_len())?;
             self.add_route(message, true).await?;
         }
         if let Some(learned) = learned {
             self.add_learned(index, table, learned, true).await?;
         }
-        for prefix in plan.blocked() {
+        for prefix in yielded.outside(plan.blocked()) {
             let message = blocked_route_message(table, prefix.addr(), prefix.prefix_len())?;
-            self.bounded(
-                async {
-                    self.handle
-                        .route()
-                        .add(message)
-                        .execute()
-                        .await
-                        .map_err(|_| EngineError::Netlink)
-                },
-                true,
-            )
-            .await?;
+            self.add_route(message, true).await?;
         }
         for (_, family) in families() {
             if needs_rule(plan, learned.is_some(), family) {
@@ -204,7 +313,9 @@ impl LinuxRoutes {
                 .await?;
             }
         }
-        self.verify_with(index, table, plan, learned).await
+        self.verify(index, table, plan, learned, yielded)
+            .await
+            .map(|_| ())
     }
 
     /// Host routes for addresses the forwarder learned: through the tunnel,
@@ -221,7 +332,7 @@ impl LinuxRoutes {
             self.add_route(message, cancellable).await?;
         }
         for address in &learned.direct {
-            let message = throw_route_message(table, *address)?;
+            let message = throw_route_message(table, IpNet::from(*address))?;
             self.add_route(message, cancellable).await?;
         }
         Ok(())
@@ -232,17 +343,9 @@ impl LinuxRoutes {
         index: u32,
         table: u32,
         plan: &RoutePlan,
-    ) -> Result<(), EngineError> {
-        self.verify_with(index, table, plan, None).await
-    }
-
-    pub async fn verify_with(
-        &self,
-        index: u32,
-        table: u32,
-        plan: &RoutePlan,
         learned: Option<&LearnedRoutes>,
-    ) -> Result<(), EngineError> {
+        yielded: &Yield,
+    ) -> Result<Inventory, EngineError> {
         if plan
             .destinations()
             .iter()
@@ -250,17 +353,23 @@ impl LinuxRoutes {
         {
             check_reverse_path_filtering()?;
         }
+        let mut inventory = Inventory::default();
+        let (destinations, unreachable, thrown) = (
+            yielded.destinations(plan),
+            yielded.outside(plan.blocked()),
+            yielded.thrown(),
+        );
         for (version, family) in families() {
-            let expected: Vec<_> = plan
-                .destinations()
-                .iter()
-                .filter(|prefix| address_family(prefix.addr()) == family)
-                .collect();
-            let blocked: Vec<_> = plan
-                .blocked()
-                .iter()
-                .filter(|prefix| address_family(prefix.addr()) == family)
-                .collect();
+            let of_family = |prefixes: &'_ [IpNet]| -> Vec<IpNet> {
+                prefixes
+                    .iter()
+                    .filter(|prefix| address_family(prefix.addr()) == family)
+                    .copied()
+                    .collect()
+            };
+            let expected = of_family(&destinations);
+            let blocked = of_family(&unreachable);
+            let handed_back = of_family(&thrown);
             let empty = LearnedRoutes::default();
             let learned_routes = learned.unwrap_or(&empty);
             let tunnel: Vec<_> = learned_routes
@@ -275,10 +384,14 @@ impl LinuxRoutes {
                 .collect();
             let all_routes = self.routes(family, true).await?;
             let rules = self.rules(version, true).await?;
-            if !standard_rules(
+            // Tailscale's own rules may come and go: whatever they divert, the
+            // guard lets out only what it pinned.
+            if foreign_rules(
                 rules.iter().filter(|rule| !owns_rule(rule, table)),
                 ipsec_idle(&all_routes),
-            ) {
+            )
+            .is_none()
+            {
                 return Err(EngineError::RoutingVerification);
             }
             let relevant: Vec<_> = rules
@@ -291,7 +404,7 @@ impl LinuxRoutes {
                 return Err(EngineError::RoutingVerification);
             }
             let routes: Vec<_> = all_routes
-                .into_iter()
+                .iter()
                 .filter(|route| route_table(route) == table)
                 .collect();
             let wanted = Wanted {
@@ -299,12 +412,15 @@ impl LinuxRoutes {
                 blocked: &blocked,
                 tunnel: &tunnel,
                 direct: &direct,
+                handed_back: &handed_back,
             };
             if !table_matches(&routes, index, table, &wanted) {
                 return Err(EngineError::RoutingVerification);
             }
+            inventory.add(rules, all_routes);
         }
-        Ok(())
+        inventory.exit_node()?;
+        Ok(inventory)
     }
 
     /// Removes learned host routes. Callers order this against the guard:
@@ -319,7 +435,7 @@ impl LinuxRoutes {
     ) -> Result<(), EngineError> {
         let mut messages = Vec::with_capacity(learned.tunnel.len() + learned.direct.len());
         for address in &learned.direct {
-            messages.push(throw_route_message(table, *address)?);
+            messages.push(throw_route_message(table, IpNet::from(*address))?);
         }
         for address in &learned.tunnel {
             messages.push(route_message(
@@ -594,9 +710,9 @@ fn host_length(address: IpAddr) -> u8 {
     if address.is_ipv4() { 32 } else { 128 }
 }
 
-fn throw_route_message(table: u32, address: IpAddr) -> Result<RouteMessage, EngineError> {
+fn throw_route_message(table: u32, prefix: IpNet) -> Result<RouteMessage, EngineError> {
     Ok(RouteMessageBuilder::<IpAddr>::new()
-        .destination_prefix(address, host_length(address))
+        .destination_prefix(prefix.addr(), prefix.prefix_len())
         .map_err(|_| EngineError::InvalidConfiguration)?
         .table_id(table)
         .kind(RouteType::Throw)
@@ -625,10 +741,12 @@ fn matches_detached_route(route: &RouteMessage, table: u32, address: IpAddr, pre
 
 /// One family's routes the session table must hold, exactly.
 struct Wanted<'a> {
-    expected: &'a [&'a ipnet::IpNet],
-    blocked: &'a [&'a ipnet::IpNet],
+    expected: &'a [IpNet],
+    blocked: &'a [IpNet],
     tunnel: &'a [&'a IpAddr],
     direct: &'a [&'a IpAddr],
+    /// Networks thrown to the main table for another VPN.
+    handed_back: &'a [IpNet],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -646,9 +764,13 @@ type RouteKey = (RouteKind, bool, u8, Option<IpAddr>);
 /// each wanted route present. Equivalent to asking `matches_route` and
 /// friends of every route for every wanted entry, but indexes the dump once
 /// so thousands of learned addresses cost O(learned + routes).
-fn table_matches(routes: &[RouteMessage], index: u32, table: u32, wanted: &Wanted) -> bool {
+fn table_matches(routes: &[&RouteMessage], index: u32, table: u32, wanted: &Wanted) -> bool {
     if routes.len()
-        != wanted.expected.len() + wanted.blocked.len() + wanted.tunnel.len() + wanted.direct.len()
+        != wanted.expected.len()
+            + wanted.blocked.len()
+            + wanted.tunnel.len()
+            + wanted.direct.len()
+            + wanted.handed_back.len()
     {
         return false;
     }
@@ -668,6 +790,10 @@ fn table_matches(routes: &[RouteMessage], index: u32, table: u32, wanted: &Wante
             .direct
             .iter()
             .all(|address| has(RouteKind::Throw, **address, host_length(**address)))
+        && wanted
+            .handed_back
+            .iter()
+            .all(|prefix| has(RouteKind::Throw, prefix.addr(), prefix.prefix_len()))
         && wanted
             .expected
             .iter()
@@ -837,6 +963,7 @@ fn rule_table(rule: &RuleMessage) -> u32 {
 }
 
 struct RuleView {
+    action: RuleAction,
     table: u32,
     priority: u32,
     mark: Option<u32>,
@@ -849,14 +976,17 @@ impl RuleView {
         if !matches!(
             rule.header.family,
             AddressFamily::Inet | AddressFamily::Inet6
-        ) || rule.header.action != RuleAction::ToTable
-            || rule.header.src_len != 0
+        ) || !matches!(
+            rule.header.action,
+            RuleAction::ToTable | RuleAction::Unreachable
+        ) || rule.header.src_len != 0
             || rule.header.dst_len != 0
             || rule.header.tos != 0
         {
             return None;
         }
         let mut result = Self {
+            action: rule.header.action,
             table: rule.header.table.into(),
             priority: 0,
             mark: None,
@@ -883,7 +1013,8 @@ impl RuleView {
     }
 
     fn is_default(&self, rule: &RuleMessage) -> bool {
-        (rule.header.flags.is_empty() || rule.header.flags == RuleFlags::Permanent)
+        self.action == RuleAction::ToTable
+            && (rule.header.flags.is_empty() || rule.header.flags == RuleFlags::Permanent)
             && self.mark.is_none()
             && self.mask.is_none()
             && matches!(
@@ -891,11 +1022,34 @@ impl RuleView {
                 (0, 255) | (32766, 254) | (32767, 253)
             )
     }
+
+    /// The rule as [`other_vpn::recognise`] compares it; `None` when it says
+    /// more than such a rule can.
+    fn policy(&self, rule: &RuleMessage) -> Option<PolicyRule> {
+        if !(rule.header.flags.is_empty() || rule.header.flags == RuleFlags::Permanent) {
+            return None;
+        }
+        Some(PolicyRule {
+            priority: self.priority,
+            mark: match (self.mark, self.mask) {
+                (None, None) => None,
+                (Some(mark), Some(mask)) => Some((mark, mask)),
+                _ => return None,
+            },
+            action: match self.action {
+                RuleAction::ToTable => other_vpn::RuleAction::Lookup(self.table),
+                // An unreachable rule names no table.
+                _ if self.table == 0 => other_vpn::RuleAction::Unreachable,
+                _ => return None,
+            },
+        })
+    }
 }
 
 fn owns_rule(rule: &RuleMessage, table: u32) -> bool {
     RuleView::parse(rule).is_some_and(|view| {
         rule.header.flags == RuleFlags::Invert
+            && view.action == RuleAction::ToTable
             && view.table == table
             && view.priority == PRIORITY
             && view.mark == Some(table)
@@ -915,35 +1069,140 @@ fn matches_route(
     identity_is(tunnel_route_identity(route, index, table), address, prefix)
 }
 
-/// The table and priority of the rule a system strongSwan daemon adds for
-/// its policy routes (`charon.routing_table`).
-const IPSEC_TABLE: u32 = 220;
-
 /// Whether the system IPsec daemon's table holds no routes, so its rule
 /// sends nothing anywhere and cannot divert this session's traffic.
 fn ipsec_idle(routes: &[RouteMessage]) -> bool {
-    !routes.iter().any(|route| route_table(route) == IPSEC_TABLE)
+    !routes
+        .iter()
+        .any(|route| route_table(route) == STRONGSWAN_TABLE)
 }
 
-/// Only the kernel's default rules, plus strongSwan's `220: lookup 220`
-/// while `ipsec_idle` (installing strongSwan starts a daemon that adds it).
-fn standard_rules<'a>(rules: impl Iterator<Item = &'a RuleMessage>, ipsec_idle: bool) -> bool {
+/// The recognised rules of other software beside the kernel's own, or `None`
+/// when a rule is neither: strongSwan's while `ipsec_idle` (installing it
+/// starts a daemon that adds one), and Tailscale's.
+fn foreign_rules<'a>(
+    rules: impl Iterator<Item = &'a RuleMessage>,
+    ipsec_idle: bool,
+) -> Option<Vec<(RuleSet, PolicyRule)>> {
     let mut priorities = HashSet::new();
+    let mut foreign = Vec::new();
     for rule in rules {
-        let Some(view) = RuleView::parse(rule) else {
-            return false;
-        };
-        let ipsec = ipsec_idle
-            && view.priority == IPSEC_TABLE
-            && view.table == IPSEC_TABLE
-            && view.mark.is_none()
-            && view.mask.is_none()
-            && (rule.header.flags.is_empty() || rule.header.flags == RuleFlags::Permanent);
-        if !(view.is_default(rule) || ipsec) || !priorities.insert(view.priority) {
-            return false;
+        let view = RuleView::parse(rule)?;
+        if !view.is_default(rule) {
+            let policy = view.policy(rule)?;
+            let set = other_vpn::recognise(&policy)?;
+            if set == RuleSet::Strongswan && !ipsec_idle {
+                return None;
+            }
+            foreign.push((set, policy));
+        }
+        if !priorities.insert(view.priority) {
+            return None;
         }
     }
-    priorities.contains(&0) && priorities.contains(&32766)
+    (priorities.contains(&0) && priorities.contains(&32766)).then_some(foreign)
+}
+
+fn holds_tailscale(foreign: &[(RuleSet, PolicyRule)]) -> bool {
+    let rules: Vec<PolicyRule> = foreign.iter().map(|(_, rule)| *rule).collect();
+    other_vpn::holds_all(&rules, RuleSet::Tailscale)
+}
+
+impl Inventory {
+    fn add(&mut self, rules: Vec<RuleMessage>, routes: Vec<RouteMessage>) {
+        self.rules.extend(rules);
+        self.routes.extend(routes);
+    }
+
+    fn holds_tailscale(&self) -> bool {
+        // Its IPv4 rules are always there; IPv6 ones only with IPv6.
+        let rules: Vec<PolicyRule> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.header.family == AddressFamily::Inet)
+            .filter_map(|rule| RuleView::parse(rule)?.policy(rule))
+            .collect();
+        other_vpn::holds_all(&rules, RuleSet::Tailscale)
+    }
+
+    /// Other VPN software with a tunnel among `links`.
+    pub fn other_vpns(&self, links: &[other_vpn::Link]) -> Vec<Detected> {
+        let routes: Vec<LinkRoute> = self.routes.iter().filter_map(link_route).collect();
+        other_vpn::detect(links, &routes, self.holds_tailscale())
+    }
+
+    /// An exit node's default route is ahead of the session's rule, so
+    /// nothing would reach our tunnel.
+    pub fn exit_node(&self) -> Result<(), EngineError> {
+        let everything = self.routes.iter().filter_map(link_route).any(|route| {
+            route.table == other_vpn::TAILSCALE_TABLE && route.destination.prefix_len() == 0
+        });
+        let asked = self.rules.iter().any(|rule| {
+            RuleView::parse(rule)
+                .and_then(|view| view.policy(rule))
+                .is_some_and(|rule| {
+                    rule.action == other_vpn::RuleAction::Lookup(other_vpn::TAILSCALE_TABLE)
+                })
+        });
+        if everything && asked {
+            return Err(EngineError::TailscaleExitNode);
+        }
+        Ok(())
+    }
+}
+
+/// A unicast route through one interface, whoever installed it.
+fn link_route(route: &RouteMessage) -> Option<LinkRoute> {
+    let ipv4 = route_family(route)?;
+    if route.header.kind != RouteType::Unicast {
+        return None;
+    }
+    let mut destination = None;
+    let mut output = None;
+    for attribute in &route.attributes {
+        match attribute {
+            RouteAttribute::Destination(value) => {
+                destination = Some(destination_address(value, ipv4)?);
+            }
+            RouteAttribute::Oif(value) => output = Some(*value),
+            _ => {}
+        }
+    }
+    let length = route.header.destination_prefix_length;
+    let address = match destination {
+        Some(address) => address,
+        None if length == 0 && ipv4 => IpAddr::from([0u8; 4]),
+        None if length == 0 => IpAddr::from([0u8; 16]),
+        None => return None,
+    };
+    Some(LinkRoute {
+        table: route_table(route),
+        index: output?,
+        destination: IpNet::new(address, length).ok()?,
+    })
+}
+
+/// A TUN device carries bare packets (a TAP one has Ethernet's type).
+fn link_view(link: &LinkMessage) -> other_vpn::Link {
+    let mut view = other_vpn::Link {
+        index: link.header.index,
+        name: String::new(),
+        tunnel: false,
+    };
+    for attribute in &link.attributes {
+        match attribute {
+            LinkAttribute::IfName(name) => view.name = name.clone(),
+            LinkAttribute::LinkInfo(info) => {
+                view.tunnel = info.iter().any(|value| {
+                    matches!(value, LinkInfo::Kind(InfoKind::Wireguard))
+                        || (matches!(value, LinkInfo::Kind(InfoKind::Tun))
+                            && link.header.link_layer_type == LinkLayerType::None)
+                });
+            }
+            _ => {}
+        }
+    }
+    view
 }
 
 fn check_addresses(

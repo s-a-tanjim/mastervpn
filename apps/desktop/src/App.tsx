@@ -27,6 +27,7 @@ import { loadLockdownAllowLan, storeLockdownAllowLan } from "./lan-access";
 import {
   authenticationSession,
   connectionControl,
+  failureLabel,
   supportedFeatures,
 } from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
@@ -40,6 +41,14 @@ import {
 } from "./auto-connect";
 import { AutoConnectRunner, type AutoConnectHost } from "./auto-connect-runner";
 import { ControllerState } from "./controller";
+import { useHostNetwork } from "./host-network";
+import {
+  loadBlockedVpns,
+  otherVpns,
+  storeReachable,
+  vpnConflict,
+  wantedVpns,
+} from "./other-vpns";
 import { directMonitor } from "./direct-statistics";
 import type {
   AutoConnectCandidate,
@@ -158,6 +167,8 @@ export function App() {
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const [appliedRouting, setAppliedRouting] = useState(loadApplied);
   const [dnsSettings, setDnsSettings] = useState(loadDns);
+  const hostNetwork = useHostNetwork();
+  const [blockedVpns, setBlockedVpns] = useState(loadBlockedVpns);
   const [closeToTray, setCloseToTray] = useState<boolean | null>(null);
   const selected = profiles.find((p) => p.id === selectedId) ?? profiles[0];
   // Connections manages a profile without changing what Connect starts.
@@ -177,6 +188,18 @@ export function App() {
   );
   const waitingSession = authenticationSession(status);
   const features = supportedFeatures(status);
+  const connection = status?.connection;
+  const sessionVpns = connection?.session
+    ? connection.routing?.otherVpns
+    : undefined;
+  const others = otherVpns(
+    hostNetwork,
+    blockedVpns,
+    features.includes("otherVpns"),
+    sessionVpns,
+  );
+  const conflicting = vpnConflict(hostNetwork);
+  const conflict = conflicting ? failureLabel(conflicting) : "";
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
   useEffect(
     () =>
@@ -321,6 +344,7 @@ export function App() {
         profile,
         profile ? routingFor(profile, current) : null,
         current,
+        conflicting,
       ),
     connect: async (settings, profile) => {
       // Newer than this render's when the app has just started.
@@ -353,6 +377,13 @@ export function App() {
         requiresPassword,
         routingFor(profile, status),
         dnsChoice(dnsSettings, profile, supportedFeatures(status)),
+        wantedVpns(
+          otherVpns(
+            await backend.hostNetwork().catch(() => null),
+            blockedVpns,
+            supportedFeatures(status).includes("otherVpns"),
+          ),
+        ),
       );
       const applied = {
         destinations: input.destinations,
@@ -872,6 +903,11 @@ export function App() {
                       }
                     : undefined
                 }
+                host={hostNetwork}
+                others={others}
+                onReachable={(vpn, reachable) =>
+                  setBlockedVpns(storeReachable(vpn, reachable))
+                }
                 onEditProfile={(id) => {
                   const profile = profiles.find((p) => p.id === id);
                   if (profile) void openSettings(profile);
@@ -927,6 +963,7 @@ export function App() {
                             marked,
                             marked ? routingFor(marked) : null,
                             status,
+                            conflicting,
                           ),
                         network: automatic.network,
                         lockdown: status?.lockdown?.enabled === true,
@@ -1047,8 +1084,10 @@ export function App() {
             features.includes("nameRules"),
           )}
           dns={dnsChoice(dnsSettings, wireguard.profile, features)}
+          otherVpns={wantedVpns(others)}
           unavailable={
-            connectionControl(status, true, false, "WireGuard").reason
+            connectionControl(status, true, false, "WireGuard").reason ||
+            conflict
           }
           onClose={() => setWireguard(null)}
           onConnect={async (input) => {
@@ -1075,7 +1114,10 @@ export function App() {
             features.includes("nameRules"),
           )}
           dns={dnsChoice(dnsSettings, openVpn.profile, features)}
-          unavailable={connectionControl(status, true, false, "OpenVPN").reason}
+          otherVpns={wantedVpns(others)}
+          unavailable={
+            connectionControl(status, true, false, "OpenVPN").reason || conflict
+          }
           onClose={() => setOpenVpn(null)}
           onConnect={async (input) => {
             const send = () => controller.connect(openVpn.profile.id, input);
@@ -1105,13 +1147,14 @@ export function App() {
             features.includes("nameRules"),
           )}
           dns={dnsChoice(dnsSettings, remoteAccess.profile, features)}
+          otherVpns={wantedVpns(others)}
           unavailable={
             connectionControl(
               status,
               true,
               false,
               remoteAccess.profile.summary.protocol,
-            ).reason
+            ).reason || conflict
           }
           onClose={() => setRemoteAccess(null)}
           onConnect={async (input) => {

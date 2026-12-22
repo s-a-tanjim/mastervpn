@@ -22,6 +22,7 @@ import {
   type DirectDns,
   type DnsSettings,
 } from "../dns-settings";
+import { otherExit, type OtherVpn } from "../other-vpns";
 import { serverAssignsDns } from "../profile";
 import { TUNNEL, type MapIssue } from "../routing-plan";
 import { Button } from "@/components/ui/button";
@@ -32,6 +33,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { ResolverLookups, resolverName } from "@/components/app/resolvers";
 import { OWNERS } from "./HostRouting";
+import { BLOCKED_WHILE_CONNECTED } from "./OtherVpns";
 import { Issues } from "./RoutingIssues";
 
 /** `a, b, c +2`. */
@@ -51,6 +53,7 @@ export type VpnResolver = {
 export function Resolvers({
   vpns,
   host,
+  otherVpns,
   dns,
   onDns,
   features,
@@ -62,6 +65,7 @@ export function Resolvers({
 }: {
   vpns: VpnResolver[];
   host: HostNetwork | null;
+  otherVpns: OtherVpn[];
   dns: DnsSettings;
   onDns: (dns: DnsSettings) => void;
   features: readonly ControllerFeature[];
@@ -137,6 +141,8 @@ export function Resolvers({
         <OtherResolverCard
           key={`${resolver.interface}:${index}`}
           resolver={resolver}
+          vpn={otherVpns.find((vpn) => vpn.interface === resolver.interface)}
+          lit={lit !== null && lit === otherExit(resolver.interface ?? "")}
         />
       ))}
     </div>
@@ -192,13 +198,23 @@ function ResolverCard({
 }
 
 /** Another program's resolver: it takes these names by itself. */
-function OtherResolverCard({ resolver }: { resolver: OtherResolver }) {
+function OtherResolverCard({
+  resolver,
+  vpn,
+  lit,
+}: {
+  resolver: OtherResolver;
+  /** The VPN it belongs to, if one was recognised. */
+  vpn?: OtherVpn;
+  lit: boolean;
+}) {
   const { owner, servers } = resolver;
   const names = resolver.names.map((name) =>
     name === "." ? "All names" : name,
   );
   return (
     <ResolverCard
+      lit={lit}
       icon={<Globe size={16} />}
       name={`${owner === "unknown" ? (resolver.interface ?? "Other") : OWNERS[owner]} DNS`}
       detail="Read-only"
@@ -215,6 +231,11 @@ function OtherResolverCard({ resolver }: { resolver: OtherResolver }) {
           <dd>{listed(names)}</dd>
         </div>
       </dl>
+      {vpn && !vpn.reachable && (
+        <p className="routing-exit-line routing-tagged">
+          <span className="routing-tag">{BLOCKED_WHILE_CONNECTED}</span>
+        </p>
+      )}
     </ResolverCard>
   );
 }

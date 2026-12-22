@@ -6,6 +6,7 @@ const network = (incomplete: boolean): HostNetwork => ({
   routes: [],
   rules: [],
   resolvers: [],
+  vpns: [],
   incomplete,
 });
 const settled = () => new Promise((resolve) => setTimeout(resolve));

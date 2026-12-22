@@ -94,9 +94,9 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 
 - **GRD-1** The guard is installed and verified before any tunnel device, engine or helper starts. Only an explicit Disconnect releases it, after verified cleanup.
 - **GRD-2** Fail closed: tunnel loss, engine or service crash or kill, retry, failed cleanup, sleep/wake and network change all leave protected destinations blocked.
-- **GRD-3** Exceptions are exact: loopback, the pinned endpoint by address, port and protocol (tied to the service's mark or program where the OS allows), neighbour discovery, and DHCP where the platform needs it. No established-connection or mark-only pass.
+- **GRD-3** Exceptions are exact: loopback, the pinned endpoint by address, port and protocol (tied to the service's mark or program where the OS allows), neighbour discovery, and DHCP where the platform needs it. No established-connection or mark-only pass. Other VPN software: GRD-17.
 - **GRD-4** A selected address family the tunnel cannot carry is blocked, never sent direct.
-- **GRD-5** Tunnel permits name the device by kernel index or LUID, not by name alone. The guard is re-verified on a timer and on change events, and an unexplained change is `protectionLost`.
+- **GRD-5** Tunnel permits, ours and other VPNs', name the device by kernel index or LUID, not by name alone. The guard is re-verified on a timer and on change events, and an unexplained change is `protectionLost`.
 - **GRD-6** Inner cleartext cannot leave: L2TP only through its IPsec SA, GRE and other carriers only to the pinned server.
 - **GRD-7** The app touches only its own firewall objects (its table, provider and sublayer, anchor) and never flushes anyone else's. A leftover guard at arm time fails Connect.
 - **GRD-8** "Allow local network access" exempts only private and unique-local subnets this computer is attached to at connect, never a public range the network hands out (TunnelCrack). DNS blocks and endpoint rules still apply.
@@ -108,22 +108,25 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 - **GRD-14** Never locked out: root or an administrator can turn lockdown off with no service running (`lockdown off`, `windows-restore-networking`, `macos-restore-networking`), and package removal turns it off and removes the standing guard, or fails and leaves the package installed.
 - **GRD-15** On Windows the standing guard has its own provider and sublayer, so releasing or restoring a session's guard never removes it. Only its pass for a session or a pause is not persistent, so a reboot never leaves it open; the service starts it before recovering any session.
 - **GRD-16** On macOS the standing anchor sorts after the session's under `com.apple/`, so the session's `quick` rules always decide first. Its passes keep no state, except root's lookups, so a pause or a split session leaves no state that outlives it. It holds its own pf reference, taken again by each daemon run so a token from before a reboot never stands in for it.
+- **GRD-17** Another VPN passes the session's guard (Linux only) only if the user left it reachable, the request names its interface and the controller itself recognises it as another program's tunnel; an unrecognised name refuses Connect. It passes only on the interface index and to the networks pinned at Connect; everything else through any other VPN found at Connect is dropped, in split mode too; one started later gets no pass, only what the session leaves unprotected. Tailscale's own outer packets need its mark and a root socket together, TCP or UDP, never DNS ports; no other VPN has such a pass. Changes while connected are reported and widen nothing, and the standing guard has no exception.
 
 ## 8. DNS
 
 Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service/src/wireguard/dns.rs`, `crates/core/src/domain.rs`, and each platform's `net.rs` or `dynamic_store.rs`.
 
-- **DNS-1** While connected, DNS outside the tunnel is blocked on ports 53, 853, 5353 and 5355, TCP and UDP, both families, in every routing mode. Only the service's own marked or bound sockets reach direct resolvers. (macOS passes mDNS to Bonjour's groups when local network access is on.)
+- **DNS-1** While connected, DNS outside the tunnel is blocked on ports 53, 853, 5353 and 5355, TCP and UDP, both families, in every routing mode. Only the service's own marked or bound sockets reach direct resolvers, and tailscaled's root sockets those inside its pinned networks while it is reachable. (macOS passes mDNS to Bonjour's groups when local network access is on.)
 - **DNS-2** The tunnel's resolvers are always routed through the tunnel. DNS settings go only on the owned interface or entry, and their removal is verified at cleanup.
 - **DNS-3** The forwarder listens on loopback, answers local sources only, parses with fixed bounds, and bounds its tables, TCP connections and waits.
 - **DNS-4** A DNS answer cannot move traffic beyond the user's rules: a CNAME target inherits Direct only from the tunnel's resolvers, Direct never takes a private, CGNAT, link-local or unique-local address out of the tunnel, and server-pushed domains place only such local addresses.
 - **DNS-5** Under lockdown, the service looks up a server name first in this computer's hosts file (Windows and macOS: fixed path, at most 16 MiB, lines over 1 KiB and MasterVPN's own session pin skipped; a name found there is never sent to DNS), then only at this computer's configured resolvers, from its own sockets (marked on Linux, root's on macOS) bound to each resolver's link, with bounded waits and answers. On Windows the guard admits only those resolvers' addresses. On Linux the lookup never uses the hosts file, with or without lockdown.
+- **DNS-6** Names of another VPN's domains go only to that VPN's own servers, on its interface and inside its pinned networks, or fail; no other name is sent there. Software that answers every name refuses Connect.
 
 ## 9. Routing
 
 - **RTE-1** Routes never exceed the profile's authorization and the user's selection, and plans are bounded.
 - **RTE-2** Only the engine's own transport to the pinned endpoint bypasses the tunnel (mark, bound interface or host route).
 - **RTE-3** Only the app sets routes, DNS and firewall rules. Engines and OS clients are configured not to (no remote default gateway in RAS, `install_routes = no`, Core's own TUN setup not compiled in).
+- **RTE-4** Policy rules of other software are accepted only when they match a recognised set exactly (priority, mark, mask, table, action, no other condition); before Connect the set must be complete. Any other rule refuses Connect and fails a running session. Networks handed to another VPN are the ones pinned at Connect.
 
 ## 10. Lifecycle and recovery
 

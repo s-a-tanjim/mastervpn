@@ -41,6 +41,7 @@ export function OpenVpnConnect({
   options,
   routing = null,
   dns,
+  otherVpns,
   unavailable,
   onClose,
   onConnect,
@@ -50,6 +51,8 @@ export function OpenVpnConnect({
   routing?: ConnectRouting | null;
   /** The DNS choices from Routing and Settings, sent with every connection. */
   dns: DnsChoice;
+  /** Interfaces of other VPN software to keep reachable. */
+  otherVpns: string[];
   unavailable: string;
   onClose: () => void;
   onConnect: (input: OpenVpnConnectInput) => Promise<string | null>;
@@ -101,6 +104,7 @@ export function OpenVpnConnect({
       remote,
       allowBootstrapDns: needsDns && allowDns,
       allowLan,
+      otherVpns,
       destinations:
         mode === "map" && mapped
           ? mapped

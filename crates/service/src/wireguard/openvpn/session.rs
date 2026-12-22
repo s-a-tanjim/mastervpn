@@ -174,11 +174,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn routing(
         config: &Configuration,
     ) -> Option<mastervpn_core::connection::model::SessionRouting> {
-        Some(crate::wireguard::domains::DomainState::session_routing(
-            &config.routes,
-            config.domains.as_deref(),
-            &config.dns_servers,
-        ))
+        Some(config.session_routing())
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
@@ -211,7 +207,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         self.host.dns_servers = config.dns_servers.clone();
                         self.host.policy = config.guard_policy(&target).map_err(failure)?;
                         self.host.backend.set_domains(config.domains.clone());
-                        self.host.id = Uuid::new_v4();
+                        self.host.backend.set_other_vpns(config.other_vpns.clone());
+                        self.host.id = routing::session_id();
                         if self.host.engine.is_none() {
                             self.host.engine = Some((self.create)(config).map_err(failure)?);
                         }
@@ -388,7 +385,7 @@ pub async fn run_session_lab<
         engine: Some(create(&config)?),
         backend,
         journal,
-        id: Uuid::new_v4(),
+        id: routing::session_id(),
         target,
         routes: config.routes.clone(),
         dns_servers: config.dns_servers.clone(),

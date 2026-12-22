@@ -208,6 +208,8 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             )
             .await?;
         } else {
+            let pinned = self.backend.pin_other_vpns().await?;
+            self.policy = self.policy.clone().with_other_vpns(pinned)?;
             self.backend.guard_available(self.id).await?;
         }
         self.current()?;
@@ -425,7 +427,7 @@ impl<S: TransportEngine> GuardedTransport<S> {
             engine: Some(engine),
             backend,
             journal,
-            id: Uuid::new_v4(),
+            id: routing::session_id(),
             target,
             routes,
             dns_servers: Vec::new(),

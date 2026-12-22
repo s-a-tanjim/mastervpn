@@ -1,5 +1,6 @@
 //! Authenticated Linux transport. Networking is restricted to the isolated lab.
 use crate::Controller;
+use mastervpn_core::other_vpn::SESSION_LINKS;
 use mastervpn_ipc::frame;
 use std::{
     fs, io,
@@ -256,12 +257,7 @@ pub fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
         }
         // SAFETY: ifa_name is a NUL-terminated interface name.
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
-        // WireGuard devices are mvpn*, OpenVPN TUN devices mvpt*, IKEv2
-        // links mvpi* and PPP links mvpp*.
-        if ["mvpn", "mvpt", "mvpi", "mvpp"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
+        if SESSION_LINKS.iter().any(|prefix| name.starts_with(prefix)) {
             continue;
         }
         // SAFETY: the address and netmask share the family in sa_family.

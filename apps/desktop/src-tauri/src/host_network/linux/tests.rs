@@ -495,3 +495,73 @@ fn resolv_conf_is_one_resolver_for_everything() {
     assert_eq!(names, ["example.com", "example.test"]);
     assert_eq!(resolv_conf(""), None);
 }
+
+#[test]
+fn other_vpns_are_found_by_kind_and_rules() {
+    let kind = |index: u32, name: &str, kind: InfoKind, layer: LinkLayerType| {
+        let mut message = LinkMessage::default();
+        message.header.index = index;
+        message.header.link_layer_type = layer;
+        message.attributes = vec![
+            LinkAttribute::IfName(name.into()),
+            LinkAttribute::LinkInfo(vec![LinkInfo::Kind(kind)]),
+        ];
+        link(&RouteNetlinkMessage::NewLink(message)).unwrap()
+    };
+    let links = [
+        kind(5, "tailscale0", InfoKind::Tun, LinkLayerType::None),
+        kind(6, "tap0", InfoKind::Tun, LinkLayerType::Ether),
+        kind(7, "wg0", InfoKind::Wireguard, LinkLayerType::None),
+    ];
+    let route = |table, interface: &str, destination: &str| HostRoute {
+        destination: destination.into(),
+        kind: HostRouteKind::Unicast,
+        gateway: None,
+        interface: Some(interface.into()),
+        table,
+        metric: 0,
+        origin: HostRouteOrigin::Boot,
+        owner: HostOwner::Unknown,
+    };
+    let routes = [
+        route(52, "tailscale0", "100.64.0.0/10"),
+        route(52, "tailscale0", "0.0.0.0/0"),
+        route(254, "tap0", "192.0.2.0/24"),
+        route(254, "wg0", "198.51.100.0/24"),
+    ];
+    let rules: Vec<HostRule> = other_vpn::RECOGNISED_RULES
+        .iter()
+        .flat_map(|(_, rules)| *rules)
+        .map(|rule| {
+            let (action, table) = match rule.action {
+                other_vpn::RuleAction::Lookup(table) => (HostRuleAction::Lookup, Some(table)),
+                other_vpn::RuleAction::Unreachable => (HostRuleAction::Unreachable, None),
+            };
+            HostRule {
+                priority: rule.priority,
+                ipv6: false,
+                action,
+                table,
+                goto: None,
+                inverted: false,
+                mark: rule.mark.map(|(value, mask)| HostMark { value, mask }),
+                destination: None,
+                limited: false,
+                suppress_prefix_length: None,
+                owner: HostOwner::Unknown,
+            }
+        })
+        .collect();
+    let found = vpns(&links, &routes, &rules);
+    assert_eq!(
+        found
+            .iter()
+            .map(|vpn| vpn.interface.as_str())
+            .collect::<Vec<_>>(),
+        ["tailscale0", "wg0"]
+    );
+    assert!(found[0].everything);
+    assert_eq!(found[0].destinations, ["100.64.0.0/10"]);
+    // Without its rules Tailscale's table is not in use.
+    assert_eq!(vpns(&links, &routes, &[]).len(), 1);
+}

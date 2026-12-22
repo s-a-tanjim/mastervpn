@@ -63,6 +63,9 @@ const render = (props: Partial<Parameters<typeof Routing>[0]> = {}) =>
       onDraft={() => {}}
       onSave={() => {}}
       onDns={() => {}}
+      host={null}
+      others={[]}
+      onReachable={() => {}}
       {...props}
       dns={props.dns ?? DEFAULT_DNS}
     />,
@@ -452,6 +455,7 @@ describe("saved routing map in the connection review", () => {
         options={{ profile, requiresBootstrapDns: false }}
         routing={{ destinations: ["10.8.0.0/24"], domains: null }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -476,6 +480,7 @@ describe("saved routing map in the connection review", () => {
           },
         }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -492,6 +497,7 @@ describe("saved routing map in the connection review", () => {
         options={{ profile, requiresBootstrapDns: false }}
         routing={{ destinations: null, domains: null }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -523,6 +529,7 @@ describe("saved routing map in the connection review", () => {
           domains: { tunnel: [], direct: ["video.test"], fixed: [] },
         }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}

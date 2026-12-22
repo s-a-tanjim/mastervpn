@@ -31,6 +31,7 @@ describe("WireGuard bootstrap DNS review", () => {
       <WireGuardConnect
         options={{ ...options, requiresBootstrapDns: false }}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -58,6 +59,7 @@ describe("WireGuard bootstrap DNS review", () => {
       <WireGuardConnect
         options={options}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable=""
         onClose={() => {}}
         onConnect={async () => null}
@@ -77,6 +79,7 @@ describe("WireGuard bootstrap DNS review", () => {
       <WireGuardConnect
         options={options}
         dns={{ split: true, blockAppDns: true, servers: [] }}
+        otherVpns={[]}
         unavailable="Controller unavailable"
         onClose={() => {}}
         onConnect={async () => null}

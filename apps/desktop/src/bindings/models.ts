@@ -3,7 +3,12 @@
 export type Protocol = "WireGuard" | "OpenVPN" | "IKEv2" | "L2TP" | "PPTP";
 
 export type ControllerFeature =
-  "nameRules" | "splitDns" | "blockAppDns" | "dnsServers" | "lockdown";
+  | "nameRules"
+  | "splitDns"
+  | "blockAppDns"
+  | "dnsServers"
+  | "lockdown"
+  | "otherVpns";
 
 export type LockdownStatus = {
   enabled: boolean;
@@ -155,6 +160,10 @@ export type WireGuardConnectInput = {
    */
   allowLan: boolean;
   /**
+   * The interfaces of other VPN software to keep reachable.
+   */
+  otherVpns: Array<string>;
+  /**
    * Only with `destinations` from the same routing map.
    */
   domains: DomainRulesInput | null;
@@ -198,6 +207,10 @@ export type OpenVpnConnectInput = {
    * Leave the networks this computer is attached to off the tunnel.
    */
   allowLan: boolean;
+  /**
+   * The interfaces of other VPN software to keep reachable.
+   */
+  otherVpns: Array<string>;
   domains: DomainRulesInput | null;
   dns: DnsChoice | null;
   username: string;
@@ -232,6 +245,10 @@ export type RemoteAccessConnectInput = {
    * Leave the networks this computer is attached to off the tunnel.
    */
   allowLan: boolean;
+  /**
+   * The interfaces of other VPN software to keep reachable.
+   */
+  otherVpns: Array<string>;
   domains: DomainRulesInput | null;
   dns: DnsChoice | null;
   username: string;
@@ -360,6 +377,10 @@ export type HostNetwork = {
   rules: Array<HostRule>;
   resolvers: Array<HostResolver>;
   /**
+   * Other VPN software with a tunnel here. Linux only.
+   */
+  vpns: Array<HostVpn>;
+  /**
    * Something was left out: over a limit, or not readable.
    */
   incomplete: boolean;
@@ -464,6 +485,18 @@ export type HostDomain = {
   routeOnly: boolean;
 };
 
+export type OtherVpnProgram = "tailscale" | "twingate" | "unknown";
+
+export type HostVpn = {
+  interface: string;
+  program: OtherVpnProgram;
+  destinations: Array<string>;
+  /**
+   * It takes everything else too: a Tailscale exit node is on.
+   */
+  everything: boolean;
+};
+
 export type DirectStatistics = {
   interface: string;
   /**
@@ -520,6 +553,10 @@ export type FailureCode =
   | "engineFailed"
   | "policyVerificationFailed"
   | "dnsMissing"
+  | "tailscaleExitNode"
+  | "tailscaleDns"
+  | "otherDns"
+  | "otherVpnChanged"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -651,6 +688,20 @@ export type SessionDns = {
   networkNames: Array<string>;
 };
 
+export type SessionOtherVpn = {
+  interface: string;
+  program: OtherVpnProgram;
+  /**
+   * Off: the session's guard drops everything that would leave through it.
+   */
+  reachable: boolean;
+  /**
+   * Its interface, networks or rules are not the ones pinned; what is new
+   * stays blocked until the next connection.
+   */
+  changed: boolean;
+};
+
 export type SessionRouting = {
   /**
    * The routing the user chose; with `local_networks_excluded`, minus the
@@ -667,6 +718,10 @@ export type SessionRouting = {
    * The session's DNS servers, once known.
    */
   dns?: SessionDns;
+  /**
+   * The other VPNs the session found when it connected.
+   */
+  otherVpns?: Array<SessionOtherVpn>;
 };
 
 export type ConnectionSnapshot = {
@@ -733,3 +788,9 @@ export type LogBatch = {
    */
   more: boolean;
 };
+
+/** The priority of a session's policy rule on Linux. */
+export const SESSION_PRIORITY = 10000;
+
+/** How many other VPNs one connection may leave reachable. */
+export const MAX_OTHER_VPNS = 4;

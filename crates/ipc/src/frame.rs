@@ -206,6 +206,7 @@ mod tests {
                         mode: mastervpn_core::model::RoutingMode::Split,
                         destination_count: 256,
                         local_networks_excluded: false,
+                        other_vpns: Vec::new(),
                     }),
                     history: history.clone(),
                     statistics: Some(statistics.clone()),
@@ -253,6 +254,7 @@ mod tests {
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
             },
         };
         let encoded = encode(&request).unwrap();
@@ -364,6 +366,7 @@ mod tests {
                     allow_legacy_crypto: false,
                     destinations: vec!["10.0.0.0/8".into(), "fd00::/8".into()],
                     allow_lan: false,
+                    other_vpns: Vec::new(),
                     username: "synthetic-user".to_owned().into(),
                     password: "synthetic-password".to_owned().into(),
                     response: "synthetic-code".to_owned().into(),

@@ -1,8 +1,10 @@
 //! A persistent nftables guard, independent of interface and route lifetime.
 use super::{EngineError, backend::trusted_program, process::run_helper_bounded, routing};
+use crate::other_vpns::{MAX_FOUND, OtherVpn};
 use ipnet::IpNet;
 use mastervpn_core::domain::DomainRules;
 use mastervpn_core::openvpn::remote::{TransportProtocol, TransportTarget};
+use mastervpn_core::other_vpn::{OtherVpnProgram, TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK};
 use mastervpn_core::policy::{DnsPlan, MAX_DESTINATIONS, MAX_ROUTES, RoutePlan};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +76,10 @@ pub(super) struct GuardPolicy {
     /// IKEv2, L2TP or PPTP. Absent in WireGuard and OpenVPN journals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     remote: Option<GuardRemote>,
+    /// Other VPN software found at Connect: what may leave through each
+    /// tunnel, if anything. Absent in older journals.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_vpns: Vec<OtherVpn>,
 }
 
 /// What an IKEv2, L2TP or PPTP session adds to the guard.
@@ -211,6 +217,7 @@ impl GuardPolicy {
             prefix_sets: true,
             accounting: true,
             remote: None,
+            other_vpns: Vec::new(),
         };
         policy.validate()?;
         Ok(policy)
@@ -228,6 +235,7 @@ impl GuardPolicy {
             prefix_sets: true,
             accounting: true,
             remote: None,
+            other_vpns: Vec::new(),
         };
         policy.validate()?;
         Ok(policy)
@@ -254,6 +262,7 @@ impl GuardPolicy {
             prefix_sets: true,
             accounting: true,
             remote: Some(remote),
+            other_vpns: Vec::new(),
         };
         policy.validate()?;
         Ok(policy)
@@ -302,6 +311,13 @@ impl GuardPolicy {
             listen,
             split: false,
         });
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// The other VPNs pinned at Connect (`Backend::pin_other_vpns`).
+    pub fn with_other_vpns(mut self, pinned: Vec<OtherVpn>) -> Result<Self, EngineError> {
+        self.other_vpns = pinned;
         self.validate()?;
         Ok(self)
     }
@@ -398,6 +414,16 @@ impl GuardPolicy {
             }
             .map_err(|_| EngineError::InvalidConfiguration)?;
         }
+        if self.other_vpns.len() > MAX_FOUND
+            || !self.other_vpns.iter().all(OtherVpn::valid)
+            || self.other_vpns.iter().enumerate().any(|(position, vpn)| {
+                self.other_vpns[..position]
+                    .iter()
+                    .any(|other| other.interface == vpn.interface || other.index == vpn.index)
+            })
+        {
+            return Err(EngineError::InvalidConfiguration);
+        }
         if let Some(domains) = &self.domains
             && !super::domains::is_forwarder_address(domains.listen)
         {
@@ -429,6 +455,14 @@ impl GuardPolicy {
                     "elem": prefixes.iter().map(|prefix| element(*prefix)).collect::<Vec<_>>()}}),
                 );
             }
+        }
+        for (name, ipv4, prefixes) in self.other_vpn_sets() {
+            objects.push(
+                json!({"set": {"family": "inet", "table": table, "name": name,
+                "type": if ipv4 { "ipv4_addr" } else { "ipv6_addr" },
+                "flags": ["interval"],
+                "elem": prefixes.iter().map(|prefix| element(*prefix)).collect::<Vec<_>>()}}),
+            );
         }
         objects.push(
             json!({"chain": {"family": "inet", "table": table, "name": CHAIN,
@@ -534,6 +568,9 @@ impl GuardPolicy {
             for expressions in self.direct_dns_rules(id) {
                 rule("direct-dns", expressions);
             }
+            for expressions in self.other_vpn_dns_rules(id) {
+                rule("other-vpn-dns", expressions);
+            }
             for (protocol, port) in DNS_PORTS {
                 rule(
                     "dns",
@@ -543,6 +580,9 @@ impl GuardPolicy {
                     ],
                 );
             }
+        }
+        for (tag, expressions) in self.other_vpn_rules() {
+            rule(tag, expressions);
         }
         // Learned direct addresses leave the protected set; DNS stays blocked.
         let by_set = |name: &str, ipv4: bool| {
@@ -806,6 +846,145 @@ impl GuardPolicy {
         rules
     }
 
+    /// (name, ipv4, networks) for each family a reachable VPN was pinned with.
+    fn other_vpn_sets(&self) -> Vec<(String, bool, Vec<IpNet>)> {
+        let mut sets = Vec::new();
+        for (position, vpn) in self.other_vpns.iter().enumerate() {
+            for ipv4 in [true, false] {
+                let networks: Vec<IpNet> = vpn
+                    .reachable
+                    .iter()
+                    .flat_map(|open| &open.networks)
+                    .copied()
+                    .filter(|network| network.addr().is_ipv4() == ipv4)
+                    .collect();
+                if !networks.is_empty() {
+                    sets.push((other_vpn_set(position, ipv4), ipv4, networks));
+                }
+            }
+        }
+        sets
+    }
+
+    /// Other VPNs, after the DNS drops: a reachable one takes what it routed
+    /// at Connect, on the interface it had then; nothing else leaves through
+    /// any of them, whatever a later rule accepts. The drop goes by name, so
+    /// it also holds for an interface made anew.
+    ///
+    /// Tailscale's own encrypted packets leave outside the tunnel. A mark
+    /// proves nothing (CAP_NET_RAW is enough to set one), so the socket must
+    /// be root's as well, as tailscaled's are. They are TCP or UDP only, and
+    /// never DNS: that was dropped above. The daemon's cgroup is not matched:
+    /// nft pins a cgroup by number, which a restart of tailscaled changes.
+    fn other_vpn_rules(&self) -> Vec<(&'static str, Vec<Value>)> {
+        let mut rules = Vec::new();
+        let sets = self.other_vpn_sets();
+        for (position, vpn) in self.other_vpns.iter().enumerate() {
+            for ipv4 in [true, false] {
+                let name = other_vpn_set(position, ipv4);
+                if sets.iter().any(|(set, _, _)| *set == name) {
+                    rules.push((
+                        "other-vpn",
+                        vec![
+                            equal(meta("oif"), json!(vpn.index)),
+                            equal(meta("oifname"), json!(vpn.interface)),
+                            equal(
+                                payload(if ipv4 { "ip" } else { "ip6" }, "daddr"),
+                                json!(format!("@{name}")),
+                            ),
+                            json!({"accept": null}),
+                        ],
+                    ));
+                }
+            }
+            rules.push((
+                "other-vpn-blocked",
+                vec![
+                    equal(meta("oifname"), json!(vpn.interface)),
+                    json!({"drop": null}),
+                ],
+            ));
+        }
+        if self.tailscale_reachable() {
+            for protocol in [libc::IPPROTO_UDP, libc::IPPROTO_TCP] {
+                rules.push((
+                    "tailscale-transport",
+                    vec![
+                        equal(meta("l4proto"), json!(protocol)),
+                        equal(
+                            json!({"&": [meta("mark"), TAILSCALE_MARK_MASK]}),
+                            json!(TAILSCALE_BYPASS_MARK),
+                        ),
+                        equal(meta("skuid"), json!(0)),
+                        json!({"accept": null}),
+                    ],
+                ));
+            }
+        }
+        rules
+    }
+
+    fn tailscale_reachable(&self) -> bool {
+        self.other_vpns
+            .iter()
+            .any(|vpn| vpn.program == OtherVpnProgram::Tailscale && vpn.reachable.is_some())
+    }
+
+    /// The forwarder's own marked sockets may ask a reachable VPN's DNS
+    /// servers on that VPN's interface. tailscaled, which answers for its
+    /// tailnet, passes some names on to servers inside it: root's queries to
+    /// the pinned networks.
+    fn other_vpn_dns_rules(&self, id: Uuid) -> Vec<Vec<Value>> {
+        let mut rules = Vec::new();
+        let sets = self.other_vpn_sets();
+        for (position, vpn) in self.other_vpns.iter().enumerate() {
+            let on_link = || {
+                [
+                    equal(meta("oif"), json!(vpn.index)),
+                    equal(meta("oifname"), json!(vpn.interface)),
+                ]
+            };
+            for server in vpn.reachable.iter().flat_map(|open| &open.resolvers) {
+                for protocol in ["udp", "tcp"] {
+                    let mut rule = vec![equal(meta("mark"), json!(routing::table_id(id).get()))];
+                    rule.extend(on_link());
+                    rule.extend([
+                        equal(
+                            payload(if server.is_ipv4() { "ip" } else { "ip6" }, "daddr"),
+                            json!(server.to_string()),
+                        ),
+                        equal(payload(protocol, "dport"), json!(53)),
+                        json!({"accept": null}),
+                    ]);
+                    rules.push(rule);
+                }
+            }
+            if vpn.program != OtherVpnProgram::Tailscale {
+                continue;
+            }
+            for ipv4 in [true, false] {
+                let name = other_vpn_set(position, ipv4);
+                if !sets.iter().any(|(set, _, _)| *set == name) {
+                    continue;
+                }
+                for protocol in ["udp", "tcp"] {
+                    let mut rule = on_link().to_vec();
+                    rule.extend([
+                        equal(
+                            payload(if ipv4 { "ip" } else { "ip6" }, "daddr"),
+                            json!(format!("@{name}")),
+                        ),
+                        equal(payload(protocol, "dport"), json!(53)),
+                        equal(meta("skuid"), json!(0)),
+                        json!({"accept": null}),
+                    ]);
+                    rules.push(rule);
+                }
+            }
+        }
+        rules
+    }
+
     /// (name, ipv4, prefixes) for each non-empty interval set. A family whose
     /// whole space is protected needs no set: one rule matches the family.
     fn prefix_sets(&self) -> Vec<(&'static str, bool, Vec<IpNet>)> {
@@ -879,6 +1058,9 @@ impl GuardPolicy {
         for expressions in self.direct_dns_rules(id) {
             rule("direct-dns", expressions);
         }
+        for expressions in self.other_vpn_dns_rules(id) {
+            rule("other-vpn-dns", expressions);
+        }
         for (protocol, port) in DNS_PORTS {
             rule(
                 "dns",
@@ -893,6 +1075,14 @@ impl GuardPolicy {
     }
 }
 
+const OTHER_VPN_SET: &str = "other_vpn";
+
+/// The set of one VPN's pinned networks, by its place in the policy: an
+/// interface name may hold bytes a set name may not.
+fn other_vpn_set(position: usize, ipv4: bool) -> String {
+    format!("{OTHER_VPN_SET}{position}_{}", if ipv4 { 4 } else { 6 })
+}
+
 /// A set element for one prefix: a single address is listed bare.
 fn element(prefix: IpNet) -> Value {
     if prefix.prefix_len() == prefix.max_prefix_len() {
@@ -903,6 +1093,11 @@ fn element(prefix: IpNet) -> Value {
 }
 
 const PREFIX_SETS: [&str; 4] = ["protected4", "protected6", "blocked4", "blocked6"];
+
+fn is_prefix_set(name: &Value) -> bool {
+    name.as_str()
+        .is_some_and(|name| PREFIX_SETS.contains(&name) || name.starts_with(OTHER_VPN_SET))
+}
 
 /// The addresses an interval set's listing covers, as merged inclusive
 /// ranges. nft may list the same contents as prefixes, ranges or single
@@ -1580,7 +1775,7 @@ impl Snapshot {
                         .ok_or(EngineError::FirewallVerification)?;
                 }
             }
-            if is_set && PREFIX_SETS.contains(&value["name"].as_str().unwrap_or_default()) {
+            if is_set && is_prefix_set(&value["name"]) {
                 let ipv4 = value["type"] == "ipv4_addr";
                 let listed = value.remove("elem").unwrap_or(json!([]));
                 value.insert("elem".into(), coverage(&listed, ipv4)?);
@@ -1632,7 +1827,7 @@ impl Snapshot {
         let mut expected = policy.objects(id, index);
         for object in &mut expected {
             if let Some(set) = object.get_mut("set")
-                && PREFIX_SETS.contains(&set["name"].as_str().unwrap_or_default())
+                && is_prefix_set(&set["name"])
             {
                 let ipv4 = set["type"] == "ipv4_addr";
                 set["elem"] = coverage(&set["elem"], ipv4)?;

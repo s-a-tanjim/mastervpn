@@ -1,5 +1,9 @@
 use super::*;
 
+fn accepted<'a>(rules: impl Iterator<Item = &'a RuleMessage>, ipsec_idle: bool) -> bool {
+    foreign_rules(rules, ipsec_idle).is_some()
+}
+
 #[test]
 fn requires_complete_unique_standard_rules_during_running_verification() {
     let rules: Vec<_> = [(0, 255), (32766, 254), (32767, 253)]
@@ -13,13 +17,10 @@ fn requires_complete_unique_standard_rules_during_running_verification() {
             rule
         })
         .collect();
-    assert!(standard_rules(rules.iter(), false));
-    assert!(!standard_rules(rules[1..].iter(), false));
-    assert!(!standard_rules(rules[..1].iter(), false));
-    assert!(!standard_rules(
-        rules.iter().chain(rules[..1].iter()),
-        false
-    ));
+    assert!(accepted(rules.iter(), false));
+    assert!(!accepted(rules[1..].iter(), false));
+    assert!(!accepted(rules[..1].iter(), false));
+    assert!(!accepted(rules.iter().chain(rules[..1].iter()), false));
 }
 
 #[test]
@@ -43,15 +44,15 @@ fn tolerates_strongswans_rule_only_while_its_table_is_empty() {
         .map(|(priority, table)| rule(priority, table, None))
         .collect();
     rules.push(rule(220, 220, None));
-    assert!(standard_rules(rules.iter(), true));
-    assert!(!standard_rules(rules.iter(), false));
+    assert!(accepted(rules.iter(), true));
+    assert!(!accepted(rules.iter(), false));
     // Any other shape of rule 220 is still foreign.
     rules.pop();
     rules.push(rule(220, 220, Some(1)));
-    assert!(!standard_rules(rules.iter(), true));
+    assert!(!accepted(rules.iter(), true));
     rules.pop();
     rules.push(rule(220, 221, None));
-    assert!(!standard_rules(rules.iter(), true));
+    assert!(!accepted(rules.iter(), true));
 
     let mut route = RouteMessage::default();
     route.header.table = 220;
@@ -276,7 +277,11 @@ async fn incomplete_or_excessive_inspection_never_counts_as_an_empty_table() {
 /// every dumped route.
 fn reference_matches(routes: &[RouteMessage], index: u32, table: u32, wanted: &Wanted) -> bool {
     routes.len()
-        == wanted.expected.len() + wanted.blocked.len() + wanted.tunnel.len() + wanted.direct.len()
+        == wanted.expected.len()
+            + wanted.blocked.len()
+            + wanted.tunnel.len()
+            + wanted.direct.len()
+            + wanted.handed_back.len()
         && wanted.tunnel.iter().all(|address| {
             routes
                 .iter()
@@ -331,24 +336,23 @@ impl Family {
             routes.push(route_message(index, table, *address, host_length(*address)).unwrap());
         }
         for address in &self.direct {
-            routes.push(throw_route_message(table, *address).unwrap());
+            routes.push(throw_route_message(table, IpNet::from(*address)).unwrap());
         }
         routes
     }
 
     fn check(&self, routes: &[RouteMessage], index: u32, table: u32) -> (bool, bool) {
-        let expected: Vec<_> = self.expected.iter().collect();
-        let blocked: Vec<_> = self.blocked.iter().collect();
         let tunnel: Vec<_> = self.tunnel.iter().collect();
         let direct: Vec<_> = self.direct.iter().collect();
         let wanted = Wanted {
-            expected: &expected,
-            blocked: &blocked,
+            expected: &self.expected,
+            blocked: &self.blocked,
             tunnel: &tunnel,
             direct: &direct,
+            handed_back: &[],
         };
         (
-            table_matches(routes, index, table, &wanted),
+            table_matches(&routes.iter().collect::<Vec<_>>(), index, table, &wanted),
             reference_matches(routes, index, table, &wanted),
         )
     }
@@ -454,7 +458,7 @@ fn indexed_route_verification_accepts_and_refuses_exactly_what_the_pairwise_chec
                     Some(address) => address,
                     None => return,
                 };
-            routes[position] = throw_route_message(table, address).unwrap();
+            routes[position] = throw_route_message(table, IpNet::from(address)).unwrap();
         }),
         (
             "loopback device on detached routes",
@@ -538,26 +542,230 @@ fn route_verification_scales_with_learned_plus_dumped_routes() {
         begun.elapsed()
     );
     let last = routes.len() - 1;
-    routes[last] = throw_route_message(table, "192.0.2.1".parse().unwrap()).unwrap();
+    routes[last] = throw_route_message(table, "192.0.2.1/32".parse().unwrap()).unwrap();
     assert!(!family.check_indexed(&routes, index, table));
 }
 
 impl Family {
     fn check_indexed(&self, routes: &[RouteMessage], index: u32, table: u32) -> bool {
-        let expected: Vec<_> = self.expected.iter().collect();
-        let blocked: Vec<_> = self.blocked.iter().collect();
         let tunnel: Vec<_> = self.tunnel.iter().collect();
         let direct: Vec<_> = self.direct.iter().collect();
         table_matches(
-            routes,
+            &routes.iter().collect::<Vec<_>>(),
             index,
             table,
             &Wanted {
-                expected: &expected,
-                blocked: &blocked,
+                expected: &self.expected,
+                blocked: &self.blocked,
                 tunnel: &tunnel,
                 direct: &direct,
+                handed_back: &[],
             },
         )
+    }
+}
+
+fn default_rules(family: AddressFamily) -> Vec<RuleMessage> {
+    [(0, 255), (32766, 254), (32767, 253)]
+        .into_iter()
+        .map(|(priority, table)| foreign_rule(family, priority, table, None))
+        .collect()
+}
+
+/// A rule as the kernel lists one that software added: every attribute
+/// spelled out.
+fn foreign_rule(
+    family: AddressFamily,
+    priority: u32,
+    table: u32,
+    mark: Option<(u32, u32)>,
+) -> RuleMessage {
+    let mut rule = RuleMessage::default();
+    rule.header.family = family;
+    rule.header.action = RuleAction::ToTable;
+    rule.header.table = table as u8;
+    rule.attributes = vec![
+        RuleAttribute::Table(table),
+        RuleAttribute::SuppressPrefixLen(u32::MAX),
+        RuleAttribute::Priority(priority),
+        RuleAttribute::Protocol(RouteProtocol::Boot),
+    ];
+    if let Some((mark, mask)) = mark {
+        rule.attributes.push(RuleAttribute::FwMark(mark));
+        rule.attributes.push(RuleAttribute::FwMask(mask));
+    }
+    rule
+}
+
+fn tailscale_rules(family: AddressFamily) -> Vec<RuleMessage> {
+    let bypass = Some((0x80000, 0xff0000));
+    let mut unreachable = foreign_rule(family, 5250, 0, bypass);
+    unreachable.header.action = RuleAction::Unreachable;
+    vec![
+        foreign_rule(family, 5210, 254, bypass),
+        foreign_rule(family, 5230, 253, bypass),
+        unreachable,
+        foreign_rule(family, 5270, 52, None),
+    ]
+}
+
+#[test]
+fn tailscales_exact_rules_are_accepted_and_one_altered_field_is_not() {
+    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+        let mut rules = default_rules(family);
+        rules.extend(tailscale_rules(family));
+        let foreign = foreign_rules(rules.iter(), true).unwrap();
+        assert!(holds_tailscale(&foreign));
+        // During a session a part of them, as while tailscaled restarts, is
+        // still recognised; before one it is not its set.
+        let part = foreign_rules(rules[..rules.len() - 1].iter(), true).unwrap();
+        assert!(!holds_tailscale(&part));
+
+        type Alter = fn(&mut RuleMessage);
+        let alterations: [Alter; 7] = [
+            |rule| rule.header.flags = RuleFlags::Invert,
+            |rule| rule.header.action = RuleAction::Blackhole,
+            |rule| rule.header.dst_len = 8,
+            |rule| rule.header.tos = 4,
+            |rule| rule.attributes.push(RuleAttribute::Iifname("eth0".into())),
+            |rule| {
+                rule.attributes
+                    .retain(|a| !matches!(a, RuleAttribute::Priority(_)));
+                rule.attributes.push(RuleAttribute::Priority(5271));
+            },
+            |rule| {
+                rule.attributes
+                    .retain(|a| !matches!(a, RuleAttribute::FwMark(_) | RuleAttribute::FwMask(_)));
+                rule.attributes.push(RuleAttribute::FwMark(0x80000));
+                rule.attributes.push(RuleAttribute::FwMask(u32::MAX));
+            },
+        ];
+        for position in 3..rules.len() {
+            for alter in &alterations {
+                let mut changed = rules.clone();
+                alter(&mut changed[position]);
+                assert!(!accepted(changed.iter(), true), "rule {position}");
+            }
+        }
+        // An unknown rule beside them refuses, as it always did.
+        rules.push(foreign_rule(family, 100, 100, None));
+        assert!(!accepted(rules.iter(), true));
+    }
+}
+
+fn unicast(table: u32, index: u32, destination: &str) -> RouteMessage {
+    let prefix: IpNet = destination.parse().unwrap();
+    RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(prefix.addr(), prefix.prefix_len())
+        .unwrap()
+        .table_id(table)
+        .output_interface(index)
+        .build()
+}
+
+fn tunnel_link(index: u32, name: &str, kind: InfoKind) -> LinkMessage {
+    let mut link = LinkMessage::default();
+    link.header.index = index;
+    link.header.link_layer_type = LinkLayerType::None;
+    link.attributes = vec![
+        LinkAttribute::IfName(name.into()),
+        LinkAttribute::LinkInfo(vec![LinkInfo::Kind(kind)]),
+    ];
+    link
+}
+
+#[test]
+fn an_exit_node_conflicts_and_other_tunnels_are_found() {
+    let mut rules = default_rules(AddressFamily::Inet);
+    rules.extend(tailscale_rules(AddressFamily::Inet));
+    let mut inventory = Inventory {
+        rules,
+        routes: vec![
+            unicast(254, 2, "0.0.0.0/0"),
+            unicast(52, 5, "100.64.0.0/10"),
+            unicast(52, 5, "2001:db8:5::/48"),
+            unicast(254, 7, "198.51.100.0/24"),
+        ],
+    };
+    let mut tap = tunnel_link(8, "tap0", InfoKind::Tun);
+    tap.header.link_layer_type = LinkLayerType::Ether;
+    let links: Vec<_> = [
+        tunnel_link(5, "tailscale0", InfoKind::Tun),
+        tunnel_link(7, "wg0", InfoKind::Wireguard),
+        tap,
+    ]
+    .iter()
+    .map(link_view)
+    .collect();
+    assert!(!links[2].tunnel);
+    let found = inventory.other_vpns(&links);
+    assert_eq!(
+        found.iter().map(|vpn| &vpn.interface).collect::<Vec<_>>(),
+        ["tailscale0", "wg0"]
+    );
+    assert_eq!(found[0].destinations.len(), 2);
+    assert_eq!(inventory.exit_node(), Ok(()));
+    inventory.routes.push(unicast(52, 5, "::/0"));
+    assert_eq!(inventory.exit_node(), Err(EngineError::TailscaleExitNode));
+}
+
+#[test]
+fn a_yielded_network_leaves_the_tunnel_table_but_the_sessions_resolver_stays() {
+    let nets = |values: &[&str]| -> Vec<IpNet> {
+        values.iter().map(|value| value.parse().unwrap()).collect()
+    };
+    let plan =
+        RoutePlan::from_destinations(&nets(&["10.0.0.0/8", "198.51.100.0/25", "203.0.113.0/24"]))
+            .unwrap();
+    let yielded = Yield {
+        networks: nets(&["198.51.100.0/24"]),
+        resolvers: vec![
+            "198.51.100.53".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+        ],
+    };
+    assert_eq!(
+        yielded.destinations(&plan),
+        nets(&["10.0.0.0/8", "203.0.113.0/24", "198.51.100.53/32"])
+    );
+    assert_eq!(yielded.thrown(), nets(&["198.51.100.0/24"]));
+    // Without other VPNs the table is exactly the plan's.
+    assert_eq!(Yield::default().destinations(&plan), plan.destinations());
+
+    let table = table_id(Uuid::new_v4()).get();
+    let destinations = yielded.destinations(&plan);
+    let handed_back = yielded.thrown();
+    let mut routes: Vec<_> = destinations
+        .iter()
+        .map(|net| route_message(42, table, net.addr(), net.prefix_len()).unwrap())
+        .collect();
+    routes.push(throw_route_message(table, handed_back[0]).unwrap());
+    let wanted = Wanted {
+        expected: &destinations,
+        blocked: &[],
+        tunnel: &[],
+        direct: &[],
+        handed_back: &handed_back,
+    };
+    let matches = |routes: &[RouteMessage]| {
+        table_matches(&routes.iter().collect::<Vec<_>>(), 42, table, &wanted)
+    };
+    assert!(matches(&routes));
+    // Cleanup owns the thrown network like any throw route.
+    assert!(owns_blocked_route(routes.last().unwrap(), table));
+    routes.last_mut().unwrap().header.kind = RouteType::Unreachable;
+    assert!(!matches(&routes));
+}
+
+#[test]
+fn a_sessions_mark_is_never_one_of_tailscales() {
+    for id in [0x0008_1234u128, 0x0004_0000] {
+        assert!(carries_tailscale_mark(table_id(Uuid::from_u128(id)).get()));
+    }
+    assert!(!carries_tailscale_mark(
+        table_id(Uuid::from_u128(0x0018_0000)).get()
+    ));
+    for _ in 0..2000 {
+        assert!(!carries_tailscale_mark(table_id(session_id()).get()));
     }
 }

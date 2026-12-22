@@ -51,7 +51,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (27). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (28). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -62,9 +62,10 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (27). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":27,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":28,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
-- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
+- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
+- The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)).
 - `setLockdown {enabled, allowLan}` and `pauseLockdown {seconds}` (≤300; 0 ends a pause) are authorized like Connect and reply with the snapshot.
 - Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
 - `authentication` returns the prompt (≤1024 bytes) and the time left of a fixed 2-minute deadline; `answerAuthentication` takes ≤4096 bytes, no NUL, and acknowledges repeats without resending. Prompts and answers never reach Status, logs or journals.
@@ -81,7 +82,7 @@ Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `inva
 - `crates/core/src/policy.rs` compiles full, profile or selected routes: at most 256 prefixes, all inside the peers' `AllowedIPs`, with a tunnel address per family.
 - A selection carrying most of public IPv4 but little of `2000::/3` also blocks IPv6 (all but `fe80::/10` and `ff00::/8`) with unreachable routes and guard drops, so apps fall back to IPv4.
 - Routes go into a per-session table with one inverted-mark rule per family at priority 10000. Encrypted tunnel packets carry the mark and use the main table, which is never edited. Addresses use `NOPREFIXROUTE`.
-- Preflight refuses custom policy rules, a non-empty table and strict IPv4 `rp_filter`.
+- Preflight refuses policy rules it does not recognise exactly (`RECOGNISED_RULES` in `crates/core/src/other_vpn.rs`: an idle strongSwan and Tailscale), a non-empty table and strict IPv4 `rp_filter`.
 - `wg setconf <name> /dev/stdin`; helpers (`wg`, `nft`) get 5 s, bounded output, a clean environment and a parent-death signal.
 - OpenVPN: the user's selection alone decides routing; server routes neither widen nor narrow it. A family the server gives no route for, while routing the other, is blocked.
 
@@ -93,6 +94,23 @@ One nftables `inet` table per session (`wireguard/firewall.rs`):
 - Output chain `local_dns`, priority 300: rejects the host's own off-tunnel DNS so resolvers fail over at once.
 - `count_sent`/`count_received` count traffic outside the tunnel (`statistics.direct`).
 - Flowtables are refused. Each change is one `nft` JSON transaction (5 s, 512 KiB, 4096 objects). Verification reads only the session's table and compares rules exactly; a tampered table is replaced by the blocking guard.
+
+## Other VPN software
+
+Prepare detects other VPNs itself (`crates/core/src/other_vpn.rs`, `wireguard/other_vpns.rs`), and pins them by interface index and networks in the guard policy, which the journal and every retry keep.
+
+| | Tailscale | Any other tunnel |
+|---|---|---|
+| Recognised by | Its complete policy rules (5210, 5230, 5250 with mark `0x80000/0xff0000`; 5270) and routes in table 52 | A WireGuard or TUN link, not ours, with unicast routes in the main table |
+| Named in `otherVpns` | Its rule 5270 comes before the session's, so routing needs no change | The session's table gets a `throw` route per pinned network and leaves out the tunnel's routes inside it, except the session's own DNS servers |
+| Outer packets | Pass outside the tunnel: TCP or UDP, `meta mark & 0xff0000 == 0x80000` **and** `meta skuid 0`, never DNS ports | No exception: they follow the session's routes |
+
+- A name in `otherVpns` that is no such tunnel, has no networks or more than 1024 refuses Connect with `otherVpnChanged`. A tunnel that carries most of the Internet is this computer's uplink and is not listed.
+- Guard, after the DNS drops: `accept` for `oif <index> oifname <name>` to the set `other_vpn<n>_4/6` of a reachable VPN, then `drop` for `oifname <name>` of every detected one, in every routing mode. The drop goes by name, so an interface made anew stays blocked.
+- DNS: only the forwarder's marked sockets reach a reachable VPN's own servers, on its interface. Tailscale's daemon may also ask servers inside its pinned networks (`skuid 0`), for split DNS of a tailnet. Port 53 only.
+- Refused at Prepare, and a failure while connected: a default route in table 52 (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns`, `otherDns`).
+- The health check compares each pinned VPN with what is there. New or changed networks, a new interface index or a missing tunnel set `changed` in `routing.otherVpns`; nothing new is let through before the next Connect. A VPN started during a session is not pinned: the guard blocks what the session protects, and the rest is ordinary direct traffic. An unrecognised policy rule still fails the session.
+- Lockdown's standing guard has no such exception.
 
 ## Lockdown
 
@@ -109,7 +127,7 @@ Link DNS goes through systemd-resolved's D-Bus API (`wireguard/dns.rs`):
 
 - 1 to 16 profile servers inside the tunnel routes; no fallback resolver.
 - Only `/run/dbus/system_bus_socket`, with root peer checks; bus daemon and resolved must share the controller's namespaces (hence `CAP_SYS_PTRACE` for `/proc/<pid>/ns`).
-- Preflight needs resolved in `stub` or `static` mode, no DNS-over-TLS and no foreign catch-all `.` domain.
+- Preflight needs resolved in `stub` or `static` mode, no DNS-over-TLS and no foreign catch-all `.` domain. Other domains on other links are no conflict.
 - The owned link gets the servers or forwarder, the `~.` route-only domain, default route, and no LLMNR/mDNS. Calls have 5 s; an uncertain write requires recovery.
 
 Hostname endpoints need `allowBootstrapDns`. Prepare resolves once with `ResolveHostname` (no search expansion), before the guard; 1 to 64 usable addresses, first one pinned with the profile port for the whole session; 5 s per lookup, 10 s total; failure is `endpointResolutionFailed`. OpenVPN resolves only the selected remote.
@@ -137,8 +155,8 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 `dns.split` (desktop default **This network**) or `dns.blockAppDns` starts the forwarder without rules.
 
-- Order: user rules, VPN-assigned names (tunnel), this computer's search domains (direct), CNAME targets, reverse names by route plan, "everything else".
-- Own servers come from resolved's `DNSEx` for every other link (port 53, no loopback). Direct queries use sockets bound to that link with the session mark; `direct_dns4/6` admit only marked queries.
+- Order: user rules, other VPNs' domains (their own servers or no one), VPN-assigned names (tunnel), this computer's search domains (direct), CNAME targets, reverse names by route plan, "everything else".
+- Own servers come from resolved's `DNSEx` for every other link except other VPNs' (port 53, no loopback). Direct queries use sockets bound to that link with the session mark; `direct_dns4/6` admit only marked queries.
 - Block app DNS refuses the 16 hosts in `APP_DNS_HOSTS`.
 - OpenVPN may swap the server's DNS for up to 16 of the user's (`dns.servers`); none usable is `dnsMissing`.
 

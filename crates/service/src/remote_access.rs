@@ -1,5 +1,6 @@
 //! IKEv2, L2TP and PPTP connect requests, checked the same way on every
 //! platform before a platform engine sees them.
+use crate::other_vpns::OtherVpns;
 use mastervpn_core::{
     domain::DomainRules,
     model::DnsChoice,
@@ -7,7 +8,7 @@ use mastervpn_core::{
     remote_access::{Platform, RemoteAccessProfile, RemoteProtocol, credential_ok},
 };
 use mastervpn_ipc::{DomainSelection, RemoteAccessInput};
-use std::{net::IpAddr, time::SystemTime};
+use std::{net::IpAddr, sync::Arc, time::SystemTime};
 use zeroize::Zeroizing;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -20,7 +21,7 @@ pub enum RequestError {
     Credentials,
     #[error("The server is a name and no lookup was allowed.")]
     BootstrapDns,
-    #[error("The destinations, names or DNS choice are not valid.")]
+    #[error("The destinations, names, DNS choice or other VPNs are not valid.")]
     Routing,
 }
 
@@ -35,6 +36,8 @@ pub struct Request {
     /// Compiled name rules, with this computer's networks wired direct when allowed.
     pub domains: Option<DomainRules>,
     pub local: Vec<ipnet::IpNet>,
+    /// Other VPN software to keep reachable. Linux only.
+    pub(crate) other_vpns: Arc<OtherVpns>,
     pub allow_bootstrap_dns: bool,
     /// The server's address: the profile's, or the one lookup's answer,
     /// kept for every retry of this connection.
@@ -59,6 +62,12 @@ impl Request {
         if let Some(reason) = profile.unsupported_on(platform) {
             return Err(RequestError::Unsupported(reason));
         }
+        if platform != Platform::Linux && !input.other_vpns.is_empty() {
+            return Err(RequestError::Unsupported(
+                "Keeping other VPNs reachable is not supported by this controller yet.",
+            ));
+        }
+        let other_vpns = OtherVpns::new(input.other_vpns).ok_or(RequestError::Routing)?;
         if profile.requires_password() {
             if !credential_ok(&input.username) || !credential_ok(&input.password) {
                 return Err(RequestError::Credentials);
@@ -117,7 +126,10 @@ impl Request {
                     .map_err(|_| RequestError::Routing)?
                     .with_fixed(&local),
             ),
-            None if dns.split || dns.block_app_dns => Some(DomainRules::none(&local)),
+            // The forwarder also sends another VPN's names to its servers.
+            None if dns.split || dns.block_app_dns || !other_vpns.allowed().is_empty() => {
+                Some(DomainRules::none(&local))
+            }
             None => None,
         };
         Ok(Self {
@@ -127,6 +139,7 @@ impl Request {
             dns,
             domains,
             local,
+            other_vpns,
             allow_bootstrap_dns: input.allow_bootstrap_dns,
             server: profile_server,
             username: input.username,
@@ -161,12 +174,30 @@ mod tests {
             source: Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: false,
             allow_lan: false,
+            other_vpns: Vec::new(),
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             domains: None,
             dns: None,
             username: Zeroizing::new("alice".into()),
             password: Zeroizing::new("secret".into()),
         }
+    }
+
+    #[test]
+    fn other_vpns_are_checked_and_only_linux_takes_them() {
+        let request = |names: &[&str], platform| {
+            let mut input = input(document("L2TP", "192.0.2.1"));
+            input.other_vpns = names.iter().map(|name| (*name).into()).collect();
+            Request::parse(input, &[], platform)
+        };
+        let accepted = request(&["tailscale0"], Platform::Linux).unwrap();
+        assert_eq!(accepted.other_vpns.allowed(), ["tailscale0"]);
+        // Their names need the forwarder.
+        assert!(accepted.domains.is_some());
+        assert!(request(&[], Platform::Linux).unwrap().domains.is_none());
+        assert!(request(&["mvpn0"], Platform::Linux).is_err());
+        assert!(request(&["tailscale0"], Platform::Windows).is_err());
+        assert!(request(&["tailscale0"], Platform::MacOs).is_err());
     }
 
     fn document(protocol: &str, server: &str) -> serde_json::Value {

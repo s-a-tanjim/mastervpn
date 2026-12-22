@@ -1,13 +1,16 @@
 //! Who put an entry on this computer, judged from its table, protocol and
 //! interface. The interface decides first: software that brings its own
 //! interface owns what leaves through it, whoever installed the route.
-use mastervpn_core::model::{HostOwner, HostRouteOrigin};
+use mastervpn_core::{
+    model::{HostOwner, HostRouteOrigin},
+    other_vpn::FORWARDER_RANGE,
+};
 use std::net::IpAddr;
 
 /// The DNS forwarder of a session listens inside this network
 /// (docs/ARCHITECTURE.md, section 7).
 pub(super) fn is_forwarder(server: IpAddr) -> bool {
-    matches!(server, IpAddr::V4(address) if address.octets()[..2] == [127, 77])
+    matches!(server, IpAddr::V4(address) if address.octets()[..2] == FORWARDER_RANGE)
 }
 
 fn from_origin(origin: HostRouteOrigin) -> HostOwner {
@@ -24,21 +27,14 @@ fn from_origin(origin: HostRouteOrigin) -> HostOwner {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) mod linux {
     use super::*;
-    use mastervpn_core::model::HostMark;
-
-    // What the Linux controller writes. The values are journal schema 2 of
-    // crates/service/src/wireguard/routing.rs (`table_id`, `PROTOCOL`).
-    const SESSION_TABLE: u32 = 0x6d00_0000;
-    const SESSION_TABLE_MASK: u32 = 0xff00_0000;
-    const SESSION_PROTOCOL: u8 = 253;
-    /// WireGuard, OpenVPN, IKEv2 and PPP links, as in
-    /// crates/service/src/linux.rs.
-    const SESSION_LINKS: [&str; 4] = ["mvpn", "mvpt", "mvpi", "mvpp"];
-
-    /// Tailscale's table and firewall marks (tailscale/net/tsaddr, router).
-    const TAILSCALE_TABLE: u32 = 52;
-    const TAILSCALE_MARK_MASK: u32 = 0x00ff_0000;
-    const TAILSCALE_MARKS: [u32; 2] = [0x0004_0000, 0x0008_0000];
+    use mastervpn_core::{
+        model::HostMark,
+        other_vpn::{
+            OtherVpnProgram, SESSION_LINKS, SESSION_PROTOCOL, SESSION_TABLE, SESSION_TABLE_MASK,
+            TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK, TAILSCALE_SUBNET_MARK, TAILSCALE_TABLE,
+            named_program,
+        },
+    };
 
     pub(crate) fn origin(protocol: u8) -> HostRouteOrigin {
         // rtnetlink.h, RTPROT_*.
@@ -63,10 +59,12 @@ pub(super) mod linux {
         };
         if SESSION_LINKS.iter().any(|link| name.starts_with(link)) {
             Some(HostOwner::MasterVpn)
-        } else if name.starts_with("tailscale") {
-            Some(HostOwner::Tailscale)
-        } else if name.starts_with("sdwan") {
-            Some(HostOwner::Twingate)
+        } else if let Some(program) = named_program(name) {
+            match program {
+                OtherVpnProgram::Tailscale => Some(HostOwner::Tailscale),
+                OtherVpnProgram::Twingate => Some(HostOwner::Twingate),
+                OtherVpnProgram::Unknown => None,
+            }
         } else if name == "docker0" || name == "docker_gwbridge" || docker_bridge(name) {
             Some(HostOwner::Docker)
         } else if name.starts_with("virbr") {
@@ -90,7 +88,8 @@ pub(super) mod linux {
 
     pub(crate) fn rule(table: Option<u32>, mark: Option<HostMark>, protocol: u8) -> HostOwner {
         let marked = mark.is_some_and(|mark| {
-            mark.mask == TAILSCALE_MARK_MASK && TAILSCALE_MARKS.contains(&mark.value)
+            mark.mask == TAILSCALE_MARK_MASK
+                && [TAILSCALE_BYPASS_MARK, TAILSCALE_SUBNET_MARK].contains(&mark.value)
         });
         if table.is_some_and(|table| is_session(table, protocol)) {
             HostOwner::MasterVpn

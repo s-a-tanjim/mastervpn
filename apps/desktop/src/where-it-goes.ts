@@ -5,6 +5,7 @@ import {
   type HostAnswer,
   type HostRouting,
 } from "./host-routes";
+import type { OtherVpn } from "./other-vpns";
 import {
   FALLBACK,
   contains,
@@ -47,7 +48,8 @@ export function readQuestion(text: string): Question | null {
 }
 
 export type Leaves = {
-  to: "tunnel" | "direct" | "blocked" | "local" | "none";
+  /** "other": another program's VPN, see `WhereItGoes.other`. */
+  to: "tunnel" | "direct" | "blocked" | "local" | "none" | "other";
   /** What part of the traffic; absent for all of it. */
   scope?: "IPv4" | "IPv6" | "local addresses" | "other addresses";
 };
@@ -58,7 +60,9 @@ export type WhereItGoes = {
   /** The group that holds the entry, when it was not typed. */
   group?: string;
   /** Whose DNS answers; null for an address, which is not looked up. */
-  resolver: "tunnel" | "network" | "blocked" | null;
+  resolver: "tunnel" | "network" | "blocked" | "other" | null;
+  /** The other VPN that takes the address or the name. */
+  other?: OtherVpn;
   /** Empty when nothing leaves. */
   leaves: Leaves[];
   /** For an address: what this computer does with it without a session. */
@@ -81,6 +85,7 @@ export type WhereFacts = {
   allowLan: boolean;
   /** Null while it is unknown. */
   host: HostRouting | null;
+  others: Array<{ vpn: OtherVpn; names: string[] }>;
 };
 
 /** The network a reverse lookup asks about; mirrors `reverse_network`. */
@@ -116,7 +121,7 @@ function families(
 /**
  * Where a name or an address goes in a session with this plan. Names follow
  * the controller's order (docs/ARCHITECTURE.md, section 7): refused app DNS,
- * the longest name on the map, the session's own names, reverse lookups by
+ * the longest name on the map, other VPNs' names, the session's own, reverse lookups by
  * their address, then everything else. CNAME ties exist only in a session,
  * so they are not known here.
  */
@@ -125,11 +130,30 @@ export function whereItGoes(
   facts: WhereFacts,
 ): WhereItGoes {
   const { compiled, directDns, host } = facts;
+  const session = new SessionRouting(
+    host,
+    compiled,
+    facts.allowLan,
+    facts.others
+      .filter(({ vpn }) => vpn.reachable)
+      .map(({ vpn }) => vpn.interface),
+  );
   if (question.kind === "address") {
-    const session = new SessionRouting(host, compiled, facts.allowLan);
     const now = host && host.lookup(question.address);
     const { rule, group } = session.entry(question.address);
     const after = session.answer(question.address, now).kind;
+    const other = facts.others.find(
+      ({ vpn }) => now?.kind === "via" && now.route.interface === vpn.interface,
+    )?.vpn;
+    // A blocked one's networks may still be the map's.
+    if (other && after !== "tunnel")
+      return {
+        row: other.id,
+        other,
+        resolver: null,
+        leaves: [{ to: after === "via" ? "other" : after }],
+        now,
+      };
     return {
       row: rule,
       group,
@@ -176,6 +200,16 @@ export function whereItGoes(
     const longest = (names: string[]) =>
       matchName(new Map(names.map((text) => [text, true])), name)?.name
         .length ?? 0;
+    const { vpn: other } =
+      facts.others
+        .map(({ vpn, names }) => ({ vpn, length: longest(names) }))
+        .filter(({ length }) => length > 0)
+        .sort((a, b) => b.length - a.length)[0] ?? {};
+    if (other)
+      return {
+        ...answer(other.id, other.reachable ? "other" : "blocked", []),
+        other,
+      };
     const vpn = longest(facts.vpnNames);
     const network = longest(facts.networkNames);
     if (network > vpn)
@@ -196,11 +230,7 @@ export function whereItGoes(
         const route = parsePrefix(text)!;
         return contains(route, reverse) || contains(reverse, route);
       });
-      const { rule, group } = new SessionRouting(
-        host,
-        compiled,
-        facts.allowLan,
-      ).entry(reverse);
+      const { rule, group } = session.entry(reverse);
       return answer(rule, tunneled ? "tunnel" : directDns, [], group);
     }
   }

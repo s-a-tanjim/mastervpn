@@ -232,13 +232,13 @@ fn rejects_malformed_dbus_dns_records_and_nonstandard_transports() {
 #[test]
 fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains() {
     for mode in ["stub", "static"] {
-        check_context(mode, "yes", "no", &[], 0).unwrap();
+        check_context(mode, "yes", "no", &[], 0, |_| None).unwrap();
     }
-    assert!(check_context("foreign", "yes", "no", &[], 0).is_err());
-    assert!(check_context("uplink", "yes", "no", &[], 0).is_err());
-    assert!(check_context("stub", "no", "no", &[], 0).is_err());
-    assert!(check_context("stub", "yes", "yes", &[], 0).is_err());
-    assert!(check_context("stub", "yes", "opportunistic", &[], 0).is_err());
+    assert!(check_context("foreign", "yes", "no", &[], 0, |_| None).is_err());
+    assert!(check_context("uplink", "yes", "no", &[], 0, |_| None).is_err());
+    assert!(check_context("stub", "no", "no", &[], 0, |_| None).is_err());
+    assert!(check_context("stub", "yes", "yes", &[], 0, |_| None).is_err());
+    assert!(check_context("stub", "yes", "opportunistic", &[], 0, |_| None).is_err());
     for domains in [
         vec![(7, ".".into(), true)],
         vec![(7, ".".into(), false)],
@@ -246,9 +246,9 @@ fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains(
         vec![(42, ".".into(), false)],
         vec![(-1, "corp.example".into(), false)],
     ] {
-        assert!(check_context("stub", "yes", "no", &domains, 42).is_err());
+        assert!(check_context("stub", "yes", "no", &domains, 42, |_| None).is_err());
     }
-    check_context("stub", "yes", "no", &[(42, ".".into(), true)], 42).unwrap();
+    check_context("stub", "yes", "no", &[(42, ".".into(), true)], 42, |_| None).unwrap();
     // Ordinary DHCP search and split-DNS routing domains on other links, or
     // global ones, remain: the guard blocks their off-tunnel queries.
     check_context(
@@ -262,8 +262,68 @@ fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains(
             (42, ".".into(), true),
         ],
         42,
+        |_| None,
     )
     .unwrap();
+}
+
+#[test]
+fn a_catch_all_of_other_software_is_named_and_its_own_domains_are_not_a_conflict() {
+    let interface = |index| (index == 7).then(|| "tailscale0".to_owned());
+    // MagicDNS alone: route-only domains, no root.
+    let magic = vec![
+        (7, "example-tailnet.ts.net".into(), false),
+        (7, "ts.net".into(), true),
+        (7, "64.100.in-addr.arpa".into(), true),
+    ];
+    check_context("stub", "yes", "no", &magic, 0, interface).unwrap();
+    // "Override local DNS" adds the root.
+    let mut overriding = magic;
+    overriding.push((7, ".".into(), true));
+    assert_eq!(
+        check_context("stub", "yes", "no", &overriding, 0, interface),
+        Err(EngineError::TailscaleDns)
+    );
+    assert_eq!(
+        check_context("stub", "yes", "no", &[(8, ".".into(), true)], 0, interface),
+        Err(EngineError::OtherDns)
+    );
+    assert_eq!(
+        check_context("stub", "yes", "no", &[(0, ".".into(), true)], 0, interface),
+        Err(EngineError::DnsConflict)
+    );
+}
+
+#[test]
+fn another_vpns_servers_are_its_own_and_never_this_computers() {
+    let servers = vec![
+        (2, libc::AF_INET, vec![192, 0, 2, 53], 53, String::new()),
+        (7, libc::AF_INET, vec![198, 51, 100, 53], 53, String::new()),
+    ];
+    let domains = vec![
+        (2, "lan".into(), false),
+        (7, "corp.example.com".into(), true),
+        (7, ".".into(), true),
+    ];
+    let links = links_from(servers.clone(), domains.clone());
+    assert_eq!(links[1].index, 7);
+    assert_eq!(
+        links[1].servers,
+        ["198.51.100.53".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(links[1].domains, ["corp.example.com"]);
+    let by_index = ordinary_from(servers.clone(), domains.clone(), &[9, 7], |_| {
+        Some("eth0".into())
+    });
+    // Or by its name, when it was not there at Connect.
+    let by_name = ordinary_from(servers, domains, &[9], |link| {
+        Some(if link == 7 { "tailscale0" } else { "eth0" }.into())
+    });
+    for (servers, names) in [by_index, by_name] {
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].index, 2);
+        assert_eq!(names, ["lan"]);
+    }
 }
 
 #[test]
@@ -377,7 +437,7 @@ fn ordinary_servers_come_from_every_link_but_the_tunnel() {
             (0, "global.example".into(), false),
             (2, ".".into(), true),
         ],
-        9,
+        &[9],
         |index| (index != 7).then(|| format!("eth{index}")),
     );
     assert_eq!(

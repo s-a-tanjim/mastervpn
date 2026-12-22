@@ -1031,6 +1031,7 @@ mod tests {
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan,
+            other_vpns: Vec::new(),
             destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
             domains: None,
             dns: None,

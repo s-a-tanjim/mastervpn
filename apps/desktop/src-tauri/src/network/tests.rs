@@ -20,6 +20,7 @@ struct Fake {
     available: bool,
     protocols: Vec<mastervpn_core::model::Protocol>,
     destinations: Mutex<Option<Vec<String>>>,
+    other_vpns: Mutex<Vec<String>>,
     domains: Mutex<Option<mastervpn_ipc::DomainSelection>>,
 }
 
@@ -30,6 +31,7 @@ impl Fake {
             calls: Mutex::new(vec![]),
             available,
             destinations: Mutex::new(None),
+            other_vpns: Mutex::default(),
             domains: Mutex::new(None),
             protocols: if available {
                 vec![mastervpn_core::model::Protocol::WireGuard]
@@ -62,11 +64,13 @@ impl ControllerClient for Fake {
                 allow_bootstrap_dns,
                 destinations,
                 allow_lan: _,
+                other_vpns,
                 domains,
                 dns: _,
             } => {
                 assert!(profile_revision > 0);
                 *self.destinations.lock().unwrap() = destinations;
+                *self.other_vpns.lock().unwrap() = other_vpns;
                 *self.domains.lock().unwrap() = domains;
                 assert!(source.contains("PrivateKey = AQEBA"));
                 snapshot.session = Some(SessionIdentity {
@@ -156,6 +160,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                         allow_bootstrap_dns: false,
                         destinations: Some(destinations),
                         allow_lan: false,
+                        other_vpns: Vec::new(),
                         domains: None,
                     }),
                     &client
@@ -179,12 +184,14 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
             allow_bootstrap_dns: false,
             destinations: Some(selected.clone()),
             allow_lan: false,
+            other_vpns: vec!["wg0".into()],
             domains: None,
         };
         connect_with_input(state.clone(), id.clone(), Some(input), &client)
             .await
             .unwrap();
         assert_eq!(*client.destinations.lock().unwrap(), Some(selected.clone()));
+        assert_eq!(*client.other_vpns.lock().unwrap(), ["wg0"]);
         // A repeated Connect cannot replace a live session's reviewed choices.
         connect_with_input(
             state.clone(),
@@ -195,6 +202,7 @@ fn reviewed_wireguard_routes_preserve_stored_authorization_and_pin_an_active_sel
                 allow_bootstrap_dns: false,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
                 domains: None,
             }),
             &client,
@@ -248,6 +256,7 @@ fn domain_rules_are_checked_natively_and_sent_normalized_with_their_map() {
             allow_bootstrap_dns: false,
             destinations,
             allow_lan: false,
+            other_vpns: Vec::new(),
             domains: Some(domains),
         };
         let map = || Some(strings(&["10.8.0.0/24"]));
@@ -533,6 +542,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                         allow_bootstrap_dns: allow,
                         destinations: None,
                         allow_lan: false,
+                        other_vpns: Vec::new(),
                         domains: None,
                     }),
                     &client
@@ -558,6 +568,7 @@ fn wireguard_dns_review_requires_fresh_explicit_approval_and_stays_read_only() {
                 allow_bootstrap_dns: true,
                 destinations: None,
                 allow_lan: false,
+                other_vpns: Vec::new(),
                 domains: None,
             }),
             &client,

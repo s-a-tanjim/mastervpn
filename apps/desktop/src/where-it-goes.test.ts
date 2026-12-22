@@ -4,6 +4,7 @@ import type { HostNetwork, HostRoute, ProfileSummary } from "./bindings/models";
 import { APP_DNS_ROW, NETWORK_NAMES, VPN_NAMES } from "./dns-lens";
 import { APP_DNS_HOSTS, FIREFOX_CANARY, isAppDns } from "./dns-settings";
 import { HostRouting } from "./host-routes";
+import { otherVpns } from "./other-vpns";
 import {
   FALLBACK,
   compileRouting,
@@ -54,6 +55,7 @@ const facts = (
   vpnNamesPushed: false,
   allowLan: false,
   host: null,
+  others: [],
   ...rest,
 });
 const ask = (text: string, given: WhereFacts): WhereItGoes => {
@@ -243,6 +245,7 @@ describe("where an address goes", () => {
     ],
     rules: [],
     resolvers: [],
+    vpns: [],
     incomplete: false,
   };
   const host = new HostRouting(network);
@@ -279,6 +282,45 @@ describe("where an address goes", () => {
     expect(
       ask("192.168.7.9", facts(map, { host, allowLan: true })).leaves,
     ).toEqual([{ to: "direct" }]);
+  });
+
+  it("lets another VPN take its networks and names first", () => {
+    const vpn = {
+      interface: "wg0",
+      program: "unknown" as const,
+      destinations: ["198.51.100.0/24"],
+      everything: false,
+    };
+    const routing = new HostRouting({
+      ...network,
+      routes: [
+        ...network.routes,
+        route("198.51.100.0/24", { interface: "wg0" }),
+      ],
+      vpns: [vpn],
+    });
+    const given = (blocked: string[]) =>
+      facts(plan([["Office", "tunnel", "corp.example.com"]], "direct"), {
+        host: routing,
+        others: otherVpns(routing.host, blocked, true).map((other) => ({
+          vpn: other,
+          names: ["example.com"],
+        })),
+      });
+    expect(ask("198.51.100.8", given([]))).toMatchObject({
+      row: "other:wg0",
+      leaves: [{ to: "other" }],
+    });
+    expect(ask("nas.example.com", given([]))).toMatchObject({
+      row: "other:wg0",
+      resolver: "other",
+      leaves: [],
+    });
+    // A name on the map is the user's, whoever else claims it.
+    expect(ask("corp.example.com", given([])).row).toBe("Office");
+    const off = given(["interface:wg0"]);
+    expect(ask("198.51.100.8", off).leaves).toEqual([{ to: "blocked" }]);
+    expect(ask("nas.example.com", off).resolver).toBe("blocked");
   });
 
   it("answers from the map while this computer's routing is unknown", () => {

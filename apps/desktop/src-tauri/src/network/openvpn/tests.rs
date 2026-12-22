@@ -112,6 +112,7 @@ fn input() -> OpenVpnConnectInput {
         allow_bootstrap_dns: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
+        other_vpns: Vec::new(),
         domains: None,
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),

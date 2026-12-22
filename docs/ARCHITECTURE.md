@@ -143,6 +143,12 @@ The grid shows what each action does to each host resource, for WireGuard. OpenV
 - **Connected.** Every second the executor reads the link's byte counters (one netlink request). Every 5 s (`HEARTBEAT`), and at once when the kernel reports a link, address, route, rule or nftables change or systemd-resolved changes, it repeats the full check of guard, routes, addresses and DNS.
 - **Disconnect.** `reconcile` runs in reverse: switch the guard to blocking, clear DNS, remove rules, delete the link and confirm it is gone, confirm the table is empty, then remove the guard and clear the journal. After a failure the guard is *kept* and the journal stays. The next session gets a new random link name.
 
+### Other VPN software
+
+On Linux a session can run beside another program's VPN, such as Tailscale. The request names the interfaces to keep reachable; the controller detects other VPNs itself, refuses a name that is not one, and pins each by interface index and networks at Connect. The guard lets traffic out through a reachable one to those networks only, and drops everything through the others.
+
+Tailscale's own encrypted packets then **leave outside the tunnel**, to its peers and relays. The guard requires Tailscale's mark and a root socket together. Any other VPN's daemon has no exception: its packets go through the tunnel like all other traffic. Rules and limits: [Linux controller](linux-controller.md#other-vpn-software).
+
 ### Lockdown
 
 "Block traffic without VPN" adds a **standing guard**, the nftables table `mvpn_lockdown` (`wireguard/firewall/standing.rs`, driven by `wireguard/lockdown.rs`). Its postrouting chain drops everything except loopback, DHCP and DHCPv6 from root's and systemd-networkd's sockets, IPv6 neighbour discovery, the controller's own server-name lookups (mark `0x6d000000` from root's sockets, UDP port 53; a mark alone proves nothing, since CAP_NET_RAW may set it), and, when local networks are allowed, the private subnets this computer is attached to plus link-scope discovery. The local subnets follow the interfaces: the controller re-checks and, if needed, replaces the table every 5 s.
@@ -202,7 +208,8 @@ Where to start reading:
 | `apps/desktop/src/controller.ts` | UI state: status polling while active, idle or hidden. |
 | `apps/desktop/src/auto-connect.ts` | When to connect or disconnect automatically: one pure function. `auto-connect-runner.ts` gathers its facts, acts, and has the backend notify once when only the user can go on. |
 | `apps/desktop/src-tauri/src/network_identity.rs` | Which network this computer is on, for trusted networks. |
-| `apps/desktop/src-tauri/src/host_network.rs` | This computer's own routes, policy rules and DNS servers, for the Routing page. |
+| `apps/desktop/src-tauri/src/host_network.rs` | This computer's own routes, policy rules, DNS servers and other VPNs, for the Routing page. |
+| `crates/core/src/other_vpn.rs` | How other VPN software is recognised, for the controller and the desktop. |
 
 ## 5. Connection states
 

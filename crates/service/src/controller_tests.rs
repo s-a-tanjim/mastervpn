@@ -83,6 +83,7 @@ fn connect() -> Request {
         allow_bootstrap_dns: false,
         destinations: None,
         allow_lan: false,
+        other_vpns: Vec::new(),
         source: zeroize::Zeroizing::new(
             include_str!("../../../tests/fixtures/wireguard-test.conf")
                 .replace("vpn.example.com", "192.0.2.2"),
@@ -315,6 +316,7 @@ fn connect_openvpn() -> Request {
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),

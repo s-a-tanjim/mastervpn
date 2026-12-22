@@ -29,8 +29,11 @@ import { Issues } from "./RoutingIssues";
 
 export const APP_DNS_TITLE = "Block app DNS";
 
-/** How a wire is drawn: any VPN is the tunnel, the ordinary way is hollow. */
-export type Path = "vpn" | "direct" | "blocked" | "none";
+/**
+ * How a wire is drawn: any VPN of ours is the tunnel, the ordinary way is
+ * hollow, another program's VPN is neither.
+ */
+export type Path = "vpn" | "direct" | "other" | "blocked" | "none";
 export type ExitOption = { exit: ExitId; label: string };
 
 /** What the lens in use shows of a row; the rest of the row is the map's. */

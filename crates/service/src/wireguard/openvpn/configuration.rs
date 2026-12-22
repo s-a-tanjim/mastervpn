@@ -1,5 +1,6 @@
 use super::super::domains::{DomainState, LookupPolicy};
 use super::{EngineError, RoutePlan, TransportTarget};
+use crate::other_vpns::OtherVpns;
 use mastervpn_core::connection::RetryPolicy;
 use mastervpn_core::domain::DomainRules;
 use mastervpn_core::{openvpn::profile::OpenVpnProfile, policy::MAX_DESTINATIONS};
@@ -19,6 +20,8 @@ pub struct Configuration {
     target: OnceLock<TransportTarget>,
     pub(super) routes: RoutePlan,
     pub(super) domains: Option<Arc<DomainState>>,
+    /// Other VPN software to keep reachable.
+    pub(super) other_vpns: Arc<OtherVpns>,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
     pub(super) dns_servers: Vec<std::net::IpAddr>,
     username: Zeroizing<String>,
@@ -99,29 +102,38 @@ impl Configuration {
         if dns_servers.len() > 16 {
             return Err(EngineError::InvalidConfiguration);
         }
+        let other_vpns =
+            OtherVpns::new(input.other_vpns).ok_or(EngineError::InvalidConfiguration)?;
         let lookup = LookupPolicy {
             split: choice.split,
             block_app_dns: choice.block_app_dns,
         };
         // What the tunnel can carry is known once the server assigns
-        // addresses. Split DNS runs the forwarder even without domain rules.
+        // addresses. Split DNS runs the forwarder even without domain rules,
+        // and so do other VPNs, whose names go to their own servers.
         let rules = match input.domains {
             Some(selection) => Some(
                 DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
                     .map_err(|_| EngineError::InvalidConfiguration)?
                     .with_fixed(local),
             ),
-            None if lookup.split || lookup.block_app_dns => Some(DomainRules::none(local)),
+            None if lookup.split || lookup.block_app_dns || !other_vpns.allowed().is_empty() => {
+                Some(DomainRules::none(local))
+            }
             None => None,
         };
-        let domains =
-            rules.map(|rules| DomainState::with_lookup(rules, routes.clone(), None, lookup));
+        let domains = rules.map(|rules| {
+            let state = DomainState::with_lookup(rules, routes.clone(), None, lookup);
+            state.set_other_vpns(other_vpns.clone());
+            state
+        });
         Ok(Self {
             profile,
             remote: input.remote,
             target,
             routes,
             domains,
+            other_vpns,
             dns_servers,
             username: input.username,
             password: input.password,
@@ -143,6 +155,12 @@ impl Configuration {
                 )?
                 .with_split_dns(state.lookup().split),
             None => Ok(policy),
+        }
+    }
+    pub(super) fn session_routing(&self) -> mastervpn_core::connection::model::SessionRouting {
+        mastervpn_core::connection::model::SessionRouting {
+            other_vpns: self.other_vpns.summary(),
+            ..DomainState::session_routing(&self.routes, self.domains.as_deref(), &self.dns_servers)
         }
     }
     pub fn profile(&self) -> &OpenVpnProfile {
@@ -250,6 +268,7 @@ mod tests {
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
             allow_lan: false,
+            other_vpns: Vec::new(),
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),

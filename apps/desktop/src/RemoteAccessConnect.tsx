@@ -54,6 +54,7 @@ export function RemoteAccessConnect({
   options,
   routing = null,
   dns,
+  otherVpns,
   unavailable,
   onClose,
   onConnect,
@@ -61,6 +62,8 @@ export function RemoteAccessConnect({
   options: RemoteAccessConnectionOptions;
   routing?: ConnectRouting | null;
   dns: DnsChoice;
+  /** Interfaces of other VPN software to keep reachable. */
+  otherVpns: string[];
   unavailable: string;
   onClose: () => void;
   onConnect: (input: RemoteAccessConnectInput) => Promise<string | null>;
@@ -115,6 +118,7 @@ export function RemoteAccessConnect({
       expectedRevision: options.profile.revision,
       allowBootstrapDns: needsDns && allowDns,
       allowLan,
+      otherVpns,
       destinations: remoteDestinations(mode, ipv6, mapped, destinations),
       domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
       dns: { ...dns, servers: [...dns.servers] },

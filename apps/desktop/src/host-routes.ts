@@ -1,8 +1,9 @@
-import type {
-  HostNetwork,
-  HostOwner,
-  HostRoute,
-  HostRule,
+import {
+  SESSION_PRIORITY,
+  type HostNetwork,
+  type HostOwner,
+  type HostRoute,
+  type HostRule,
 } from "./bindings/models";
 import {
   FALLBACK,
@@ -24,9 +25,6 @@ export type HostAnswer =
   /** A blackhole, unreachable or prohibit route or rule. */
   | { kind: "blocked"; owner: HostOwner }
   | { kind: "none" };
-
-/** A session's rule on Linux: `PRIORITY` in wireguard/routing.rs. */
-const SESSION_PRIORITY = 10_000;
 
 const NONE: HostAnswer = { kind: "none" };
 const FAMILIES: readonly Family[] = [4, 6];
@@ -127,6 +125,14 @@ export class HostRouting {
   lookup(prefix: Prefix): HostAnswer {
     if (this.singleTable) return this.inTable(0, prefix, null) ?? NONE;
     return this.follow(this.rules, prefix);
+  }
+
+  /** Whether this answer leaves through another program's VPN. */
+  otherVpn(answer: HostAnswer | null): boolean {
+    return (
+      answer?.kind === "via" &&
+      this.host.vpns.some((vpn) => vpn.interface === answer.route.interface)
+    );
   }
 
   /** Whether a rule tried before a session's already decides. */
@@ -327,6 +333,8 @@ export class SessionRouting {
     private readonly host: HostRouting | null,
     private readonly compiled: CompiledRouting,
     private readonly allowLan: boolean,
+    /** The interfaces of other VPNs the session keeps reachable. */
+    private readonly reachable: readonly string[],
   ) {
     this.wired = compiled.wired.networks.map(({ value, ...placed }) => ({
       ...placed,
@@ -353,6 +361,14 @@ export class SessionRouting {
     return this.entries.longest(prefix)!.value;
   }
 
+  private ownExit(now: HostAnswer | null): boolean {
+    return (
+      now?.kind !== "via" ||
+      !this.host?.otherVpn(now) ||
+      this.reachable.includes(now.route.interface!)
+    );
+  }
+
   /** `now` is this computer's own answer for `prefix`, null when unknown. */
   answer(prefix: Prefix, now: HostAnswer | null): SessionAnswer {
     if (
@@ -361,8 +377,15 @@ export class SessionRouting {
         this.host?.decidedFirst(prefix) ||
         (this.allowLan && isLocalNetwork(now)))
     )
-      return now;
-    if (this.entry(prefix).exit === "tunnel") {
+      return this.ownExit(now) ? now : { kind: "blocked" };
+    const { exit } = this.entry(prefix);
+    // The routes of another VPN come first while it is reachable; the guard
+    // drops what would leave through it otherwise.
+    if (this.host?.otherVpn(now)) {
+      if (this.ownExit(now)) return now!;
+      if (exit !== "tunnel") return { kind: "blocked" };
+    }
+    if (exit === "tunnel") {
       // With one table a longer route of this computer still wins, and the
       // guard drops what it would send around the tunnel.
       const longer =
@@ -381,15 +404,17 @@ export class SessionRouting {
 
 /**
  * Where each destination of a profile's plan goes now and once connected,
- * and each network of this computer that connecting moves. Rows that change
+ * and each network of this computer that connecting moves or another VPN
+ * takes. Rows that change
  * come first, each part in map order.
  */
 export function compareRoutes(
   routing: HostRouting,
   compiled: CompiledRouting,
   allowLan: boolean,
+  reachable: readonly string[],
 ): RouteChange[] {
-  const session = new SessionRouting(routing, compiled, allowLan);
+  const session = new SessionRouting(routing, compiled, allowLan, reachable);
   const { wired, rest } = session;
 
   const rows = new Map<string, RouteChange>();
@@ -410,8 +435,13 @@ export function compareRoutes(
     const then = session.answer(prefix, now);
     const unreachable = now.kind === "none" && then.kind !== "tunnel";
     const changed = then.kind !== now.kind && !unreachable;
-    // Only the map's own destinations are listed without a change.
-    if (rule === null ? changed : rule !== FALLBACK || !unreachable)
+    // Only the map's own destinations and other VPNs' are listed without a
+    // change.
+    if (
+      rule === null
+        ? changed || routing.otherVpn(now)
+        : rule !== FALLBACK || !unreachable
+    )
       add({ rule, now, after: then, changed }, formatPrefix(prefix));
   };
 
@@ -434,4 +464,31 @@ export function compareRoutes(
     ...all.filter((row) => row.changed),
     ...all.filter((row) => !row.changed),
   ];
+}
+
+/** What a session makes of the networks another VPN takes. */
+export type OtherVpnOutcome = "own" | "tunnel" | "blocked";
+
+/**
+ * Where most of the networks behind `name` go, from the rows of
+ * `compareRoutes`; between equals, the one that reaches less. Null when no
+ * row leaves through that interface.
+ */
+export function otherVpnOutcome(
+  rows: readonly RouteChange[],
+  name: string,
+): OtherVpnOutcome | null {
+  const counts = { blocked: 0, tunnel: 0, own: 0 };
+  for (const { rule, destinations, now, after } of rows) {
+    if (rule === FALLBACK || now?.kind !== "via") continue;
+    if (now.route.interface !== name) continue;
+    const outcome =
+      after.kind === "tunnel" || after.kind === "blocked" ? after.kind : "own";
+    counts[outcome] += destinations.length;
+  }
+  const most = Math.max(...Object.values(counts));
+  if (most === 0) return null;
+  return (["blocked", "tunnel", "own"] as const).find(
+    (outcome) => counts[outcome] === most,
+  )!;
 }
