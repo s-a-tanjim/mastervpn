@@ -42,8 +42,14 @@ const USER: &str = "mastervpn-openconnect";
 /// The first release with the browser sign-in that ties the answer to the
 /// session that asked for it.
 const MIN_VERSION: (u32, u32) = (9, 1);
-/// TLS 1.2 or newer with AEAD ciphers. DTLS starts from the same string.
-const PRIORITY: &str = "NORMAL:-VERS-TLS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-SHA1:%COMPAT";
+/// TLS 1.2 or newer with AEAD ciphers and forward secrecy, and no signature
+/// over SHA-1. DTLS follows it only where the server negotiates; one that
+/// names a cipher gets that one (`OpenConnectDocument::dtls`).
+const PRIORITY: &str = "NORMAL:-VERS-TLS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-SHA1:-RSA:\
+                        -SIGN-RSA-SHA1:-SIGN-ECDSA-SHA1:%COMPAT";
+/// The name servers are told for this computer, in place of its own. It is also
+/// what openconnect's library says when it has none.
+const LOCAL_NAME: &str = "localhost";
 /// How long openconnect may take to log out.
 const LOGOUT: Duration = Duration::from_secs(3);
 
@@ -205,9 +211,9 @@ impl Attempt {
         };
         let mut text = Zeroizing::new(format!(
             "protocol={protocol}\n\
-             quiet\n\
              non-inter\n\
              no-proxy\n\
+             local-hostname={LOCAL_NAME}\n\
              gnutls-priority={PRIORITY}\n\
              force-dpd=30\n\
              reconnect-timeout=30\n\
@@ -252,7 +258,7 @@ impl Attempt {
             option("cafile", &files.add(authorities.as_bytes())?);
             text.push_str("no-system-trust\n");
         }
-        if section.tls_only {
+        if !section.dtls {
             text.push_str("no-dtls\n");
         }
         text.push_str(&match section.sign_in {
@@ -332,13 +338,21 @@ fn carry(channel: &OwnedFd, device: &OwnedFd, told: &Mutex<Told>) {
     }
 }
 
+type Cause = (FailureCode, &'static str);
+
 /// Why openconnect gave up, by a phrase of its own messages. They also hold
-/// text of the server's, so no message is ever logged or shown.
-const CAUSES: [(&str, FailureCode, &str); 13] = [
+/// text of the server's, which can imitate any of them, so no message is ever
+/// logged or shown, and none of these causes is tried again.
+const REFUSALS: [(&str, FailureCode, &str); 11] = [
     (
         "failed verification",
         FailureCode::CertificateRejected,
         "The server's certificate is not trusted.",
+    ),
+    (
+        "specified via --servercert match",
+        FailureCode::CertificateRejected,
+        "The server's key is not the pinned one.",
     ),
     (
         "User input required in non-interactive mode",
@@ -361,7 +375,12 @@ const CAUSES: [(&str, FailureCode, &str); 13] = [
         "The server asks for a web sign-in.",
     ),
     (
-        "SAML",
+        "When SAML authentication is complete",
+        FailureCode::SignInUnsupported,
+        "The server asks for a web sign-in.",
+    ),
+    (
+        "Unknown SAML method",
         FailureCode::SignInUnsupported,
         "The server asks for a web sign-in.",
     ),
@@ -375,6 +394,17 @@ const CAUSES: [(&str, FailureCode, &str); 13] = [
         FailureCode::UnsupportedConfiguration,
         "The server sends its users on to another server.",
     ),
+    (
+        "Failed to set GnuTLS priority string",
+        FailureCode::EngineFailed,
+        "The installed GnuTLS does not know the TLS settings.",
+    ),
+];
+const HOST_SCAN: &str = "The server wants to run a program that inspects this computer.";
+
+/// Causes that are tried again. They count only while no server was reached:
+/// until then the messages hold nothing of its, and no password was sent.
+const UNREACHED: [(&str, FailureCode, &str); 3] = [
     (
         "Failed to connect to host",
         FailureCode::PeerUnreachable,
@@ -390,28 +420,29 @@ const CAUSES: [(&str, FailureCode, &str); 13] = [
         FailureCode::PeerUnreachable,
         "The server cannot be reached.",
     ),
-    (
-        "Cookie was rejected",
-        FailureCode::Transport,
-        "The server ended the session.",
-    ),
-    (
-        "Session terminated by server",
-        FailureCode::Transport,
-        "The server ended the session.",
-    ),
 ];
-const HOST_SCAN: &str = "The server wants to run a program that inspects this computer.";
+/// A reached server that brought no tunnel up, for whatever reason: another
+/// attempt would send it the password again.
+const ENDED: Cause = (
+    FailureCode::AuthenticationRejected,
+    "The server ended the sign-in.",
+);
 
-/// openconnect's error output, read as it arrives and kept only as a cause.
-struct Errors {
+fn find(causes: &[(&str, FailureCode, &'static str)], line: &str) -> Option<Cause> {
+    causes
+        .iter()
+        .find(|(phrase, _, _)| line.contains(phrase))
+        .map(|(_, code, message)| (*code, *message))
+}
+
+/// One of openconnect's outputs, read as it arrives.
+struct Lines {
     pipe: io::PipeReader,
     /// The start of the line being read.
     line: Vec<u8>,
-    cause: Option<(FailureCode, &'static str)>,
 }
 
-impl Errors {
+impl Lines {
     const MAX_LINE: usize = 512;
 
     fn new(pipe: io::PipeReader) -> io::Result<Self> {
@@ -426,57 +457,107 @@ impl Errors {
         Ok(Self {
             pipe,
             line: Vec::new(),
-            cause: None,
         })
     }
 
-    fn drain(&mut self) {
+    /// Passes on each line that is there. With `last`, the end of the output
+    /// ends its last line.
+    fn drain(&mut self, last: bool, mut each: impl FnMut(&str)) {
         let mut buffer = [0; 4096];
         // A helper that never stops writing waits for the next look.
         for _ in 0..16 {
-            match self.pipe.read(&mut buffer) {
-                Ok(length) if length > 0 => self.take(&buffer[..length]),
-                _ => return,
+            let length = match self.pipe.read(&mut buffer) {
+                Ok(length) if length > 0 => length,
+                _ => break,
+            };
+            for byte in &buffer[..length] {
+                if *byte == b'\n' {
+                    self.end_line(&mut each);
+                } else if self.line.len() < Self::MAX_LINE {
+                    self.line.push(*byte);
+                }
             }
         }
-    }
-
-    fn take(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            if *byte == b'\n' {
-                self.end_line();
-            } else if self.line.len() < Self::MAX_LINE {
-                self.line.push(*byte);
-            }
+        if last {
+            self.end_line(&mut each);
         }
     }
 
-    /// The first cause stands: what follows it is its consequence.
-    fn end_line(&mut self) {
-        let line = String::from_utf8_lossy(&self.line);
-        if self.cause.is_none() {
-            self.cause = CAUSES
-                .iter()
-                .find(|(phrase, _, _)| line.contains(phrase))
-                .map(|(_, code, message)| (*code, *message));
+    fn end_line(&mut self, each: &mut impl FnMut(&str)) {
+        if !self.line.is_empty() {
+            each(&String::from_utf8_lossy(&self.line));
+            self.line.clear();
         }
-        self.line.clear();
+    }
+}
+
+/// What openconnect says, kept only as what follows from it.
+struct Output {
+    /// Its standard output: its own account of what it does. A server can add
+    /// lines here but take none away.
+    progress: Lines,
+    /// Its standard error, where a form's text appears too.
+    errors: Lines,
+    /// How it names the connection to the server's address.
+    connected: String,
+    /// A TLS server proved itself, so what follows may be its words.
+    reached: bool,
+    /// The first of each stands: what follows it is its consequence.
+    refusal: Option<Cause>,
+    unreached: Option<Cause>,
+}
+
+impl Output {
+    /// What openconnect may report before it has reached a server. Anything
+    /// else counts as reached, so a message this program does not know can
+    /// only prevent another attempt.
+    const BEFORE: [&str; 7] = [
+        "POST https://",
+        "GET https://",
+        "SSL negotiation with ",
+        "Failed to connect to ",
+        "Server certificate verify failed: ",
+        "Using client certificate ",
+        "Private key appears not to support RSA-PSS",
+    ];
+
+    fn new(progress: io::PipeReader, errors: io::PipeReader, server: IpAddr) -> io::Result<Self> {
+        Ok(Self {
+            progress: Lines::new(progress)?,
+            errors: Lines::new(errors)?,
+            connected: format!("Connected to {server}:"),
+            reached: false,
+            refusal: None,
+            unreached: None,
+        })
     }
 
-    fn failure(&mut self) -> FailureCode {
-        self.drain();
-        self.end_line();
-        let (code, message) = self
-            .cause
-            .unwrap_or((FailureCode::EngineFailed, "It gave no known reason."));
-        crate::log_error!("engine", "openconnect ended: {message}");
-        code
+    fn drain(&mut self, last: bool) {
+        self.progress.drain(last, |line| {
+            self.reached |= !line.starts_with(&self.connected)
+                && !Self::BEFORE.iter().any(|known| line.starts_with(known));
+        });
+        self.errors.drain(last, |line| {
+            self.refusal = self.refusal.or_else(|| find(&REFUSALS, line));
+            self.unreached = self.unreached.or_else(|| find(&UNREACHED, line));
+        });
+    }
+
+    /// Why no tunnel came up, once openconnect has ended.
+    fn failure(&mut self) -> Cause {
+        self.drain(true);
+        match (self.refusal, self.unreached) {
+            (Some(refusal), _) => refusal,
+            _ if self.reached => ENDED,
+            (None, Some(unreached)) => unreached,
+            (None, None) => (FailureCode::EngineFailed, "It gave no known reason."),
+        }
     }
 }
 
 struct Running {
     helper: Helper,
-    errors: Errors,
+    output: Output,
     channel: Arc<OwnedFd>,
     told: Arc<Mutex<Told>>,
     carrier: Option<JoinHandle<()>>,
@@ -552,8 +633,9 @@ impl OpenConnect {
         let number = far.as_raw_fd().to_string();
         let mut inherited = files.0;
         inherited.push(far);
+        let (progress, stdout) = io::pipe()?;
         let (errors, stderr) = io::pipe()?;
-        let errors = Errors::new(errors)?;
+        let output = Output::new(progress, errors, server)?;
         let device = device.try_clone()?;
         let helper = helpers::spawn(
             &self.program,
@@ -565,6 +647,7 @@ impl OpenConnect {
             Launch {
                 user: Some(self.user),
                 stdin: Some(attempt.answers()?),
+                stdout: Some(stdout.into()),
                 stderr: Some(stderr.into()),
                 inherited,
                 ..Launch::default()
@@ -583,7 +666,7 @@ impl OpenConnect {
             })?;
         Ok(Running {
             helper,
-            errors,
+            output,
             channel,
             told,
             carrier: Some(carrier),
@@ -594,15 +677,16 @@ impl OpenConnect {
     pub async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
         let mtu = self.mtu;
         let running = self.running.as_mut().ok_or(EngineError::NotRunning)?;
-        running.errors.drain();
+        running.output.drain(false);
         let failed = |code| Err(EngineError::RemoteFailure(code));
         if running.helper.exited().is_some() {
-            let code = running.errors.failure();
-            return failed(if running.up {
-                FailureCode::Transport
-            } else {
-                code
-            });
+            if lock(&running.told).tunnel.is_some() {
+                crate::log_error!("engine", "openconnect ended: The session is over.");
+                return failed(FailureCode::Transport);
+            }
+            let (code, message) = running.output.failure();
+            crate::log_error!("engine", "openconnect ended: {message}");
+            return failed(code);
         }
         let told = lock(&running.told);
         if told.malformed {
@@ -621,6 +705,15 @@ impl OpenConnect {
             describe(tunnel);
         }
         Ok(Some(report(tunnel, mtu)))
+    }
+
+    /// A server that takes the password and then says nothing gets no second
+    /// one either.
+    pub fn too_late(&self) -> FailureCode {
+        match &self.running {
+            Some(running) if running.output.reached => ENDED.0,
+            _ => FailureCode::PeerUnreachable,
+        }
     }
 
     pub fn page(&mut self) -> Option<Result<SignInPage, PageRefusal>> {

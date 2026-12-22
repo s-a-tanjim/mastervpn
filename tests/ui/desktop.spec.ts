@@ -1114,7 +1114,7 @@ test("an AnyConnect server is added with its group and browser sign-in", async (
   await expect(dialog.getByLabel("Client certificate")).toHaveCount(0);
   await dialog.getByLabel("Group", { exact: true }).fill("Staff");
   await dialog.getByLabel("Sign-in sites").fill("idp.example, *.idp.example");
-  await dialog.getByLabel("TLS only").click();
+  await dialog.getByLabel("DTLS").click();
   // GlobalProtect has no browser sign-in, so the choice goes back.
   const type = dialog.getByLabel("Type", { exact: true });
   await type.selectOption("GlobalProtect");
@@ -1143,7 +1143,7 @@ test("an AnyConnect server is added with its group and browser sign-in", async (
       signIn: "browser",
       authGroup: "Staff",
       signInSites: ["idp.example", "*.idp.example"],
-      tlsOnly: true,
+      dtls: true,
     },
   });
 });

@@ -803,11 +803,11 @@ fn openconnect_profiles_name_how_they_sign_in() {
 }
 
 #[test]
-fn globalprotect_and_fortinet_take_passwords_and_codes_over_tls_only() {
+fn globalprotect_and_fortinet_take_passwords_and_codes_over_tls_alone() {
     for protocol in ["GlobalProtect", "Fortinet"] {
         let plain = json!({ "port": 443, "signIn": "passwordAndCode" });
         let profile = parse(&openconnect(protocol, plain)).unwrap();
-        assert!(profile.openconnect().unwrap().tls_only);
+        assert!(!profile.openconnect().unwrap().dtls);
         for section in [
             json!({ "port": 443, "signIn": "browser" }),
             json!({ "port": 443, "signIn": "certificate",
@@ -816,13 +816,29 @@ fn globalprotect_and_fortinet_take_passwords_and_codes_over_tls_only() {
                 "clientCertificate": P256_CERT, "clientKey": P256_KEY }),
             json!({ "port": 443, "signIn": "password", "authGroup": "staff" }),
             json!({ "port": 443, "signIn": "password", "path": "portal" }),
+            json!({ "port": 443, "signIn": "password", "dtls": true }),
         ] {
+            let source = Zeroizing::new(openconnect(protocol, section.clone()).to_string());
             assert!(
-                parse(&openconnect(protocol, section.clone())).is_err(),
+                RemoteAccessProfile::parse_with(source, true).is_err(),
                 "{section}"
             );
         }
     }
+}
+
+#[test]
+fn dtls_is_off_unless_the_profile_turns_it_on_with_consent() {
+    let section = json!({ "port": 443, "signIn": "password" });
+    let profile = parse(&openconnect("AnyConnect", section.clone())).unwrap();
+    assert!(!profile.openconnect().unwrap().dtls && !profile.summary().legacy_crypto);
+    let mut with_dtls = section;
+    with_dtls["dtls"] = json!(true);
+    let value = openconnect("AnyConnect", with_dtls);
+    assert!(message(&value).contains("aes-cbc, sha1"));
+    let consented =
+        RemoteAccessProfile::parse_with(Zeroizing::new(value.to_string()), true).unwrap();
+    assert!(consented.openconnect().unwrap().dtls && consented.summary().legacy_crypto);
 }
 
 #[test]
@@ -877,13 +893,18 @@ fn openconnect_settings_change_but_not_the_sign_in() {
     let section = settings.openconnect.as_mut().unwrap();
     section.path = Some("/staff".into());
     section.auth_group = Some(" Staff ".into());
-    section.tls_only = true;
+    section.dtls = true;
     settings.port = Some(8443);
     let edited = profile.with_settings(&settings).unwrap();
     let section = edited.openconnect().unwrap();
     assert_eq!(section.path.as_deref(), Some("staff"));
     assert_eq!(section.auth_group.as_deref(), Some("Staff"));
-    assert!(section.tls_only && section.port == 8443);
+    assert!(section.dtls && section.port == 8443);
+    // The edit was the consent, stored with the profile until the next one.
+    assert!(!profile.summary().legacy_crypto && edited.summary().legacy_crypto);
+    settings.openconnect.as_mut().unwrap().dtls = false;
+    let edited = edited.with_settings(&settings).unwrap();
+    assert!(!edited.summary().legacy_crypto);
     settings.openconnect.as_mut().unwrap().sign_in = OpenConnectSignIn::Password;
     assert!(profile.with_settings(&settings).is_err());
     settings.openconnect = None;

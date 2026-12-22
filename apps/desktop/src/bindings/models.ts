@@ -95,8 +95,9 @@ export type ProfileSummary = {
   routing: RoutingMode;
   warnings: Array<string>;
   /**
-   * OpenVPN only: the user opted in to non-AEAD data-channel algorithms
-   * (AES-CBC with HMAC) that this profile requires. Absent in older records.
+   * The user opted in to the legacy algorithms that this profile requires:
+   * OpenVPN's AES-CBC with HMAC, IPsec's 3DES and MODP-1024, PPTP's MPPE,
+   * or AnyConnect's DTLS. Absent in older records.
    */
   legacyCrypto: boolean;
   /**
@@ -231,9 +232,10 @@ export type OpenConnectSettings = {
    */
   signInSites: Array<string>;
   /**
-   * Never use DTLS; always so for GlobalProtect and Fortinet.
+   * AnyConnect: lets the tunnel use DTLS too, with a cipher the server
+   * chooses alone.
    */
-  tlsOnly: boolean;
+  dtls: boolean;
 };
 
 export type RemoteAccessSettings = {

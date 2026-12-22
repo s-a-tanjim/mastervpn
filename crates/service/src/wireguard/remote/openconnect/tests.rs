@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 fn attempt(protocol: &str, server: &str, section: serde_json::Value) -> Attempt {
-    let document = json!({
+    let source = json!({
         "format": "mastervpn-remote-access",
         "version": 1,
         "protocol": protocol,
@@ -14,7 +14,7 @@ fn attempt(protocol: &str, server: &str, section: serde_json::Value) -> Attempt 
         "openconnect": section,
     });
     Attempt {
-        profile: RemoteAccessProfile::parse(Zeroizing::new(document.to_string())).unwrap(),
+        profile: RemoteAccessProfile::parse_with(Zeroizing::new(source.to_string()), true).unwrap(),
         username: Zeroizing::new("alice".into()),
         password: Zeroizing::new("secret".into()),
         code: Zeroizing::new("123456".into()),
@@ -42,6 +42,7 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
         "protocol=anyconnect",
         "non-inter",
         "no-proxy",
+        "local-hostname=localhost",
         "script-tun",
         "script=exec /usr/lib/mastervpn/openconnect-report",
         "resolve=vpn.example.com:192.0.2.1",
@@ -49,6 +50,7 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
         "authgroup=Remote users",
         "no-external-auth",
         "passwd-on-stdin",
+        "no-dtls",
     ] {
         assert!(lines.iter().any(|known| known == line), "{line}: {lines:?}");
     }
@@ -60,7 +62,7 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
     for absent in [
         "servercert",
         "no-system-trust",
-        "no-dtls",
+        "quiet",
         "external-browser",
         "csd-wrapper",
         "interface",
@@ -77,15 +79,15 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
     let pinned = attempt(
         "AnyConnect",
         "192.0.2.1",
-        json!({ "port": 443, "signIn": "browser", "publicKeyPin": PIN, "tlsOnly": true }),
+        json!({ "port": 443, "signIn": "browser", "publicKeyPin": PIN, "dtls": true }),
     );
     let lines = options(&pinned);
     assert!(lines.contains(&format!("servercert={PIN}")));
-    assert!(has(&lines, "no-dtls") && has(&lines, "external-browser"));
+    assert!(!has(&lines, "no-dtls") && has(&lines, "external-browser"));
     assert!(!has(&lines, "no-external-auth") && !has(&lines, "passwd-on-stdin"));
     assert!(!has(&lines, "resolve"));
 
-    // Neither uses UDP, whatever the profile says.
+    // Neither uses UDP.
     for (protocol, name, address) in [
         ("GlobalProtect", "gp", "https://192.0.2.1/gateway"),
         ("Fortinet", "fortinet", "https://192.0.2.1/"),
@@ -98,6 +100,28 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
         assert_eq!(other.address(), address);
         let lines = options(&other);
         assert!(lines.contains(&format!("protocol={name}")) && has(&lines, "no-dtls"));
+        assert!(lines.contains(&"local-hostname=localhost".to_owned()));
+    }
+}
+
+#[test]
+fn the_tls_settings_leave_out_sha1_and_the_exchange_without_forward_secrecy() {
+    let mut parts = PRIORITY.split(':');
+    // The base set comes first; each part after it changes the set.
+    assert_eq!(parts.next(), Some("NORMAL"));
+    let parts: Vec<_> = parts.collect();
+    assert!(parts.iter().all(|part| part.starts_with(['-', '+', '%'])));
+    assert!(!PRIORITY.contains(char::is_whitespace));
+    let added: Vec<_> = parts.iter().filter(|part| part.starts_with('+')).collect();
+    assert_eq!(added, [&"+VERS-TLS1.3", &"+VERS-TLS1.2"]);
+    for removed in [
+        "-VERS-TLS-ALL",
+        "-SHA1",
+        "-RSA",
+        "-SIGN-RSA-SHA1",
+        "-SIGN-ECDSA-SHA1",
+    ] {
+        assert!(parts.contains(&removed), "{removed}");
     }
 }
 
@@ -114,37 +138,114 @@ fn only_a_new_enough_gnutls_build_is_used() {
     assert!(!supported(""));
 }
 
-fn cause(output: &[u8]) -> FailureCode {
-    let (pipe, mut writer) = io::pipe().unwrap();
-    let mut errors = Errors::new(pipe).unwrap();
-    writer.write_all(output).unwrap();
-    errors.failure()
+/// What openconnect reports up to the TLS handshake.
+const CONNECTING: &str = "POST https://vpn.example.com/\n\
+                          Connected to 192.0.2.1:443\n\
+                          SSL negotiation with vpn.example.com\n";
+/// The same, and that the server proved itself.
+const REACHED: &str = "POST https://vpn.example.com/\n\
+                       Connected to 192.0.2.1:443\n\
+                       SSL negotiation with vpn.example.com\n\
+                       Connected to HTTPS on vpn.example.com with ciphersuite (TLS1.3)\n";
+
+fn cause(progress: &str, errors: &[u8]) -> FailureCode {
+    let (stdout, mut progress_writer) = io::pipe().unwrap();
+    let (stderr, mut errors_writer) = io::pipe().unwrap();
+    let mut output = Output::new(stdout, stderr, "192.0.2.1".parse().unwrap()).unwrap();
+    progress_writer.write_all(progress.as_bytes()).unwrap();
+    errors_writer.write_all(errors).unwrap();
+    output.failure().0
 }
 
 #[test]
-fn the_first_known_phrase_is_the_cause_and_any_bytes_are_accepted() {
-    assert_eq!(
-        cause(
-            b"\nCertificate from VPN server \"vpn.example.com\" failed verification.\n\
-              SSL connection failure: Error in the certificate.\n\
-              Failed to open HTTPS connection to vpn.example.com\n\
-              Failed to complete authentication\n"
+fn a_server_that_was_not_reached_is_tried_again() {
+    for (progress, errors, expected) in [
+        (
+            "POST https://vpn.example.com/\nFailed to connect to 192.0.2.1:443: refused\n",
+            "Failed to connect to host vpn.example.com\n\
+             Failed to open HTTPS connection to vpn.example.com\n\
+             Failed to complete authentication\n",
+            FailureCode::PeerUnreachable,
         ),
-        FailureCode::CertificateRejected
-    );
+        (
+            CONNECTING,
+            "SSL connection failure: Error in the pull function.\n\
+             Failed to open HTTPS connection to vpn.example.com\n",
+            FailureCode::Transport,
+        ),
+        (
+            CONNECTING,
+            "\nCertificate from VPN server \"vpn.example.com\" failed verification.\n\
+             SSL connection failure: Error in the certificate.\n\
+             Failed to open HTTPS connection to vpn.example.com\n",
+            FailureCode::CertificateRejected,
+        ),
+        (
+            CONNECTING,
+            "None of the 1 fingerprint(s) specified via --servercert match server's \
+             certificate: pin-sha256:AAAA\nSSL connection failure: Error in the certificate.\n",
+            FailureCode::CertificateRejected,
+        ),
+        (CONNECTING, "", FailureCode::EngineFailed),
+        ("", "", FailureCode::EngineFailed),
+    ] {
+        assert_eq!(cause(progress, errors.as_bytes()), expected, "{errors}");
+    }
+}
+
+#[test]
+fn nothing_a_reached_server_says_is_tried_again() {
+    let imitated = [
+        "Cookie was rejected by server; exiting.",
+        "Session terminated by server; exiting.",
+        "Failed to connect to host vpn.example.com",
+        "SSL connection failure: Error in the pull function.",
+        "Failed to open HTTPS connection to vpn.example.com",
+        "Login failed.",
+    ];
+    for text in imitated {
+        for end in [
+            "",
+            "Password:***\nUser input required in non-interactive mode\n\
+             Failed to complete authentication\n",
+        ] {
+            let errors = format!("{text}\n{end}");
+            assert_eq!(
+                cause(REACHED, errors.as_bytes()),
+                FailureCode::AuthenticationRejected,
+                "{errors}"
+            );
+        }
+        // Its words name another cause at most, none of which is retried.
+        for (phrase, code, _) in REFUSALS {
+            let errors = format!("{text}\n{phrase}\n");
+            assert_eq!(cause(REACHED, errors.as_bytes()), code);
+        }
+    }
+    for (_, code, _) in REFUSALS {
+        assert!(!matches!(
+            code,
+            FailureCode::Transport | FailureCode::PeerUnreachable
+        ));
+    }
+    // So does progress this program does not know.
+    let unknown = format!("{CONNECTING}Connected to TLS on vpn.example.com\n");
     assert_eq!(
-        cause(b"Login failed.\nUser input required in non-interactive mode\n"),
+        cause(&unknown, b"SSL connection failure: x\n"),
         FailureCode::AuthenticationRejected
     );
-    assert_eq!(
-        cause(b"getaddrinfo failed for host 'other.example.com': no\n"),
-        FailureCode::UnsupportedConfiguration
-    );
-    // A line past the limit is read to its end, not split into two.
+}
+
+#[test]
+fn any_bytes_are_accepted_and_a_long_line_stays_one() {
     let mut long = vec![0xff; 600];
     long.extend_from_slice(b"No SSO handler\n");
-    assert_eq!(cause(&long), FailureCode::EngineFailed);
-    assert_eq!(cause(b""), FailureCode::EngineFailed);
+    assert_eq!(cause(CONNECTING, &long), FailureCode::EngineFailed);
+    // The last line may lack its end.
+    assert_eq!(
+        cause(CONNECTING, b"No SSO handler"),
+        FailureCode::SignInUnsupported
+    );
 }
 
 #[test]
@@ -279,6 +380,11 @@ async fn an_attempt_that_ends_or_lies_fails() {
             FailureCode::PeerUnreachable,
         ),
         (
+            "echo 'Connected to HTTPS on 192.0.2.1'\n\
+             echo 'Session terminated by server' >&2\nexit 1\n",
+            FailureCode::AuthenticationRejected,
+        ),
+        (
             "printf 'tunnel\\nINTERNAL_IP4_ADDRESS=127.0.0.1\\nINTERNAL_IP4_MTU=1390\\n' \
              | tell\nexec sleep 60\n",
             FailureCode::EngineFailed,
@@ -298,6 +404,39 @@ async fn an_attempt_that_ends_or_lies_fails() {
             finished(&mut engine).await,
             Err(EngineError::RemoteFailure(expected))
         );
+        engine.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_falls_silent_is_tried_again_only_if_it_was_not_reached() {
+    for (then, expected) in [
+        (
+            "echo 'Connected to 192.0.2.1:443'\n",
+            FailureCode::PeerUnreachable,
+        ),
+        (
+            "echo 'Connected to HTTPS on 192.0.2.1'\n",
+            FailureCode::AuthenticationRejected,
+        ),
+    ] {
+        let directory = Directory::new();
+        let then = format!("{then}: > \"$here/said\"\nexec sleep 60\n");
+        let mut engine = engine(&directory, &then, password());
+        assert_eq!(engine.too_late(), FailureCode::PeerUnreachable);
+        let session = Session {
+            dir: &directory.path,
+            link: "mvpp0123456789a",
+            server: "192.0.2.1".parse().unwrap(),
+            mark: 1,
+            device: Some(File::open("/dev/null").unwrap().into()),
+        };
+        engine.start(&session).await.unwrap();
+        while !directory.path.join("said").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(engine.poll().await, Ok(None));
+        assert_eq!(engine.too_late(), expected);
         engine.stop().await;
     }
 }

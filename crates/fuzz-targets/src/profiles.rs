@@ -275,7 +275,8 @@ fn check_remote_access(profile: &RemoteAccessProfile) {
             assert!(pin.starts_with("pin-sha256:") && pin.len() == 55);
             assert!(profile.ca_certificates().is_empty());
         }
-        assert!(section.tls_only || profile.protocol() == RemoteProtocol::AnyConnect);
+        assert!(!section.dtls || profile.protocol() == RemoteProtocol::AnyConnect);
+        assert_eq!(section.dtls, profile.summary().legacy_crypto);
     }
     for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
         let _ = profile.unsupported_on(platform);

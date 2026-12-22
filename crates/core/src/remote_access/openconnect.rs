@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use ts_rs::TS;
 use zeroize::Zeroizing;
 
-/// HTTPS, which carries sign-in and, without DTLS, the tunnel.
+/// HTTPS, which carries the sign-in and, without DTLS, the tunnel.
 pub const PORT: u16 = 443;
 /// The one UDP port DTLS may use: a server that names another stays on TLS.
 pub const DTLS_PORT: u16 = 443;
@@ -64,9 +64,10 @@ pub struct OpenConnectDocument {
     /// Sites the browser may reach outside the tunnel while signing in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sign_in_sites: Vec<String>,
-    /// Never use DTLS.
+    /// Lets the tunnel use DTLS too. The server alone chooses its cipher,
+    /// AES-CBC with SHA-1 included, so this needs the legacy-crypto consent.
     #[serde(default)]
-    pub tls_only: bool,
+    pub dtls: bool,
 }
 
 /// What a checked section adds to its profile.
@@ -89,8 +90,12 @@ pub(super) fn check(
     section.path = trimmed(section.path.take());
     section.auth_group = trimmed(section.auth_group.take());
     if !any_connect {
-        if section.path.is_some() || section.auth_group.is_some() {
-            return Err(error("Only AnyConnect profiles have a path or group."));
+        // The others' UDP tunnels are ESP or a DTLS of their own, which the
+        // guard does not admit.
+        if section.path.is_some() || section.auth_group.is_some() || section.dtls {
+            return Err(error(
+                "Only AnyConnect profiles have a path, group or DTLS.",
+            ));
         }
         if matches!(
             section.sign_in,
@@ -103,9 +108,6 @@ pub(super) fn check(
                 protocol.label()
             )));
         }
-        // Their UDP tunnels are ESP or a DTLS of their own, which the guard
-        // does not admit.
-        section.tls_only = true;
     }
     if let Some(path) = &mut section.path {
         *path = path.trim_start_matches('/').to_owned();

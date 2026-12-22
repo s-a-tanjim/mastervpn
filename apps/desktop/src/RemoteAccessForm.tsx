@@ -72,7 +72,7 @@ export const emptyDraft = (): RemoteAccessDraft => ({
     authGroup: null,
     publicKeyPin: null,
     signInSites: [],
-    tlsOnly: false,
+    dtls: false,
   },
 });
 
@@ -137,7 +137,7 @@ function openConnectSection(
   draft: RemoteAccessDraft,
   protocol: OpenConnectProtocol,
 ): Record<string, unknown> {
-  const { signIn, path, authGroup, publicKeyPin, signInSites, tlsOnly } =
+  const { signIn, path, authGroup, publicKeyPin, signInSites, dtls } =
     draft.openconnect;
   const section: Record<string, unknown> = {
     port: Number(draft.port),
@@ -148,7 +148,7 @@ function openConnectSection(
   if (protocol !== "AnyConnect") return section;
   if (path?.trim()) section.path = path.trim();
   if (authGroup?.trim()) section.authGroup = authGroup.trim();
-  if (tlsOnly) section.tlsOnly = true;
+  if (dtls) section.dtls = true;
   if (signIn === "browser") {
     if (signInSites.length) section.signInSites = signInSites;
   } else if (draft.clientCertificate || draft.clientKey) {

@@ -220,7 +220,7 @@ describe("openconnect documents", () => {
           path: " staff ",
           authGroup: "Staff",
           publicKeyPin: pin,
-          tlsOnly: true,
+          dtls: true,
         },
         { port: "8443", clientCertificate: "CERT", clientKey: "KEY" },
       ),
@@ -230,7 +230,7 @@ describe("openconnect documents", () => {
       path: "staff",
       authGroup: "Staff",
       publicKeyPin: pin,
-      tlsOnly: true,
+      dtls: true,
       clientCertificate: "CERT",
       clientKey: "KEY",
     });
@@ -241,7 +241,7 @@ describe("openconnect documents", () => {
       path: "staff",
       authGroup: "Staff",
       signInSites: ["idp.example"],
-      tlsOnly: true,
+      dtls: true,
     };
     const files = { clientCertificate: "CERT", clientKey: "KEY" };
     expect(section("Fortinet", filled, files)).toEqual({
@@ -256,7 +256,7 @@ describe("openconnect documents", () => {
       path: "staff",
       authGroup: "Staff",
       signInSites: ["idp.example"],
-      tlsOnly: true,
+      dtls: true,
     });
   });
 
@@ -280,7 +280,7 @@ describe("openconnect documents", () => {
           onDns={() => {}}
         />,
       );
-    for (const label of ["Group", "Path", "TLS only"]) {
+    for (const label of ["Group", "Path", "DTLS"]) {
       expect(fields("AnyConnect")).toContain(label);
       expect(fields("GlobalProtect")).not.toContain(label);
     }
@@ -362,6 +362,9 @@ describe("profile helpers", () => {
     expect(
       protocolTags({ protocol: "AnyConnect", legacyCrypto: false }),
     ).toEqual([]);
+    expect(
+      protocolTags({ protocol: "AnyConnect", legacyCrypto: true }),
+    ).toEqual(["Legacy crypto"]);
     expect(protocolTags({ protocol: "Fortinet", legacyCrypto: false })).toEqual(
       ["Untested"],
     );

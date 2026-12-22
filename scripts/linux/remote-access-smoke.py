@@ -115,7 +115,7 @@ PROFILES = {
     "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
     "sstp": lambda: (sstp(), USER, PASSWORD),
     "anyconnect": lambda: (anyconnect(), USER, PASSWORD),
-    "anyconnect-tls": lambda: (anyconnect(tlsOnly=True), USER, PASSWORD),
+    "anyconnect-dtls": lambda: (anyconnect(dtls=True), USER, PASSWORD),
     "anyconnect-cert": lambda: (openconnect_cases.certificate(LAB), "", ""),
     "wireguard": lambda: (pem("wg-client.conf"), "", ""),
     "openvpn": lambda: (pem("openvpn-client.ovpn"), USER, PASSWORD),
@@ -129,8 +129,8 @@ BY_NAME = {"sstp"} | openconnect_cases.ANYCONNECT
 # What each protocol sends outside its tunnel: (protocol, port). IPsec is always inside UDP 4500.
 CARRIERS = {**dict.fromkeys(["ikev2-eap", "ikev2-cert", "ikev2-psk", "l2tp"], [("udp", 500), ("udp", 4500)]),
             "pptp": [("tcp", 1723), ("47", 0)], "sstp": [("tcp", 443)],
-            "anyconnect": [("tcp", openconnect_cases.MAIN), ("udp", openconnect_cases.DTLS_PORT)],
-            "anyconnect-tls": [("tcp", openconnect_cases.MAIN)], "anyconnect-cert": [("tcp", openconnect_cases.CERTIFICATE)],
+            "anyconnect": [("tcp", openconnect_cases.MAIN)],
+            "anyconnect-dtls": [("tcp", openconnect_cases.MAIN), ("udp", openconnect_cases.DTLS_PORT)], "anyconnect-cert": [("tcp", openconnect_cases.CERTIFICATE)],
             "wireguard": [("udp", 51820)], "openvpn": [("udp", 1194)],
             "openvpn-tcp": [("tcp", 1194)]}
 
@@ -378,6 +378,7 @@ def case_connect(case):
     """Split tunnel: the inside network through the tunnel, the internet direct."""
     sh("systemctl", "reset-failed", "mastervpn")
     expect(not leftovers(), f"dirty before start: {leftovers()}")
+    (PEER / "ocserv/client-name").unlink(missing_ok=True)
     connect(case, ["10.200.0.0/24"])
     current = wait({"connected", "failed"})
     expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
@@ -388,6 +389,9 @@ def case_connect(case):
     direct = fetch(INTERNET)
     expect(direct == DIRECT_EXIT, f"internet page {direct!r}, expected direct {DIRECT_EXIT}")
     check_dns()
+    if case in openconnect_cases.ANYCONNECT:
+        name = (PEER / "ocserv/client-name").read_text()
+        expect(name == "localhost", f"the server was told this computer is {name!r}")
     final = disconnect()
     expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
     time.sleep(1)

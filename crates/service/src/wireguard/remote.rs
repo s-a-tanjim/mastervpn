@@ -80,6 +80,10 @@ pub(super) trait Engine {
     fn page(&mut self) -> Option<Result<SignInPage, PageRefusal>> {
         None
     }
+    /// Why the link was not up in time.
+    fn too_late(&self) -> FailureCode {
+        FailureCode::PeerUnreachable
+    }
 }
 
 /// Whether the engine moves packets between its server and a TUN of ours.
@@ -145,7 +149,7 @@ impl TlsTransport {
             dtls: config
                 .profile
                 .openconnect()
-                .is_some_and(|section| !section.tls_only),
+                .is_some_and(|section| section.dtls),
             user: openconnect::user()
                 .filter(|_| config.protocol().is_openconnect())
                 .map(|(uid, _)| uid),
@@ -1023,13 +1027,14 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                             deadline = tokio::time::Instant::now() + limit;
                         }
                         let waited = host.signing_in;
-                        let negotiated = host.negotiate().await.map_err(failure);
-                        if negotiated.map_err(|code| match code {
+                        let refusal = |code| match code {
                             FailureCode::AuthenticationRejected if waited => {
                                 FailureCode::SignInRejected
                             }
                             code => code,
-                        })? {
+                        };
+                        let negotiated = host.negotiate().await.map_err(failure);
+                        if negotiated.map_err(refusal)? {
                             let statistics = host.sample().await.ok();
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true,
@@ -1041,8 +1046,12 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                             }));
                         }
                         if tokio::time::Instant::now() >= deadline {
+                            let code = host
+                                .engine
+                                .as_ref()
+                                .map_or(FailureCode::PeerUnreachable, Engine::too_late);
                             let _ = host.failed().await;
-                            return Err(FailureCode::PeerUnreachable);
+                            return Err(refusal(code));
                         }
                         tokio::select! {
                             _ = super::backend::cancelled(cancel.clone()) => return Err(FailureCode::Transport),

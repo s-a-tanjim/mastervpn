@@ -513,6 +513,9 @@ impl RemoteAccessProfile {
                 ca_der = material.ca_der;
                 certificate_dates = material.dates;
                 (client_der, client_key) = material.client.unzip();
+                if section.dtls {
+                    legacy.extend(["aes-cbc", "sha1"]);
+                }
             }
         }
         if document.legacy_crypto {
@@ -762,7 +765,7 @@ impl RemoteAccessProfile {
                 auth_group: section.auth_group.clone(),
                 public_key_pin: section.public_key_pin.clone(),
                 sign_in_sites: section.sign_in_sites.clone(),
-                tls_only: section.tls_only,
+                dtls: section.dtls,
             }),
         }
     }
@@ -821,14 +824,19 @@ impl RemoteAccessProfile {
                 section.auth_group = edited.auth_group.clone();
                 section.public_key_pin = edited.public_key_pin.clone();
                 section.sign_in_sites = edited.sign_in_sites.clone();
-                section.tls_only = edited.tls_only;
+                section.dtls = edited.dtls;
             }
             (None, None) => {}
             _ => {
                 return Err(error("Import a new profile to change how it signs in."));
             }
         }
-        Self::from_document(document, !self.legacy.is_empty())
+        // Turning DTLS on in an edit is its consent.
+        let dtls = document
+            .openconnect
+            .as_ref()
+            .is_some_and(|section| section.dtls);
+        Self::from_document(document, dtls || !self.legacy.is_empty())
     }
 }
 

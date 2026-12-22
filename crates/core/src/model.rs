@@ -14,8 +14,9 @@ pub struct ProfileSummary {
     pub peer_count: u32,
     pub routing: RoutingMode,
     pub warnings: Vec<String>,
-    /// OpenVPN only: the user opted in to non-AEAD data-channel algorithms
-    /// (AES-CBC with HMAC) that this profile requires. Absent in older records.
+    /// The user opted in to the legacy algorithms that this profile requires:
+    /// OpenVPN's AES-CBC with HMAC, IPsec's 3DES and MODP-1024, PPTP's MPPE,
+    /// or AnyConnect's DTLS. Absent in older records.
     #[serde(default)]
     pub legacy_crypto: bool,
     /// OpenVPN only: the HTTP proxy the connection goes through.
@@ -360,8 +361,9 @@ pub struct OpenConnectSettings {
     pub public_key_pin: Option<String>,
     /// Browser sign-in: as `OpenVpnWebSignIn::sites`.
     pub sign_in_sites: Vec<String>,
-    /// Never use DTLS; always so for GlobalProtect and Fortinet.
-    pub tls_only: bool,
+    /// AnyConnect: lets the tunnel use DTLS too, with a cipher the server
+    /// chooses alone.
+    pub dtls: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

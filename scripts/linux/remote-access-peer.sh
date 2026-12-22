@@ -109,7 +109,7 @@ sstp_server() {
 # AnyConnect: an ocserv for each thing a server can ask or push, on TCP 4440 to 4446. Clients get
 # addresses in 10.207.N.0/24 and fdc0:207:N::/64. UDP 443, the one DTLS port a client accepts,
 # belongs to the first; the server of pushed routes names another. anyconnect-sso-peer.py is the server
-# with browser sign-in. Namespace mode only, as nothing but the Linux engine connects them.
+# with browser sign-in, and one that refuses every password. Namespace mode only, as nothing but the Linux engine connects them.
 ocserv_config() {
   local name=$1 number=$2 auth=$3 certificate=${4:-server}
   cat > "$dir/ocserv/$name.conf" <<CONF
@@ -169,6 +169,7 @@ anyconnect_servers() {
 #!/bin/sh
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [ "$REASON" = connect ] || exit 0
+printf %s "$REMOTE_HOSTNAME" > "${0%/*}/client-name"
 ip route replace "$IP_REMOTE/32" dev "$DEVICE" src 10.200.0.2
 [ -z "$IPV6_REMOTE" ] || ip -6 route replace "$IPV6_REMOTE/128" dev "$DEVICE" src fdc0:200::2
 exit 0

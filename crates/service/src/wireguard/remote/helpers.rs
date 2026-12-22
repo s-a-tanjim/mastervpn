@@ -438,4 +438,10 @@ impl Engine for Any {
             _ => None,
         }
     }
+    fn too_late(&self) -> FailureCode {
+        match self {
+            Self::OpenConnect(engine) => engine.too_late(),
+            _ => FailureCode::PeerUnreachable,
+        }
+    }
 }

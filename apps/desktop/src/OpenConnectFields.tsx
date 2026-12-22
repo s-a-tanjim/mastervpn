@@ -1,9 +1,7 @@
-import { useId, useState } from "react";
+import { useState } from "react";
 import type { OpenConnectSettings } from "./bindings/models";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { FormField } from "@/components/app/form-field";
+import { CheckboxCard, FormField } from "@/components/app/form-field";
 import { settingsList } from "./ProfileEditor";
 import type { OpenConnectProtocol } from "./profile";
 
@@ -26,7 +24,6 @@ export function OpenConnectFields({
   onChange: (settings: OpenConnectSettings) => void;
 }) {
   const [sites, setSites] = useState(settings.signInSites.join(", "));
-  const tlsOnlyId = useId();
   const set = (next: Partial<OpenConnectSettings>) =>
     onChange({ ...settings, ...next });
   return (
@@ -107,17 +104,13 @@ export function OpenConnectFields({
         )}
       </FormField>
       {protocol === "AnyConnect" && (
-        <span className="flex items-center gap-2">
-          <Checkbox
-            id={tlsOnlyId}
-            checked={settings.tlsOnly}
-            disabled={busy}
-            onCheckedChange={(value) => set({ tlsOnly: value === true })}
-          />
-          <Label htmlFor={tlsOnlyId} className="font-normal">
-            TLS only
-          </Label>
-        </span>
+        <CheckboxCard
+          checked={settings.dtls}
+          onCheckedChange={(dtls) => set({ dtls })}
+          disabled={busy}
+          title="DTLS"
+          description="The server may choose AES-CBC with SHA-1."
+        />
       )}
     </>
   );

@@ -180,6 +180,7 @@ export function protocolTags(
     return [
       ...(browser ? ["Browser sign-in"] : []),
       ...(isUntested(summary.protocol, browser) ? ["Untested"] : []),
+      ...(summary.legacyCrypto ? ["Legacy crypto"] : []),
     ];
   }
   // PPTP is always legacy; "Insecure" says it once.

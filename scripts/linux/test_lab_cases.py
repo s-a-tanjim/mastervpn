@@ -153,9 +153,26 @@ class AnyConnect(unittest.TestCase):
             incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
             with self.assertRaises(ssl.SSLWantReadError):
                 context.wrap_bio(incoming, outgoing, server_hostname="vpn.example.com").do_handshake()
-            offered, ciphers = openconnect_cases.offered(outgoing.read()[5:])
+            offered, ciphers, signatures = openconnect_cases.offered(outgoing.read()[5:])
             self.assertEqual(offered, versions)
             self.assertIn(0x1301, ciphers)
+            self.assertIn(0x0804, signatures)
+
+    def test_a_refusing_server_writes_down_each_sign_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "sso").mkdir()
+            server, lab = sso_peer.Refusing(Path(directory)), mock.Mock(PEER=Path(directory))
+            first = '<config-auth client="vpn" type="init"></config-auth>'
+            answer = ('<config-auth client="vpn" type="auth-reply"><auth><note>123456</note><username>alice</username>'
+                      '<password>secret</password></auth></config-auth>')
+            self.assertIn(b'name="note"', server.form("extra", first))
+            self.assertNotIn(b"<error>", server.form("cookie", first))
+            self.assertEqual(openconnect_cases.submissions(lab), [])
+            self.assertIn(b"<error>Cookie was rejected", server.form("cookie", answer))
+            self.assertIsNone(server.form("silent", answer))
+            fields = {"note": "123456", "username": "alice", "password": "secret"}
+            self.assertEqual(openconnect_cases.submissions(lab), [{"path": path, "fields": fields} for path in ("cookie", "silent")])
+            self.assertEqual(openconnect_cases.submissions(lab), [])
 
     def test_a_token_opens_with_the_attempts_key_alone_and_signs_in_once(self):
         try:

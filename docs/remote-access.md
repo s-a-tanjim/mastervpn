@@ -26,7 +26,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `other-name` (SSTP, AnyConnect): a trusted certificate for another name is `certificateRejected`. `revocation` (Windows): so is one whose revocation list cannot be fetched.
 - `pin`, `sha1-only` (SSTP on Linux): a pinned certificate connects without a CA and another one is refused; a server with only the SHA-1 crypto binding is `unsupportedConfiguration`.
 - `relay` (SSTP): a relay with its own valid certificate for the server's name gets no tunnel: it rewrites the crypto binding for the real server, which refuses its MAC.
-- `permit` (Windows), `leak` (Linux) (SSTP, AnyConnect): another program cannot reach the server's ports outside a full tunnel; on Linux a capture shows only the VPN's own TLS and DTLS connections leaving.
+- `permit` (Windows), `leak` (Linux) (SSTP, AnyConnect): another program cannot reach the server's ports outside a full tunnel; on Linux a capture shows only the VPN's own connections leaving: for AnyConnect TLS alone, and DTLS with `anyconnect-dtls`.
 - `server-down`: full tunnel, then the server stops answering while the direct path stays open. Nothing leaves outside the tunnel, protection stays on, traffic returns.
 - `disconnect-while-connecting`.
 - `controller-crash` (Windows `service-crash`): full tunnel, then the controller is killed. Nothing leaves outside the tunnel while it is down or recovering; Disconnect cleans up.
@@ -45,7 +45,8 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - AnyConnect on Linux ([`openconnect_cases.py`](../scripts/linux/openconnect_cases.py)):
   - `one-time-code`: a wrong code is refused, a right one connects and is never sent again. `group`: the profile's group is used, and one the user is not in is refused.
   - `pushed-routes`, `hostile-pushes`: routes the server adds or leaves out, hundreds of them, an overlong domain and a banner change nothing; a DTLS port other than 443 stays closed.
-  - `system-trust`, `public-key-pin`, `tls-floor`: an untrusted certificate is refused without a question; a pinned key connects without a CA and another is refused; only TLS 1.2 and 1.3 with AEAD ciphers are offered.
+  - `refused-once`: a server that refuses the password in the words of a lost connection, falls silent or hangs up sees one sign-in. `extra-field`: a text field of the server's own gets the one-time code or ends the attempt, never the password.
+  - `system-trust`, `public-key-pin`, `tls-floor`: an untrusted certificate is refused without a question; a pinned key connects without a CA and another is refused; only TLS 1.2 and 1.3 with AEAD ciphers, forward secrecy and no SHA-1 are offered, and a server with only TLS_RSA suites or SHA-1 signatures is refused.
   - `helper`: `openconnect` and its relay run as their own user with no capability, hold no TUN and show no credential in their command lines.
   - `server-restart`: the server forgets its sessions; nothing leaks and a password signs in again.
   - `browser-sign-in`: the page is out of reach until the user opens it, a stray request and another attempt's token do not sign in, the right one does, and the window closes.
@@ -100,13 +101,13 @@ A JSON document, written by **Add server** in the import dialog; strongSwan `.ss
 ```json
 "openconnect": { "port": 443, "path": "staff", "authGroup": "Employees",
                  "signIn": "password", "clientCertificate": null, "clientKey": null,
-                 "caCertificates": [], "publicKeyPin": null, "signInSites": [], "tlsOnly": false }
+                 "caCertificates": [], "publicKeyPin": null, "signInSites": [], "dtls": false }
 ```
 
 - `signIn` is `password`, `passwordAndCode`, or for AnyConnect also `certificate` or `browser`. The one-time code is typed at Connect and sent once.
 - `path` and `authGroup` are AnyConnect's: the path of the address, which some servers use to choose a group, and the choice in the server's list. A server with several groups needs `authGroup`.
 - The server is proven by a certificate for its name against the system's authorities, or the profile's `caCertificates` in their place. `publicKeyPin` (`pin-sha256:` and the base64 SHA-256 of the public key) replaces chain, name and dates: only that key is accepted. Both together are refused.
-- `tlsOnly` turns DTLS off. GlobalProtect and Fortinet always run over TLS alone.
+- `dtls` (AnyConnect) lets the tunnel use DTLS on UDP 443 too. It needs the legacy-crypto consent, given at import or by turning it on in an edit, because the server alone chooses the DTLS cipher ([accepted risk](security.md#accepted-risks)). GlobalProtect and Fortinet run over TLS alone.
 - GlobalProtect connects to a gateway, not a portal. It and Fortinet are tagged **Untested**, as is the browser sign-in.
 - AnyConnect `.xml` and NetworkManager files are not read.
 
@@ -146,15 +147,15 @@ Open: AppArmor under `NoNewPrivileges=yes`; PPTP conntrack helper not loaded.
 - **Started with** options in a sealed memory file, and the certificate, key and authorities in others; the password and code go through its standard input. Its command line holds only the server's address and path. `--non-inter` makes it fail where it would ask, an untrusted certificate included. `--resolve` pins the approved address.
 - **TUN.** The controller creates it (`mvpp…`) and keeps it. With `--script-tun`, `openconnect` hands packets to `/usr/lib/mastervpn/openconnect-report`, the controller's own binary under another name and the same user, which relays them over a socket the controller opened. Neither ever holds the TUN or changes the network.
 - **Report.** The relay's first message says what the server assigned: at most 16 KiB, addresses, MTU, at most 8 DNS servers and the usual number of domains. The controller checks it as untrusted. Pushed routes are counted, never applied: the user's selection decides, and a family the server gives no route for is blocked. A proxy script is ignored, and of a banner only the length is logged.
-- **Guard and routing.** Accepts only that user's packets to the pinned address, on the profile's TCP port, and on UDP 443 when DTLS is allowed. A policy rule for that user and address routes them outside the tunnel. A server that names another DTLS port, or another host, is not followed.
-- **TLS** 1.2 or 1.3 with AEAD ciphers, set by a GnuTLS priority string that DTLS also uses. Revocation is not checked.
-- **Sign-in.** Forms get the user name, the password, one code, then nothing: a server that asks for more ends the attempt as `authenticationRejected`. The program answers by order, not by field name, so a server can receive the code in another field. A server that wants to inspect this computer (host scan) is refused.
+- **Guard and routing.** Accepts only that user's packets to the pinned address, on the profile's TCP port, and on UDP 443 when the profile turns DTLS on. A policy rule for that user and address routes them outside the tunnel. A server that names another DTLS port, or another host, is not followed.
+- **TLS** 1.2 or 1.3 with AEAD ciphers and forward secrecy, and no SHA-1 signature, set by a GnuTLS priority string. It does not bind DTLS, where `openconnect` takes the cipher the server names; so DTLS is off by default. Revocation is not checked.
+- **Sign-in.** Forms get the user name, the password, one code, then nothing: a server that asks for more ends the attempt as `authenticationRejected`. The program answers by order, not by field name, so a server can receive the code in a field of its choice. Answers bound to field names (`--form-entry`) would be sent again each time a form comes back. A server that wants to inspect this computer (host scan) is refused.
 - **Sessions.** The cookie stays in the process, which uses it to reconnect for up to 30 s. After that a password or certificate signs in again as an ordinary retry; a code or a browser sign-in ends the session, with protection kept. Those two never connect automatically.
-- **Errors.** Its output is read with fixed bounds, matched to fixed phrases and dropped.
+- **Errors.** Its output is read with fixed bounds, matched to fixed phrases and dropped. Its standard error also holds text of the server's, so the phrases for an unreachable server or a failed handshake count only while its standard output shows no completed TLS handshake. After one, an attempt that ends or stays silent for 45 s without a tunnel is final: `authenticationRejected`, or another cause that is not retried. Once the tunnel was up, its end is `transport`.
 
 **Browser sign-in** is AnyConnect's external-browser form. The page follows the rules of OpenVPN's [web sign-in](openvpn-import.md#web-sign-in) and uses the same [window](linux-controller.md#web-sign-in), at most 5 minutes. The browser returns the result to `openconnect` on `[::1]:29786`. It is encrypted to a key made for that attempt, so another program can neither read it nor use it elsewhere; a forged one ends the attempt. A sign-in that only works in an embedded browser is refused as `signInUnsupported`, as are GlobalProtect's and Fortinet's SAML.
 
-Before the tunnel is up the network sees the server's name in the TLS handshake.
+Before the tunnel is up the network sees the server's name in the TLS handshake. The proven server also learns the version of `openconnect` and that this is Linux and on which kind of processor (32 or 64 bits). Where the protocol has a field for this computer's name, it gets `localhost`; no hardware address, serial number or local address is sent.
 
 Open: every lab case; GlobalProtect and Fortinet altogether.
 
@@ -164,6 +165,7 @@ Open: every lab case; GlobalProtect and Fortinet altogether.
 
 - **TLS** 1.2 or 1.3 with rustls' default suites, to the pinned address. The certificate must carry the server name entered (a DNS or IP subject alternative name; a common name alone is refused) and allow server use. Revocation is not checked. No session is resumed.
 - **Call.** The HTTPS request must be answered with status 200 (no redirect, no sign-in), then Call Connect with SHA-256; a server that offers only SHA-1 is refused before the sign-in.
+- **Before the tunnel is up** the network sees the server's name in the TLS handshake (none when the profile has an address), and the proven server gets one HTTP request: the fixed SSTP path, its own name, a fixed length and a random call ID.
 - **PPP** inside TLS: MS-CHAPv2 only, with the server's proof checked; CCP and MPPE are refused.
 - **Crypto binding.** The MPPE keys of the sign-in sign the certificate this side saw, right after the sign-in and before any address. A server that saw another certificate refuses the call, reported as `certificateRejected`.
 - **Bounds.** 8 KiB and 64 lines of HTTP reply, 4095 bytes a packet; unknown, repeated or out-of-order messages end the call. 10 s to connect, 15 s for TLS, 20 s for each answer; a silent server is dropped after three unanswered PPP echoes, 10 s apart.

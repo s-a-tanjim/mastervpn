@@ -22,8 +22,9 @@ import ipc_client
 import lab_capture
 import split_dns_cases
 
-ANYCONNECT = {"anyconnect", "anyconnect-tls", "anyconnect-cert"}
+ANYCONNECT = {"anyconnect", "anyconnect-dtls", "anyconnect-cert"}
 MAIN, OTP, CERTIFICATE, SPLIT, HOSTILE, OTHER_NAME, GROUPS, SSO, HELLO = 4440, 4441, 4442, 4443, 4444, 4445, 4446, 4447, 4448
+REFUSING, WEAK = 4450, 4451
 DTLS_PORT = 443
 USER, OTP_SECRET = "mastervpn-openconnect", b"lab-otp-secret-1"
 LOGIN = "login.lab.test"
@@ -102,7 +103,7 @@ def only_carrier(lab, port, destinations, **options):
 def case_pushed_routes(lab, case):
     """The server routes one network and leaves out another; the user's own choice applies. It also
     names a DTLS port other than 443, which stays closed: the session is on TLS."""
-    source = anyconnect(lab, SPLIT)
+    source = anyconnect(lab, SPLIT, dtls=True)
     with only_carrier(lab, SPLIT, lab.everything(), source=source):
         page = lab.fetch(lab.INTERNET)
         lab.expect(page == lab.TUNNEL_EXIT, f"a network the server leaves out went {page!r}, expected {lab.TUNNEL_EXIT}")
@@ -133,6 +134,37 @@ def case_system_trust(lab, case):
     lab.expect(time.time() - started < 30, f"it took {time.time() - started:.0f}s: did openconnect ask?")
 
 
+def submissions(lab):
+    """What the refusing server's forms brought it since the last look."""
+    file = lab.PEER / "sso/submitted"
+    lines = file.read_text().splitlines() if file.exists() else []
+    file.unlink(missing_ok=True)
+    return [json.loads(line) for line in lines]
+
+
+def case_refused_once(lab, case):
+    """A server that refuses the password gets it once, whatever it says: messages of openconnect's
+    own that stand for a lost connection, nothing at all, or a closed connection. openconnect itself
+    posts a form again whose connection closed without an answer."""
+    submissions(lab)
+    for path, most in (("cookie", 1), ("session", 1), ("unreachable", 1), ("tls", 1), ("silent", 1), ("dropped", 2)):
+        lab.refused_with(case, "authenticationRejected", source=anyconnect(lab, REFUSING, path=path))
+        passwords = [given["fields"].get("password") for given in submissions(lab)]
+        print(f"    {path}: {len(passwords)} sign-in(s)")
+        lab.expect(1 <= len(passwords) <= most and set(passwords) == {lab.PASSWORD}, f"{path}: the server saw {passwords}")
+
+
+def case_extra_field(lab, case):
+    """A form with a text field of the server's own ends the attempt before anything is sent; with a
+    one-time code, that field gets the code, once, and the password goes to its own field alone."""
+    submissions(lab)
+    lab.refused_with(case, "authenticationRejected", source=anyconnect(lab, REFUSING, path="extra"))
+    lab.expect(not (given := submissions(lab)), f"the server was sent {given}")
+    lab.refused_with(case, "authenticationRejected", source=anyconnect(lab, REFUSING, "passwordAndCode", path="extra"), code="123456")
+    given = [one["fields"] for one in submissions(lab)]
+    lab.expect(given == [{"note": "123456", "username": lab.USER, "password": lab.PASSWORD}], f"the server was sent {given}")
+
+
 def case_public_key_pin(lab, case):
     """The pinned key connects without any CA; another one is refused."""
     lab.refused_with(case, "certificateRejected",
@@ -142,25 +174,50 @@ def case_public_key_pin(lab, case):
 
 
 def offered(hello):
-    """The TLS versions and cipher suites of a ClientHello."""
+    """The TLS versions, cipher suites and signature algorithms of a ClientHello."""
     cursor = 4 + 2 + 32
     cursor += 1 + hello[cursor]
     size = struct.unpack(">H", hello[cursor:cursor + 2])[0]
     ciphers = set(struct.unpack(f">{size // 2}H", hello[cursor + 2:cursor + 2 + size]))
     cursor += 2 + size
     cursor += 1 + hello[cursor] + 2
-    versions = {struct.unpack(">H", hello[4:6])[0]}
+    versions, signatures = {struct.unpack(">H", hello[4:6])[0]}, set()
     while cursor + 4 <= len(hello):
         kind, size = struct.unpack(">HH", hello[cursor:cursor + 4])
         body = hello[cursor + 4:cursor + 4 + size]
         if kind == 43:
             versions = set(struct.unpack(f">{body[0] // 2}H", body[1:1 + body[0]]))
+        elif kind == 13:
+            signatures = set(struct.unpack(f">{(size - 2) // 2}H", body[2:]))
         cursor += 4 + size
-    return versions, ciphers
+    return versions, ciphers, signatures
+
+
+def weak_server_refused(lab, case, *options):
+    """The server speaks TLS 1.2 with `options` only. OpenSSL, told to accept them, connects; the
+    VPN must fail in the TLS handshake."""
+    server = subprocess.Popen(["ip", "netns", "exec", "rasrv", "openssl", "s_server", "-accept", str(WEAK), "-tls1_2", "-quiet",
+                               "-cert", str(lab.PEER / "server.pem"), "-key", str(lab.PEER / "server.key"), *options],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1)
+        control = subprocess.run(["openssl", "s_client", "-connect", f"{lab.SERVER}:{WEAK}", "-tls1_2", *options],
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+        lab.expect(control.returncode == 0, f"the server does not work at all with {options}")
+        lab.connect(case, ["10.200.0.0/24"], source=anyconnect(lab, WEAK))
+        deadline = time.time() + 30
+        while not (failure := lab.status()["failure"]) and time.time() < deadline:
+            time.sleep(0.2)
+        lab.expect(failure == "transport", f"{options}: failure {failure}, expected transport")
+        lab.disconnect()
+    finally:
+        server.kill()
+        server.wait()
 
 
 def case_tls_floor(lab, case):
-    """openconnect offers TLS 1.2 and 1.3 only, and only ciphers that authenticate what they encrypt."""
+    """openconnect offers TLS 1.2 and 1.3 only, ciphers that authenticate what they encrypt with keys
+    that keep past sessions secret, and no SHA-1. A server with nothing better is refused."""
     hello = lab.PEER / "sso/hello"
     hello.unlink(missing_ok=True)
     lab.connect(case, ["10.200.0.0/24"], source=anyconnect(lab, HELLO))
@@ -169,12 +226,16 @@ def case_tls_floor(lab, case):
         time.sleep(0.5)
     lab.disconnect()
     lab.expect(hello.exists(), "no ClientHello arrived")
-    versions, ciphers = offered(hello.read_bytes())
+    versions, ciphers, signatures = offered(hello.read_bytes())
     lab.expect(versions == {0x0303, 0x0304}, f"versions offered: {sorted(map(hex, versions))}")
-    # TLS 1.3, AES-GCM, AES-CCM and ChaCha20-Poly1305, and the renegotiation marker.
-    known = ({0x00FF} | set(range(0x1301, 0x1306)) | set(range(0x009C, 0x00AE)) | set(range(0xC02B, 0xC033))
-             | set(range(0xC09C, 0xC0B0)) | set(range(0xCCA8, 0xCCAF)))
+    # TLS 1.3; then DHE_RSA, ECDHE_ECDSA and ECDHE_RSA with AES-GCM, AES-CCM and ChaCha20-Poly1305;
+    # and the renegotiation marker.
+    known = ({0x00FF} | set(range(0x1301, 0x1306)) | {0x009E, 0x009F, 0xC02B, 0xC02C, 0xC02F, 0xC030}
+             | {0xC09E, 0xC09F, 0xC0A2, 0xC0A3, 0xC0AC, 0xC0AD, 0xC0AE, 0xC0AF, 0xCCA8, 0xCCA9, 0xCCAA})
     lab.expect(ciphers <= known, f"weaker ciphers offered: {sorted(map(hex, ciphers - known))}")
+    lab.expect(signatures and not signatures & {0x0201, 0x0202, 0x0203}, f"signatures offered: {sorted(map(hex, signatures))}")
+    weak_server_refused(lab, case, "-cipher", "AES128-GCM-SHA256")
+    weak_server_refused(lab, case, "-cipher", "ECDHE-RSA-AES128-GCM-SHA256:@SECLEVEL=0", "-sigalgs", "RSA+SHA1")
 
 
 def processes():
@@ -314,6 +375,8 @@ CASES = {
     "group": case_group,
     "pushed-routes": case_pushed_routes,
     "hostile-pushes": case_hostile_pushes,
+    "refused-once": case_refused_once,
+    "extra-field": case_extra_field,
     "system-trust": case_system_trust,
     "public-key-pin": case_public_key_pin,
     "tls-floor": case_tls_floor,
