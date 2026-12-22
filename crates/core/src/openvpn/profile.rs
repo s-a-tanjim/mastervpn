@@ -8,6 +8,8 @@ mod input;
 mod lex;
 #[path = "profile_material.rs"]
 mod material;
+#[path = "profile_names.rs"]
+mod names;
 #[path = "profile_pem.rs"]
 mod pem;
 #[path = "profile_settings.rs"]
@@ -21,8 +23,8 @@ use crate::{
     config::{ImportError, MAX_PROFILE_BYTES, parse_endpoint},
     import::ImportMaterial,
     model::{
-        MaterialKind, OpenVpnAdvanced, ProfileSummary, Protocol, ProxySignIn, ProxySummary,
-        RoutingMode, ServerCheck,
+        IgnoredOption, MaterialKind, OpenVpnAdvanced, ProfileSummary, Protocol, ProxySignIn,
+        ProxySummary, RoutingMode, ServerCheck,
     },
 };
 use std::{collections::BTreeMap, fmt::Write};
@@ -59,8 +61,6 @@ pub struct OpenVpnProfile {
     static_challenge: Option<Challenge>,
     advanced: Box<OpenVpnAdvanced>,
     proxy: Option<HttpProxy>,
-    /// The imported file asked for Basic proxy sign-in, which only the user allows.
-    proxy_wants_basic: bool,
 }
 
 #[cfg(test)]
@@ -77,7 +77,8 @@ mod options_tests;
 mod tests;
 pub(super) fn invalid(line: usize, message: &str) -> ImportError {
     ImportError {
-        message: format!("OpenVPN line {line}: {message}"),
+        line: Some(line),
+        ..ImportError::new(message)
     }
 }
 
@@ -147,38 +148,16 @@ impl OpenVpnProfile {
     pub fn legacy_algorithms(&self) -> &[&'static str] {
         &self.legacy
     }
-    /// Review-time notes for directives dropped during this import. They are not
-    /// part of the summary because the stored source no longer contains them.
-    pub fn import_notes(&self) -> Vec<String> {
-        let mut notes = Vec::new();
-        if self.proxy_wants_basic {
-            notes.push(
-                "Proxy sign-in uses Digest. Allow Basic in the profile's Advanced settings if the proxy offers nothing else."
-                    .into(),
-            );
-        }
-        if self.ignored.is_empty() {
-            return notes;
-        }
-        let mut note = format!("Ignored options: {}.", self.ignored.join(", "));
-        if self.ignored.contains(&"resolv-retry") {
-            note.push_str(" Server hostnames are resolved when you connect, after your approval.");
-        }
-        if self.ignored.contains(&"redirect-gateway") {
-            note.push_str(" Choose which traffic uses the VPN when you connect.");
-        }
-        if self.ignored.iter().any(|n| {
-            matches!(
-                *n,
-                "mssfix" | "reneg-sec" | "float" | "ping" | "ping-restart" | "server-poll-timeout"
-            )
-        }) {
-            note.push_str(
-                " Packet size, timing and server address handling use the engine defaults.",
-            );
-        }
-        notes.push(note);
-        notes
+    /// Directives dropped during this import. They are not part of the summary
+    /// because the stored source no longer contains them.
+    pub fn ignored_options(&self) -> Vec<IgnoredOption> {
+        self.ignored
+            .iter()
+            .map(|&option| IgnoredOption {
+                option: option.into(),
+                reason: input::ignored_because(option).into(),
+            })
+            .collect()
     }
 
     /// The server certificate checks in this profile, in stored order, each
@@ -246,8 +225,6 @@ pub struct OpenVpnDraft {
     static_challenge: Option<Challenge>,
     advanced: Box<OpenVpnAdvanced>,
     proxy: Option<HttpProxy>,
-    /// The imported file asked for Basic proxy sign-in, which only the user allows.
-    proxy_wants_basic: bool,
 }
 
 impl MaterialKind {
@@ -379,7 +356,6 @@ impl OpenVpnDraft {
             static_challenge: self.static_challenge.clone(),
             advanced: self.advanced.clone(),
             proxy: self.proxy.clone(),
-            proxy_wants_basic: self.proxy_wants_basic,
         })
     }
 }

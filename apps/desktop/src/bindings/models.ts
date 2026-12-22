@@ -188,6 +188,21 @@ export type ProfileEditPreview = {
   settings: EditableSettings;
 };
 
+export type SettingsField =
+  | { server: number }
+  | "proxy"
+  | "serverName"
+  | "dataCiphers"
+  | "cipher"
+  | "auth"
+  | "tunMtu"
+  | "mssfix"
+  | "renegotiateSeconds"
+  | "connectTimeoutSeconds"
+  | "silenceSeconds";
+
+export type EditRefusal = { message: string; field: SettingsField | null };
+
 export type OpenVpnRemoteChoice = {
   endpoint: string;
   transport: string;
@@ -396,7 +411,17 @@ export type ImportPreview = {
    * OpenVPN: how the server's certificate is checked. Empty for WireGuard.
    */
   serverChecks: Array<ServerCheck>;
+  /**
+   * OpenVPN: options of the file that the profile leaves out.
+   */
+  ignored: Array<IgnoredOption>;
+  /**
+   * OpenVPN: how the profile signs in to its HTTP proxy, if it has one.
+   */
+  proxySignIn: ProxySignIn | null;
 };
+
+export type IgnoredOption = { option: string; reason: string };
 
 export type ServerCheck = {
   /**

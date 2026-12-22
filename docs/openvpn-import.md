@@ -2,7 +2,7 @@
 
 Import takes `.ovpn` and `.conf` files; a file whose first non-comment line starts with `[` is read as WireGuard instead. Code and tests: `crates/core/src/openvpn/profile_*.rs`.
 
-Import does no file access, DNS lookup or network activity. It stores a canonical form: comments removed, directives sorted and quoted, remote ports and transports explicit, `tls-version-min 1.2` added when missing, material inline. Errors name a line and a fixed reason, never the value. Certificates are checked locally; trust path and server identity are checked by OpenVPN 3 Core when connecting. Revocation is checked only against an inline `<crl-verify>` list.
+Import does no file access, DNS lookup or network activity. It stores a canonical form: comments removed, directives sorted and quoted, remote ports and transports explicit, `tls-version-min 1.2` added when missing, material inline. Errors name the line, the option if it is a known one, and a fixed reason, never the value. Certificates are checked locally; trust path and server identity are checked by OpenVPN 3 Core when connecting. Revocation is checked only against an inline `<crl-verify>` list.
 
 ## Accepted configuration
 

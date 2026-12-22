@@ -108,6 +108,7 @@ describe("profile editing presentation", () => {
           legacyCrypto={legacyCrypto}
           servers={1}
           busy={false}
+          errors={{}}
           onChange={() => {}}
         />,
       );
@@ -125,7 +126,7 @@ describe("profile editing presentation", () => {
       "Allow Basic proxy auth",
     );
     const digest = render({ proxy: { ...proxy, signIn: "digest" } });
-    expect(digest).toContain("Sends the proxy password without encryption.");
+    expect(digest).toContain("Unencrypted password");
     expect(digest).toContain("Not with a proxy");
   });
   it("keeps the order of preference and never leaves a profile without a data cipher", () => {

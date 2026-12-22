@@ -1,5 +1,5 @@
 //! Parse untrusted profiles without reading paths, executing hooks, or exposing keys.
-use crate::model::{ProfileSummary, Protocol, RoutingMode};
+use crate::model::{ProfileSummary, Protocol, RoutingMode, SettingsField};
 use crate::wireguard::{Endpoint, WireGuardConfig, WireGuardPeer};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ipnet::IpNet;
@@ -13,16 +13,40 @@ use zeroize::Zeroizing;
 pub const MAX_PROFILE_BYTES: usize = 256 * 1024;
 const MAX_PEERS: usize = 64;
 
+/// Why a profile or an edit is refused, in fixed words: never the input's.
 #[derive(Debug, Error, PartialEq, Eq)]
-#[error("{message}")]
+#[error("{}{message}", place(.line, .option))]
 pub struct ImportError {
     pub message: String,
+    /// OpenVPN: the line at fault.
+    pub line: Option<usize>,
+    /// OpenVPN: the option on that line, from our own list of names.
+    pub option: Option<&'static str>,
+    /// The setting at fault in an edit.
+    pub field: Option<SettingsField>,
+}
+
+impl ImportError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: None,
+            option: None,
+            field: None,
+        }
+    }
+}
+
+fn place(line: &Option<usize>, option: &Option<&'static str>) -> String {
+    match (line, option) {
+        (Some(line), Some(option)) => format!("OpenVPN line {line}, {option}: "),
+        (Some(line), None) => format!("OpenVPN line {line}: "),
+        _ => String::new(),
+    }
 }
 
 fn error(message: impl Into<String>) -> ImportError {
-    ImportError {
-        message: message.into(),
-    }
+    ImportError::new(message)
 }
 
 pub struct ValidatedProfile {

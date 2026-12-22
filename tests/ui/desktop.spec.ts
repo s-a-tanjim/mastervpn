@@ -110,6 +110,15 @@ async function desktopFixture(
                 const updated = structuredClone(
                   args.settings as EditableSettings,
                 );
+                if (
+                  updated.protocol === "OpenVPN" &&
+                  updated.advanced.proxy?.endpoint.includes(" ")
+                )
+                  throw {
+                    message:
+                      "Use an HTTP proxy's address or hostname with its port.",
+                    field: "proxy",
+                  };
                 edit = {
                   id: profile.id,
                   revision: profile.revision,
@@ -275,7 +284,15 @@ async function desktopFixture(
                     : [];
                 return {
                   kind: "ready",
-                  preview: { token: "test-token", summary, serverChecks },
+                  preview: {
+                    token: "test-token",
+                    summary,
+                    serverChecks,
+                    ignored: String(args.content).includes("verb 3")
+                      ? [{ option: "verb", reason: "Logging only" }]
+                      : [],
+                    proxySignIn: null,
+                  },
                 };
               case "complete_import": {
                 if (!materialToken || args.token !== materialToken)
@@ -296,7 +313,13 @@ async function desktopFixture(
                 summary.routes = [];
                 summary.dnsServers = [];
                 summary.routing = "serverAssigned";
-                return { token: "test-token", summary };
+                return {
+                  token: "test-token",
+                  summary,
+                  serverChecks: [],
+                  ignored: [],
+                  proxySignIn: null,
+                };
               }
               case "complete_import_files": {
                 if (!materialToken || args.token !== materialToken)
@@ -310,7 +333,13 @@ async function desktopFixture(
                 summary.routes = [];
                 summary.dnsServers = [];
                 summary.routing = "serverAssigned";
-                return { token: "test-token", summary };
+                return {
+                  token: "test-token",
+                  summary,
+                  serverChecks: [],
+                  ignored: [],
+                  proxySignIn: null,
+                };
               }
               case "discard_import":
                 if (materialToken === args.token) materialToken = null;
@@ -798,13 +827,10 @@ test("separate files are selected explicitly and reviewed before saving", async 
     .getByLabel("Server endpoint")
     .fill("192.0.2.12:1194");
   await editor.getByRole("button", { name: "Review changes" }).click();
-  const servers = editor.getByRole("listitem");
-  await expect(servers.filter({ hasText: "[2001:db8::4]:443" })).toContainText(
-    "TCP · IPv6",
-  );
-  await expect(servers.filter({ hasText: "192.0.2.12:1194" })).toContainText(
-    "UDP",
-  );
+  await expect(editor.getByRole("definition")).toHaveText([
+    /changed to\[2001:db8::4\]:443 · TCP · IPv6$/,
+    /^None.*changed to192\.0\.2\.12:1194 · UDP$/,
+  ]);
   await editor.getByRole("button", { name: "Back to settings" }).click();
   await expect(
     editor.getByRole("group", { name: "Server 1" }).getByLabel("Transport"),
@@ -864,14 +890,19 @@ test("advanced OpenVPN options are validated, reviewed and saved with the profil
   ).not.toBeChecked();
   await editor.getByRole("checkbox", { name: "AES-128-GCM" }).uncheck();
   await editor.getByLabel("Tunnel MTU").fill("1000");
-  // A closed section opens on the field that holds the review back.
-  await advanced.click();
-  await expect(proxy).not.toBeVisible();
+  await editor.getByLabel("Renew keys").fill("10");
   const review = editor.getByRole("button", { name: "Review changes" });
-  await review.click();
-  await expect(editor.getByLabel("Tunnel MTU")).toBeVisible();
+  await expect(editor.getByRole("alert")).toHaveText([
+    "Use 1280 to 1500.",
+    "Use 0, or 300 to 86400.",
+  ]);
+  await expect(review).toBeDisabled();
+  // A closed section says that it holds the review back.
+  await advanced.click();
+  await expect(editor.getByText("Invalid", { exact: true })).toBeVisible();
+  await advanced.click();
   await editor.getByLabel("Tunnel MTU").fill("1400");
-  await editor.getByLabel("Renew keys (seconds)").fill("600");
+  await editor.getByLabel("Renew keys").fill("600");
   await editor.getByRole("checkbox", { name: "Random name prefix" }).check();
   await proxy.fill("proxy.example.com:3128");
   await expect(
@@ -885,7 +916,28 @@ test("advanced OpenVPN options are validated, reviewed and saved with the profil
   await signIn.selectOption("password");
   await expect(basic).not.toBeChecked();
   await basic.check();
+  // A refusal shows at the field it names, and opens the section for it.
+  await proxy.fill("bad proxy");
+  await advanced.click();
   await review.click();
+  await expect(proxy).toBeFocused();
+  await expect(proxy).toHaveAccessibleDescription(
+    "Use an HTTP proxy's address or hostname with its port.",
+  );
+  await expect(review).toBeDisabled();
+  await proxy.fill("proxy.example.com:3128");
+  await expect(editor.getByRole("alert")).toHaveCount(0);
+  await review.click();
+  await expect(editor.getByRole("term")).toHaveText([
+    "HTTP proxy",
+    "Proxy sign-in",
+    "Data ciphers",
+    "Tunnel MTU",
+    "Renew keys",
+  ]);
+  await expect(
+    editor.getByText("Unencrypted password", { exact: true }),
+  ).toBeVisible();
   await editor
     .getByRole("button", { name: "Save settings", exact: true })
     .click();
@@ -900,8 +952,8 @@ test("advanced OpenVPN options are validated, reviewed and saved with the profil
       .filter((call) => call.command === "preview_profile_edit")
       .map((call) => call.args.settings),
   );
-  expect(saved).toHaveLength(1);
-  expect(saved[0]).toMatchObject({
+  expect(saved).toHaveLength(2);
+  expect(saved[1]).toMatchObject({
     advanced: {
       dataCiphers: ["AES-256-GCM", "CHACHA20-POLY1305"],
       tunMtu: 1400,
@@ -929,7 +981,7 @@ test("legacy encryption needs explicit per-profile consent before review", async
   await page.getByLabel("Choose VPN configuration").setInputFiles({
     name: "Gate.ovpn",
     mimeType: "text/plain",
-    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\n"),
+    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\nverb 3\n"),
   });
   await expect(
     page.getByRole("heading", { name: "Allow legacy encryption?" }),
@@ -953,6 +1005,10 @@ test("legacy encryption needs explicit per-profile consent before review", async
     .getByRole("listitem")
     .filter({ hasText: "remote-cert-tls server" });
   await expect(check).toContainText("Added");
+  await expect(page.getByText("verb", { exact: false })).toHaveAttribute(
+    "title",
+    "Logging only",
+  );
   const calls = await page.evaluate(
     () =>
       (

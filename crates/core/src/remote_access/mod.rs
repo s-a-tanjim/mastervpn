@@ -230,9 +230,7 @@ pub struct RemoteAccessProfile {
 }
 
 fn error(message: impl Into<String>) -> ImportError {
-    ImportError {
-        message: message.into(),
-    }
+    ImportError::new(message)
 }
 
 /// Whether a stored source is a remote-access document (or a `.sswan` file).

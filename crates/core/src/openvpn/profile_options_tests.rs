@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     model::{
         MssfixMode, OpenVpnMssfix, OpenVpnProxySettings, OpenVpnServerName, ServerNameKind,
-        TlsVersion,
+        SettingsField, TlsVersion,
     },
     openvpn::selection,
 };
@@ -78,7 +78,7 @@ fn every_advanced_option_round_trips_through_an_edit_and_can_be_cleared() {
     let changed = edited(&original, |settings| *settings = advanced.clone()).unwrap();
     assert_eq!(changed.advanced(), &advanced);
     assert!(changed.summary().random_server);
-    assert!(changed.import_notes().is_empty());
+    assert!(changed.ignored_options().is_empty());
     stored(&changed);
     let cleared = edited(&changed, |settings| *settings = OpenVpnAdvanced::default()).unwrap();
     assert_eq!(cleared.source(), original.source());
@@ -89,51 +89,83 @@ fn every_advanced_option_round_trips_through_an_edit_and_can_be_cleared() {
 fn an_edit_refuses_values_outside_their_bounds_without_echoing_them() {
     let original = import("").unwrap();
     type Change = fn(&mut OpenVpnAdvanced);
-    let refused: [Change; 17] = [
-        |s| s.tun_mtu = Some(1279),
-        |s| s.tun_mtu = Some(1501),
-        |s| {
+    let refused: [(SettingsField, Change); 17] = [
+        (SettingsField::TunMtu, |s| s.tun_mtu = Some(1279)),
+        (SettingsField::TunMtu, |s| s.tun_mtu = Some(1501)),
+        (SettingsField::Mssfix, |s| {
             s.mssfix = Some(OpenVpnMssfix {
                 size: 575,
                 mode: MssfixMode::Fixed,
             })
-        },
-        |s| s.renegotiate_seconds = Some(299),
-        |s| s.renegotiate_seconds = Some(86_401),
-        |s| s.connect_timeout_seconds = Some(4),
-        |s| s.connect_timeout_seconds = Some(121),
-        |s| s.silence_seconds = Some(19),
-        |s| s.silence_seconds = Some(601),
-        |s| s.data_ciphers = vec!["secret-sentinel".into()],
-        |s| s.data_ciphers = vec!["AES-256-GCM".into(), "AES-256-GCM".into()],
-        |s| s.cipher = Some("AES-256-CBC".into()),
-        |s| s.auth = Some("SHA1".into()),
-        |s| s.auth = Some("SHA256\nup secret-sentinel".into()),
-        |s| {
+        }),
+        (SettingsField::RenegotiateSeconds, |s| {
+            s.renegotiate_seconds = Some(299)
+        }),
+        (SettingsField::RenegotiateSeconds, |s| {
+            s.renegotiate_seconds = Some(86_401)
+        }),
+        (SettingsField::ConnectTimeoutSeconds, |s| {
+            s.connect_timeout_seconds = Some(4)
+        }),
+        (SettingsField::ConnectTimeoutSeconds, |s| {
+            s.connect_timeout_seconds = Some(121)
+        }),
+        (SettingsField::SilenceSeconds, |s| {
+            s.silence_seconds = Some(19)
+        }),
+        (SettingsField::SilenceSeconds, |s| {
+            s.silence_seconds = Some(601)
+        }),
+        (SettingsField::DataCiphers, |s| {
+            s.data_ciphers = vec!["secret-sentinel".into()]
+        }),
+        (SettingsField::DataCiphers, |s| {
+            s.data_ciphers = vec!["AES-256-GCM".into(), "AES-256-GCM".into()]
+        }),
+        (SettingsField::Cipher, |s| {
+            s.cipher = Some("AES-256-CBC".into())
+        }),
+        (SettingsField::Auth, |s| s.auth = Some("SHA1".into())),
+        (SettingsField::Auth, |s| {
+            s.auth = Some("SHA256\nup secret-sentinel".into())
+        }),
+        (SettingsField::ServerName, |s| {
             s.server_name = Some(OpenVpnServerName {
                 name: "secret-sentinel\nup x".into(),
                 kind: ServerNameKind::Name,
             })
-        },
-        |s| {
+        }),
+        (SettingsField::ServerName, |s| {
             s.server_name = Some(OpenVpnServerName {
                 name: "x".repeat(257),
                 kind: ServerNameKind::Name,
             })
-        },
-        |s| {
+        }),
+        (SettingsField::Proxy, |s| {
             s.proxy = Some(OpenVpnProxySettings {
                 endpoint: "secret-sentinel\r\n:1".into(),
                 sign_in: ProxySignIn::None,
             })
-        },
+        }),
     ];
-    for (index, change) in refused.into_iter().enumerate() {
+    for (index, (field, change)) in refused.into_iter().enumerate() {
         let error = edited(&original, change)
             .err()
             .unwrap_or_else(|| panic!("change {index} was accepted"));
+        assert_eq!(error.field, Some(field), "change {index}");
         assert!(!error.message.contains("sentinel") && error.message.len() < 200);
     }
+    // What only the parser can tell belongs to the server on its line.
+    let error = edited(&original, |s| {
+        s.proxy = Some(OpenVpnProxySettings {
+            endpoint: "192.0.2.8:3128".into(),
+            sign_in: ProxySignIn::None,
+        })
+    })
+    .err()
+    .unwrap();
+    assert_eq!(error.field, Some(SettingsField::Server(0)));
+    assert_eq!(error.to_string(), "An HTTP proxy needs TCP servers.");
 }
 
 #[test]
@@ -155,7 +187,7 @@ fn timing_outside_the_bounds_is_dropped_on_import_and_refused_in_a_stored_profil
         let profile = import(directive).unwrap();
         let name = directive.split(' ').next().unwrap();
         assert_eq!(profile.source().contains(name), kept, "{directive}");
-        assert_eq!(profile.import_notes().is_empty(), kept, "{directive}");
+        assert_eq!(profile.ignored_options().is_empty(), kept, "{directive}");
         stored(&profile);
         let direct = OpenVpnProfile::parse(format!("{directive}\n{FIXTURE}").into());
         assert_eq!(direct.is_ok(), kept, "{directive}");
@@ -178,7 +210,7 @@ fn only_framing_without_compression_is_accepted() {
     }
     for directive in ["comp-lzo", "comp-lzo yes", "compress lzo", "compress lz4"] {
         let error = import(directive).err().unwrap().message;
-        assert!(error.contains("Compression is not supported"), "{error}");
+        assert!(error.contains("Compression can reveal"), "{error}");
     }
 }
 
@@ -243,47 +275,39 @@ fn per_client_control_keys_are_bounded_and_exclusive() {
 
 #[test]
 fn an_imported_proxy_never_brings_credentials_or_basic_with_it() {
-    for (directive, canonical, basic) in [
+    for (directive, canonical) in [
         (
             "http-proxy 192.0.2.8 3128",
             "http-proxy \"192.0.2.8\" \"3128\"\n",
-            false,
         ),
         (
             "http-proxy Proxy.example.com 3128 none",
             "http-proxy \"Proxy.example.com\" \"3128\"\n",
-            false,
         ),
         (
             "http-proxy 192.0.2.8 3128 auto-nct",
             "http-proxy \"192.0.2.8\" \"3128\" \"auto-nct\"\n",
-            false,
         ),
         (
             "http-proxy 192.0.2.8 3128 auto",
             "http-proxy \"192.0.2.8\" \"3128\" \"auto-nct\"\n",
-            true,
         ),
         (
             "http-proxy 192.0.2.8 3128 secret-sentinel",
             "http-proxy \"192.0.2.8\" \"3128\" \"auto-nct\"\n",
-            true,
         ),
         (
             "http-proxy 192.0.2.8 3128 secret-sentinel basic",
             "http-proxy \"192.0.2.8\" \"3128\" \"auto-nct\"\n",
-            true,
         ),
         (
             "http-proxy 192.0.2.8 3128 secret-sentinel digest",
             "http-proxy \"192.0.2.8\" \"3128\" \"auto-nct\"\n",
-            false,
         ),
     ] {
         let profile = import_tcp(directive).unwrap();
         assert!(profile.source().contains(canonical), "{directive}");
         assert!(!profile.source().contains("sentinel"));
-        assert_eq!(!profile.import_notes().is_empty(), basic, "{directive}");
         assert!(!profile.summary().proxy.as_ref().unwrap().basic_auth);
         stored(&profile);
     }

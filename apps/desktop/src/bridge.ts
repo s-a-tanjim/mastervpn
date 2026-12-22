@@ -13,6 +13,7 @@ import type {
   ProfileSettings,
   ProfileEditPreview,
   EditableSettings,
+  EditRefusal,
   OpenVpnConnectionOptions,
   OpenVpnConnectInput,
   RemoteAccessConnectInput,
@@ -240,6 +241,13 @@ export const backend = {
   delete: (id: string): Promise<void> =>
     isDesktop() ? invoke("delete_profile", { id }) : desktopOnly(),
 };
+
+/** Why an edit was refused; without a field, for the profile as a whole. */
+export function editRefusal(error: unknown): EditRefusal {
+  return typeof error === "object" && error !== null && "field" in error
+    ? (error as EditRefusal)
+    : { message: errorMessage(error), field: null };
+}
 
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;

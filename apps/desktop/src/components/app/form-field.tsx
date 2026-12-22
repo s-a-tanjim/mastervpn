@@ -1,14 +1,18 @@
-import { useId, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import { CircleAlert, TriangleAlert } from "lucide-react";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Field,
   FieldContent,
   FieldDescription,
+  FieldError,
   FieldLabel,
   FieldTitle,
 } from "@/components/ui/field";
 import { cn } from "@/lib/utils";
+
+/** Spread on a control whose value is refused, to tie it to its error. */
+export type Refused = { "aria-invalid"?: true; "aria-describedby"?: string };
 
 /**
  * A labelled control. The label is tied to the control by id, so the
@@ -17,20 +21,30 @@ import { cn } from "@/lib/utils";
 export function FormField({
   label,
   description,
+  error,
   className,
   children,
 }: {
   label: ReactNode;
   description?: ReactNode;
+  /** What is wrong with the value. */
+  error?: string;
   className?: string;
-  children: (id: string) => ReactNode;
+  children: (id: string, refused: Refused) => ReactNode;
 }) {
   const id = useId();
+  const errorId = `${id}-error`;
   return (
     <Field className={cn("gap-2", className)}>
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
-      {children(id)}
+      {children(
+        id,
+        error ? { "aria-invalid": true, "aria-describedby": errorId } : {},
+      )}
       {description && <FieldDescription>{description}</FieldDescription>}
+      <FieldError id={errorId} className="text-[13px]">
+        {error}
+      </FieldError>
     </Field>
   );
 }
@@ -48,10 +62,15 @@ export function HelpText({ className, ...props }: React.ComponentProps<"p">) {
   );
 }
 
-/** An error announced to assistive technology as it appears. */
+/** An error announced to assistive technology, and scrolled to, as it appears. */
 export function FormError({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.scrollIntoView({ block: "nearest" });
+  }, [children]);
   return (
     <div
+      ref={ref}
       data-slot="alert"
       className="flex items-start gap-2.5 rounded-lg border border-destructive/30 bg-destructive-soft px-3.5 py-2.5 text-sm text-destructive"
     >

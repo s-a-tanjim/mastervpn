@@ -43,7 +43,7 @@ class CounterFiles(unittest.TestCase):
         # Domain-rule probe names count as "other": only probe/endpoint are named.
         other = sum(len(addresses) for name, addresses in dns.RECORDS.items()
                     if name not in (dns.NAME, dns.ENDPOINT_NAME))
-        self.assertEqual(controller.dns_counts(self.path), {"probe": 2, "endpoint": 2, "other": other})
+        self.assertEqual(controller.dns_counts(self.path), {"probe": 2, "endpoint": 2, "prefixed": 0, "other": other})
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
         with self.assertRaises(FileExistsError):
             dns.Counts(self.path)
@@ -53,8 +53,16 @@ class CounterFiles(unittest.TestCase):
         reply = dns.response(packet("missing.mastervpn.test"), counts)
         ident, flags, questions, answers, _, _ = struct.unpack("!6H", reply[:12])
         self.assertEqual((ident, flags & 0x800F, questions, answers), (42, 0x8003, 1, 0))
-        self.assertEqual(controller.dns_counts(self.path), {"probe": 0, "endpoint": 0, "other": 1})
+        self.assertEqual(controller.dns_counts(self.path), {"probe": 0, "endpoint": 0, "prefixed": 0, "other": 1})
         self.assertNotIn("missing", self.path.read_text())
+
+    def test_only_the_endpoint_under_a_random_label_counts_as_prefixed(self):
+        counts = dns.Counts(self.path)
+        query = packet("0123456789ab." + dns.ENDPOINT_NAME)
+        dns.validate_reply(dns.response(query, counts), query, 1, dns.ENDPOINT_ADDRESSES)
+        for name in ("0123456789a." + dns.ENDPOINT_NAME, "0123456789ab." + dns.NAME):
+            dns.response(packet(name), counts)
+        self.assertEqual(controller.dns_counts(self.path), {"probe": 0, "endpoint": 0, "prefixed": 1, "other": 2})
 
     def test_malformed_packets_cannot_invent_observed_queries(self):
         counts = dns.Counts(self.path)
@@ -63,7 +71,7 @@ class CounterFiles(unittest.TestCase):
                      packet(dns.NAME)[:-1], dns.response(packet(dns.NAME))):
             with self.subTest(data=data[:16]):
                 self.assertIsNone(dns.response(data, counts))
-        self.assertEqual(controller.dns_counts(self.path), {"probe": 0, "endpoint": 0, "other": 0})
+        self.assertEqual(controller.dns_counts(self.path), {"probe": 0, "endpoint": 0, "prefixed": 0, "other": 0})
 
     def test_udp_callback_counts_before_sending_the_reply(self):
         counts = dns.Counts(self.path)
@@ -82,7 +90,7 @@ class CounterFiles(unittest.TestCase):
         transport.sendto.assert_called_once()
 
     def test_counter_reader_rejects_incomplete_or_unbounded_evidence(self):
-        valid = {"probe": 0, "endpoint": 0, "other": 0}
+        valid = {"probe": 0, "endpoint": 0, "prefixed": 0, "other": 0}
         for value in ([], {"probe": 0}, {**valid, "rawQuery": "secret"},
                       {**valid, "endpoint": -1}, {**valid, "endpoint": True},
                       {**valid, "endpoint": 2**63}, {**valid, "endpoint": "1"}):

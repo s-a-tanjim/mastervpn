@@ -8,9 +8,7 @@ use x509_cert::{Certificate, der::Decode, ext::pkix::BasicConstraints};
 pub const MAX_SELECTED_FILES: usize = 8;
 
 fn error(message: impl Into<String>) -> ImportError {
-    ImportError {
-        message: message.into(),
-    }
+    ImportError::new(message)
 }
 
 fn label(kind: MaterialKind) -> &'static str {

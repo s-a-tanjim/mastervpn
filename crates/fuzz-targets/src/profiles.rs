@@ -18,9 +18,12 @@ const CERTIFICATE: &str = include_str!("../../../tests/fixtures/openvpn/p256.crt
 const DETACHED: &str = "client\ndev tun\nproto udp\nremote 198.51.100.1 1194\n\
     remote-cert-tls server\nca ca.crt\ncert client.crt\nkey client.key\n";
 
-/// Refusals are fixed texts: a line number or an algorithm's name at most.
+/// Refusals are fixed texts: a line number, a known option's name or an
+/// algorithm's at most.
 fn assert_fixed(error: &ImportError) {
-    assert!(error.message.len() < 400 && displayable(&error.message));
+    let text = error.to_string();
+    assert!(text.len() < 400 && displayable(&text));
+    assert!(error.option.is_none() || error.line.is_some());
 }
 
 /// Imports as the desktop does, first without the consent to legacy
@@ -71,6 +74,11 @@ fn check(profile: &ImportedProfile) {
         assert!(check.option.len() <= 512 && displayable(&check.option));
     }
     assert!(profile.import_notes().iter().all(|note| displayable(note)));
+    assert!(profile.ignored_options().iter().all(|ignored| {
+        ignored.option.len() < 40 && displayable(&ignored.option) && !ignored.reason.is_empty()
+    }));
+    // What an import dropped is not in the profile it stores.
+    assert!(stored.ignored_options().is_empty());
 }
 
 /// Saving the settings as shown keeps the profile, but for spaces.

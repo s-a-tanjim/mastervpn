@@ -13,6 +13,7 @@ import type {
   OpenVpnConnectionOptions,
 } from "./bindings/models";
 import { Modal, ModalFooter } from "./Modal";
+import { ProxyTag, WarningTag } from "@/components/app/tags";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -201,19 +202,9 @@ export function OpenVpnConnect({
               <Badge variant="outline">{transportLabel(transport)}</Badge>
             </Fragment>
           ))}
-        {proxy && (
-          <Badge variant="outline">
-            Proxy <span className="network-value">{proxy.endpoint}</span>
-          </Badge>
-        )}
+        {proxy && <ProxyTag endpoint={proxy.endpoint} />}
         {protocolTags(options.profile.summary).map((tag) => (
-          <Badge
-            key={tag}
-            variant="outline"
-            className="border-warning-border bg-warning-soft text-warning-foreground"
-          >
-            {tag}
-          </Badge>
+          <WarningTag key={tag}>{tag}</WarningTag>
         ))}
         {options.profile.summary.legacyCrypto && (
           <Badge
@@ -226,7 +217,7 @@ export function OpenVpnConnect({
         )}
       </div>
       <form
-        className="grid gap-4"
+        className="flex flex-col gap-4"
         onSubmit={(event) => {
           event.preventDefault();
           void submit();

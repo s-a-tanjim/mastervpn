@@ -39,7 +39,7 @@ export function Modal({
     <dialog
       ref={ref}
       className={cn(
-        "modal fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg overflow-y-auto rounded-xl border bg-card p-0 text-card-foreground shadow-[var(--shadow-dialog)]",
+        "modal fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg scroll-pb-24 overflow-y-auto rounded-xl border bg-card p-0 text-card-foreground shadow-[var(--shadow-dialog)]",
         className,
       )}
       aria-labelledby={titleId}
@@ -85,7 +85,11 @@ export function ModalDescription({
   );
 }
 
-/** Action row at the end of a dialog, primary action last. */
+/**
+ * Action row at the end of a dialog, primary action last. It stays in view
+ * while a long dialog scrolls, if its parent is a flex column: a grid would
+ * hold it in its own row.
+ */
 export function ModalFooter({
   className,
   ...props
@@ -93,7 +97,7 @@ export function ModalFooter({
   return (
     <div
       className={cn(
-        "-mx-6 -mb-6 mt-2 flex flex-col-reverse gap-2 border-t bg-muted/60 px-6 py-4 sm:flex-row sm:justify-end",
+        "sticky bottom-0 z-10 -mx-6 mt-2 -mb-6 flex flex-col-reverse gap-2 border-t bg-card bg-linear-to-b from-muted/60 to-muted/60 px-6 py-4 sm:flex-row sm:justify-end",
         className,
       )}
       {...props}

@@ -37,7 +37,9 @@ impl WireGuardConfig {
         settings: &WireGuardSettings,
     ) -> Result<ValidatedProfile, ImportError> {
         let invalid = || {
-            ImportError { message: "Use valid WireGuard settings without comments, control characters, or extra directives. Import a new profile to change keys or peer count.".into() }
+            ImportError::new(
+                "Use valid WireGuard settings without comments, control characters, or extra directives. Import a new profile to change keys or peer count.",
+            )
         };
         if settings.peers.len() != self.peers.len() || settings.addresses.is_empty() {
             return Err(invalid());

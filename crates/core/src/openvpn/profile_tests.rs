@@ -376,7 +376,7 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
             .iter()
             .any(|w| w.contains("AES-128-CBC, SHA1"))
     );
-    assert!(profile.import_notes()[0].contains("resolv-retry"));
+    assert!(profile.ignored_options()[0].option == "resolv-retry");
     assert!(!profile.source().contains("resolv-retry"));
     // The stored source still needs consent; the record supplies it.
     assert!(parse(profile.source()).is_err());
@@ -433,7 +433,7 @@ fn packet_size_directives_are_bounded_canonical_and_kept() {
     let source = profile.source().as_str();
     assert!(source.contains("tun-mtu \"1400\"\n"));
     assert!(source.contains("mssfix \"1360\" \"mtu\"\n"));
-    assert!(profile.import_notes().is_empty());
+    assert!(profile.ignored_options().is_empty());
     assert_eq!(parse(source).unwrap().source(), profile.source());
     for accepted in [
         "tun-mtu 1280",
@@ -444,7 +444,7 @@ fn packet_size_directives_are_bounded_canonical_and_kept() {
         "mssfix 1450 fixed",
     ] {
         let profile = parse(&format!("{FIXTURE}{accepted}\n")).unwrap();
-        assert!(profile.import_notes().is_empty(), "{accepted}");
+        assert!(profile.ignored_options().is_empty(), "{accepted}");
     }
     for refused in [
         "tun-mtu",
@@ -478,12 +478,13 @@ fn default_mssfix_forms_are_dropped_with_a_review_note() {
     for form in ["mssfix", "mssfix 0"] {
         let profile = parse(&format!("{FIXTURE}{form}\n")).unwrap();
         assert!(!profile.source().contains("mssfix"), "{form}");
-        assert_eq!(
-            profile.import_notes(),
-            [
-                "Ignored options: mssfix. Packet size, timing and server address handling use the engine defaults."
-            ]
+        let ignored = profile.ignored_options();
+        assert!(ignored.len() == 1 && ignored[0].option == "mssfix");
+        assert!(
+            parse(profile.source())
+                .unwrap()
+                .ignored_options()
+                .is_empty()
         );
-        assert!(parse(profile.source()).unwrap().import_notes().is_empty());
     }
 }

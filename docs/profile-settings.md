@@ -10,7 +10,7 @@
 | OpenVPN | One to eight servers, each with port and UDP/TCP transport (optionally IPv4/IPv6 only), and the [advanced settings](#openvpn-advanced-settings) |
 | IKEv2, L2TP, PPTP | Server, DNS servers, MTU; IKEv2 remote ID. See [remote access](remote-access.md) |
 
-**Review changes** rebuilds the configuration in native code, runs the import parser and shows the normalized result. Save uses that review's single-use token, which expires after ten minutes. Saving normalizes the text and drops comments. Certificate dates are checked at review and save; an expired saved profile can still be renamed and deleted.
+**Review changes** rebuilds the configuration in native code, runs the import parser and shows the normalized result; for OpenVPN, each changed setting, with a warning tag on one that lowers protection. Save uses that review's single-use token, which expires after ten minutes. Saving normalizes the text and drops comments. Certificate dates are checked at review and save; an expired saved profile can still be renamed and deleted.
 
 ## OpenVPN advanced settings
 

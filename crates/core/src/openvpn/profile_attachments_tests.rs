@@ -279,11 +279,23 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
             "{dropped} reached the stored source"
         );
     }
-    let notes = profile.import_notes();
-    assert_eq!(notes.len(), 1);
-    assert!(notes[0].starts_with(
-        "Ignored options: mssfix, float, verb, mute, route-method, redirect-gateway, explicit-exit-notify."
-    ));
+    let ignored = profile.ignored_options();
+    assert_eq!(
+        ignored
+            .iter()
+            .map(|item| item.option.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "mssfix",
+            "float",
+            "verb",
+            "mute",
+            "route-method",
+            "redirect-gateway",
+            "explicit-exit-notify"
+        ]
+    );
+    assert!(ignored.iter().all(|item| !item.reason.is_empty()));
     assert!(
         !profile
             .summary()
@@ -295,7 +307,7 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
     let stored = OpenVpnProfile::parse(profile.source().clone()).unwrap();
     assert_eq!(stored.summary(), profile.summary());
     assert_eq!(stored.source(), profile.source());
-    assert!(stored.import_notes().is_empty());
+    assert!(stored.ignored_options().is_empty());
 }
 
 #[test]

@@ -331,6 +331,49 @@ pub struct ProfileEditPreview {
     pub settings: EditableSettings,
 }
 
+/// The OpenVPN setting an edit was refused for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsField {
+    /// By its position in `OpenVpnSettings::remotes`.
+    Server(u32),
+    Proxy,
+    ServerName,
+    DataCiphers,
+    Cipher,
+    Auth,
+    TunMtu,
+    Mssfix,
+    RenegotiateSeconds,
+    ConnectTimeoutSeconds,
+    SilenceSeconds,
+}
+
+/// Why an edit was refused; without a field, for the profile as a whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct EditRefusal {
+    pub message: String,
+    pub field: Option<SettingsField>,
+}
+
+impl From<String> for EditRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            field: None,
+        }
+    }
+}
+impl From<crate::config::ImportError> for EditRefusal {
+    fn from(error: crate::config::ImportError) -> Self {
+        Self {
+            message: error.to_string(),
+            field: error.field,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenVpnRemoteChoice {
@@ -572,6 +615,17 @@ pub struct ImportPreview {
     /// OpenVPN: how the server's certificate is checked. Empty for WireGuard.
     #[serde(default)]
     pub server_checks: Vec<ServerCheck>,
+    /// OpenVPN: options of the file that the profile leaves out.
+    pub ignored: Vec<IgnoredOption>,
+    /// OpenVPN: how the profile signs in to its HTTP proxy, if it has one.
+    pub proxy_sign_in: Option<ProxySignIn>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct IgnoredOption {
+    pub option: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

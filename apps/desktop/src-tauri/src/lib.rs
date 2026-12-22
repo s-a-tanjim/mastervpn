@@ -30,8 +30,8 @@ use mastervpn_core::{
         start_import_with,
     },
     model::{
-        CheckState, DirectNetwork, DirectStatistics, EditableSettings, ImportPreview, ImportStep,
-        ProfileEditPreview, ProfileRecord, ProfileSettings, RuntimeStatus,
+        CheckState, DirectNetwork, DirectStatistics, EditRefusal, EditableSettings, ImportPreview,
+        ImportStep, ProfileEditPreview, ProfileRecord, ProfileSettings, RuntimeStatus,
     },
     readiness::{check, host_checks},
 };
@@ -138,6 +138,8 @@ fn review_import(
         token: token.clone(),
         summary,
         server_checks: profile.server_checks(),
+        ignored: profile.ignored_options(),
+        proxy_sign_in: profile.proxy_sign_in(),
     };
     state.pending = Some(PendingImport {
         token,
@@ -258,36 +260,42 @@ async fn preview_profile_edit(
     expected_revision: u32,
     settings: EditableSettings,
     state: State<'_, SharedState>,
-) -> Result<ProfileEditPreview, String> {
+) -> Result<ProfileEditPreview, EditRefusal> {
     access(state.inner().clone(), move |s| {
-        s.pending = None;
-        let record = s.profiles.record(&id)?;
-        if record.revision != expected_revision {
-            return Err("This profile changed. Reopen its settings before editing.".into());
-        }
-        let loaded = s.profiles.load(&record.id)?;
-        let profile = loaded
-            .profile
-            .with_settings(&settings)
-            .map_err(|e| e.to_string())?;
-        profile
-            .validate_at(std::time::SystemTime::now())
-            .map_err(|e| e.to_string())?;
-        let token = Uuid::new_v4().to_string();
-        let preview = ProfileEditPreview {
-            settings: profile.settings(),
-            token: token.clone(),
-            summary: profile.summary().clone(),
-        };
-        s.pending = Some(PendingImport {
-            token,
-            profile: ImportDraft::Ready(profile),
-            created: Instant::now(),
-            edit: Some((record.id, expected_revision)),
-        });
-        Ok(preview)
+        Ok(review_edit(s, &id, expected_revision, &settings))
     })
-    .await
+    .await?
+}
+
+fn review_edit(
+    s: &mut DesktopState,
+    id: &str,
+    expected_revision: u32,
+    settings: &EditableSettings,
+) -> Result<ProfileEditPreview, EditRefusal> {
+    s.pending = None;
+    let record = s.profiles.record(id)?;
+    if record.revision != expected_revision {
+        return Err(EditRefusal::from(
+            "This profile changed. Reopen its settings before editing.".to_string(),
+        ));
+    }
+    let loaded = s.profiles.load(&record.id)?;
+    let profile = loaded.profile.with_settings(settings)?;
+    profile.validate_at(std::time::SystemTime::now())?;
+    let token = Uuid::new_v4().to_string();
+    let preview = ProfileEditPreview {
+        settings: profile.settings(),
+        token: token.clone(),
+        summary: profile.summary().clone(),
+    };
+    s.pending = Some(PendingImport {
+        token,
+        profile: ImportDraft::Ready(profile),
+        created: Instant::now(),
+        edit: Some((record.id, expected_revision)),
+    });
+    Ok(preview)
 }
 
 #[tauri::command]

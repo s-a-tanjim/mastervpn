@@ -2,6 +2,15 @@ import { readEndpoint } from "@/profile";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 
+/** An address on one line; one that does not fit shows whole in its tooltip. */
+export function Endpoint({ value }: { value: string }) {
+  return (
+    <span className="network-value block min-w-0 truncate" title={value}>
+      {value}
+    </span>
+  );
+}
+
 /** Server endpoints: the address in the network face, its transport as a tag. */
 export function Endpoints({
   values,
@@ -17,11 +26,9 @@ export function Endpoints({
         return (
           <li
             key={`${value}:${index}`}
-            className="flex min-w-0 items-center gap-1.5"
+            className="flex max-w-full min-w-0 items-center gap-1.5"
           >
-            <span className="network-value [overflow-wrap:anywhere]">
-              {address}
-            </span>
+            <Endpoint value={address} />
             {transport && <Badge variant="outline">{transport}</Badge>}
           </li>
         );

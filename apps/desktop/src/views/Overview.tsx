@@ -25,6 +25,7 @@ import { formatDuration, type TrafficHistory } from "../traffic";
 import { FirstRun, type ProfileLoadState } from "./FirstRun";
 import { Traffic } from "./Traffic";
 import { ProtectionDot, StatusDot } from "@/components/app/status-dot";
+import { ProxyTag } from "@/components/app/tags";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -169,7 +170,7 @@ export function Overview({
         <Card className="gap-4 px-6">
           <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-4">
             <div className="grid min-w-0 gap-2.5">
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
                 {!active && selected && profiles.length > 1 && onSelect ? (
                   <h2 className="min-w-0">
                     <NativeSelect
@@ -205,6 +206,9 @@ export function Overview({
                 )}
                 {displayed?.storage === "session" && (
                   <Badge variant="secondary">Session only</Badge>
+                )}
+                {displayed?.summary.proxy && !newerSettings && (
+                  <ProxyTag endpoint={displayed.summary.proxy.endpoint} />
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">

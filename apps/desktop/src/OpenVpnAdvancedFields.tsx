@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import type {
   MssfixMode,
@@ -14,11 +14,19 @@ import {
   NativeSelect,
   NativeSelectOption,
 } from "@/components/ui/native-select";
-import { CheckboxCard, FormField } from "@/components/app/form-field";
+import { FieldError } from "@/components/ui/field";
+import { FormError, FormField } from "@/components/app/form-field";
+import {
+  DATA_CIPHERS,
+  LEGACY_CIPHERS,
+  LEGACY_DIGEST,
+  LIMITS,
+  mssModeLabel,
+  nameKindLabel,
+  type NumberSetting,
+  type SettingsErrors,
+} from "./openvpn-settings";
 
-const DATA_CIPHERS = ["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
-/** Offered only for a profile whose import allowed legacy algorithms. */
-const LEGACY_CIPHERS = ["AES-256-CBC", "AES-192-CBC", "AES-128-CBC"];
 const DIGESTS = ["SHA256", "SHA384", "SHA512"];
 
 type Options = Array<[value: string, label: string]>;
@@ -30,12 +38,17 @@ export function OpenVpnAdvancedFields({
   legacyCrypto,
   servers,
   busy,
+  errors,
+  refusal,
   onChange,
 }: {
   settings: OpenVpnAdvanced;
   legacyCrypto: boolean;
   servers: number;
   busy: boolean;
+  errors: SettingsErrors;
+  /** Why the profile as a whole was refused. */
+  refusal?: string;
   onChange: (settings: OpenVpnAdvanced) => void;
 }) {
   const set = (change: Partial<OpenVpnAdvanced>) =>
@@ -49,26 +62,36 @@ export function OpenVpnAdvancedFields({
     ? [...DATA_CIPHERS, ...LEGACY_CIPHERS]
     : DATA_CIPHERS;
 
+  const invalid = Object.values(errors).some(Boolean);
+  const section = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (invalid || refusal) section.current!.open = true;
+  }, [invalid, refusal]);
+
   const changeSignIn = (next: typeof signIn) => {
     setSignIn(next);
     if (proxy) set({ proxy: { ...proxy, signIn: next } });
   };
 
   return (
-    <details
-      className="group rounded-lg border px-4"
-      // A closed section cannot show which of its fields is invalid.
-      onInvalidCapture={(event) => {
-        event.currentTarget.open = true;
-      }}
-    >
+    <details ref={section} className="group rounded-lg border px-4">
       <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md py-3 text-sm font-medium outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [&::-webkit-details-marker]:hidden">
-        Advanced
+        <span>Advanced</span>
         <ChevronRight
           className="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-90"
           aria-hidden="true"
         />
+        {invalid && (
+          <Badge variant="destructive" className="group-open:hidden">
+            Invalid
+          </Badge>
+        )}
       </summary>
+      {refusal && (
+        <div className="pb-3">
+          <FormError>{refusal}</FormError>
+        </div>
+      )}
       <fieldset
         className="grid min-w-0 gap-x-4 gap-y-3 pb-4 sm:grid-cols-6"
         disabled={busy}
@@ -78,6 +101,7 @@ export function OpenVpnAdvancedFields({
           label="HTTP proxy"
           value={proxy?.endpoint ?? ""}
           placeholder="None"
+          error={errors.proxy}
           onChange={(endpoint) =>
             set(
               endpoint
@@ -101,14 +125,11 @@ export function OpenVpnAdvancedFields({
         />
         {proxy && signIn !== "none" && (
           <div className="sm:col-span-6">
-            <CheckboxCard
-              consent
+            <CheckRow
+              label="Allow Basic proxy auth"
               checked={signIn === "basic"}
-              onCheckedChange={(basic) =>
-                changeSignIn(basic ? "basic" : "digest")
-              }
-              title="Allow Basic proxy auth"
-              description="Sends the proxy password without encryption."
+              tag="Unencrypted password"
+              onChange={(basic) => changeSignIn(basic ? "basic" : "digest")}
             />
           </div>
         )}
@@ -117,6 +138,7 @@ export function OpenVpnAdvancedFields({
           label="Server certificate name"
           value={serverName?.name ?? ""}
           placeholder="Not checked"
+          error={errors.serverName}
           onChange={(name) =>
             set({ serverName: name ? { name, kind: match } : null })
           }
@@ -125,11 +147,7 @@ export function OpenVpnAdvancedFields({
           className="sm:col-span-2"
           label="Compare with"
           value={match}
-          options={[
-            ["name", "Common name"],
-            ["namePrefix", "Start of common name"],
-            ["subject", "Full subject"],
-          ]}
+          options={Object.entries(nameKindLabel)}
           disabled={!serverName}
           onChange={(value) => {
             const kind = value as ServerNameKind;
@@ -140,9 +158,11 @@ export function OpenVpnAdvancedFields({
         <div
           role="group"
           aria-label="Data ciphers"
-          className="flex flex-wrap items-center gap-x-5 gap-y-2 sm:col-span-6"
+          className="grid grid-cols-2 gap-x-4 gap-y-2 sm:col-span-6 sm:grid-cols-3"
         >
-          <span className="text-sm font-medium">Data ciphers</span>
+          <span className="col-span-full text-sm font-medium">
+            Data ciphers
+          </span>
           {ciphers.map((cipher) => (
             <CheckRow
               key={cipher}
@@ -163,10 +183,14 @@ export function OpenVpnAdvancedFields({
               }
             />
           ))}
+          <FieldError className="col-span-full text-[13px]">
+            {errors.dataCiphers}
+          </FieldError>
         </div>
         <SelectField
           className="sm:col-span-2"
           label="Fallback cipher"
+          error={errors.cipher}
           value={settings.cipher ?? ""}
           options={[["", "Automatic"], ...same(ciphers)]}
           onChange={(value) => set({ cipher: value || null })}
@@ -174,10 +198,11 @@ export function OpenVpnAdvancedFields({
         <SelectField
           className="sm:col-span-2"
           label="Packet authentication"
+          error={errors.auth}
           value={settings.auth ?? ""}
           options={[
             ["", "Automatic"],
-            ...same(legacyCrypto ? [...DIGESTS, "SHA1"] : DIGESTS),
+            ...same(legacyCrypto ? [...DIGESTS, LEGACY_DIGEST] : DIGESTS),
           ]}
           onChange={(value) => set({ auth: value || null })}
         />
@@ -192,16 +217,16 @@ export function OpenVpnAdvancedFields({
           className="sm:col-span-2"
           label="Tunnel MTU"
           value={settings.tunMtu}
-          min={1280}
-          max={1500}
+          setting="tunMtu"
+          error={errors.tunMtu}
           onChange={(tunMtu) => set({ tunMtu })}
         />
         <NumberField
           className="sm:col-span-2"
           label="MSS limit"
           value={mssfix?.size ?? null}
-          min={576}
-          max={1500}
+          setting="mssfix"
+          error={errors.mssfix}
           onChange={(size) =>
             set({ mssfix: size === null ? null : { size, mode: mssMode } })
           }
@@ -210,11 +235,7 @@ export function OpenVpnAdvancedFields({
           className="sm:col-span-2"
           label="MSS limit counts"
           value={mssMode}
-          options={[
-            ["payload", "UDP payload"],
-            ["mtu", "Whole packet"],
-            ["fixed", "TCP segment"],
-          ]}
+          options={Object.entries(mssModeLabel)}
           disabled={!mssfix}
           onChange={(value) => {
             const mode = value as MssfixMode;
@@ -224,29 +245,29 @@ export function OpenVpnAdvancedFields({
         />
         <NumberField
           className="sm:col-span-2"
-          label="Renew keys (seconds)"
+          label="Renew keys"
           value={settings.renegotiateSeconds}
-          min={0}
-          max={86400}
+          setting="renegotiateSeconds"
+          error={errors.renegotiateSeconds}
           onChange={(renegotiateSeconds) => set({ renegotiateSeconds })}
         />
         <NumberField
           className="sm:col-span-2"
-          label="Connect timeout (seconds)"
+          label="Connect timeout"
           value={settings.connectTimeoutSeconds}
-          min={5}
-          max={120}
+          setting="connectTimeoutSeconds"
+          error={errors.connectTimeoutSeconds}
           onChange={(connectTimeoutSeconds) => set({ connectTimeoutSeconds })}
         />
         <NumberField
           className="sm:col-span-2"
-          label="Silence limit (seconds)"
+          label="Silence limit"
           value={settings.silenceSeconds}
-          min={20}
-          max={600}
+          setting="silenceSeconds"
+          error={errors.silenceSeconds}
           onChange={(silenceSeconds) => set({ silenceSeconds })}
         />
-        <div className="flex flex-wrap gap-x-5 gap-y-2 sm:col-span-6">
+        <div className="grid gap-x-4 gap-y-2 sm:col-span-6 sm:grid-cols-2">
           {(servers > 1 || settings.remoteRandom) && (
             <CheckRow
               label="Random server"
@@ -327,20 +348,23 @@ function TextField({
   label,
   value,
   placeholder,
+  error,
   className,
   onChange,
 }: {
   label: string;
   value: string;
   placeholder: string;
+  error?: string;
   className: string;
   onChange: (value: string) => void;
 }) {
   return (
-    <FormField label={label} className={className}>
-      {(id) => (
+    <FormField label={label} error={error} className={className}>
+      {(id, refused) => (
         <Input
           id={id}
+          {...refused}
           className="font-mono text-[13px]"
           value={value}
           placeholder={placeholder}
@@ -355,36 +379,46 @@ function TextField({
 
 function NumberField({
   label,
+  setting,
   value,
-  min,
-  max,
+  error,
   className,
   onChange,
 }: {
   label: string;
+  setting: NumberSetting;
   value: number | null;
-  min: number;
-  max: number;
+  error?: string;
   className: string;
   onChange: (value: number | null) => void;
 }) {
   return (
-    <FormField label={label} className={className}>
-      {(id) => (
-        <Input
-          id={id}
-          type="number"
-          min={min}
-          max={max}
-          step={1}
-          value={value ?? ""}
-          placeholder="Automatic"
-          onChange={(event) =>
-            onChange(
-              event.target.value === "" ? null : Number(event.target.value),
-            )
-          }
-        />
+    <FormField label={label} error={error} className={className}>
+      {(id, refused) => (
+        <span className="relative">
+          <Input
+            id={id}
+            {...refused}
+            type="number"
+            step={1}
+            className="[appearance:textfield] pr-13 text-sm [&::-webkit-inner-spin-button]:appearance-none"
+            value={value === null || Number.isNaN(value) ? "" : value}
+            placeholder="Automatic"
+            onChange={({ target }) =>
+              // Text that is no number reads as empty; it must not pass as unset.
+              onChange(
+                target.validity.badInput
+                  ? NaN
+                  : target.value === ""
+                    ? null
+                    : target.valueAsNumber,
+              )
+            }
+          />
+          <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-xs text-muted-foreground">
+            {LIMITS[setting].unit}
+          </span>
+        </span>
       )}
     </FormField>
   );
@@ -395,6 +429,7 @@ function SelectField({
   value,
   options,
   disabled,
+  error,
   className,
   onChange,
 }: {
@@ -402,14 +437,16 @@ function SelectField({
   value: string;
   options: Options;
   disabled?: boolean;
+  error?: string;
   className: string;
   onChange: (value: string) => void;
 }) {
   return (
-    <FormField label={label} className={className}>
-      {(id) => (
+    <FormField label={label} error={error} className={className}>
+      {(id, refused) => (
         <NativeSelect
           id={id}
+          {...refused}
           className="w-full"
           value={value}
           disabled={disabled}

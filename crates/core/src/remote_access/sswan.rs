@@ -8,9 +8,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 fn error(message: &str) -> ImportError {
-    ImportError {
-        message: message.into(),
-    }
+    ImportError::new(message)
 }
 
 #[derive(Deserialize)]

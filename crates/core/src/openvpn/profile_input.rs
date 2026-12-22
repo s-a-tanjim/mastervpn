@@ -22,21 +22,18 @@ const IGNORED: [&str; 8] = [
 /// so a provider's file still works. A stored profile never holds one.
 const TIMING: [&str; 3] = ["reneg-sec", "server-poll-timeout", "ping-restart"];
 
-/// Known directives this app will not run, each with its reason.
-fn refusal(name: &str) -> &'static str {
-    match name {
-        "comp-lzo" | "compress" | "allow-compression" => {
-            "Compression is not supported. It can reveal encrypted traffic."
-        }
-        "socks-proxy" => "SOCKS proxies are not supported.",
-        "http-proxy-option" | "http-proxy-retry" => "HTTP proxy options are not supported.",
-        "http-proxy-user-pass" => {
-            "Remove the proxy sign-in from the profile. You enter it when you connect."
-        }
-        "crl-verify" | "extra-certs" => "Include this certificate file in the profile.",
-        _ => {
-            "Unsupported directive. Scripts, plugins, nested files, compression, and unlisted options are not imported."
-        }
+/// Why an import dropped `option`, for its review.
+pub(super) fn ignored_because(option: &str) -> &'static str {
+    match option {
+        "verb" | "mute" => "Logging only",
+        "route-method" => "Windows routing only",
+        "float" => "Only the chosen server address is used",
+        "ping" => "Set by the server",
+        "redirect-gateway" => "You choose the traffic when you connect",
+        "resolv-retry" => "Server names are looked up when you connect, if you allow it",
+        "reneg-sec" | "server-poll-timeout" => "Out of range; the engine default is used",
+        "ping-restart" => "Out of range; the server decides",
+        _ => "The engine default is used",
     }
 }
 
@@ -48,16 +45,44 @@ pub(super) fn parse(
     allow_files: bool,
     consents: Consents,
 ) -> Result<OpenVpnDraft, ImportError> {
+    parse_lines(&source, allow_files, consents).map_err(|error| ImportError {
+        option: error.line.and_then(|line| option_at(&source, line)),
+        ..error
+    })
+}
+
+/// The option or block on a line, if it is one we know.
+fn option_at(source: &str, line: usize) -> Option<&'static str> {
+    let raw = source
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .nth(line - 1)?;
+    let tokens = lex::tokens(raw.trim_end_matches('\r'), line).ok()?;
+    let name = tokens.first()?.as_str();
+    names::known(
+        name.strip_prefix('<')
+            .and_then(|name| name.strip_suffix('>'))
+            .unwrap_or(name),
+    )
+}
+
+fn parse_lines(
+    source: &str,
+    allow_files: bool,
+    consents: Consents,
+) -> Result<OpenVpnDraft, ImportError> {
     let allow_legacy = consents.legacy_crypto;
     let cipher = |value: &str| aead(value) || (allow_legacy && legacy_cipher(value).is_some());
     if source.is_empty() || source.len() > MAX_PROFILE_BYTES {
-        return Err(invalid(1, "Choose a nonempty profile of at most 256 KiB."));
+        return Err(ImportError::new(
+            "Choose a nonempty profile of at most 256 KiB.",
+        ));
     }
     if source
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
     {
-        return Err(invalid(1, "Unsupported control characters."));
+        return Err(ImportError::new("Unsupported control characters."));
     }
     let mut options = BTreeMap::new();
     let mut remotes = Vec::new();
@@ -67,7 +92,6 @@ pub(super) fn parse(
     // Line of a bare `mssfix` or `mssfix 0`, which only restate Core's default.
     let mut default_mssfix = None;
     let mut proxy = None;
-    let mut proxy_wants_basic = false;
     let mut lines = source.trim_start_matches('\u{feff}').lines().enumerate();
     while let Some((index, raw)) = lines.next() {
         let number = index + 1;
@@ -81,8 +105,8 @@ pub(super) fn parse(
                 .strip_prefix('<')
                 .and_then(|s| s.strip_suffix('>'))
                 .ok_or_else(|| invalid(number, "Unsupported inline block."))?;
-            if name == "http-proxy-user-pass" {
-                return Err(invalid(number, refusal(name)));
+            if names::refused_block(name) {
+                return Err(invalid(number, names::refusal(name)));
             }
             if tokens.len() != 1
                 || !(MaterialKind::from_tag(name).is_some()
@@ -165,13 +189,10 @@ pub(super) fn parse(
         }
         if name == "http-proxy" {
             if proxy.is_some() {
-                return Err(invalid(number, "Invalid arguments or duplicate directive."));
+                return Err(invalid(number, "Set more than once."));
             }
             let stored = if allow_files {
-                let (stored, wants_basic) =
-                    tunables::imported_proxy(&tokens).map_err(|reason| invalid(number, reason))?;
-                proxy_wants_basic = wants_basic;
-                stored
+                tunables::imported_proxy(&tokens).map_err(|reason| invalid(number, reason))?
             } else {
                 tokens
             };
@@ -186,7 +207,7 @@ pub(super) fn parse(
         // Dropping both leaves Core's default clamp, which is always safe.
         if name == "mssfix" && (args.is_empty() || (args.len() == 1 && *args[0] == "0")) {
             if default_mssfix.replace(number).is_some() || options.contains_key(name) {
-                return Err(invalid(number, "Invalid arguments or duplicate directive."));
+                return Err(invalid(number, "Set more than once."));
             }
             ignored.push("mssfix");
             continue;
@@ -261,22 +282,26 @@ pub(super) fn parse(
                     && matches!(args[1].as_str(), "0" | "1")
             }
             _ => {
-                return Err(invalid(number, refusal(name)));
+                return Err(invalid(number, names::refusal(name)));
             }
         };
-        if !valid || options.insert(name.to_owned(), tokens).is_some() {
-            return Err(invalid(number, "Invalid arguments or duplicate directive."));
+        if !valid {
+            return Err(invalid(number, "Unsupported value."));
+        }
+        if options.insert(name.to_owned(), tokens).is_some() {
+            return Err(invalid(number, "Set more than once."));
         }
     }
     if !options.contains_key("client") || !options.contains_key("dev") || remotes.is_empty() {
-        return Err(invalid(1, "Require client, dev tun, and a remote server."));
+        return Err(ImportError::new(
+            "Require client, dev tun, and a remote server.",
+        ));
     }
     if options.contains_key("comp-lzo") && options.contains_key("compress") {
-        return Err(invalid(1, "Choose one compression framing."));
+        return Err(ImportError::new("Choose one compression framing."));
     }
     if proxy.is_some() && options.contains_key("remote-random-hostname") {
-        return Err(invalid(
-            1,
+        return Err(ImportError::new(
             "Random server names cannot be used with an HTTP proxy.",
         ));
     }
@@ -296,8 +321,7 @@ pub(super) fn parse(
     }
     let password = options.contains_key("auth-user-pass");
     if options.contains_key("static-challenge") && !password {
-        return Err(invalid(
-            1,
+        return Err(ImportError::new(
             "Static challenges require username/password authentication.",
         ));
     }
@@ -316,8 +340,7 @@ pub(super) fn parse(
         }
         if !blocks.contains_key(kind.tag()) && !required.contains_key(&kind) {
             if !allow_files {
-                return Err(invalid(
-                    1,
+                return Err(ImportError::new(
                     "Required inline certificate/key material is missing.",
                 ));
             }
@@ -335,8 +358,7 @@ pub(super) fn parse(
         > 1
         || (options.contains_key("key-direction") && !has("tls-auth"))
     {
-        return Err(invalid(
-            1,
+        return Err(ImportError::new(
             "Choose one control-channel key type. Key direction requires tls-auth.",
         ));
     }
@@ -472,7 +494,6 @@ pub(super) fn parse(
         },
         advanced: Box::new(tunables::read(&options, proxy.as_ref())),
         proxy,
-        proxy_wants_basic,
         source: normalized,
         blocks,
         required,

@@ -5,7 +5,7 @@ use crate::{
     authentication::displayable,
     model::{
         MssfixMode, OpenVpnAdvanced, OpenVpnMssfix, OpenVpnProxySettings, OpenVpnServerName,
-        ProxySignIn, ServerNameKind, TlsVersion,
+        ProxySignIn, ServerNameKind, SettingsField, TlsVersion,
     },
     openvpn::proxy::HttpProxy,
     policy::usable_unicast,
@@ -123,11 +123,10 @@ pub(super) fn proxy(
 }
 
 /// What an imported `http-proxy` becomes in the stored form: a credentials
-/// file is never read, and Basic is never switched on by a file. The second
-/// value says that the file asked for Basic.
+/// file is never read, and Basic is never switched on by a file.
 pub(super) fn imported_proxy(
     tokens: &[Zeroizing<String>],
-) -> Result<(Vec<Zeroizing<String>>, bool), &'static str> {
+) -> Result<Vec<Zeroizing<String>>, &'static str> {
     let source = tokens.get(3).map(|value| value.as_str());
     let method = tokens.get(4).map(|value| value.as_str());
     if [source, method]
@@ -138,11 +137,10 @@ pub(super) fn imported_proxy(
         return Err("NTLM proxy sign-in is not supported.");
     }
     let mut stored = tokens[..tokens.len().min(3)].to_vec();
-    let (digest, basic) = match (source, method) {
-        (None | Some("none"), None) | (_, Some("none")) => (false, false),
-        (Some("auto-nct" | "digest"), None) | (_, Some("digest" | "auto-nct")) => (true, false),
-        // OpenVPN reads a credentials file as Basic unless told otherwise.
-        (Some(_), None | Some("basic")) => (true, true),
+    let digest = match (source, method) {
+        (None | Some("none"), None) | (_, Some("none")) => false,
+        // A sign-in method, or a credentials file.
+        (Some(_), None | Some("digest" | "auto-nct" | "basic")) => true,
         _ => return Err("Unsupported proxy sign-in."),
     };
     if tokens.len() > 5 {
@@ -151,7 +149,7 @@ pub(super) fn imported_proxy(
     if digest {
         stored.push(Zeroizing::new("auto-nct".into()));
     }
-    Ok((stored, basic))
+    Ok(stored)
 }
 
 /// The settings in checked `options`.
@@ -206,11 +204,29 @@ pub(super) fn read(options: &Options, proxy: Option<&HttpProxy>) -> OpenVpnAdvan
     }
 }
 
+/// The setting that `option`, one of [`OWNED`], comes from.
+pub(super) fn field(option: &str) -> Option<SettingsField> {
+    Some(match option {
+        "http-proxy" => SettingsField::Proxy,
+        "verify-x509-name" => SettingsField::ServerName,
+        "data-ciphers" => SettingsField::DataCiphers,
+        "cipher" => SettingsField::Cipher,
+        "auth" => SettingsField::Auth,
+        "tun-mtu" => SettingsField::TunMtu,
+        "mssfix" => SettingsField::Mssfix,
+        "reneg-sec" => SettingsField::RenegotiateSeconds,
+        "server-poll-timeout" => SettingsField::ConnectTimeoutSeconds,
+        "ping-restart" => SettingsField::SilenceSeconds,
+        _ => return None,
+    })
+}
+
 /// Appends `settings` as directives. Values are checked here so a refusal can
 /// name the field; the import allowlist still decides over the result.
 pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(), ImportError> {
-    let refused = |message: &str| ImportError {
-        message: message.into(),
+    let refused = |field: SettingsField, message: &str| ImportError {
+        field: Some(field),
+        ..ImportError::new(message)
     };
     let mut line = |name: &str, args: &[&str]| {
         source.push_str(name);
@@ -233,7 +249,12 @@ pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(
         let endpoint = (proxy.endpoint.len() <= 300)
             .then(|| parse_endpoint(proxy.endpoint.trim()).ok())
             .flatten()
-            .ok_or_else(|| refused("Use an HTTP proxy's address or hostname with its port."))?;
+            .ok_or_else(|| {
+                refused(
+                    SettingsField::Proxy,
+                    "Use an HTTP proxy's address or hostname with its port.",
+                )
+            })?;
         let (host, port) = (endpoint.host().to_owned(), endpoint.port().to_string());
         match proxy.sign_in {
             ProxySignIn::None => line("http-proxy", &[&host, &port]),
@@ -242,13 +263,14 @@ pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(
         }
     }
     let known = |value: &str| aead(value) || legacy_cipher(value).is_some();
-    if !settings
-        .data_ciphers
-        .iter()
-        .chain(&settings.cipher)
-        .all(|value| known(value))
-    {
-        return Err(refused("Choose supported data ciphers."));
+    if !settings.data_ciphers.iter().all(|value| known(value)) {
+        return Err(refused(
+            SettingsField::DataCiphers,
+            "Choose supported data ciphers.",
+        ));
+    }
+    if !settings.cipher.iter().all(|value| known(value)) {
+        return Err(refused(SettingsField::Cipher, "Choose a supported cipher."));
     }
     if !settings.data_ciphers.is_empty() {
         line("data-ciphers", &[&settings.data_ciphers.join(":")]);
@@ -258,7 +280,10 @@ pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(
     }
     if let Some(auth) = &settings.auth {
         if !matches!(auth.as_str(), "SHA1" | "SHA256" | "SHA384" | "SHA512") {
-            return Err(refused("Choose a supported packet authentication."));
+            return Err(refused(
+                SettingsField::Auth,
+                "Choose a supported packet authentication.",
+            ));
         }
         line("auth", &[auth]);
     }
@@ -275,6 +300,7 @@ pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(
             || !displayable(&server.name)
         {
             return Err(refused(
+                SettingsField::ServerName,
                 "Use a certificate name of 1 to 256 bytes without control characters.",
             ));
         }
@@ -287,27 +313,31 @@ pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(
             }
         }
     }
-    for (name, value, valid, message) in [
+    for (name, field, value, valid, message) in [
         (
             "tun-mtu",
+            SettingsField::TunMtu,
             settings.tun_mtu.map(u32::from),
             (|value| TUN_MTU.contains(&value)) as fn(u32) -> bool,
             "Use a tunnel MTU from 1280 to 1500.",
         ),
         (
             "reneg-sec",
+            SettingsField::RenegotiateSeconds,
             settings.renegotiate_seconds,
             |value| value == 0 || RENEGOTIATE.contains(&value),
             "Renew keys every 300 to 86400 seconds, or 0 to leave it to the server.",
         ),
         (
             "server-poll-timeout",
+            SettingsField::ConnectTimeoutSeconds,
             settings.connect_timeout_seconds,
             |value| CONNECT_TIMEOUT.contains(&value),
             "Use a connect timeout from 5 to 120 seconds.",
         ),
         (
             "ping-restart",
+            SettingsField::SilenceSeconds,
             settings.silence_seconds,
             |value| SILENCE.contains(&value),
             "Reconnect after 20 to 600 seconds of silence.",
@@ -315,14 +345,17 @@ pub(super) fn write(settings: &OpenVpnAdvanced, source: &mut String) -> Result<(
     ] {
         if let Some(value) = value {
             if !valid(value) {
-                return Err(refused(message));
+                return Err(refused(field, message));
             }
             line(name, &[&value.to_string()]);
         }
     }
     if let Some(mssfix) = &settings.mssfix {
         if !MSSFIX.contains(&u32::from(mssfix.size)) {
-            return Err(refused("Use an MSS from 576 to 1500."));
+            return Err(refused(
+                SettingsField::Mssfix,
+                "Use an MSS from 576 to 1500.",
+            ));
         }
         let size = mssfix.size.to_string();
         match mssfix.mode {

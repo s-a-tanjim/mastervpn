@@ -119,9 +119,9 @@ impl ImportedProfile {
             (Self::RemoteAccess(profile), EditableSettings::RemoteAccess(settings)) => profile
                 .with_settings(settings)
                 .map(|profile| Self::RemoteAccess(Box::new(profile))),
-            _ => Err(ImportError {
-                message: "Import a new profile to change its VPN protocol.".into(),
-            }),
+            _ => Err(ImportError::new(
+                "Import a new profile to change its VPN protocol.",
+            )),
         }
     }
     /// Call at preview/save and before a future connection; stored-profile
@@ -144,12 +144,26 @@ impl ImportedProfile {
     /// Notes shown only while reviewing a fresh import, never stored.
     pub fn import_notes(&self) -> Vec<String> {
         match self {
-            Self::WireGuard(_) => vec![],
-            Self::OpenVpn(profile) => profile.import_notes(),
+            Self::WireGuard(_) | Self::OpenVpn(_) => vec![],
             Self::RemoteAccess(profile) => profile
                 .unsupported_on(remote_access::Platform::current())
                 .map(|reason| vec![reason.to_owned()])
                 .unwrap_or_default(),
+        }
+    }
+
+    /// Options this import dropped, each with its reason.
+    pub fn ignored_options(&self) -> Vec<crate::model::IgnoredOption> {
+        match self {
+            Self::WireGuard(_) | Self::RemoteAccess(_) => vec![],
+            Self::OpenVpn(profile) => profile.ignored_options(),
+        }
+    }
+
+    pub fn proxy_sign_in(&self) -> Option<crate::model::ProxySignIn> {
+        match self {
+            Self::WireGuard(_) | Self::RemoteAccess(_) => None,
+            Self::OpenVpn(profile) => profile.proxy().map(|proxy| proxy.sign_in()),
         }
     }
 

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, Check } from "lucide-react";
 import type {
+  EditRefusal,
   ProfileEditPreview,
   ProfileRecord,
   ProfileSettings,
 } from "./bindings/models";
-import { backend, errorMessage } from "./bridge";
+import { backend, editRefusal, errorMessage } from "./bridge";
 import { Modal, ModalDescription, ModalFooter } from "./Modal";
 import { Button } from "@/components/ui/button";
 import { FieldLegend, FieldSet } from "@/components/ui/field";
@@ -13,7 +14,15 @@ import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { FormError, FormField, HelpText } from "@/components/app/form-field";
+import { OpenVpnChanges } from "./OpenVpnChanges";
 import { OpenVpnFields } from "./OpenVpnFields";
+import {
+  blankServers,
+  fieldKey,
+  numberErrors,
+  settingsChanges,
+  type SettingsErrors,
+} from "./openvpn-settings";
 import { RemoteAccessFields } from "./RemoteAccessFields";
 import { Detail, ProfileDetails } from "./views/ProfileDetails";
 
@@ -54,6 +63,13 @@ export function ProfileEditor({
   );
   const [preview, setPreview] = useState<ProfileEditPreview | null>(null);
   const [error, setError] = useState("");
+  // OpenVPN refusals show at their field, or at the top of its Advanced section.
+  const [refusal, setRefusal] = useState<EditRefusal | null>(null);
+  const [blanks, setBlanks] = useState<SettingsErrors>({});
+  const form = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    form.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
+  }, [refusal, blanks]);
   const [busy, setBusy] = useState(false);
   const working = useRef(false);
   const mounted = useRef(true);
@@ -73,8 +89,26 @@ export function ProfileEditor({
     setError("");
   }
 
+  const openvpn = settings.protocol === "OpenVPN" ? settings : null;
+  const errors: SettingsErrors = openvpn
+    ? {
+        ...blanks,
+        ...(refusal?.field && { [fieldKey(refusal.field)]: refusal.message }),
+        ...numberErrors(openvpn.advanced),
+      }
+    : {};
+  const changes =
+    preview?.settings.protocol === "OpenVPN" &&
+    initial.settings.protocol === "OpenVPN"
+      ? settingsChanges(initial.settings, preview.settings)
+      : null;
+
   async function submit() {
     if (working.current) return;
+    if (openvpn && !preview) {
+      const blank = blankServers(openvpn);
+      if (Object.keys(blank).length > 0) return setBlanks(blank);
+    }
     working.current = true;
     setBusy(true);
     setError("");
@@ -109,7 +143,9 @@ export function ProfileEditor({
         setPreview(result);
       }
     } catch (error) {
-      if (mounted.current) setError(errorMessage(error));
+      if (!mounted.current) return;
+      if (openvpn && !preview) setRefusal(editRefusal(error));
+      else setError(errorMessage(error));
     } finally {
       working.current = false;
       if (mounted.current) setBusy(false);
@@ -128,7 +164,7 @@ export function ProfileEditor({
       <ModalDescription>
         {active
           ? "The active session keeps its current settings. Disconnect and reconnect to apply saved changes."
-          : "Changes apply the next time this profile connects."}{" "}
+          : "Changes apply on the next connection."}{" "}
         {settings.protocol === "WireGuard"
           ? "Import a new profile to change keys or add/remove peers."
           : settings.protocol === "RemoteAccess"
@@ -136,7 +172,9 @@ export function ProfileEditor({
             : "Import a new profile to change certificates or keys."}
       </ModalDescription>
       <form
-        className="grid gap-4"
+        ref={form}
+        className="flex flex-col gap-4"
+        noValidate={!!openvpn}
         onSubmit={(event) => {
           event.preventDefault();
           void submit();
@@ -144,16 +182,22 @@ export function ProfileEditor({
       >
         {preview ? (
           <>
-            <h3 className="text-sm font-semibold">
-              Review the effective settings
-            </h3>
-            <ProfileDetails
-              profile={{
-                ...initial.profile,
-                summary: preview.summary,
-                revision: initial.profile.revision + 1,
-              }}
-            />
+            {changes ? (
+              <OpenVpnChanges changes={changes} />
+            ) : (
+              <>
+                <h3 className="text-sm font-semibold">
+                  Review the effective settings
+                </h3>
+                <ProfileDetails
+                  profile={{
+                    ...initial.profile,
+                    summary: preview.summary,
+                    revision: initial.profile.revision + 1,
+                  }}
+                />
+              </>
+            )}
             {preview.settings.protocol === "WireGuard" ? (
               <dl className="grid gap-x-6 gap-y-4 rounded-lg border p-4 sm:grid-cols-2">
                 <Detail label="MTU">
@@ -176,10 +220,12 @@ export function ProfileEditor({
                 ))}
               </dl>
             ) : (
-              <HelpText>
-                Tunnel addresses, routes, and DNS are proposed by the server and
-                must be checked against the selected connection policy.
-              </HelpText>
+              !changes && (
+                <HelpText>
+                  Tunnel addresses, routes, and DNS are proposed by the server
+                  and must be checked against the selected connection policy.
+                </HelpText>
+              )
             )}
             <ModalDescription>
               Saving creates revision {initial.profile.revision + 1}. The
@@ -193,7 +239,7 @@ export function ProfileEditor({
             <Button
               type="button"
               variant="link"
-              className="h-auto justify-self-start p-0"
+              className="h-auto self-start p-0"
               disabled={busy}
               onClick={back}
             >
@@ -218,7 +264,13 @@ export function ProfileEditor({
             settings={settings}
             legacyCrypto={initial.profile.summary.legacyCrypto}
             busy={busy}
-            onChange={(next) => setSettings({ protocol: "OpenVPN", ...next })}
+            errors={errors}
+            refusal={refusal && !refusal.field ? refusal.message : undefined}
+            onChange={(next) => {
+              setSettings({ protocol: "OpenVPN", ...next });
+              setRefusal(null);
+              setBlanks({});
+            }}
           />
         ) : (
           <div className="grid gap-4">
@@ -399,7 +451,14 @@ export function ProfileEditor({
           >
             Cancel
           </Button>
-          <Button disabled={busy}>
+          <Button
+            disabled={
+              busy ||
+              (preview
+                ? changes?.length === 0
+                : Object.values(errors).some(Boolean))
+            }
+          >
             {busy ? <Spinner /> : <Check />}
             {preview ? "Save settings" : "Review changes"}
           </Button>
