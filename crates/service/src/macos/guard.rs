@@ -17,17 +17,19 @@ use super::{
     commands::{self, PFCTL, run},
     store::write_private,
 };
+pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
+use crate::guard_macos::{
+    evaluates_anchor, family, normalise, render, write_basic_rules, write_bonjour_rules,
+};
 use crate::names::{
     darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE, parse_table, table_file},
     state::{DomainState, GuardSets, guard_sets},
 };
 use crate::other_vpns::OtherVpn;
-use ipnet::IpNet;
 use std::{
     collections::BTreeSet,
-    fmt::Write as _,
     io,
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -38,58 +40,6 @@ pub(super) mod standing;
 pub(super) const ANCHOR: &str = "com.apple/250.mastervpn";
 const RULES_FILE: &str = "guard.rules";
 const TOKEN_FILE: &str = "pf-token";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Scope {
-    /// Everything not carried by the tunnel is blocked.
-    Full,
-    /// Only the selected destinations are blocked off-tunnel.
-    Protected(Vec<IpNet>),
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Policy {
-    pub scope: Scope,
-    /// Peer endpoints, reachable on the physical network over UDP.
-    pub endpoints: Vec<SocketAddr>,
-    /// Servers reached over TCP: OpenVPN over TCP, PPTP's control
-    /// channel, SSTP.
-    pub tcp_endpoints: Vec<SocketAddr>,
-    /// Hosts that GRE may reach (a PPTP server's data channel).
-    pub gre: Vec<IpAddr>,
-    /// Hosts that ESP may reach unencapsulated (an L2TP server's IPsec).
-    pub esp: Vec<IpAddr>,
-    /// Local networks the user left off the tunnel.
-    pub local: Vec<IpNet>,
-    /// Resolver ports are blocked off the tunnel, before the local networks
-    /// are passed, so a LAN resolver cannot answer: the tunnel has DNS.
-    pub block_dns: bool,
-    /// Learned addresses kept in pf tables, for name rules and split DNS.
-    pub names: Option<Names>,
-    /// Other VPNs' tunnels: nothing but the networks and DNS servers of a
-    /// reachable one leaves through them.
-    pub others: Vec<OtherVpn>,
-    /// The session's resolvers inside another VPN's networks, known once the
-    /// tunnel is up: only DNS reaches them through it.
-    pub dns_only: Vec<IpAddr>,
-}
-
-/// The forwarder's tables: tunnel-ruled addresses are blocked off the tunnel,
-/// direct-ruled ones pass outside it, and with `split` root (the controller's
-/// forwarder) may ask the DNS servers outside the tunnel: this computer's own
-/// and those of resolvers the user added.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Names {
-    pub split: bool,
-}
-
-/// Classic DNS, DNS over TLS, multicast DNS and LLMNR, as on Linux and
-/// Windows. Only Bonjour's own groups are passed, and only with local access.
-const DNS_PORTS: &str = "{ 53 853 5353 5355 }";
-
-/// Bonjour's link-local multicast groups (mDNS).
-const MDNS_V4: &str = "224.0.0.251";
-const MDNS_V6: &str = "ff02::fb";
 
 #[derive(Debug)]
 pub(super) enum GuardError {
@@ -102,168 +52,6 @@ impl From<io::Error> for GuardError {
     fn from(error: io::Error) -> Self {
         Self::Platform(error)
     }
-}
-
-fn family(network: &IpNet) -> &'static str {
-    family_of(network.addr())
-}
-
-fn family_of(address: IpAddr) -> &'static str {
-    if address.is_ipv4() { "inet" } else { "inet6" }
-}
-
-/// Other VPNs' tunnels. pf cannot tell a program, so another VPN's own
-/// packets outside the tunnel get no pass: `user 0` would open every process
-/// of root's.
-fn write_other_vpn_rules(rules: &mut String, others: &[OtherVpn]) {
-    for vpn in others {
-        let interface = &vpn.interface;
-        let _ = writeln!(
-            rules,
-            "block drop out quick on {interface} proto {{ udp tcp }} to any port {DNS_PORTS}"
-        );
-        for network in vpn.reachable.iter().flat_map(|open| &open.networks) {
-            let _ = writeln!(
-                rules,
-                "pass out quick on {interface} {} to {network}",
-                family(network)
-            );
-        }
-        let _ = writeln!(rules, "block drop out quick on {interface} all");
-    }
-}
-
-/// Loopback, DHCP and IPv6 neighbour discovery: always allowed.
-fn write_basic_rules(rules: &mut String) {
-    let _ = writeln!(rules, "pass quick on lo0 all no state");
-    // Without DHCP the lease lapses and the physical link is lost.
-    let _ = writeln!(
-        rules,
-        "pass out quick inet proto udp from any port 68 to any port 67 no state"
-    );
-    let _ = writeln!(
-        rules,
-        "pass out quick inet6 proto udp from any port 546 to any port 547 no state"
-    );
-    // IPv6 needs neighbour and router discovery on the link to work at all.
-    let _ = writeln!(
-        rules,
-        "pass out quick inet6 proto icmp6 icmp6-type {{ routersol, neighbrsol, neighbradv }} no state"
-    );
-}
-
-/// With local network access the user wants the LAN, which on a Mac means
-/// Bonjour: AirPlay, AirPrint and `.local` names. Only mDNS to its groups
-/// passes, for each family `local` has; unicast DNS, DoT and LLMNR stay
-/// blocked. Without local access, discovered services would be unreachable,
-/// so mDNS stays blocked.
-fn write_bonjour_rules(rules: &mut String, local: &[IpNet]) {
-    for (ipv4, group) in [(true, MDNS_V4), (false, MDNS_V6)] {
-        if local.iter().any(|network| network.addr().is_ipv4() == ipv4) {
-            let family = if ipv4 { "inet" } else { "inet6" };
-            let _ = writeln!(
-                rules,
-                "pass out quick {family} proto udp to {group} port 5353 no state"
-            );
-        }
-    }
-}
-
-/// The complete anchor text. Pure, so it is tested without a Mac.
-///
-/// `quick` rules decide at the first match, so order is the policy: what is
-/// always allowed, then the tunnel, then the block.
-pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
-    let mut rules = String::new();
-    write_basic_rules(&mut rules);
-    for endpoint in &policy.endpoints {
-        let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
-        let _ = writeln!(
-            rules,
-            "pass out quick {family} proto udp to {} port {}",
-            endpoint.ip(),
-            endpoint.port()
-        );
-    }
-    for endpoint in &policy.tcp_endpoints {
-        let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
-        let _ = writeln!(
-            rules,
-            "pass out quick {family} proto tcp to {} port {}",
-            endpoint.ip(),
-            endpoint.port()
-        );
-    }
-    for (protocol, hosts) in [("esp", &policy.esp), ("gre", &policy.gre)] {
-        for host in hosts {
-            let family = if host.is_ipv4() { "inet" } else { "inet6" };
-            let _ = writeln!(rules, "pass out quick {family} proto {protocol} to {host}");
-        }
-    }
-    for tunnel in tunnels {
-        for server in &policy.dns_only {
-            let on = format!("on {tunnel} {}", family_of(*server));
-            let _ = writeln!(
-                rules,
-                "pass out quick {on} proto {{ udp tcp }} to {server} port 53"
-            );
-            let _ = writeln!(rules, "block drop out quick {on} to {server}");
-        }
-        let _ = writeln!(rules, "pass out quick on {tunnel} all");
-    }
-    // Only the forwarder, as root, asks another VPN's DNS servers.
-    for vpn in &policy.others {
-        for server in vpn.reachable.iter().flat_map(|open| &open.resolvers) {
-            let _ = writeln!(
-                rules,
-                "pass out quick on {} {} proto {{ udp tcp }} to {server} port 53 user 0",
-                vpn.interface,
-                family_of(*server)
-            );
-        }
-    }
-    // Tables are not declared: pf creates them when a rule names them, and a
-    // reload must not empty them. [`Guard`] re-asserts their contents.
-    // The forwarder's own queries come first: a name rule may protect a DNS
-    // server's address for everything else.
-    if policy.names.is_some_and(|names| names.split) {
-        let _ = writeln!(
-            rules,
-            "pass out quick proto {{ udp tcp }} to <{DNS_TABLE}> port 53 user 0"
-        );
-    }
-    if policy.names.is_some() {
-        let _ = writeln!(rules, "block drop out quick to <{TUNNEL_TABLE}>");
-    }
-    write_other_vpn_rules(&mut rules, &policy.others);
-    write_bonjour_rules(&mut rules, &policy.local);
-    if policy.block_dns {
-        let _ = writeln!(
-            rules,
-            "block drop out quick proto {{ udp tcp }} to any port {DNS_PORTS}"
-        );
-    }
-    if policy.names.is_some() {
-        let _ = writeln!(rules, "pass out quick to <{DIRECT_TABLE}>");
-    }
-    for network in &policy.local {
-        let _ = writeln!(rules, "pass out quick {} to {network}", family(network));
-    }
-    match &policy.scope {
-        Scope::Full => {
-            let _ = writeln!(rules, "block drop out quick all");
-        }
-        Scope::Protected(destinations) => {
-            for network in destinations {
-                let _ = writeln!(
-                    rules,
-                    "block drop out quick {} to {network}",
-                    family(network)
-                );
-            }
-        }
-    }
-    rules
 }
 
 /// pf is armed for us when the anchor holds rules.
@@ -280,18 +68,6 @@ pub(super) async fn anchor_evaluated() -> io::Result<bool> {
     Ok(shown.success && evaluates_anchor(&shown.stdout))
 }
 
-fn evaluates_anchor(listing: &str) -> bool {
-    for line in listing.lines().map(str::trim) {
-        if line.starts_with("anchor \"com.apple/*\"") {
-            return true;
-        }
-        if line.split_whitespace().any(|word| word == "quick") {
-            return false;
-        }
-    }
-    false
-}
-
 async fn pf_enabled() -> io::Result<bool> {
     let info = run(PFCTL, &["-s", "info"]).await?;
     Ok(info
@@ -303,9 +79,8 @@ async fn pf_enabled() -> io::Result<bool> {
 pub(super) struct Guard {
     directory: PathBuf,
     policy: Policy,
-    /// The links permitted: one utun or ppp link, or a utun per address
-    /// family when charon's virtual addresses each have one.
-    tunnels: Vec<String>,
+    /// The links permitted.
+    tunnels: Vec<Tunnel>,
     /// What pf reported for the anchor right after we loaded it. pf expands
     /// and normalises rules, so the listing is compared with itself, never with
     /// the text we wrote.
@@ -410,25 +185,21 @@ impl Guard {
             .unwrap_or(false)
     }
 
-    pub(super) async fn permit_tunnel(
+    /// Passes everything out of `tunnels`, but only DNS to the `dns_only`
+    /// resolvers, and drops packets for their addresses on any other link.
+    pub(super) async fn permit(
         &mut self,
-        interface: &str,
+        tunnels: Vec<Tunnel>,
         dns_only: Vec<IpAddr>,
     ) -> io::Result<()> {
-        self.permit_links(&[interface.to_owned()], dns_only).await
-    }
-
-    /// Passes everything out of `interfaces`, utuns or the ppp link of an
-    /// L2TP service, but only DNS to the `dns_only` resolvers.
-    pub(super) async fn permit_links(
-        &mut self,
-        interfaces: &[String],
-        dns_only: Vec<IpAddr>,
-    ) -> io::Result<()> {
-        if interfaces.is_empty() || !interfaces.iter().all(|name| commands::is_link(name)) {
-            return Err(io::Error::other("not a tunnel interface"));
+        if tunnels.is_empty()
+            || !tunnels
+                .iter()
+                .all(|tunnel| commands::is_link(&tunnel.interface) && !tunnel.addresses.is_empty())
+        {
+            return Err(io::Error::other("not a tunnel with an address"));
         }
-        self.tunnels = interfaces.to_vec();
+        self.tunnels = tunnels;
         self.policy.dns_only = dns_only;
         self.load().await
     }
@@ -523,16 +294,6 @@ async fn return_pf_reference(token_path: &Path) {
     }
 }
 
-/// A listing without blank lines or trailing space.
-fn normalise(listing: &str) -> String {
-    listing
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Flush the session anchor and return its pf reference. Touches nothing
 /// else, lockdown's anchor included.
 pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
@@ -546,252 +307,4 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
         let _ = std::fs::remove_file(directory.join(format!("table-{table}")));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn policy(scope: Scope) -> Policy {
-        Policy {
-            scope,
-            endpoints: vec!["192.0.2.2:51820".parse().unwrap()],
-            tcp_endpoints: Vec::new(),
-            esp: Vec::new(),
-            gre: Vec::new(),
-            local: vec!["198.51.100.0/24".parse().unwrap()],
-            block_dns: true,
-            names: None,
-            others: Vec::new(),
-            dns_only: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn name_tables_block_tunnel_addresses_and_pass_direct_ones_in_order() {
-        let tunnel_block = "block drop out quick to <mvpn_tunnel>";
-        let direct_pass = "pass out quick to <mvpn_direct>";
-        let resolvers = "pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0";
-        let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
-
-        // No name rules: no tables.
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        assert!(!text.contains('<'));
-
-        let mut named = policy(Scope::Full);
-        named.names = Some(Names { split: false });
-        let text = render(&named, &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at(tunnel_block));
-        assert!(at(tunnel_block) < at(dns_block));
-        assert!(at(dns_block) < at(direct_pass));
-        assert!(at(direct_pass) < at("pass out quick inet to 198.51.100.0/24"));
-        assert!(at(direct_pass) < at("block drop out quick all"));
-        assert!(!text.contains("mvpn_dns"));
-
-        // Split DNS: root may ask this computer's servers, before the block.
-        named.names = Some(Names { split: true });
-        let text = render(&named, &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        // Before the tunnel block too: a name rule may protect the same address.
-        assert!(at(resolvers) < at(tunnel_block) && at(tunnel_block) < at(dns_block));
-
-        // Before the tunnel exists the tables are already in force.
-        let text = render(&named, &[]);
-        assert!(text.contains(tunnel_block) && text.contains(direct_pass));
-    }
-
-    #[test]
-    fn another_vpns_tunnel_is_blocked_but_for_its_pinned_networks() {
-        let vpn = |interface: &str, open: bool| OtherVpn {
-            index: 7,
-            luid: 0,
-            interface: interface.into(),
-            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
-            reachable: open.then(|| crate::other_vpns::Reachable {
-                networks: vec!["203.0.113.0/24".parse().unwrap()],
-                resolvers: vec!["203.0.113.53".parse().unwrap()],
-            }),
-            domains: Vec::new(),
-        };
-        for scope in [
-            Scope::Full,
-            Scope::Protected(vec!["203.0.113.0/24".parse().unwrap()]),
-        ] {
-            let mut policy = policy(scope);
-            policy.names = Some(Names { split: false });
-            policy.others = vec![vpn("utun6", true), vpn("utun7", false)];
-            policy.dns_only = vec!["203.0.113.9".parse().unwrap()];
-            let text = render(&policy, &["utun4".to_owned()]);
-            let at = |needle: &str| {
-                text.find(needle)
-                    .unwrap_or_else(|| panic!("{needle}\n{text}"))
-            };
-            // The session's own resolver: DNS alone goes through the tunnel.
-            let dns = at("pass out quick on utun4 inet proto { udp tcp } to 203.0.113.9 port 53\n");
-            let rest = at("block drop out quick on utun4 inet to 203.0.113.9\n");
-            assert!(dns < rest && rest < at("pass out quick on utun4 all"));
-            // Its DNS server for root only, then no DNS, its networks, nothing.
-            let order = [
-                at("pass out quick on utun6 inet proto { udp tcp } to 203.0.113.53 port 53 user 0"),
-                at("block drop out quick to <mvpn_tunnel>"),
-                at("block drop out quick on utun6 proto { udp tcp } to any port { 53"),
-                at("pass out quick on utun6 inet to 203.0.113.0/24"),
-                at("block drop out quick on utun6 all"),
-                at("pass out quick inet proto udp to 224.0.0.251"),
-                at("pass out quick to <mvpn_direct>"),
-            ];
-            assert!(order.is_sorted(), "{text}");
-            assert!(
-                at("block drop out quick on utun7 all") < at("pass out quick to <mvpn_direct>")
-            );
-            assert!(!text.contains("pass out quick on utun7"));
-        }
-    }
-
-    #[test]
-    fn a_full_guard_passes_the_basics_then_blocks_everything() {
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        let lines: Vec<_> = text.lines().collect();
-        assert_eq!(lines.last(), Some(&"block drop out quick all"));
-        let position = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
-        assert!(position("pass out quick on utun4 all") < lines.len() - 1);
-        assert!(text.contains("pass out quick inet proto udp to 192.0.2.2 port 51820"));
-        assert!(text.contains("pass out quick inet to 198.51.100.0/24"));
-        assert!(text.contains("port 68 to any port 67"));
-        // The tunnel is permitted only once it exists.
-        assert!(!render(&policy(Scope::Full), &[]).contains("utun"));
-    }
-
-    #[test]
-    fn off_tunnel_dns_is_blocked_before_local_networks_pass() {
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at("port { 53 853 5353 5355 }"));
-        assert!(at("port { 53 853 5353 5355 }") < at("pass out quick inet to 198.51.100.0/24"));
-        let mut without = policy(Scope::Full);
-        without.block_dns = false;
-        assert!(!render(&without, &[]).contains("port { 53"));
-    }
-
-    #[test]
-    fn bonjour_passes_only_to_its_groups_and_only_with_local_access() {
-        let mdns_v4 = "pass out quick inet proto udp to 224.0.0.251 port 5353 no state";
-        let mdns_v6 = "pass out quick inet6 proto udp to ff02::fb port 5353 no state";
-        let dns_block = "block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }";
-
-        // An IPv4 local network: the IPv4 group, after the tunnel and before the DNS block.
-        let text = render(&policy(Scope::Full), &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at(mdns_v4));
-        assert!(at(mdns_v4) < at(dns_block));
-        assert!(!text.contains("ff02::fb"));
-
-        // An IPv6 local network adds the IPv6 group.
-        let mut both = policy(Scope::Full);
-        both.local.push("fd00:db8::/64".parse().unwrap());
-        assert!(render(&both, &[]).contains(mdns_v6));
-
-        // No local access: no group, in either scope.
-        for scope in [
-            Scope::Full,
-            Scope::Protected(vec!["10.8.0.0/24".parse().unwrap()]),
-        ] {
-            let mut tunneled = policy(scope);
-            tunneled.local.clear();
-            let text = render(&tunneled, &[]);
-            assert!(!text.contains("224.0.0.251") && !text.contains("ff02::fb"));
-        }
-
-        // LLMNR never passes, and the DNS block is unchanged.
-        assert!(!text.contains("224.0.0.252") && !text.contains("ff02::1:3"));
-        assert!(text.contains(dns_block));
-
-        // Without tunnel DNS the pass is still there.
-        let mut no_dns = policy(Scope::Full);
-        no_dns.block_dns = false;
-        assert!(render(&no_dns, &[]).contains(mdns_v4));
-    }
-
-    #[test]
-    fn the_main_ruleset_must_reach_the_anchor_before_any_quick_rule() {
-        let stock =
-            "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n";
-        assert!(evaluates_anchor(stock));
-        assert!(!evaluates_anchor(
-            "pass out quick all\nanchor \"com.apple/*\" all\n"
-        ));
-        assert!(!evaluates_anchor("block drop all\n"));
-        assert!(!evaluates_anchor(""));
-    }
-
-    #[test]
-    fn a_split_guard_blocks_only_the_protected_destinations() {
-        let scope = Scope::Protected(vec![
-            "10.8.0.0/24".parse().unwrap(),
-            "2001:db8::/32".parse().unwrap(),
-        ]);
-        let text = render(&policy(scope), &["utun4".to_owned()]);
-        assert!(text.contains("block drop out quick inet to 10.8.0.0/24"));
-        assert!(text.contains("block drop out quick inet6 to 2001:db8::/32"));
-        assert!(!text.contains("block drop out quick all"));
-    }
-
-    #[test]
-    fn an_l2tp_guard_passes_ike_l2tp_and_esp_to_the_server_and_its_ppp_link() {
-        let mut policy = policy(Scope::Full);
-        policy.endpoints = ["192.0.2.1:500", "192.0.2.1:4500", "192.0.2.1:1701"]
-            .iter()
-            .map(|text| text.parse().unwrap())
-            .collect();
-        policy.esp = vec!["192.0.2.1".parse().unwrap()];
-        let text = render(&policy, &["ppp0".to_owned()]);
-        for port in [500, 4500, 1701] {
-            assert!(text.contains(&format!(
-                "pass out quick inet proto udp to 192.0.2.1 port {port}"
-            )));
-        }
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick inet proto esp to 192.0.2.1") < at("block drop out quick all"));
-        assert!(at("pass out quick on ppp0 all") < at("block drop out quick all"));
-        assert!(!render(&policy, &[]).contains("ppp0"));
-    }
-
-    #[test]
-    fn a_utun_per_family_is_passed_on_each() {
-        let links = ["utun4".to_owned(), "utun5".to_owned()];
-        let text = render(&policy(Scope::Full), &links);
-        let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at("pass out quick on utun4 all") < at("block drop out quick all"));
-        assert!(at("pass out quick on utun5 all") < at("block drop out quick all"));
-    }
-
-    #[test]
-    fn endpoints_of_both_families_are_passed_with_their_ports() {
-        let mut policy = policy(Scope::Full);
-        policy.endpoints.push("[2001:db8::2]:443".parse().unwrap());
-        let text = render(&policy, &[]);
-        assert!(text.contains("pass out quick inet6 proto udp to 2001:db8::2 port 443"));
-    }
-
-    #[test]
-    fn tcp_servers_and_gre_hosts_pass_before_the_block_and_only_when_listed() {
-        let mut policy = policy(Scope::Full);
-        policy.endpoints.clear();
-        policy.tcp_endpoints = vec![
-            "192.0.2.1:1723".parse().unwrap(),
-            "[2001:db8::1]:443".parse().unwrap(),
-        ];
-        policy.gre = vec!["192.0.2.1".parse().unwrap()];
-        let text = render(&policy, &["utun4".to_owned()]);
-        let at = |needle: &str| text.find(needle).unwrap();
-        let block = at("block drop out quick all");
-        assert!(at("pass out quick inet proto tcp to 192.0.2.1 port 1723") < block);
-        assert!(at("pass out quick inet6 proto tcp to 2001:db8::1 port 443") < block);
-        assert!(at("pass out quick inet proto gre to 192.0.2.1") < block);
-        assert!(!text.contains("proto udp to 192.0.2"));
-
-        let plain = render(&super::tests::policy(Scope::Full), &[]);
-        assert!(!plain.contains("proto tcp to") && !plain.contains("proto gre"));
-    }
 }

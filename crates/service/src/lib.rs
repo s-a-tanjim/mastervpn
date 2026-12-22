@@ -16,6 +16,9 @@ mod clock;
 mod event_log;
 #[cfg(networked)]
 mod executor;
+/// The macOS guard's pure parts, tested on every host.
+#[cfg(any(target_os = "macos", test))]
+mod guard_macos;
 #[cfg(target_os = "linux")]
 mod host_network;
 /// Tunnel latency, on the platforms that report it.

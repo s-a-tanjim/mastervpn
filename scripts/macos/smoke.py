@@ -28,6 +28,8 @@ except OSError:
     INTERNET_PROBE = "192.0.2.1"
 # Only looked up in the routing table, never sent to.
 ROUTE_PROBE = "203.0.113.7"
+# The client addresses in the test peer's profile (crates/service/examples).
+CLIENT_V4, CLIENT_V6 = "198.51.100.2", "2001:db8::2"
 DNS_KEY = "State:/Network/Service/com.mastervpn.tunnel/DNS"
 # The DNS forwarder's lo0 alias, and what the peer's DNS server answers.
 FORWARDER = "127.77.77.53"
@@ -118,6 +120,49 @@ def anchor_rules(anchor=ANCHOR):
     done = subprocess.run(["sudo", "-n", "pfctl", "-a", anchor, "-sr"],
                           capture_output=True, text=True, timeout=30)
     return done.stdout.strip()
+
+
+def guards_address(rules, tunnel, address):
+    """Packets for the tunnel's address are dropped on every other link, and
+    the tunnel's states are bound to it, so none lets such a packet past."""
+    lines = [" ".join(line.split()) for line in rules.splitlines()]
+    return (any(line.startswith(f"block drop in quick on ! {tunnel} ") and line.endswith(f" to {address}")
+                for line in lines)
+            and any(line.startswith(f"pass out quick on {tunnel} all ") and "if-bound" in line for line in lines))
+
+
+def dropped_for(tunnel, address):
+    """Packets the anchor's rule for the tunnel's address has dropped."""
+    lines = sudo("pfctl", "-a", ANCHOR, "-vsr", check=False).splitlines()
+    for rule, counters in zip(lines, lines[1:]):
+        if f"block drop in quick on ! {tunnel} " in rule and rule.rstrip().endswith(f" to {address}"):
+            words = counters.split()
+            return int(words[words.index("Packets:") + 1])
+    raise RuntimeError(f"No counters for {address}:\n" + "\n".join(lines))
+
+
+def own_address(cycle, tunnel, rules):
+    """The guard keeps other links from the tunnel's addresses and leaves the
+    Mac's own traffic to them alone. The kernel may route that traffic into the
+    utun, where only the peer could return it, so it must arrive only when it
+    goes over lo0."""
+    for address, family, flag in ((CLIENT_V4, socket.AF_INET, "-inet"), (CLIENT_V6, socket.AF_INET6, "-inet6")):
+        require(guards_address(rules, tunnel, address), f"{cycle}: no rule keeps other links from {address}:\n{rules}")
+        route = sh("route", "-n", "get", flag, address, check=False)
+        via = next((l.split(":")[1].strip() for l in route.splitlines() if l.strip().startswith("interface:")), None)
+        with socket.socket(family) as listener, socket.socket(family) as probe:
+            listener.bind((address, 0))
+            listener.listen()
+            probe.settimeout(4)
+            try:
+                probe.connect(listener.getsockname()[:2])
+                reached = True
+            except OSError:
+                reached = False
+        require(reached or via != "lo0", f"{cycle}: this Mac cannot reach its own {address} over lo0.")
+        dropped = dropped_for(tunnel, address)
+        require(dropped == 0, f"{cycle}: the guard dropped {dropped} of this Mac's own packets to {address}.")
+        note(f"{cycle}: own address", f"{address} via {via}: {'reached' if reached else 'NOT reached'}; the guard dropped none")
 
 
 def pf_state():
@@ -458,6 +503,7 @@ def main():
         require("block drop out quick all" in rules and f"on {tunnel}" in rules, f"Guard rules:\n{rules}")
         note(f"{cycle}: pf guard", f"{len(rules.splitlines())} rules; {pf_status()}")
         print(f"--- {cycle}: guard rules ---\n{rules}", flush=True)
+        own_address(cycle, tunnel, rules)
         # With no local networks passed, pfctl's optimizer drops the off-tunnel
         # DNS block as a subset of the final block; the leak check covers it.
         require(session_active() == 1, "The installer check does not see the connected session.")

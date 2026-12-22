@@ -190,6 +190,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
 | [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |
 | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `neighbour`, `gateway-change`, `os-doh*` |
+| [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) (macOS CI) | The guard's rule for the tunnel's address; in `smoke.py` also the Mac's own traffic to it |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe and the data directory against other local users |
 
@@ -224,7 +225,7 @@ Changes to these need the platform's other smokes too, since every session uses 
 | WFP filters or weights, name resolution rules (`windows/wfp.rs`, `windows/name_rules.rs`) | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py), every protocol and case, then with `--nat`; [`installer-smoke.py`](../scripts/windows/installer-smoke.py) for uninstall and upgrade; [`boot-smoke.py`](../scripts/windows/boot-smoke.py), every kind |
 | Pipe, authorization, data directory (`windows/pipe.rs`, `windows/identity.rs`, `windows/authorization.rs`, `windows/store.rs`) | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), then its `planted-*` cases with `--msi` |
 | Linux routes, guard, split DNS, or what a session does when the network changes | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py), every protocol, the `neighbour`, `split-dns*`, `router-*`, `roam-*`, `link-down-*` and `resume*` cases |
-| pf anchor, DNS entry (`macos/guard.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
+| pf anchor, DNS entry (`macos/guard.rs`, `guard_macos.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
 | IKEv2 selectors (`remote_access_macos.rs`) | [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) |
 
 **Interactive lab.** Runs the `linux-lab` desktop and a lab controller together in a NAT'd namespace. Start it as your ordinary user from the VM's graphical session; it asks for sudo. Quit disconnects and removes the namespace. Logs: `/var/tmp/mastervpn-desktop-lab/`.

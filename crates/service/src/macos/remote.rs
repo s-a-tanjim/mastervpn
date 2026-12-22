@@ -639,7 +639,7 @@ impl MacRemote {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_links(&permitted, yielded.dns_only())
+            .permit(guard::Tunnel::of_links(&up.links), yielded.dns_only())
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the link: {error}");

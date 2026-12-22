@@ -121,6 +121,15 @@ def interface_for(address):
     return next((l.split(":")[1].strip() for l in out.splitlines() if l.strip().startswith("interface:")), None)
 
 
+def guards_address(rules, tunnel, address):
+    """Packets for the tunnel's address are dropped on every other link, and
+    the tunnel's states are bound to it, so none lets such a packet past."""
+    lines = [" ".join(line.split()) for line in rules.splitlines()]
+    return (any(line.startswith(f"block drop in quick on ! {tunnel} ") and line.endswith(f" to {address}")
+                for line in lines)
+            and any(line.startswith(f"pass out quick on {tunnel} all ") and "if-bound" in line for line in lines))
+
+
 def anchor_rules():
     done = subprocess.run(["sudo", "-n", "pfctl", "-a", ANCHOR, "-sr"], capture_output=True, text=True, timeout=30)
     return done.stdout.strip()
@@ -348,6 +357,8 @@ def checks(cycle, local, probe_address, resolver=PUSHED_DNS):
             f"{cycle}: the guard does not pass UDP 500 and 4500 to the server:\n{rules}")
     require(not any("proto tcp" in r and SERVER in r for r in rules.splitlines()),
             f"{cycle}: the guard passes TCP to the server:\n{rules}")
+    address = next(l.split()[1] for l in sh("ifconfig", tunnel).splitlines() if l.split()[:1] == ["inet"])
+    require(guards_address(rules, tunnel, address), f"{cycle}: no rule keeps other links from {address}:\n{rules}")
     note(f"{cycle}: pf guard", f"{len(rules.splitlines())} rules, UDP 500 and 4500 to {SERVER}")
     published = sudo("scutil", stdin=f"show {DNS_KEY}\nquit\n", check=False)
     require(resolver in published, f"{cycle}: {resolver} is not published:\n{published}")

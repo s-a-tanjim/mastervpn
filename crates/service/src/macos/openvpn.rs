@@ -515,7 +515,13 @@ impl MacOpenVpn {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(&interface, yielded.dns_only())
+            .permit(
+                vec![guard::Tunnel {
+                    interface: interface.clone(),
+                    addresses: addresses.iter().map(IpNet::addr).collect(),
+                }],
+                yielded.dns_only(),
+            )
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the tunnel: {error}");

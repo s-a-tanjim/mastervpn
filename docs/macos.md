@@ -59,6 +59,8 @@ The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "
 - a reachable VPN's pinned networks on its `utun` ([below](#other-vpn-software));
 - with names, the tables above.
 
+Before each tunnel's pass, `block drop in quick on ! utunN inet to <address>` (`inet6` for IPv6) drops packets for each of its addresses that arrive on another link; loopback has passed before. pf looks for a state before it reads rules, so the tunnel's own passes end in `keep state (if-bound)`: a floating state would let in a forged packet that fits an open connection. An address rule exists only while its link is permitted. The rules are the same for a utun and for L2TP's ppp link. Not yet run on a Mac. XNU itself drops packets for a `utun` address on another interface unless forwarding is on, but not for a ppp link, and answers ARP only for the receiving interface's own addresses.
+
 With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With local network access, mDNS to `224.0.0.251` and `ff02::fb` passes, so AirPlay, AirPrint and `.local` work; AirDrop (`awdl0`) does not. After loading, the controller checks the anchor against pf's listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
 
 ## Other VPN software
@@ -125,4 +127,5 @@ Everything so far ran only on CI runners.
 8. Names: that learned routes follow network changes. CI shows mDNSResponder using the forwarder and pf's `user 0` passing only the controller's direct queries.
 9. IKEv2, L2TP, PPTP and SSTP: see [IKEv2, L2TP, PPTP and SSTP](remote-access.md#macos).
 10. Other VPN software: detection, the pf rules and the order of DNS entries, beside Tailscale and the WireGuard app.
-11. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.
+11. The tunnel address rule: from a second host on the LAN, packets for the tunnel's address (IPv4 and IPv6, a TCP connection open through the tunnel among them) and ARP for it get no answer, with Internet Sharing on too. The Mac still reaches its own tunnel address as it does without the guard. Open connections survive a reconnect that keeps the same `utun` number.
+12. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.

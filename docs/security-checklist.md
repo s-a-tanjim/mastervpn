@@ -104,7 +104,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 
 ## 7. Leak guard
 
-Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/guard.rs`, `executor.rs`; and `crates/core/src/policy.rs`.
+Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/guard.rs`, `guard_macos.rs`, `executor.rs`; and `crates/core/src/policy.rs`.
 
 - **GRD-1** The guard is installed and verified before any tunnel device, engine or helper starts. Only an explicit Disconnect releases it, after verified cleanup.
 - **GRD-2** Fail closed: tunnel loss, engine or service crash or kill, retry, failed cleanup, sleep/wake and network change all leave protected destinations blocked.
