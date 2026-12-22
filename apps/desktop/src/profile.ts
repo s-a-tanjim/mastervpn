@@ -80,12 +80,23 @@ export function nameFromFile(filename: string): string {
 export const isProfileFile = (name: string) =>
   /\.(conf|ovpn|sswan)$/i.test(name);
 
-/** IKEv2, L2TP, PPTP and SSTP: one engine, one connect dialog. */
+/** The protocols the `openconnect` program connects. */
+export type OpenConnectProtocol = "AnyConnect" | "GlobalProtect" | "Fortinet";
+
+export const isOpenConnect = (
+  protocol: Protocol,
+): protocol is OpenConnectProtocol =>
+  protocol === "AnyConnect" ||
+  protocol === "GlobalProtect" ||
+  protocol === "Fortinet";
+
+/** Added by server rather than by file: one engine, one connect dialog. */
 export const isRemoteAccess = (protocol: Protocol) =>
   protocol === "IKEv2" ||
   protocol === "L2TP" ||
   protocol === "PPTP" ||
-  protocol === "SSTP";
+  protocol === "SSTP" ||
+  isOpenConnect(protocol);
 
 /** Whether the protocol can carry IPv6. */
 export const carriesIpv6 = (protocol: Protocol) =>
@@ -157,13 +168,27 @@ export function transportLabel(transport: string): string {
     : transport;
 }
 
-/** Short state tags for a profile's protocol and algorithms. */
+/** Short state tags for a profile's protocol, algorithms and sign-in. */
 export function protocolTags(
-  summary: Pick<ProfileSummary, "protocol" | "legacyCrypto" | "proxy">,
+  summary: Pick<
+    ProfileSummary,
+    "protocol" | "legacyCrypto" | "proxy" | "webSignIn"
+  >,
 ): string[] {
+  if (isOpenConnect(summary.protocol)) {
+    const browser = !!summary.webSignIn;
+    return [
+      ...(browser ? ["Browser sign-in"] : []),
+      ...(isUntested(summary.protocol, browser) ? ["Untested"] : []),
+    ];
+  }
   // PPTP is always legacy; "Insecure" says it once.
   if (summary.protocol === "PPTP") return ["Insecure"];
   if (summary.legacyCrypto && isRemoteAccess(summary.protocol))
     return ["Legacy crypto"];
   return summary.proxy?.basicAuth ? ["Basic proxy auth"] : [];
 }
+
+/** No free server exists to test GlobalProtect, Fortinet or browser sign-in. */
+export const isUntested = (protocol: OpenConnectProtocol, browser: boolean) =>
+  protocol !== "AnyConnect" || browser;

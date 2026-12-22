@@ -82,7 +82,7 @@ def case_gre_through_nat(lab, case):
 def case_hairpin(lab, case):
     """The server is in the client's own network, but the client dials OpenWrt's outer address."""
     with router_cases.router(lab, case), openwrt(lab, hairpin=("on", "off")):
-        with lab.resolved(OPENWRT) if case == "sstp" else contextlib.nullcontext():
+        with lab.resolved(OPENWRT) if case in lab.BY_NAME else contextlib.nullcontext():
             with router_cases.full_tunnel(lab, case, OPENWRT):
                 page = lab.fetch(lab.INTERNET)
                 lab.expect(page == lab.TUNNEL_EXIT, f"internet page {page!r}, expected {lab.TUNNEL_EXIT}")

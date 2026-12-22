@@ -31,6 +31,8 @@ pub mod lockdown;
 mod names;
 #[cfg(target_os = "linux")]
 mod network_changes;
+#[cfg(target_os = "linux")]
+pub mod openconnect_report;
 #[cfg(any(networked, test))]
 #[cfg_attr(
     all(target_os = "linux", not(feature = "openvpn-native")),
@@ -135,7 +137,7 @@ pub struct Controller {
 struct Networks {
     wireguard: Option<executor::Handle<WireGuardConfiguration>>,
     openvpn: Option<executor::Handle<OpenVpnConfiguration>>,
-    /// IKEv2, L2TP, PPTP and SSTP, with the protocols this host can run.
+    /// The remote-access protocols, with those this host can run.
     remote: Option<executor::Handle<RemoteAccessConfiguration>>,
     remote_protocols: RemoteProtocols,
     /// Protocols whose bundled engine did not load, so they have no executor.
@@ -204,6 +206,14 @@ fn engaged(snapshot: &ConnectionSnapshot) -> bool {
             snapshot.phase,
             ConnectionPhase::Disconnected | ConnectionPhase::Failed
         )
+}
+
+/// Whether an executor's session is the one named.
+#[cfg(networked)]
+fn holds(snapshots: &tokio::sync::watch::Receiver<ConnectionSnapshot>, session: &str) -> bool {
+    let snapshot = snapshots.borrow();
+    let identity = snapshot.session.as_ref();
+    identity.is_some_and(|identity| identity.id == session)
 }
 
 #[cfg(networked)]
@@ -314,20 +324,13 @@ impl Networks {
         owner: u32,
         session: String,
     ) -> Result<ConnectionSnapshot, executor::Error> {
-        let owns = |snapshots: &tokio::sync::watch::Receiver<ConnectionSnapshot>| {
-            snapshots
-                .borrow()
-                .session
-                .as_ref()
-                .is_some_and(|identity| identity.id == session)
-        };
         if let Some(handle) = &self.openvpn
-            && owns(&handle.snapshots)
+            && holds(&handle.snapshots, &session)
         {
             return handle.disconnect(owner, session).await;
         }
         if let Some(handle) = &self.remote
-            && owns(&handle.snapshots)
+            && holds(&handle.snapshots, &session)
         {
             return handle.disconnect(owner, session).await;
         }
@@ -338,6 +341,24 @@ impl Networks {
             handle.disconnect(owner, session).await
         } else if let Some(handle) = &self.remote {
             handle.disconnect(owner, session).await
+        } else {
+            Err(executor::Error::Unavailable)
+        }
+    }
+
+    async fn open_sign_in(
+        &self,
+        owner: u32,
+        session: String,
+        host: String,
+        approve: bool,
+    ) -> Result<mastervpn_core::openvpn::web_sign_in::SignInPage, executor::Error> {
+        if let Some(handle) = &self.remote
+            && holds(&handle.snapshots, &session)
+        {
+            handle.open_sign_in(owner, session, host, approve).await
+        } else if let Some(handle) = &self.openvpn {
+            handle.open_sign_in(owner, session, host, approve).await
         } else {
             Err(executor::Error::Unavailable)
         }
@@ -725,10 +746,7 @@ impl Controller {
                     host,
                     approve,
                 } => {
-                    let Some(handle) = &networks.openvpn else {
-                        return Err(ErrorCode::NetworkingUnavailable);
-                    };
-                    let page = handle
+                    let page = networks
                         .open_sign_in(caller, session_id, host, approve)
                         .await
                         .map_err(control_error)?;

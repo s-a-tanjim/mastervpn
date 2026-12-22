@@ -18,6 +18,7 @@ import { standingGuard, unavailableReason, unavailableTag } from "./connection";
 import { loadAllowLan } from "./lan-access";
 import type { ConnectRouting } from "./routing-plan";
 import { settingsList } from "./ProfileEditor";
+import { carriesIpv6 } from "./profile";
 import { loadTrafficChoice } from "./traffic-choice";
 
 /** Waits before the second, third and fourth attempt; there is no fifth. */
@@ -412,6 +413,9 @@ const MODES = {
   L2TP: ["ipv4", "split"],
   PPTP: ["ipv4", "split"],
   SSTP: ["ipv4", "split"],
+  AnyConnect: ["full", "ipv4", "split"],
+  GlobalProtect: ["full", "ipv4", "split"],
+  Fortinet: ["full", "ipv4", "split"],
 } as const;
 
 /** What the profile last connected with, for its first automatic choice. */
@@ -446,7 +450,7 @@ export function trafficOptions(
   current?: AutoConnectSettings,
 ): Array<{ value: AutoConnectTraffic; label: string }> {
   const protocol = profile.summary.protocol;
-  const ipv6 = protocol === "OpenVPN" || protocol === "IKEv2";
+  const ipv6 = protocol !== "WireGuard" && carriesIpv6(protocol);
   const options: Array<{
     value: AutoConnectTraffic;
     label: string;
@@ -527,5 +531,5 @@ export function autoConnectInput(
         proxyUsername: "",
         proxyPassword: "",
       }
-    : login;
+    : { ...login, code: "" };
 }

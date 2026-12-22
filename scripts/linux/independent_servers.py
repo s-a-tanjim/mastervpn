@@ -405,6 +405,8 @@ def limit(server, router, protocol, case):
     """Why this case says nothing about this server or router, or None if it must pass."""
     if case in NEEDS_OPENWRT and router != "openwrt":
         return "for OpenWrt as the router"
+    if protocol.startswith("anyconnect") and server == "chr":
+        return "RouterOS has no AnyConnect server"
     if protocol == "openvpn-tcp" and case not in CHR_TCP_CASES:
         return "run over UDP; TCP repeats the traffic cases"
     for name in (server, router):

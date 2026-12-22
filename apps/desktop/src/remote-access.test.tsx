@@ -10,6 +10,7 @@ import {
 } from "./RemoteAccessForm";
 import { isProfileFile, nameFromFile, protocolTags } from "./profile";
 import type {
+  OpenConnectSettings,
   Protocol,
   RemoteAccessConnectionOptions,
 } from "./bindings/models";
@@ -38,6 +39,7 @@ const options = (
   },
   requiresBootstrapDns: true,
   requiresPassword: true,
+  requiresCode: false,
   savedUsername: null,
   unavailable: null,
   ...extra,
@@ -174,6 +176,7 @@ describe("SSTP documents", () => {
             remoteId: null,
             port,
             certificateSha256: port === null ? null : "0a0b",
+            openconnect: null,
           }}
           dns=""
           busy={false}
@@ -190,8 +193,112 @@ describe("SSTP documents", () => {
   });
 });
 
+describe("openconnect documents", () => {
+  const section = (
+    protocol: RemoteAccessDraft["protocol"],
+    openconnect: Partial<OpenConnectSettings> = {},
+    draft: Partial<RemoteAccessDraft> = {},
+  ) =>
+    JSON.parse(
+      remoteAccessDocument({
+        ...emptyDraft(),
+        protocol,
+        server: "vpn.example.com",
+        ...draft,
+        openconnect: { ...emptyDraft().openconnect, ...openconnect },
+      }),
+    ).openconnect;
+  const pin = `pin-sha256:${"A".repeat(43)}=`;
+
+  it("carries only what was filled in", () => {
+    expect(section("AnyConnect")).toEqual({ port: 443, signIn: "password" });
+    expect(
+      section(
+        "AnyConnect",
+        {
+          signIn: "certificate",
+          path: " staff ",
+          authGroup: "Staff",
+          publicKeyPin: pin,
+          tlsOnly: true,
+        },
+        { port: "8443", clientCertificate: "CERT", clientKey: "KEY" },
+      ),
+    ).toEqual({
+      port: 8443,
+      signIn: "certificate",
+      path: "staff",
+      authGroup: "Staff",
+      publicKeyPin: pin,
+      tlsOnly: true,
+      clientCertificate: "CERT",
+      clientKey: "KEY",
+    });
+  });
+
+  it("drops what the protocol or the sign-in has no use for", () => {
+    const filled = {
+      path: "staff",
+      authGroup: "Staff",
+      signInSites: ["idp.example"],
+      tlsOnly: true,
+    };
+    const files = { clientCertificate: "CERT", clientKey: "KEY" };
+    expect(section("Fortinet", filled, files)).toEqual({
+      port: 443,
+      signIn: "password",
+    });
+    expect(
+      section("AnyConnect", { ...filled, signIn: "browser" }, files),
+    ).toEqual({
+      port: 443,
+      signIn: "browser",
+      path: "staff",
+      authGroup: "Staff",
+      signInSites: ["idp.example"],
+      tlsOnly: true,
+    });
+  });
+
+  it("edits a group and path for AnyConnect only", () => {
+    const fields = (protocol: Protocol) =>
+      renderToStaticMarkup(
+        <RemoteAccessFields
+          settings={{
+            remoteProtocol: protocol,
+            server: "vpn.example.com",
+            dnsServers: [],
+            mtu: null,
+            remoteId: null,
+            port: 443,
+            certificateSha256: null,
+            openconnect: { ...emptyDraft().openconnect, publicKeyPin: pin },
+          }}
+          dns=""
+          busy={false}
+          onChange={() => {}}
+          onDns={() => {}}
+        />,
+      );
+    for (const label of ["Group", "Path", "TLS only"]) {
+      expect(fields("AnyConnect")).toContain(label);
+      expect(fields("GlobalProtect")).not.toContain(label);
+    }
+    expect(fields("GlobalProtect")).toContain(pin);
+    expect(fields("AnyConnect")).not.toContain("Sign-in sites");
+  });
+});
+
 describe("remote-access connect", () => {
-  it("routes IPv4 only for all but IKEv2", () => {
+  it("asks for a one-time code only when the profile needs one", () => {
+    expect(render(options("AnyConnect"))).not.toContain("One-time code");
+    const code = render(options("GlobalProtect", { requiresCode: true }));
+    expect(code).toContain("One-time code");
+    expect(code).toContain("Untested");
+    expect(code).toContain("All IPv4 and IPv6 traffic");
+  });
+
+  it("routes IPv6 only where it is carried", () => {
     expect(remoteDestinations("full", false, null, "")).toEqual(["0.0.0.0/0"]);
     expect(remoteDestinations("full", true, null, "")).toEqual([
       "0.0.0.0/0",
@@ -205,7 +312,7 @@ describe("remote-access connect", () => {
     ]);
   });
 
-  it("offers IPv6 only for IKEv2 and asks for credentials and lookup consent", () => {
+  it("offers IPv6 where it is carried and asks for credentials and lookup consent", () => {
     const ikev2 = render(options("IKEv2"));
     expect(ikev2).toContain("All IPv4 and IPv6 traffic");
     expect(ikev2).toContain("Allow system DNS lookup");
@@ -247,6 +354,17 @@ describe("profile helpers", () => {
     expect(protocolTags({ protocol: "PPTP", legacyCrypto: true })).toEqual([
       "Insecure",
     ]);
+    const signIn = { legacyCrypto: false, webSignIn: { sites: [] } };
+    expect(protocolTags({ protocol: "AnyConnect", ...signIn })).toEqual([
+      "Browser sign-in",
+      "Untested",
+    ]);
+    expect(
+      protocolTags({ protocol: "AnyConnect", legacyCrypto: false }),
+    ).toEqual([]);
+    expect(protocolTags({ protocol: "Fortinet", legacyCrypto: false })).toEqual(
+      ["Untested"],
+    );
     expect(protocolTags({ protocol: "L2TP", legacyCrypto: true })).toEqual([
       "Legacy crypto",
     ]);

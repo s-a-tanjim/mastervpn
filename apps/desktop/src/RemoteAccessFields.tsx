@@ -3,8 +3,10 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { FormField } from "@/components/app/form-field";
 import { cn } from "@/lib/utils";
+import { OpenConnectFields } from "./OpenConnectFields";
+import { isOpenConnect } from "./profile";
 
-/** Plain IKEv2, L2TP, PPTP and SSTP settings; secrets and sign-in stay as added. */
+/** Plain remote-access settings; secrets and sign-in stay as added. */
 export function RemoteAccessFields({
   settings,
   dns,
@@ -127,6 +129,15 @@ export function RemoteAccessFields({
             />
           )}
         </FormField>
+      )}
+      {settings.openconnect && isOpenConnect(settings.remoteProtocol) && (
+        <OpenConnectFields
+          protocol={settings.remoteProtocol}
+          settings={settings.openconnect}
+          busy={busy}
+          signInTag="Untested"
+          onChange={(openconnect) => onChange({ ...settings, openconnect })}
+        />
       )}
       <FormField label="DNS servers">
         {(id) => (

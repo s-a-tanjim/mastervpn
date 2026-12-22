@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { CircleAlert, TriangleAlert } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Field,
@@ -20,12 +21,15 @@ export type Refused = { "aria-invalid"?: true; "aria-describedby"?: string };
  */
 export function FormField({
   label,
+  tag,
   description,
   error,
   className,
   children,
 }: {
   label: ReactNode;
+  /** A qualifier of the choice, beside the label and not part of it. */
+  tag?: string;
   description?: ReactNode;
   /** What is wrong with the value. */
   error?: string;
@@ -36,7 +40,16 @@ export function FormField({
   const errorId = `${id}-error`;
   return (
     <Field className={cn("gap-2", className)}>
-      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      {tag ? (
+        <div className="flex items-center gap-2">
+          <FieldLabel htmlFor={id}>{label}</FieldLabel>
+          <Badge variant="secondary" className="-my-1">
+            {tag}
+          </Badge>
+        </div>
+      ) : (
+        <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      )}
       {children(
         id,
         error ? { "aria-invalid": true, "aria-describedby": errorId } : {},

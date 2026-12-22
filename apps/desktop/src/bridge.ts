@@ -34,7 +34,7 @@ import type {
   LogBatch,
 } from "./bindings/models";
 
-/** What Connect sends: OpenVPN has `remote`, IKEv2/L2TP/PPTP/SSTP `username`. */
+/** What Connect sends: OpenVPN has `remote`, remote access `username`. */
 export type ConnectInput =
   OpenVpnConnectInput | RemoteAccessConnectInput | WireGuardConnectInput;
 

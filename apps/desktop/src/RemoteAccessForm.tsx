@@ -15,18 +15,30 @@ import {
 } from "@/components/app/form-field";
 import { ModalFooter } from "./Modal";
 import { settingsList } from "./ProfileEditor";
-import { MAX_MATERIAL_BYTES, readUtf8 } from "./profile";
-import type { UnavailableProtocol } from "./bindings/models";
+import {
+  MAX_MATERIAL_BYTES,
+  isOpenConnect,
+  isUntested,
+  readUtf8,
+  type OpenConnectProtocol,
+} from "./profile";
+import type {
+  OpenConnectSettings,
+  OpenConnectSignIn,
+  UnavailableProtocol,
+} from "./bindings/models";
+import { OpenConnectFields } from "./OpenConnectFields";
 import { installPlan, unavailableRemedy, unavailableTag } from "./connection";
 import { MissingPackages } from "@/components/app/install-command";
 
-export type RemoteProtocol = "IKEv2" | "L2TP" | "PPTP" | "SSTP";
+export type RemoteProtocol =
+  "IKEv2" | "L2TP" | "PPTP" | "SSTP" | OpenConnectProtocol;
 export type Ikev2Auth = "eapMschapv2" | "certificate" | "psk";
 
 export type RemoteAccessDraft = {
   protocol: RemoteProtocol;
   server: string;
-  /** SSTP only. */
+  /** All that connect over TLS. */
   port: string;
   auth: Ikev2Auth;
   remoteId: string;
@@ -38,6 +50,7 @@ export type RemoteAccessDraft = {
   certificateSha256: string;
   clientCertificate: string | null;
   clientKey: string | null;
+  openconnect: OpenConnectSettings;
 };
 
 export const emptyDraft = (): RemoteAccessDraft => ({
@@ -53,9 +66,33 @@ export const emptyDraft = (): RemoteAccessDraft => ({
   certificateSha256: "",
   clientCertificate: null,
   clientKey: null,
+  openconnect: {
+    signIn: "password",
+    path: null,
+    authGroup: null,
+    publicKeyPin: null,
+    signInSites: [],
+    tlsOnly: false,
+  },
 });
 
-/** PPTP and SSTP have no algorithm to choose. */
+const signInLabels: Record<OpenConnectSignIn, string> = {
+  password: "Username and password",
+  passwordAndCode: "Password and one-time code",
+  certificate: "Certificate",
+  browser: "Browser",
+};
+
+/** Only AnyConnect signs in by certificate or in a browser. */
+const signInMethods = (protocol: OpenConnectProtocol): OpenConnectSignIn[] =>
+  protocol === "AnyConnect"
+    ? ["password", "passwordAndCode", "certificate", "browser"]
+    : ["password", "passwordAndCode"];
+
+const usesTls = (protocol: RemoteProtocol) =>
+  protocol === "SSTP" || isOpenConnect(protocol);
+
+/** The others have no algorithm to choose. */
 const usesIpsec = (protocol: RemoteProtocol) =>
   protocol === "IKEv2" || protocol === "L2TP";
 
@@ -90,8 +127,35 @@ export function remoteAccessDocument(draft: RemoteAccessDraft): string {
     if (draft.certificateSha256.trim())
       sstp.certificateSha256 = draft.certificateSha256.trim();
     document.sstp = sstp;
+  } else if (isOpenConnect(draft.protocol)) {
+    document.openconnect = openConnectSection(draft, draft.protocol);
   }
   return JSON.stringify(document);
+}
+
+function openConnectSection(
+  draft: RemoteAccessDraft,
+  protocol: OpenConnectProtocol,
+): Record<string, unknown> {
+  const { signIn, path, authGroup, publicKeyPin, signInSites, tlsOnly } =
+    draft.openconnect;
+  const section: Record<string, unknown> = {
+    port: Number(draft.port),
+    signIn,
+  };
+  if (draft.caCertificate) section.caCertificates = [draft.caCertificate];
+  else if (publicKeyPin?.trim()) section.publicKeyPin = publicKeyPin.trim();
+  if (protocol !== "AnyConnect") return section;
+  if (path?.trim()) section.path = path.trim();
+  if (authGroup?.trim()) section.authGroup = authGroup.trim();
+  if (tlsOnly) section.tlsOnly = true;
+  if (signIn === "browser") {
+    if (signInSites.length) section.signInSites = signInSites;
+  } else if (draft.clientCertificate || draft.clientKey) {
+    section.clientCertificate = draft.clientCertificate;
+    section.clientKey = draft.clientKey;
+  }
+  return section;
 }
 
 function PemFile({
@@ -153,6 +217,25 @@ export function RemoteAccessForm({
   const [showSecret, setShowSecret] = useState(false);
   const set = (next: Partial<RemoteAccessDraft>) =>
     setDraft((current) => ({ ...current, ...next }));
+  const openconnect = isOpenConnect(draft.protocol) ? draft.protocol : null;
+  const { signIn } = draft.openconnect;
+  const changeProtocol = (protocol: RemoteProtocol) =>
+    set({
+      protocol,
+      openconnect: {
+        ...draft.openconnect,
+        signIn:
+          isOpenConnect(protocol) && signInMethods(protocol).includes(signIn)
+            ? signIn
+            : "password",
+      },
+    });
+  const tag =
+    draft.protocol === "PPTP"
+      ? "Insecure"
+      : openconnect && isUntested(openconnect, false)
+        ? "Untested"
+        : null;
   const missing = unavailable?.find(
     (item) => item.protocol === draft.protocol,
   )?.reason;
@@ -179,13 +262,22 @@ export function RemoteAccessForm({
               value={draft.protocol}
               disabled={busy}
               onChange={(event) =>
-                set({ protocol: event.target.value as RemoteProtocol })
+                changeProtocol(event.target.value as RemoteProtocol)
               }
             >
               <NativeSelectOption value="IKEv2">IKEv2/IPsec</NativeSelectOption>
               <NativeSelectOption value="L2TP">L2TP/IPsec</NativeSelectOption>
               <NativeSelectOption value="PPTP">PPTP</NativeSelectOption>
               <NativeSelectOption value="SSTP">SSTP</NativeSelectOption>
+              <NativeSelectOption value="AnyConnect">
+                Cisco AnyConnect
+              </NativeSelectOption>
+              <NativeSelectOption value="GlobalProtect">
+                GlobalProtect
+              </NativeSelectOption>
+              <NativeSelectOption value="Fortinet">
+                Fortinet SSL VPN
+              </NativeSelectOption>
             </NativeSelect>
           )}
         </FormField>
@@ -215,10 +307,77 @@ export function RemoteAccessForm({
           </p>
         )
       )}
-      {draft.protocol === "PPTP" && (
+      {tag && (
         <div>
-          <Badge variant="secondary">Insecure</Badge>
+          <Badge variant="secondary">{tag}</Badge>
         </div>
+      )}
+      {openconnect && (
+        <>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <FormField
+              label="Sign in with"
+              tag={signIn === "browser" ? "Untested" : undefined}
+            >
+              {(id) => (
+                <NativeSelect
+                  id={id}
+                  className="w-full"
+                  value={signIn}
+                  disabled={busy}
+                  onChange={(event) =>
+                    set({
+                      openconnect: {
+                        ...draft.openconnect,
+                        signIn: event.target.value as OpenConnectSignIn,
+                      },
+                    })
+                  }
+                >
+                  {signInMethods(openconnect).map((method) => (
+                    <NativeSelectOption key={method} value={method}>
+                      {signInLabels[method]}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              )}
+            </FormField>
+            <PemFile
+              label="CA certificate"
+              value={draft.caCertificate}
+              disabled={busy || !!draft.openconnect.publicKeyPin?.trim()}
+              onChange={(caCertificate) => set({ caCertificate })}
+              onError={setLocalError}
+            />
+          </div>
+          {openconnect === "AnyConnect" && signIn !== "browser" && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <PemFile
+                label="Client certificate"
+                value={draft.clientCertificate}
+                required={signIn === "certificate"}
+                disabled={busy}
+                onChange={(clientCertificate) => set({ clientCertificate })}
+                onError={setLocalError}
+              />
+              <PemFile
+                label="Private key"
+                value={draft.clientKey}
+                required={signIn === "certificate"}
+                disabled={busy}
+                onChange={(clientKey) => set({ clientKey })}
+                onError={setLocalError}
+              />
+            </div>
+          )}
+          <OpenConnectFields
+            protocol={openconnect}
+            settings={draft.openconnect}
+            busy={busy}
+            ownCa={!!draft.caCertificate}
+            onChange={(next) => set({ openconnect: next })}
+          />
+        </>
       )}
       {draft.protocol === "IKEv2" && (
         <>
@@ -349,7 +508,7 @@ export function RemoteAccessForm({
         </FormField>
       )}
       <div className="flex gap-4">
-        {draft.protocol === "SSTP" && (
+        {usesTls(draft.protocol) && (
           <FormField label="Port" className="w-24 shrink-0">
             {(id) => (
               <Input

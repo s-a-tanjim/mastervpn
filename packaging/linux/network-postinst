@@ -16,6 +16,7 @@ case "${1:-}" in
             deb-systemd-helper update-state mastervpn-lockdown.service
         fi
         take_over_lockdown /var/lib/mastervpn
+        systemd-sysusers mastervpn.conf
         reload_manager
         finish_maintenance /run
         start_service

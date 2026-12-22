@@ -47,6 +47,7 @@ impl Sstp {
             addresses: vec![link.address.into()],
             dns: link.dns.into_iter().map(IpAddr::from).collect(),
             mtu: Some(self.mtu.map_or(link.mtu, |mtu| mtu.min(link.mtu))),
+            domains: Vec::new(),
         }))
     }
 

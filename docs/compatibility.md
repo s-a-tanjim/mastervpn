@@ -10,6 +10,8 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | OpenVPN | Works (OpenVPN 3 Core) | Works (OpenVPN 3 Core over Wintun) | CI only (OpenVPN 3 Core on utun) |
 | IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | IKEv2 and PPTP CI only; L2TP in development |
 | SSTP | In development; lab cases not yet run ([details](remote-access.md#sstp-client)) | In development; lab cases not yet run. A server certificate whose revocation data Windows has not cached is refused | In development |
+| AnyConnect (also ocserv) | In development; lab cases not yet run ([details](remote-access.md#openconnect)) | No | No |
+| GlobalProtect, Fortinet SSL VPN | **Untested**: no free server exists for them. Username and password, or with a one-time code; no SAML | No | No |
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | Yes | CI only |
 | Beside another VPN | [See below](#other-vpn-software) | Not yet run | Not yet run |
@@ -27,13 +29,14 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 
 | Feature | Behaviour |
 | --- | --- |
-| Import | WireGuard `.conf` ([subset](#wireguard-subset)), OpenVPN `.ovpn` ([accepted options](openvpn-import.md)), strongSwan `.sswan` and IKEv2/L2TP/PPTP/SSTP profiles ([details](remote-access.md)). |
+| Import | WireGuard `.conf` ([subset](#wireguard-subset)), OpenVPN `.ovpn` ([accepted options](openvpn-import.md)), strongSwan `.sswan` and IKEv2/L2TP/PPTP/SSTP/OpenConnect profiles ([details](remote-access.md)). |
 | Profile editing | Rename and edit settings. Keys, certificates, authentication and peer count need a new import ([profile settings](profile-settings.md)). |
 | Storage | Secrets in the system keychain, or in memory for the session only. Metadata in SQLite. |
 | Hostname servers | Looked up through the system resolver only after the user approves it on Connect, or once for the auto-connect profile. One address per server is pinned for the session; no re-resolution while connected. |
 | Connect options | Saved [routing map](routing-map.md), all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations. |
 | Exclude mode | "Everything else through the tunnel, these direct" compiles to at most 256 tunnel prefixes. |
 | OpenVPN authentication | Username/password, certificate, static challenge and dynamic (CRV1) challenge. Prompts expire and expired input is cleared. [Web sign-in](openvpn-import.md#web-sign-in) on Linux when the profile allows it; refused on Windows and macOS. |
+| AnyConnect authentication | Username/password, with a one-time code, client certificate, or [the system browser](remote-access.md#openconnect) (untested). |
 | Tray / menu bar | Connection state, saved profiles, three recent connections, open window, quit. Linux needs AppIndicator support; the window works without it. |
 | Block traffic without VPN | One switch in Settings, on at once. With no connection, traffic is blocked (tag **Blocking**) except the local network unless turned off there; "Allow 5 min" in the window and tray pauses it. When a connection ends, one system notification, unless the window is in front. Hostname servers still work. Turn off from a terminal with `mastervpn-service lockdown off`; with the Windows service stopped, `windows-restore-networking` as administrator; on macOS, `sudo mastervpn-service macos-restore-networking`. |
 | Close | Closing the window never disconnects. |

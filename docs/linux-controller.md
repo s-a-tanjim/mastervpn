@@ -53,7 +53,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (35). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (36). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -64,7 +64,7 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (35). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":35,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":36,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
 - Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`, `webSignIn`, `appRules`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
 - The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)), and `appRules`: `direct`, `tunnelOnly` or nothing ([below](#app-rules)).
@@ -79,7 +79,7 @@ Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `inva
 
 ## Engines
 
-`serve-network` runs a WireGuard executor, an OpenVPN executor (with `openvpn-native`) and a remote-access executor for IKEv2, L2TP, PPTP and SSTP ([remote-access.md](remote-access.md)). Only one engine may own networking; the others return `busy`.
+`serve-network` runs a WireGuard executor, an OpenVPN executor (with `openvpn-native`) and a remote-access executor for IKEv2, L2TP, PPTP, SSTP and OpenConnect ([remote-access.md](remote-access.md)). Only one engine may own networking; the others return `busy`.
 
 ## Routing
 
@@ -215,8 +215,8 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 `packaging/linux/mastervpn-network.service`, installed as `mastervpn.service` ([package rules](../packaging/linux/README.md)).
 
-- Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (namespace links only), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE), `CAP_BPF` ([app rules](#app-rules): loads and attaches one constant program).
-- Helpers (`wg`, `ip`, `nft`, charon, `pppd`, `xl2tpd`) start through `wireguard/process.rs` under a seccomp filter that refuses `bpf(2)` and calls of another architecture with `EPERM`. Their children inherit it.
+- Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (namespace links only), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE), `CAP_BPF` ([app rules](#app-rules): loads and attaches one constant program), `CAP_SETUID` and `CAP_SETGID` (start `openconnect` as its own user, which has none of these), `CAP_KILL` (signal that process: root needs it for another user's, for the parent-death signal too).
+- Helpers (`wg`, `ip`, `nft`, charon, `pppd`, `xl2tpd`, `openconnect`) start through `wireguard/process.rs` under a seccomp filter that their children inherit. It refuses with `EPERM`: `bpf(2)`, calls of another architecture, and every `set*uid`, `set*gid` and `setgroups` call that names a user or group but root. An `openconnect` child is given its user and group before the filter.
 - Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.
 - Native system calls only; `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` fail with `EPERM` for the controller and its helpers.
 - `RuntimeDirectoryPreserve=yes`, `Restart=on-failure`, `KillMode=mixed`, `TimeoutStopSec=45`, `MemoryMax=256M`, `TasksMax=256`.

@@ -1,5 +1,6 @@
 use super::journal::tests::Directory;
 use super::*;
+use crate::wireguard::routing::HelperRoute;
 use mastervpn_core::config::parse_profile;
 use std::{fs, path::PathBuf};
 
@@ -55,6 +56,7 @@ pub(super) struct FakeBackend {
     block_journal_commit: Option<PathBuf>,
     owned_routes: bool,
     owned_rules: bool,
+    pub(super) helper_route: Option<HelperRoute>,
     pub(super) guard_state: Option<Option<u32>>,
     dns: Option<DnsPlan>,
     uncertain_dns: bool,
@@ -133,6 +135,31 @@ impl super::remote::LinkBackend for FakeBackend {
             }
             _ => Ok(None),
         }
+    }
+    async fn route_helper(&mut self, route: HelperRoute) -> Result<(), EngineError> {
+        self.step("route_helper")?;
+        self.owned_rules = true;
+        self.helper_route = Some(route);
+        Ok(())
+    }
+    async fn verify_helper_route(&mut self, route: HelperRoute) -> Result<(), EngineError> {
+        if self.helper_route == Some(route) {
+            Ok(())
+        } else {
+            Err(EngineError::RoutingVerification)
+        }
+    }
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: crate::sign_in::Sites,
+        ends: std::time::Duration,
+    ) -> Result<(), EngineError> {
+        super::openvpn::tun::TunBackend::open_sign_in(self, id, policy, sites, ends).await
+    }
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
+        super::openvpn::tun::TunBackend::close_sign_in(self, id, policy).await
     }
     async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError> {
         self.flushed = Some(reqid);
@@ -427,6 +454,7 @@ impl Backend for FakeBackend {
     async fn remove_rules(&mut self, _table: u32) -> Result<(), EngineError> {
         self.step("remove_rules")?;
         self.owned_rules = false;
+        self.helper_route = None;
         Ok(())
     }
     async fn verify_routes(

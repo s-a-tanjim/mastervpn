@@ -128,6 +128,9 @@ pub(crate) fn transport(
             )],
             ..Default::default()
         },
+        RemoteProtocol::AnyConnect | RemoteProtocol::GlobalProtect | RemoteProtocol::Fortinet => {
+            return Err(FailureCode::UnsupportedConfiguration);
+        }
     })
 }
 
@@ -767,6 +770,7 @@ mod tests {
                 dns,
                 username: Zeroizing::new("alice".into()),
                 password: Zeroizing::new("secret".into()),
+                code: Zeroizing::default(),
             },
             &[],
             Platform::Linux,

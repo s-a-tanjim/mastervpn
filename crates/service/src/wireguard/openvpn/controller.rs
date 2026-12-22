@@ -237,16 +237,10 @@ pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
     let (handle, executor) = Executor::with_manager(owner, platform, manager)?;
     Ok((handle, async move {
         // A sign-in window ends with the controller that opened it.
-        if let Some((id, policy)) = left
-            && Firewall::new(cancel)
-                .end_left_sign_in(id, &policy)
-                .await
-                .is_err()
-        {
-            crate::log_error!(
-                "firewall",
-                "The guard of the last session could not be restored after a web sign-in."
-            );
+        if let Some((id, policy)) = left {
+            Firewall::new(cancel)
+                .restore_after_sign_in(id, &policy)
+                .await;
         }
         executor.run_with_network_changes().await
     }))

@@ -1044,9 +1044,9 @@ pub(super) enum Owner {
 
 pub(super) fn owner_of(protocol: &Protocol, openvpn_available: bool) -> Owner {
     match protocol {
-        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP | Protocol::SSTP => Owner::Remote,
         Protocol::OpenVPN if openvpn_available => Owner::OpenVpn,
         Protocol::OpenVPN | Protocol::WireGuard => Owner::WireGuard,
+        _ => Owner::Remote,
     }
 }
 

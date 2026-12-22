@@ -2,7 +2,7 @@
 //! transport-mode SA (L2TP). The hook reports the link once pppd has it up.
 use super::{
     Configuration, EngineError, FailureCode, Report, Session,
-    helpers::{self, Helper, IP_DOWN, IP_UP},
+    helpers::{self, Helper, IP_DOWN, IP_UP, Launch},
     strongswan::Charon,
 };
 use crate::wireguard::{
@@ -266,7 +266,7 @@ impl Pptp {
             &pppd()?,
             &[OsStr::new("file"), path.as_os_str()],
             &[],
-            false,
+            Launch::default(),
         )?;
         let record = helper.record;
         self.pppd = Some(helper);
@@ -361,7 +361,7 @@ impl L2tp {
                 pid.as_os_str(),
             ],
             &[],
-            false,
+            Launch::default(),
         )?;
         children.push(helper.record);
         self.xl2tpd = Some(helper);

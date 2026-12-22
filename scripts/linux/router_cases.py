@@ -32,7 +32,7 @@ def router(lab, case, family="dual"):
         time.sleep(1)
         page = lab.fetch(lab.INTERNET)
         lab.expect(page == lab.ROUTED_EXIT, f"the internet page behind the router: {page!r}, expected {lab.ROUTED_EXIT}")
-        with lab.resolved(lab.FAR_SERVER) if case == "sstp" else contextlib.nullcontext():
+        with lab.resolved(lab.FAR_SERVER) if case in lab.BY_NAME else contextlib.nullcontext():
             yield
     finally:
         lab.peer("router", "off")
@@ -221,7 +221,7 @@ def link_down(lab, case, seconds, stays, may_fail=False):
 def case_link_down_3s(lab, case):
     """The uplink is gone for 3 s, less than any protocol waits: the session stays."""
     # OpenVPN and charon may give up a socket or path at once; they reconnect.
-    link_down(lab, case, 3, stays=case in ("wireguard", "l2tp", "pptp", "sstp"))
+    link_down(lab, case, 3, stays=case in {"wireguard", "l2tp", "pptp"} | lab.BY_NAME)
 
 
 def case_link_down_30s(lab, case):

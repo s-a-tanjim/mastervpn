@@ -1,4 +1,5 @@
 use crate::connection::model::{ConnectionSnapshot, LatencyStatistics};
+use crate::remote_access::openconnect::OpenConnectSignIn;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -25,7 +26,7 @@ pub struct ProfileSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub random_server: bool,
-    /// OpenVPN only: the user allowed web sign-in for this profile.
+    /// OpenVPN and AnyConnect: the user signs in at a web page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub web_sign_in: Option<OpenVpnWebSignIn>,
@@ -50,12 +51,18 @@ pub enum Protocol {
     L2TP,
     PPTP,
     SSTP,
+    /// Cisco AnyConnect, and ocserv.
+    AnyConnect,
+    /// Palo Alto GlobalProtect.
+    GlobalProtect,
+    /// Fortinet SSL VPN.
+    Fortinet,
 }
 
 impl Protocol {
-    /// IKEv2, L2TP, PPTP and SSTP share one engine and one connect command.
+    /// All but WireGuard and OpenVPN share one engine and one connect command.
     pub fn is_remote_access(&self) -> bool {
-        matches!(self, Self::IKEv2 | Self::L2TP | Self::PPTP | Self::SSTP)
+        !matches!(self, Self::WireGuard | Self::OpenVPN)
     }
 }
 
@@ -316,7 +323,7 @@ pub enum MssfixMode {
     Fixed,
 }
 
-/// IKEv2, L2TP, PPTP and SSTP settings that can change without a new profile.
+/// Remote-access settings that can change without a new profile.
 /// Secrets and the sign-in method stay as imported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -329,12 +336,32 @@ pub struct RemoteAccessSettings {
     pub mtu: Option<u16>,
     /// IKEv2: the identity the server must prove; absent uses the server name.
     pub remote_id: Option<String>,
-    /// SSTP: the server's TCP port. Absent for the others, whose ports are
-    /// fixed.
+    /// The TCP port of an SSTP, AnyConnect, GlobalProtect or Fortinet server.
+    /// Absent for the others, whose ports are fixed.
     pub port: Option<u16>,
     /// SSTP: the SHA-256 fingerprint of the one certificate the server may
     /// present, in place of a trusted authority.
     pub certificate_sha256: Option<String>,
+    /// AnyConnect, GlobalProtect and Fortinet.
+    pub openconnect: Option<OpenConnectSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenConnectSettings {
+    /// Fixed: shown, never changed by an edit.
+    pub sign_in: OpenConnectSignIn,
+    /// AnyConnect: the path of the server's address.
+    pub path: Option<String>,
+    /// AnyConnect: the choice in the server's list of groups.
+    pub auth_group: Option<String>,
+    /// The `pin-sha256:` of the one public key the server may prove, in place
+    /// of a trusted authority.
+    pub public_key_pin: Option<String>,
+    /// Browser sign-in: as `OpenVpnWebSignIn::sites`.
+    pub sign_in_sites: Vec<String>,
+    /// Never use DTLS; always so for GlobalProtect and Fortinet.
+    pub tls_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -606,14 +633,16 @@ pub struct RemoteAccessConnectionOptions {
     pub profile: ProfileRecord,
     pub requires_bootstrap_dns: bool,
     pub requires_password: bool,
+    /// A one-time code is entered with the password.
+    pub requires_code: bool,
     /// Username of the sign-in remembered in the keychain. The password stays there.
     pub saved_username: Option<String>,
     /// Why this computer cannot run the profile; absent when it can.
     pub unavailable: Option<String>,
 }
 
-/// Transient credential entry for IKEv2, L2TP, PPTP and SSTP. Never log, serialize
-/// back to the UI, or persist.
+/// Transient credential entry for remote access. Never log, serialize back to
+/// the UI, or persist.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RemoteAccessConnectInput {
@@ -640,6 +669,10 @@ pub struct RemoteAccessConnectInput {
     #[serde(default)]
     #[ts(type = "string")]
     pub password: zeroize::Zeroizing<String>,
+    /// The one-time code, which is never saved or sent twice.
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub code: zeroize::Zeroizing<String>,
     /// Keep the username and password in the keychain; false forgets a saved one.
     /// An empty password uses the saved one.
     #[serde(default)]
@@ -1077,6 +1110,9 @@ pub enum UnavailableReason {
     /// Linux: a helper is installed but is not root-owned, or others may
     /// write to it.
     UntrustedHelper { path: String },
+    /// Linux: a helper is installed but too old, or built without what the
+    /// protocol needs.
+    UnsuitableHelper { path: String },
     /// macOS: the package was built without this protocol.
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.

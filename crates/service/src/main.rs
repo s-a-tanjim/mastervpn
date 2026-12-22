@@ -4,6 +4,10 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     mastervpn_ipc::crash::disable_dumps();
+    #[cfg(target_os = "linux")]
+    if mastervpn_service::openconnect_report::is_requested() {
+        return mastervpn_service::openconnect_report::main();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

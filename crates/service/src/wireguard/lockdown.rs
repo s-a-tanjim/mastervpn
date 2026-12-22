@@ -91,8 +91,12 @@ fn dhcp_client_users() -> Vec<u32> {
     users
 }
 
-/// A user's ID from `/etc/passwd`, which only root can change.
 fn system_user_id(name: &str) -> Option<u32> {
+    system_user(name).map(|(uid, _)| uid)
+}
+
+/// A user's ID and its group's from `/etc/passwd`, which only root can change.
+pub(super) fn system_user(name: &str) -> Option<(u32, u32)> {
     use std::io::Read;
     let mut passwd = Vec::new();
     std::fs::File::open("/etc/passwd")
@@ -106,7 +110,8 @@ fn system_user_id(name: &str) -> Option<u32> {
             return None;
         }
         fields.next()?;
-        std::str::from_utf8(fields.next()?).ok()?.parse().ok()
+        let mut id = || std::str::from_utf8(fields.next()?).ok()?.parse().ok();
+        Some((id()?, id()?))
     })
 }
 

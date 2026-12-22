@@ -174,7 +174,60 @@ pub fn private_key(text: &str) -> Result<PrivateKey, ImportError> {
     Ok(key)
 }
 
+/// One client certificate with its dates, and the private key that belongs to it.
+pub fn client_identity(
+    certificate: &str,
+    key: &str,
+) -> Result<(Vec<u8>, Dates, PrivateKey), ImportError> {
+    let mut certificates = certificates(certificate)?;
+    if certificates.len() != 1 {
+        return Err(error("Give exactly one client certificate."));
+    }
+    let (der, dates) = certificates.remove(0);
+    let key = private_key(key)?;
+    if !key.matches(&der) {
+        return Err(error(
+            "The private key does not match the client certificate.",
+        ));
+    }
+    Ok((der, dates, key))
+}
+
+/// The PEM text of one certificate, for a program that reads files.
+pub fn certificate_text(der: &[u8]) -> Zeroizing<String> {
+    encode("CERTIFICATE", der)
+}
+
+fn encode(label: &str, der: &[u8]) -> Zeroizing<String> {
+    let body = Zeroizing::new(STANDARD.encode(der));
+    // Never grown, which would leave a copy behind.
+    let mut text = Zeroizing::new(String::with_capacity(
+        body.len() + body.len() / 64 + 2 * label.len() + 40,
+    ));
+    text.push_str("-----BEGIN ");
+    text.push_str(label);
+    text.push_str("-----\n");
+    for start in (0..body.len()).step_by(64) {
+        text.push_str(&body[start..body.len().min(start + 64)]);
+        text.push('\n');
+    }
+    text.push_str("-----END ");
+    text.push_str(label);
+    text.push_str("-----\n");
+    text
+}
+
 impl PrivateKey {
+    /// The key's PEM text, for a program that reads files.
+    pub fn text(&self) -> Zeroizing<String> {
+        let label = match self.kind {
+            KeyKind::Pkcs8 => "PRIVATE KEY",
+            KeyKind::Rsa => "RSA PRIVATE KEY",
+            KeyKind::Ec => "EC PRIVATE KEY",
+        };
+        encode(label, &self.der)
+    }
+
     fn rustls(&self) -> PrivateKeyDer<'_> {
         match self.kind {
             KeyKind::Pkcs8 => PrivateKeyDer::Pkcs8(self.der.as_slice().into()),

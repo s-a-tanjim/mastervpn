@@ -107,6 +107,7 @@ Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads u
 | `certificate_pem`, `certificate_der` | Certificates and private keys, in every role a profile gives them |
 | `openvpn_tun_offer`, `openvpn_records` | What the engine reports: pushed settings, prompts, state, sockets |
 | `openvpn_sign_in` | The page a server asks the user to open for a web sign-in |
+| `openconnect_report` | What the relay beside `openconnect` reports: the server's settings and sign-in page |
 | `connect_map` | The routing map of a connect request: names, networks, resolvers and what is wired to them |
 | `host_edit` | The wanted settings of one of this computer's connections |
 | `claimed_names` | Domains that a VPN server, a DHCP server or another VPN claims |
@@ -184,7 +185,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 
 | Script | Cases |
 | --- | --- |
-| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard and OpenVPN |
+| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
 | [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
 | [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |

@@ -12,8 +12,8 @@ Run as root in the disposable VM with the installed controller and the peer up:
 
 Each case connects through the controller's IPC, checks routing, DNS, the traffic
 guard and cleanup, and prints one PASS or FAIL line with the reason, or SKIP with
-what the VM or the server lacks. More cases: split_dns_cases.py, router_cases.py and
-independent_cases.py. With --server chr, RouterOS's log of each case is kept in
+what the VM or the server lacks. More cases: split_dns_cases.py, router_cases.py,
+openconnect_cases.py and independent_cases.py. With --server chr, RouterOS's log of each case is kept in
 /var/tmp/mastervpn-lab/logs.
 """
 import argparse
@@ -24,6 +24,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -37,6 +38,7 @@ import independent_servers  # noqa: E402
 import app_leftovers  # noqa: E402
 import ipc_client  # noqa: E402
 import lab_capture  # noqa: E402
+import openconnect_cases  # noqa: E402
 import router_cases  # noqa: E402
 import split_dns_cases  # noqa: E402
 
@@ -99,6 +101,10 @@ def fingerprint(name):
     return hashlib.sha256(base64.b64decode("".join(pem(name).splitlines()[1:-1]))).hexdigest()
 
 
+def anyconnect(port=openconnect_cases.MAIN, **more):
+    return openconnect_cases.anyconnect(LAB, port, **more)
+
+
 PROFILES = {
     "ikev2-eap": lambda: (ikev2("eapMschapv2"), USER, PASSWORD),
     "ikev2-cert": lambda: (ikev2("certificate", localId="client@lab.test", clientCertificate=pem("client.pem"),
@@ -107,15 +113,23 @@ PROFILES = {
     "l2tp": lambda: (profile("L2TP", l2tp={"psk": PSK}), USER, PASSWORD),
     "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
     "sstp": lambda: (sstp(), USER, PASSWORD),
+    "anyconnect": lambda: (anyconnect(), USER, PASSWORD),
+    "anyconnect-tls": lambda: (anyconnect(tlsOnly=True), USER, PASSWORD),
+    "anyconnect-cert": lambda: (openconnect_cases.certificate(LAB), "", ""),
     "wireguard": lambda: (pem("wg-client.conf"), "", ""),
     "openvpn": lambda: (pem("openvpn-client.ovpn"), USER, PASSWORD),
     "openvpn-tcp": lambda: (pem("openvpn-tcp-client.ovpn"), USER, PASSWORD),
 }
-# The tunnels that carry IPv6 here, which can also reach their server over it.
-IPV6 = {"ikev2-eap", "ikev2-cert", "ikev2-psk", "wireguard", "openvpn"}
+# The tunnels that can reach their server over IPv6, and all that carry it here.
+IPV6_SERVER = {"ikev2-eap", "ikev2-cert", "ikev2-psk", "wireguard", "openvpn"}
+IPV6 = IPV6_SERVER | openconnect_cases.ANYCONNECT
+# Dialled by the name in the server's certificate: see `resolved`.
+BY_NAME = {"sstp"} | openconnect_cases.ANYCONNECT
 # What each protocol sends outside its tunnel: (protocol, port). IPsec is always inside UDP 4500.
 CARRIERS = {**dict.fromkeys(["ikev2-eap", "ikev2-cert", "ikev2-psk", "l2tp"], [("udp", 500), ("udp", 4500)]),
             "pptp": [("tcp", 1723), ("47", 0)], "sstp": [("tcp", 443)],
+            "anyconnect": [("tcp", openconnect_cases.MAIN), ("udp", openconnect_cases.DTLS_PORT)],
+            "anyconnect-tls": [("tcp", openconnect_cases.MAIN)], "anyconnect-cert": [("tcp", openconnect_cases.CERTIFICATE)],
             "wireguard": [("udp", 51820)], "openvpn": [("udp", 1194)],
             "openvpn-tcp": [("tcp", 1194)]}
 
@@ -125,14 +139,14 @@ def carriers(case, address):
 
 
 def source_at(case, address):
-    """The case's profile with its server at `address`. SSTP dials by name: see `resolved`."""
+    """The case's profile with its server at `address`, unless it is dialled by name."""
     source = PROFILES[case]()[0]
     if case == "wireguard":
         return source.replace(f"Endpoint = {SERVER}:", f"Endpoint = {f'[{address}]' if ':' in address else address}:")
     if case.startswith("openvpn"):
         source = source.replace("proto udp\n", "proto udp6\n") if ":" in address else source
         return source.replace(f"remote {SERVER} ", f"remote {address} ")
-    return source if case == "sstp" else json.dumps({**json.loads(source), "server": address})
+    return source if case in BY_NAME else json.dumps({**json.loads(source), "server": address})
 
 
 def sh(*command, check=False, timeout=20):
@@ -190,7 +204,7 @@ def send(command):
     return reply["response"]["Ok"]["connection"]
 
 
-def connect(case, destinations, username=None, password=None, allow_lan=False, dns=None, source=None, domains=None):
+def connect(case, destinations, username=None, password=None, allow_lan=False, dns=None, source=None, domains=None, code=""):
     source_json, user, secret = PROFILES[case]()
     if source is not None:
         source_json = source
@@ -204,7 +218,7 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, d
         return send({"type": "connectOpenVpn", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f33", "profileRevision": 1,
                      "configuration": {**common, **sign_in, "remote": 0}})
     return send({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
-                 "configuration": {**common, **sign_in, "allowBootstrapDns": NAME == json.loads(source_json)["server"],
+                 "configuration": {**common, **sign_in, "code": code, "allowBootstrapDns": NAME == json.loads(source_json)["server"],
                                    "allowLegacyCrypto": True}})
 
 
@@ -242,7 +256,7 @@ def fetch(url, timeout=6):
 def leftovers():
     """Everything a finished session must have removed."""
     problems = []
-    for name in ("charon-systemd", "pppd", "xl2tpd", "pptp"):
+    for name in ("charon-systemd", "pppd", "xl2tpd", "pptp", "openconnect", "openconnect-rep"):
         # the lab peer's own helpers run in netns rasrv; only count the client's
         for pid in sh("pgrep", "-x", name).split():
             if pid.isdigit() and os.readlink(f"/proc/{pid}/ns/net") == os.readlink("/proc/self/ns/net"):
@@ -256,7 +270,7 @@ def leftovers():
         if line.startswith(("mvp", "ppp")):
             problems.append(f"link: {line}")
     rules = sh("ip", "rule")
-    if "mastervpn" in rules or "fwmark" in rules:
+    if any(word in rules for word in ("mastervpn", "fwmark", "uidrange")):
         problems.append(f"ip rule: {rules.strip()}")
     # The kernel's own per-socket default policies are always present.
     blocks = [block for block in sh("ip", "xfrm", "policy").split("\nsrc ") if block.strip() and "socket" not in block]
@@ -448,7 +462,8 @@ def case_untrusted_ca(case):
     """A server certificate that does not chain to the profile's CA is rejected as such."""
     source, user, secret = PROFILES[case]()
     document = json.loads(source)
-    document["ikev2" if "ikev2" in document else "sstp"]["caCertificates"] = [pem("client.pem")]
+    section = next(name for name in ("ikev2", "sstp", "openconnect") if name in document)
+    document[section]["caCertificates"] = [pem("client.pem")]
     refused_with(case, "certificateRejected", source=json.dumps(document))
 
 
@@ -650,7 +665,8 @@ def resolved(address):
 def case_other_name(case):
     """A certificate the profile's CA vouches for, but for another server."""
     if SERVER_KIND == "peer":
-        refused_with(case, "certificateRejected", source=sstp(SSTP_OTHER_NAME))
+        refused_with(case, "certificateRejected",
+                     source=sstp(SSTP_OTHER_NAME) if case == "sstp" else anyconnect(openconnect_cases.OTHER_NAME))
         return
     peer("certificate", "other-name")
     try:
@@ -687,8 +703,8 @@ def case_pin(case):
 
 
 def case_leak(case):
-    """While connected with everything selected, only the TLS connection leaves for the server or the
-    internet; another program cannot use the guard's opening for it."""
+    """While connected with everything selected, only the VPN's own connections leave for the server or
+    the internet; another program cannot use the guard's openings for them."""
     connect(case, everything_but_lan())
     current = wait({"connected", "failed"})
     expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
@@ -696,7 +712,12 @@ def case_leak(case):
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for link in ("ra0", "rd0")]
     time.sleep(1)
     expect(fetch(INTERNET) == TUNNEL_EXIT, "not through the tunnel")
-    fetch(f"http://{SERVER}:443/", 3)
+    for protocol, port in CARRIERS[case]:
+        if protocol == "tcp":
+            fetch(f"http://{SERVER}:{port}/", 3)
+        else:
+            with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+                other.sendto(b"stray", (SERVER, port))
     fetch(f"http://{SERVER}:4431/", 3)
     sh("ping", "-c", "2", "-W", "1", "203.0.113.10")
     time.sleep(1)
@@ -705,10 +726,11 @@ def case_leak(case):
         capture.terminate()
         seen.append(capture.communicate()[0].splitlines())
     # tcpdump -nn: "TIME IP SOURCE.PORT > ADDRESS.PORT: ..."; ARP and neighbour discovery are not captured.
-    stray = [line for line in seen[0] if f"> {SERVER}.443:" not in line] + seen[1]
-    ports = {line.split()[2].rsplit(".", 1)[1] for line in seen[0] if f"> {SERVER}.443:" in line}
+    stray = [line for line in seen[0] if not any(f"> {SERVER}.{port}:" in line for _, port in CARRIERS[case])] + seen[1]
     expect(not stray, f"left outside the tunnel: {stray[:3]}")
-    expect(len(ports) == 1, f"more than the one TLS connection left for the server: ports {sorted(ports)}")
+    for _, port in CARRIERS[case]:
+        ports = {line.split()[2].rsplit(".", 1)[1] for line in seen[0] if f"> {SERVER}.{port}:" in line}
+        expect(len(ports) == 1, f"not the VPN's one connection to port {port} alone: from ports {sorted(ports)}")
     disconnect()
     time.sleep(1)
     expect(not leftovers(), f"left behind: {leftovers()}")
@@ -852,22 +874,24 @@ CASES = {
     "neighbour": case_neighbour,
     **split_dns_cases.CASES,
     **router_cases.CASES,
+    **openconnect_cases.CASES,
     **independent_cases.CASES,
 }
 # Cases that need something the profile lacks are skipped for it.
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
-    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp", "openvpn"},
+    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp", "openvpn", "anyconnect"},
     "wrong-psk": {"ikev2-psk", "l2tp"},
-    "untrusted-ca": {"ikev2-eap", "ikev2-cert", "sstp"},
-    "other-name": {"sstp"},
+    "untrusted-ca": {"ikev2-eap", "ikev2-cert", "sstp", "anyconnect"},
+    "other-name": {"sstp", "anyconnect"},
     "relay": {"sstp"},
     "sha1-only": {"sstp"},
     "pin": {"sstp"},
-    "leak": {"sstp"},
-    "far-server": {"sstp"},
-    "router-full-v6": IPV6,
-    "roam-to-v6": IPV6,
+    "leak": BY_NAME,
+    "far-server": BY_NAME,
+    "router-full-v6": IPV6_SERVER,
+    "roam-to-v6": IPV6_SERVER,
+    **openconnect_cases.APPLIES,
     **independent_cases.APPLIES,
 }
 
@@ -875,7 +899,7 @@ APPLIES = {
 def needs(protocol):
     """Raises Skip without the protocol's server or a controller that offers it."""
     file = {"wireguard": "wg-client.conf", "openvpn": "openvpn-client.ovpn", "openvpn-tcp": "openvpn-tcp-client.ovpn"}.get(protocol)
-    if file and not (PEER / file).exists():
+    if file and not (PEER / file).exists() or protocol in openconnect_cases.ANYCONNECT and not (PEER / "ocserv").exists():
         raise Skip(f"the lab server has no {protocol} (is it installed?)")
 
 
@@ -953,7 +977,7 @@ def run(protocols, cases):
                 disconnect()
                 time.sleep(2)
             try:
-                with resolved(SERVER) if protocol == "sstp" else contextlib.nullcontext():
+                with resolved(SERVER) if protocol in BY_NAME else contextlib.nullcontext():
                     needs(protocol)
                     if SERVER_KIND == "chr":
                         peer("select", protocol, case)

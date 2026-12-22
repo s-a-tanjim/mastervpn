@@ -1,18 +1,26 @@
 //! Helper processes, the session directory and the hook's reports.
-use super::{Configuration, Engine, EngineError, FailureCode, Session, ppp, sstp, strongswan};
+use super::{
+    Configuration, Engine, EngineError, FailureCode, Session, openconnect, ppp, sstp, strongswan,
+};
 use crate::wireguard::{journal::ChildRecord, process};
-use mastervpn_core::remote_access::RemoteProtocol;
+use mastervpn_core::{
+    openvpn::web_sign_in::{PageRefusal, SignInPage},
+    remote_access::RemoteProtocol,
+};
 use std::{
     ffi::OsStr,
     fs,
     io::Read,
     net::IpAddr,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    os::{
+        fd::{AsRawFd, OwnedFd},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
 };
-use tokio::process::Child;
+use tokio::process::{Child, Command};
 
 /// Where the report hook is installed. charon runs it as an updown script
 /// with the session directory as its argument; pppd runs it as ip-up and
@@ -33,6 +41,8 @@ pub(in crate::wireguard) struct Report {
     pub dns: Vec<IpAddr>,
     /// The largest packet the link takes, when the engine agreed on it.
     pub mtu: Option<u16>,
+    /// Domains the server names as its own, unchecked.
+    pub domains: Vec<String>,
 }
 
 impl Report {
@@ -186,50 +196,118 @@ pub(super) struct Helper {
     status: Option<ExitStatus>,
 }
 
-/// Starts `program` as `process::command` says. `unconfined` asks AppArmor to
-/// run it without the package's profile, whose paths exclude the session
-/// directory; a system without AppArmor ignores the request.
-pub(super) fn spawn(
+/// How a helper differs from an ordinary one, which runs as root with
+/// nothing on its standard descriptors.
+#[derive(Default)]
+pub(super) struct Launch {
+    /// Asks AppArmor to run it without the package's profile, whose paths
+    /// exclude the session directory; a system without AppArmor ignores the
+    /// request.
+    pub unconfined: bool,
+    /// Runs it as this user and group, without a way back to more: no
+    /// capability, supplementary group or set-user-ID program. It dies with
+    /// this service.
+    pub user: Option<(u32, u32)>,
+    pub stdin: Option<OwnedFd>,
+    pub stdout: Option<OwnedFd>,
+    pub stderr: Option<OwnedFd>,
+    /// Further descriptors it keeps, under the numbers they have here.
+    pub inherited: Vec<OwnedFd>,
+}
+
+fn stdio(fd: Option<OwnedFd>) -> Stdio {
+    fd.map_or_else(Stdio::null, Stdio::from)
+}
+
+/// `process::command` with what `launch` names. Between fork and exec the child
+/// drops the groups, group and user (the standard library, before any closure),
+/// confines itself (`process::command`, so no filter stands in the way of the
+/// drop), and arms the death signal, which a change of user clears.
+pub(super) fn command(
     program: &Path,
     args: &[&OsStr],
     env: &[(&str, &OsStr)],
-    unconfined: bool,
-) -> Result<Helper, EngineError> {
+    launch: Launch,
+) -> Command {
     let mut command = process::command(program);
     command
         .args(args)
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .stdin(stdio(launch.stdin))
+        .stdout(stdio(launch.stdout))
+        .stderr(stdio(launch.stderr));
     for (key, value) in env {
         command.env(key, value);
     }
-    if unconfined {
-        // SAFETY: the closure makes only open/write/close syscalls on
-        // constant buffers after fork, without allocation or locks.
-        unsafe {
-            command.pre_exec(|| {
-                for path in [
-                    c"/proc/thread-self/attr/apparmor/exec",
-                    c"/proc/thread-self/attr/exec",
-                ] {
-                    let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-                    if fd < 0 {
-                        continue;
-                    }
-                    let request = b"exec unconfined";
-                    let written = libc::write(fd, request.as_ptr().cast(), request.len());
-                    libc::close(fd);
-                    if written == request.len() as isize {
-                        break;
-                    }
+    if let Some((uid, gid)) = launch.user {
+        // Started by root, this drops the supplementary groups too.
+        command.uid(uid).gid(gid);
+    }
+    let (unconfined, drops, inherited) =
+        (launch.unconfined, launch.user.is_some(), launch.inherited);
+    // SAFETY: getpid has no arguments.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: the closure makes only syscalls, on constant buffers and
+    // descriptors opened before the fork, without allocation or locks.
+    unsafe {
+        command.pre_exec(move || {
+            if unconfined {
+                leave_confinement();
+            }
+            for fd in &inherited {
+                if libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
-            });
+            }
+            if drops {
+                let kill = libc::SIGKILL as libc::c_ulong;
+                if libc::prctl(libc::PR_SET_PDEATHSIG, kill) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+/// Asks AppArmor to run the next program without a profile. For use between
+/// fork and exec.
+fn leave_confinement() {
+    for path in [
+        c"/proc/thread-self/attr/apparmor/exec",
+        c"/proc/thread-self/attr/exec",
+    ] {
+        // SAFETY: constant, terminated path.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            continue;
+        }
+        let request = b"exec unconfined";
+        // SAFETY: a constant buffer, and the descriptor just opened.
+        let written = unsafe {
+            let written = libc::write(fd, request.as_ptr().cast(), request.len());
+            libc::close(fd);
+            written
+        };
+        if written == request.len() as isize {
+            break;
         }
     }
+}
+
+/// Starts `program` as a helper.
+pub(super) fn spawn(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &OsStr)],
+    launch: Launch,
+) -> Result<Helper, EngineError> {
+    let mut command = command(program, args, env, launch);
+    command.kill_on_drop(true);
     let child = command
         .spawn()
         .map_err(|_| EngineError::HelperUnavailable)?;
@@ -307,6 +385,7 @@ pub(in crate::wireguard) enum Any {
     L2tp(Box<ppp::L2tp>),
     Pptp(Box<ppp::Pptp>),
     Sstp(Box<sstp::Sstp>),
+    OpenConnect(Box<openconnect::OpenConnect>),
 }
 
 impl Any {
@@ -316,6 +395,11 @@ impl Any {
             RemoteProtocol::L2tp => Self::L2tp(Box::new(ppp::L2tp::new(config)?)),
             RemoteProtocol::Pptp => Self::Pptp(Box::new(ppp::Pptp::new(config)?)),
             RemoteProtocol::Sstp => Self::Sstp(Box::new(sstp::Sstp::new(config)?)),
+            RemoteProtocol::AnyConnect
+            | RemoteProtocol::GlobalProtect
+            | RemoteProtocol::Fortinet => {
+                Self::OpenConnect(Box::new(openconnect::OpenConnect::new(config)?))
+            }
         })
     }
 }
@@ -327,6 +411,7 @@ impl Engine for Any {
             Self::L2tp(engine) => engine.start(session).await,
             Self::Pptp(engine) => engine.start(session).await,
             Self::Sstp(engine) => engine.start(session).await,
+            Self::OpenConnect(engine) => engine.start(session).await,
         }
     }
     async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
@@ -335,6 +420,7 @@ impl Engine for Any {
             Self::L2tp(engine) => engine.poll().await,
             Self::Pptp(engine) => engine.poll().await,
             Self::Sstp(engine) => engine.poll().await,
+            Self::OpenConnect(engine) => engine.poll().await,
         }
     }
     async fn stop(&mut self) {
@@ -343,6 +429,13 @@ impl Engine for Any {
             Self::L2tp(engine) => engine.stop().await,
             Self::Pptp(engine) => engine.stop().await,
             Self::Sstp(engine) => engine.stop().await,
+            Self::OpenConnect(engine) => engine.stop().await,
+        }
+    }
+    fn page(&mut self) -> Option<Result<SignInPage, PageRefusal>> {
+        match self {
+            Self::OpenConnect(engine) => engine.page(),
+            _ => None,
         }
     }
 }

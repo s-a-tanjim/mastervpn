@@ -1054,9 +1054,7 @@ test("an SSTP server is added with its port and pinned certificate where nothing
   );
   await page.goto("/");
   await openImport(page);
-  await page
-    .getByRole("button", { name: "Add IKEv2, L2TP, PPTP or SSTP" })
-    .click();
+  await page.getByRole("button", { name: "Add server" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByLabel("Port", { exact: true })).toHaveCount(0);
   await dialog.getByLabel("Type", { exact: true }).selectOption("SSTP");
@@ -1101,19 +1099,74 @@ test("an SSTP server is added with its port and pinned certificate where nothing
   ]);
 });
 
+test("an AnyConnect server is added with its group and browser sign-in", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await openImport(page);
+  await page.getByRole("button", { name: "Add server" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Type", { exact: true }).selectOption("AnyConnect");
+  await dialog.getByLabel("Server", { exact: true }).fill("vpn.example.com");
+  await dialog.getByLabel("Sign in with").selectOption("browser");
+  await expect(dialog.getByText("Untested", { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel("Client certificate")).toHaveCount(0);
+  await dialog.getByLabel("Group", { exact: true }).fill("Staff");
+  await dialog.getByLabel("Sign-in sites").fill("idp.example, *.idp.example");
+  await dialog.getByLabel("TLS only").click();
+  // GlobalProtect has no browser sign-in, so the choice goes back.
+  const type = dialog.getByLabel("Type", { exact: true });
+  await type.selectOption("GlobalProtect");
+  await expect(dialog.getByLabel("Sign in with")).toHaveValue("password");
+  await type.selectOption("AnyConnect");
+  await dialog.getByLabel("Sign in with").selectOption("browser");
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  const [content] = await page.evaluate(() =>
+    (
+      Reflect.get(window, "__IMPORT_CALLS__") as Array<{
+        command: string;
+        args: Record<string, unknown>;
+      }>
+    )
+      .filter((call) => call.command === "preview_import")
+      .map((call) => String(call.args.content)),
+  );
+  expect(JSON.parse(content)).toMatchObject({
+    protocol: "AnyConnect",
+    server: "vpn.example.com",
+    openconnect: {
+      port: 443,
+      signIn: "browser",
+      authGroup: "Staff",
+      signInSites: ["idp.example", "*.idp.example"],
+      tlsOnly: true,
+    },
+  });
+});
+
 test("the add form keeps its buttons in view in the smallest window", async ({
   page,
 }) => {
   await desktopFixture(page);
   await page.goto("/");
   await openImport(page);
-  await page
-    .getByRole("button", { name: "Add IKEv2, L2TP, PPTP or SSTP" })
-    .click();
+  await page.getByRole("button", { name: "Add server" }).click();
   await page.setViewportSize({ width: 760, height: 620 });
   const dialog = page.getByRole("dialog");
   const next = dialog.getByRole("button", { name: "Continue" });
-  for (const protocol of ["IKEv2", "L2TP", "PPTP", "SSTP"]) {
+  for (const protocol of [
+    "IKEv2",
+    "L2TP",
+    "PPTP",
+    "SSTP",
+    "AnyConnect",
+    "GlobalProtect",
+    "Fortinet",
+  ]) {
     await dialog.getByLabel("Type", { exact: true }).selectOption(protocol);
     if (protocol === "IKEv2")
       await dialog.getByLabel("Sign in with").selectOption("certificate");

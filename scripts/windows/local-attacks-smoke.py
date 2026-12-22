@@ -64,7 +64,7 @@ def answer(reply):
 
 def ask(command, token=None, level=tokens.IDENTIFICATION, path=smoke.PIPE, padding=0):
     """What a caller with this token gets: answer(), "cannot open" or "no answer"."""
-    body = json.dumps({"protocolVersion": 35, "requestId": 19, "command": command}).encode() + b" " * padding
+    body = json.dumps({"protocolVersion": 36, "requestId": 19, "command": command}).encode() + b" " * padding
     with tokens.acting_as(token) if token else contextlib.nullcontext():
         for _ in range(20):
             try:

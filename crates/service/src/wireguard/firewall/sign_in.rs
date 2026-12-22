@@ -218,6 +218,17 @@ impl<N: Nft> Firewall<N> {
             Ok(())
         }
     }
+
+    /// [`Self::end_left_sign_in`] for a controller that starts; recovery
+    /// reports a guard that could not be restored.
+    pub async fn restore_after_sign_in(&self, id: Uuid, policy: &GuardPolicy) {
+        if self.end_left_sign_in(id, policy).await.is_err() {
+            crate::log_error!(
+                "firewall",
+                "The guard of the last session could not be restored after a web sign-in."
+            );
+        }
+    }
 }
 
 impl Snapshot {

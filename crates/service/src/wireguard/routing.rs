@@ -23,11 +23,16 @@ use rtnetlink::{
         address::{AddressAttribute, AddressFlags, AddressMessage},
         link::{InfoKind, LinkAttribute, LinkInfo, LinkLayerType, LinkMessage},
         route::{RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType},
-        rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage},
+        rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage, RuleUidRange},
     },
 };
 use std::{
-    collections::HashSet, fs, future::Future, mem::discriminant, net::IpAddr, num::NonZeroU32,
+    collections::HashSet,
+    fs,
+    future::Future,
+    mem::discriminant,
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
     time::Duration,
 };
 use tokio::sync::watch;
@@ -36,6 +41,9 @@ use uuid::Uuid;
 // These identifiers are part of journal schema 2. Do not change their derivation
 // without retaining the ability to recover records written by that schema.
 const PRIORITY: u32 = SESSION_PRIORITY;
+/// Before the session's rule, which would send the helper's packets into the
+/// tunnel they carry.
+const HELPER_PRIORITY: u32 = PRIORITY - 1;
 const METRIC: u32 = 100;
 const MAIN_TABLE: u32 = 254;
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(SESSION_PROTOCOL);
@@ -95,6 +103,73 @@ impl AppRoutes {
         self.thrown
             .iter()
             .filter(move |network| address_family(network.addr()) == family)
+    }
+}
+
+/// The way to the server for a helper that runs as its own user and cannot
+/// mark its sockets: this user's packets to that one address use the main
+/// table, so a connection made while the tunnel is up starts from the
+/// physical link's address. Everyone else's stay in the tunnel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HelperRoute {
+    pub uid: u32,
+    pub server: Ipv4Addr,
+}
+
+impl HelperRoute {
+    fn message(&self) -> RuleMessage {
+        let mut message = RuleMessage::default();
+        message.header.family = AddressFamily::Inet;
+        message.header.action = RuleAction::ToTable;
+        message.header.dst_len = 32;
+        message.attributes = vec![
+            RuleAttribute::Destination(self.server.into()),
+            RuleAttribute::Table(MAIN_TABLE),
+            RuleAttribute::Priority(HELPER_PRIORITY),
+            RuleAttribute::UidRange(RuleUidRange {
+                start: self.uid,
+                end: self.uid,
+            }),
+            RuleAttribute::Protocol(PROTOCOL),
+        ];
+        message
+    }
+
+    /// The helper's route a rule is; `None` for a rule that says anything
+    /// else or more.
+    fn read(rule: &RuleMessage) -> Option<Self> {
+        if rule.header.family != AddressFamily::Inet
+            || rule.header.action != RuleAction::ToTable
+            || !rule.header.flags.is_empty()
+            || (
+                rule.header.src_len,
+                rule.header.dst_len,
+                rule.header.tos,
+                rule_table(rule),
+            ) != (0, 32, 0, MAIN_TABLE)
+        {
+            return None;
+        }
+        let (mut uid, mut server) = (None, None);
+        let (mut placed, mut ours) = (false, false);
+        for attribute in &rule.attributes {
+            match attribute {
+                RuleAttribute::UidRange(range) if range.start == range.end => {
+                    uid = Some(range.start);
+                }
+                RuleAttribute::Destination(IpAddr::V4(address)) => server = Some(*address),
+                RuleAttribute::Priority(HELPER_PRIORITY) => placed = true,
+                RuleAttribute::Protocol(PROTOCOL) => ours = true,
+                RuleAttribute::Table(_)
+                | RuleAttribute::SuppressPrefixLen(u32::MAX)
+                | RuleAttribute::SuppressIfGroup(u32::MAX) => {}
+                _ => return None,
+            }
+        }
+        (placed && ours).then_some(Self {
+            uid: uid?,
+            server: server?,
+        })
     }
 }
 
@@ -385,6 +460,21 @@ impl LinuxRoutes {
         Ok(())
     }
 
+    pub async fn add_helper(&self, route: HelperRoute) -> Result<(), EngineError> {
+        self.add_rule(route.message()).await?;
+        self.verify_helper(route).await
+    }
+
+    /// Whether `expected` is the one helper's route in place.
+    pub async fn verify_helper(&self, expected: HelperRoute) -> Result<(), EngineError> {
+        let rules = self.rules(IpVersion::V4, true).await?;
+        if rules.iter().filter_map(HelperRoute::read).eq([expected]) {
+            Ok(())
+        } else {
+            Err(EngineError::RoutingVerification)
+        }
+    }
+
     /// Host routes for addresses the forwarder learned: through the tunnel,
     /// or `throw` so the lookup continues in the main table.
     pub async fn add_learned(
@@ -458,6 +548,7 @@ impl LinuxRoutes {
             if foreign_rules(
                 rules.iter().filter(|rule| {
                     !owns_rule(rule, table)
+                        && HelperRoute::read(rule).is_none()
                         && !apps.is_some_and(|apps| owns_app_rule(rule, apps.mode))
                 }),
                 ipsec_idle(&all_routes),
@@ -608,10 +699,11 @@ impl LinuxRoutes {
                 .into_iter()
                 .filter(|rule| of_session(rule, table))
                 .collect();
-            if relevant
-                .iter()
-                .any(|rule| rule_table(rule) == table && !owns_rule(rule, table))
-            {
+            if relevant.iter().any(|rule| {
+                rule_table(rule) == table
+                    && !owns_rule(rule, table)
+                    && HelperRoute::read(rule).is_none()
+            }) {
                 return Err(EngineError::OwnershipChanged);
             }
             for rule in relevant {
@@ -769,6 +861,7 @@ fn app_policy(rule: &RuleMessage) -> Option<PolicyRule> {
 /// kind an earlier run set apart.
 fn of_session(rule: &RuleMessage, table: u32) -> bool {
     rule_table(rule) == table
+        || HelperRoute::read(rule).is_some()
         || owns_app_rule(rule, AppMode::Direct)
         || owns_app_rule(rule, AppMode::TunnelOnly)
 }
@@ -1263,6 +1356,8 @@ impl RuleView {
     }
 }
 
+/// Whether cleanup removes the rule: the session's own, and a helper's
+/// route, which names no table of the session. One session runs at a time.
 fn owns_rule(rule: &RuleMessage, table: u32) -> bool {
     RuleView::parse(rule).is_some_and(|view| {
         rule.header.flags == RuleFlags::Invert

@@ -83,12 +83,19 @@ unit that runs `serve-network`, and the polkit action
 holds `app.mastervpn.host-network`. Connections
 change **this computer's** routes, DNS and firewall. It depends on
 wireguard-tools, nftables, systemd-resolved, dbus, polkitd and iproute2. It
-only suggests strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp and
-pptp-linux, because `charon-systemd` and `xl2tpd` start system daemons on
-installation that MasterVPN does not use. The controller offers IKEv2, L2TP and
-PPTP when they are installed; for the others the app shows the install command
+only suggests strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp,
+pptp-linux and openconnect, because `charon-systemd` and `xl2tpd` start system daemons on
+installation that MasterVPN does not use. The controller offers IKEv2, L2TP,
+PPTP, AnyConnect, GlobalProtect and Fortinet when they are installed; for the others the app shows the install command
 (see [remote access](../../docs/remote-access.md#linux)). SSTP needs none of them.
 `/usr/lib/mastervpn/remote-hook` reports those links to the controller.
+
+`/usr/lib/sysusers.d/mastervpn.conf` creates the system user
+`mastervpn-openconnect`, which `openconnect` runs as
+([why](../../docs/remote-access.md#openconnect)). It has no home and no shell,
+and stays when the package is purged, so its number is never given to another
+user. `/usr/lib/mastervpn/openconnect-report` is a link to the controller's
+binary.
 
 Ubuntu uses systemd-resolved already. A Debian desktop usually does not:
 installing the package there pulls it in, it takes over `/etc/resolv.conf`
@@ -159,11 +166,14 @@ The unit keeps `CAP_NET_ADMIN` (links, routes, rules, nftables, TUN, socket
 marks) and `CAP_SYS_PTRACE` (reading the resolver's and bus daemon's namespace
 links in `/proc` to prove they serve this namespace), plus
 `CAP_NET_BIND_SERVICE` for the domain-rule DNS forwarder on port 53 of a
-per-session loopback address, allows only
-`/dev/net/tun`, and otherwise keeps the read-only unit's sandboxing. A system
+per-session loopback address, `CAP_NET_RAW` for PPTP, `CAP_SETUID`,
+`CAP_SETGID` and `CAP_KILL` to start `openconnect` as its own user and end it,
+and `CAP_BPF` for app rules. It allows only `/dev/net/tun`, `/dev/ppp` and
+pseudo-terminals, and otherwise keeps the read-only unit's sandboxing. A system
 call deny-list (`@clock @cpu-emulation @debug @module @mount @obsolete @raw-io
-@reboot @swap`, failing with `EPERM`) also binds the helpers it starts:
-charon, pppd, xl2tpd, pptp, nft, ip and wg. Recovery journals live in
+@reboot @swap`, failing with `EPERM`) also binds the helpers it starts: charon,
+pppd, xl2tpd, pptp, openconnect, nft, ip and wg. Those get a further filter
+against `bpf(2)` and a change of user. Recovery journals live in
 `/run/mastervpn/{wireguard,openvpn,remote-access}`, so they last exactly as
 long as the kernel objects they describe. `Restart=on-failure` brings a crashed
 controller back; it reports the saved session as needing cleanup, and a user's

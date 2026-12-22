@@ -397,7 +397,7 @@ fn pptp_always_needs_consent() {
 fn sstp_has_a_port_and_no_way_around_the_certificate() {
     let mut value = document("SSTP");
     let profile = parse(&value).unwrap();
-    assert_eq!(profile.sstp_port(), Some(SSTP_PORT));
+    assert_eq!(profile.tls_port(), Some(SSTP_PORT));
     assert!(profile.legacy_algorithms().is_empty());
     assert!(profile.proposals().0.is_empty());
     value["sstp"] = json!({ "port": 443 });
@@ -407,7 +407,7 @@ fn sstp_has_a_port_and_no_way_around_the_certificate() {
     );
     value["sstp"] = json!({ "port": 8443 });
     let profile = parse(&value).unwrap();
-    assert_eq!(profile.sstp_port(), Some(8443));
+    assert_eq!(profile.tls_port(), Some(8443));
     assert_eq!(profile.summary().endpoints, ["vpn.example.com:8443"]);
     // Certificate checks have no setting, so a document that asks for one is
     // refused rather than read without it.
@@ -435,7 +435,7 @@ fn sstp_has_a_port_and_no_way_around_the_certificate() {
         assert!(
             parse_consented(&document(protocol))
                 .unwrap()
-                .sstp_port()
+                .tls_port()
                 .is_none()
         );
     }
@@ -529,13 +529,13 @@ fn a_system_bundle_yields_each_certificate() {
 }
 
 #[test]
-fn an_edit_changes_the_sstp_port() {
+fn an_edit_changes_the_tls_port() {
     let profile = parse(&document("SSTP")).unwrap();
     let mut settings = profile.settings();
     assert_eq!(settings.port, Some(443));
     settings.port = Some(8443);
     let edited = profile.with_settings(&settings).unwrap();
-    assert_eq!(edited.sstp_port(), Some(8443));
+    assert_eq!(edited.tls_port(), Some(8443));
     for port in [Some(0), None] {
         settings.port = port;
         assert!(profile.with_settings(&settings).is_err());
@@ -749,4 +749,285 @@ fn editable_settings_round_trip_through_their_tag() {
         serde_json::from_str::<EditableSettings>(&text).unwrap(),
         settings
     );
+}
+
+const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+fn openconnect(protocol: &str, section: Value) -> Value {
+    let mut value = document(protocol);
+    value["openconnect"] = section;
+    value
+}
+
+#[test]
+fn openconnect_profiles_name_how_they_sign_in() {
+    for (sign_in, password, code) in [
+        ("password", true, false),
+        ("passwordAndCode", true, true),
+        ("browser", false, false),
+    ] {
+        let value = openconnect("AnyConnect", json!({ "port": 443, "signIn": sign_in }));
+        let profile = parse(&value).unwrap();
+        assert_eq!(profile.summary().protocol, Protocol::AnyConnect);
+        assert_eq!(profile.requires_password(), password);
+        assert_eq!(profile.requires_code(), code);
+        assert_eq!(profile.tls_port(), Some(443));
+        let browser = sign_in == "browser";
+        assert_eq!(profile.summary().web_sign_in.is_some(), browser);
+    }
+    let certificate = json!({ "port": 8443, "signIn": "certificate",
+        "clientCertificate": P256_CERT, "clientKey": P256_KEY });
+    let profile = parse(&openconnect("AnyConnect", certificate.clone())).unwrap();
+    assert!(!profile.requires_password() && profile.client_certificate().is_some());
+    assert_eq!(profile.summary().endpoints, ["vpn.example.com:8443"]);
+    // What the program reads is what was checked.
+    let text = pem::certificate_text(profile.client_certificate().unwrap());
+    assert_eq!(pem::certificates(&text).unwrap().len(), 1);
+    let key = pem::private_key(&profile.client_key().unwrap().text()).unwrap();
+    assert!(key.matches(profile.client_certificate().unwrap()));
+
+    let mut without = certificate.clone();
+    without.as_object_mut().unwrap().remove("clientKey");
+    assert!(message(&openconnect("AnyConnect", without)).contains("private key"));
+    let mut other = certificate;
+    other["clientKey"] = json!(RSA_KEY);
+    assert!(message(&openconnect("AnyConnect", other)).contains("does not match"));
+    assert!(message(&document("AnyConnect")).contains("sign-in settings"));
+    assert!(
+        message(&openconnect(
+            "SSTP",
+            json!({ "port": 443, "signIn": "password" })
+        ))
+        .contains("no openconnect settings")
+    );
+}
+
+#[test]
+fn globalprotect_and_fortinet_take_passwords_and_codes_over_tls_only() {
+    for protocol in ["GlobalProtect", "Fortinet"] {
+        let plain = json!({ "port": 443, "signIn": "passwordAndCode" });
+        let profile = parse(&openconnect(protocol, plain)).unwrap();
+        assert!(profile.openconnect().unwrap().tls_only);
+        for section in [
+            json!({ "port": 443, "signIn": "browser" }),
+            json!({ "port": 443, "signIn": "certificate",
+                "clientCertificate": P256_CERT, "clientKey": P256_KEY }),
+            json!({ "port": 443, "signIn": "password",
+                "clientCertificate": P256_CERT, "clientKey": P256_KEY }),
+            json!({ "port": 443, "signIn": "password", "authGroup": "staff" }),
+            json!({ "port": 443, "signIn": "password", "path": "portal" }),
+        ] {
+            assert!(
+                parse(&openconnect(protocol, section.clone())).is_err(),
+                "{section}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_openconnect_server_is_never_trusted_unchecked() {
+    let with = |extra: Value| {
+        let mut section = json!({ "port": 443, "signIn": "password" });
+        for (name, value) in extra.as_object().unwrap() {
+            section[name] = value.clone();
+        }
+        openconnect("AnyConnect", section)
+    };
+    let pinned = parse(&with(json!({ "publicKeyPin": PIN }))).unwrap();
+    assert_eq!(
+        pinned.openconnect().unwrap().public_key_pin.as_deref(),
+        Some(PIN)
+    );
+    let bare = parse(&with(json!({ "publicKeyPin": &PIN[11..] }))).unwrap();
+    assert_eq!(
+        bare.openconnect().unwrap().public_key_pin.as_deref(),
+        Some(PIN)
+    );
+    assert!(parse(&with(json!({ "caCertificates": [SSTP_CA] }))).is_ok());
+    for extra in [
+        json!({ "publicKeyPin": "ACCEPT" }),
+        // openconnect would take a shortened pin.
+        json!({ "publicKeyPin": "pin-sha256:AAAA" }),
+        json!({ "publicKeyPin": format!("sha256:{}", "0a".repeat(32)) }),
+        json!({ "publicKeyPin": PIN, "caCertificates": [SSTP_CA] }),
+        json!({ "caCertificates": ["not PEM"] }),
+        json!({ "ignoreCertificate": true }),
+        json!({ "port": 0 }),
+        json!({ "path": "a b" }),
+        json!({ "path": "a\nservercert=ACCEPT" }),
+        json!({ "authGroup": "a\nservercert=ACCEPT" }),
+        json!({ "signInSites": ["idp.example"] }),
+    ] {
+        assert!(parse(&with(extra.clone())).is_err(), "{extra}");
+    }
+    let mut v6 = with(json!({}));
+    v6["server"] = json!("2001:db8::1");
+    assert!(message(&v6).contains("IPv4"));
+}
+
+#[test]
+fn openconnect_settings_change_but_not_the_sign_in() {
+    let value = openconnect(
+        "AnyConnect",
+        json!({ "port": 443, "signIn": "browser", "signInSites": ["idp.example"] }),
+    );
+    let profile = parse(&value).unwrap();
+    let mut settings = profile.settings();
+    let section = settings.openconnect.as_mut().unwrap();
+    section.path = Some("/staff".into());
+    section.auth_group = Some(" Staff ".into());
+    section.tls_only = true;
+    settings.port = Some(8443);
+    let edited = profile.with_settings(&settings).unwrap();
+    let section = edited.openconnect().unwrap();
+    assert_eq!(section.path.as_deref(), Some("staff"));
+    assert_eq!(section.auth_group.as_deref(), Some("Staff"));
+    assert!(section.tls_only && section.port == 8443);
+    settings.openconnect.as_mut().unwrap().sign_in = OpenConnectSignIn::Password;
+    assert!(profile.with_settings(&settings).is_err());
+    settings.openconnect = None;
+    assert!(profile.with_settings(&settings).is_err());
+
+    // A site approved while signing in lives in the record until an edit.
+    let sites = ["idp.example".to_owned(), "login.example.com".to_owned()];
+    let mut summary = profile.summary().clone();
+    summary.web_sign_in.as_mut().unwrap().sites = sites.to_vec();
+    let stored =
+        crate::import::parse_import_with(profile.source().clone(), (&summary).into()).unwrap();
+    let ImportedProfile::RemoteAccess(stored) = stored else {
+        panic!("not remote access")
+    };
+    assert_eq!(*stored.summary(), summary);
+    assert_eq!(stored.settings().openconnect.unwrap().sign_in_sites, sites);
+}
+
+#[test]
+fn openconnect_runs_on_linux_only() {
+    for protocol in ["AnyConnect", "GlobalProtect", "Fortinet"] {
+        let section = json!({ "port": 443, "signIn": "password" });
+        let profile = parse(&openconnect(protocol, section)).unwrap();
+        assert!(profile.unsupported_on(Platform::Linux).is_none());
+        assert!(profile.unsupported_on(Platform::Windows).is_some());
+        assert!(profile.unsupported_on(Platform::MacOs).is_some());
+    }
+}
+
+mod report {
+    use super::super::openconnect::*;
+    use crate::openvpn::web_sign_in::PageRefusal;
+    use std::collections::BTreeMap;
+
+    fn tunnel(values: &[(&str, &str)]) -> Option<Result<TunnelReport, ReportError>> {
+        let values: BTreeMap<_, _> = values.iter().copied().collect();
+        let message = tunnel_message(|name| values.get(name).map(|value| (*value).to_owned()))?;
+        Some(
+            Report::parse(message.as_bytes()).map(|report| match report {
+                Report::Tunnel(report) => report,
+                Report::SignIn(_) => panic!("not a tunnel"),
+            }),
+        )
+    }
+
+    const V4: [(&str, &str); 2] = [
+        ("INTERNAL_IP4_ADDRESS", "198.51.100.7"),
+        ("INTERNAL_IP4_MTU", "1390"),
+    ];
+
+    #[test]
+    fn the_program_forwards_only_what_the_controller_uses() {
+        let mut values = V4.to_vec();
+        values.extend([
+            ("INTERNAL_IP4_DNS", "198.51.100.53 2001:db8::53"),
+            ("CISCO_SPLIT_DNS", "corp.example,lab.example"),
+            ("CISCO_DEF_DOMAIN", "example.com"),
+            ("CISCO_SPLIT_INC", "3"),
+            ("CISCO_IPV6_SPLIT_EXC", "1"),
+            ("CISCO_PROXY_PAC", "http://proxy.example/pac"),
+            ("CISCO_BANNER", "Hello\nthere"),
+            ("CISCO_CSTP_OPTIONS", "X-CSTP-Secret=1"),
+            ("PATH", "/tmp"),
+        ]);
+        let report = tunnel(&values).unwrap().unwrap();
+        assert_eq!(report.addresses, ["198.51.100.7/32".parse().unwrap()]);
+        assert_eq!(report.dns.len(), 2);
+        assert_eq!(
+            report.domains,
+            ["corp.example", "lab.example", "example.com"]
+        );
+        assert_eq!((report.included, report.excluded), ([3, 0], [0, 1]));
+        assert!(report.proxy_script && report.banner == 11 && report.mtu == 1390);
+        assert!(report.carries(true) && !report.carries(false));
+        let message = tunnel_message(|name| Some(name.to_owned())).unwrap();
+        for private in ["http", "Hello", "CSTP", "PATH"] {
+            assert!(!message.contains(private));
+        }
+    }
+
+    #[test]
+    fn a_family_the_server_routes_nothing_of_is_not_carried() {
+        let mut values = V4.to_vec();
+        values.push(("INTERNAL_IP6_ADDRESS", "2001:db8::7"));
+        assert!(tunnel(&values).unwrap().unwrap().carries(false));
+        values.push(("CISCO_SPLIT_INC", "1"));
+        assert!(!tunnel(&values).unwrap().unwrap().carries(false));
+        values.push(("CISCO_IPV6_SPLIT_INC", "1"));
+        assert!(tunnel(&values).unwrap().unwrap().carries(false));
+        // Too small a link for IPv6.
+        values[1].1 = "1200";
+        assert_eq!(tunnel(&values).unwrap().unwrap().addresses.len(), 1);
+    }
+
+    #[test]
+    fn malformed_values_are_refused() {
+        for (name, value) in [
+            ("INTERNAL_IP4_ADDRESS", "127.0.0.1"),
+            ("INTERNAL_IP4_ADDRESS", "198.51.100.7/24"),
+            ("INTERNAL_IP4_ADDRESS", ""),
+            ("INTERNAL_IP6_ADDRESS", "fe80::1"),
+            ("INTERNAL_IP4_DNS", "127.0.0.53"),
+            ("INTERNAL_IP4_DNS", "dns.example.com"),
+            ("INTERNAL_IP4_MTU", "68"),
+            ("INTERNAL_IP4_MTU", "-1"),
+            ("CISCO_SPLIT_INC", "4294967296"),
+        ] {
+            let mut values = V4.to_vec();
+            values.retain(|(known, _)| *known != name);
+            values.push((name, value));
+            assert!(tunnel(&values).unwrap().is_err(), "{name}={value}");
+        }
+        let mut values = V4.to_vec();
+        values.push(("CISCO_DEF_DOMAIN", "a\nCISCO_SPLIT_INC=1"));
+        assert!(tunnel(&values).is_none());
+        let long = "a".repeat(MAX_REPORT);
+        values[2].1 = &long;
+        assert!(tunnel(&values).is_none());
+        for text in [
+            "",
+            "tunnel",
+            "tunnel\n",
+            "other\n",
+            "tunnel\nINTERNAL_IP4_MTU=1400\nINTERNAL_IP4_MTU=1400\n",
+            "tunnel\nINTERNAL_IP4_ADDRESS=198.51.100.7\nINTERNAL_IP4_MTU=1400\nX=1\n",
+            "sign-in\n",
+            "sign-in\nhttps://a.example/\nmore\n",
+        ] {
+            assert_eq!(Report::parse(text.as_bytes()), Err(ReportError), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_sign_in_page_is_checked_like_any_other() {
+        let parse = |url: &str| Report::parse(sign_in_message(url).unwrap().as_bytes());
+        let Ok(Report::SignIn(Ok(page))) = parse("https://vpn.example.com/+CSCOE+/saml") else {
+            panic!("refused")
+        };
+        assert_eq!(page.host(), "vpn.example.com");
+        assert_eq!(
+            parse("http://vpn.example.com/"),
+            Ok(Report::SignIn(Err(PageRefusal::Scheme)))
+        );
+        assert!(sign_in_message("https://a.example/\nx").is_none());
+        assert!(sign_in_message(&"a".repeat(4096)).is_none());
+    }
 }

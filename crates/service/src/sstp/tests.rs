@@ -340,6 +340,7 @@ fn settings_follow_the_profile_and_ask_for_the_systems_roots_only_when_needed() 
             dns: None,
             username: Zeroizing::new("alice".into()),
             password: Zeroizing::new("secret".into()),
+            code: Zeroizing::default(),
         };
         Request::parse(input, &[], Platform::Linux).unwrap()
     };

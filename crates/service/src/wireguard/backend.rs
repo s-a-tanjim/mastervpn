@@ -2,10 +2,13 @@ use super::{
     Backend, EngineError, LinkIdentity,
     domains::{self, DomainState},
     firewall::{Firewall, GuardPolicy},
-    routing::{AppRoutes, Inventory, LinuxRoutes},
+    routing::{AppRoutes, HelperRoute, Inventory, LinuxRoutes},
     stats::{DeviceStats, parse_stats},
 };
-use crate::other_vpns::{OtherVpn, OtherVpns, Yield};
+use crate::{
+    other_vpns::{OtherVpn, OtherVpns, Yield},
+    sign_in::Sites,
+};
 use futures_util::TryStreamExt;
 use mastervpn_core::{
     app_rules::AppRules, domain::DomainExit, other_vpn::Detected, policy::RoutePlan,
@@ -30,6 +33,7 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::watch, task::JoinHandle};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -382,6 +386,28 @@ impl super::remote::LinkBackend for LinuxBackend {
             }
             Some(_) => Err(EngineError::OwnershipChanged),
         }
+    }
+
+    async fn route_helper(&mut self, route: HelperRoute) -> Result<(), EngineError> {
+        self.routes().add_helper(route).await
+    }
+
+    async fn verify_helper_route(&mut self, route: HelperRoute) -> Result<(), EngineError> {
+        self.routes().verify_helper(route).await
+    }
+
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: Sites,
+        ends: Duration,
+    ) -> Result<(), EngineError> {
+        LinuxBackend::open_sign_in(self, id, policy, sites, ends).await
+    }
+
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
+        LinuxBackend::close_sign_in(self, id, policy).await
     }
 
     async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError> {

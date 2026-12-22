@@ -7,6 +7,7 @@ mod dns;
 mod host_edit;
 mod input;
 mod ipc;
+mod openconnect;
 mod openvpn_engine;
 mod ppp;
 mod pptp;
@@ -18,6 +19,7 @@ mod vici;
 pub use dns::{dns_answer, dns_query};
 pub use host_edit::host_edit;
 pub use ipc::{ipc_reply, ipc_request};
+pub use openconnect::openconnect_report;
 pub use openvpn_engine::{openvpn_records, openvpn_sign_in, openvpn_tun_offer};
 pub use ppp::ppp_link;
 pub use pptp::{pptp_control, pptp_packet, pptp_session};
@@ -63,6 +65,7 @@ targets! {
     host_edit: 64 * 1024,
     ipc_reply: 4 + mastervpn_ipc::frame::MAX_LOG_BYTES + 1,
     ipc_request: 4 + mastervpn_ipc::frame::MAX_MESSAGE_BYTES + 1,
+    openconnect_report: mastervpn_core::remote_access::openconnect::MAX_REPORT + 1,
     openvpn_profile: PROFILE,
     openvpn_records: 1100,
     openvpn_sign_in: 4096,

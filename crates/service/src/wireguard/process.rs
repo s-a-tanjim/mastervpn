@@ -44,14 +44,62 @@ const fn answer(k: u32) -> libc::sock_filter {
     }
 }
 
-/// Refuses `bpf(2)`, and every call of another architecture, whose numbers
-/// mean something else. Jumps count from the next instruction.
-static NO_BPF: [libc::sock_filter; 7] = [
+const LENGTH: usize = 27;
+const REFUSE: usize = LENGTH - 1;
+const ALLOW: usize = LENGTH - 2;
+/// Where the filter reads a call's ids: from its third, second or first
+/// argument on, down to the first.
+const THREE_IDS: usize = 14;
+const TWO_IDS: usize = THREE_IDS + 3;
+const ONE_ID: usize = TWO_IDS + 3;
+const GROUPS: usize = ONE_ID + 3;
+
+/// The jump at `at` that leads to `yes` if the value is `k`, else to `no`.
+/// The kernel counts from the next instruction.
+const fn equal(at: usize, k: u32, yes: usize, no: usize) -> libc::sock_filter {
+    jump(libc::BPF_JEQ, k, (yes - at - 1) as u8, (no - at - 1) as u8)
+}
+
+/// The jump at `at` for the call `nr`.
+const fn call(at: usize, nr: libc::c_long, to: usize) -> libc::sock_filter {
+    equal(at, nr as u32, to, at + 1)
+}
+
+/// The low half of an argument; the kernel's ids have 32 bits.
+const fn load_argument(index: usize) -> libc::sock_filter {
+    load(std::mem::offset_of!(libc::seccomp_data, args) + 8 * index)
+}
+
+/// Refuses `bpf(2)`; a change to a user or group other than root's, where -1
+/// leaves an id as it is; and every call of another architecture, whose
+/// numbers mean something else.
+static HELPER_FILTER: [libc::sock_filter; LENGTH] = [
     load(std::mem::offset_of!(libc::seccomp_data, arch)),
-    jump(libc::BPF_JEQ, NATIVE, 0, 4),
+    equal(1, NATIVE, 2, REFUSE),
     load(std::mem::offset_of!(libc::seccomp_data, nr)),
-    jump(libc::BPF_JSET, X32, 2, 0),
-    jump(libc::BPF_JEQ, libc::SYS_bpf as u32, 1, 0),
+    jump(libc::BPF_JSET, X32, (REFUSE - 4) as u8, 0),
+    call(4, libc::SYS_bpf, REFUSE),
+    call(5, libc::SYS_setresuid, THREE_IDS),
+    call(6, libc::SYS_setresgid, THREE_IDS),
+    call(7, libc::SYS_setreuid, TWO_IDS),
+    call(8, libc::SYS_setregid, TWO_IDS),
+    call(9, libc::SYS_setuid, ONE_ID),
+    call(10, libc::SYS_setgid, ONE_ID),
+    call(11, libc::SYS_setfsuid, ONE_ID),
+    call(12, libc::SYS_setfsgid, ONE_ID),
+    equal(13, libc::SYS_setgroups as u32, GROUPS, ALLOW),
+    load_argument(2),
+    equal(15, 0, TWO_IDS, 16),
+    equal(16, u32::MAX, TWO_IDS, REFUSE),
+    load_argument(1),
+    equal(18, 0, ONE_ID, 19),
+    equal(19, u32::MAX, ONE_ID, REFUSE),
+    load_argument(0),
+    equal(21, 0, ALLOW, 22),
+    equal(22, u32::MAX, ALLOW, REFUSE),
+    // How many groups: only a call that drops them all.
+    load_argument(0),
+    equal(24, 0, ALLOW, REFUSE),
     answer(libc::SECCOMP_RET_ALLOW),
     answer(libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
 ];
@@ -89,13 +137,14 @@ fn confine(filter: &'static [libc::sock_filter]) -> io::Result<()> {
 }
 
 /// Every program the controller starts begins here: a clean environment, and
-/// no `bpf(2)`. The unit's CAP_BPF is for the controller alone, but a root
-/// child gets it too. A child that cannot be confined is not started.
+/// `HELPER_FILTER`. The unit's CAP_BPF, CAP_SETUID and CAP_SETGID are for the
+/// controller alone, but a root child gets them too. A child that cannot be
+/// confined is not started. One that is given a user has it before the filter.
 pub(crate) fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command.env_clear().env("LC_ALL", "C");
     // SAFETY: `confine` makes only system calls and does not allocate.
-    unsafe { command.pre_exec(|| confine(&NO_BPF)) };
+    unsafe { command.pre_exec(|| confine(&HELPER_FILTER)) };
     command
 }
 
@@ -293,8 +342,13 @@ mod tests {
         assert_eq!(&*output, b"9\n");
     }
 
-    /// What `filter` answers, as the kernel would run it.
+    /// What `filter` answers to a call without arguments.
     fn verdict(filter: &[libc::sock_filter], arch: u32, nr: u32) -> u32 {
+        verdict_on(filter, arch, nr, [0; 6])
+    }
+
+    /// What `filter` answers, as the kernel would run it.
+    fn verdict_on(filter: &[libc::sock_filter], arch: u32, nr: u32, arguments: [u64; 6]) -> u32 {
         let (mut at, mut value) = (0, 0);
         loop {
             let step = filter[at];
@@ -305,6 +359,9 @@ mod tests {
                     value = match step.k {
                         0 => nr,
                         4 => arch,
+                        offset if offset >= 16 && offset % 8 == 0 => {
+                            arguments[(offset as usize - 16) / 8] as u32
+                        }
                         other => panic!("reads seccomp_data at {other}"),
                     };
                     continue;
@@ -325,17 +382,78 @@ mod tests {
     fn the_filter_refuses_bpf_and_foreign_calls_alone() {
         let bpf = libc::SYS_bpf as u32;
         let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
-        assert_eq!(verdict(&NO_BPF, NATIVE, bpf), refused);
+        assert_eq!(verdict(&HELPER_FILTER, NATIVE, bpf), refused);
         for allowed in (0..1024).filter(|nr| *nr != bpf) {
-            assert_eq!(verdict(&NO_BPF, NATIVE, allowed), libc::SECCOMP_RET_ALLOW);
-            assert_eq!(verdict(&NO_BPF, NATIVE, allowed | X32), refused);
+            assert_eq!(
+                verdict(&HELPER_FILTER, NATIVE, allowed),
+                libc::SECCOMP_RET_ALLOW
+            );
+            assert_eq!(verdict(&HELPER_FILTER, NATIVE, allowed | X32), refused);
             // i386, where 357 is bpf, and arm.
             for foreign in [0x4000_0003, 0x4000_0028] {
-                assert_eq!(verdict(&NO_BPF, foreign, allowed), refused);
+                assert_eq!(verdict(&HELPER_FILTER, foreign, allowed), refused);
             }
         }
-        assert_eq!(verdict(&NO_BPF, NATIVE, bpf | X32), refused);
-        assert_eq!(verdict(&NO_BPF, 0x4000_0003, 357), refused);
+        assert_eq!(verdict(&HELPER_FILTER, NATIVE, bpf | X32), refused);
+        assert_eq!(verdict(&HELPER_FILTER, 0x4000_0003, 357), refused);
+    }
+
+    #[test]
+    fn the_filter_lets_a_helper_become_nobody_but_root() {
+        const KEEP: u64 = u32::MAX as u64;
+        let refused = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        let calls = [
+            (libc::SYS_setuid, 1),
+            (libc::SYS_setgid, 1),
+            (libc::SYS_setfsuid, 1),
+            (libc::SYS_setfsgid, 1),
+            (libc::SYS_setreuid, 2),
+            (libc::SYS_setregid, 2),
+            (libc::SYS_setresuid, 3),
+            (libc::SYS_setresgid, 3),
+        ];
+        let answer =
+            |nr: libc::c_long, arguments| verdict_on(&HELPER_FILTER, NATIVE, nr as u32, arguments);
+        for (nr, ids) in calls {
+            // What lies past the ids is not read.
+            for kept in [0, KEEP, u64::MAX, 7 << 32] {
+                let mut arguments = [1000; 6];
+                arguments[..ids].fill(kept);
+                assert_eq!(answer(nr, arguments), libc::SECCOMP_RET_ALLOW, "{nr}");
+                for id in 0..ids {
+                    for other in [1, 990, KEEP - 1, (1 << 32) | 990] {
+                        let mut arguments = arguments;
+                        arguments[id] = other;
+                        assert_eq!(answer(nr, arguments), refused, "{nr} {id} {other}");
+                    }
+                }
+            }
+        }
+        let groups = libc::SYS_setgroups;
+        assert_eq!(answer(groups, [0; 6]), libc::SECCOMP_RET_ALLOW);
+        for size in [1, 32, KEEP] {
+            assert_eq!(answer(groups, [size, 0, 0, 0, 0, 0]), refused);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_helper_cannot_even_name_its_own_user() {
+        // Without the filter, any program may set the ids it already has.
+        // SAFETY: no arguments.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let helper = Helper::new(
+            "exec /usr/bin/python3 -c 'import os; os.setresuid(-1, -1, -1); os.setresgid(-1, -1, -1)
+try: os.setuid(os.getuid())
+except PermissionError: print(\"refused\")'",
+        );
+        let (_sender, receiver) = watch::channel(false);
+        let output = helper
+            .run(&[], None, receiver, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(&*output, b"refused\n");
     }
 
     #[tokio::test]

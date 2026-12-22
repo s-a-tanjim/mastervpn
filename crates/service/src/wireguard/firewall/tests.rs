@@ -2200,6 +2200,52 @@ mod remote_access {
     }
 
     #[test]
+    fn openconnect_is_known_by_its_user_and_never_by_a_mark() {
+        let id = Uuid::new_v4();
+        let to = |uid, port| UserAddress {
+            uid,
+            address: SocketAddrV4::new(SERVER.parse().unwrap(), port),
+        };
+        let policy = |helpers| {
+            GuardPolicy::remote_access(&plan(), &[], remote("mvpp0123456789a", None, helpers))
+        };
+        let both = policy(vec![
+            HelperTransport::OpenConnectTls(to(990, 8443)),
+            HelperTransport::OpenConnectDtls(to(990, 443)),
+        ])
+        .unwrap();
+        let objects = both.objects(id, None);
+        let egress = rules(&objects, CHAIN);
+        let transports = tagged(&egress, "transport");
+        let expected = [("tcp", 8443), ("udp", 443)].map(|(protocol, port)| {
+            json!([
+                equal(meta("skuid"), json!(990)),
+                equal(payload("ip", "daddr"), json!(SERVER)),
+                equal(payload(protocol, "dport"), json!(port)),
+                {"accept": null}
+            ])
+        });
+        assert!(transports.iter().map(|rule| &rule["expr"]).eq(&expected));
+        assert!(rules(&objects, MARK_CHAIN).is_empty());
+        let sent = rules(&objects, SENT_CHAIN);
+        assert_eq!(
+            tagged(&sent, "transport")[0]["expr"][0],
+            equal(meta("skuid"), json!(990))
+        );
+        // A server on a DNS port is reached by that user alone.
+        let dns = policy(vec![HelperTransport::OpenConnectTls(to(990, 853))]).unwrap();
+        let objects = dns.objects(id, None);
+        let local = rules(&objects, LOCAL_CHAIN);
+        assert_eq!(
+            tagged(&local, "transport")[0]["expr"][0],
+            equal(meta("skuid"), json!(990))
+        );
+        for (uid, port) in [(0, 443), (990, 0)] {
+            assert!(policy(vec![HelperTransport::OpenConnectTls(to(uid, port))]).is_err());
+        }
+    }
+
+    #[test]
     fn refuses_bad_links_missing_transports_and_mixing_with_openvpn() {
         for link in [
             "mvpn0123456789a",
@@ -3125,6 +3171,17 @@ fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
                 "mvpp0123456789a",
                 false,
                 Some(HelperTransport::PptpControl(server)),
+            ),
+        ),
+        (
+            "OpenConnect",
+            remote(
+                "mvpp0123456789a",
+                false,
+                Some(HelperTransport::OpenConnectTls(UserAddress {
+                    uid: 990,
+                    address: SocketAddrV4::new("192.0.2.2".parse().unwrap(), 443),
+                })),
             ),
         ),
     ];

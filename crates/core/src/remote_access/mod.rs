@@ -1,9 +1,11 @@
-//! IKEv2/IPsec, L2TP/IPsec, PPTP and SSTP profiles ("remote access").
+//! IKEv2/IPsec, L2TP/IPsec, PPTP, SSTP, AnyConnect, GlobalProtect and Fortinet
+//! profiles ("remote access").
 //!
 //! A profile is one JSON document (`format: mastervpn-remote-access`). The
 //! desktop's manual form and the `.sswan` importer both produce it, so every
 //! profile, however it arrived, is checked by the same parser. Usernames and
 //! passwords are never part of it: they are entered at connect time.
+pub mod openconnect;
 pub mod pem;
 mod sswan;
 #[cfg(test)]
@@ -15,8 +17,12 @@ pub use sswan::from_sswan;
 use crate::{
     authentication::displayable,
     config::{ImportError, MAX_PROFILE_BYTES},
-    model::{ProfileSummary, Protocol, RemoteAccessSettings, RoutingMode},
+    model::{
+        OpenConnectSettings, OpenVpnWebSignIn, ProfileSummary, Protocol, RemoteAccessSettings,
+        RoutingMode,
+    },
 };
+use openconnect::{OpenConnectDocument, OpenConnectSignIn};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -89,6 +95,12 @@ pub enum RemoteProtocol {
     Pptp,
     #[serde(rename = "SSTP")]
     Sstp,
+    /// Cisco AnyConnect, and ocserv.
+    AnyConnect,
+    /// Palo Alto GlobalProtect.
+    GlobalProtect,
+    /// Fortinet SSL VPN.
+    Fortinet,
 }
 
 impl RemoteProtocol {
@@ -98,6 +110,9 @@ impl RemoteProtocol {
             Self::L2tp => Protocol::L2TP,
             Self::Pptp => Protocol::PPTP,
             Self::Sstp => Protocol::SSTP,
+            Self::AnyConnect => Protocol::AnyConnect,
+            Self::GlobalProtect => Protocol::GlobalProtect,
+            Self::Fortinet => Protocol::Fortinet,
         }
     }
     pub fn from_model(protocol: &Protocol) -> Option<Self> {
@@ -106,6 +121,9 @@ impl RemoteProtocol {
             Protocol::L2TP => Some(Self::L2tp),
             Protocol::PPTP => Some(Self::Pptp),
             Protocol::SSTP => Some(Self::Sstp),
+            Protocol::AnyConnect => Some(Self::AnyConnect),
+            Protocol::GlobalProtect => Some(Self::GlobalProtect),
+            Protocol::Fortinet => Some(Self::Fortinet),
             Protocol::WireGuard | Protocol::OpenVPN => None,
         }
     }
@@ -115,11 +133,25 @@ impl RemoteProtocol {
             Self::L2tp => "L2TP",
             Self::Pptp => "PPTP",
             Self::Sstp => "SSTP",
+            Self::AnyConnect => "AnyConnect",
+            Self::GlobalProtect => "GlobalProtect",
+            Self::Fortinet => "Fortinet",
         }
     }
     /// The PPP protocols carry IPv4 only (pppd runs with `noipv6`).
     pub fn carries_ipv6(self) -> bool {
+        self == Self::Ikev2 || self.is_openconnect()
+    }
+    /// Whether the server itself may have an IPv6 address.
+    pub fn reaches_ipv6(self) -> bool {
         self == Self::Ikev2
+    }
+    /// Whether the `openconnect` program connects it.
+    pub fn is_openconnect(self) -> bool {
+        matches!(
+            self,
+            Self::AnyConnect | Self::GlobalProtect | Self::Fortinet
+        )
     }
 }
 
@@ -200,6 +232,8 @@ pub struct Document {
     /// Absent uses [`SSTP_PORT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sstp: Option<SstpDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openconnect: Option<OpenConnectDocument>,
 }
 
 /// The server as written: a name, or an address.
@@ -283,16 +317,14 @@ impl RemoteAccessProfile {
         }
         let text = source.trim_start_matches('\u{feff}');
         let document: Document = serde_json::from_str(text)
-            .map_err(|_| error("This is not a MasterVPN IKEv2, L2TP, PPTP or SSTP profile."))?;
+            .map_err(|_| error("This is not a MasterVPN remote-access profile."))?;
         Self::from_document(document, allow_legacy)
     }
 
     /// Check a document and store it in its canonical form.
     pub fn from_document(mut document: Document, allow_legacy: bool) -> Result<Self, ImportError> {
         if document.format != FORMAT {
-            return Err(error(
-                "This is not a MasterVPN IKEv2, L2TP, PPTP or SSTP profile.",
-            ));
+            return Err(error("This is not a MasterVPN remote-access profile."));
         }
         if document.version != VERSION {
             return Err(error(
@@ -302,7 +334,7 @@ impl RemoteAccessProfile {
         let protocol = document.protocol;
         let server = parse_server(&document.server)?;
         if let Server::Address(IpAddr::V6(_)) = server
-            && !protocol.carries_ipv6()
+            && !protocol.reaches_ipv6()
         {
             return Err(error(format!(
                 "{} servers must have an IPv4 address or a name.",
@@ -332,6 +364,12 @@ impl RemoteAccessProfile {
         }
         if document.sstp.is_some() && protocol != RemoteProtocol::Sstp {
             return Err(error("Only SSTP profiles have SSTP settings."));
+        }
+        if document.openconnect.is_some() && !protocol.is_openconnect() {
+            return Err(error(format!(
+                "{} profiles have no openconnect settings.",
+                protocol.label()
+            )));
         }
         let mut legacy = Vec::new();
         let mut ca_der = Vec::new();
@@ -385,17 +423,7 @@ impl RemoteAccessProfile {
                         if ikev2.psk.is_some() {
                             return Err(error("Certificate sign-in has no pre-shared key."));
                         }
-                        let mut certificates = pem::certificates(certificate)?;
-                        if certificates.len() != 1 {
-                            return Err(error("Give exactly one client certificate."));
-                        }
-                        let (der, dates) = certificates.remove(0);
-                        let key = pem::private_key(key)?;
-                        if !key.matches(&der) {
-                            return Err(error(
-                                "The private key does not match the client certificate.",
-                            ));
-                        }
+                        let (der, dates, key) = pem::client_identity(certificate, key)?;
                         client_der = Some(der);
                         certificate_dates.push(dates);
                         client_key = Some(key);
@@ -441,16 +469,11 @@ impl RemoteAccessProfile {
                     if sstp.port == 0 {
                         return Err(error("The port must be between 1 and 65535."));
                     }
-                    for text in &sstp.ca_certificates {
-                        for (der, dates) in pem::certificates(text)? {
-                            pem::check_authority(&der)?;
-                            ca_der.push(der);
-                            certificate_dates.push(dates);
-                        }
-                    }
-                    if ca_der.len() > 16 {
-                        return Err(error("Use at most 16 CA certificates."));
-                    }
+                    trusted_authorities(
+                        &sstp.ca_certificates,
+                        &mut ca_der,
+                        &mut certificate_dates,
+                    )?;
                     if let Some(text) = &mut sstp.certificate_sha256 {
                         if !ca_der.is_empty() {
                             return Err(error(
@@ -464,6 +487,32 @@ impl RemoteAccessProfile {
                         pin = Some(hash);
                     }
                 }
+            }
+            RemoteProtocol::AnyConnect
+            | RemoteProtocol::GlobalProtect
+            | RemoteProtocol::Fortinet => {
+                if document.ikev2.is_some() || document.l2tp.is_some() {
+                    return Err(error(format!(
+                        "{} profiles have no IPsec settings.",
+                        protocol.label()
+                    )));
+                }
+                if document.legacy_crypto {
+                    return Err(error(format!(
+                        "{} has no algorithm choice.",
+                        protocol.label()
+                    )));
+                }
+                let section = document.openconnect.as_mut().ok_or_else(|| {
+                    error(format!(
+                        "{} profiles need their sign-in settings.",
+                        protocol.label()
+                    ))
+                })?;
+                let material = openconnect::check(section, protocol)?;
+                ca_der = material.ca_der;
+                certificate_dates = material.dates;
+                (client_der, client_key) = material.client.unzip();
             }
         }
         if document.legacy_crypto {
@@ -482,7 +531,7 @@ impl RemoteAccessProfile {
         let summary = ProfileSummary {
             protocol: protocol.model(),
             addresses: vec![],
-            endpoints: vec![host_and_port(&server, document.sstp.as_ref())],
+            endpoints: vec![host_and_port(&server, tls_port(&document))],
             dns_servers: dns_servers.iter().map(ToString::to_string).collect(),
             routes: vec![],
             peer_count: 1,
@@ -491,7 +540,13 @@ impl RemoteAccessProfile {
             legacy_crypto: !legacy.is_empty(),
             proxy: None,
             random_server: false,
-            web_sign_in: None,
+            web_sign_in: document
+                .openconnect
+                .as_ref()
+                .filter(|section| section.sign_in == OpenConnectSignIn::Browser)
+                .map(|section| OpenVpnWebSignIn {
+                    sites: section.sign_in_sites.clone(),
+                }),
         };
         let source = Zeroizing::new(
             serde_json::to_string_pretty(&document)
@@ -528,9 +583,9 @@ impl RemoteAccessProfile {
     pub fn server(&self) -> &Server {
         &self.server
     }
-    /// The server as written, with an SSTP port other than [`SSTP_PORT`].
+    /// The server as written, with a TLS port other than HTTPS's.
     pub fn host_and_port(&self) -> String {
-        host_and_port(&self.server, self.document.sstp.as_ref())
+        host_and_port(&self.server, tls_port(&self.document))
     }
     pub fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
@@ -547,14 +602,13 @@ impl RemoteAccessProfile {
     pub fn l2tp_psk(&self) -> Option<&str> {
         self.document.l2tp.as_ref().map(|l2tp| l2tp.psk.as_str())
     }
-    /// The TCP port of an SSTP server; `None` for the other protocols.
-    pub fn sstp_port(&self) -> Option<u16> {
-        (self.protocol() == RemoteProtocol::Sstp).then(|| {
-            self.document
-                .sstp
-                .as_ref()
-                .map_or(SSTP_PORT, |sstp| sstp.port)
-        })
+    pub fn openconnect(&self) -> Option<&OpenConnectDocument> {
+        self.document.openconnect.as_ref()
+    }
+    /// The TCP port of a server reached over TLS; `None` for the protocols
+    /// whose ports are fixed.
+    pub fn tls_port(&self) -> Option<u16> {
+        tls_port(&self.document)
     }
     /// DER certificates the server's certificate must chain to. Empty means
     /// the system's trusted roots.
@@ -585,7 +639,30 @@ impl RemoteAccessProfile {
                 .ikev2()
                 .is_some_and(|ikev2| ikev2.auth == Ikev2Auth::EapMschapv2),
             RemoteProtocol::L2tp | RemoteProtocol::Pptp | RemoteProtocol::Sstp => true,
+            RemoteProtocol::AnyConnect
+            | RemoteProtocol::GlobalProtect
+            | RemoteProtocol::Fortinet => self.openconnect().is_some_and(|section| {
+                matches!(
+                    section.sign_in,
+                    OpenConnectSignIn::Password | OpenConnectSignIn::PasswordAndCode
+                )
+            }),
         }
+    }
+
+    /// Whether a one-time code is entered too.
+    pub fn requires_code(&self) -> bool {
+        self.openconnect()
+            .is_some_and(|section| section.sign_in == OpenConnectSignIn::PasswordAndCode)
+    }
+
+    /// The same profile with the sites the user approved for browser sign-in.
+    pub fn with_sign_in_sites(&self, sites: &[String]) -> Result<Self, ImportError> {
+        let mut document = self.document.clone();
+        if let Some(section) = &mut document.openconnect {
+            section.sign_in_sites = sites.to_vec();
+        }
+        Self::from_document(document, !self.legacy.is_empty())
     }
 
     /// IKE and ESP proposals in strongSwan syntax.
@@ -608,7 +685,11 @@ impl RemoteAccessProfile {
                 )
             }
             RemoteProtocol::L2tp => (owned(L2TP_PROPOSALS), owned(L2TP_ESP_PROPOSALS)),
-            RemoteProtocol::Pptp | RemoteProtocol::Sstp => (vec![], vec![]),
+            RemoteProtocol::Pptp
+            | RemoteProtocol::Sstp
+            | RemoteProtocol::AnyConnect
+            | RemoteProtocol::GlobalProtect
+            | RemoteProtocol::Fortinet => (vec![], vec![]),
         };
         if self.document.legacy_crypto {
             ike.extend(owned(LEGACY_PROPOSALS));
@@ -655,6 +736,9 @@ impl RemoteAccessProfile {
                     None
                 }
             }
+            (Platform::Windows | Platform::MacOs, protocol) if protocol.is_openconnect() => {
+                Some("MasterVPN connects this VPN on Linux only.")
+            }
             _ => None,
         }
     }
@@ -666,12 +750,20 @@ impl RemoteAccessProfile {
             dns_servers: self.document.dns_servers.clone(),
             mtu: self.document.mtu,
             remote_id: self.ikev2().and_then(|ikev2| ikev2.remote_id.clone()),
-            port: self.sstp_port(),
+            port: self.tls_port(),
             certificate_sha256: self
                 .document
                 .sstp
                 .as_ref()
                 .and_then(|sstp| sstp.certificate_sha256.clone()),
+            openconnect: self.openconnect().map(|section| OpenConnectSettings {
+                sign_in: section.sign_in,
+                path: section.path.clone(),
+                auth_group: section.auth_group.clone(),
+                public_key_pin: section.public_key_pin.clone(),
+                sign_in_sites: section.sign_in_sites.clone(),
+                tls_only: section.tls_only,
+            }),
         }
     }
 
@@ -715,19 +807,63 @@ impl RemoteAccessProfile {
                     .clone()
                     .filter(|text| !text.trim().is_empty()),
             });
-        } else if settings.port.is_some() || settings.certificate_sha256.is_some() {
+        } else if settings.certificate_sha256.is_some()
+            || (settings.port.is_some() && document.openconnect.is_none())
+        {
             return Err(error("Only SSTP profiles have SSTP settings."));
+        }
+        match (&mut document.openconnect, &settings.openconnect) {
+            (Some(section), Some(edited)) if section.sign_in == edited.sign_in => {
+                section.port = settings
+                    .port
+                    .ok_or_else(|| error("Enter the server's port."))?;
+                section.path = edited.path.clone();
+                section.auth_group = edited.auth_group.clone();
+                section.public_key_pin = edited.public_key_pin.clone();
+                section.sign_in_sites = edited.sign_in_sites.clone();
+                section.tls_only = edited.tls_only;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(error("Import a new profile to change how it signs in."));
+            }
         }
         Self::from_document(document, !self.legacy.is_empty())
     }
 }
 
-fn host_and_port(server: &Server, sstp: Option<&SstpDocument>) -> String {
-    match sstp {
-        // SSTP servers have no IPv6 address, which would need brackets.
-        Some(sstp) if sstp.port != SSTP_PORT => format!("{}:{}", server.host(), sstp.port),
+fn tls_port(document: &Document) -> Option<u16> {
+    if document.protocol == RemoteProtocol::Sstp {
+        return Some(document.sstp.as_ref().map_or(SSTP_PORT, |sstp| sstp.port));
+    }
+    document.openconnect.as_ref().map(|section| section.port)
+}
+
+fn host_and_port(server: &Server, tls_port: Option<u16>) -> String {
+    match tls_port {
+        // These servers have no IPv6 address, which would need brackets.
+        Some(port) if port != openconnect::PORT => format!("{}:{port}", server.host()),
         _ => server.host(),
     }
+}
+
+/// The authorities of `texts`, at most 16, each usable as one.
+fn trusted_authorities(
+    texts: &[String],
+    ca_der: &mut Vec<Vec<u8>>,
+    dates: &mut Vec<pem::Dates>,
+) -> Result<(), ImportError> {
+    for text in texts {
+        for (der, validity) in pem::certificates(text)? {
+            pem::check_authority(&der)?;
+            ca_der.push(der);
+            dates.push(validity);
+        }
+        if ca_der.len() > 16 {
+            return Err(error("Use at most 16 CA certificates."));
+        }
+    }
+    Ok(())
 }
 
 /// 32 bytes as hexadecimal, bare or with a colon between every two digits as

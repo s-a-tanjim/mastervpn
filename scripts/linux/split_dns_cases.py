@@ -17,7 +17,7 @@ OTHER = "other.mastervpn.test"
 PROBE = "probe.mastervpn.test"
 HOME = "home.mastervpn.test"  # The network's search domain.
 CORP = "corp.mastervpn.test"  # The VPN's, where it can announce one.
-ANNOUNCES = {"wireguard", "openvpn"}
+ANNOUNCES = {"wireguard", "openvpn", "anyconnect", "anyconnect-tls", "anyconnect-cert"}
 NETWORK, NETWORK6 = "172.31.3.2", "2001:db8:3::2"
 INSIDE, INSIDE6, INTERNET_DNS = "10.210.0.53", "fdc0:210::53", "203.0.113.53"
 # Who answers on each address of the two servers' logs.

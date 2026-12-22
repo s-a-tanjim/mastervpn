@@ -105,7 +105,7 @@ pub struct EntryPlan {
 /// (`RASEO_RemoteDefaultGateway`, `RASEO2_IPv6RemoteDefaultGateway`) and
 /// never skips the IKEv2 server name check (`RASEO2_DisableIKENameEkuCheck`):
 /// routes come from the user's selection, and the server is always checked.
-pub fn entry_plan(protocol: RemoteProtocol, phone: &str) -> EntryPlan {
+pub fn entry_plan(protocol: RemoteProtocol, phone: &str) -> Option<EntryPlan> {
     use flags::*;
     let common = RASEO2_DONT_NEGOTIATE_MULTILINK
         | RASEO2_DISABLE_CLASS_BASED_STATIC_ROUTE
@@ -145,8 +145,12 @@ pub fn entry_plan(protocol: RemoteProtocol, phone: &str) -> EntryPlan {
             RASNP_IP,
             "(SSTP)",
         ),
+        // Windows has no client for them.
+        RemoteProtocol::AnyConnect | RemoteProtocol::GlobalProtect | RemoteProtocol::Fortinet => {
+            return None;
+        }
     };
-    EntryPlan {
+    Some(EntryPlan {
         phone: phone.to_owned(),
         options: options | RASEO_REQUIRE_DATA_ENCRYPTION,
         options2,
@@ -155,7 +159,7 @@ pub fn entry_plan(protocol: RemoteProtocol, phone: &str) -> EntryPlan {
         eap_type,
         protocols,
         device_tag,
-    }
+    })
 }
 
 /// The WAN Miniport for the entry, from `RasEnumDevicesW`'s (type, name)
@@ -289,7 +293,11 @@ pub fn server_transports(profile: &RemoteAccessProfile) -> Vec<Carrier> {
             Carrier::Udp(1701),
         ],
         RemoteProtocol::Pptp => vec![Carrier::Tcp(1723), Carrier::Ip(GRE)],
-        RemoteProtocol::Sstp => profile.sstp_port().map(Carrier::Tcp).into_iter().collect(),
+        RemoteProtocol::Sstp => profile.tls_port().map(Carrier::Tcp).into_iter().collect(),
+        // Refused before a session exists; the guard would let nothing out.
+        RemoteProtocol::AnyConnect | RemoteProtocol::GlobalProtect | RemoteProtocol::Fortinet => {
+            Vec::new()
+        }
     }
 }
 
@@ -559,7 +567,7 @@ mod tests {
             RemoteProtocol::Pptp,
             RemoteProtocol::Sstp,
         ] {
-            let plan = entry_plan(protocol, "192.0.2.1");
+            let plan = entry_plan(protocol, "192.0.2.1").unwrap();
             assert_eq!(plan.phone, "192.0.2.1");
             assert_ne!(plan.options & RASEO_REQUIRE_DATA_ENCRYPTION, 0);
             assert_eq!(plan.options & RASEO_REMOTE_DEFAULT_GATEWAY, 0);
@@ -575,23 +583,23 @@ mod tests {
             }
             assert_eq!(plan.encryption, ET_REQUIRE_MAX);
         }
-        let ikev2 = entry_plan(RemoteProtocol::Ikev2, "vpn.example.com");
+        let ikev2 = entry_plan(RemoteProtocol::Ikev2, "vpn.example.com").unwrap();
         assert_eq!(ikev2.strategy, VS_IKEV2_ONLY);
         assert_eq!(ikev2.options & RASEO_REQUIRE_EAP, RASEO_REQUIRE_EAP);
         assert_eq!(ikev2.eap_type, EAP_MSCHAPV2);
         assert_ne!(ikev2.options2 & RASEO2_DISABLE_MOBILITY, 0);
         assert_eq!(ikev2.protocols, RASNP_IP | RASNP_IPV6);
-        let l2tp = entry_plan(RemoteProtocol::L2tp, "192.0.2.1");
+        let l2tp = entry_plan(RemoteProtocol::L2tp, "192.0.2.1").unwrap();
         assert_eq!(l2tp.strategy, VS_L2TP_ONLY);
         assert_ne!(l2tp.options & RASEO_REQUIRE_MSCHAP2, 0);
         assert_ne!(l2tp.options2 & RASEO2_USE_PRE_SHARED_KEY, 0);
         assert_eq!(l2tp.protocols, RASNP_IP);
-        let pptp = entry_plan(RemoteProtocol::Pptp, "192.0.2.1");
+        let pptp = entry_plan(RemoteProtocol::Pptp, "192.0.2.1").unwrap();
         assert_eq!(pptp.strategy, VS_PPTP_ONLY);
         assert_eq!(pptp.options2 & RASEO2_USE_PRE_SHARED_KEY, 0);
         assert_eq!(pptp.eap_type, 0);
         assert_eq!(pptp.protocols, RASNP_IP);
-        let sstp = entry_plan(RemoteProtocol::Sstp, "vpn.example.com:8443");
+        let sstp = entry_plan(RemoteProtocol::Sstp, "vpn.example.com:8443").unwrap();
         assert_eq!(sstp.phone, "vpn.example.com:8443");
         // SSTP alone: never a strategy that may fall back to another protocol.
         assert_eq!(sstp.strategy, VS_SSTP_ONLY);
@@ -609,7 +617,7 @@ mod tests {
             ("vpn".to_owned(), "WAN Miniport (L2TP)".to_owned()),
             ("modem".to_owned(), "Modem (PPTP)".to_owned()),
         ];
-        let plan = |protocol| entry_plan(protocol, "192.0.2.1");
+        let plan = |protocol| entry_plan(protocol, "192.0.2.1").unwrap();
         assert_eq!(device_for(&plan(RemoteProtocol::Ikev2), &devices), Some(1));
         assert_eq!(device_for(&plan(RemoteProtocol::L2tp), &devices), Some(2));
         assert_eq!(device_for(&plan(RemoteProtocol::Pptp), &devices), None);
@@ -774,6 +782,7 @@ mod tests {
             dns,
             username: Zeroizing::new("alice".into()),
             password: Zeroizing::new("secret".into()),
+            code: Zeroizing::default(),
         };
         let parse = |dns| Request::parse(input(dns), &[], Platform::Windows).unwrap();
         assert!(parse(None).requested_dns().is_empty());

@@ -14,6 +14,7 @@ MasterVPN is in early development and has had no independent security review. Do
 | What a profile may contain | [WireGuard](compatibility.md#wireguard-subset), [OpenVPN](openvpn-import.md#accepted-configuration), [IKEv2, L2TP, PPTP, SSTP](remote-access.md#profiles) |
 | Profile storage and edits | [profile settings](profile-settings.md) |
 | OpenVPN engine and server pushes | [OpenVPN engine](linux-controller.md#openvpn-engine) |
+| `openconnect` as its own user, what it may send | [OpenConnect](remote-access.md#openconnect) |
 | Diagnostics report | [diagnostics](diagnostics.md#privacy) |
 | Packages, signing, install scripts | [Linux](../packaging/linux/README.md#release-builds-and-the-apt-repository), [Windows](windows.md#packaging), [macOS](macos.md#packaging) |
 | Dependencies, licences, advisories | [dependencies](dependencies.md) |
@@ -44,6 +45,10 @@ Stated only here:
 - **Imitated trusted networks** (APP-7). Someone who can connect this computer to a wired network whose gateway has the hardware address of a trusted one, or who knows a trusted Wi-Fi network's password and copies that address, keeps automatic connections off and ends a running one.
 - **An unlocked desktop** (HST-2). For up to 5 minutes the app's window can change this computer's routes and DNS without another password, so a compromised WebView could too, and keep the change. Another program of the same user that asks the controller right after the password was typed can take that one unlock; the app is then refused. An administrator can break their own network with a change they keep.
 - **Web sign-in sites** (GRD-19). Until the sign-in ends, at most 5 minutes, any program on this computer can reach the page's host and the profile's sign-in sites on TCP 443 outside the tunnel, with whatever else shares their addresses. This network's DNS servers see those names and choose the public addresses. Any local user can read the page's host in Status (IPC-2).
+- **OpenConnect's order of answers** (SRV-9). `openconnect` fills a server's form by order, not by field name. The proven server chooses the fields, so after a refused password it can be sent the one-time code as the next answer.
+- **OpenConnect's own connections** (GRD-22). A flaw in `openconnect` that a VPN server can use gives it that user's rights: to send to the pinned server, and to read and forge the tunnel's packets. It cannot reach the rest of the network, the TUN or the controller's memory. To run it so, the controller may change user and signal every process; its root helpers cannot change user (PRV-9), but may signal every process too.
+- **Pinned OpenConnect keys** (CRY-1). A public key pin replaces the certificate's chain, name and dates, so an expired certificate with that key is accepted. Without a pin, a revoked certificate is accepted.
+- **The browser sign-in's return address** (PRV-10). Any program on this computer can take port 29786 first, or send a forged answer, and so stop a sign-in. It cannot complete one or read its result.
 - **HTTP proxy sign-in** (CRY-2, CRY-3). The connection to a proxy is not encrypted. With Basic allowed, anyone on the path to the proxy can read its password; a forged reply can ask for Basic in place of Digest. Digest uses MD5, so a recorded sign-in can be guessed offline. The proxy and the path to it see the VPN server's name.
 - **Resource limits** (IPC-5, DNS-3). One user can hold 8 of the 16 connection slots, each for up to a second, and delay other users' requests. A local flood of 16 TCP connections to the DNS forwarder delays TCP queries by up to 3 s each. Once the 4096 learned addresses hold no direct-ruled one to evict, a query that would learn a new tunnel-ruled address fails until the session ends.
 

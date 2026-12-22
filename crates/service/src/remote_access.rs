@@ -1,22 +1,36 @@
-//! IKEv2, L2TP, PPTP and SSTP connect requests, checked the same way on every
+//! Remote-access connect requests, checked the same way on every
 //! platform before a platform engine sees them.
-use crate::{names::state::LookupPolicy, other_vpns::OtherVpns};
+use crate::{names::state::LookupPolicy, other_vpns::OtherVpns, sign_in::SignIn};
 use mastervpn_core::{
+    connection::RetryPolicy,
     domain::DomainRules,
     policy::{MAX_DESTINATIONS, RoutePlan},
-    remote_access::{Platform, RemoteAccessProfile, RemoteProtocol, credential_ok},
+    remote_access::{
+        Platform, RemoteAccessProfile, RemoteProtocol, credential_ok,
+        openconnect::{OpenConnectSignIn, username_ok},
+    },
 };
 use mastervpn_ipc::{DomainSelection, RemoteAccessInput};
-use std::{net::IpAddr, sync::Arc, time::SystemTime};
+use std::{
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use zeroize::Zeroizing;
+
+/// How long the user has to sign in on a server's page: these servers do not
+/// say.
+const SIGN_IN: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RequestError {
-    #[error("The profile is not a valid IKEv2, L2TP, PPTP or SSTP profile.")]
+    #[error("The profile is not a valid remote-access profile.")]
     Profile,
     #[error("{0}")]
     Unsupported(&'static str),
-    #[error("The username or password is missing or has characters that cannot be passed on.")]
+    #[error(
+        "The username, password or code is missing, not needed or has characters that cannot be passed on."
+    )]
     Credentials,
     #[error("The server is a name and no lookup was allowed.")]
     BootstrapDns,
@@ -48,6 +62,10 @@ pub struct Request {
     pub server: std::sync::OnceLock<IpAddr>,
     pub username: Zeroizing<String>,
     pub password: Zeroizing<String>,
+    /// A one-time code, for one attempt.
+    pub code: Zeroizing<String>,
+    /// Where a browser sign-in is kept while the server waits for it.
+    pub(crate) sign_in: Option<Arc<SignIn>>,
 }
 
 impl Request {
@@ -74,6 +92,24 @@ impl Request {
         } else if !input.username.is_empty() || !input.password.is_empty() {
             return Err(RequestError::Credentials);
         }
+        if profile.requires_code() {
+            if !credential_ok(&input.code) {
+                return Err(RequestError::Credentials);
+            }
+        } else if !input.code.is_empty() {
+            return Err(RequestError::Credentials);
+        }
+        if profile.protocol().is_openconnect()
+            && !(input.username.is_empty() || username_ok(&input.username))
+        {
+            return Err(RequestError::Credentials);
+        }
+        let sign_in = profile
+            .openconnect()
+            .filter(|section| section.sign_in == OpenConnectSignIn::Browser)
+            .map(|section| SignIn::new(&section.sign_in_sites, SIGN_IN, None).map(Arc::new))
+            .transpose()
+            .map_err(|_| RequestError::Profile)?;
         if profile.server().address().is_none() && !input.allow_bootstrap_dns {
             return Err(RequestError::BootstrapDns);
         }
@@ -153,6 +189,8 @@ impl Request {
             server: profile_server,
             username: input.username,
             password: input.password,
+            code: input.code,
+            sign_in,
         })
     }
 
@@ -163,6 +201,16 @@ impl Request {
             self.profile.dns_servers()
         } else {
             &self.dns_servers
+        }
+    }
+
+    /// A one-time code and a browser sign-in are the user's for one attempt.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn retry_policy(&self) -> RetryPolicy {
+        if self.code.is_empty() && self.sign_in.is_none() {
+            RetryPolicy::Automatic
+        } else {
+            RetryPolicy::SingleAttempt
         }
     }
 
@@ -216,6 +264,7 @@ mod tests {
             dns: None,
             username: Zeroizing::new("alice".into()),
             password: Zeroizing::new("secret".into()),
+            code: Zeroizing::default(),
         }
     }
 
@@ -300,6 +349,49 @@ mod tests {
         empty.username = Zeroizing::new(String::new());
         empty.password = Zeroizing::new(String::new());
         assert!(Request::parse(empty, &[], Platform::Linux).is_ok());
+    }
+
+    #[test]
+    fn a_code_is_taken_only_by_a_profile_that_asks_and_ends_retries() {
+        let request = |sign_in: &str, username: &str, code: &str| {
+            let mut value = document("AnyConnect", "192.0.2.1");
+            value["openconnect"] = json!({ "port": 443, "signIn": sign_in });
+            let mut value = input(value);
+            value.username = Zeroizing::new(username.into());
+            value.code = Zeroizing::new(code.into());
+            if sign_in == "browser" {
+                value.password = Zeroizing::default();
+            }
+            Request::parse(value, &[], Platform::Linux)
+        };
+        let policy = |sign_in, username, code| {
+            request(sign_in, username, code)
+                .map(|request| request.retry_policy())
+                .ok()
+        };
+        assert_eq!(
+            policy("password", "alice", ""),
+            Some(RetryPolicy::Automatic)
+        );
+        assert_eq!(policy("password", "alice", "123456"), None);
+        assert_eq!(policy("passwordAndCode", "alice", ""), None);
+        assert_eq!(policy("passwordAndCode", "alice", "12\n34"), None);
+        assert_eq!(
+            policy("passwordAndCode", "alice", "123456"),
+            Some(RetryPolicy::SingleAttempt)
+        );
+        // openconnect would drop the space.
+        assert_eq!(policy("password", " alice", ""), None);
+        assert_eq!(policy("browser", "", ""), Some(RetryPolicy::SingleAttempt));
+        assert!(request("browser", "", "").unwrap().sign_in.is_some());
+        for platform in [Platform::Windows, Platform::MacOs] {
+            let mut value = document("Fortinet", "192.0.2.1");
+            value["openconnect"] = json!({ "port": 443, "signIn": "password" });
+            assert!(matches!(
+                Request::parse(input(value), &[], platform),
+                Err(RequestError::Unsupported(_))
+            ));
+        }
     }
 
     #[test]

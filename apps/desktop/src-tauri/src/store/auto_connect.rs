@@ -9,6 +9,7 @@ use mastervpn_core::{
     },
     other_vpn::valid_interface,
     policy::MAX_DESTINATIONS,
+    remote_access::RemoteProtocol,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeSet, net::IpAddr};
@@ -142,13 +143,17 @@ fn traffic_from(text: &str) -> Option<AutoConnectTraffic> {
         .find(|traffic| traffic_text(*traffic) == text)
 }
 
-/// L2TP, PPTP and SSTP carry no IPv6; only WireGuard names its own destinations.
+/// "Full" is for protocols that carry IPv6; only WireGuard names its own
+/// destinations.
 fn offered(protocol: &Protocol, traffic: AutoConnectTraffic) -> bool {
     match traffic {
         AutoConnectTraffic::Map | AutoConnectTraffic::Selected => true,
         AutoConnectTraffic::Profile => *protocol == Protocol::WireGuard,
         AutoConnectTraffic::Ipv4 => *protocol != Protocol::WireGuard,
-        AutoConnectTraffic::Full => matches!(protocol, Protocol::OpenVPN | Protocol::IKEv2),
+        AutoConnectTraffic::Full => {
+            *protocol == Protocol::OpenVPN
+                || RemoteProtocol::from_model(protocol).is_some_and(RemoteProtocol::carries_ipv6)
+        }
     }
 }
 

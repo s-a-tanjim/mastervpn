@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local IKEv2, L2TP/IPsec, PPTP, SSTP, WireGuard and OpenVPN servers for qualifying the engines.
+# Local IKEv2, L2TP/IPsec, PPTP, SSTP, AnyConnect, WireGuard and OpenVPN servers for qualifying the engines.
 # Run as root in a disposable VM (mvpn-lab); it never touches the VM's own routes
 # except 172.31.1.0/24, 203.0.113.0/24 and 198.18.0.2, and, while the router is on, the
 # default routes. It uses only documentation ranges.
@@ -12,6 +12,7 @@
 #   remote-access-peer.sh spis            the SPIs of the servers' IPsec SAs, on one line
 #   remote-access-peer.sh wg-peer         the WireGuard server forgets the client's last handshake
 #   remote-access-peer.sh mppe 128|40|none   the encryption the PPTP server takes from now on
+#   remote-access-peer.sh ocserv NAME restart   an AnyConnect server starts again and forgets its sessions
 #   remote-access-peer.sh router on|off   namespace mode: the servers' far address and the
 #                                         "internet" lie behind a NAT router with two uplinks
 #   remote-access-peer.sh uplink a|b v4|v6|dual|none [HOST]   the client leaves by this uplink alone,
@@ -88,9 +89,10 @@ kill_tree() {
 # come from the same CA, so only what each is for can be the reason.
 sstp_server() {
   local name san extra
-  for name in other-name relay revocation; do
+  for name in other-name relay revocation login; do
     san=$server_name extra=''
     [[ $name != other-name ]] || san=other.lab.test
+    [[ $name != login ]] || san=login.lab.test
     [[ $name != revocation ]] || extra='crlDistributionPoints=URI:http://crl.lab.test/lab.crl'
     openssl req -newkey rsa:3072 -nodes -keyout "$dir/$name.key" -out "$dir/$name.csr" -subj "/CN=$san" 2>/dev/null
     printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n%s\n' \
@@ -100,6 +102,118 @@ sstp_server() {
     chmod 600 "$dir/$name.key"
   done
   (in_srv python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
+}
+
+# AnyConnect: an ocserv for each thing a server can ask or push, on TCP 4440 to 4446. Clients get
+# addresses in 10.207.N.0/24 and fdc0:207:N::/64. UDP 443, the one DTLS port a client accepts,
+# belongs to the first; the server of pushed routes names another. anyconnect-sso-peer.py is the server
+# with browser sign-in. Namespace mode only, as nothing but the Linux engine connects them.
+ocserv_config() {
+  local name=$1 number=$2 auth=$3 certificate=${4:-server}
+  cat > "$dir/ocserv/$name.conf" <<CONF
+auth = "$auth"
+tcp-port = $((4440 + number))
+run-as-user = nobody
+run-as-group = nogroup
+socket-file = $dir/ocserv/$name.sock
+server-cert = $dir/$certificate.pem
+server-key = $dir/$certificate.key
+ca-cert = $dir/ca.pem
+cert-user-oid = 2.5.4.3
+isolate-workers = false
+max-clients = 8
+max-same-clients = 0
+rate-limit-ms = 0
+max-ban-score = 0
+keepalive = 60
+dpd = 30
+mobile-dpd = 60
+try-mtu-discovery = false
+tls-priorities = "NORMAL:%SERVER_PRECEDENCE"
+auth-timeout = 60
+cookie-timeout = 300
+use-occtl = false
+cisco-client-compat = true
+device = oc$number
+predictable-ips = true
+ipv4-network = 10.207.$number.0
+ipv4-netmask = 255.255.255.0
+dns = 10.200.0.2
+connect-script = $dir/ocserv/connect.sh
+CONF
+}
+
+ocserv_start() {
+  (in_srv ocserv --foreground --config "$dir/ocserv/$1.conf" --pid-file "$dir/ocserv/$1.pid" >> "$dir/ocserv/$1.log" 2>&1 < /dev/null &)
+}
+
+ocserv_restart() {
+  local name=${1:?server name} pid
+  [[ -f $dir/ocserv/$name.conf ]] || { echo "no ocserv $name" >&2; exit 2; }
+  pid=$(cat "$dir/ocserv/$name.pid")
+  kill "$pid"
+  for _ in $(seq 50); do [[ -d /proc/$pid ]] || break; sleep 0.1; done
+  ocserv_start "$name"
+}
+
+anyconnect_servers() {
+  local plain="plain[passwd=$dir/ocserv/passwd]" name number
+  install -d "$dir/ocserv" "$dir/ocserv/groups" "$dir/sso"
+  printf '%s:staff:%s\n' "$user" "$(openssl passwd -5 "$password")" > "$dir/ocserv/passwd"
+  printf 'HOTP/T30 %s - %s\n' "$user" "$(printf %s 'lab-otp-secret-1' | od -An -tx1 | tr -d ' \n')" > "$dir/ocserv/otp"
+  chmod 600 "$dir/ocserv/passwd" "$dir/ocserv/otp"
+  # Replies to a client carry the "inside" address, as in the other tunnels.
+  cat > "$dir/ocserv/connect.sh" <<'SCRIPT'
+#!/bin/sh
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$REASON" = connect ] || exit 0
+ip route replace "$IP_REMOTE/32" dev "$DEVICE" src 10.200.0.2
+[ -z "$IPV6_REMOTE" ] || ip -6 route replace "$IPV6_REMOTE/128" dev "$DEVICE" src fdc0:200::2
+exit 0
+SCRIPT
+  chmod 755 "$dir/ocserv/connect.sh"
+  ocserv_config main 0 "$plain"
+  ocserv_config otp 1 "plain[passwd=$dir/ocserv/passwd,otp=$dir/ocserv/otp]"
+  ocserv_config certificate 2 certificate
+  ocserv_config split 3 "$plain"
+  ocserv_config hostile 4 "$plain"
+  ocserv_config other-name 5 "$plain" other-name
+  ocserv_config groups 6 "$plain"
+  # These carry IPv6 as well, and route everything.
+  for number in 0 2; do
+    name=main; [[ $number == 0 ]] || name=certificate
+    cat >> "$dir/ocserv/$name.conf" <<CONF
+ipv6-network = fdc0:207:$number::/64
+ipv6-subnet-prefix = 128
+dns = fdc0:200::2
+split-dns = corp.mastervpn.test
+route = default
+CONF
+  done
+  echo 'udp-port = 443' >> "$dir/ocserv/main.conf"
+  cat >> "$dir/ocserv/split.conf" <<CONF
+udp-port = 4449
+route = 10.200.0.0/255.255.255.0
+no-route = 203.0.113.0/255.255.255.0
+CONF
+  {
+    echo "no-route = $server_ip/255.255.255.255"
+    echo 'route = 0.0.0.0/0.0.0.0'
+    for number in $(seq 0 249); do echo "route = 10.99.$number.0/255.255.255.0"; done
+    echo "split-dns = $(printf 'a%.0s' $(seq 300)).test"
+    echo 'banner = "hostile-banner"'
+  } >> "$dir/ocserv/hostile.conf"
+  cat >> "$dir/ocserv/groups.conf" <<CONF
+select-group = staff
+select-group = admins
+auto-select-group = false
+config-per-group = $dir/ocserv/groups
+CONF
+  printf 'ipv4-network = 10.207.8.0\nipv4-netmask = 255.255.255.0\n' > "$dir/ocserv/groups/staff"
+  touch "$dir/ocserv/groups/admins"
+  for name in main otp certificate split hostile other-name groups; do ocserv_start "$name"; done
+  (in_srv python3 "$here/anyconnect-sso-peer.py" "$dir" vpn > "$dir/sso-vpn.log" 2>&1 < /dev/null & echo $! > "$dir/sso-vpn.pid")
+  (in_net python3 "$here/anyconnect-sso-peer.py" "$dir" page > "$dir/sso-page.log" 2>&1 < /dev/null & echo $! > "$dir/sso-page.pid")
 }
 
 up() {
@@ -422,6 +536,7 @@ CONF
   cp "$dir/chap-secrets" /etc/ppp/chap-secrets
   (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd.pid" > "$dir/pptpd.log" 2>&1 < /dev/null &)
   sstp_server
+  if [[ $mode == ns ]] && command -v ocserv >/dev/null; then anyconnect_servers; fi
   sleep 1
   in_srv ss -lntup | sed 's/^/  server: /'
   # A WireGuard server (wireguard-tools installed): the client configuration is
@@ -616,7 +731,7 @@ uplink() {
 }
 
 # The VPN servers stop answering: every packet of a VPN carrier (IKE, ESP, L2TP,
-# PPTP and its GRE, SSTP, OpenVPN, WireGuard) is dropped in both directions. Everything else
+# PPTP and its GRE, SSTP, AnyConnect, OpenVPN, WireGuard) is dropped in both directions. Everything else
 # still flows, so traffic that leaves a client outside its tunnel reaches the
 # "internet" page and shows there as a direct exit.
 outage() {
@@ -627,14 +742,14 @@ table inet raoutage {
   chain in {
     type filter hook input priority -300;
     meta l4proto { esp, gre } drop
-    udp dport { 500, 4500, 1701, 1194, 51820 } drop
-    tcp dport { 443, 1723 } drop
+    udp dport { 443, 500, 4500, 1701, 1194, 51820 } drop
+    tcp dport { 443, 1723, 4440-4447 } drop
   }
   chain out {
     type filter hook output priority -300;
     meta l4proto { esp, gre } drop
-    udp sport { 500, 4500, 1701, 1194, 51820 } drop
-    tcp sport { 443, 1723 } drop
+    udp sport { 443, 500, 4500, 1701, 1194, 51820 } drop
+    tcp sport { 443, 1723, 4440-4447 } drop
   }
 }
 NFT
@@ -684,7 +799,7 @@ down() {
   outage off 2>/dev/null || true
   in_srv nft delete table ip ranat 2>/dev/null || true
   [[ $mode != ns ]] || router off 2>/dev/null || true
-  for name in inside inside6 dns network-dns echo charon sstp; do
+  for name in inside inside6 dns network-dns echo charon sstp sso-vpn sso-page; do
     [[ -f $dir/$name.pid ]] && kill_tree "$(cat "$dir/$name.pid")"
   done
   if [[ $mode != ns ]]; then
@@ -736,6 +851,10 @@ outage | nat | router)
   ;;
 rekey) rekey "${2:-}" ;;
 spis) spis ;;
+ocserv)
+  [[ $EUID -eq 0 && ${3:-} == restart ]] || { echo "usage (as root): $0 ocserv NAME restart" >&2; exit 2; }
+  ocserv_restart "$2"
+  ;;
 uplink)
   [[ $EUID -eq 0 && ${2:-} =~ ^[ab]$ && ${3:-} =~ ^(v4|v6|dual|none)$ && ${4:-2} =~ ^[0-9]+$ ]] ||
     { echo "usage (as root): $0 uplink a|b v4|v6|dual|none [HOST]" >&2; exit 2; }
@@ -746,5 +865,5 @@ mppe)
   [[ $EUID -eq 0 && ${2:-} =~ ^(128|40|none)$ ]] || { echo "usage (as root): $0 mppe 128|40|none" >&2; exit 2; }
   mppe "$2"
   ;;
-*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
+*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|ocserv NAME restart|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
 esac

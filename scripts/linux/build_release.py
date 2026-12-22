@@ -137,14 +137,15 @@ def merge(controller_deb, desktop_deb, output, epoch):
             ('Installed-Size', str(int(controller_fields['Installed-Size']) + int(desktop_fields['Installed-Size']))),
             ('Pre-Depends', controller_fields['Pre-Depends']),
             ('Depends', ', '.join(dict.fromkeys(depends))),
-            # The IKEv2, L2TP and PPTP helpers: named in the app, never pulled in.
+            # The remote-access helpers: named in the app, never pulled in.
             *([('Suggests', controller_fields['Suggests'])] if 'Suggests' in controller_fields else []),
             # The controller-only package, and the earlier separate desktop package.
             ('Conflicts', ', '.join([controller_fields['Package'], desktop_fields['Package'], *others])),
             ('Replaces', ', '.join([controller_fields['Package'], *others])),
             ('Description', 'MasterVPN desktop app and connection controller\n'
-                            ' The MasterVPN app for WireGuard, OpenVPN, IKEv2, L2TP, PPTP and SSTP\n'
-                            ' profiles, with the controller it uses to change networking.\n .\n' + description),
+                            ' The MasterVPN app for WireGuard, OpenVPN, IKEv2, L2TP, PPTP, SSTP,\n'
+                            ' AnyConnect, GlobalProtect and Fortinet profiles, with the controller\n'
+                            ' it uses to change networking.\n .\n' + description),
         ]
         (root / 'DEBIAN/control').write_text(''.join(f'{name}: {value}\n' for name, value in control))
         final = output / f"{PACKAGE}_{version}_{controller_fields['Architecture']}.deb"

@@ -137,6 +137,14 @@ describe("protocols the controller cannot run", () => {
     ).toBe(
       "/usr/sbin/xl2tpd must be owned by root and not writable by others.",
     );
+    expect(
+      unavailableText("AnyConnect", {
+        kind: "unsuitableHelper",
+        path: "/usr/sbin/openconnect",
+      }),
+    ).toBe(
+      "/usr/sbin/openconnect must be version 9.1 or newer, built with GnuTLS.",
+    );
   });
 
   it("shows the install command on Overview instead of a sentence", () => {

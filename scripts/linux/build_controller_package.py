@@ -25,13 +25,15 @@ NETWORK_REVISION = 'net2'
 # The packages that install the same controller; dpkg replaces one with another.
 REPLACED = f'mastervpn, {PACKAGE}'
 NETWORK_DEPENDS = 'wireguard-tools, nftables, systemd-resolved, dbus, polkitd, iproute2'
-# IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp. The
-# controller offers each protocol whose helpers are installed and names the
+# IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp;
+# AnyConnect, GlobalProtect and Fortinet openconnect. The controller offers each protocol whose helpers are installed and names the
 # packages of the others. Suggested, not recommended: charon-systemd and xl2tpd
 # start system daemons on installation that MasterVPN does not use.
 NETWORK_SUGGESTS = ('charon-systemd, libstrongswan-standard-plugins, libstrongswan-extra-plugins, '
-                    'libcharon-extauth-plugins, libcharon-extra-plugins, xl2tpd, ppp, pptp-linux')
+                    'libcharon-extauth-plugins, libcharon-extra-plugins, xl2tpd, ppp, pptp-linux, openconnect')
 REMOTE_HOOK_LINKS = ('remote-ip-up', 'remote-ip-down')
+# The controller under the name openconnect runs it by, to report a tunnel.
+OPENCONNECT_REPORT = 'openconnect-report'
 POLICY = 'app.mastervpn.network-control.policy'
 SCRIPTS = ('preinst', 'prerm', 'postinst', 'postrm')
 
@@ -126,6 +128,8 @@ def build(binary, output, epoch, openvpn_library=None):
             write('usr/lib/mastervpn/remote-hook', (sources / 'remote-hook').read_text(), 0o755)
             for name in REMOTE_HOOK_LINKS:
                 (root / 'usr/lib/mastervpn' / name).symlink_to('remote-hook')
+            (root / 'usr/lib/mastervpn' / OPENCONNECT_REPORT).symlink_to(installed.name)
+            write('usr/lib/sysusers.d/mastervpn.conf', (sources / 'mastervpn.sysusers').read_text())
         else:
             write('etc/mastervpn/controller.env', (sources / 'controller.env.example').read_text(), 0o600)
             write('DEBIAN/conffiles', '/etc/mastervpn/controller.env\n')
@@ -160,8 +164,9 @@ def build(binary, output, epoch, openvpn_library=None):
             depends += ', ' + NETWORK_DEPENDS
             relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {REPLACED}\nReplaces: {REPLACED}\n'
             description = '''MasterVPN connection controller
- Runs the WireGuard, OpenVPN, IKEv2, L2TP, PPTP and SSTP connection controller as a system
- service, enabled and started on installation. Users signed in at this
+ Runs the WireGuard, OpenVPN, IKEv2, L2TP, PPTP, SSTP, AnyConnect,
+ GlobalProtect and Fortinet connection controller as a system service,
+ enabled and started on installation. Users signed in at this
  computer (polkit action app.mastervpn.network-control) can connect and
  disconnect; connections change this computer's routes, DNS and firewall.
  Upgrades and removal are refused while a connection owns networking.

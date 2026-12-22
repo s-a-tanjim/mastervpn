@@ -68,7 +68,7 @@ impl Settings {
         authorities: impl FnOnce() -> Result<Vec<Vec<u8>>, E>,
     ) -> Result<Option<Self>, E> {
         let profile = &request.profile;
-        let Some(port) = profile.sstp_port() else {
+        let Some(port) = profile.tls_port() else {
             return Ok(None);
         };
         let trust = match (profile.certificate_pin(), profile.ca_certificates()) {

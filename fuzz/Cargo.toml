@@ -86,6 +86,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "openconnect_report"
+path = "fuzz_targets/openconnect_report.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "openvpn_profile"
 path = "fuzz_targets/openvpn_profile.rs"
 test = false

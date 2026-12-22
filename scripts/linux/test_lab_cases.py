@@ -1,21 +1,33 @@
 #!/usr/bin/env python3
 """Offline checks of what remote-access-smoke.py's cases conclude from evidence; no root required."""
+import base64
 import importlib.util
 import json
 from pathlib import Path
+import ssl
+import struct
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from lab_capture import Packet
+import openconnect_cases
 import router_cases
 import split_dns_cases as split_dns
 
-spec = importlib.util.spec_from_file_location("smoke", Path(__file__).with_name("remote-access-smoke.py"))
-smoke = importlib.util.module_from_spec(spec)
-sys.modules["smoke"] = smoke
-spec.loader.exec_module(smoke)
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(file))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+smoke = load("smoke", "remote-access-smoke.py")
+sso_peer = load("sso_peer", "anyconnect-sso-peer.py")
 
 NETWORK = split_dns.NETWORK
 
@@ -56,7 +68,8 @@ class Profiles(unittest.TestCase):
         for case in ("ikev2-eap", "l2tp", "pptp"):
             self.assertIn(f'"server": "{smoke.FAR_SERVER}"', smoke.source_at(case, smoke.FAR_SERVER))
         # Dialled by name, as its certificate has it.
-        self.assertIn(f'"server": "{smoke.NAME}"', smoke.source_at("sstp", smoke.FAR_SERVER))
+        for case in ("sstp", "anyconnect"):
+            self.assertIn(f'"server": "{smoke.NAME}"', smoke.source_at(case, smoke.FAR_SERVER))
 
     def test_only_wireguard_takes_its_dns_from_the_profile(self):
         self.assertIn("\nDNS = fdc0:200::2\n", split_dns.with_dns(smoke, "wireguard", "fdc0:200::2"))
@@ -124,6 +137,63 @@ class AppRules(unittest.TestCase):
             requests = app_rules.engine_requests()
         self.assertLessEqual({"ikev2-eap", "l2tp", "pptp"}, set(requests))
         self.assertEqual(requests["pptp"]("direct", True)["configuration"]["appRules"], "direct")
+
+
+class AnyConnect(unittest.TestCase):
+    def test_the_code_of_the_moment(self):
+        # RFC 6238, appendix B, cut to six digits.
+        secret = b"12345678901234567890"
+        self.assertEqual([openconnect_cases.one_time_code(now, secret) for now in (59, 1111111109, 20000000000)],
+                         ["287082", "081804", "353130"])
+
+    def test_what_a_client_hello_offers(self):
+        for lowest, versions in ((ssl.TLSVersion.TLSv1_2, {0x0303, 0x0304}), (ssl.TLSVersion.TLSv1_3, {0x0304})):
+            context = ssl.create_default_context()
+            context.minimum_version = lowest
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            with self.assertRaises(ssl.SSLWantReadError):
+                context.wrap_bio(incoming, outgoing, server_hostname="vpn.example.com").do_handshake()
+            offered, ciphers = openconnect_cases.offered(outgoing.read()[5:])
+            self.assertEqual(offered, versions)
+            self.assertIn(0x1301, ciphers)
+
+    def test_a_token_opens_with_the_attempts_key_alone_and_signs_in_once(self):
+        try:
+            from cryptography.exceptions import InvalidTag
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        except ImportError:
+            self.skipTest("python3-cryptography is not installed")
+        client, other = (ec.generate_private_key(ec.SECP256R1()) for _ in range(2))
+        public = client.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        blob, fields = sso_peer.sealed("token123", public)[2:], {}
+        while blob:
+            tag, size = struct.unpack(">HH", blob[:4])
+            fields[tag], blob = blob[4:4 + size], blob[4 + size:]
+
+        def opened(key):
+            shared = key.exchange(ec.ECDH(), serialization.load_der_public_key(fields[1]))
+            secret = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"AC_ECIES").derive(shared)
+            reader = Cipher(algorithms.AES(secret), modes.GCM(fields[4], fields[2], min_tag_length=12)).decryptor()
+            return reader.update(fields[3]) + reader.finalize()
+
+        self.assertEqual(opened(client), b"token123")
+        with self.assertRaises(InvalidTag):
+            opened(other)
+
+        with tempfile.TemporaryDirectory() as directory:
+            server = object.__new__(sso_peer.Server)
+            server.shared, server.cookies = Path(directory), set()
+            with mock.patch.object(sso_peer, "log"):
+                body = '<config-auth type="init"><auth-method>single-sign-on-external-browser</auth-method>'
+                form = server.form({"x-anyconnect-strap-dh-pubkey": base64.b64encode(public).decode()}, body)
+                self.assertIn(b"https://login.lab.test/sign-in?id=", form)
+                (server.shared / "1.token").write_text("token123")
+                for token, accepted in (("wrong", False), ("token123", True), ("token123", False)):
+                    answer = server.form({}, f"<auth><sso-token>{token}</sso-token></auth>")
+                    self.assertEqual(b'id="success"' in answer, accepted)
 
 
 class Watching(unittest.TestCase):

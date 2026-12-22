@@ -117,7 +117,7 @@ pub(super) async fn remove_leftovers(directory: &Path) -> std::io::Result<()> {
 }
 
 fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
-    let transport = plan::transport(config.protocol(), server, config.profile.sstp_port())?;
+    let transport = plan::transport(config.protocol(), server, config.profile.tls_port())?;
     Ok(Policy {
         scope: if config.routes.is_full_tunnel() {
             Scope::Full
@@ -291,7 +291,7 @@ impl MacRemote {
         }
         other_vpns::pin_found(&config.other_vpns).await?;
         let server = self.resolve(config, cancel).await?;
-        plan::transport(config.protocol(), server, config.profile.sstp_port())?;
+        plan::transport(config.protocol(), server, config.profile.tls_port())?;
         if let Some(journal) = &self.journal {
             let record = Record::for_protocol(session, profile, config.protocol().model())
                 .map_err(|_| FailureCode::CleanupIncomplete)?;
@@ -445,6 +445,11 @@ impl MacRemote {
                 };
                 self.route_server(server).await?;
                 self.engine = Some(Engine::Sstp(sstp::Sstp::start(config, address)?));
+            }
+            RemoteProtocol::AnyConnect
+            | RemoteProtocol::GlobalProtect
+            | RemoteProtocol::Fortinet => {
+                return Err(FailureCode::UnsupportedConfiguration);
             }
         }
         Ok(Event::TunnelStarted)

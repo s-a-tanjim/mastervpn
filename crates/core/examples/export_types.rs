@@ -6,6 +6,7 @@ use mastervpn_core::import::ImportMaterial;
 use mastervpn_core::logs::{LogBatch, LogLevel, LogRecord};
 use mastervpn_core::model::*;
 use mastervpn_core::other_vpn::{self, OtherVpnProgram};
+use mastervpn_core::remote_access::openconnect::OpenConnectSignIn;
 use ts_rs::TS;
 
 fn main() {
@@ -38,6 +39,8 @@ fn main() {
         OpenVpnMssfix::decl(),
         OpenVpnAdvanced::decl(),
         OpenVpnSettings::decl(),
+        OpenConnectSignIn::decl(),
+        OpenConnectSettings::decl(),
         RemoteAccessSettings::decl(),
         EditableSettings::decl(),
         ProfileSettings::decl(),

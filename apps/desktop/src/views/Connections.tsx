@@ -263,8 +263,7 @@ function EmptyState({ onImport }: { onImport: () => void }) {
           <h2>No connections yet</h2>
         </EmptyTitle>
         <EmptyDescription>
-          Import a WireGuard, OpenVPN or strongSwan profile, or add an IKEv2,
-          L2TP, PPTP or SSTP server.
+          Import a WireGuard, OpenVPN or strongSwan profile, or add a server.
         </EmptyDescription>
       </EmptyHeader>
       <EmptyContent>

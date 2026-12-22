@@ -2,7 +2,7 @@
 //! route-based xfrm link, and L2TP's IKEv1 transport-mode SA.
 use super::{
     Configuration, EngineError, FailureCode, Report, Session,
-    helpers::{self, HOOK, Helper},
+    helpers::{self, HOOK, Helper, Launch},
 };
 pub(super) use crate::strongswan_vici::classify;
 use crate::strongswan_vici::{Vici, ViciFailure};
@@ -186,7 +186,7 @@ pub(super) fn connection(
                 .section("children", children)
         }
         // The others have no IPsec; `credentials` refuses them.
-        RemoteProtocol::L2tp | RemoteProtocol::Pptp | RemoteProtocol::Sstp => {
+        _ => {
             let children = Message::new().section(
                 CONNECTION,
                 child(
@@ -273,7 +273,7 @@ fn credentials(
                 .ok_or(EngineError::InvalidConfiguration)?;
             requests.push(("load-shared", shared("IKE", psk, None)));
         }
-        RemoteProtocol::Pptp | RemoteProtocol::Sstp => {
+        _ => {
             return Err(EngineError::InvalidConfiguration);
         }
     }
@@ -331,7 +331,10 @@ impl Charon {
             &charon()?,
             &[],
             &[("STRONGSWAN_CONF", conf.as_os_str())],
-            true,
+            Launch {
+                unconfined: true,
+                ..Launch::default()
+            },
         )?;
         let record = helper.record;
         self.helper = Some(helper);

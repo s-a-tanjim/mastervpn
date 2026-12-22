@@ -112,8 +112,8 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
     let owner = match record.protocol() {
         _ if dialled => Owner::Remote,
         Protocol::OpenVPN => Owner::OpenVpn,
-        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP | Protocol::SSTP => Owner::Remote,
         Protocol::WireGuard => Owner::WireGuard,
+        _ => Owner::Remote,
     };
     Ok(Some((owner, record.manager(SHARED_OWNER)?)))
 }

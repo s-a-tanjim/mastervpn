@@ -29,15 +29,16 @@ Look in `crates/ipc`, and in `crates/service/src`: `lib.rs`, `linux.rs`, `linux/
 
 Look in `crates/service/src` and `packaging/`.
 
-- **PRV-1** Least privilege: the Linux unit keeps its sandbox (capability set, `NoNewPrivileges`, `ProtectSystem=strict`, device, address-family and syscall filters), and each capability has a stated need. `CAP_BPF` serves only LNX-4 (see PRV-9).
-- **PRV-2** Helpers and bundled engines (`wg`, `nft`, `ip`, `pfctl`, `route`, charon, `pppd`, `xl2tpd`, `pptp`) run from fixed absolute paths checked as root-owned and not writable by others, with argument arrays (no shell), a cleared environment, deadlines and bounded output.
+- **PRV-1** Least privilege: the Linux unit keeps its sandbox (capability set, `NoNewPrivileges`, `ProtectSystem=strict`, device, address-family and syscall filters), and each capability has a stated need. `CAP_BPF` serves only LNX-4 (see PRV-9), and `CAP_SETUID`, `CAP_SETGID` and `CAP_KILL` serve only `openconnect` (see PRV-10).
+- **PRV-2** Helpers and bundled engines (`wg`, `nft`, `ip`, `pfctl`, `route`, charon, `pppd`, `xl2tpd`, `pptp`, `openconnect`) run from fixed absolute paths checked as root-owned and not writable by others, with argument arrays (no shell), a cleared environment, deadlines and bounded output.
 - **PRV-3** No string from a profile, caller or server reaches a command line, ruleset, helper configuration, phonebook or hosts file without validation that rules out newline, quote and directive injection.
 - **PRV-4** Privileged state (journals, session directories, logs) is in root/SYSTEM-only directories. Paths are opened without following symlinks, junctions or reparse points, owner and mode are checked, and a planted object is refused or moved aside.
 - **PRV-5** The privileged side never executes, loads or reads a path an unprivileged caller chose. Libraries load by absolute path from the install or system directory only.
 - **PRV-6** Installers and package scripts run nothing from a user-writable path as root/SYSTEM (install, repair, upgrade, uninstall), and installed binaries, units and plists are writable by administrators only.
 - **PRV-7** The app's only listeners are the IPC endpoint and the loopback DNS forwarder. Helpers are configured to accept nothing unsolicited from other hosts.
 - **PRV-8** No bundled library has a default path a user could create: OpenSSL's configuration, engine and module directories, and each engine's plugin and configuration directories, lie inside the install directory or are disabled. Check the built binary, not only the build script.
-- **PRV-9** `CAP_BPF` is usable by the controller alone: every helper it starts is denied `bpf(2)`, and every call of another architecture, by a seccomp filter installed before exec. All of them start through `process::command`, and one whose filter cannot be installed does not start.
+- **PRV-9** `CAP_BPF`, `CAP_SETUID` and `CAP_SETGID` are of use to the controller alone: a seccomp filter installed before exec denies every helper `bpf(2)`, every call of another architecture, and every change of user or group to any but root's. All of them start through `process::command`, and one whose filter cannot be installed does not start.
+- **PRV-10** On Linux `openconnect` and its relay run as `mastervpn-openconnect`, a user the package creates for them alone, with no capability, no supplementary group and `no_new_privs`. The child drops its groups, group and user first, then gets the filter of PRV-9 and the parent-death signal, which a change of user would clear. A missing user, or one that is root, makes the protocols unavailable; they never fall back to root. Neither holds the TUN: packets cross one socket pair the controller made, and the relay is a fixed root-owned program that configures nothing. The browser sign-in's listener is on `[::1]` only. The bounding set cannot shrink per helper (that needs `CAP_SETPCAP`), so root helpers keep `CAP_KILL`.
 
 ## 3. Secrets
 
@@ -61,6 +62,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **INP-5** Parsers of attacker-reachable bytes cannot panic, loop or allocate without bound. IPC frames, the routing map of a connect request, edits of this computer's connections, profiles, certificates and keys, DNS messages, domains claimed by a server, a network or another VPN, other VPNs' interfaces and routes, pushed options, engine records, web sign-in pages, VICI packets, PPTP, PPP and SSTP each have a fuzz target whose corpus and regressions the ordinary tests replay ([Fuzzing](development.md#fuzzing)); reports and logs of helpers (pppd, charon, wg) have malformed-input tests. A parser added here gets a target.
 - **INP-6** A profile that names a proxy password, a proxy sign-in file or Basic proxy sign-in gets none of them: the password is asked for, the file is never opened, and Basic waits for the user's consent. OpenVPN's advanced settings pass the import allowlist on every save.
 - **INP-7** A sign-in page a server names is parsed by one function, again in the desktop before the browser opens it: `https`, port 443, a public DNS name in ASCII form, bounded, no user part, control or non-ASCII characters. What is opened is rebuilt from the checked parts, so its host is the one shown.
+- **INP-8** What `openconnect`'s relay reports is untrusted server input: one pure function in `crates/core` checks it, with one size limit, a fixed set of names, bounded counts, and a fuzz target. A second or malformed report ends the attempt. Its error output is read with bounds and matched to fixed phrases.
 
 ## 5. Hostile server
 
@@ -72,6 +74,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **SRV-6** An HTTP proxy is as untrusted as a server: its replies are bounded in size, count and time, redirects are not followed, its words never reach logs, Status or retry policy, and it cannot be a loopback address.
 - **SRV-7** A server that changes its settings mid-session (`PUSH_UPDATE`) ends the attempt; the immediate retries this causes are bounded and count as retries.
 - **SRV-8** A server can ask for a web sign-in only of a profile that allows it. It chooses the page, never what else is reachable: a host outside the profile's sites needs the user's approval, bound to the session, its owner and that host. One page per attempt, and no automatic retry.
+- **SRV-9** An OpenConnect server's forms get at most the user name, password and one code, once each, then end of input. A code is never sent in a second attempt, host scans and other programs the server names are never run, and another host it redirects to is not reached. Its routes are counted and never applied, and its proxy script and banner are not used.
 
 ## 6. Server identity and cryptography
 
@@ -90,11 +93,13 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 | L2TP/IPsec | IPsec pre-shared key or certificate | L2TP outside the SA; PAP, CHAP, MS-CHAPv1 |
 | PPTP | nothing beyond MS-CHAPv2, so consent and the **Insecure** tag, always | MPPE below 128-bit or off |
 | SSTP | TLS certificate for the server's name, or address when it has none, against the system's roots, or (not on Windows, which refuses such a profile) against the profile's own CA in their place, or the one certificate whose SHA-256 the profile pins in place of a chain, still for that name; TLS 1.2 or later. Only Windows checks revocation: Linux and macOS accept a revoked certificate. MS-CHAPv2 inside, its keys binding the certificate with SHA-256 | a sign-in before the certificate is proven; a crypto binding without the sign-in's keys, or with SHA-1; a CA and a pin together; `NoCertRevocationCheck`; a fallback to another protocol; PAP, CHAP, MS-CHAPv1; a profile setting that turns any of these off |
-| TLS-based, not built (OpenConnect family, SoftEther, Trojan, VLESS) | TLS certificate for the server name against system or profile authorities, or a pinned key | any "skip verification" switch; running programs or scripts the server sends |
+| AnyConnect, GlobalProtect, Fortinet (Linux) | TLS certificate for the server's name against the system's authorities or the profile's own in their place, or the one public key the profile pins in place of chain, name and dates; TLS 1.2 or later with AEAD ciphers, DTLS likewise. Revocation is not checked | an interactive "accept this certificate"; a CA and a pin together; a pin of fewer than 32 bytes; host scan or any program the server names; a sign-in or cookie sent before the certificate is proven |
+| TLS-based, not built (SoftEther, Trojan, VLESS) | TLS certificate for the server name against system or profile authorities, or a pinned key | any "skip verification" switch; running programs or scripts the server sends |
 | Shared-secret proxies, not built (Shadowsocks) | AEAD key | non-AEAD ciphers; a listener beyond loopback |
 | IKEv1/XAuth, not built | certificate, hybrid, or group key | aggressive mode with a pre-shared key, unless consented as legacy |
 | Mesh, not built (Tailscale-style, Nebula) | node keys or CA-signed host certificates; the coordinator by TLS | routes, exit nodes or DNS from the coordinator beyond the user's selection |
 | Browser sign-in for OpenVPN (Linux) | the VPN server as above, before it names a page; the page by the system browser, HTTPS only. The server learns the result from its provider, so there is no callback to this computer | sign-in inside the app's WebView; a browser opened without the user's press; the page's address in Status, logs or journals |
+| Browser sign-in for AnyConnect (Linux) | the VPN server as above, before it names a page; the page by the system browser, HTTPS only; the callback on `[::1]`, its token encrypted to a key made for that attempt | sign-in inside the app's WebView; the embedded-browser form, whose cookie would have to be captured; the page's address or the token in Status, logs or journals |
 | Browser sign-in, not built (other protocols) | system browser, HTTPS only, loopback callback bound to a one-time state value | sign-in inside the app's WebView; tokens handled outside section 3 |
 
 ## 7. Leak guard
@@ -123,6 +128,7 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 - **GRD-19** The web sign-in window (Linux) opens only on the user's request, from a verified blocking guard, and passes only TCP 443 to addresses its own resolver found for the page's host and the profile's sites, and that resolver's DNS queries. It passes nothing over another VPN found at Connect, and what refuses Connect (GRD-17) ends it. It lasts at most 5 minutes, counted through suspend; its passes also expire in the kernel, in time spent awake, it is never journaled, and the ordinary guard is verified again before the tunnel is negotiated and after every other end, a crash included.
 - **GRD-20** (Linux) A direct app passes the session's guard only with the direct mark and the session's own connection mark, which is set only on packets of the direct mark from a socket of the session's user. The pass comes after the DNS drops and every other-VPN rule, never applies on the tunnel, and is there only in a session that asked for it and only while its tunnel is up: before that, during a web sign-in (GRD-19) and while reconnecting the app is blocked like everything else. The mark alone opens nothing.
 - **GRD-21** (Linux) A tunnel-only app's packets leave through the tunnel, or to attached private networks when local networks are allowed, or not at all: also when the tunnel is down or lacks the address family, during a web sign-in, and after a crash of the controller. The standing guard has no pass for apps of either kind.
+- **GRD-22** OpenConnect's passes (Linux) name its user, the pinned address and the port: the profile's TCP port, and UDP 443 only for AnyConnect with DTLS allowed. A DTLS port or a host the server names gets no pass.
 
 ## 8. DNS
 
@@ -148,6 +154,7 @@ Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service
 - **RTE-3** Only the app sets routes, DNS and firewall rules. Engines and OS clients are configured not to (no remote default gateway in RAS, `install_routes = no`, Core's own TUN setup not compiled in).
 - **RTE-4** On Linux, policy rules of other software are accepted only when they match a recognised set exactly (priority, mark, mask, table, action, no other condition); before Connect the set must be complete. Any other rule refuses Connect and fails a running session. Everywhere, networks handed to another VPN are the ones pinned at Connect, and the session installs no route inside them but for its own DNS servers.
 - **RTE-5** (Linux) App marks and their table lie outside the session range, Tailscale's bits and Mullvad's mark. Their policy rules match the whole mark, exist only during a session that asked for them, and are verified with the session's: a missing or altered one fails the check. A direct app without a route gets an error, not the tunnel.
+- **RTE-6** The policy rule that takes `openconnect` outside the tunnel matches its user and the pinned address exactly, is verified with the session's other rules, and is removed with them.
 
 ## 10. Lifecycle and recovery
 
@@ -162,6 +169,7 @@ Look in `crates/core/src/connection`, and in `crates/service/src`: `executor.rs`
 - **LIF-7** A resume from sleep runs the full check (guard, routes, DNS, tunnel) at once on Windows and macOS, and within the periodic check's 5 s on Linux. It changes nothing itself: a failed check takes the usual path, with the guard kept.
 - **LIF-8** The two Linux packages that carry the controller replace each other only while no session is journaled. A package takes over only files dpkg knows as another MasterVPN package's and the unit mask such a package left; a hand-made unit, override or binary, or an administrator's mask, is refused. Removing or purging the replaced package touches nothing of the one in use.
 - **LIF-9** (Linux) Disconnect, also of a session recovered after a crash, takes the app program, rules and table away. Until then the program stays attached. A slice made anew is found by the full check or on request, and Status says so while it is not.
+- **LIF-10** The OpenConnect cookie exists only in the `openconnect` process of its session and is never stored or logged. A session signed in with a one-time code or a browser gets one attempt. `openconnect` and its relay end with the controller, however it ends.
 
 ## 11. Desktop app
 
@@ -177,6 +185,7 @@ Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `
 - **APP-8** Auto-connect never ends a session the user started, stops after a user's disconnect until the next app start or another network, makes a bounded number of attempts, and does not drop the guard of a session that had connected while lockdown is off. The user is notified once when it gives up, when it cannot act for about 30 s, and when a trusted network ends a session.
 - **APP-9** The reader of this computer's routes, rules and DNS servers runs as the user, changes and sends nothing, and bounds every count and text. Interface and domain names lose control and bidirectional characters, and damaged kernel or registry data is skipped. Only the main window receives the result, as text; it enters no log, diagnostics report or stored file.
 - **APP-10** (Linux) The WebView names an app by its desktop entry's ID. Only the backend turns an installed entry into a command: an argument list, never a shell, run by the user's own systemd as that user. It writes only its own drop-in file, for Flatpak and Snap scopes, and opens an app only after the controller has confirmed the slice. An icon is a PNG or SVG file of at most 512 KiB from the icon theme directories, or from a package's directory if the entry names a path; the WebView shows it only as an image.
+- **APP-11** A profile that needs a one-time code or a browser sign-in is never connected automatically: the app says a sign-in is needed.
 
 ## 12. Logs and diagnostics
 

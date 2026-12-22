@@ -12,7 +12,7 @@ use mastervpn_core::model::{OpenVpnWebSignIn, ReadinessCheck};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 35;
+pub const PROTOCOL_VERSION: u16 = 36;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -82,7 +82,7 @@ pub enum Command {
         profile_revision: u32,
         configuration: OpenVpnInput,
     },
-    /// IKEv2, L2TP, PPTP or SSTP; the protocol is the profile's.
+    /// Every protocol but WireGuard and OpenVPN; the profile names it.
     ConnectRemoteAccess {
         profile_id: String,
         profile_revision: u32,
@@ -272,6 +272,9 @@ pub struct RemoteAccessInput {
     pub username: Zeroizing<String>,
     #[serde(default)]
     pub password: Zeroizing<String>,
+    /// The one-time code; sent to the server at most once.
+    #[serde(default)]
+    pub code: Zeroizing<String>,
 }
 
 #[derive(Serialize, Deserialize)]

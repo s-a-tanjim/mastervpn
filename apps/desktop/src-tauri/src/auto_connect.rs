@@ -49,6 +49,10 @@ pub(crate) fn block<V: CredentialStore>(
                 if profile.unsupported_on(Platform::current()).is_some() {
                     return Some(AutoConnectBlock::Unsupported);
                 }
+                // Only the user opens a browser or has the code of the moment.
+                if profile.summary().web_sign_in.is_some() || profile.requires_code() {
+                    return Some(AutoConnectBlock::SignInNeeded);
+                }
                 profile.requires_password()
             }
         },

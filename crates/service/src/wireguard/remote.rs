@@ -1,6 +1,7 @@
-//! IKEv2, L2TP, PPTP and SSTP on Linux. strongSwan's charon, xl2tpd and pppd
-//! run as private helper processes, SSTP as a thread of this service, inside
-//! the same guard, routing table and DNS handling as the other engines.
+//! IKEv2, L2TP, PPTP, SSTP and the openconnect family on Linux. strongSwan's
+//! charon, xl2tpd, pppd and openconnect run as private helper processes, SSTP
+//! as a thread of this service, inside the same guard, routing table and DNS
+//! handling as the other engines.
 //!
 //! UNVERIFIED: the helpers' configuration, the hook and the guard's IPsec
 //! and helper rules have unit tests only; no live server has been reached.
@@ -8,18 +9,23 @@ use super::{
     Backend, EngineError,
     backend::LinuxBackend,
     domains::DomainState,
-    firewall::{GuardPolicy, GuardRemote, HelperTransport},
+    firewall::{Firewall, GuardPolicy, GuardRemote, HelperTransport, UserAddress},
     journal::{ChildRecord, Journal, RemoteRecord, SessionOwner},
-    routing,
+    routing::{self, HelperRoute},
 };
-use crate::executor::{Depth, Executor, Platform};
+use crate::{
+    executor::{Depth, Executor, Platform},
+    sign_in::{SignIn, Sites},
+};
 use mastervpn_core::{
     connection::{
-        Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, Verification,
+        Action, ConnectionManager, CounterSample, Effect, Event, ProfileRef, RetryPolicy,
+        Verification,
         model::{FailureCode, ProtectionState},
     },
+    openvpn::web_sign_in::{PageRefusal, SignInPage},
     policy::{DnsPlan, RoutePlan},
-    remote_access::{RemoteProtocol, ipv4_server},
+    remote_access::{RemoteProtocol, ipv4_server, openconnect::DTLS_PORT},
 };
 use std::{
     net::{IpAddr, SocketAddr, SocketAddrV4},
@@ -32,7 +38,9 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 mod helpers;
+mod openconnect;
 mod ppp;
+mod sign_in;
 mod sstp;
 mod strongswan;
 #[cfg(test)]
@@ -40,6 +48,9 @@ mod tests;
 
 pub(crate) use crate::remote_access::Request as Configuration;
 pub(super) use helpers::Report;
+
+/// The most a link carries, whatever the profile or server says.
+const MTU: u16 = 1400;
 
 /// How a link's settings reach the service: the hook's report, once the
 /// helper has brought the link up.
@@ -51,7 +62,8 @@ pub(super) struct Session<'a> {
     /// The routing mark of the session's own transport; also the xfrm
     /// interface id and the IPsec request id.
     pub mark: u32,
-    /// The TUN for an engine that moves the packets itself (SSTP).
+    /// The TUN for an engine that moves the packets itself (SSTP and the
+    /// openconnect family).
     pub device: Option<OwnedFd>,
 }
 
@@ -64,6 +76,15 @@ pub(super) trait Engine {
     /// carries the failure's cause, also once connected.
     async fn poll(&mut self) -> Result<Option<Report>, EngineError>;
     async fn stop(&mut self);
+    /// The web page the server waits for the user to sign in at, if any.
+    fn page(&mut self) -> Option<Result<SignInPage, PageRefusal>> {
+        None
+    }
+}
+
+/// Whether the engine moves packets between its server and a TUN of ours.
+fn moves_packets(protocol: RemoteProtocol) -> bool {
+    protocol == RemoteProtocol::Sstp || protocol.is_openconnect()
 }
 
 /// Link operations beyond the shared backend's.
@@ -83,23 +104,62 @@ pub(super) trait LinkBackend: Backend {
     ) -> Result<Option<(u32, Option<(u64, u64)>)>, EngineError>;
     /// Removes the IPsec state and policies of `reqid`.
     async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError>;
+    /// Lets a helper with its own user reach its server around the tunnel;
+    /// `remove_rules` ends it.
+    async fn route_helper(&mut self, route: HelperRoute) -> Result<(), EngineError>;
+    async fn verify_helper_route(&mut self, route: HelperRoute) -> Result<(), EngineError>;
+    /// Opens the guard for the sites of a web sign-in until `ends`.
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: Sites,
+        ends: Duration,
+    ) -> Result<(), EngineError>;
+    /// Puts the ordinary guard back, verified; nothing without a window.
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError>;
 }
 
 pub(super) fn link_name(protocol: RemoteProtocol, id: Uuid) -> String {
     let prefix = match protocol {
         RemoteProtocol::Ikev2 => "mvpi",
-        RemoteProtocol::L2tp | RemoteProtocol::Pptp | RemoteProtocol::Sstp => "mvpp",
+        _ => "mvpp",
     };
     format!("{prefix}{}", &id.simple().to_string()[..11])
 }
 
+/// What the guard lets a protocol over TLS use at its server.
+#[derive(Clone, Copy)]
+pub(super) struct TlsTransport {
+    port: u16,
+    /// Also DTLS, on its one port.
+    dtls: bool,
+    /// The user of the program that connects, when this service does not.
+    user: Option<u32>,
+}
+
+impl TlsTransport {
+    fn new(config: &Configuration) -> Option<Self> {
+        Some(Self {
+            port: config.profile.tls_port()?,
+            dtls: config
+                .profile
+                .openconnect()
+                .is_some_and(|section| !section.tls_only),
+            user: openconnect::user()
+                .filter(|_| config.protocol().is_openconnect())
+                .map(|(uid, _)| uid),
+        })
+    }
+}
+
 /// The guard for `protocol` to `server`: IKE on UDP 500 and 4500 from the
-/// session's marked sockets, and the helpers' own transports. `port` is
-/// SSTP's; the others have fixed ones.
+/// session's marked sockets, and the helpers' own transports. `tls` is for
+/// the protocols over TLS; the others have fixed ports.
 pub(super) fn guard_policy(
     protocol: RemoteProtocol,
     server: IpAddr,
-    port: Option<u16>,
+    tls: Option<TlsTransport>,
     routes: &RoutePlan,
     id: Uuid,
     domains: Option<&DomainState>,
@@ -128,14 +188,29 @@ pub(super) fn guard_policy(
             )
         }
         RemoteProtocol::Sstp => {
-            let (Some(server), Some(port)) = (ipv4_server(server), port) else {
+            let (Some(server), Some(tls)) = (ipv4_server(server), tls) else {
                 return Err(EngineError::InvalidConfiguration);
             };
             (
                 &[],
                 None,
-                vec![HelperTransport::Sstp(SocketAddrV4::new(server, port))],
+                vec![HelperTransport::Sstp(SocketAddrV4::new(server, tls.port))],
             )
+        }
+        RemoteProtocol::AnyConnect | RemoteProtocol::GlobalProtect | RemoteProtocol::Fortinet => {
+            let (Some(server), Some(tls)) = (ipv4_server(server), tls) else {
+                return Err(EngineError::InvalidConfiguration);
+            };
+            let uid = tls.user.ok_or(EngineError::HelperUnavailable)?;
+            let to = |port| UserAddress {
+                uid,
+                address: SocketAddrV4::new(server, port),
+            };
+            let mut helpers = vec![HelperTransport::OpenConnectTls(to(tls.port))];
+            if tls.dtls {
+                helpers.push(HelperTransport::OpenConnectDtls(to(DTLS_PORT)));
+            }
+            (&[], None, helpers)
         }
     };
     let policy = GuardPolicy::remote_access(
@@ -190,6 +265,10 @@ pub(super) struct Host<E: Engine, B: LinkBackend> {
     retry_ready: bool,
     dns_uncertain: bool,
     guard_armed: bool,
+    /// Where a web sign-in is kept, for a profile that has one.
+    sign_in: Option<Arc<SignIn>>,
+    /// This attempt's server named a page.
+    signing_in: bool,
 }
 
 impl<E: Engine, B: LinkBackend> Host<E, B> {
@@ -297,11 +376,14 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             let mtu = self.mtu();
             self.backend.create_xfrm(&name, self.mark(), mtu).await?;
         }
-        let device = if self.protocol == RemoteProtocol::Sstp {
+        let device = if moves_packets(self.protocol) {
             Some(self.backend.create_device(&name, self.mtu()).await?)
         } else {
             None
         };
+        if let Some(route) = self.policy.helper_route() {
+            self.backend.route_helper(route).await?;
+        }
         self.current()?;
         let session = Session {
             dir: &dir,
@@ -321,7 +403,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
     }
 
     fn mtu(&self) -> u16 {
-        1400
+        MTU
     }
 
     /// Polls the helpers; once the link is up, configures and permits it.
@@ -348,11 +430,13 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             return Ok(true);
         }
         let Some(report) = report else {
+            self.await_sign_in().await?;
             self.backend
                 .verify_guard(self.id, &self.policy, None)
                 .await?;
             return Ok(false);
         };
+        self.close_sign_in().await?;
         let name = self.link_name();
         if report.link.as_deref().is_some_and(|link| link != name) {
             return Err(EngineError::OwnershipChanged);
@@ -402,9 +486,9 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.owned(index).await?;
             self.backend.limit_mtu(index, mtu).await?;
         }
-        if matches!(self.protocol, RemoteProtocol::Ikev2 | RemoteProtocol::Sstp) {
+        if self.protocol == RemoteProtocol::Ikev2 || moves_packets(self.protocol) {
             // charon leaves its virtual addresses to us (install_virtual_ip =
-            // no), and SSTP's link is ours.
+            // no), and a link whose packets we move is ours.
             for address in &addresses {
                 self.owned(index).await?;
                 self.backend
@@ -433,6 +517,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             routes,
         });
         self.backend.tunnel_addresses(&addresses);
+        self.backend.vpn_names(&report.domains);
         if self.policy.domains().is_some() {
             self.backend
                 .start_forwarder(self.id, &self.policy, index)
@@ -509,6 +594,9 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.backend
                 .verify_routes(index, routing::table_id(self.id).get(), &routes)
                 .await?;
+            if let Some(route) = self.policy.helper_route() {
+                self.backend.verify_helper_route(route).await?;
+            }
             let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
             self.backend.verify_dns(index, &dns).await?;
         }
@@ -540,6 +628,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
 
     async fn failed(&mut self) -> Result<(), EngineError> {
         self.stop().await;
+        self.end_sign_in();
         self.backend.stop_forwarder();
         self.backend.stop_latency();
         self.journal.verify_scope()?;
@@ -555,6 +644,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
 
     async fn reconcile(&mut self, release: bool) -> Result<(), EngineError> {
         self.stop().await;
+        self.end_sign_in();
         self.link = None;
         self.retry_ready = false;
         if self.dns_uncertain && !release {
@@ -731,7 +821,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
         let protocol = config.protocol();
         let address = answers
             .into_iter()
-            .find(|address| address.is_ipv4() || protocol == RemoteProtocol::Ikev2)
+            .find(|address| address.is_ipv4() || protocol.reaches_ipv6())
             .ok_or(EngineError::EndpointResolution)?;
         config
             .server
@@ -793,7 +883,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
             let policy = match guard_policy(
                 config.protocol(),
                 server,
-                config.profile.sstp_port(),
+                TlsTransport::new(config),
                 &config.routes,
                 id,
                 domains.as_deref(),
@@ -825,6 +915,8 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
                 retry_ready: false,
                 dns_uncertain: false,
                 guard_armed: false,
+                sign_in: config.sign_in.clone(),
+                signing_in: false,
             }));
         }
         let State::Active(host) = &mut self.state else {
@@ -857,6 +949,14 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
             other_vpns: config.other_vpns.summary(),
             ..DomainState::session_routing(&config.routes, None, servers)
         })
+    }
+
+    fn retry_policy(config: &Configuration) -> RetryPolicy {
+        config.retry_policy()
+    }
+
+    fn sign_in(config: &Configuration) -> Option<&SignIn> {
+        config.sign_in.as_deref()
     }
 
     async fn execute(
@@ -915,9 +1015,21 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                     Ok(Event::TunnelStarted)
                 }
                 Action::VerifyPolicy => {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                    let limit = Duration::from_secs(45);
+                    let mut deadline = tokio::time::Instant::now() + limit;
                     loop {
-                        if host.negotiate().await.map_err(failure)? {
+                        // While the user signs in, the sign-in has its own end.
+                        if host.waits_for_sign_in() {
+                            deadline = tokio::time::Instant::now() + limit;
+                        }
+                        let waited = host.signing_in;
+                        let negotiated = host.negotiate().await.map_err(failure);
+                        if negotiated.map_err(|code| match code {
+                            FailureCode::AuthenticationRejected if waited => {
+                                FailureCode::SignInRejected
+                            }
+                            code => code,
+                        })? {
                             let statistics = host.sample().await.ok();
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true,
@@ -1026,13 +1138,17 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
 /// What one helper needs: where it may be installed, and the Debian and
 /// Ubuntu packages that install it.
 struct Need {
+    /// Present, root-owned and not writable by others.
     found: fn() -> bool,
+    /// Of a version and build that serve, once found.
+    suits: fn() -> bool,
     candidates: &'static [&'static str],
     packages: &'static [&'static str],
 }
 
 const CHARON: Need = Need {
     found: || strongswan::charon().is_ok(),
+    suits: || true,
     candidates: strongswan::CHARON,
     // The lab qualified charon with both plugin sets; the crypto plugins it
     // loads (aes, sha2, curve25519, gcm…) come from them, not from charon.
@@ -1044,28 +1160,40 @@ const CHARON: Need = Need {
 };
 const EAP_MSCHAPV2: Need = Need {
     found: || root_owned(strongswan::EAP_MSCHAPV2),
+    suits: || true,
     candidates: strongswan::EAP_MSCHAPV2,
     packages: &["libcharon-extauth-plugins"],
 };
 const EAP_IDENTITY: Need = Need {
     found: || root_owned(strongswan::EAP_IDENTITY),
+    suits: || true,
     candidates: strongswan::EAP_IDENTITY,
     packages: &["libcharon-extra-plugins"],
 };
 const PPPD: Need = Need {
     found: || ppp::pppd().is_ok(),
+    suits: || true,
     candidates: ppp::PPPD,
     packages: &["ppp"],
 };
 const XL2TPD: Need = Need {
     found: || ppp::xl2tpd().is_ok(),
+    suits: || true,
     candidates: ppp::XL2TPD,
     packages: &["xl2tpd"],
 };
 const PPTP: Need = Need {
     found: || ppp::pptp().is_ok(),
+    suits: || true,
     candidates: ppp::PPTP,
     packages: &["pptp-linux"],
+};
+
+const OPENCONNECT: Need = Need {
+    found: || openconnect::openconnect().is_ok(),
+    suits: openconnect::usable,
+    candidates: openconnect::OPENCONNECT,
+    packages: &["openconnect"],
 };
 
 /// A plugin charon loads: present, root-owned and not writable by others.
@@ -1079,7 +1207,7 @@ fn root_owned(candidates: &[&str]) -> bool {
 }
 
 /// What each protocol with an engine here needs, in the order the UI lists them.
-const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 4] = [
+const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 7] = [
     (
         mastervpn_core::model::Protocol::IKEv2,
         &[&CHARON, &EAP_MSCHAPV2, &EAP_IDENTITY],
@@ -1091,16 +1219,39 @@ const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 4] = [
     (mastervpn_core::model::Protocol::PPTP, &[&PPPD, &PPTP]),
     // This service's own client.
     (mastervpn_core::model::Protocol::SSTP, &[]),
+    (mastervpn_core::model::Protocol::AnyConnect, &[&OPENCONNECT]),
+    (
+        mastervpn_core::model::Protocol::GlobalProtect,
+        &[&OPENCONNECT],
+    ),
+    (mastervpn_core::model::Protocol::Fortinet, &[&OPENCONNECT]),
 ];
+
+impl Need {
+    fn state(&self) -> Installed {
+        if !(self.found)() {
+            Installed::No
+        } else if (self.suits)() {
+            Installed::Yes
+        } else {
+            Installed::Unsuitable
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Installed {
+    Yes,
+    Unsuitable,
+    No,
+}
 
 /// The protocols whose helpers are installed, and why each of the others is
 /// not. Cheap enough to run for every status.
 pub(crate) fn availability() -> crate::Availability {
-    assess(
-        &NEEDS,
-        |need| (need.found)(),
-        |path| std::path::Path::new(path).exists(),
-    )
+    assess(&NEEDS, Need::state, |path| {
+        std::path::Path::new(path).exists()
+    })
 }
 
 /// A helper that is present but refused is reported by its path, since a
@@ -1108,18 +1259,29 @@ pub(crate) fn availability() -> crate::Availability {
 /// each, in order.
 fn assess(
     table: &[(mastervpn_core::model::Protocol, &[&Need])],
-    found: impl Fn(&Need) -> bool,
+    state: impl Fn(&Need) -> Installed,
     exists: impl Fn(&str) -> bool,
 ) -> crate::Availability {
     use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
     for (protocol, needs) in table {
         let mut packages: Vec<String> = Vec::new();
-        let mut untrusted = None;
-        for need in needs.iter().filter(|need| !found(need)) {
+        let mut refused = None;
+        for need in *needs {
+            let state = state(need);
+            if state == Installed::Yes {
+                continue;
+            }
             match need.candidates.iter().find(|candidate| exists(candidate)) {
                 Some(path) => {
-                    untrusted.get_or_insert_with(|| (*path).to_string());
+                    refused.get_or_insert_with(|| {
+                        let path = (*path).to_string();
+                        if state == Installed::Unsuitable {
+                            UnavailableReason::UnsuitableHelper { path }
+                        } else {
+                            UnavailableReason::UntrustedHelper { path }
+                        }
+                    });
                 }
                 None => {
                     for package in need.packages {
@@ -1130,8 +1292,8 @@ fn assess(
                 }
             }
         }
-        let reason = match untrusted {
-            Some(path) => UnavailableReason::UntrustedHelper { path },
+        let reason = match refused {
+            Some(reason) => reason,
             None if packages.is_empty() => {
                 result.available.push(protocol.clone());
                 continue;
@@ -1147,7 +1309,8 @@ fn assess(
 }
 
 /// The production factory: strongSwan for IKEv2 and L2TP's IPsec, pppd for
-/// their PPP, pptp for PPTP and the service itself for SSTP.
+/// their PPP, pptp for PPTP, the service itself for SSTP and openconnect for
+/// its family.
 struct Helpers;
 
 impl Factory for Helpers {
@@ -1157,7 +1320,7 @@ impl Factory for Helpers {
     }
 }
 
-/// The IKEv2, L2TP, PPTP and SSTP controller. Restores a saved session's owner
+/// The remote-access controller. Restores a saved session's owner
 /// without parsing credentials or starting helpers.
 pub(crate) fn controller(
     owner: u32,
@@ -1174,11 +1337,25 @@ pub(crate) fn controller(
         .map_err(|_| EngineError::IsolationRequired)?;
     let root = deployment.remote_journal();
     let journal = Journal::open_remote(root)?;
+    let left = journal
+        .record()
+        .and_then(|record| Some((record.device_id, record.guard.clone()?)));
     let (_cancel, cancelled) = watch::channel(false);
-    let backend = LinuxBackend::for_recovery(cancelled)?;
+    let backend = LinuxBackend::for_recovery(cancelled.clone())?;
     let (platform, manager) =
         RemotePlatform::new(owner, backend, journal, root.to_path_buf(), Helpers)?;
     let (handle, executor) = Executor::with_manager(owner, platform, manager)
         .map_err(|_| EngineError::SessionOwnership)?;
-    Ok((handle, tokio::spawn(executor.run_with_network_changes())))
+    Ok((
+        handle,
+        tokio::spawn(async move {
+            // A sign-in window ends with the controller that opened it.
+            if let Some((id, policy)) = left {
+                Firewall::new(cancelled)
+                    .restore_after_sign_in(id, &policy)
+                    .await;
+            }
+            executor.run_with_network_changes().await
+        }),
+    ))
 }

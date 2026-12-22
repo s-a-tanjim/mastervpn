@@ -165,7 +165,8 @@ class Expectations(unittest.TestCase):
         self.assertIsNone(limit("chr", "peer", "sstp", "other-name"))
         self.assertIsNone(limit("chr", "openwrt", "ikev2-eap", "split-dns"))
         for skipped in (("chr", "peer", "sstp", "relay"), ("chr", "peer", "openvpn", "split-dns"), ("chr", "peer", "openvpn-tcp", "clock-jump"),
-                        ("peer", "openwrt", "pptp", "router-full"), ("peer", "peer", "wireguard", "hairpin"), ("chr", "openwrt", "wireguard", "hairpin")):
+                        ("peer", "openwrt", "pptp", "router-full"), ("peer", "peer", "wireguard", "hairpin"), ("chr", "openwrt", "wireguard", "hairpin"),
+                        ("chr", "peer", "anyconnect", "connect")):
             with self.subTest(skipped=skipped):
                 self.assertTrue(limit(*skipped))
 

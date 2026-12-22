@@ -267,6 +267,8 @@ export function unavailableTag(reason: UnavailableReason | undefined): string {
       return "Engine not loaded";
     case "untrustedHelper":
       return "Unsafe permissions";
+    case "unsuitableHelper":
+      return "Unsuitable version";
     default:
       return "Unavailable";
   }
@@ -282,6 +284,8 @@ export function unavailableText(
       return `${protocol} needs ${reason.packages.join(", ")}.`;
     case "untrustedHelper":
       return untrustedText(reason.path);
+    case "unsuitableHelper":
+      return unsuitableText(reason.path);
     case "notInBuild":
       return `${protocol} is not in this build.`;
     case "engineNotLoaded":
@@ -291,6 +295,9 @@ export function unavailableText(
 
 const untrustedText = (path: string) =>
   `${path} must be owned by root and not writable by others.`;
+
+const unsuitableText = (path: string) =>
+  `${path} must be version 9.1 or newer, built with GnuTLS.`;
 
 /**
  * What to do, beside a tag that already names the state: nothing for missing
@@ -302,6 +309,8 @@ export function unavailableRemedy(
   switch (reason?.kind) {
     case "untrustedHelper":
       return untrustedText(reason.path);
+    case "unsuitableHelper":
+      return unsuitableText(reason.path);
     case "engineNotLoaded":
       return "Reinstall MasterVPN.";
     default:

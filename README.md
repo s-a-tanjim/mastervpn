@@ -16,13 +16,16 @@ A rich desktop VPN client with custom routing support.
 | L2TP/IPsec  | Works          | Works          | In development |
 | PPTP        | Works          | Works          | CI only        |
 | SSTP        | In development | In development | In development |
+| AnyConnect  | In development | No             | No             |
+| GlobalProtect, Fortinet | Untested | No       | No             |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs. MFA prompts, sleep/wake and servers beyond the test servers are not yet qualified.
 - **CI only:** passes a smoke test against a local peer on a hosted Mac.
 - **In development:** written and unit-tested, never connected to a server.
+- **Untested:** written, with no server to test against.
 - PPTP is insecure; use it only when nothing else is offered.
-- On Linux, IKEv2, L2TP and PPTP need strongSwan, xl2tpd and pptp packages that MasterVPN does not install; the app shows the command for what is missing.
-- Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [IKEv2, L2TP, PPTP and SSTP](docs/remote-access.md).
+- On Linux, IKEv2, L2TP, PPTP, AnyConnect, GlobalProtect and Fortinet need strongSwan, xl2tpd, pptp and openconnect packages that MasterVPN does not install; the app shows the command for what is missing.
+- Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [remote access](docs/remote-access.md).
 - Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows both pass in the VM.
 
 ## Install or update
@@ -51,7 +54,7 @@ The package installs the desktop app and the MasterVPN service, which owns route
 
 ## Use it
 
-1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add IKEv2, L2TP, PPTP or SSTP**. Keys and passwords go to the system keychain.
+1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add server**. Keys and passwords go to the system keychain.
 2. **Connect** with your saved routing map, all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations.
 3. **Route** (optional). On **Routing**, send hostnames, networks or [service groups](docs/routing-groups.md) through the tunnel, a specific profile or direct ([routing map](docs/routing-map.md)). On Linux, chosen apps can have an exit of their own.
 

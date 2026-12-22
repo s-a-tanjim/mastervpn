@@ -109,7 +109,7 @@ pub(super) struct GuardPolicy {
     tunnel_addresses: Vec<IpAddr>,
 }
 
-/// What an IKEv2, L2TP or PPTP session adds to the guard.
+/// What a remote-access session adds to the guard.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct GuardRemote {
@@ -138,17 +138,60 @@ pub(super) enum HelperTransport {
     /// from root. No rule marks it, so other programs' connections to that
     /// address and port stay in the tunnel.
     Sstp(SocketAddrV4),
+    /// openconnect's TLS connections, accepted from its own user alone. No
+    /// rule marks them: a routing rule for that user keeps them out of the
+    /// tunnel (`routing::HelperRoute`).
+    OpenConnectTls(UserAddress),
+    /// Its DTLS, on UDP.
+    OpenConnectDtls(UserAddress),
+}
+
+/// Where one user's sockets may connect to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct UserAddress {
+    /// Never root, whose sockets the other helpers' rules admit.
+    pub uid: u32,
+    pub address: SocketAddrV4,
 }
 
 impl HelperTransport {
     /// Whether a rule marks it, for a program that cannot mark its sockets.
     fn marked(&self) -> bool {
-        !matches!(self, Self::Sstp(_))
+        !matches!(
+            self,
+            Self::Sstp(_) | Self::OpenConnectTls(_) | Self::OpenConnectDtls(_)
+        )
+    }
+    /// The user whose sockets alone it is, when that is not root.
+    fn user(&self) -> Option<u32> {
+        match self {
+            Self::OpenConnectTls(user) | Self::OpenConnectDtls(user) => Some(user.uid),
+            _ => None,
+        }
+    }
+    /// What its packets carry and other programs' do not: the session's
+    /// mark, or its user.
+    fn sender(&self, id: Uuid) -> Value {
+        match self.user() {
+            Some(uid) => equal(meta("skuid"), json!(uid)),
+            None => equal(meta("mark"), json!(routing::table_id(id).get())),
+        }
     }
     fn address(&self) -> Ipv4Addr {
         match self {
             Self::L2tp(address) | Self::PptpControl(address) | Self::Sstp(address) => *address.ip(),
+            Self::OpenConnectTls(user) | Self::OpenConnectDtls(user) => *user.address.ip(),
             Self::Gre(address) => *address,
+        }
+    }
+    fn port(&self) -> Option<u16> {
+        match self {
+            Self::L2tp(address) | Self::PptpControl(address) | Self::Sstp(address) => {
+                Some(address.port())
+            }
+            Self::OpenConnectTls(user) | Self::OpenConnectDtls(user) => Some(user.address.port()),
+            Self::Gre(_) => None,
         }
     }
     /// The match after the destination address: a port or GRE.
@@ -158,6 +201,12 @@ impl HelperTransport {
             Self::PptpControl(address) | Self::Sstp(address) => {
                 equal(payload("tcp", "dport"), json!(address.port()))
             }
+            Self::OpenConnectTls(user) => {
+                equal(payload("tcp", "dport"), json!(user.address.port()))
+            }
+            Self::OpenConnectDtls(user) => {
+                equal(payload("udp", "dport"), json!(user.address.port()))
+            }
             Self::Gre(_) => equal(meta("l4proto"), json!(GRE)),
         }
     }
@@ -166,6 +215,12 @@ impl HelperTransport {
             Self::L2tp(address) => equal(payload("udp", "sport"), json!(address.port())),
             Self::PptpControl(address) | Self::Sstp(address) => {
                 equal(payload("tcp", "sport"), json!(address.port()))
+            }
+            Self::OpenConnectTls(user) => {
+                equal(payload("tcp", "sport"), json!(user.address.port()))
+            }
+            Self::OpenConnectDtls(user) => {
+                equal(payload("udp", "sport"), json!(user.address.port()))
             }
             Self::Gre(_) => equal(meta("l4proto"), json!(GRE)),
         }
@@ -329,8 +384,19 @@ impl GuardPolicy {
         self.remote.as_ref()
     }
 
-    /// The server assigns DNS after the guard is armed (OpenVPN, IKEv2,
-    /// L2TP, PPTP): off-tunnel DNS is blocked from the start.
+    /// How a helper that runs as its own user reaches its server.
+    pub fn helper_route(&self) -> Option<routing::HelperRoute> {
+        let helpers = &self.remote.as_ref()?.helpers;
+        helpers.iter().find_map(|helper| {
+            Some(routing::HelperRoute {
+                uid: helper.user()?,
+                server: helper.address(),
+            })
+        })
+    }
+
+    /// The server assigns DNS after the guard is armed (OpenVPN and the
+    /// remote-access protocols): off-tunnel DNS is blocked from the start.
     fn server_assigned(&self) -> bool {
         self.is_openvpn() || self.remote.is_some()
     }
@@ -463,7 +529,8 @@ impl GuardPolicy {
                         address.is_unspecified()
                             || address.is_multicast()
                             || address.is_broadcast()
-                            || matches!(helper, HelperTransport::L2tp(a) | HelperTransport::PptpControl(a) | HelperTransport::Sstp(a) if a.port() == 0)
+                            || helper.port() == Some(0)
+                            || helper.user() == Some(0)
                     })
             })
             || self.destinations.len() > MAX_ROUTES
@@ -592,16 +659,16 @@ impl GuardPolicy {
                 if matches!(helper, HelperTransport::L2tp(_)) {
                     continue;
                 }
-                rule(
-                    "transport",
-                    vec![
-                        equal(meta("mark"), json!(routing::table_id(id).get())),
-                        equal(payload("ip", "daddr"), json!(helper.address().to_string())),
-                        helper.protocol(),
-                        equal(meta("skuid"), json!(0)),
-                        json!({"accept": null}),
-                    ],
-                );
+                let mut expressions = vec![
+                    helper.sender(id),
+                    equal(payload("ip", "daddr"), json!(helper.address().to_string())),
+                    helper.protocol(),
+                ];
+                if helper.user().is_none() {
+                    expressions.push(equal(meta("skuid"), json!(0)));
+                }
+                expressions.push(json!({"accept": null}));
+                rule("transport", expressions);
             }
             if let Some(reqid) = remote.reqid {
                 rule(
@@ -1055,7 +1122,7 @@ impl GuardPolicy {
             for helper in self.remote.iter().flat_map(|remote| &remote.helpers) {
                 let mut expressions = Vec::new();
                 if sent {
-                    expressions.push(equal(meta("mark"), json!(routing::table_id(id).get())));
+                    expressions.push(helper.sender(id));
                 }
                 expressions.extend([
                     equal(payload("ip", address), json!(helper.address().to_string())),
@@ -1323,22 +1390,28 @@ impl GuardPolicy {
             "loopback",
             vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
         );
-        // SSTP is the helper whose port the user chooses.
-        let sstp = self.remote.iter().flat_map(|remote| &remote.helpers);
-        let sstp = sstp.filter_map(|helper| match helper {
-            HelperTransport::Sstp(address) => Some(SocketAddr::V4(*address)),
+        let endpoints = self.endpoints.iter().map(|endpoint| {
+            let mark = equal(meta("mark"), json!(routing::table_id(id).get()));
+            (mark, endpoint.ip(), endpoint.port())
+        });
+        // SSTP and openconnect are the helpers whose port the user chooses.
+        let helpers = self.remote.iter().flat_map(|remote| &remote.helpers);
+        let helpers = helpers.filter_map(|helper| match helper {
+            HelperTransport::Sstp(_) | HelperTransport::OpenConnectTls(_) => {
+                Some((helper.sender(id), helper.address().into(), helper.port()?))
+            }
             _ => None,
         });
-        for endpoint in self.endpoints.iter().copied().chain(sstp) {
-            if !DNS_PORTS.iter().any(|(_, port)| *port == endpoint.port()) {
+        for (sender, address, port) in endpoints.chain(helpers) {
+            if !DNS_PORTS.iter().any(|(_, dns)| *dns == port) {
                 continue;
             }
-            let family = if endpoint.is_ipv4() { "ip" } else { "ip6" };
+            let family = if address.is_ipv4() { "ip" } else { "ip6" };
             rule(
                 "transport",
                 vec![
-                    equal(meta("mark"), json!(routing::table_id(id).get())),
-                    equal(payload(family, "daddr"), json!(endpoint.ip().to_string())),
+                    sender,
+                    equal(payload(family, "daddr"), json!(address.to_string())),
                     json!({"accept": null}),
                 ],
             );

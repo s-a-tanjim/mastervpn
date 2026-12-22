@@ -50,7 +50,8 @@ class NetworkArchive(unittest.TestCase):
         unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
         self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
         self.assertNotIn('EnvironmentFile', unit)
-        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_BPF\n', unit)
+        self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW '
+                      'CAP_SETUID CAP_SETGID CAP_KILL CAP_BPF\n', unit)
         self.assertIn('DeviceAllow=/dev/net/tun rw', unit)
         self.assertIn('DeviceAllow=/dev/ppp rw', unit)
         self.assertIn('SystemCallArchitectures=native\n', unit)
@@ -71,12 +72,22 @@ class NetworkArchive(unittest.TestCase):
             link = self.files[f'usr/lib/mastervpn/{name}'][0]
             self.assertTrue(link.issym())
             self.assertEqual(link.linkname, 'remote-hook')
+        report = self.files[f'usr/lib/mastervpn/{package.OPENCONNECT_REPORT}'][0]
+        self.assertTrue(report.issym())
+        self.assertEqual(report.linkname, 'mastervpn-service')
+        # The user openconnect runs as exists before the controller starts.
+        users = self.files['usr/lib/sysusers.d/mastervpn.conf'][1].decode()
+        engine = (package.ROOT / 'crates/service/src/wireguard/remote/openconnect.rs').read_text()
+        self.assertIn('\nu mastervpn-openconnect - ', users)
+        self.assertIn('const USER: &str = "mastervpn-openconnect";', engine)
+        postinst = self.control['postinst'][1].decode()
+        self.assertLess(postinst.index('systemd-sysusers mastervpn.conf'), postinst.index('\n        start_service\n'))
         control = self.control['control'][1].decode()
         self.assertIn('Package: mastervpn-controller\n', control)
         for relation in ('Conflicts', 'Replaces'):
             self.assertIn(f'{relation}: mastervpn, mastervpn-controller-dev\n', control)
         self.assertIn('Suggests: charon-systemd, ', control)
-        self.assertIn('xl2tpd, ppp, pptp-linux\n', control)
+        self.assertIn('xl2tpd, ppp, pptp-linux, openconnect\n', control)
         self.assertNotIn('Recommends:', control)
         for dependency in ('wireguard-tools', 'nftables', 'systemd-resolved', 'polkitd', 'liblz4'):
             self.assertIn(dependency, control)

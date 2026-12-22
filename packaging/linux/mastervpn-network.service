@@ -36,11 +36,15 @@ NoNewPrivileges=yes
 # NET_BIND_SERVICE: domain rules' DNS forwarder listens on port 53 of a
 # per-session loopback address (127.77.x.y), the tunnel link's only resolver.
 # NET_RAW: pptp's GRE socket, for PPTP connections.
+# SETUID, SETGID: start openconnect as its own user, which has no capability.
+# Every helper's seccomp filter refuses a change to any user but root.
+# KILL: without it root cannot signal that user's process, on Disconnect or as
+# the parent-death signal when the controller dies.
 # BPF: with NET_ADMIN, loads the one constant program that marks the sockets
 # of apps with an exit of their own, and puts it on their user's slice. Only
 # the controller can use it: every helper starts under a seccomp filter that
 # refuses bpf(2).
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_BPF
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_SETUID CAP_SETGID CAP_KILL CAP_BPF
 AmbientCapabilities=
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw

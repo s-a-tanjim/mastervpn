@@ -124,5 +124,6 @@ pub fn from_sswan(text: &str) -> Result<Document, ImportError> {
         }),
         l2tp: None,
         sstp: None,
+        openconnect: None,
     })
 }

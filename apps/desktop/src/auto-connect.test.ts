@@ -737,6 +737,7 @@ describe("choices", () => {
     expect(offered("IKEv2", true)).toEqual(["map", "full", "ipv4"]);
     expect(offered("PPTP")).toEqual(["ipv4"]);
     expect(offered("SSTP")).toEqual(["ipv4"]);
+    expect(offered("AnyConnect")).toEqual(["full", "ipv4"]);
   });
 
   it("names why a profile cannot connect on its own", () => {
@@ -840,6 +841,7 @@ describe("choices", () => {
     expect(remote).toMatchObject({
       destinations: ["0.0.0.0/0"],
       domains: null,
+      code: "",
       rememberCredentials: false,
     });
     expect("remote" in remote || "response" in remote).toBe(false);

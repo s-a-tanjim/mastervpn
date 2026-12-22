@@ -957,3 +957,41 @@ fn rules_for_apps_are_foreign_without_their_session_and_exact() {
         assert!(!owns_app_rule(&inverted, mode));
     }
 }
+
+#[test]
+fn a_helpers_route_is_recognised_only_as_it_was_made() {
+    type Alter = fn(&mut RuleMessage);
+    let route = HelperRoute {
+        uid: 990,
+        server: "203.0.113.10".parse().unwrap(),
+    };
+    let rule = route.message();
+    assert_eq!(HelperRoute::read(&rule), Some(route));
+    assert!(of_session(&rule, 1234));
+    // Before the session's rule, or the helper's packets would enter the tunnel.
+    assert!(
+        rule.attributes
+            .contains(&RuleAttribute::Priority(PRIORITY - 1))
+    );
+    // Unlisted, it is another program's rule and stops a session.
+    let mut rules = default_rules(AddressFamily::Inet);
+    assert!(accepted(rules.iter(), true));
+    rules.push(rule.clone());
+    assert!(!accepted(rules.iter(), true));
+    let alterations: [Alter; 7] = [
+        |rule| rule.header.dst_len = 24,
+        |rule| rule.header.flags = RuleFlags::Invert,
+        |rule| rule.header.action = RuleAction::Unreachable,
+        |rule| rule.attributes[1] = RuleAttribute::Table(100),
+        |rule| rule.attributes[2] = RuleAttribute::Priority(PRIORITY),
+        |rule| {
+            rule.attributes[3] = RuleAttribute::UidRange(RuleUidRange { start: 0, end: 990 });
+        },
+        |rule| rule.attributes.push(RuleAttribute::FwMark(1)),
+    ];
+    for (index, alter) in alterations.iter().enumerate() {
+        let mut altered = rule.clone();
+        alter(&mut altered);
+        assert_eq!(HelperRoute::read(&altered), None, "{index}");
+    }
+}

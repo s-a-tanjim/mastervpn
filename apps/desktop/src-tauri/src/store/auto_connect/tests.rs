@@ -368,6 +368,23 @@ fn a_profile_qualifies_only_when_nothing_has_to_be_typed() {
     store.remember_login(&web.id, "user", "pass").unwrap();
     assert_eq!(block(&store, &web), Some(AutoConnectBlock::SignInNeeded));
 
+    // Nor can a saved login hold the one-time code of the moment.
+    let code = parse_import(
+        r#"{"format":"mastervpn-remote-access","version":1,"protocol":"GlobalProtect",
+            "server":"vpn.example.com","openconnect":{"port":443,"signIn":"passwordAndCode"}}"#
+            .to_owned()
+            .into(),
+    )
+    .unwrap();
+    let code = store.save("Code", &code, true).unwrap();
+    store.remember_login(&code.id, "user", "pass").unwrap();
+    let blocked = if cfg!(target_os = "linux") {
+        AutoConnectBlock::SignInNeeded
+    } else {
+        AutoConnectBlock::Unsupported
+    };
+    assert_eq!(block(&store, &code), Some(blocked));
+
     // What the keychain returns is not what was saved.
     let cut = crate::store::secret_text::encode("[Interface]");
     store.vault.save_login(&password.id, &cut).unwrap();

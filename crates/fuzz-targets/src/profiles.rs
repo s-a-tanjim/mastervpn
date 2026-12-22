@@ -237,7 +237,7 @@ fn check_proxy(profile: &ImportedProfile) {
     }
 }
 
-/// Input: a MasterVPN IKEv2, L2TP, PPTP or SSTP document, or a `.sswan` file.
+/// Input: a MasterVPN remote-access document, or a `.sswan` file.
 pub fn remote_access_profile(data: &[u8]) -> bool {
     let Ok(source) = std::str::from_utf8(data) else {
         return false;
@@ -261,6 +261,21 @@ fn check_remote_access(profile: &RemoteAccessProfile) {
         // Windows would leave out either check, so it refuses both.
         let refused = profile.unsupported_on(Platform::Windows).is_some();
         assert!(refused || (own.is_empty() && pin.is_none()));
+    }
+    if let Some(section) = profile.openconnect() {
+        assert!(profile.protocol().is_openconnect());
+        // Each value is one line of openconnect's configuration file.
+        for value in [&section.path, &section.auth_group, &section.public_key_pin]
+            .into_iter()
+            .flatten()
+        {
+            assert!(displayable(value) && !value.is_empty() && value.trim() == value);
+        }
+        if let Some(pin) = &section.public_key_pin {
+            assert!(pin.starts_with("pin-sha256:") && pin.len() == 55);
+            assert!(profile.ca_certificates().is_empty());
+        }
+        assert!(section.tls_only || profile.protocol() == RemoteProtocol::AnyConnect);
     }
     for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
         let _ = profile.unsupported_on(platform);

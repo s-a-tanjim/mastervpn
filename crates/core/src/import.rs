@@ -200,8 +200,14 @@ pub fn parse_import_with(
     if is_wireguard(&source) {
         parse_profile(source).map(ImportedProfile::WireGuard)
     } else if remote_access::is_json(&source) {
-        RemoteAccessProfile::parse_with(source, consents.legacy_crypto)
-            .map(|profile| ImportedProfile::RemoteAccess(Box::new(profile)))
+        let mut profile = RemoteAccessProfile::parse_with(source, consents.legacy_crypto)?;
+        // A site approved while signing in is kept with the consents only.
+        if let Some(web) = &consents.web_sign_in
+            && profile.summary().web_sign_in.as_ref() != Some(web)
+        {
+            profile = profile.with_sign_in_sites(&web.sites)?;
+        }
+        Ok(ImportedProfile::RemoteAccess(Box::new(profile)))
     } else {
         OpenVpnProfile::parse_with(source, consents).map(ImportedProfile::OpenVpn)
     }

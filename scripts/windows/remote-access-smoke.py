@@ -172,7 +172,7 @@ def exact(stream, size):
 
 
 def request(command):
-    body = json.dumps({"protocolVersion": 35, "requestId": 19, "command": command}).encode()
+    body = json.dumps({"protocolVersion": 36, "requestId": 19, "command": command}).encode()
     with open(PIPE, "r+b", buffering=0) as pipe:
         pipe.write(struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(pipe, 4))[0]

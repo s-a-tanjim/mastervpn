@@ -318,7 +318,8 @@ impl WindowsRemote {
         }
         let protocol = config.protocol();
         self.protocol = Some(protocol);
-        let entry = plan::entry_plan(protocol, &target.phone);
+        let entry = plan::entry_plan(protocol, &target.phone)
+            .ok_or(FailureCode::UnsupportedConfiguration)?;
         ras::write_entry(&self.phonebook, &entry).map_err(failed("Writing the phonebook"))?;
         if let Some(psk) = config.profile.l2tp_psk() {
             ras::set_psk(&self.phonebook, psk).map_err(failed("Storing the pre-shared key"))?;
@@ -835,6 +836,7 @@ mod tests {
             dns: None,
             username: Zeroizing::new("alice".into()),
             password: Zeroizing::new("secret".into()),
+            code: Zeroizing::default(),
         };
         RemoteAccessConfiguration::parse(input, &[], Platform::Windows).unwrap()
     }

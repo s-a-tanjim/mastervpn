@@ -64,6 +64,7 @@ replays! {
     host_edit,
     ipc_reply,
     ipc_request,
+    openconnect_report,
     openvpn_profile,
     openvpn_records,
     openvpn_sign_in,

@@ -1,6 +1,6 @@
-# IKEv2, L2TP, PPTP and SSTP
+# IKEv2, L2TP, PPTP, SSTP and OpenConnect
 
-One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP, whose cases have not run yet; macOS has never reached a server, and its open questions are listed under it.
+One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP and AnyConnect, whose cases have not run yet; macOS has never reached a server, and its open questions are listed under it.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
@@ -8,12 +8,13 @@ One engine per platform runs these protocols under the same controller, guard, r
 | L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration |
 | PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun |
 | SSTP | [`crates/sstp`](#sstp-client) on a TUN | RAS | [`crates/sstp`](#sstp-client) on a utun |
+| AnyConnect (also ocserv), GlobalProtect, Fortinet SSL VPN | [`openconnect`](#openconnect) as its own user | No | No |
 
 Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
 
 ## Qualification
 
-`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec, PPTP and SSTP (`sstp-peer.py`) servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. WireGuard and OpenVPN servers run beside them. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`; in namespace mode `router on|off` puts a NAT router with two uplinks before the client, `uplink a|b v4|v6|dual|none [HOST]` chooses one, and `wg-peer` makes the WireGuard server forget the client; `mppe 128|40|none` sets what the PPTP server takes. Run only in disposable VMs.
+`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec, PPTP, SSTP (`sstp-peer.py`) and AnyConnect (`ocserv`, and `anyconnect-sso-peer.py` for the browser sign-in; namespace mode only) servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. WireGuard and OpenVPN servers run beside them. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`, `ocserv NAME restart`; in namespace mode `router on|off` puts a NAT router with two uplinks before the client, `uplink a|b v4|v6|dual|none [HOST]` chooses one, and `wg-peer` makes the WireGuard server forget the client; `mppe 128|40|none` sets what the PPTP server takes. Run only in disposable VMs.
 
 - Linux: `scripts/linux/remote-access-smoke.py`, as root.
 - Windows: `scripts/windows/remote-access-smoke.py`, as LocalSystem (it imports the lab CA into the machine's roots and a hosts line for the server name, and reaches the server VM over SSH).
@@ -22,10 +23,10 @@ Cases per protocol, each ending with a check that nothing of the session remains
 
 - `connect`, `full`: split and full tunnel. The inside page arrives through the tunnel, the internet page shows the expected exit, and a capture shows name lookups only at the tunnel's resolver (Linux: port 53 and 853 on the underlay links; Windows: 53, 853, 5353 and 5355 on every adapter, and at the server).
 - `wrong-secret`, `wrong-psk`, `untrusted-ca`: `authenticationRejected` or `certificateRejected`.
-- `other-name` (SSTP): a trusted certificate for another name is `certificateRejected`. `revocation` (Windows): so is one whose revocation list cannot be fetched.
+- `other-name` (SSTP, AnyConnect): a trusted certificate for another name is `certificateRejected`. `revocation` (Windows): so is one whose revocation list cannot be fetched.
 - `pin`, `sha1-only` (SSTP on Linux): a pinned certificate connects without a CA and another one is refused; a server with only the SHA-1 crypto binding is `unsupportedConfiguration`.
 - `relay` (SSTP): a relay with its own valid certificate for the server's name gets no tunnel: it rewrites the crypto binding for the real server, which refuses its MAC.
-- `permit` (Windows), `leak` (Linux) (SSTP): another program cannot reach the server's port outside a full tunnel; on Linux a capture shows only the one TLS connection leaving.
+- `permit` (Windows), `leak` (Linux) (SSTP, AnyConnect): another program cannot reach the server's ports outside a full tunnel; on Linux a capture shows only the VPN's own TLS and DTLS connections leaving.
 - `server-down`: full tunnel, then the server stops answering while the direct path stays open. Nothing leaves outside the tunnel, protection stays on, traffic returns.
 - `disconnect-while-connecting`.
 - `controller-crash` (Windows `service-crash`): full tunnel, then the controller is killed. Nothing leaves outside the tunnel while it is down or recovering; Disconnect cleans up.
@@ -33,7 +34,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `transfer`: an 8 MiB download arrives whole.
 - `rekey` (IKEv2, L2TP): the server rekeys; the session stays connected and traffic continues.
 - `--nat` repeats connect, full, server-down, transfer and rekey for the IPsec protocols and requires ESP in UDP 4500.
-- `far-server` (Windows, and SSTP on Linux; `far-server-v6` for WireGuard and OpenVPN): full tunnel to the servers on an address behind the lab gateway (198.18.0.2, 2001:db8:98::2), which the tunnel's own routes cover, so the carriers pass only through the guard's server permit. Each server answers on that address too.
+- `far-server` (Windows, and SSTP and AnyConnect on Linux; `far-server-v6` for WireGuard and OpenVPN): full tunnel to the servers on an address behind the lab gateway (198.18.0.2, 2001:db8:98::2), which the tunnel's own routes cover, so the carriers pass only through the guard's server permit. Each server answers on that address too.
 - `neighbour`: a host of the attached network sends packets to the tunnel's address through this computer's own. Linux: echo requests, TCP and ARP or neighbour solicitations, IPv4 and IPv6, on a split and a full tunnel; none is answered, to it or into the tunnel. Windows: no interface has `WeakHostReceive` on, and a listening program is reached at the lab card's address only.
 - `split-dns`, `split-dns-full`, `split-dns-v6`, `split-dns-map` (Linux): the VPN's names are asked only at its resolver, the network's only there and the rest as the map says, with a resolver inside the tunnel's network, behind a host route, or on IPv6. Captures on both exits, and DNS that programs send themselves is blocked. `plain-resolv-conf`: without systemd-resolved the session refuses and blocks.
 - `router-full`, `router-full-v6` (Linux): full tunnel through a NAT router to a server on a far network, IPv6 inside too. Only the carrier leaves, IPsec in UDP 4500; packets of the full MTU and fragments arrive; a rekey does not interrupt.
@@ -41,8 +42,15 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `resume`, `resume-changed`, `resume-lockdown`, `clock-jump` (Linux): the controller is frozen, or the clock jumps 8 h. That stands in for sleep as the controller sees it, not for what the kernel does. `suspend` (needs `--suspend`) puts the VM to sleep.
 - `gateway-change` (Windows): learned direct routes follow the network's new gateway. `os-doh`, `os-doh-split`, `os-doh-tunnel`: Windows' own DNS over HTTPS leaves only through the tunnel.
 - `no-encryption`, `weak-encryption` (PPTP on Linux): a server without MPPE, or with 40 bits only, is `unsupportedConfiguration`.
+- AnyConnect on Linux ([`openconnect_cases.py`](../scripts/linux/openconnect_cases.py)):
+  - `one-time-code`: a wrong code is refused, a right one connects and is never sent again. `group`: the profile's group is used, and one the user is not in is refused.
+  - `pushed-routes`, `hostile-pushes`: routes the server adds or leaves out, hundreds of them, an overlong domain and a banner change nothing; a DTLS port other than 443 stays closed.
+  - `system-trust`, `public-key-pin`, `tls-floor`: an untrusted certificate is refused without a question; a pinned key connects without a CA and another is refused; only TLS 1.2 and 1.3 with AEAD ciphers are offered.
+  - `helper`: `openconnect` and its relay run as their own user with no capability, hold no TUN and show no credential in their command lines.
+  - `server-restart`: the server forgets its sessions; nothing leaks and a password signs in again.
+  - `browser-sign-in`: the page is out of reach until the user opens it, a stray request and another attempt's token do not sign in, the right one does, and the window closes.
 
-Both platforms pass the cases up to `far-server`, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not yet run: the SSTP cases, WireGuard and OpenVPN on Linux, and every case after `far-server`. Not covered: a hardware NAT router, the installer and the desktop app (the harnesses drive the controller).
+Both platforms pass the cases up to `far-server`, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not yet run: the SSTP and AnyConnect cases, WireGuard and OpenVPN on Linux, and every case after `far-server`. Not covered: GlobalProtect and Fortinet, which have no free server; a hardware NAT router, the installer and the desktop app (the harnesses drive the controller).
 
 ### Independent servers
 
@@ -53,6 +61,7 @@ What answers in the lab, and what does not come from this repository:
 | IKEv2, L2TP/IPsec | strongSwan, xl2tpd, pppd: also the client's own on Linux | MikroTik CHR |
 | PPTP | pptpd and pppd | MikroTik CHR |
 | SSTP | `sstp-peer.py`, ours | MikroTik CHR |
+| AnyConnect | ocserv; the browser sign-in, ours | |
 | WireGuard | The Linux kernel, also the client's own on Linux | MikroTik CHR |
 | OpenVPN | OpenVPN 2 over UDP | MikroTik CHR, over UDP and TCP |
 | Router | A Linux namespace with the PPTP helper | OpenWrt with its default firewall, without that helper |
@@ -69,7 +78,7 @@ Windows Server RRAS is not available in this lab. It would add what CHR cannot: 
 
 ## Profiles
 
-A JSON document, written by **Add IKEv2, L2TP, PPTP or SSTP** in the import dialog; strongSwan `.sswan` files of type `ikev2-eap` are also read.
+A JSON document, written by **Add server** in the import dialog; strongSwan `.sswan` files of type `ikev2-eap` are also read.
 
 ```json
 { "format": "mastervpn-remote-access", "version": 1,
@@ -80,11 +89,26 @@ A JSON document, written by **Add IKEv2, L2TP, PPTP or SSTP** in the import dial
              "ikeProposals": [], "espProposals": [] } }
 ```
 
-- `protocol` is `IKEv2`, `L2TP` (adds `"l2tp": { "psk": "…" }`), `PPTP` or `SSTP` (may add `"sstp": { "port": 443, "caCertificates": [], "certificateSha256": null }`). Usernames and passwords are entered at Connect, never stored here.
+- `protocol` is `IKEv2`, `L2TP` (adds `"l2tp": { "psk": "…" }`), `PPTP` or `SSTP` (may add `"sstp": { "port": 443, "caCertificates": [], "certificateSha256": null }`), or `AnyConnect`, `GlobalProtect` or `Fortinet` with the [`openconnect` section](#openconnect-profiles). Usernames and passwords are entered at Connect, never stored here.
 - IKEv2 authenticates the server by certificate (with EAP-MSCHAPv2 or a client certificate), or both sides by pre-shared key. `remoteId` defaults to the server name; `%any`, wildcards, address networks and ranges, and typed or hexadecimal forms that can hide one (`{1}:`, `fqdn:#…`) are refused. With `caCertificates`, only those authorities vouch; without, the system's.
 - L2TP, PPTP and SSTP need an IPv4 server and carry IPv4 only; selected IPv6 is blocked. PPP uses MS-CHAPv2 only. PPTP requires 128-bit MPPE, is tagged **Insecure**, and needs the legacy-crypto consent.
 - SSTP proves the server by a certificate for its name, or address when it has no name, against the system's trusted roots. `caCertificates` replaces those roots. `certificateSha256`, the SHA-256 of the whole certificate, replaces the chain and the dates: only that certificate is accepted, and it must still name the server. Both together are refused, and Windows refuses either (**Windows roots only**). No setting names a proxy or turns a check off.
 - `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST, MD5, null and any algorithm the app does not list are always refused. It covers only proposals MasterVPN writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
+
+### OpenConnect profiles
+
+```json
+"openconnect": { "port": 443, "path": "staff", "authGroup": "Employees",
+                 "signIn": "password", "clientCertificate": null, "clientKey": null,
+                 "caCertificates": [], "publicKeyPin": null, "signInSites": [], "tlsOnly": false }
+```
+
+- `signIn` is `password`, `passwordAndCode`, or for AnyConnect also `certificate` or `browser`. The one-time code is typed at Connect and sent once.
+- `path` and `authGroup` are AnyConnect's: the path of the address, which some servers use to choose a group, and the choice in the server's list. A server with several groups needs `authGroup`.
+- The server is proven by a certificate for its name against the system's authorities, or the profile's `caCertificates` in their place. `publicKeyPin` (`pin-sha256:` and the base64 SHA-256 of the public key) replaces chain, name and dates: only that key is accepted. Both together are refused.
+- `tlsOnly` turns DTLS off. GlobalProtect and Fortinet always run over TLS alone.
+- GlobalProtect connects to a gateway, not a portal. It and Fortinet are tagged **Untested**, as is the browser sign-in.
+- AnyConnect `.xml` and NetworkManager files are not read.
 
 `RemoteAccessProfile::unsupported_on` (`crates/core/src/remote_access/mod.rs`) decides what each platform runs; the desktop tags the rest **Unavailable** and the controller refuses them.
 
@@ -98,8 +122,9 @@ A protocol is offered when its helpers are installed and root-owned, checked aga
 | L2TP | `charon-systemd`, `xl2tpd`, `pppd` | `charon-systemd libstrongswan-standard-plugins libstrongswan-extra-plugins xl2tpd ppp` |
 | PPTP | `pppd`, `pptp` | `ppp pptp-linux` |
 | SSTP | none | none |
+| AnyConnect, GlobalProtect, Fortinet | `openconnect` 9.1 or newer built with GnuTLS, and the user `mastervpn-openconnect`, which the package creates | `openconnect` |
 
-The package only suggests them. For a protocol whose packages are missing, the app shows a command that installs them, then stops and disables the `strongswan` and `xl2tpd` services, which those packages start and MasterVPN does not use (and clears the `failed` state xl2tpd leaves when stopped). A helper that is installed but fails the ownership check is named by its path.
+The package only suggests them. For a protocol whose packages are missing, the app shows a command that installs them, then stops and disables the `strongswan` and `xl2tpd` services, which those packages start and MasterVPN does not use (and clears the `failed` state xl2tpd leaves when stopped). A helper that is installed but fails the ownership check is named by its path, and so is an `openconnect` that is too old or built without GnuTLS.
 
 Session files live in `/run/mastervpn/remote-access/s<session>`; `/usr/lib/mastervpn/remote-hook` reports addresses and DNS.
 
@@ -107,12 +132,31 @@ Session files live in `/run/mastervpn/remote-access/s<session>`; `/usr/lib/maste
 - **L2TP.** charon's IKEv1 transport SA for UDP 1701; private `xl2tpd` (accepts no incoming tunnel) runs `pppd` on `mvpp…`.
 - **PPTP.** `pppd` with `pty "pptp <server> --nolaunchpppd"` and `require-mppe-128`.
 - **SSTP.** The [client](#sstp-client) runs as a thread of the controller on TUN `mvpp…`, which goes with the controller. It trusts `/etc/ssl/certs/ca-certificates.crt` unless the profile says otherwise. Its socket carries mark *M*.
-- **Guard** additions to the [Linux guard](linux-controller.md): L2TP and PPTP packets to the server are marked to route off-tunnel; L2TP UDP 1701 leaves only through `ipsec out reqid M`, and `l2tp-clear` drops it otherwise. SSTP adds only an accept for root's marked TCP to the server's address and port, so other programs' connections there stay in the tunnel.
+- **Guard** additions to the [Linux guard](linux-controller.md): L2TP and PPTP packets to the server are marked to route off-tunnel; L2TP UDP 1701 leaves only through `ipsec out reqid M`, and `l2tp-clear` drops it otherwise. SSTP adds only an accept for root's marked TCP to the server's address and port, so other programs' connections there stay in the tunnel. OpenConnect: [below](#openconnect).
 - **Recovery.** Helpers are stopped only if PID and start time match the journal; IPsec state and policies for request ID *M* are removed.
 
 A wrong L2TP pre-shared key looks like an unreachable server (IKEv1 gives no reason), so it is retried and never connects. After a controller crash the restarted controller keeps protection on and shows `cleanupIncomplete` until the user presses Disconnect.
 
 Open: AppArmor under `NoNewPrivileges=yes`; PPTP conntrack helper not loaded.
+
+## OpenConnect
+
+`openconnect` parses everything these servers send, so it runs apart from the controller, one process per attempt, as the user `mastervpn-openconnect` with no capability, no supplementary group and `no_new_privs`. Code: `wireguard/remote/openconnect.rs`, `openconnect_report.rs`; what is read from it: `crates/core/src/remote_access/openconnect.rs`.
+
+- **Started with** options in a sealed memory file, and the certificate, key and authorities in others; the password and code go through its standard input. Its command line holds only the server's address and path. `--non-inter` makes it fail where it would ask, an untrusted certificate included. `--resolve` pins the approved address.
+- **TUN.** The controller creates it (`mvpp…`) and keeps it. With `--script-tun`, `openconnect` hands packets to `/usr/lib/mastervpn/openconnect-report`, the controller's own binary under another name and the same user, which relays them over a socket the controller opened. Neither ever holds the TUN or changes the network.
+- **Report.** The relay's first message says what the server assigned: at most 16 KiB, addresses, MTU, at most 8 DNS servers and the usual number of domains. The controller checks it as untrusted. Pushed routes are counted, never applied: the user's selection decides, and a family the server gives no route for is blocked. A proxy script is ignored, and of a banner only the length is logged.
+- **Guard and routing.** Accepts only that user's packets to the pinned address, on the profile's TCP port, and on UDP 443 when DTLS is allowed. A policy rule for that user and address routes them outside the tunnel. A server that names another DTLS port, or another host, is not followed.
+- **TLS** 1.2 or 1.3 with AEAD ciphers, set by a GnuTLS priority string that DTLS also uses. Revocation is not checked.
+- **Sign-in.** Forms get the user name, the password, one code, then nothing: a server that asks for more ends the attempt as `authenticationRejected`. The program answers by order, not by field name, so a server can receive the code in another field. A server that wants to inspect this computer (host scan) is refused.
+- **Sessions.** The cookie stays in the process, which uses it to reconnect for up to 30 s. After that a password or certificate signs in again as an ordinary retry; a code or a browser sign-in ends the session, with protection kept. Those two never connect automatically.
+- **Errors.** Its output is read with fixed bounds, matched to fixed phrases and dropped.
+
+**Browser sign-in** is AnyConnect's external-browser form. The page follows the rules of OpenVPN's [web sign-in](openvpn-import.md#web-sign-in) and uses the same [window](linux-controller.md#web-sign-in), at most 5 minutes. The browser returns the result to `openconnect` on `[::1]:29786`. It is encrypted to a key made for that attempt, so another program can neither read it nor use it elsewhere; a forged one ends the attempt. A sign-in that only works in an embedded browser is refused as `signInUnsupported`, as are GlobalProtect's and Fortinet's SAML.
+
+Before the tunnel is up the network sees the server's name in the TLS handshake.
+
+Open: every lab case; GlobalProtect and Fortinet altogether.
 
 ## SSTP client
 

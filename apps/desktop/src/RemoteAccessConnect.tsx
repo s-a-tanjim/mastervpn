@@ -34,11 +34,11 @@ import {
   storeAllowLan,
 } from "./lan-access";
 import type { ConnectRouting } from "./routing-plan";
-import { protocolTags } from "./profile";
+import { carriesIpv6, protocolTags } from "./profile";
 
 type Mode = "full" | "ipv4" | "split" | "map";
 
-/** The destinations a mode sends. Only IKEv2 carries IPv6. */
+/** The destinations a mode sends. */
 export function remoteDestinations(
   mode: Mode,
   ipv6: boolean,
@@ -69,7 +69,7 @@ export function RemoteAccessConnect({
   onConnect: (input: RemoteAccessConnectInput) => Promise<string | null>;
 }) {
   const summary = options.profile.summary;
-  const ipv6 = summary.protocol === "IKEv2";
+  const ipv6 = carriesIpv6(summary.protocol);
   const blocked = options.unavailable ?? unavailable;
   const needsDns = options.requiresBootstrapDns;
   // Ticked to begin with: a server named by hostname cannot connect without it.
@@ -102,6 +102,7 @@ export function RemoteAccessConnect({
   const [busy, setBusy] = useState(false);
   const username = useRef<HTMLInputElement>(null);
   const password = useRef<HTMLInputElement>(null);
+  const code = useRef<HTMLInputElement>(null);
   const working = useRef(false);
   const mounted = useRef(true);
   useEffect(() => {
@@ -131,10 +132,12 @@ export function RemoteAccessConnect({
       },
       username: username.current?.value ?? "",
       password: password.current?.value ?? "",
+      code: code.current?.value ?? "",
       rememberCredentials: options.requiresPassword && canRemember && remember,
     };
     if (username.current) username.current.value = "";
     if (password.current) password.current.value = "";
+    if (code.current) code.current.value = "";
     setShowPassword(false);
     try {
       const result = await onConnect(input);
@@ -154,6 +157,7 @@ export function RemoteAccessConnect({
     } finally {
       input.username = "";
       input.password = "";
+      input.code = "";
       working.current = false;
       if (mounted.current) setBusy(false);
     }
@@ -311,6 +315,21 @@ export function RemoteAccessConnect({
                   </div>
                 )}
               </FormField>
+              {options.requiresCode && (
+                <FormField label="One-time code">
+                  {(id) => (
+                    <Input
+                      id={id}
+                      ref={code}
+                      autoComplete="one-time-code"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      maxLength={255}
+                      required
+                    />
+                  )}
+                </FormField>
+              )}
             </div>
             {canRemember && (
               <div className="flex items-center gap-2">
