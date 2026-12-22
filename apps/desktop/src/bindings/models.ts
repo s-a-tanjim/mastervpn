@@ -3,7 +3,25 @@
 export type Protocol = "WireGuard" | "OpenVPN" | "IKEv2" | "L2TP" | "PPTP";
 
 export type ControllerFeature =
-  "nameRules" | "splitDns" | "blockAppDns" | "dnsServers";
+  "nameRules" | "splitDns" | "blockAppDns" | "dnsServers" | "lockdown";
+
+export type LockdownStatus = {
+  enabled: boolean;
+  /**
+   * The networks this computer is attached to stay reachable.
+   */
+  allowLan: boolean;
+  /**
+   * Seconds left of a pause; absent when not paused.
+   */
+  pausedSeconds: number | null;
+  /**
+   * The standing guard is in place as the setting says. False while it
+   * could not be installed or checked; traffic is then still blocked
+   * wherever a part of it is in place.
+   */
+  enforced: boolean;
+};
 
 export type RoutingMode =
   | "full"
@@ -42,7 +60,8 @@ export type ProfileRecord = {
 export type TrayAction =
   | { type: "connect"; profileId: string; profileRevision: number }
   | { type: "disconnect"; sessionId: string }
-  | { type: "authentication"; sessionId: string };
+  | { type: "authentication"; sessionId: string }
+  | { type: "pauseLockdown"; seconds: number };
 
 export type PeerSettings = {
   endpoint: string;
@@ -496,6 +515,10 @@ export type RuntimeStatus = {
   unavailableProtocols: Array<UnavailableProtocol>;
   supportedFeatures: Array<ControllerFeature>;
   connection: ConnectionSnapshot | null;
+  /**
+   * Absent when the controller is unreachable or does not build lockdown.
+   */
+  lockdown: LockdownStatus | null;
   checks: Array<ReadinessCheck>;
   message: string;
 };

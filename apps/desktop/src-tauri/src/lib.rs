@@ -412,6 +412,18 @@ async fn disconnect_session(session_id: String) -> Result<RuntimeStatus, String>
     network::disconnect(session_id).await
 }
 
+/// "Block traffic without VPN" on or off.
+#[tauri::command]
+async fn set_lockdown(enabled: bool, allow_lan: bool) -> Result<RuntimeStatus, String> {
+    network::lockdown::set(enabled, allow_lan).await
+}
+
+/// Lets traffic through for `seconds` (at most 300); 0 blocks again.
+#[tauri::command]
+async fn pause_lockdown(seconds: u32) -> Result<RuntimeStatus, String> {
+    network::lockdown::pause(seconds).await
+}
+
 /// The controller's log after the cursor `after`, a decimal sequence.
 #[tauri::command]
 async fn controller_logs(after: Option<String>) -> Result<mastervpn_core::logs::LogBatch, String> {
@@ -463,6 +475,10 @@ fn controller_status(
         .as_ref()
         .map(|status| status.supported_features.clone())
         .unwrap_or_default();
+    let lockdown = result
+        .as_ref()
+        .ok()
+        .and_then(|status| status.lockdown.clone());
     let (connection, mut checks, controller_check) = match result {
         Ok(status) => (
             Some(status.connection),
@@ -508,6 +524,7 @@ fn controller_status(
         unavailable_protocols,
         supported_features,
         connection,
+        lockdown,
         checks,
         message: if available { "MasterVPN can connect through the system controller." }
             else { "VPN connections are not available from this controller. You can securely prepare your profiles." }.into(),
@@ -521,6 +538,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             tray::show(app)
         }))
+        .plugin(tauri_plugin_notification::init())
         .manage(quit::QuitState::default())
         .manage(background::BackgroundState::default())
         .manage(tray::TrayState::default())
@@ -577,6 +595,8 @@ pub fn run() {
             remote_access_connection_options,
             connect_remote_access_profile,
             disconnect_session,
+            set_lockdown,
+            pause_lockdown,
             authentication_prompt,
             answer_authentication
         ])
@@ -639,6 +659,7 @@ mod tests {
             supported_features: vec![mastervpn_core::model::ControllerFeature::SplitDns],
             checks: vec![],
             connection: reported.clone(),
+            lockdown: None,
         }));
         assert!(status.controller_reachable);
         assert_eq!(

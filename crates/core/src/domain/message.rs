@@ -332,6 +332,33 @@ pub fn reply_with(query: &Query, message: &[u8], rcode: u8) -> Vec<u8> {
 pub const RCODE_SERVFAIL: u8 = 2;
 pub const RCODE_NXDOMAIN: u8 = 3;
 
+/// A recursive query for the A or AAAA records of `hostname`, with the
+/// question parsed back for [`inspect_answer`].
+pub fn address_query(
+    id: u16,
+    hostname: &str,
+    qtype: u16,
+) -> Result<(Query, Vec<u8>), MessageError> {
+    if qtype != TYPE_A && qtype != TYPE_AAAA {
+        return Err(MessageError::Unsupported);
+    }
+    let name = super::normalize_query_name(hostname).ok_or(MessageError::Malformed)?;
+    let labels: Vec<Vec<u8>> = name
+        .split('.')
+        .map(|label| label.as_bytes().to_vec())
+        .collect();
+    let mut message = Vec::with_capacity(HEADER + name.len() + 6);
+    message.extend_from_slice(&id.to_be_bytes());
+    // RD: the server resolves the whole name.
+    message.extend_from_slice(&0x0100u16.to_be_bytes());
+    message.extend_from_slice(&1u16.to_be_bytes());
+    message.extend_from_slice(&[0; 6]);
+    write_name(&mut message, &labels);
+    message.extend_from_slice(&qtype.to_be_bytes());
+    message.extend_from_slice(&CLASS_IN.to_be_bytes());
+    Ok((parse_query(&message)?, message))
+}
+
 fn read_record(message: &[u8], offset: usize) -> Result<(Record, usize), MessageError> {
     let (owner, offset) = read_name(message, offset, true)?;
     let kind = u16_at(message, offset)?;
@@ -532,6 +559,36 @@ mod tests {
     }
 
     const QUESTION_POINTER: [u8; 2] = [0xc0, 0x0c];
+
+    #[test]
+    fn address_queries_ask_one_recursive_question_and_read_its_answer() {
+        let (parsed, message) = address_query(0x0102, "VPN.Example.com.", TYPE_AAAA).unwrap();
+        assert_eq!(&message[..4], &[0x01, 0x02, 0x01, 0x00]);
+        assert_eq!(parsed.name().as_deref(), Some("vpn.example.com"));
+        assert_eq!(parsed.qtype, TYPE_AAAA);
+        let address = "2001:db8::7".parse::<Ipv6Addr>().unwrap().octets();
+        let reply = Reply::to(&message)
+            .record(&QUESTION_POINTER, TYPE_AAAA, &address)
+            .done();
+        let answer = inspect_answer(&parsed, &reply).unwrap();
+        assert_eq!(
+            answer.addresses[0].address,
+            "2001:db8::7".parse::<IpAddr>().unwrap()
+        );
+        // Another question's reply does not answer this one.
+        let (other, _) = address_query(0x0102, "vpn.example.com", TYPE_A).unwrap();
+        assert_eq!(inspect_answer(&other, &reply), Err(MessageError::Mismatch));
+        for bad in ["", "under_score.example", "a..b", &"x".repeat(64)] {
+            assert_eq!(
+                address_query(1, bad, TYPE_A).unwrap_err(),
+                MessageError::Malformed
+            );
+        }
+        assert_eq!(
+            address_query(1, "example.com", TYPE_CNAME).unwrap_err(),
+            MessageError::Unsupported
+        );
+    }
 
     #[test]
     fn queries_need_one_standard_question() {

@@ -9,6 +9,7 @@ fn main() {
     for declaration in [
         Protocol::decl(),
         ControllerFeature::decl(),
+        LockdownStatus::decl(),
         RoutingMode::decl(),
         StorageMode::decl(),
         ProfileSummary::decl(),

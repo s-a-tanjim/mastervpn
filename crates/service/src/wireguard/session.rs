@@ -167,7 +167,7 @@ impl Configuration {
             if !clean {
                 return Err(EngineError::ProtectionRetained);
             }
-            let resolver = super::dns::Resolved::connect()
+            let resolver = super::bootstrap::SystemLookup::connect()
                 .await
                 .map_err(|_| EngineError::EndpointResolution)?;
             let resolved = super::bootstrap::resolve(&self.wireguard, &resolver, cancelled)

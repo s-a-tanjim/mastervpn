@@ -687,7 +687,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
             return Err(EngineError::EndpointResolution);
         }
         let host = config.profile.server().host();
-        let resolver = super::dns::Resolved::connect()
+        let resolver = super::bootstrap::SystemLookup::connect()
             .await
             .map_err(|_| EngineError::EndpointResolution)?;
         let answers = super::bootstrap::resolve_host(&host, &resolver, cancel)

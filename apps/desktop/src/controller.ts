@@ -32,6 +32,8 @@ type Transport = {
   status: () => Promise<RuntimeStatus>;
   connect: (id: string, input?: ConnectInput) => Promise<RuntimeStatus>;
   disconnect: (id: string) => Promise<RuntimeStatus>;
+  setLockdown: (enabled: boolean, allowLan: boolean) => Promise<RuntimeStatus>;
+  pauseLockdown: (seconds: number) => Promise<RuntimeStatus>;
   authentication: (id: string) => Promise<AuthenticationPrompt>;
   answerAuthentication: (
     input: AuthenticationResponse,
@@ -225,6 +227,10 @@ export class ControllerState {
   };
   disconnect = (id: string) =>
     this.command(() => this.transport.disconnect(id));
+  setLockdown = (enabled: boolean, allowLan: boolean) =>
+    this.command(() => this.transport.setLockdown(enabled, allowLan));
+  pauseLockdown = (seconds: number) =>
+    this.command(() => this.transport.pauseLockdown(seconds));
 
   authentication = async (sessionId: string): Promise<AuthenticationPrompt> => {
     const revision = this.revision;

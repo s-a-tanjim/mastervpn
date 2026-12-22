@@ -94,6 +94,11 @@ export function validateTrayAction(
       throw new Error(
         "The controller has not confirmed an idle connection. Review its current status.",
       );
+  } else if (action.type === "pauseLockdown") {
+    if (!status.lockdown?.enabled || status.connection?.session)
+      throw new Error(
+        "Traffic is no longer blocked by MasterVPN. Review its current status.",
+      );
   } else {
     if (status?.connection?.session?.id !== action.sessionId)
       throw new Error(

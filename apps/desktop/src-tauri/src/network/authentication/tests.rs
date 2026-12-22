@@ -73,6 +73,7 @@ impl ControllerClient for Fake {
             supported_features: Vec::new(),
             checks: vec![],
             connection: self.snapshot.clone(),
+            lockdown: None,
         })
     }
     async fn authentication(

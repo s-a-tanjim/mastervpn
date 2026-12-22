@@ -1445,7 +1445,11 @@ impl Snapshot {
 
     /// The kernel handle of this session's table, whatever it contains.
     fn table_handle(&self, id: Uuid) -> Result<Option<u64>, EngineError> {
-        let name = table_name(id);
+        self.handle_of(&table_name(id))
+    }
+
+    /// The kernel handle of the inet table `name`, whatever it contains.
+    fn handle_of(&self, name: &str) -> Result<Option<u64>, EngineError> {
         let mut tables = self.objects.iter().filter_map(|object| {
             object
                 .get("table")
@@ -1465,7 +1469,12 @@ impl Snapshot {
     }
 
     fn owned(&self, id: Uuid) -> Result<Vec<Value>, EngineError> {
-        let name = table_name(id);
+        self.owned_by(&table_name(id))
+    }
+
+    /// Everything in the inet table `name`; another kind of object than the
+    /// guards create there is a conflict.
+    fn owned_by(&self, name: &str) -> Result<Vec<Value>, EngineError> {
         let mut result = Vec::new();
         for object in &self.objects {
             let (kind, value) = object.as_object().unwrap().iter().next().unwrap();
@@ -1484,6 +1493,37 @@ impl Snapshot {
             result.push(object.clone());
         }
         Ok(result)
+    }
+
+    /// Whether the inet table `name` holds exactly `expected` (as nft lists
+    /// it, interval sets by coverage), and nothing else.
+    fn holds(&self, name: &str, expected: &[Value]) -> Result<bool, EngineError> {
+        let mut actual = match self.owned_by(name) {
+            Ok(actual) => actual,
+            Err(EngineError::FirewallConflict) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        for object in &mut actual {
+            let is_set = object.get("set").is_some();
+            let value = object
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap()
+                .as_object_mut()
+                .ok_or(EngineError::FirewallVerification)?;
+            value.remove("handle");
+            if value.get("flags") == Some(&json!([])) {
+                value.remove("flags");
+            }
+            if is_set {
+                let ipv4 = value["type"] == "ipv4_addr";
+                let listed = value.remove("elem").unwrap_or(json!([]));
+                value.insert("elem".into(), coverage(&listed, ipv4)?);
+            }
+        }
+        Ok(same_listing(actual, expected.to_vec()))
     }
 
     fn verify(
@@ -1675,6 +1715,7 @@ fn normalize_interface_index(
     Ok(())
 }
 
+pub(crate) mod standing;
 #[cfg(test)]
 mod tests;
 

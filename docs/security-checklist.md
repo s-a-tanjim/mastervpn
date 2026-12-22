@@ -102,6 +102,12 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 - **GRD-8** "Allow local network access" exempts only private and unique-local subnets this computer is attached to at connect, never a public range the network hands out (TunnelCrack). DNS blocks and endpoint rules still apply.
 - **GRD-9** Routes the local network pushes (DHCP option 121, router advertisements) cannot take protected traffic off the tunnel: it is dropped, not sent direct (TunnelVision, CVE-2024-3661).
 - **GRD-10** A packet addressed to the tunnel's address that arrives on another interface is dropped (CVE-2019-14899).
+- **GRD-11** Lockdown ("Block traffic without VPN") is a standing guard in its own table, filters or anchor. Outside a session it passes only loopback, DHCP, neighbour discovery, the controller's own server-name lookups (on Linux the exact mark from root's sockets, since CAP_NET_RAW may also set a mark; on Windows the service's program as LocalSystem; on macOS root's sockets; DNS port), and attached private subnets when local networks are allowed. At boot it is in place before any network comes up (Linux), from the start of the Base Filtering Engine (Windows, persistent filters), or when launchd starts the daemon (macOS, documented gap).
+- **GRD-12** A session's exemption from the standing guard is added only after the session's own guard is verified, and removed before that guard is released, also for a session recovered after a restart. An exemption whose session guard no longer exists is dropped. A standing guard that cannot be built blocks everything it may block, never keeps an older pass, and Status reports it not enforced.
+- **GRD-13** The lockdown setting is root/SYSTEM-only and read without following links. A setting that cannot be read or parsed blocks. A pause is at most 300 seconds, timed by the service, never stored, and ends with a restart.
+- **GRD-14** Never locked out: root or an administrator can turn lockdown off with no service running (`lockdown off`, `windows-restore-networking`, `macos-restore-networking`), and package removal turns it off and removes the standing guard, or fails and leaves the package installed.
+- **GRD-15** On Windows the standing guard has its own provider and sublayer, so releasing or restoring a session's guard never removes it. Only its pass for a session or a pause is not persistent, so a reboot never leaves it open; the service starts it before recovering any session.
+- **GRD-16** On macOS the standing anchor sorts after the session's under `com.apple/`, so the session's `quick` rules always decide first. Its passes keep no state, except root's lookups, so a pause or a split session leaves no state that outlives it. It holds its own pf reference, taken again by each daemon run so a token from before a reboot never stands in for it.
 
 ## 8. DNS
 
@@ -111,6 +117,7 @@ Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service
 - **DNS-2** The tunnel's resolvers are always routed through the tunnel. DNS settings go only on the owned interface or entry, and their removal is verified at cleanup.
 - **DNS-3** The forwarder listens on loopback, answers local sources only, parses with fixed bounds, and bounds its tables, TCP connections and waits.
 - **DNS-4** A DNS answer cannot move traffic beyond the user's rules: a CNAME target inherits Direct only from the tunnel's resolvers, Direct never takes a private, CGNAT, link-local or unique-local address out of the tunnel, and server-pushed domains place only such local addresses.
+- **DNS-5** Under lockdown, the service looks up a server name first in this computer's hosts file (Windows and macOS: fixed path, at most 16 MiB, lines over 1 KiB and MasterVPN's own session pin skipped; a name found there is never sent to DNS), then only at this computer's configured resolvers, from its own sockets (marked on Linux, root's on macOS) bound to each resolver's link, with bounded waits and answers. On Windows the guard admits only those resolvers' addresses. On Linux the lookup never uses the hosts file, with or without lockdown.
 
 ## 9. Routing
 

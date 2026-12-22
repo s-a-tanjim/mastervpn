@@ -39,6 +39,7 @@ pub mod authorization;
 pub(crate) mod changes;
 mod dll;
 mod identity;
+pub(crate) mod lockdown;
 mod names;
 mod net;
 mod openvpn;
@@ -62,9 +63,9 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 }
 
 /// "Restore networking": hangs up MasterVPN's IKEv2, L2TP or PPTP
-/// connection, removes its phonebook and hosts pin, every MasterVPN filter
-/// and the journal. For administrators and the uninstaller; touches nothing
-/// else.
+/// connection, removes its phonebook and hosts pin, every MasterVPN filter,
+/// the journal and the lockdown setting. For administrators and the
+/// uninstaller, with the service stopped; touches nothing else.
 pub fn restore_networking() -> std::io::Result<()> {
     // A missing or untrusted data directory holds nothing of ours: only the
     // hosts pin, filters and flag are cleared then.
@@ -76,11 +77,14 @@ pub fn restore_networking() -> std::io::Result<()> {
     }
     match wfp::remove_owned() {
         Ok(()) => {}
-        // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the
-        // Base Filtering Engine no filter exists, so there is nothing to release.
+        // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base
+        // Filtering Engine no session filter exists; they never persist.
         Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => {}
         Err(error) => return Err(error),
     }
+    // Lockdown's filters are persistent: the engine loads them again when it
+    // starts, so they must really be removed, or the uninstall fails.
+    lockdown::turn_off(trusted.then(store::directory_path).as_deref())?;
     if trusted {
         names::remove_owned(&store::directory_path())?;
         store::Journal::in_directory(&store::directory_path()).clear()?;

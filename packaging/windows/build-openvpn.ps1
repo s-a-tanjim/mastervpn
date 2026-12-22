@@ -25,7 +25,18 @@ if (-not $BuildDir) { $BuildDir = Join-Path $root 'target\openvpn-windows' }
 
 $vcpkg = $env:VCPKG_ROOT
 if (-not $vcpkg) { $vcpkg = Join-Path $root 'target\vcpkg' }
-if (-not (Test-Path (Join-Path $vcpkg '.git'))) {
+# Only a repository of its own: the Rust cache can restore target\vcpkg
+# without a working .git, and git would then act on this checkout instead,
+# asking MasterVPN's own remote for the vcpkg commit.
+$top = $null
+if (Test-Path $vcpkg) {
+    $top = git -C $vcpkg rev-parse --show-toplevel 2>$null
+    if ($LASTEXITCODE -ne 0) { $top = $null }
+}
+$own = $top -and ((Resolve-Path $top).Path -eq (Resolve-Path $vcpkg).Path)
+if (-not $own) {
+    if ($env:VCPKG_ROOT) { throw "VCPKG_ROOT ($vcpkg) is not a git clone." }
+    if (Test-Path $vcpkg) { Remove-Item -Recurse -Force $vcpkg }
     git clone --quiet https://github.com/microsoft/vcpkg.git $vcpkg
     if ($LASTEXITCODE -ne 0) { throw 'Cloning vcpkg failed.' }
 }

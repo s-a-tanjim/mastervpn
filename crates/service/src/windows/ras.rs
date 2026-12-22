@@ -578,7 +578,7 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
 }
 
 /// `%SystemRoot%\System32\drivers\etc\hosts`.
-fn hosts_path() -> PathBuf {
+pub(super) fn hosts_path() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))

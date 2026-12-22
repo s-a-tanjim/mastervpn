@@ -10,6 +10,7 @@ mod firewall;
 mod journal;
 mod lab;
 mod latency;
+pub mod lockdown;
 mod names_host;
 pub mod openvpn;
 mod process;

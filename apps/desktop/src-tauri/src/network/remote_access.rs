@@ -261,6 +261,7 @@ mod tests {
                 supported_features: vec![],
                 checks: vec![],
                 connection: Default::default(),
+                lockdown: None,
             })
         }
     }

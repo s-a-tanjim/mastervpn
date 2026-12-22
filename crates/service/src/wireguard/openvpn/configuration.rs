@@ -163,7 +163,7 @@ impl Configuration {
         cancelled: &watch::Receiver<bool>,
     ) -> Result<TransportTarget, EngineError> {
         self.prepare_target_using(clean, cancelled, async {
-            let resolver = super::super::dns::Resolved::connect()
+            let resolver = super::super::bootstrap::SystemLookup::connect()
                 .await
                 .map_err(|_| EngineError::EndpointResolution)?;
             super::super::bootstrap::resolve_remote(

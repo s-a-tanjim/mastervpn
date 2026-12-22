@@ -143,6 +143,23 @@ The grid shows what each action does to each host resource, for WireGuard. OpenV
 - **Connected.** Every second the executor reads the link's byte counters (one netlink request). Every 5 s (`HEARTBEAT`), and at once when the kernel reports a link, address, route, rule or nftables change or systemd-resolved changes, it repeats the full check of guard, routes, addresses and DNS.
 - **Disconnect.** `reconcile` runs in reverse: switch the guard to blocking, clear DNS, remove rules, delete the link and confirm it is gone, confirm the table is empty, then remove the guard and clear the journal. After a failure the guard is *kept* and the journal stays. The next session gets a new random link name.
 
+### Lockdown
+
+"Block traffic without VPN" adds a **standing guard**, the nftables table `mvpn_lockdown` (`wireguard/firewall/standing.rs`, driven by `wireguard/lockdown.rs`). Its postrouting chain drops everything except loopback, DHCP and DHCPv6 from root's and systemd-networkd's sockets, IPv6 neighbour discovery, the controller's own server-name lookups (mark `0x6d000000` from root's sockets, UDP port 53; a mark alone proves nothing, since CAP_NET_RAW may set it), and, when local networks are allowed, the private subnets this computer is attached to plus link-scope discovery. The local subnets follow the interfaces: the controller re-checks and, if needed, replaces the table every 5 s.
+
+- **Sessions.** Both base chains must accept a packet, so each session gets an `accept` rule at the top of the standing chain. It is added after the session's guard is armed (`arm_guard`) and removed before that guard is released (`release_guard`), so the session's own guard decides while it exists. A rule whose session table is gone is pruned.
+- **Server names.** With lockdown on, endpoint names are not looked up through systemd-resolved. The controller reads this computer's DNS servers from resolved and asks them for A and AAAA records itself, from root's sockets marked `0x6d000000` and bound to each server's link (`SystemLookup::Direct` in `wireguard/bootstrap.rs`).
+- **Pause.** `PauseLockdown` (at most 300 s) puts an `accept` rule first. The controller times it and removes the rule when it ends; the pause is not stored, so a restart ends it.
+- **Setting.** `/var/lib/mastervpn/lockdown.json`, root-only (`StateDirectory=`). An unreadable or invalid file counts as lockdown on without local networks.
+- **Boot.** `mastervpn-lockdown.service` runs `mastervpn-service lockdown restore` before `network-pre.target`, so the table is in place before any network is up. The controller takes it over when it starts.
+- **Off.** `SetLockdown` off, or `mastervpn-service lockdown off` (as root it works with no controller running). Package removal runs `lockdown off --offline`.
+
+Changes replace the whole table in one nftables transaction, so there is never a moment without it.
+
+**Windows** builds the same guard from WFP filters in their own provider and sublayer (`windows/wfp/standing.rs`, driven by `windows/lockdown.rs`); see [Windows](windows.md#lockdown). The filters are persistent, so they hold across reboots with no boot step; the session and pause pass is not. Server-name lookups go from the service's own sockets to this computer's DNS servers, which only the service running as LocalSystem may reach. The setting is `lockdown.json` in `%ProgramData%\MasterVPN`.
+
+**macOS** uses a second pf anchor, `com.apple/251.mastervpn.lockdown` (`macos/guard/standing.rs`, driven by `macos/lockdown.rs`), evaluated after the session's anchor; see [macOS](macos.md#lockdown). Its passes keep no state. The daemon loads it when launchd starts it, so there is a gap after boot. Server-name lookups go from root's sockets to this Mac's DNS servers (`user 0`).
+
 ## 4. How the code is split up
 
 Four Rust crates in one workspace, plus the React app. The two programs sit on top and never link each other.
@@ -215,7 +232,7 @@ stateDiagram-v2
 
 | Stage | Phase shown | What happens |
 |---|---|---|
-| Idle | `disconnected` | No session; protection `off`. `Connect` creates one and asks for `Prepare`. |
+| Idle | `disconnected` | No session; protection `off`. `Connect` creates one and asks for `Prepare`. With lockdown on, the standing guard blocks traffic; the status reports it separately as `lockdown`, and the UI shows the tag **Blocking**. |
 | Preparing | `preparing` | Checks the profile and the computer: endpoints resolved, journal written, link name, routing table and firewall table free. Nothing on the network changes. |
 | Arming | `preparing` | Installs the guard. On `ProtectionArmed`, protection becomes `blocking`. The controller always connects with the mode `WhileActive`, so this stage is never skipped. |
 | Starting | `authenticating` | Creates and configures the tunnel. |

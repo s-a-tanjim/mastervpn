@@ -567,7 +567,9 @@ impl Backend for LinuxBackend {
             Some(state) => Some(state.lock().await),
             None => None,
         };
-        self.firewall(learned.as_deref()).arm(id, policy).await
+        self.firewall(learned.as_deref()).arm(id, policy).await?;
+        // Only now may lockdown's standing guard let this session's traffic on.
+        super::lockdown::session_armed(id).await
     }
     async fn permit_guard(
         &mut self,
@@ -628,6 +630,8 @@ impl Backend for LinuxBackend {
         id: uuid::Uuid,
         _: &super::firewall::GuardPolicy,
     ) -> Result<(), EngineError> {
+        // Lockdown's standing guard blocks again before this guard goes.
+        super::lockdown::session_releasing(id).await?;
         super::firewall::Firewall::new(self.cancelled.clone())
             .release(id)
             .await

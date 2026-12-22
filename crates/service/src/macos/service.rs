@@ -234,6 +234,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        // First: pf forgot every rule at a reboot, and a pass left by a
+        // crashed run must not outlive it.
+        super::lockdown::start(directory.clone()).await;
         let journal = Journal::in_directory(&directory);
         let (protocol, manager) = recover(&journal, &directory).await?;
         // OpenVPN is offered only when its engine loads; the controller and
@@ -329,9 +332,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 }
 
 /// "Restore networking": stops a charon and removes the L2TP service a
-/// session left, then removes the MasterVPN pf anchor, the endpoint routes and
-/// DNS entry, and the journal. For administrators and the uninstaller;
-/// touches nothing else.
+/// session left, then removes the MasterVPN pf anchors, the endpoint routes
+/// and DNS entry, the journal and the lockdown setting. For administrators
+/// and the uninstaller, with the daemon stopped; touches nothing else.
 pub fn restore_networking() -> io::Result<()> {
     require_root()?;
     let directory = store::ensure_directory()?;
@@ -341,6 +344,7 @@ pub fn restore_networking() -> io::Result<()> {
     runtime.block_on(async {
         remote::remove_leftovers(&directory).await?;
         guard::remove_owned(&directory).await?;
+        super::lockdown::turn_off(&directory).await?;
         net::delete_recorded_endpoint_routes(&directory).await?;
         names::remove_owned(&directory).await
     })?;

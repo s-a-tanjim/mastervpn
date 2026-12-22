@@ -1,9 +1,10 @@
 //! Explicit pre-protection endpoint lookup. No guard or resolver settings change.
-use super::{EngineError, dns::Resolved};
+use super::{EngineError, dns::Resolved, domains::DirectServer};
 use mastervpn_core::openvpn::remote::{Remote, TransportTarget};
 use mastervpn_core::wireguard::WireGuardConfig;
 use std::{
     net::{IpAddr, SocketAddr},
+    os::fd::AsRawFd,
     time::Duration,
 };
 use tokio::sync::watch;
@@ -104,6 +105,50 @@ fn usable(address: IpAddr) -> bool {
 impl Lookup for Resolved {
     async fn addresses(&self, hostname: &str) -> Result<Vec<IpAddr>, EngineError> {
         self.resolve_hostname(hostname).await
+    }
+}
+
+/// How the controller looks up a server's name: through systemd-resolved,
+/// or, while lockdown blocks everything else, by asking this computer's own
+/// DNS servers itself. Its sockets carry a mark only root can set and are
+/// bound to the server's interface, so the standing guard lets out these
+/// queries and no one else's.
+pub(super) enum SystemLookup {
+    Resolver(Resolved),
+    Direct(Vec<DirectServer>),
+}
+
+impl SystemLookup {
+    pub(super) async fn connect() -> Result<Self, EngineError> {
+        let resolver = Resolved::connect().await?;
+        if !super::lockdown::enabled() {
+            return Ok(Self::Resolver(resolver));
+        }
+        // Every link's servers: no tunnel exists yet.
+        let (servers, _) = resolver.ordinary(0).await?;
+        if servers.is_empty() {
+            return Err(EngineError::DnsUnavailable);
+        }
+        Ok(Self::Direct(servers))
+    }
+}
+
+impl Lookup for SystemLookup {
+    async fn addresses(&self, hostname: &str) -> Result<Vec<IpAddr>, EngineError> {
+        match self {
+            Self::Resolver(resolver) => resolver.resolve_hostname(hostname).await,
+            Self::Direct(servers) => {
+                crate::bootstrap::ask_servers(servers, hostname, |socket, server, ipv6| {
+                    crate::names::bind_to_index(socket.as_raw_fd(), server.index, ipv6)?;
+                    super::names_host::set_mark(
+                        socket.as_raw_fd(),
+                        super::firewall::standing::LOOKUP_MARK,
+                    )
+                })
+                .await
+                .map_err(|_| EngineError::DnsUnavailable)
+            }
+        }
     }
 }
 

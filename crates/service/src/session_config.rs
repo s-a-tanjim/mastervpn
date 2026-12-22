@@ -25,9 +25,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// The features the Windows controller builds.
+/// The features the Windows controller builds: all of them.
 pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
-/// The features the macOS controller builds.
+/// The features the macOS controller builds: all of them.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = ControllerFeature::ALL;
 
 /// This platform's features, reported in Status and enforced by
@@ -62,6 +62,8 @@ pub(crate) fn refuse_unsupported(
         Some(ControllerFeature::DnsServers) => {
             Err("Replacement DNS servers are not supported by this controller yet.".into())
         }
+        // Not a connection option: `required_features` never names it.
+        Some(ControllerFeature::Lockdown) => Err("Lockdown is not a connection option.".into()),
     }
 }
 

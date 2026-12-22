@@ -1,5 +1,6 @@
 //! Native menus hold metadata and one-use intents; the main window owns commands.
 mod model;
+mod notice;
 
 use mastervpn_core::model::{CheckState, ReadinessCheck, TrayAction};
 use model::{Layout, Model};
@@ -172,9 +173,13 @@ pub(super) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
         .store(true, Ordering::Relaxed);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut notice = notice::BlockingNotice::default();
         loop {
             let status = super::controller_status(mastervpn_ipc::client::status().await);
             let observed = Instant::now();
+            if notice.observe(&status) {
+                notify_blocking(&app);
+            }
             let profiles = app.state::<super::SharedState>().inner().clone();
             let records = tauri::async_runtime::spawn_blocking(move || {
                 profiles
@@ -213,6 +218,22 @@ pub(super) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
         }
     });
     Ok(())
+}
+
+/// The window, when in front, already shows the Blocking tag.
+fn notify_blocking(app: &tauri::AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+    let in_front = app.get_webview_window("main").is_some_and(|window| {
+        window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false)
+    });
+    if !in_front {
+        let _ = app
+            .notification()
+            .builder()
+            .title("Traffic blocked")
+            .body("No VPN connection.")
+            .show();
+    }
 }
 
 pub(super) fn readiness(app: &tauri::AppHandle) -> ReadinessCheck {

@@ -36,12 +36,12 @@ def request(uid, command):
                 stream.connect(str(SOCKET))
                 credentials = stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                 require(struct.unpack("3i", credentials)[1] == 0, "Untrusted controller.")
-                body = json.dumps({"protocolVersion": 25, "requestId": 19, "command": command}).encode()
+                body = json.dumps({"protocolVersion": 26, "requestId": 19, "command": command}).encode()
                 stream.sendall(struct.pack(">I", len(body)) + body)
                 length = struct.unpack(">I", exact(stream, 4))[0]
                 require(0 < length <= 16384, "Oversized response.")
                 response = json.loads(exact(stream, length))
-                require(response["protocolVersion"] == 25 and response["requestId"] == 19, "Invalid response identity.")
+                require(response["protocolVersion"] == 26 and response["requestId"] == 19, "Invalid response identity.")
                 result = response["result"]
                 if "Ok" in result:
                     expected = {"authentication": "authentication", "logs": "logs"}.get(command["type"], "status")

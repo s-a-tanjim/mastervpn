@@ -59,11 +59,28 @@ The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "
 
 With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With local network access, mDNS to `224.0.0.251` and `ff02::fb` passes, so AirPlay, AirPrint and `.local` work; AirDrop (`awdl0`) does not. After loading, the controller checks the anchor against pf's listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
 
+## Lockdown
+
+"Block traffic without VPN" is a second anchor, `com.apple/251.mastervpn.lockdown` (`guard/standing.rs`, state in `lockdown.rs`), with its own pf reference token, taken afresh by each daemon run. `anchor "com.apple/*"` evaluates anchors in name order and the first `quick` match ends evaluation, so the session's anchor always decides first. The lockdown anchor passes:
+
+- everything, as its first rule, while a session's guard is armed or a pause runs;
+- loopback, DHCP and neighbour discovery;
+- UDP 53 to this Mac's DNS servers (the primary service's), for `user 0` only;
+- with local network access, mDNS to Bonjour's groups and the attached private subnets;
+
+then blocks everything outbound. Every pass but the lookups is `no state`, so nothing let through during a pause or a split session keeps flowing after it.
+
+- **Boot:** pf forgets rules at a reboot; the daemon loads the anchor first thing when launchd starts it, before it recovers a session. Until then nothing of ours is enforced.
+- **Server names:** with lockdown on, endpoint names are looked up in `/etc/hosts` first, then asked of this Mac's DNS servers directly, from root's sockets bound to the primary interface, not through mDNSResponder, whose queries stay blocked.
+- **Checks:** every 5 s the daemon re-reads local networks and DNS servers and reloads the anchor if they or the setting changed, if pf's listing differs, or if pf or `com.apple/*` evaluation is off.
+- **Setting:** `/Library/Application Support/MasterVPN/lockdown.json`, root-owned, mode 0600, opened without following links. Unreadable counts as on without local networks.
+- **Off:** `SetLockdown` off, or `macos-restore-networking` (and so uninstall), which also removes the setting. CI covers on, pause, a session, SIGKILL and off in [`smoke.py`](../scripts/macos/smoke.py).
+
 ## Recovery
 
 The journal and the retained guard survive SIGKILL; after a restart the controller keeps protection until Disconnect. Root commands:
 
-- `macos-restore-networking` removes the anchor (with its tables), pf reference, endpoint and learned routes, the forwarder's lo0 alias, DNS entry, journal, and any IKEv2/L2TP leftovers in `remote-access.json`.
+- `macos-restore-networking` removes both anchors (with their tables), their pf references, the lockdown setting, endpoint and learned routes, the forwarder's lo0 alias, DNS entry, journal, and any IKEv2/L2TP leftovers in `remote-access.json`.
 - `macos-session-active` exits 0 when idle, 1 when a session or guard exists, other codes when unknown.
 
 ## Packaging
@@ -88,7 +105,7 @@ Everything so far ran only on CI runners.
 2. Packet captures of every state for IPv4, IPv6 and DNS leaks; DNS through the tunnel.
 3. Console-session check for ordinary users with fast user switching; the code-signature requirement with a signed client.
 4. A signed, notarized package through Gatekeeper; upgrade while idle, refusal while connected.
-5. Reboot with a retained guard; macOS updates.
+5. Reboot with a retained guard, and with lockdown on (how early launchd starts the daemon); macOS updates.
 6. Other software that loads pf rules or changes routes.
 7. Split routing with protection; the mDNS passes.
 8. Names: that learned routes follow network changes. CI shows mDNSResponder using the forwarder and pf's `user 0` passing only the controller's direct queries.

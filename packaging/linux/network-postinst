@@ -8,6 +8,13 @@ case "${1:-}" in
         else
             deb-systemd-helper update-state mastervpn.service
         fi
+        # Restores lockdown at boot; does nothing while it is off.
+        deb-systemd-helper unmask mastervpn-lockdown.service
+        if deb-systemd-helper --quiet was-enabled mastervpn-lockdown.service; then
+            deb-systemd-helper enable mastervpn-lockdown.service
+        else
+            deb-systemd-helper update-state mastervpn-lockdown.service
+        fi
         reload_manager
         finish_maintenance /run
         start_service

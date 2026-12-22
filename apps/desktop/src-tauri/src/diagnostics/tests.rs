@@ -10,6 +10,7 @@ fn status() -> ControllerStatus {
         supported_features: Vec::new(),
         checks: vec![],
         connection: ConnectionSnapshot::default(),
+        lockdown: None,
     }
 }
 

@@ -81,6 +81,13 @@ async function networkFixture(
         );
       };
       Object.defineProperty(window, "__CONNECTION_CALLS__", { value: calls });
+      // Lockdown as the controller reports it; a pause counts down from 300.
+      const lockdown = {
+        enabled: false,
+        allowLan: true,
+        pausedSeconds: null as number | null,
+        enforced: true,
+      };
       // Each read of a measured session is a new sample at the same rates.
       let samples = 0;
       const status = () => {
@@ -105,10 +112,12 @@ async function networkFixture(
             "splitDns",
             "blockAppDns",
             "dnsServers",
+            "lockdown",
           ],
           controllerReachable: true,
           checks: [],
           connection,
+          lockdown: structuredClone(lockdown),
           message: "Experimental Linux lab mode.",
         };
       };
@@ -322,6 +331,21 @@ async function networkFixture(
               case "delete_profile":
                 records = records.filter((record) => record.id !== args.id);
                 return;
+              case "set_lockdown":
+                if (Object.keys(args).sort().join() !== "allowLan,enabled")
+                  throw "Expected only the lockdown setting.";
+                calls.push({ command, args });
+                lockdown.enabled = args.enabled === true;
+                lockdown.allowLan = args.allowLan === true;
+                lockdown.pausedSeconds = null;
+                return status();
+              case "pause_lockdown":
+                if (Object.keys(args).join() !== "seconds" || !lockdown.enabled)
+                  throw "Expected a pause of lockdown.";
+                calls.push({ command, args });
+                lockdown.pausedSeconds =
+                  args.seconds === 0 ? null : Number(args.seconds);
+                return status();
               default:
                 throw `Unexpected command: ${command}`;
             }
@@ -586,6 +610,60 @@ test("tray restore networking uses the controller session without a local profil
       command: "disconnect_session",
       args: { sessionId: "22222222-2222-4222-8222-222222222222" },
     },
+  ]);
+});
+
+test("lockdown is one switch in Settings, a Blocking tag on Overview, and pauses from the window and tray", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(
+    page.getByRole("switch", { name: "Allow local network" }),
+  ).toHaveCount(0);
+  await page.getByRole("switch", { name: "Block traffic without VPN" }).click();
+  await expect(
+    page.getByRole("switch", { name: "Block traffic without VPN" }),
+  ).toBeChecked();
+  const lan = page.getByRole("switch", { name: "Allow local network" });
+  await expect(lan).toBeChecked();
+  await lan.click();
+  await expect(lan).not.toBeChecked();
+  // Off and on again keeps local networks blocked.
+  const blocking = page.getByRole("switch", {
+    name: "Block traffic without VPN",
+  });
+  await blocking.click();
+  await expect(blocking).not.toBeChecked();
+  await blocking.click();
+  await expect(lan).not.toBeChecked();
+
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  const tag = page.locator("[data-lockdown]");
+  await expect(tag).toHaveText("Blocking");
+  // Connect stays the main action.
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await page.getByRole("button", { name: "Allow 5 min", exact: true }).click();
+  await expect(tag).toHaveText("Blocking paused · 5 min");
+  await page.evaluate(() =>
+    window.__QUIT__.tray({ type: "pauseLockdown", seconds: 0 }),
+  );
+  await expect(tag).toHaveText("Blocking");
+  await expect(
+    page.getByRole("button", { name: "Allow 5 min", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([
+    { command: "set_lockdown", args: { enabled: true, allowLan: true } },
+    { command: "set_lockdown", args: { enabled: true, allowLan: false } },
+    { command: "set_lockdown", args: { enabled: false, allowLan: false } },
+    { command: "set_lockdown", args: { enabled: true, allowLan: false } },
+    { command: "pause_lockdown", args: { seconds: 300 } },
+    { command: "pause_lockdown", args: { seconds: 0 } },
   ]);
 });
 

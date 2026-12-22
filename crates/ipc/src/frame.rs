@@ -210,6 +210,12 @@ mod tests {
                     statistics: Some(statistics.clone()),
                     ..ConnectionSnapshot::default()
                 },
+                lockdown: Some(crate::LockdownStatus {
+                    enabled: true,
+                    allow_lan: true,
+                    paused_seconds: Some(300),
+                    enforced: true,
+                }),
             }))),
         };
         let encoded = encode(&response).unwrap();

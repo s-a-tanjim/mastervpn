@@ -128,6 +128,11 @@ working: disconnect in MasterVPN, then retry (`sudo apt-get install -f` or
 the same `apt` command). While connected, system DNS goes through the tunnel,
 so `apt` can only reach mirrors the VPN's DNS server resolves. If a connection starts during the stop, the operation is
 refused and the controller is started again.
+Upgrades keep "Block traffic without VPN" on, and its guard holds while they run. Removal turns it off
+(`mastervpn-service lockdown off --offline`) and fails, leaving the package in
+place, if that does not work. Purge also deletes `/var/lib/mastervpn`.
+`mastervpn-lockdown.service` is enabled on installation and puts the saved
+guard back at boot before any network is up.
 
 The unit keeps `CAP_NET_ADMIN` (links, routes, rules, nftables, TUN, socket
 marks) and `CAP_SYS_PTRACE` (reading the resolver's and bus daemon's namespace

@@ -27,6 +27,8 @@ fn main() {
             "remote_access_connection_options",
             "connect_remote_access_profile",
             "disconnect_session",
+            "set_lockdown",
+            "pause_lockdown",
             "authentication_prompt",
             "answer_authentication",
             "diagnostics_report",

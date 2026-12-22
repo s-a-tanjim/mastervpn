@@ -32,6 +32,10 @@
 //! A block in any sublayer beats a permit in ours, so this only ever narrows
 //! what Windows Firewall or other products allow. It does not override them.
 //!
+//! Lockdown ("Block traffic without VPN") is a second, standing guard with
+//! its own provider and sublayer ([`standing`]). It lets everything through
+//! while a session's guard is armed, which then decides alone.
+//!
 //! The name sets ([`NameSets`]) change while connected, as the DNS forwarder
 //! learns addresses. They carry a mark in their provider data, so each
 //! change replaces exactly them; releasing the guard removes them with the
@@ -68,18 +72,20 @@ use windows_sys::{
                 FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB,
                 FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
                 FWP_CONDITION_VALUE0_0, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
-                FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
-                FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
-                FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID,
+                FWP_MATCH_FLAGS_ALL_SET, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8, FWP_UINT16,
+                FWP_UINT32, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+                FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0,
+                FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID,
                 FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE,
                 FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
                 FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
                 FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
-                FWPM_FILTER_FLAG_NONE, FWPM_FILTER0, FWPM_FILTER0_0,
+                FWPM_FILTER_FLAG_NONE, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_FILTER0_0,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-                FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SESSION0, FWPM_SUBLAYER0,
-                FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
+                FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC,
+                FWPM_SESSION0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0,
+                FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
                 FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0,
                 FwpmFilterGetById0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0,
                 FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
@@ -92,10 +98,32 @@ use windows_sys::{
     core::GUID,
 };
 
-/// MasterVPN's WFP provider. Never reuse for anything else.
+pub(super) mod standing;
+
+/// MasterVPN's WFP provider for a session's guard. Never reuse for anything else.
 pub const PROVIDER_KEY: GUID = GUID::from_u128(0xd12e9fa5_9bd8_42c8_b567_4ee9fbb11994);
-/// MasterVPN's WFP sublayer.
+/// MasterVPN's WFP sublayer for a session's guard.
 pub const SUBLAYER_KEY: GUID = GUID::from_u128(0xa987ce89_b0f7_49af_bcde_f706308642cd);
+
+/// Who owns a set of filters: a provider and its sublayer.
+struct Owner {
+    provider: GUID,
+    sublayer: GUID,
+    sublayer_weight: u16,
+    description: &'static str,
+    /// The provider and sublayer survive reboots, so persistent filters can
+    /// use them.
+    persistent: bool,
+}
+
+/// A session's guard: gone at a reboot, like the Linux nftables guard.
+const SESSION: Owner = Owner {
+    provider: PROVIDER_KEY,
+    sublayer: SUBLAYER_KEY,
+    sublayer_weight: u16::MAX,
+    description: "MasterVPN traffic protection",
+    persistent: false,
+};
 
 /// `FWP_E_ALREADY_EXISTS`.
 const ALREADY_EXISTS: u32 = 0x8032_0009;
@@ -273,40 +301,54 @@ impl Engine {
         }
     }
 
-    fn ensure_provider_and_sublayer(&self) -> io::Result<()> {
+    fn ensure_provider_and_sublayer(&self, owner: &Owner) -> io::Result<()> {
         let mut name = wide("MasterVPN");
-        let mut description = wide("MasterVPN traffic protection");
+        let mut description = wide(owner.description);
         let display = FWPM_DISPLAY_DATA0 {
             name: name.as_mut_ptr(),
             description: description.as_mut_ptr(),
         };
         // SAFETY: all-zero structures are valid; pointers outlive the calls.
         let mut provider: FWPM_PROVIDER0 = unsafe { mem::zeroed() };
-        provider.providerKey = PROVIDER_KEY;
+        provider.providerKey = owner.provider;
         provider.displayData = display;
+        if owner.persistent {
+            provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+        }
         match unsafe { FwpmProviderAdd0(self.0, &provider, ptr::null_mut()) } {
             0 | ALREADY_EXISTS => {}
             code => check(code)?,
         }
-        let mut provider_key = PROVIDER_KEY;
+        let mut provider_key = owner.provider;
         let mut sublayer: FWPM_SUBLAYER0 = unsafe { mem::zeroed() };
-        sublayer.subLayerKey = SUBLAYER_KEY;
+        sublayer.subLayerKey = owner.sublayer;
         sublayer.displayData = display;
         sublayer.providerKey = &mut provider_key;
-        sublayer.weight = u16::MAX;
+        sublayer.weight = owner.sublayer_weight;
+        if owner.persistent {
+            sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
+        }
         match unsafe { FwpmSubLayerAdd0(self.0, &sublayer, ptr::null_mut()) } {
             0 | ALREADY_EXISTS => Ok(()),
             code => check(code),
         }
     }
 
+    /// Adds a session guard's filter.
     fn add(&self, rule: &Rule) -> io::Result<u64> {
-        self.add_marked(rule, false)
+        self.add_filter(&SESSION, rule, None, false)
     }
 
-    /// [`Self::add`], marking the filter as a name set's when `marked`.
-    fn add_marked(&self, rule: &Rule, marked: bool) -> io::Result<u64> {
-        let mut mark = [NAMES_MARK];
+    /// Adds `rule` as `owner`'s filter, carrying `mark` as its provider data,
+    /// kept across reboots when `persistent`.
+    fn add_filter(
+        &self,
+        owner: &Owner,
+        rule: &Rule,
+        mark: Option<u8>,
+        persistent: bool,
+    ) -> io::Result<u64> {
+        let mut mark_byte = [mark.unwrap_or_default()];
         let mut storage = Storage::default();
         let mut conditions: Vec<FWPM_FILTER_CONDITION0> = rule
             .conditions
@@ -314,16 +356,20 @@ impl Engine {
             .map(|condition| storage.condition(condition))
             .collect();
         let mut name = wide(rule.name);
-        let mut provider_key = PROVIDER_KEY;
+        let mut provider_key = owner.provider;
         // SAFETY: an all-zero filter is valid; every pointer below outlives the call.
         let mut filter: FWPM_FILTER0 = unsafe { mem::zeroed() };
         filter.displayData.name = name.as_mut_ptr();
-        filter.flags = FWPM_FILTER_FLAG_NONE;
+        filter.flags = if persistent {
+            FWPM_FILTER_FLAG_PERSISTENT
+        } else {
+            FWPM_FILTER_FLAG_NONE
+        };
         filter.providerKey = &mut provider_key;
-        filter.providerData = if marked {
+        filter.providerData = if mark.is_some() {
             FWP_BYTE_BLOB {
                 size: 1,
-                data: mark.as_mut_ptr(),
+                data: mark_byte.as_mut_ptr(),
             }
         } else {
             FWP_BYTE_BLOB {
@@ -332,7 +378,7 @@ impl Engine {
             }
         };
         filter.layerKey = rule.layer.key;
-        filter.subLayerKey = SUBLAYER_KEY;
+        filter.subLayerKey = owner.sublayer;
         filter.weight = FWP_VALUE0 {
             r#type: FWP_UINT8,
             Anonymous: FWP_VALUE0_0 { uint8: rule.weight },
@@ -373,14 +419,14 @@ impl Engine {
         found
     }
 
-    /// IDs of every filter carrying our provider key, in all four layers.
+    /// IDs of every filter of a session's guard, in all four layers.
     fn owned(&self) -> io::Result<Vec<u64>> {
-        self.owned_where(|_| true)
+        self.owned_by(&SESSION, |_| true)
     }
 
-    /// IDs of our filters that are a name set's.
+    /// IDs of a session guard's filters that are a name set's.
     fn marked(&self) -> io::Result<Vec<u64>> {
-        self.owned_where(|filter| {
+        self.owned_by(&SESSION, |filter| {
             filter.providerData.size == 1
                 && !filter.providerData.data.is_null()
                 // SAFETY: one byte, as `size` says.
@@ -388,10 +434,15 @@ impl Engine {
         })
     }
 
-    fn owned_where(&self, keep: impl Fn(&FWPM_FILTER0) -> bool) -> io::Result<Vec<u64>> {
+    /// IDs of `owner`'s filters that `keep` selects, in all four layers.
+    fn owned_by(
+        &self,
+        owner: &Owner,
+        keep: impl Fn(&FWPM_FILTER0) -> bool,
+    ) -> io::Result<Vec<u64>> {
         let mut ids = Vec::new();
         for layer in LAYERS {
-            let mut provider_key = PROVIDER_KEY;
+            let mut provider_key = owner.provider;
             // SAFETY: an all-zero template is valid.
             let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { mem::zeroed() };
             template.providerKey = &mut provider_key;
@@ -448,6 +499,9 @@ enum Condition {
     LocalInterface(u64),
     /// `FWPM_CONDITION_ALE_APP_ID`: the program that owns the socket.
     Application(Vec<u8>),
+    /// `FWPM_CONDITION_ALE_USER_ID`: the socket's user passes an access
+    /// check against this self-relative security descriptor.
+    User(Vec<u8>),
     Loopback,
     RemoteNetwork(IpNet),
     RemotePort(u16),
@@ -499,6 +553,22 @@ impl Storage {
                     FWP_MATCH_EQUAL,
                     FWP_BYTE_BLOB_TYPE,
                     FWP_CONDITION_VALUE0_0 { byteBlob: pointer },
+                )
+            }
+            Condition::User(descriptor) => {
+                let mut bytes: Box<[u8]> = descriptor.clone().into_boxed_slice();
+                let mut blob = Box::new(FWP_BYTE_BLOB {
+                    size: bytes.len() as u32,
+                    data: bytes.as_mut_ptr(),
+                });
+                let pointer: *mut FWP_BYTE_BLOB = &mut *blob;
+                self.bytes.push(bytes);
+                self.blobs.push(blob);
+                (
+                    FWPM_CONDITION_ALE_USER_ID,
+                    FWP_MATCH_EQUAL,
+                    FWP_SECURITY_DESCRIPTOR_TYPE,
+                    FWP_CONDITION_VALUE0_0 { sd: pointer },
                 )
             }
             Condition::Loopback => (
@@ -581,18 +651,67 @@ struct Rule {
     conditions: Vec<Condition>,
 }
 
+fn loopback_rule(layer: Layer) -> Rule {
+    Rule {
+        name: "MasterVPN permit loopback",
+        layer,
+        weight: 14,
+        action: FWP_ACTION_PERMIT,
+        conditions: vec![Condition::Loopback],
+    }
+}
+
+/// DHCP and, for IPv6, neighbor discovery: the link keeps its address.
+fn link_rules(layer: Layer) -> Vec<Rule> {
+    let (client, server) = if layer.v6 { (546, 547) } else { (68, 67) };
+    let mut rules = vec![Rule {
+        name: "MasterVPN permit DHCP",
+        layer,
+        weight: 11,
+        action: FWP_ACTION_PERMIT,
+        conditions: vec![
+            Condition::Protocol(IPPROTO_UDP as u8),
+            Condition::LocalPort(client),
+            Condition::RemotePort(server),
+        ],
+    }];
+    if layer.v6 {
+        let mut conditions = vec![Condition::Protocol(IPPROTO_ICMPV6 as u8)];
+        // Router solicitation/advertisement, neighbor solicitation/advertisement, redirect.
+        conditions.extend((133..=137).map(Condition::IcmpType));
+        rules.push(Rule {
+            name: "MasterVPN permit neighbor discovery",
+            layer,
+            weight: 11,
+            action: FWP_ACTION_PERMIT,
+            conditions,
+        });
+    }
+    rules
+}
+
+/// The permit for `local` networks of the layer's family, if there are any.
+fn local_rule(layer: Layer, local: &[IpNet]) -> Option<Rule> {
+    let conditions: Vec<_> = local
+        .iter()
+        .filter(|network| matches!(network, IpNet::V6(_)) == layer.v6)
+        .map(|network| Condition::RemoteNetwork(*network))
+        .collect();
+    (!conditions.is_empty()).then_some(Rule {
+        name: "MasterVPN permit local networks",
+        layer,
+        weight: 10,
+        action: FWP_ACTION_PERMIT,
+        conditions,
+    })
+}
+
 /// The rules installed when protection is armed, before any adapter exists.
 fn base_rules(policy: &Policy) -> Vec<Rule> {
     let mut rules = Vec::new();
     for layer in LAYERS {
         let v6 = layer.v6;
-        rules.push(Rule {
-            name: "MasterVPN permit loopback",
-            layer,
-            weight: 14,
-            action: FWP_ACTION_PERMIT,
-            conditions: vec![Condition::Loopback],
-        });
+        rules.push(loopback_rule(layer));
         for endpoint in policy
             .endpoints
             .iter()
@@ -634,45 +753,8 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
                     .collect(),
             });
         }
-        let (client, server) = if v6 { (546, 547) } else { (68, 67) };
-        rules.push(Rule {
-            name: "MasterVPN permit DHCP",
-            layer,
-            weight: 11,
-            action: FWP_ACTION_PERMIT,
-            conditions: vec![
-                Condition::Protocol(IPPROTO_UDP as u8),
-                Condition::LocalPort(client),
-                Condition::RemotePort(server),
-            ],
-        });
-        if v6 {
-            let mut conditions = vec![Condition::Protocol(IPPROTO_ICMPV6 as u8)];
-            // Router solicitation/advertisement, neighbor solicitation/advertisement, redirect.
-            conditions.extend((133..=137).map(Condition::IcmpType));
-            rules.push(Rule {
-                name: "MasterVPN permit neighbor discovery",
-                layer,
-                weight: 11,
-                action: FWP_ACTION_PERMIT,
-                conditions,
-            });
-        }
-        let local: Vec<_> = policy
-            .local
-            .iter()
-            .filter(|network| matches!(network, IpNet::V6(_)) == v6)
-            .map(|network| Condition::RemoteNetwork(*network))
-            .collect();
-        if !local.is_empty() {
-            rules.push(Rule {
-                name: "MasterVPN permit local networks",
-                layer,
-                weight: 10,
-                action: FWP_ACTION_PERMIT,
-                conditions: local,
-            });
-        }
+        rules.extend(link_rules(layer));
+        rules.extend(local_rule(layer, &policy.local));
         match &policy.scope {
             Scope::Full => rules.push(Rule {
                 name: "MasterVPN block outside the tunnel",
@@ -734,7 +816,7 @@ impl Guard {
             return Err(GuardError::Retained);
         }
         let base = engine.transaction(|engine| {
-            engine.ensure_provider_and_sublayer()?;
+            engine.ensure_provider_and_sublayer(&SESSION)?;
             base_rules(policy)
                 .iter()
                 .map(|rule| engine.add(rule))
@@ -785,7 +867,7 @@ impl Guard {
 
     /// Explicit release after safe cleanup (user Disconnect).
     pub fn release(self) -> io::Result<()> {
-        remove_all(&self.engine)
+        remove_all(&self.engine, &SESSION)
     }
 }
 
@@ -882,7 +964,7 @@ impl NameSets {
                 engine.delete(id)?;
             }
             for rule in &rules {
-                engine.add_marked(rule, true)?;
+                engine.add_filter(&SESSION, rule, Some(NAMES_MARK), false)?;
             }
             Ok(())
         })?;
@@ -898,32 +980,37 @@ impl NameSets {
     }
 }
 
-fn remove_all(engine: &Engine) -> io::Result<()> {
+/// Removes every filter `owner` has, then its sublayer and provider.
+fn remove_all(engine: &Engine, owner: &Owner) -> io::Result<()> {
     // Name the failing call: BFE's codes alone do not say which one it was.
     let step = |what: &'static str| {
         move |error: io::Error| io::Error::new(error.kind(), format!("{what}: {error}"))
     };
     engine.transaction(|engine| {
-        for id in engine.owned().map_err(step("enumerating filters"))? {
+        for id in engine
+            .owned_by(owner, |_| true)
+            .map_err(step("enumerating filters"))?
+        {
             engine.delete(id).map_err(step("deleting a filter"))?;
         }
-        match unsafe { FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER_KEY) } {
+        match unsafe { FwpmSubLayerDeleteByKey0(engine.0, &owner.sublayer) } {
             0 | SUBLAYER_NOT_FOUND => {}
             code => check(code).map_err(step("deleting the sublayer"))?,
         }
-        match unsafe { FwpmProviderDeleteByKey0(engine.0, &PROVIDER_KEY) } {
+        match unsafe { FwpmProviderDeleteByKey0(engine.0, &owner.provider) } {
             0 | PROVIDER_NOT_FOUND => Ok(()),
             code => check(code).map_err(step("deleting the provider")),
         }
     })
 }
 
-/// "Restore networking": remove every MasterVPN filter, sublayer and provider
-/// left by a crashed or replaced service. Touches nothing else.
+/// "Restore networking": remove every filter, the sublayer and the provider
+/// of a session's guard left by a crashed or replaced service. Touches
+/// nothing else, lockdown's standing guard included.
 pub fn remove_owned() -> io::Result<()> {
     // A dynamic session may not delete objects added by a non-dynamic one
     // (FWP_E_DYNAMIC_SESSION_IN_PROGRESS), which is how the guard is armed.
-    remove_all(&Engine::open(Persistence::UntilReboot)?)
+    remove_all(&Engine::open(Persistence::UntilReboot)?, &SESSION)
 }
 
 /// Whether filters from an earlier session are installed (startup recovery).

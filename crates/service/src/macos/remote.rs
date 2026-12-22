@@ -327,6 +327,13 @@ impl MacRemote {
                     FailureCode::ProtectionLost
                 })?;
             }
+            super::lockdown::session_armed().await.map_err(|error| {
+                crate::log_error!(
+                    "lockdown",
+                    "The standing guard could not let the session's guard decide: {error}"
+                );
+                FailureCode::ProtectionLost
+            })?;
         }
         Ok(Event::ProtectionArmed)
     }
@@ -800,11 +807,8 @@ impl MacRemote {
             guard.revoke_tunnel().await?;
         }
         if release_protection {
-            match self.guard.take() {
-                Some(guard) => guard.release().await?,
-                // A restarted controller has no guard object, only rules.
-                None => guard::remove_owned(&self.directory).await?,
-            }
+            // A restarted controller has no guard object, only rules.
+            super::lockdown::release_session(self.guard.take(), &self.directory).await?;
             self.domains = None;
             self.forget_session()?;
             return Ok(ProtectionState::Off);

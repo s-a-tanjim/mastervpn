@@ -6,7 +6,6 @@ use mastervpn_ipc::{
 
 pub mod logging;
 
-#[cfg(any(windows, target_os = "macos", test))]
 mod bootstrap;
 #[cfg(networked)]
 mod changes;
@@ -18,6 +17,8 @@ mod executor;
 pub mod linux;
 #[cfg(networked)]
 mod liveness;
+/// The lockdown setting kept across restarts, enforced on every platform.
+pub mod lockdown;
 /// Name rules and split DNS shared by the Linux and macOS controllers.
 mod names;
 #[cfg(target_os = "linux")]
@@ -614,6 +615,14 @@ impl Controller {
                         .map_err(control_error)?
                 }
                 Command::Logs { after } => return Ok(Reply::Logs(logging::read(after))),
+                Command::SetLockdown { enabled, allow_lan } => {
+                    set_lockdown(enabled, allow_lan).await?;
+                    networks.current()?
+                }
+                Command::PauseLockdown { seconds } => {
+                    pause_lockdown(seconds).await?;
+                    networks.current()?
+                }
             };
             return Ok(Reply::Status(Box::new(status(
                 snapshot,
@@ -665,7 +674,71 @@ fn command_name(command: &Command) -> &'static str {
         Command::Authentication { .. } => "authentication",
         Command::AnswerAuthentication { .. } => "answer-authentication",
         Command::Logs { .. } => "logs",
+        Command::SetLockdown { .. } => "set-lockdown",
+        Command::PauseLockdown { .. } => "pause-lockdown",
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn set_lockdown(enabled: bool, allow_lan: bool) -> Result<(), ErrorCode> {
+    wireguard::lockdown::set(enabled, allow_lan)
+        .await
+        .map_err(|error| {
+            log_warn!("lockdown", "The setting could not be changed: {error}");
+            ErrorCode::NetworkingUnavailable
+        })
+}
+
+#[cfg(target_os = "linux")]
+async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
+    wireguard::lockdown::pause(seconds)
+        .await
+        .map_err(|_| ErrorCode::NetworkingUnavailable)
+}
+
+#[cfg(target_os = "linux")]
+fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
+    wireguard::lockdown::status()
+}
+
+#[cfg(windows)]
+async fn set_lockdown(enabled: bool, allow_lan: bool) -> Result<(), ErrorCode> {
+    windows::lockdown::set(enabled, allow_lan).map_err(|error| {
+        log_warn!("lockdown", "The setting could not be changed: {error}");
+        ErrorCode::NetworkingUnavailable
+    })
+}
+
+#[cfg(windows)]
+async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
+    windows::lockdown::pause(seconds).map_err(|_| ErrorCode::NetworkingUnavailable)
+}
+
+#[cfg(windows)]
+fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
+    windows::lockdown::status()
+}
+
+#[cfg(target_os = "macos")]
+async fn set_lockdown(enabled: bool, allow_lan: bool) -> Result<(), ErrorCode> {
+    macos::lockdown::set(enabled, allow_lan)
+        .await
+        .map_err(|error| {
+            log_warn!("lockdown", "The setting could not be changed: {error}");
+            ErrorCode::NetworkingUnavailable
+        })
+}
+
+#[cfg(target_os = "macos")]
+async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
+    macos::lockdown::pause(seconds)
+        .await
+        .map_err(|_| ErrorCode::NetworkingUnavailable)
+}
+
+#[cfg(target_os = "macos")]
+fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
+    macos::lockdown::status()
 }
 
 /// Linux builds every feature; the Windows and macOS controllers report and
@@ -677,14 +750,23 @@ const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] =
 const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] = session_config::FEATURES;
 
 fn status(connection: ConnectionSnapshot, protocols: Availability) -> ControllerStatus {
+    let lockdown = lockdown_status();
     ControllerStatus {
         version: env!("CARGO_PKG_VERSION").into(),
         tunnel_available: !protocols.available.is_empty(),
         supported_protocols: protocols.available,
         unavailable_protocols: protocols.unavailable,
-        supported_features: SUPPORTED_FEATURES.to_vec(),
+        // Lockdown only where this controller enforces it (not in labs).
+        supported_features: SUPPORTED_FEATURES
+            .iter()
+            .copied()
+            .filter(|feature| {
+                *feature != mastervpn_ipc::ControllerFeature::Lockdown || lockdown.is_some()
+            })
+            .collect(),
         checks: host_checks(),
         connection,
+        lockdown,
     }
 }
 

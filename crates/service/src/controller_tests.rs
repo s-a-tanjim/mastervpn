@@ -377,10 +377,29 @@ async fn one_controller_offers_both_protocols_but_only_one_owns_the_network() {
         idle.supported_protocols,
         [Protocol::WireGuard, Protocol::OpenVPN]
     );
+    // Lockdown is enforced only by the system controller, never by a test.
     assert_eq!(
         idle.supported_features,
-        mastervpn_ipc::ControllerFeature::ALL
+        mastervpn_ipc::ControllerFeature::CONNECTION
     );
+    assert!(idle.lockdown.is_none());
+    for command in [
+        Command::SetLockdown {
+            enabled: true,
+            allow_lan: false,
+        },
+        Command::PauseLockdown { seconds: 60 },
+    ] {
+        let request = Request {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 5,
+            command,
+        };
+        assert!(matches!(
+            controller.handle(1000, request).await.result,
+            Err(ErrorCode::NetworkingUnavailable)
+        ));
+    }
 
     assert!(controller.handle(1000, connect()).await.result.is_ok());
     let wireguard_session = settled(&controller, ConnectionPhase::Connected)

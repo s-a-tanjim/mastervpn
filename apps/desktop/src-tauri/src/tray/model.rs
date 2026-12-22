@@ -1,6 +1,6 @@
 use mastervpn_core::{
     connection::model::{ConnectionPhase as Phase, ProtectionState as Protection},
-    model::{ProfileRecord, Protocol, RuntimeStatus, TrayAction},
+    model::{MAX_LOCKDOWN_PAUSE_SECONDS, ProfileRecord, Protocol, RuntimeStatus, TrayAction},
 };
 use std::time::{Duration, Instant};
 
@@ -63,15 +63,48 @@ impl Model {
             Some(Phase::Disconnecting) => "Last reported: Disconnecting",
             Some(Phase::Failed) => "Last reported: Connection failed",
         };
+        let idle = snapshot.is_some_and(|s| {
+            s.session.is_none()
+                && s.phase == Phase::Disconnected
+                && s.protection == Protection::Off
+                && !s.cleanup_required
+        });
+        // Lockdown's standing guard, when no session holds networking.
+        let lockdown = status
+            .and_then(|s| s.lockdown.as_ref())
+            .filter(|lockdown| lockdown.enabled && snapshot.is_some_and(|s| s.session.is_none()));
         // The same words as the window's protection tag.
-        let protection = snapshot.map(|s| match s.protection {
-            Protection::Off => "Protection off",
-            Protection::Enforcing => "Protection on",
-            Protection::Blocking => "Blocking traffic",
-            Protection::Degraded => "Protection needs attention",
+        let protection = snapshot.map(|s| match (s.protection, lockdown) {
+            (Protection::Off, Some(lockdown)) if lockdown.paused_seconds.is_some() => {
+                "Blocking paused"
+            }
+            (Protection::Off, Some(lockdown)) if lockdown.enforced => "Blocking traffic",
+            (Protection::Off, Some(_)) => "Protection needs attention",
+            (Protection::Off, None) => "Protection off",
+            (Protection::Enforcing, _) => "Protection on",
+            (Protection::Blocking, _) => "Blocking traffic",
+            (Protection::Degraded, _) => "Protection needs attention",
         });
         let available = status.is_some_and(|s| s.controller_available && s.controller_reachable);
         let mut entries = Vec::new();
+        // After the profiles: connecting stays the first choice.
+        let mut pause_entry = None;
+        if let Some(lockdown) = lockdown {
+            let (id, label, seconds) = if lockdown.paused_seconds.is_some() {
+                ("mastervpn-lockdown-block", "Block traffic again", 0)
+            } else {
+                (
+                    "mastervpn-lockdown-pause",
+                    "Allow traffic for 5 minutes",
+                    MAX_LOCKDOWN_PAUSE_SECONDS,
+                )
+            };
+            pause_entry = Some(Entry {
+                id: id.into(),
+                label: label.into(),
+                action: available.then_some(TrayAction::PauseLockdown { seconds }),
+            });
+        }
         if let Some(s) = snapshot
             && let Some(session) = &s.session
         {
@@ -113,12 +146,6 @@ impl Model {
                 }),
             });
         }
-        let idle = snapshot.is_some_and(|s| {
-            s.session.is_none()
-                && s.phase == Phase::Disconnected
-                && s.protection == Protection::Off
-                && !s.cleanup_required
-        });
         let mut ordered: Vec<_> = profiles.unwrap_or_default().iter().collect();
         ordered.sort_by(|a, b| {
             let rank =
@@ -155,6 +182,7 @@ impl Model {
                 }),
             });
         }
+        entries.extend(pause_entry);
         Layout {
             connection,
             protection,

@@ -29,6 +29,7 @@ function status(): RuntimeStatus {
     unavailableProtocols: [],
     supportedFeatures: ["nameRules", "splitDns", "blockAppDns", "dnsServers"],
     checks: [],
+    lockdown: null,
     message: "Lab",
     connection: {
       session: {

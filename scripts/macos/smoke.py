@@ -19,6 +19,7 @@ TARGET = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "de
 SERVICE, PEER = TARGET / "mastervpn-service", TARGET / "examples" / "macos_peer"
 SOCKET = pathlib.Path("/var/run/mastervpn/control.sock")
 ANCHOR = "com.apple/250.mastervpn"
+LOCKDOWN_ANCHOR = "com.apple/251.mastervpn.lockdown"
 # A reserved documentation domain that really serves pages, looked up at start,
 # before any guard exists. Unresolvable: an unroutable address skips the leak checks.
 try:
@@ -111,10 +112,10 @@ def physical_address():
     raise RuntimeError("No IPv4 address on the default interface.")
 
 
-def anchor_rules():
+def anchor_rules(anchor=ANCHOR):
     """The anchor's rules as pf lists them. stdout only: pfctl writes notices
     (such as missing ALTQ support) to stderr even for an empty anchor."""
-    done = subprocess.run(["sudo", "-n", "pfctl", "-a", ANCHOR, "-sr"],
+    done = subprocess.run(["sudo", "-n", "pfctl", "-a", anchor, "-sr"],
                           capture_output=True, text=True, timeout=30)
     return done.stdout.strip()
 
@@ -340,6 +341,72 @@ def direct_cycle(profile_id, profile):
     note("direct: sigkill and disconnect", "the recorded route survives the kill and goes with Disconnect")
 
 
+def lockdown_cycle(profile_id, profile, local, leak_before, baseline_state):
+    """Block traffic without VPN: the standing anchor blocks outside a session,
+    steps aside for a session's guard and a pause, survives SIGKILL, and goes
+    with lockdown off. Kept short: it cuts the runner off from the internet."""
+    status = cli("status")
+    require("lockdown" in status.get("supportedFeatures", []), f"Features: {status.get('supportedFeatures')}")
+    try:
+        shown = cli("lockdown", "on", "--allow-lan")
+        require(shown.get("enabled") and shown.get("allowLan") and shown.get("enforced"), f"Lockdown: {shown}")
+        rules = anchor_rules(LOCKDOWN_ANCHOR)
+        require(rules.splitlines()[-1:] == ["block drop out quick all"] and "pass out quick all" not in rules,
+                f"Lockdown rules:\n{rules}")
+        require(pf_state() == "Enabled", f"pf is {pf_status()} under lockdown.")
+        print(f"--- lockdown rules ---\n{rules}", flush=True)
+        if leak_before:
+            require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic left without VPN under lockdown.")
+        note("lockdown: on", f"{len(rules.splitlines())} rules; blocked without a session")
+
+        cli("lockdown", "pause", "6")
+        require("pass out quick all" in anchor_rules(LOCKDOWN_ANCHOR), "A pause did not open the standing anchor.")
+        if leak_before:
+            require(reachable(INTERNET_PROBE, 80, bind=local), "Traffic did not pass during a pause.")
+        wait_for(lambda: "pass out quick all" not in anchor_rules(LOCKDOWN_ANCHOR), "the pause to end", 20)
+        if leak_before:
+            require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic passed after the pause ended.")
+        cli("lockdown", "pause", "400", check=False)
+        require("pass out quick all" not in anchor_rules(LOCKDOWN_ANCHOR), "A pause over 300 s opened the anchor.")
+        note("lockdown: pause", "opened, then blocked again on time")
+
+        cli("connect", "--profile-id", profile_id, "--revision", "1", stdin=profile.read_text())
+        state = wait_for(lambda: settled(("connected", "failed")), "a connection under lockdown", 90)
+        require(state["phase"] == "connected", f"Under lockdown: {state['phase']} failure={state.get('failure')}")
+        # pfctl's optimizer may reorder passes and drop those the open rule
+        # covers; the block stays last.
+        rules = anchor_rules(LOCKDOWN_ANCHOR)
+        require("pass out quick all no state" in rules.splitlines()
+                and rules.splitlines()[-1:] == ["block drop out quick all"],
+                f"The standing anchor does not let the session's guard decide:\n{rules}")
+        print(f"--- lockdown rules during a session ---\n{rules}", flush=True)
+        if leak_before:
+            require(not reachable(INTERNET_PROBE, 80, bind=local), "A connection bypassed the session's guard.")
+        cli("disconnect", "--session", state["session"]["id"])
+        wait_for(lambda: settled(("disconnected",)), "disconnect under lockdown", 30)
+        require(not anchor_rules(), "The session's anchor still holds rules.")
+        require("pass out quick all" not in anchor_rules(LOCKDOWN_ANCHOR), "Lockdown stayed open after disconnect.")
+        if leak_before:
+            require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic left after the session ended.")
+        note("lockdown: session", "the session's guard decides while connected; blocked again after")
+
+        stop_daemon(daemon_pid, "KILL")
+        require(anchor_rules(LOCKDOWN_ANCHOR).endswith("block drop out quick all"), "SIGKILL removed lockdown.")
+        if leak_before:
+            require(not reachable(INTERNET_PROBE, 80, bind=local), "Traffic left while the daemon was down.")
+        start_daemon()
+        require(cli("status").get("lockdown", {}).get("enforced"), "The restarted daemon does not enforce lockdown.")
+        note("lockdown: sigkill", "still blocked while down; enforced again after restart")
+    finally:
+        # Never leave the runner cut off.
+        cli("lockdown", "off", check=False)
+    require(not anchor_rules(LOCKDOWN_ANCHOR), "The standing anchor still holds rules after lockdown off.")
+    require(pf_state() == baseline_state, f"pf is {pf_status()} after lockdown off.")
+    if leak_before:
+        require(reachable(INTERNET_PROBE, 80, bind=local), "Connectivity did not return after lockdown off.")
+    note("lockdown: off", "anchor empty, pf restored")
+
+
 def main():
     require(sys.platform == "darwin", "This test runs on macOS.")
     require(SERVICE.exists() and PEER.exists(), "Build with: cargo build -p mastervpn-service --bins --examples")
@@ -449,6 +516,7 @@ def main():
             require(reachable(INTERNET_PROBE, 80, bind=local), "Connectivity did not return after disconnect.")
 
     names_cycle(profile_id, profile, local, leak_before)
+    lockdown_cycle(profile_id, profile, local, leak_before, baseline_state)
 
     # The names cycles restart the daemon.
     stop_daemon(daemon_pid, "TERM")

@@ -36,6 +36,9 @@ impl ControllerClient for Fake {
         match command {
             Command::Status {} => self.calls.lock().unwrap().push("status"),
             Command::Logs { .. } => panic!("log reads do not go through request"),
+            Command::SetLockdown { .. } | Command::PauseLockdown { .. } => {
+                panic!("lockdown is not part of connecting")
+            }
             Command::ConnectRemoteAccess { .. } => {
                 panic!("remote-access input reached the OpenVPN test controller")
             }
@@ -75,6 +78,7 @@ impl ControllerClient for Fake {
             supported_features: Vec::new(),
             checks: vec![],
             connection: snapshot.clone(),
+            lockdown: None,
         })
     }
 }

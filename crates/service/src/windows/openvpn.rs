@@ -265,11 +265,12 @@ impl WindowsOpenVpn {
         if self.guard.is_none() {
             let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
             let policy = policy(config, target, &self.libraries.application);
-            let guard = Guard::arm(&policy, self.persistence).map_err(|error| match error {
-                GuardError::Retained => FailureCode::CleanupIncomplete,
-                GuardError::Platform(_) => FailureCode::ProtectionLost,
-            })?;
-            self.guard = Some(guard);
+            super::lockdown::arm_session(&policy, self.persistence, &mut self.guard).map_err(
+                |error| match error {
+                    GuardError::Retained => FailureCode::CleanupIncomplete,
+                    GuardError::Platform(_) => FailureCode::ProtectionLost,
+                },
+            )?;
         }
         Ok(Event::ProtectionArmed)
     }
@@ -751,10 +752,8 @@ impl WindowsOpenVpn {
             guard.revoke_tunnel()?;
         }
         if release_protection {
-            match self.guard.take() {
-                Some(guard) => guard.release()?,
-                None => wfp::remove_owned()?,
-            }
+            // Without a guard object (a restarted service), only filters remain.
+            super::lockdown::release_session(self.guard.take())?;
             self.target = None;
             self.forget_session()?;
             return Ok(ProtectionState::Off);

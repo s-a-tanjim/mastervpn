@@ -1,0 +1,24 @@
+case "${1:-}" in
+    remove|purge)
+        # postrm can run after dependencies have been removed.
+        if command -v deb-systemd-helper >/dev/null 2>&1; then
+            if [ "$1" = purge ]; then
+                for unit in mastervpn.service mastervpn-lockdown.service; do
+                    deb-systemd-helper purge "$unit"
+                    deb-systemd-helper unmask "$unit"
+                done
+            else
+                deb-systemd-helper mask mastervpn.service
+                deb-systemd-helper mask mastervpn-lockdown.service
+            fi
+        fi
+        # The lockdown setting; prerm already turned lockdown off.
+        if [ "$1" = purge ]; then
+            rm -rf -- /var/lib/mastervpn
+        fi
+        reload_manager
+        finish_maintenance /run
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear) ;;
+    *) exit 1 ;;
+esac

@@ -41,6 +41,7 @@ mod commands;
 mod dylib;
 mod dynamic_store;
 mod guard;
+pub(crate) mod lockdown;
 mod names;
 mod net;
 mod openvpn;
