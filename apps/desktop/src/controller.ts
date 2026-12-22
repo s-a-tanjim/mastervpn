@@ -225,7 +225,14 @@ export class ControllerState {
       if (request && "username" in request) wipe(request);
     }
   };
-  disconnect = (id: string) =>
+  /** Told before every disconnect the user asks for. */
+  onUserDisconnect: () => void = () => {};
+  disconnect = (id: string) => {
+    this.onUserDisconnect();
+    return this.endAutomatic(id);
+  };
+  /** Ends a session auto-connect started, by its own rules. */
+  endAutomatic = (id: string) =>
     this.command(() => this.transport.disconnect(id));
   setLockdown = (enabled: boolean, allowLan: boolean) =>
     this.command(() => this.transport.setLockdown(enabled, allowLan));

@@ -296,6 +296,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .map_err(|_| "The remote-access executor could not start.")?;
         let mut controller = Controller::shared(authorization::authorize);
         controller.networks.wireguard = Some(handle);
+controller.networks.changes = Some(crate::changes::NetworkCounter::start());
         let openvpn_executor = openvpn.map(|(handle, executor)| {
             controller.networks.openvpn = Some(handle);
             executor

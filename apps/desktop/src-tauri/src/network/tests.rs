@@ -88,6 +88,7 @@ impl ControllerClient for Fake {
             }
         });
         Ok(ControllerStatus {
+            network_changes: 0,
             version: "test".into(),
             tunnel_available: self.available,
             supported_protocols: self.protocols.clone(),

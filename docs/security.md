@@ -25,11 +25,11 @@ Stated only here:
 ## Not protected against
 
 - Root or an administrator on this computer, and other programs of the signed-in user: authorization separates OS users, not applications.
-- Anything before Connect or after a restart of the computer. The guard does not survive a restart, and nothing connects by itself.
+- Anything before Connect or after a restart of the computer. The guard does not survive a restart. Auto-connect needs the user to sign in and the app to run; only "Block traffic without VPN" covers the time before.
 
 ## Accepted risks
 
-- **Status is public to local users** (IPC-2). Any local user, on Windows any interactive user, can read Status: controller version, protocols, features and readiness checks; the session and profile UUIDs and the profile revision; phase, protection, failure code, retry count and transition history; traffic, handshake, latency and direct-traffic counters; routing mode, destination and domain-rule counts and local-network exclusion; each exit's DNS servers with interface names and answer counts; the VPN's and this computer's domain names. It holds no profile name, server address, key or credential.
+- **Status is public to local users** (IPC-2). Any local user, on Windows any interactive user, can read Status: controller version, protocols, features and readiness checks; the session and profile UUIDs and the profile revision; phase, protection, failure code, retry count and transition history; a count of network changes; traffic, handshake, latency and direct-traffic counters; routing mode, destination and domain-rule counts and local-network exclusion; each exit's DNS servers with interface names and answer counts; the VPN's and this computer's domain names. It holds no profile name, server address, key or credential.
 - **Pushed DNS servers inside an excluded LAN** (SRV-1). An OpenVPN server's DNS servers, at most 16, are routed through the tunnel even when they lie in a local network left off it.
 - **OS-chosen proposals** (CRY-2). Windows (IKEv2, L2TP) and macOS (L2TP) choose their own IKE and ESP algorithms, which may include 3DES, SHA-1 and MODP-1024. The legacy-crypto consent covers only the proposals MasterVPN writes ([profiles](remote-access.md#profiles)).
 - **Permits without a program condition** (GRD-3). On Windows the permits for WireGuard endpoints, for IKEv2, L2TP and PPTP servers and for DHCP name no program; on macOS the passes for the endpoint, the server and DHCP name no user. Any local program can reach those addresses and ports outside the tunnel ([Windows](windows.md#traffic-guard-wfp), [macOS](macos.md#guard)).

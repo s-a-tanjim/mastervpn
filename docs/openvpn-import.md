@@ -27,7 +27,7 @@ A profile needs `client`, `dev tun`, at least one `remote`, CA material and a se
 | `mssfix` | 576–1500, optionally followed by `mtu` or `fixed`. |
 
 - Every directive except `remote`, and every inline block, may appear once.
-- Hostname remotes are stored unresolved and looked up only after approval on Connect.
+- Hostname remotes are stored unresolved and looked up only after approval on Connect or, for the auto-connect profile, in Settings.
 - `#`/`;` comments, CRLF and a leading BOM are allowed. Arguments may be wholly single- or double-quoted; escapes are backslash, quotes, space, tab, `#`, `;`. Line continuations are rejected.
 - Limits: 256 KiB per profile, 16 KiB per line, 8 tokens per line, 4096 bytes per token, 16 KiB per inline block.
 - Everything else is rejected: scripts, plugins, nested configs, password files, external PKI, TAP, compression, route and DNS directives, and unknown options.

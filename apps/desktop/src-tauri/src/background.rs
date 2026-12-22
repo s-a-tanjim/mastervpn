@@ -1,15 +1,22 @@
-//! Closing the main window hides it while a tray icon can bring it back.
+//! Opening at login, and hiding the main window while a tray icon can bring
+//! it back.
 use std::{
     path::{Path, PathBuf},
     sync::{
         OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 use tauri::{Manager, Runtime, State};
 
 const FILE: &str = "desktop-settings.json";
 const KEY: &str = "closeToTray";
+/// Passed when the app opens at login: it starts hidden. It only hides.
+pub(super) const HIDDEN: &str = "--hidden";
+/// At login the desktop's tray may start after this app.
+const TRAY_ATTEMPTS: u32 = 10;
+const TRAY_WAIT: Duration = Duration::from_secs(1);
 
 /// On by default; only an explicit opt-out is stored.
 #[derive(Default)]
@@ -81,6 +88,33 @@ pub(super) fn host_present() -> bool {
     true
 }
 
+/// Shows the window, which is created hidden. A start at login leaves it
+/// hidden while a tray icon can open it.
+pub(super) fn reveal(app: &tauri::AppHandle, arguments: impl IntoIterator<Item = String>) {
+    if !starts_hidden(arguments) {
+        super::tray::show(app);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = app.set_dock_visibility(false);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..TRAY_ATTEMPTS {
+            let probe = app.clone();
+            let found = tauri::async_runtime::spawn_blocking(move || available(&probe)).await;
+            if found.unwrap_or(false) {
+                return;
+            }
+            tokio::time::sleep(TRAY_WAIT).await;
+        }
+        super::tray::show(&app);
+    });
+}
+
+pub(super) fn starts_hidden(arguments: impl IntoIterator<Item = String>) -> bool {
+    arguments.into_iter().any(|argument| argument == HIDDEN)
+}
+
 /// Hides the main window instead of asking to quit, when that is possible.
 pub(super) fn hide_on_close<R: Runtime>(app: &tauri::AppHandle<R>) -> bool {
     let enabled = app
@@ -122,9 +156,40 @@ pub(super) fn set_close_to_tray(
     Ok(())
 }
 
+#[tauri::command]
+pub(super) async fn open_at_login(app: tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|_| "The login setting could not be read.".into())
+}
+
+#[tauri::command]
+pub(super) async fn set_open_at_login(enabled: bool, app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let login = app.autolaunch();
+    if enabled {
+        login.enable()
+    } else {
+        login.disable()
+    }
+    .map_err(|_| "The login setting could not be changed.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_login_argument_starts_hidden() {
+        let arguments = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(starts_hidden(arguments(&["mastervpn-desktop", HIDDEN])));
+        assert!(!starts_hidden(arguments(&["mastervpn-desktop"])));
+        assert!(!starts_hidden(arguments(&[
+            "mastervpn-desktop",
+            "--hidden=1"
+        ])));
+    }
 
     #[test]
     fn only_an_explicit_opt_out_disables_hiding() {

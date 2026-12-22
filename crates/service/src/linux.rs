@@ -136,6 +136,7 @@ pub async fn serve_lab(uid: u32) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new()?;
     let (handle, worker) = crate::wireguard::controller(uid, crate::wireguard::Deployment::Lab)?;
     controller.networks.wireguard = Some(handle);
+    controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     let result = runtime.serve(controller).await;
     // All transport handles have dropped. Join cancellation/reconciliation even
     // after a listener failure; never abandon an in-flight network operation.
@@ -172,6 +173,7 @@ pub async fn serve_network(
     }
     let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);
+    controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     // Always attached, so a saved session is recovered even when its
     // helpers have been uninstalled since.
     let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment)?;

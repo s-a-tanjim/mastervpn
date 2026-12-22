@@ -456,6 +456,92 @@ pub enum CheckState {
     Blocked,
 }
 
+/// Which traffic an automatic connection protects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoConnectTraffic {
+    /// The saved routing map, as it is when connecting.
+    Map,
+    /// WireGuard: everything the peers allow.
+    Profile,
+    /// All IPv4 and IPv6 traffic.
+    Full,
+    /// All IPv4 traffic; IPv6 is blocked.
+    Ipv4,
+    /// The listed destinations.
+    Selected,
+}
+
+/// The choices kept with the profile that connects automatically.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AutoConnectInput {
+    pub profile_id: String,
+    pub traffic: AutoConnectTraffic,
+    /// CIDRs, with `AutoConnectTraffic::Selected` only.
+    pub destinations: Vec<String>,
+    pub allow_lan: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoConnectSettings {
+    pub profile_id: String,
+    pub traffic: AutoConnectTraffic,
+    pub destinations: Vec<String>,
+    pub allow_lan: bool,
+    /// The server names a connection looks up; empty for numeric servers.
+    pub server_names: Vec<String>,
+    /// The standing approval covers exactly `server_names`.
+    pub lookup_approved: bool,
+    pub stay_off_trusted: bool,
+    /// Why the profile cannot connect automatically at the moment.
+    pub block: Option<AutoConnectBlock>,
+}
+
+/// Why a profile cannot connect without the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoConnectBlock {
+    /// Kept for this run of the app only.
+    SessionOnly,
+    PasswordNotSaved,
+    /// This computer cannot run the profile.
+    Unsupported,
+    /// The keychain did not return the profile or its sign-in.
+    KeychainLocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoConnectCandidate {
+    pub profile_id: String,
+    /// Absent when the profile can connect automatically.
+    pub block: Option<AutoConnectBlock>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedNetwork {
+    pub id: u32,
+    pub name: String,
+}
+
+/// The network this computer is on, as far as automatic connections need it.
+/// Identifiers and hardware addresses stay in the desktop's backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkState {
+    /// Moves when this computer joins a different network than the last one.
+    pub generation: u32,
+    /// Absent without a network, or when none could be recognised.
+    pub name: Option<String>,
+    /// The router's hardware address is known, so the network can be trusted.
+    pub recognised: bool,
+    pub trusted: bool,
+    pub trusted_networks: Vec<TrustedNetwork>,
+}
+
 /// The computer's ordinary connection, outside any VPN session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

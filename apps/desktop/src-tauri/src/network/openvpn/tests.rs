@@ -71,6 +71,7 @@ impl ControllerClient for Fake {
             }
         }
         Ok(ControllerStatus {
+            network_changes: 0,
             version: "test".into(),
             tunnel_available: self.available,
             supported_protocols: self.protocols.clone(),
@@ -130,36 +131,34 @@ fn connection_entry_accepts_only_declared_fields_without_profile_text_or_native_
     }
 }
 
-#[cfg(not(all(any(target_os = "linux", windows), feature = "network")))]
+#[cfg(not(feature = "network"))]
 #[test]
 fn build_without_network_refuses_options_and_connect_without_contacting_a_controller() {
     tauri::async_runtime::block_on(async {
         let (state, id) = profile(FIXTURE);
         let client = Fake::new();
-        let refusal = if crate::network::ENABLED {
-            "not available"
-        } else {
-            "disabled"
-        };
         assert!(
             options_using(state.clone(), id.clone(), 1, &client)
                 .await
                 .err()
                 .unwrap()
-                .contains(refusal)
+                .contains("disabled")
         );
         assert!(
             connect_using(state, id, input(), &client)
                 .await
                 .err()
                 .unwrap()
-                .contains(refusal)
+                .contains("disabled")
         );
         assert!(client.calls.lock().unwrap().is_empty());
     });
 }
 
-#[cfg(all(any(target_os = "linux", windows), feature = "network"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "network"
+))]
 mod lab {
     use super::*;
 

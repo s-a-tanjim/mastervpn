@@ -264,6 +264,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             // Shared access, like the packaged Linux `serve-network`.
             let mut controller = Controller::shared(pipe::authorize);
             controller.networks.wireguard = Some(handle);
+controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             let openvpn_executor = openvpn.map(|(handle, executor)| {
                 controller.networks.openvpn = Some(handle);
                 executor

@@ -45,6 +45,10 @@ Declared for `cfg(target_os = "macos")` in `crates/service/Cargo.toml`. Linux-ge
 | `security-framework` | 3 | MIT OR Apache-2.0 | Caller code-signature check |
 | `mastervpn-pptp` | workspace | workspace | PPTP client; brings `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require |
 
+## Desktop login item
+
+`tauri-plugin-autostart` 2.7 (MIT OR Apache-2.0) writes the login entry: an XDG autostart file on Linux, a `Run` registry value on Windows, a LaunchAgent on macOS. It brings `auto-launch`, `dirs`, `os_info`, `windows-registry`, `smappservice-rs`, `objc2-security` and `objc2-service-management`. The WebView gets none of its commands.
+
 ## Known advisories
 
 `npm audit` reports one picomatch ReDoS advisory ([GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf), versions through 4.0.7, no patched release) in the Vite/Vitest development chain. `npm audit --omit=dev`, which CI runs, is clean. The dev server binds to localhost and profiles are never used as glob patterns. Do not run `npm audit fix --force`: it downgrades the build stack.

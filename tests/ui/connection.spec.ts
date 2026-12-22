@@ -667,6 +667,233 @@ test("lockdown is one switch in Settings, a Blocking tag on Overview, and pauses
   ]);
 });
 
+const OFFICE = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
+
+/** The app starts with Office marked, as an earlier run left it. */
+async function markOffice(page: Page, patch = {}) {
+  await page.addInitScript(
+    ([profileId, patch]) => {
+      window.__QUIT__.autoConnect = {
+        profileId: profileId as string,
+        traffic: "profile",
+        destinations: [],
+        allowLan: true,
+        serverNames: [],
+        lookupApproved: false,
+        stayOffTrusted: false,
+        block: null,
+        ...(patch as object),
+      };
+    },
+    [OFFICE, patch] as const,
+  );
+}
+const commands = (page: Page) =>
+  page.evaluate(() =>
+    (
+      Reflect.get(window, "__CONNECTION_CALLS__") as Array<{ command: string }>
+    ).map(({ command }) => command),
+  );
+/** Wakes the app as the desktop does and lets the run finish. */
+async function wake(page: Page) {
+  await page.evaluate(() => window.__QUIT__.wake());
+  await page.waitForTimeout(150);
+}
+
+test("a marked profile connects at start with its stored choices, and not again after Disconnect until the network changes", async ({
+  page,
+}) => {
+  await networkFixture(page, false, false, true);
+  await markOffice(page, {
+    serverNames: ["vpn.example.com"],
+    lookupApproved: true,
+  });
+  await page.goto("/");
+  const state = page.getByLabel("Connection status");
+  await expect(state).toContainText("Connected");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(
+    await page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__")),
+  ).toEqual([
+    {
+      command: "connect_profile",
+      args: {
+        id: OFFICE,
+        input: {
+          expectedRevision: 1,
+          allowBootstrapDns: true,
+          allowLan: true,
+          destinations: null,
+          domains: null,
+          dns: DEFAULT_DNS_CHOICE,
+        },
+      },
+    },
+  ]);
+
+  await page.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await wake(page);
+  await wake(page);
+  expect(await commands(page)).toEqual([
+    "connect_profile",
+    "disconnect_session",
+  ]);
+
+  await page.evaluate(() => {
+    window.__QUIT__.network.generation = 2;
+  });
+  await wake(page);
+  await expect.poll(() => commands(page)).toHaveLength(3);
+  await expect(state).toContainText("Connected");
+});
+
+test("nothing connects at start without the lookup approval", async ({
+  page,
+}) => {
+  await networkFixture(page, false, false, true);
+  await markOffice(page, { serverNames: ["vpn.example.com"] });
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await wake(page);
+  expect(await commands(page)).toEqual([]);
+});
+
+test("an approval dropped by an edit counts even before Settings shows it", async ({
+  page,
+}) => {
+  await networkFixture(page, false, false, true);
+  await markOffice(page, {
+    serverNames: ["vpn.example.com"],
+    lookupApproved: true,
+  });
+  // Trusted at first, so nothing connects at the start.
+  await page.addInitScript(() => {
+    window.__QUIT__.network.trusted = true;
+    window.__QUIT__.autoConnect!.stayOffTrusted = true;
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await wake(page);
+  await page.evaluate(() => {
+    window.__QUIT__.autoConnect!.lookupApproved = false;
+    window.__QUIT__.network.trusted = false;
+  });
+  await wake(page);
+  expect(await commands(page)).toEqual([]);
+});
+
+test("a trusted network ends an automatic session and leaves a manual one", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await markOffice(page, { stayOffTrusted: true });
+  await page.goto("/");
+  const state = page.getByLabel("Connection status");
+  await expect(state).toContainText("Connected");
+  await page.evaluate(() => {
+    window.__QUIT__.network = {
+      ...window.__QUIT__.network,
+      generation: 2,
+      name: "Home",
+      trusted: true,
+    };
+  });
+  await wake(page);
+  await expect(
+    page.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
+  await wake(page);
+  expect(await commands(page)).toEqual([
+    "connect_profile",
+    "disconnect_session",
+  ]);
+
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Connect Office" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  await expect(state).toContainText("Connected");
+  await wake(page);
+  await expect(state).toContainText("Connected");
+  expect(await commands(page)).toHaveLength(3);
+});
+
+test("a one-time code brings the window up with the Connect dialog once", async ({
+  page,
+}) => {
+  await networkFixture(page, false, true);
+  await markOffice(page, { traffic: "full" });
+  await page.goto("/");
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog).toBeVisible();
+  expect(await page.evaluate(() => window.__QUIT__.surfaced)).toBe(1);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await wake(page);
+  await expect(dialog).toHaveCount(0);
+  expect(await commands(page)).toEqual([]);
+});
+
+test("auto-connect settings: login, the marked profile, its approval, trusted networks and always-on", async ({
+  page,
+}) => {
+  await networkFixture(page, false, false, true);
+  await page.addInitScript(() => {
+    window.__QUIT__.serverNames = ["vpn.example.com"];
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("switch", { name: "Open at login" }).click();
+  expect(await page.evaluate(() => window.__QUIT__.openAtLogin)).toBe(true);
+
+  // Lockdown alone offers the picker; with a marked profile it is always-on.
+  const lockdown = page.getByRole("switch", {
+    name: "Block traffic without VPN",
+  });
+  await lockdown.click();
+  await page.getByRole("button", { name: "Make always-on" }).click();
+  const picker = page.getByLabel("Connect automatically");
+  await expect(picker).toBeFocused();
+  await picker.selectOption({ label: "Office" });
+  await expect(page.getByText("Always-on", { exact: true })).toHaveCount(2);
+  await expect(
+    page.getByRole("switch", { name: "Stay off on trusted networks" }),
+  ).toBeDisabled();
+  await lockdown.click();
+  await expect(page.getByText("Always-on", { exact: true })).toHaveCount(0);
+
+  await expect(page.getByText("vpn.example.com")).toBeVisible();
+  await page.getByRole("button", { name: "Allow lookup" }).click();
+  await expect(page.getByText("Lookup approved")).toBeVisible();
+  await page.getByRole("switch", { name: "Local network access" }).click();
+  await expect(page.getByText("Lookup approved")).toBeVisible();
+
+  await page
+    .getByRole("switch", { name: "Stay off on trusted networks" })
+    .click();
+  await page.getByRole("button", { name: "Trust this network" }).click();
+  await expect(
+    page.getByRole("list", { name: "Trusted networks" }),
+  ).toContainText("Cafe");
+  await page.getByRole("button", { name: "Remove Cafe" }).click();
+  await expect(
+    page.getByRole("button", { name: "Trust this network" }),
+  ).toBeVisible();
+
+  await picker.selectOption({ label: "Off" });
+  await expect(page.getByText("vpn.example.com")).toHaveCount(0);
+  // Changing settings starts nothing by itself.
+  await wake(page);
+  expect(await commands(page)).toEqual(["set_lockdown", "set_lockdown"]);
+});
+
 test("quitting explains retained protection and requires explicit confirmation without disconnecting", async ({
   page,
 }) => {

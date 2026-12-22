@@ -117,6 +117,8 @@ struct Networks {
     remote_protocols: RemoteProtocols,
     /// Protocols whose bundled engine did not load, so they have no executor.
     unavailable: Vec<mastervpn_core::model::UnavailableProtocol>,
+    /// Absent in tests and on the read-only controller.
+    changes: Option<changes::NetworkCounter>,
     // Serializes the idle check of one engine with the other's connect acceptance.
     connect: tokio::sync::Mutex<()>,
     // Shown while all are idle, so the last outcome (such as a failure) stays visible.
@@ -627,6 +629,10 @@ impl Controller {
             return Ok(Reply::Status(Box::new(status(
                 snapshot,
                 networks.protocols(),
+                networks
+                    .changes
+                    .as_ref()
+                    .map_or(0, changes::NetworkCounter::value),
             ))));
         }
         let _ = peer_uid;
@@ -634,6 +640,7 @@ impl Controller {
             Command::Status {} => Ok(Reply::Status(Box::new(status(
                 ConnectionSnapshot::default(),
                 Availability::default(),
+                0,
             )))),
             _ => Err(ErrorCode::NetworkingUnavailable),
         }
@@ -749,7 +756,11 @@ const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] =
 #[cfg(any(windows, target_os = "macos"))]
 const SUPPORTED_FEATURES: &[mastervpn_ipc::ControllerFeature] = session_config::FEATURES;
 
-fn status(connection: ConnectionSnapshot, protocols: Availability) -> ControllerStatus {
+fn status(
+    connection: ConnectionSnapshot,
+    protocols: Availability,
+    network_changes: u32,
+) -> ControllerStatus {
     let lockdown = lockdown_status();
     ControllerStatus {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -767,6 +778,7 @@ fn status(connection: ConnectionSnapshot, protocols: Availability) -> Controller
         checks: host_checks(),
         connection,
         lockdown,
+        network_changes,
     }
 }
 

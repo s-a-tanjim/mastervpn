@@ -276,6 +276,69 @@ export type ImportMaterial = { kind: MaterialKind; content: string };
 export type CheckState =
   "detected" | "missing" | "unverified" | "denied" | "blocked";
 
+export type AutoConnectTraffic =
+  "map" | "profile" | "full" | "ipv4" | "selected";
+
+export type AutoConnectInput = {
+  profileId: string;
+  traffic: AutoConnectTraffic;
+  /**
+   * CIDRs, with `AutoConnectTraffic::Selected` only.
+   */
+  destinations: Array<string>;
+  allowLan: boolean;
+};
+
+export type AutoConnectSettings = {
+  profileId: string;
+  traffic: AutoConnectTraffic;
+  destinations: Array<string>;
+  allowLan: boolean;
+  /**
+   * The server names a connection looks up; empty for numeric servers.
+   */
+  serverNames: Array<string>;
+  /**
+   * The standing approval covers exactly `server_names`.
+   */
+  lookupApproved: boolean;
+  stayOffTrusted: boolean;
+  /**
+   * Why the profile cannot connect automatically at the moment.
+   */
+  block: AutoConnectBlock | null;
+};
+
+export type AutoConnectBlock =
+  "sessionOnly" | "passwordNotSaved" | "unsupported" | "keychainLocked";
+
+export type AutoConnectCandidate = {
+  profileId: string;
+  /**
+   * Absent when the profile can connect automatically.
+   */
+  block: AutoConnectBlock | null;
+};
+
+export type TrustedNetwork = { id: number; name: string };
+
+export type NetworkState = {
+  /**
+   * Moves when this computer joins a different network than the last one.
+   */
+  generation: number;
+  /**
+   * Absent without a network, or when none could be recognised.
+   */
+  name: string | null;
+  /**
+   * The router's hardware address is known, so the network can be trusted.
+   */
+  recognised: boolean;
+  trusted: boolean;
+  trustedNetworks: Array<TrustedNetwork>;
+};
+
 export type DirectNetwork = {
   interface: string;
   /**

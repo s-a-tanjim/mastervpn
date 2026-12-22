@@ -1,0 +1,197 @@
+//! Settings of the automatic connection. The window decides when to connect;
+//! this side keeps the choice, its lookup approval and the trusted networks.
+use crate::{
+    SharedState, access,
+    network_identity::{self, Tracker},
+    store::{CredentialStore, ProfileStore},
+};
+use mastervpn_core::{
+    import::ImportedProfile,
+    model::{
+        AutoConnectBlock, AutoConnectCandidate, AutoConnectInput, AutoConnectSettings,
+        NetworkState, ProfileRecord, Protocol, StorageMode,
+    },
+    remote_access::Platform,
+};
+use std::sync::Arc;
+use tauri::State;
+
+pub(super) type SharedTracker = Arc<Tracker>;
+
+/// Why this profile would need the user to connect.
+pub(crate) fn block<V: CredentialStore>(
+    profiles: &ProfileStore<V>,
+    record: &ProfileRecord,
+) -> Option<AutoConnectBlock> {
+    if record.storage == StorageMode::Session {
+        return Some(AutoConnectBlock::SessionOnly);
+    }
+    let requires_password = match record.summary.protocol {
+        // Its keys are part of the profile.
+        Protocol::WireGuard => return None,
+        _ => match profiles.load(&record.id) {
+            Ok(loaded) => match loaded.profile {
+                ImportedProfile::OpenVpn(profile) => profile.requires_password(),
+                ImportedProfile::RemoteAccess(profile) => {
+                    if profile.unsupported_on(Platform::current()).is_some() {
+                        return Some(AutoConnectBlock::Unsupported);
+                    }
+                    profile.requires_password()
+                }
+                _ => false,
+            },
+            Err(_) => return Some(AutoConnectBlock::KeychainLocked),
+        },
+    };
+    if !requires_password {
+        return None;
+    }
+    match profiles.saved_login(&record.id) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(AutoConnectBlock::PasswordNotSaved),
+        Err(_) => Some(AutoConnectBlock::KeychainLocked),
+    }
+}
+
+fn settings<V: CredentialStore>(
+    profiles: &ProfileStore<V>,
+) -> Result<Option<AutoConnectSettings>, String> {
+    let Some(mut settings) = profiles.auto_connect()? else {
+        return Ok(None);
+    };
+    settings.block = block(profiles, &profiles.record(&settings.profile_id)?);
+    Ok(Some(settings))
+}
+
+/// Every saved profile, and what keeps it from connecting automatically.
+#[tauri::command]
+pub(super) async fn auto_connect_candidates(
+    state: State<'_, SharedState>,
+) -> Result<Vec<AutoConnectCandidate>, String> {
+    access(state.inner().clone(), |s| {
+        Ok(s.profiles
+            .list()?
+            .iter()
+            .map(|record| AutoConnectCandidate {
+                profile_id: record.id.clone(),
+                block: block(&s.profiles, record),
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn auto_connect_settings(
+    state: State<'_, SharedState>,
+) -> Result<Option<AutoConnectSettings>, String> {
+    access(state.inner().clone(), |s| settings(&s.profiles)).await
+}
+
+/// Marks one profile with its choices; `null` turns auto-connect off.
+#[tauri::command]
+pub(super) async fn set_auto_connect(
+    input: Option<AutoConnectInput>,
+    state: State<'_, SharedState>,
+) -> Result<Option<AutoConnectSettings>, String> {
+    access(state.inner().clone(), move |s| {
+        s.profiles.set_auto_connect(input.as_ref())?;
+        settings(&s.profiles)
+    })
+    .await
+}
+
+/// The standing approval to look up `names`, which the window showed.
+#[tauri::command]
+pub(super) async fn approve_auto_connect_lookup(
+    profile_id: String,
+    names: Vec<String>,
+    state: State<'_, SharedState>,
+) -> Result<Option<AutoConnectSettings>, String> {
+    access(state.inner().clone(), move |s| {
+        s.profiles.approve_lookup(&profile_id, &names)?;
+        settings(&s.profiles)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn set_stay_off_trusted(
+    enabled: bool,
+    state: State<'_, SharedState>,
+) -> Result<Option<AutoConnectSettings>, String> {
+    access(state.inner().clone(), move |s| {
+        s.profiles.set_stay_off_trusted(enabled)?;
+        settings(&s.profiles)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn network_state(
+    tracker: State<'_, SharedTracker>,
+    state: State<'_, SharedState>,
+) -> Result<NetworkState, String> {
+    read_network(&tracker, &state, |_, _| Ok(())).await
+}
+
+/// Trusts the network this computer is on now.
+#[tauri::command]
+pub(super) async fn trust_current_network(
+    tracker: State<'_, SharedTracker>,
+    state: State<'_, SharedState>,
+) -> Result<NetworkState, String> {
+    read_network(&tracker, &state, |profiles, network| {
+        profiles.trust_network(network.ok_or("This computer is not on a network.")?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(super) async fn forget_network(
+    id: u32,
+    tracker: State<'_, SharedTracker>,
+    state: State<'_, SharedState>,
+) -> Result<NetworkState, String> {
+    read_network(&tracker, &state, move |profiles, _| {
+        profiles.forget_network(id)
+    })
+    .await
+}
+
+/// Reads the network, outside the profile lock, then applies `change`.
+async fn read_network(
+    tracker: &SharedTracker,
+    state: &SharedState,
+    change: impl FnOnce(
+        &mut ProfileStore<crate::store::SystemKeychain>,
+        Option<&network_identity::Identity>,
+    ) -> Result<(), String>
+    + Send
+    + 'static,
+) -> Result<NetworkState, String> {
+    let tracker = tracker.clone();
+    let (identity, generation) = tauri::async_runtime::spawn_blocking(move || tracker.read())
+        .await
+        .map_err(|_| "The current network could not be read.")?;
+    access(state.clone(), move |s| {
+        change(&mut s.profiles, identity.as_ref())?;
+        let trusted = match &identity {
+            Some(identity) => s.profiles.is_trusted(identity)?,
+            None => false,
+        };
+        Ok(network_identity::state(
+            identity.as_ref(),
+            generation,
+            trusted,
+            s.profiles.trusted_networks()?,
+        ))
+    })
+    .await
+}
+
+/// Brings the window up for a prompt an automatic connection cannot answer.
+#[tauri::command]
+pub(super) fn surface_window(app: tauri::AppHandle) {
+    crate::tray::show(&app);
+}

@@ -26,7 +26,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | Import | WireGuard `.conf` ([subset](#wireguard-subset)), OpenVPN `.ovpn` ([accepted options](openvpn-import.md)), strongSwan `.sswan` and IKEv2/L2TP/PPTP profiles ([details](remote-access.md)). |
 | Profile editing | Rename and edit settings. Keys, certificates, authentication and peer count need a new import ([profile settings](profile-settings.md)). |
 | Storage | Secrets in the system keychain, or in memory for the session only. Metadata in SQLite. |
-| Hostname servers | Looked up through the system resolver only after the user approves it on Connect. One address per server is pinned for the session; no re-resolution while connected. |
+| Hostname servers | Looked up through the system resolver only after the user approves it on Connect, or once for the auto-connect profile. One address per server is pinned for the session; no re-resolution while connected. |
 | Connect options | Saved [routing map](routing-map.md), all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations. |
 | Exclude mode | "Everything else through the tunnel, these direct" compiles to at most 256 tunnel prefixes. |
 | OpenVPN authentication | Username/password, certificate, static challenge and dynamic (CRV1) challenge. Prompts expire and expired input is cleared. Web sign-in (`AUTH_PENDING`) is refused: the guard blocks the sign-in page until the tunnel is up. |

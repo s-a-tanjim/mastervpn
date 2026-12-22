@@ -9,7 +9,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 26;
+pub const PROTOCOL_VERSION: u16 = 27;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -234,6 +234,10 @@ pub struct ControllerStatus {
     /// Present when `supported_features` lists lockdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockdown: Option<LockdownStatus>,
+    /// Link, address and route changes seen since the controller started,
+    /// a session's own included. Only a change of the number means anything:
+    /// the desktop then reads again which network this computer is on.
+    pub network_changes: u32,
 }
 
 /// The features a connect request needs: name rules only when it lists names,

@@ -254,6 +254,7 @@ mod tests {
                 ));
             }
             Ok(ControllerStatus {
+                network_changes: 0,
                 version: "test".into(),
                 tunnel_available: true,
                 supported_protocols: self.protocols.clone(),

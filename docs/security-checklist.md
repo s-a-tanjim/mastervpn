@@ -18,7 +18,7 @@ Attackers: another local user or unprivileged program; the network path; the VPN
 Look in `crates/ipc`, and in `crates/service/src`: `lib.rs`, `linux.rs`, `linux/polkit.rs`, `unix_socket.rs`, `slots.rs`, `windows/pipe.rs`, `windows/authorization.rs`, `macos/authorization.rs`.
 
 - **IPC-1** The caller's identity comes from the kernel (peer credentials, pipe impersonation token, audit token) before the request body is read, never from the request.
-- **IPC-2** Every command except Status is authorized per request, and any error or timeout refuses. Status carries no profile name, server address, key or credential.
+- **IPC-2** Every command except Status is authorized per request, and any error or timeout refuses. Status carries no profile name, server address, key or credential; its network change counter is a bare number.
 - **IPC-3** A decision is bound to the calling process (PID with start time, or token), so a reused PID cannot borrow it. Sandboxed and low-integrity callers are refused.
 - **IPC-4** A user cannot squat or replace the socket or pipe, and the client checks that the server is root or the installed service before it sends a secret.
 - **IPC-5** Frames are length-bounded, deadline-bound and strictly parsed (unknown fields and other protocol versions refused). Connections are capped per user with a reserve for root/LocalSystem, and no caller input ends the listener or the service.
@@ -55,7 +55,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **INP-1** Every parser is size-bounded and allow-list based. An unknown directive is refused, not skipped, apart from the documented ignored set.
 - **INP-2** Import executes nothing, opens no path named in the file and resolves no name. Hooks, scripts, plugins, management interfaces and nested configurations are refused.
 - **INP-3** Errors do not echo input. Names and prompts shown in the window, tray or logs are length-bounded and free of control and bidirectional characters.
-- **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for. The desktop shows the DNS-lookup consent ticked; clearing it blocks Connect.
+- **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for; the standing lookup approval (APP-6) covers its server names instead. The desktop shows the DNS-lookup consent ticked; clearing it blocks Connect.
 - **INP-5** Parsers of attacker-reachable bytes (profiles, IPC frames, DNS messages, pushed options, helper reports) cannot panic and have malformed-input tests.
 
 ## 5. Hostile server
@@ -71,7 +71,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **CRY-1** Each protocol proves the server before any credential or traffic is sent, as in the table below. No setting skips it.
 - **CRY-2** Always refused: null ciphers, DES, Blowfish, CAST, MD5, MODP-768 and below, compression, TLS below 1.2, PPP sign-in weaker than MS-CHAPv2. Only with stored per-profile consent and a tag: AES-CBC and SHA-1 (OpenVPN), 3DES and MODP-1024 (IPsec), MPPE (PPTP).
 - **CRY-3** Credentials go only to the proven, pinned server.
-- **CRY-4** The endpoint is pinned for the session: at most one lookup, only with per-connection approval, before protection and without search domains; the same address on every retry.
+- **CRY-4** The endpoint is pinned for the session: at most one lookup, only with approval, before protection and without search domains; the same address on every retry. Approval is given per connection, or stands for the one auto-connect profile until it is dropped (APP-6).
 - **CRY-5** Certificates are checked at connection time (chain, dates, usage, name). Authorities given in a profile replace the system's for that profile.
 - **CRY-6** No home-made cryptography. Session IDs, marks, interface names and tokens come from the OS random generator.
 
@@ -130,7 +130,7 @@ Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service
 Look in `crates/core/src/connection`, and in `crates/service/src`: `executor.rs`, `session_journal.rs`, each platform's `store.rs`.
 
 - **LIF-1** Intent is journaled before each change. The journal is owner-only, versioned and free of secrets, and an invalid or foreign record blocks recovery.
-- **LIF-2** After a service crash or restart the session returns as failed, with protection kept until Disconnect. Nothing reconnects by itself.
+- **LIF-2** After a service crash or restart the session returns as failed, with protection kept until Disconnect. The service never starts a session by itself.
 - **LIF-3** Cleanup removes only what the session created, found by index, LUID, request ID, marker or UUID. A recorded helper is stopped only if its PID, start time and program still match.
 - **LIF-4** One session at a time, bound to its owner and profile revision. Stale callbacks are dropped, and a failed cleanup stops retries.
 - **LIF-5** Retries are bounded with back-off and never resend credentials after a rejected sign-in. Prompt deadlines count suspended time.
@@ -143,8 +143,11 @@ Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `
 - **APP-1** Capabilities grant named commands to the bundled main window only: no shell, filesystem, HTTP or opener access. The CSP allows no remote origin, inline script or `eval`, and release builds have no devtools.
 - **APP-2** The WebView loads no remote content. Profile and server text is rendered as text, never as HTML.
 - **APP-3** No telemetry, crash upload, update ping or public-IP lookup leaves the computer.
-- **APP-4** Tray actions, second-instance arguments, file associations and links cannot connect, disconnect or save without the in-window review.
+- **APP-4** Tray actions, second-instance arguments, file associations and links cannot connect, disconnect or save without the in-window review. `--hidden` only hides the window. An automatic connection uses only the profile, traffic, local-network and lookup choices saved in Settings.
 - **APP-5** An unreachable controller shows as unknown, never as disconnected or protected.
+- **APP-6** The standing lookup approval is kept by the backend in `profiles.db`, for one profile and the exact server names shown when it was given. It is dropped when auto-connect is turned off, another profile is marked, or the profile is deleted or saved with other names, and compared with the current names on every read.
+- **APP-7** A network is trusted only when its system identifier and its gateway's hardware address both match one saved entry; anything unknown is untrusted. The backend stores and matches them and shows the window names only. Lockdown overrides trusted networks.
+- **APP-8** Auto-connect never ends a session the user started, stops after a user's disconnect until the next app start or another network, makes a bounded number of attempts, and does not drop the guard of a session that had connected while lockdown is off.
 
 ## 12. Logs and diagnostics
 

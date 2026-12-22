@@ -390,6 +390,7 @@ mod tests {
                 protocol_version: version,
                 request_id: id,
                 result: Ok(crate::Reply::Status(Box::new(ControllerStatus {
+                    network_changes: 0,
                     version: "test".into(),
                     tunnel_available: true,
                     supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],

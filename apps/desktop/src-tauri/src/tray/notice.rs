@@ -1,6 +1,24 @@
-//! One system notification when a session ends while lockdown blocks
-//! traffic, for a user whose window is closed to the tray.
+//! System notifications for a user whose window is closed to the tray: a
+//! session ended while lockdown blocks traffic, or auto-connect gave up.
+//! Fixed texts: they can stay in a notification centre or a log, so they
+//! name no profile, server or address.
 use mastervpn_core::model::RuntimeStatus;
+
+/// Title and body.
+pub(super) type Text = (&'static str, &'static str);
+
+pub(super) const SESSION_ENDED: Text = ("Traffic blocked", "No VPN connection.");
+
+pub(super) fn auto_connect_failed(blocking: bool) -> Text {
+    if blocking {
+        (
+            "Traffic blocked",
+            "The VPN connection failed. Open MasterVPN.",
+        )
+    } else {
+        ("VPN connection failed", "Open MasterVPN to connect.")
+    }
+}
 
 #[derive(Default)]
 pub(super) struct BlockingNotice {

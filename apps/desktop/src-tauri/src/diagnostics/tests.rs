@@ -3,6 +3,7 @@ use mastervpn_core::connection::model::{SessionIdentity, TrafficStatistics};
 
 fn status() -> ControllerStatus {
     ControllerStatus {
+        network_changes: 0,
         version: "0.1.0".into(),
         tunnel_available: true,
         supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],

@@ -10,7 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "label": "main", "title": "MasterVPN", "width": 1180, "height": 800, "minWidth": 760, "minHeight": 620, "dragDropEnabled": false }],
+    "windows": [{ "label": "main", "title": "MasterVPN", "width": 1180, "height": 800, "minWidth": 760, "minHeight": 620, "dragDropEnabled": false, "visible": false, "backgroundThrottling": "disabled" }],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'; form-action 'none'",
       "capabilities": ["main"]

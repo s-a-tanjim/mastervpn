@@ -105,7 +105,7 @@ sequenceDiagram
 ```
 
 1. **Click Connect.** The UI calls the Tauri command `connect_profile` with the profile id and the options you reviewed: destinations, local network access, domain rules and the DNS choice.
-2. **Load and check.** `connect_with_input` loads the profile from `profiles.db` and its secret from the keychain. It refuses if the profile changed since you reviewed it, or if a hostname endpoint needs a DNS lookup you did not allow. It then compiles the route and DNS plans, so most bad profiles fail here, before anything reaches root.
+2. **Load and check.** `connect_with_input` loads the profile from `profiles.db` and its secret from the keychain. It refuses if the profile changed since you reviewed it, or if a hostname endpoint needs a DNS lookup you did not allow. An automatic connection sends the choices saved in Settings through the same commands. It then compiles the route and DNS plans, so most bad profiles fail here, before anything reaches root.
 3. **Send.** `Command::Connect` carries the whole profile text, private key included, in memory that is wiped when dropped (`Zeroizing`).
 4. **Over the socket.** The client connects to `/run/mastervpn/control.sock` and refuses to talk unless the other end runs as root. It writes one frame. The whole exchange must finish within 2 s.
 5. **Who is it?** The controller reads the caller's UID from the kernel (`peer_cred`), never from the request. It limits clients, time and message size ([limits](linux-controller.md#wire-format)) and accepts only the current protocol version.
@@ -115,7 +115,7 @@ sequenceDiagram
 9. **Hand to the executor.** The command goes over a 16-slot channel to the executor task, with a one-shot channel for the reply.
 10. **New session.** `connect_with_retry` creates a session with a fresh UUID, sets the phase to `preparing` and returns the first action, `Prepare`. Connect with the same profile while it runs does nothing; a different profile gets `busy`.
 11. **Reply at once.** The snapshot travels back to the UI. The executor runs `Prepare` only after it has replied.
-12. **Follow along.** `ControllerState` in `controller.ts` asks for `runtime_status` one second after each answer while a session is active, every 5 s when idle, and not while the window is hidden. If the controller cannot be reached, the status is cleared and shown as unknown.
+12. **Follow along.** `ControllerState` in `controller.ts` asks for `runtime_status` one second after each answer while a session is active, every 5 s when idle, and not while the window is hidden. `controller_watch.rs` reads it every 2 s for the tray and wakes auto-connect, hidden or not. If the controller cannot be reached, the status is cleared and shown as unknown.
 
 Any user may read status. Every session belongs to one shared owner (`SHARED_OWNER`), so any authorized user can disconnect it ([polkit details](linux-controller.md#shared-access-through-polkit)).
 
@@ -182,7 +182,7 @@ flowchart BT
 - **mastervpn-core** is shared by both programs: profile parsing for WireGuard and OpenVPN, the route and DNS plans (`policy.rs`), domain rules and resolver choice (`domain.rs`), the types sent to the UI (generated into `apps/desktop/src/bindings/models.ts`), and `ConnectionManager`, the state machine in section 5. Because the logic lives here, the desktop and the controller apply the same checks.
 - **mastervpn-ipc** defines `Request`, `Command` (Status, Connect, ConnectOpenVpn, ConnectRemoteAccess, Disconnect, Authentication, AnswerAuthentication, Logs), `Response` and `ErrorCode`, plus length-prefixed frames and the client. Unknown fields are rejected (`deny_unknown_fields`).
 - **mastervpn-service** is the root binary: the socket server, polkit, the executor, and on Linux the WireGuard and OpenVPN adapters (netlink, nft, systemd-resolved, the journal and the DNS forwarder). The Windows code (`src/windows`) is behind `cfg(windows)` and marked in development. The macOS controller (`src/macos`, behind `cfg(target_os = "macos")`) is a root LaunchDaemon with a gotatun WireGuard tunnel, OpenVPN 3 Core on a utun it creates, a pf-anchor guard, SCDynamicStore DNS and the shared DNS forwarder; see [macOS](macos.md).
-- **mastervpn-desktop** is the Tauri backend. It stores profiles (SQLite plus keychain), runs imports, builds the tray menu and the diagnostics report, and calls the controller through `mastervpn-ipc`. Connect commands need the `network` feature, which is on by default.
+- **mastervpn-desktop** is the Tauri backend. It stores profiles (SQLite plus keychain), runs imports, keeps the auto-connect choice and trusted networks, builds the tray menu and the diagnostics report, and calls the controller through `mastervpn-ipc`. Connect commands need the `network` feature, which is on by default.
 - **The React UI** reaches Rust only through `invoke()` in `bridge.ts`. In a plain browser preview every call returns an empty result or a "desktop only" error, so real credentials never go to a browser.
 
 Where to start reading:
@@ -200,6 +200,8 @@ Where to start reading:
 | `apps/desktop/src-tauri/src/network.rs` | Desktop side of Connect: load, check, send. |
 | `apps/desktop/src-tauri/src/store.rs` | Profiles: metadata in SQLite, secrets in the OS keychain. |
 | `apps/desktop/src/controller.ts` | UI state: status polling while active, idle or hidden. |
+| `apps/desktop/src/auto-connect.ts` | When to connect or disconnect automatically: one pure function. `auto-connect-runner.ts` gathers its facts, acts, and has the backend notify once when only the user can go on. |
+| `apps/desktop/src-tauri/src/network_identity.rs` | Which network this computer is on, for trusted networks. |
 
 ## 5. Connection states
 

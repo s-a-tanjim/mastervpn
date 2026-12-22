@@ -11,6 +11,8 @@ use std::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod auto_connect;
+
 pub trait CredentialStore: Send {
     fn save(&self, id: &str, secret: &str) -> Result<(), String>;
     fn load(&self, id: &str) -> Result<Zeroizing<String>, String>;
@@ -368,7 +370,7 @@ impl<V: CredentialStore> ProfileStore<V> {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(database_error)?;
-        if matches!(version, 1 | 2) {
+        if matches!(version, 1..=3) {
             let backup =
                 directory.join(format!("profiles-v{version}-backup-{}.db", Uuid::new_v4()));
             let mut options = OpenOptions::new();
@@ -412,11 +414,16 @@ impl<V: CredentialStore> ProfileStore<V> {
                 if version == 1 {
                     tx.execute_batch("INSERT INTO credential_slots SELECT id FROM profiles; INSERT INTO profiles_v2 SELECT id, name, summary, 1, id FROM profiles; DROP TABLE profiles;").map_err(database_error)?;
                 }
-                tx.execute_batch("ALTER TABLE profiles_v2 RENAME TO profiles; PRAGMA user_version = 3;").map_err(database_error)?;
+                tx.execute_batch("ALTER TABLE profiles_v2 RENAME TO profiles;").map_err(database_error)?;
+                auto_connect::create_tables(&tx)?;
                 tx.commit().map_err(database_error)?;
             }
-            2 => db.pragma_update(None, "user_version", 3).map_err(database_error)?,
-            3 => {},
+            2 | 3 => {
+                let tx = db.transaction().map_err(database_error)?;
+                auto_connect::create_tables(&tx)?;
+                tx.commit().map_err(database_error)?;
+            }
+            4 => {},
             _ => return Err("This profile database belongs to a newer version of MasterVPN. Update the app to open it.".into()),
         }
         Ok(Self {
@@ -571,10 +578,13 @@ impl<V: CredentialStore> ProfileStore<V> {
             let summary = serde_json::to_string(&record.summary)
                 .map_err(|_| "Could not encode profile metadata.")?;
             self.stage_credential(&credential, profile.source())?;
-            let count = self.db.execute("UPDATE profiles SET summary = ?1, revision = ?2, credential_id = ?3 WHERE id = ?4 AND revision = ?5", params![summary, record.revision, credential, record.id, expected_revision]).map_err(database_error)?;
+            let tx = self.db.transaction().map_err(database_error)?;
+            let count = tx.execute("UPDATE profiles SET summary = ?1, revision = ?2, credential_id = ?3 WHERE id = ?4 AND revision = ?5", params![summary, record.revision, credential, record.id, expected_revision]).map_err(database_error)?;
             if count != 1 {
                 return Err(STALE.into());
             }
+            auto_connect::drop_changed_approval(&tx, &record.id, &record.summary)?;
+            tx.commit().map_err(database_error)?;
             // The edit is committed. Cleanup failures remain visible through storage status.
             let _ = self.cleanup();
         }

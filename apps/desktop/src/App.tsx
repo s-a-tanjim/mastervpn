@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { CircleAlert, Info, KeyRound, Plus, TriangleAlert } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -16,7 +22,7 @@ import {
 } from "@/components/ui/sidebar";
 import { FormError, FormField } from "@/components/app/form-field";
 import { Input } from "@/components/ui/input";
-import { backend, errorMessage } from "./bridge";
+import { backend, errorMessage, isDesktop } from "./bridge";
 import { loadLockdownAllowLan, storeLockdownAllowLan } from "./lan-access";
 import {
   authenticationSession,
@@ -24,9 +30,20 @@ import {
   supportedFeatures,
 } from "./connection";
 import { AuthenticationDialog } from "./AuthenticationDialog";
+import {
+  autoConnectInput,
+  autoConnectProblem,
+  candidateTag,
+  firstChoice,
+  trafficOptions,
+  typedDestinations,
+} from "./auto-connect";
+import { AutoConnectRunner, type AutoConnectHost } from "./auto-connect-runner";
 import { ControllerState } from "./controller";
 import { directMonitor } from "./direct-statistics";
 import type {
+  AutoConnectCandidate,
+  AutoConnectInput,
   OpenVpnConnectionOptions,
   RemoteAccessConnectionOptions,
   WireGuardConnectionOptions,
@@ -104,6 +121,16 @@ export function App() {
     controller.getSnapshot,
     controller.getSnapshot,
   );
+  const [autoConnect] = useState(() => new AutoConnectRunner(controller));
+  const automatic = useSyncExternalStore(
+    autoConnect.subscribe,
+    autoConnect.getSnapshot,
+    autoConnect.getSnapshot,
+  );
+  const [candidates, setCandidates] = useState<AutoConnectCandidate[]>([]);
+  const [openAtLogin, setOpenAtLogin] = useState<boolean | null>(null);
+  /** The open OpenVPN dialog was opened by auto-connect for a one-time code. */
+  const openedAutomatically = useRef(false);
   const [importing, setImporting] = useState(false);
   const [editing, setEditing] = useState<"rename" | "delete" | null>(null);
   const [settings, setSettings] = useState<ProfileSettings | null>(null);
@@ -210,8 +237,10 @@ export function App() {
         profile.id,
         profile.revision,
       );
-      if (!controller.getSnapshot().status?.connection?.session)
+      if (!controller.getSnapshot().status?.connection?.session) {
+        openedAutomatically.current = false;
         setOpenVpn(options);
+      }
     } catch (error) {
       setError(errorMessage(error));
     } finally {
@@ -272,10 +301,130 @@ export function App() {
     })();
   };
 
-  // Read on each visit: on Linux a tray host can appear or go away.
+  const routingFor = (profile: ProfileRecord, current = status) =>
+    connectRouting(
+      routingMap,
+      profile,
+      supportedFeatures(current).includes("nameRules"),
+    );
+
+  const host: AutoConnectHost = {
+    busy: () =>
+      openingConnection.current ||
+      busy ||
+      controller.getSnapshot().pending ||
+      Boolean(quitToken) ||
+      document.querySelector("dialog[open]") !== null,
+    problem: (settings, profile, current) =>
+      autoConnectProblem(
+        settings,
+        profile,
+        profile ? routingFor(profile, current) : null,
+        current,
+      ),
+    connect: async (settings, profile) => {
+      // Newer than this render's when the app has just started.
+      const { status } = controller.getSnapshot();
+      const { id, revision, summary } = profile;
+      let requiresPassword = false;
+      let savedUsername: string | null = null;
+      if (summary.protocol === "OpenVPN") {
+        const options = await backend.openVpnOptions(id, revision);
+        if (options.staticChallenge) {
+          await backend.surfaceWindow();
+          openedAutomatically.current = true;
+          setPage("overview");
+          setOpenVpn(options);
+          return "prompt";
+        }
+        ({ requiresPassword, savedUsername } = options);
+      } else if (isRemoteAccess(summary.protocol)) {
+        const options = await backend.remoteAccessOptions(id, revision);
+        if (options.unavailable) throw new Error(options.unavailable);
+        ({ requiresPassword, savedUsername } = options);
+      }
+      if (requiresPassword && savedUsername === null)
+        throw new Error(
+          "The saved password could not be read. Unlock your keychain.",
+        );
+      const input = autoConnectInput(
+        settings,
+        profile,
+        requiresPassword,
+        routingFor(profile, status),
+        dnsChoice(dnsSettings, profile, supportedFeatures(status)),
+      );
+      const applied = {
+        destinations: input.destinations,
+        domains: input.domains,
+      };
+      await controller.connect(id, input);
+      const current = controller.getSnapshot();
+      const session = current.status?.connection?.session;
+      if (!session)
+        throw new Error(
+          current.error || "The controller has not confirmed a session.",
+        );
+      noteRouting(session.id, applied);
+      return "started";
+    },
+    authenticate: (sessionId, sequence) => {
+      void backend.surfaceWindow().catch(() => {});
+      setPage("overview");
+      setAuthentication({ sessionId, sequence });
+    },
+    failed: (error) => setError(errorMessage(error)),
+  };
+  // The runner outlives a render and must see this one's state.
+  useLayoutEffect(() => autoConnect.setHost(host));
+  useEffect(() => autoConnect.start(), [autoConnect]);
+
+  const changeAutoConnect = (change: Promise<void>) => {
+    setError("");
+    change.catch((err) => setError(errorMessage(err)));
+  };
+  const marked = profiles.find((p) => p.id === automatic.settings?.profileId);
+  const saveAutoConnect = (patch: Partial<AutoConnectInput>) => {
+    if (!automatic.settings) return;
+    const { profileId, traffic, destinations, allowLan } = automatic.settings;
+    changeAutoConnect(
+      autoConnect.save({
+        profileId,
+        traffic,
+        destinations,
+        allowLan,
+        ...patch,
+      }),
+    );
+  };
+
+  // Read on each visit: on Linux a tray host can appear or go away, and the
+  // login entry can be changed outside the app.
   useEffect(() => {
     if (page !== "settings") return;
     let cancelled = false;
+    backend
+      .openAtLogin()
+      .then((value) => {
+        if (!cancelled) setOpenAtLogin(value);
+      })
+      .catch(() => {
+        if (!cancelled) setOpenAtLogin(null);
+      });
+    backend
+      .autoConnectCandidates()
+      .then((value) => {
+        if (!cancelled) setCandidates(value);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(errorMessage(err));
+      });
+    // Settings stay readable without a network reading.
+    if (isDesktop())
+      void Promise.allSettled([
+        autoConnect.reload(),
+        autoConnect.readNetwork(),
+      ]);
     backend
       .closeToTray()
       .then((value) => {
@@ -287,7 +436,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [page]);
+  }, [page, autoConnect]);
 
   useEffect(() => {
     let cancelled = false;
@@ -470,6 +619,7 @@ export function App() {
       }
     } finally {
       await refreshStorage();
+      void autoConnect.reload().catch(() => {});
       setBusy(false);
     }
   }
@@ -739,6 +889,85 @@ export function App() {
               <Settings
                 theme={theme}
                 setTheme={setTheme}
+                openAtLogin={openAtLogin ?? undefined}
+                onOpenAtLogin={(enabled) => {
+                  setOpenAtLogin(enabled);
+                  void backend.setOpenAtLogin(enabled).catch((err) => {
+                    setOpenAtLogin(!enabled);
+                    setError(errorMessage(err));
+                  });
+                }}
+                autoConnect={
+                  isDesktop()
+                    ? {
+                        settings: automatic.settings,
+                        candidates: profiles.map((profile) => ({
+                          id: profile.id,
+                          name: profile.name,
+                          tag: candidateTag(
+                            candidates.find((c) => c.profileId === profile.id)
+                              ?.block ?? null,
+                            profile.summary.protocol,
+                            status,
+                          ),
+                        })),
+                        traffic: marked
+                          ? trafficOptions(
+                              marked,
+                              Boolean(routingFor(marked)?.destinations),
+                              automatic.settings ?? undefined,
+                            )
+                          : [],
+                        problem:
+                          automatic.settings &&
+                          autoConnectProblem(
+                            automatic.settings,
+                            marked,
+                            marked ? routingFor(marked) : null,
+                            status,
+                          ),
+                        network: automatic.network,
+                        lockdown: status?.lockdown?.enabled === true,
+                        pending: connecting || busy,
+                        onProfile: (id) => {
+                          const profile = profiles.find((p) => p.id === id);
+                          changeAutoConnect(
+                            autoConnect.save(
+                              profile
+                                ? firstChoice(
+                                    profile,
+                                    Boolean(routingFor(profile)?.destinations),
+                                  )
+                                : null,
+                            ),
+                          );
+                        },
+                        onTraffic: (traffic) =>
+                          saveAutoConnect({
+                            traffic,
+                            destinations:
+                              traffic === "selected" && marked
+                                ? typedDestinations(marked)
+                                : [],
+                          }),
+                        onAllowLan: (allowLan) => saveAutoConnect({ allowLan }),
+                        onApproveLookup: () => {
+                          if (automatic.settings)
+                            changeAutoConnect(
+                              autoConnect.approveLookup(automatic.settings),
+                            );
+                        },
+                        onStayOffTrusted: (enabled) =>
+                          changeAutoConnect(
+                            autoConnect.setStayOffTrusted(enabled),
+                          ),
+                        onTrustNetwork: () =>
+                          changeAutoConnect(autoConnect.trustNetwork()),
+                        onForgetNetwork: (id) =>
+                          changeAutoConnect(autoConnect.forgetNetwork(id)),
+                      }
+                    : undefined
+                }
                 blockAppDns={
                   features.includes("blockAppDns")
                     ? dnsSettings.blockAppDns
@@ -808,6 +1037,7 @@ export function App() {
               current.map((p) => (p.id === profile.id ? profile : p)),
             );
             setSettings(null);
+            void autoConnect.reload().catch(() => {});
             setMessage(
               `Settings saved for ${profile.name}. They apply on the next connection.`,
             );
@@ -854,7 +1084,10 @@ export function App() {
           unavailable={connectionControl(status, true, false, "OpenVPN").reason}
           onClose={() => setOpenVpn(null)}
           onConnect={async (input) => {
-            await controller.connect(openVpn.profile.id, input);
+            const send = () => controller.connect(openVpn.profile.id, input);
+            await (openedAutomatically.current
+              ? autoConnect.starting(send)
+              : send());
             const current = controller.getSnapshot();
             const session = current.status?.connection?.session;
             if (session) {

@@ -1,5 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
+  AutoConnectCandidate,
+  AutoConnectInput,
+  AutoConnectSettings,
+  NetworkState,
   ImportPreview,
   ImportStep,
   ImportMaterial,
@@ -56,6 +60,44 @@ export const backend = {
     isDesktop() ? invoke("close_to_tray") : Promise.resolve(null),
   setCloseToTray: (enabled: boolean): Promise<void> =>
     isDesktop() ? invoke("set_close_to_tray", { enabled }) : desktopOnly(),
+  /** Null outside the desktop app. */
+  openAtLogin: (): Promise<boolean | null> =>
+    isDesktop() ? invoke("open_at_login") : Promise.resolve(null),
+  setOpenAtLogin: (enabled: boolean): Promise<void> =>
+    isDesktop() ? invoke("set_open_at_login", { enabled }) : desktopOnly(),
+  autoConnectSettings: (): Promise<AutoConnectSettings | null> =>
+    isDesktop() ? invoke("auto_connect_settings") : Promise.resolve(null),
+  autoConnectCandidates: (): Promise<AutoConnectCandidate[]> =>
+    isDesktop() ? invoke("auto_connect_candidates") : Promise.resolve([]),
+  /** Null turns auto-connect off. */
+  setAutoConnect: (
+    input: AutoConnectInput | null,
+  ): Promise<AutoConnectSettings | null> =>
+    isDesktop() ? invoke("set_auto_connect", { input }) : desktopOnly(),
+  /** `names` as shown; refused when the profile has others by now. */
+  approveAutoConnectLookup: (
+    profileId: string,
+    names: string[],
+  ): Promise<AutoConnectSettings | null> =>
+    isDesktop()
+      ? invoke("approve_auto_connect_lookup", { profileId, names })
+      : desktopOnly(),
+  setStayOffTrusted: (enabled: boolean): Promise<AutoConnectSettings | null> =>
+    isDesktop() ? invoke("set_stay_off_trusted", { enabled }) : desktopOnly(),
+  networkState: (): Promise<NetworkState> =>
+    isDesktop() ? invoke("network_state") : desktopOnly(),
+  trustCurrentNetwork: (): Promise<NetworkState> =>
+    isDesktop() ? invoke("trust_current_network") : desktopOnly(),
+  forgetNetwork: (id: number): Promise<NetworkState> =>
+    isDesktop() ? invoke("forget_network", { id }) : desktopOnly(),
+  /** One system notification, unless the window is in front. */
+  notifyAutoConnectFailed: (blocking: boolean): Promise<void> =>
+    isDesktop()
+      ? invoke("notify_auto_connect_failed", { blocking })
+      : desktopOnly(),
+  /** Brings the window up, even one hidden to the tray. */
+  surfaceWindow: (): Promise<void> =>
+    isDesktop() ? invoke("surface_window") : desktopOnly(),
   diagnosticsReport: (): Promise<string> =>
     isDesktop() ? invoke("diagnostics_report") : desktopOnly(),
   status: (): Promise<RuntimeStatus> =>

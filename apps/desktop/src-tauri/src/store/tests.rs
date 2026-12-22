@@ -3,7 +3,7 @@ use mastervpn_core::config::{ValidatedProfile, parse_profile};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default, Clone)]
-struct Vault {
+pub(super) struct Vault {
     secrets: Arc<Mutex<BTreeMap<String, String>>>,
     logins: Arc<Mutex<BTreeMap<String, String>>>,
     fail: bool,
@@ -73,6 +73,19 @@ impl CredentialStore for Vault {
 fn fixture() -> ValidatedProfile {
     parse_profile(Zeroizing::new(
         include_str!("../../../../../tests/fixtures/wireguard-test.conf").into(),
+    ))
+    .unwrap()
+}
+
+/// A WireGuard profile whose server is `host`.
+pub(super) fn wireguard(host: &str) -> ValidatedProfile {
+    let source = fixture().source;
+    let line = source
+        .lines()
+        .find(|line| line.starts_with("Endpoint"))
+        .unwrap();
+    parse_profile(Zeroizing::new(
+        source.replace(line, &format!("Endpoint = {host}:51820")),
     ))
     .unwrap()
 }
@@ -416,7 +429,12 @@ fn migrates_v2_metadata_with_a_backup_before_accepting_multiple_protocols() {
     let vault = Vault::default();
     let mut store = ProfileStore::open(&directory.0, vault.clone()).unwrap();
     let record = store.save("Existing", &fixture(), true).unwrap();
-    store.db.pragma_update(None, "user_version", 2).unwrap();
+    store
+        .db
+        .execute_batch(
+            "DROP TABLE auto_connect; DROP TABLE trusted_networks; PRAGMA user_version = 2;",
+        )
+        .unwrap();
     drop(store);
     let store = ProfileStore::open(&directory.0, vault).unwrap();
     assert_eq!(
@@ -424,7 +442,7 @@ fn migrates_v2_metadata_with_a_backup_before_accepting_multiple_protocols() {
             .db
             .pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0))
             .unwrap(),
-        3
+        4
     );
     assert_eq!(store.load(&record.id).unwrap().record.revision, 1);
     let backups: Vec<_> = std::fs::read_dir(&directory.0)

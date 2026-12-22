@@ -109,6 +109,7 @@ mod tests {
                 _ => panic!("unexpected command"),
             }
             Ok(ControllerStatus {
+                network_changes: 0,
                 version: "test".into(),
                 tunnel_available: true,
                 supported_protocols: vec![Protocol::WireGuard],

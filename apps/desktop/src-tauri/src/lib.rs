@@ -1,4 +1,6 @@
+mod auto_connect;
 mod background;
+mod controller_watch;
 mod diagnostics;
 mod direct;
 #[cfg(test)]
@@ -7,8 +9,10 @@ mod edit_tests;
 mod import_tests;
 mod links;
 mod network;
+mod network_identity;
 mod quit;
 mod store;
+mod text;
 mod tray;
 
 #[cfg(test)]
@@ -535,14 +539,22 @@ pub fn run() {
     tauri::Builder::default()
         // First, so a second launch exits before opening the profile store; it
         // brings back the running window instead, even one hidden to the tray.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            tray::show(app)
+        .plugin(tauri_plugin_single_instance::init(|app, arguments, _| {
+            if !background::starts_hidden(arguments) {
+                tray::show(app)
+            }
         }))
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg(background::HIDDEN)
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .manage(quit::QuitState::default())
         .manage(background::BackgroundState::default())
         .manage(tray::TrayState::default())
         .manage(direct::SharedMeter::default())
+        .manage(auto_connect::SharedTracker::default())
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
             std::fs::create_dir_all(&directory)?;
@@ -559,12 +571,26 @@ pub fn run() {
             })));
             background::load(&app.state(), &directory);
             let _ = tray::install(app.handle());
+            controller_watch::start(app.handle().clone());
+            background::reveal(app.handle(), std::env::args());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             tray::take_tray_action,
+            tray::notify_auto_connect_failed,
             background::close_to_tray,
             background::set_close_to_tray,
+            background::open_at_login,
+            background::set_open_at_login,
+            auto_connect::auto_connect_candidates,
+            auto_connect::auto_connect_settings,
+            auto_connect::set_auto_connect,
+            auto_connect::approve_auto_connect_lookup,
+            auto_connect::set_stay_off_trusted,
+            auto_connect::network_state,
+            auto_connect::trust_current_network,
+            auto_connect::forget_network,
+            auto_connect::surface_window,
             quit::request_desktop_quit,
             quit::pending_desktop_quit,
             quit::cancel_desktop_quit,
@@ -652,6 +678,7 @@ mod tests {
             failure: Some(FailureCode::CleanupIncomplete),
         };
         let status = controller_status(Ok(mastervpn_ipc::ControllerStatus {
+            network_changes: 0,
             version: "test".into(),
             tunnel_available: true,
             supported_protocols: vec![mastervpn_core::model::Protocol::WireGuard],
