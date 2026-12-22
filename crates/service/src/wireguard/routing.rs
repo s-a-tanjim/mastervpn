@@ -1,6 +1,7 @@
 //! Owned policy routing only. DNS and traffic filtering are separate requirements.
 use super::domains::LearnedRoutes;
 use super::{EngineError, backend::cancelled};
+use crate::other_vpns::Yield;
 use futures_util::{Stream, StreamExt};
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -57,56 +58,6 @@ pub(super) fn session_id() -> Uuid {
 
 fn carries_tailscale_mark(mark: u32) -> bool {
     [TAILSCALE_BYPASS_MARK, TAILSCALE_SUBNET_MARK].contains(&(mark & TAILSCALE_MARK_MASK))
-}
-
-/// What the session's table holds besides the plan: networks handed back to
-/// the main table, where another VPN's routes take them, and the resolvers
-/// inside them that must stay on the tunnel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Yield {
-    pub networks: Vec<IpNet>,
-    pub resolvers: Vec<IpAddr>,
-}
-
-impl Yield {
-    fn takes(&self, prefix: &IpNet) -> bool {
-        self.networks.iter().any(|network| network.contains(prefix))
-    }
-
-    /// The plan's tunnel routes without what lies in another VPN's networks,
-    /// except the session's own resolvers.
-    fn destinations(&self, plan: &RoutePlan) -> Vec<IpNet> {
-        let mut routes = self.outside(plan.destinations());
-        for server in &self.resolvers {
-            let host = IpNet::from(*server);
-            if self.takes(&host) && !routes.contains(&host) {
-                routes.push(host);
-            }
-        }
-        routes
-    }
-
-    fn outside(&self, prefixes: &[IpNet]) -> Vec<IpNet> {
-        prefixes
-            .iter()
-            .filter(|prefix| !self.takes(prefix))
-            .copied()
-            .collect()
-    }
-
-    /// The networks, without one that is itself such a resolver.
-    fn thrown(&self) -> Vec<IpNet> {
-        self.networks
-            .iter()
-            .filter(|network| {
-                !self
-                    .resolvers
-                    .iter()
-                    .any(|server| IpNet::from(*server) == **network)
-            })
-            .copied()
-            .collect()
-    }
 }
 
 /// Every rule and route the kernel listed for one check, per family.

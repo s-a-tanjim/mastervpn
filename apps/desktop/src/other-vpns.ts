@@ -131,6 +131,10 @@ export const wantedVpns = (vpns: readonly OtherVpn[]) =>
 const sameVpn = (a: KnownVpn, b: HostVpn) =>
   a.program === b.program && a.interface === b.interface;
 
+/** macOS numbers tunnels as they come, so the name may be another VPN's now. */
+const reused = ({ program, interface: name }: HostVpn) =>
+  program === "unknown" && /^utun\d+$/.test(name);
+
 /**
  * The interfaces an automatic connection keeps reachable: only VPNs the user
  * has seen and left so, since nobody is there to see a new one.
@@ -141,8 +145,10 @@ export function wantedUnattended(
   known: readonly KnownVpn[],
   supported: boolean,
 ): string[] {
-  const vpns = (host?.vpns ?? []).filter((vpn) =>
-    known.some((other) => other.reachable && sameVpn(other, vpn)),
+  const vpns = (host?.vpns ?? []).filter(
+    (vpn) =>
+      !reused(vpn) &&
+      known.some((other) => other.reachable && sameVpn(other, vpn)),
   );
   return wantedVpns(otherVpns(host && { ...host, vpns }, blocked, supported));
 }
@@ -153,11 +159,14 @@ export const reachableVpns = (vpns: readonly OtherVpn[]) =>
 
 /**
  * What other software does that makes the controller refuse a connection
- * with this failure; null when nothing does.
+ * with this failure; null when nothing does. `supported` as in `otherVpns`.
  */
-export function vpnConflict(host: HostNetwork | null): FailureCode | null {
-  // Only Linux, which has policy rules, tells a controller's refusals apart.
-  if (!host?.rules.length) return null;
+export function vpnConflict(
+  host: HostNetwork | null,
+  supported: boolean,
+): FailureCode | null {
+  // Linux, which has policy rules, tells by its rules and resolvers.
+  if (!host?.rules.length) return (supported && host?.conflict) || null;
   if (host.vpns.some((vpn) => vpn.everything)) return "tailscaleExitNode";
   const all = host.resolvers.find(
     ({ owner, interface: name, domains }) =>

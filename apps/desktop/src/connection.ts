@@ -71,6 +71,8 @@ const failures: Record<FailureCode, string> = {
   tailscaleExitNode: "Tailscale exit node is on. Turn it off to connect.",
   tailscaleDns: "Tailscale answers all DNS. Turn off its DNS to connect.",
   otherDns: "Another program answers all DNS. Turn off its DNS to connect.",
+  otherVpnInternet:
+    "Another VPN carries your Internet traffic. Turn it off to connect.",
   otherVpnChanged: "The other VPN changed. Connect again.",
   otherVpnTooWide:
     "The other VPN is too wide to stay reachable. Connect again to block it.",

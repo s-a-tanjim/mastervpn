@@ -654,8 +654,13 @@ pub struct HostNetwork {
     /// has one routing table and no rules.
     pub rules: Vec<HostRule>,
     pub resolvers: Vec<HostResolver>,
-    /// Other VPN software with a tunnel here. Linux only.
+    /// Other VPN software with a tunnel here.
     pub vpns: Vec<HostVpn>,
+    /// Why a controller that keeps other VPNs reachable would refuse to
+    /// connect. On Linux the policy rules and resolvers tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub conflict: Option<crate::connection::model::FailureCode>,
     /// Something was left out: over a limit, or not readable.
     pub incomplete: bool,
 }

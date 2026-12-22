@@ -46,6 +46,7 @@ mod names;
 mod net;
 mod openvpn;
 mod openvpn_engine;
+mod other_vpns;
 mod remote;
 pub mod service;
 mod store;

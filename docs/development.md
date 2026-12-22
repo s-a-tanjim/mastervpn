@@ -142,6 +142,16 @@ sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --p
 sudo scripts/linux/lab-headscale.py down
 ```
 
+On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. `--probes` tries a copy of a program named `tailscaled.exe` and a dialled RAS connection.
+
+Changes to these need the platform's other smokes too, since every session uses them:
+
+| Changed | Rerun |
+| --- | --- |
+| WFP filters or weights, name resolution rules (`windows/wfp.rs`, `windows/name_rules.rs`) | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py), every protocol and case, then with `--nat`; [`installer-smoke.py`](../scripts/windows/installer-smoke.py) for uninstall and upgrade; lockdown on, with and without a session, by hand |
+| pf anchor, DNS entry (`macos/guard.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
+| IKEv2 selectors (`remote_access_macos.rs`) | [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) |
+
 **Interactive lab.** Runs the `linux-lab` desktop and a lab controller together in a NAT'd namespace. Start it as your ordinary user from the VM's graphical session; it asks for sudo. Quit disconnects and removes the namespace. Logs: `/var/tmp/mastervpn-desktop-lab/`.
 
 ```sh

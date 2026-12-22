@@ -127,6 +127,13 @@ describe("other VPNs", () => {
     expect(wantedUnattended(grown, [], known, true)).toEqual(["wg1"]);
   });
 
+  it("under a number macOS gives out again stay blocked automatically", () => {
+    const known: KnownVpn[] = [
+      { program: "unknown", interface: "utun4", reachable: true },
+    ];
+    expect(wantedUnattended(host([vpn("utun4")]), [], known, true)).toEqual([]);
+  });
+
   it("are asked for only as far as the controller takes them", () => {
     const many = host(["a", "b", "c", "d", "e"].map((name) => vpn(name)));
     expect(wantedVpns(otherVpns(many, ["interface:a"], true))).toEqual([
@@ -191,23 +198,42 @@ describe("conflicts", () => {
   });
 
   it("are what the controller refuses, in the same words", () => {
-    expect(vpnConflict(null)).toBeNull();
-    expect(vpnConflict(host([vpn("tailscale0", "tailscale")]))).toBeNull();
-    const exitNode = vpnConflict(host([vpn("tailscale0", "tailscale", true)]));
+    expect(vpnConflict(null, true)).toBeNull();
+    expect(
+      vpnConflict(host([vpn("tailscale0", "tailscale")]), true),
+    ).toBeNull();
+    const exitNode = vpnConflict(
+      host([vpn("tailscale0", "tailscale", true)]),
+      true,
+    );
     expect(failureLabel(exitNode!)).toBe(
       "Tailscale exit node is on. Turn it off to connect.",
     );
     const dns = (...of: Parameters<typeof resolver>) =>
-      vpnConflict(host([], [resolver(...of)]));
+      vpnConflict(host([], [resolver(...of)]), true);
     expect(dns("tailscale0", "tailscale", ".")).toBe("tailscaleDns");
     expect(dns("wg0", "unknown", ".")).toBe("otherDns");
     expect(dns("tailscale0", "tailscale", "ts.net")).toBeNull();
     expect(dns("mvpn0123456789a", "masterVpn", ".")).toBeNull();
   });
 
-  it("are not guessed on systems without policy rules", () => {
-    const mac = { ...host([], [resolver("utun4", "unknown", ".")]), rules: [] };
-    expect(vpnConflict(mac)).toBeNull();
+  it("come from the reader on systems without policy rules", () => {
+    const mac: HostNetwork = {
+      ...host([], [resolver("utun4", "unknown", ".")]),
+      rules: [],
+    };
+    expect(vpnConflict(mac, true)).toBeNull();
+    const refused: HostNetwork = { ...mac, conflict: "otherDns" };
+    expect(vpnConflict(refused, true)).toBe("otherDns");
+    expect(
+      failureLabel(
+        vpnConflict({ ...mac, conflict: "otherVpnInternet" }, true)!,
+      ),
+    ).toBe(
+      "Another VPN carries your Internet traffic. Turn it off to connect.",
+    );
+    // A controller without the feature connects beside it.
+    expect(vpnConflict(refused, false)).toBeNull();
   });
 });
 

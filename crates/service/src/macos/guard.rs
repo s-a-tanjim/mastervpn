@@ -21,6 +21,7 @@ use crate::names::{
     darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE, parse_table, table_file},
     state::{DomainState, GuardSets, guard_sets},
 };
+use crate::other_vpns::OtherVpn;
 use ipnet::IpNet;
 use std::{
     collections::BTreeSet,
@@ -64,6 +65,12 @@ pub(super) struct Policy {
     pub block_dns: bool,
     /// Learned addresses kept in pf tables, for name rules and split DNS.
     pub names: Option<Names>,
+    /// Other VPNs' tunnels: nothing but the networks and DNS servers of a
+    /// reachable one leaves through them.
+    pub others: Vec<OtherVpn>,
+    /// The session's resolvers inside another VPN's networks, known once the
+    /// tunnel is up: only DNS reaches them through it.
+    pub dns_only: Vec<IpAddr>,
 }
 
 /// The forwarder's tables: tunnel-ruled addresses are blocked off the tunnel,
@@ -97,10 +104,31 @@ impl From<io::Error> for GuardError {
 }
 
 fn family(network: &IpNet) -> &'static str {
-    if network.addr().is_ipv4() {
-        "inet"
-    } else {
-        "inet6"
+    family_of(network.addr())
+}
+
+fn family_of(address: IpAddr) -> &'static str {
+    if address.is_ipv4() { "inet" } else { "inet6" }
+}
+
+/// Other VPNs' tunnels. pf cannot tell a program, so another VPN's own
+/// packets outside the tunnel get no pass: `user 0` would open every process
+/// of root's.
+fn write_other_vpn_rules(rules: &mut String, others: &[OtherVpn]) {
+    for vpn in others {
+        let interface = &vpn.interface;
+        let _ = writeln!(
+            rules,
+            "block drop out quick on {interface} proto {{ udp tcp }} to any port {DNS_PORTS}"
+        );
+        for network in vpn.reachable.iter().flat_map(|open| &open.networks) {
+            let _ = writeln!(
+                rules,
+                "pass out quick on {interface} {} to {network}",
+                family(network)
+            );
+        }
+        let _ = writeln!(rules, "block drop out quick on {interface} all");
     }
 }
 
@@ -172,7 +200,26 @@ pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
         }
     }
     for tunnel in tunnels {
+        for server in &policy.dns_only {
+            let on = format!("on {tunnel} {}", family_of(*server));
+            let _ = writeln!(
+                rules,
+                "pass out quick {on} proto {{ udp tcp }} to {server} port 53"
+            );
+            let _ = writeln!(rules, "block drop out quick {on} to {server}");
+        }
         let _ = writeln!(rules, "pass out quick on {tunnel} all");
+    }
+    // Only the forwarder, as root, asks another VPN's DNS servers.
+    for vpn in &policy.others {
+        for server in vpn.reachable.iter().flat_map(|open| &open.resolvers) {
+            let _ = writeln!(
+                rules,
+                "pass out quick on {} {} proto {{ udp tcp }} to {server} port 53 user 0",
+                vpn.interface,
+                family_of(*server)
+            );
+        }
     }
     // Tables are not declared: pf creates them when a rule names them, and a
     // reload must not empty them. [`Guard`] re-asserts their contents.
@@ -187,6 +234,7 @@ pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
     if policy.names.is_some() {
         let _ = writeln!(rules, "block drop out quick to <{TUNNEL_TABLE}>");
     }
+    write_other_vpn_rules(&mut rules, &policy.others);
     write_bonjour_rules(&mut rules, &policy.local);
     if policy.block_dns {
         let _ = writeln!(
@@ -361,17 +409,48 @@ impl Guard {
             .unwrap_or(false)
     }
 
-    pub(super) async fn permit_tunnel(&mut self, interface: &str) -> io::Result<()> {
-        self.permit_links(&[interface.to_owned()]).await
+    pub(super) async fn permit_tunnel(
+        &mut self,
+        interface: &str,
+        dns_only: Vec<IpAddr>,
+    ) -> io::Result<()> {
+        self.permit_links(&[interface.to_owned()], dns_only).await
     }
 
-    /// Passes everything out of `interfaces`: utuns, or the ppp link of an
-    /// L2TP service.
-    pub(super) async fn permit_links(&mut self, interfaces: &[String]) -> io::Result<()> {
+    /// Passes everything out of `interfaces`, utuns or the ppp link of an
+    /// L2TP service, but only DNS to the `dns_only` resolvers.
+    pub(super) async fn permit_links(
+        &mut self,
+        interfaces: &[String],
+        dns_only: Vec<IpAddr>,
+    ) -> io::Result<()> {
         if interfaces.is_empty() || !interfaces.iter().all(|name| commands::is_link(name)) {
             return Err(io::Error::other("not a tunnel interface"));
         }
         self.tunnels = interfaces.to_vec();
+        self.policy.dns_only = dns_only;
+        self.load().await
+    }
+
+    /// Blocks other VPNs' tunnels that were not there at connect.
+    pub(super) async fn block_new(&mut self, tunnels: Vec<OtherVpn>) -> io::Result<()> {
+        let known = self.policy.others.len();
+        for tunnel in tunnels {
+            if !self
+                .policy
+                .others
+                .iter()
+                .any(|vpn| vpn.interface == tunnel.interface)
+            {
+                self.policy.others.push(OtherVpn {
+                    reachable: None,
+                    ..tunnel
+                });
+            }
+        }
+        if self.policy.others.len() == known {
+            return Ok(());
+        }
         self.load().await
     }
 
@@ -482,6 +561,8 @@ mod tests {
             local: vec!["198.51.100.0/24".parse().unwrap()],
             block_dns: true,
             names: None,
+            others: Vec::new(),
+            dns_only: Vec::new(),
         }
     }
 
@@ -517,6 +598,54 @@ mod tests {
         // Before the tunnel exists the tables are already in force.
         let text = render(&named, &[]);
         assert!(text.contains(tunnel_block) && text.contains(direct_pass));
+    }
+
+    #[test]
+    fn another_vpns_tunnel_is_blocked_but_for_its_pinned_networks() {
+        let vpn = |interface: &str, open: bool| OtherVpn {
+            index: 7,
+            luid: 0,
+            interface: interface.into(),
+            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            reachable: open.then(|| crate::other_vpns::Reachable {
+                networks: vec!["203.0.113.0/24".parse().unwrap()],
+                resolvers: vec!["203.0.113.53".parse().unwrap()],
+            }),
+            domains: Vec::new(),
+        };
+        for scope in [
+            Scope::Full,
+            Scope::Protected(vec!["203.0.113.0/24".parse().unwrap()]),
+        ] {
+            let mut policy = policy(scope);
+            policy.names = Some(Names { split: false });
+            policy.others = vec![vpn("utun6", true), vpn("utun7", false)];
+            policy.dns_only = vec!["203.0.113.9".parse().unwrap()];
+            let text = render(&policy, &["utun4".to_owned()]);
+            let at = |needle: &str| {
+                text.find(needle)
+                    .unwrap_or_else(|| panic!("{needle}\n{text}"))
+            };
+            // The session's own resolver: DNS alone goes through the tunnel.
+            let dns = at("pass out quick on utun4 inet proto { udp tcp } to 203.0.113.9 port 53\n");
+            let rest = at("block drop out quick on utun4 inet to 203.0.113.9\n");
+            assert!(dns < rest && rest < at("pass out quick on utun4 all"));
+            // Its DNS server for root only, then no DNS, its networks, nothing.
+            let order = [
+                at("pass out quick on utun6 inet proto { udp tcp } to 203.0.113.53 port 53 user 0"),
+                at("block drop out quick to <mvpn_tunnel>"),
+                at("block drop out quick on utun6 proto { udp tcp } to any port { 53"),
+                at("pass out quick on utun6 inet to 203.0.113.0/24"),
+                at("block drop out quick on utun6 all"),
+                at("pass out quick inet proto udp to 224.0.0.251"),
+                at("pass out quick to <mvpn_direct>"),
+            ];
+            assert!(order.is_sorted(), "{text}");
+            assert!(
+                at("block drop out quick on utun7 all") < at("pass out quick to <mvpn_direct>")
+            );
+            assert!(!text.contains("pass out quick on utun7"));
+        }
     }
 
     #[test]

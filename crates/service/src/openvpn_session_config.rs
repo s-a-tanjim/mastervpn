@@ -9,7 +9,10 @@
 //! addresses, so the names state starts without it.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
-use crate::names::state::{DomainState, LookupPolicy};
+use crate::{
+    names::state::{DomainState, LookupPolicy},
+    other_vpns::OtherVpns,
+};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::{RetryPolicy, model::FailureCode},
@@ -39,6 +42,8 @@ pub struct OpenVpnSession {
     /// Name rules and how names are looked up; present only when the
     /// session needs the DNS forwarder.
     pub(crate) domains: Option<Arc<DomainState>>,
+    /// Other VPN software to keep reachable.
+    pub(crate) other_vpns: Arc<OtherVpns>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     /// A static-challenge answer is used once; a retry cannot replay it.
@@ -84,6 +89,8 @@ impl OpenVpnSession {
             input.dns.as_ref(),
             &input.other_vpns,
         )?;
+        let other_vpns = OtherVpns::new(input.other_vpns)
+            .ok_or("The other VPNs to keep reachable are not valid.")?;
         let names_only = input.destinations.is_empty();
         if names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()) {
             return Err("A map that sends only names through the tunnel needs name rules.".into());
@@ -153,13 +160,17 @@ impl OpenVpnSession {
         let routes = lookup
             .routes
             .route(routes, fixed, &local, &dns_servers, |_| true)?;
-        let domains = (names || lookup.needs_forwarder()).then(|| {
-            DomainState::with_lookup(
+        // The forwarder also sends another VPN's names to its servers.
+        let others = !other_vpns.allowed().is_empty();
+        let domains = (names || lookup.needs_forwarder() || others).then(|| {
+            let state = DomainState::with_lookup(
                 rules.unwrap_or_else(|| DomainRules::none(&local)),
                 routes.clone(),
                 None,
                 lookup,
-            )
+            );
+            state.set_other_vpns(other_vpns.clone());
+            state
         });
         Ok(Self {
             profile,
@@ -169,6 +180,7 @@ impl OpenVpnSession {
             local,
             dns_servers,
             domains,
+            other_vpns,
             username: input.username,
             password: input.password,
             response: Mutex::new((!input.response.is_empty()).then_some(input.response)),
@@ -287,7 +299,13 @@ mod tests {
         }
         let mut other = input(fixture());
         other.other_vpns = vec!["wg0".into()];
-        assert!(OpenVpnSession::parse_excluding(other, &[]).is_err());
+        let session = OpenVpnSession::parse_excluding(other, &[]).unwrap();
+        assert_eq!(session.other_vpns.allowed(), ["wg0"]);
+        // Their names need the forwarder.
+        assert!(session.domains.is_some());
+        let mut twice = input(fixture());
+        twice.other_vpns = vec!["wg0".into(), "wg0".into()];
+        assert!(OpenVpnSession::parse_excluding(twice, &[]).is_err());
         let mut neutral = input(fixture());
         neutral.dns = Some(Default::default());
         assert!(OpenVpnSession::parse_excluding(neutral, &[]).is_ok());

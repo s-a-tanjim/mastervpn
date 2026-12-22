@@ -13,7 +13,6 @@ mod latency;
 pub mod lockdown;
 mod names_host;
 pub mod openvpn;
-mod other_vpns;
 mod process;
 pub(crate) mod remote;
 mod routing;
@@ -140,6 +139,15 @@ pub enum EngineError {
         "Networking commands require root and isolated mount/network namespaces in this experimental build."
     )]
     IsolationRequired,
+}
+
+impl From<crate::other_vpns::Refused> for EngineError {
+    fn from(refused: crate::other_vpns::Refused) -> Self {
+        match refused {
+            crate::other_vpns::Refused::Changed => Self::OtherVpnChanged,
+            crate::other_vpns::Refused::TooWide => Self::OtherVpnTooWide,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

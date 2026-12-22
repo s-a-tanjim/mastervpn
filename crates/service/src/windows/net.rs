@@ -218,8 +218,9 @@ pub fn delete_host_route(route: &HostRoute) -> io::Result<()> {
     }
 }
 
-/// Host routes (/32, /128) in the table, with their interfaces' LUID values.
-pub fn host_routes() -> io::Result<Vec<(IpAddr, u64)>> {
+/// Every route of both families: its interface's LUID value and index, and
+/// its destination.
+pub fn routes() -> io::Result<Vec<(u64, u32, IpNet)>> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     // SAFETY: the OS allocates `table`; freed below.
     check(unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) })?;
@@ -230,9 +231,9 @@ pub fn host_routes() -> io::Result<Vec<(IpAddr, u64)>> {
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
         for row in rows {
             if let Some(address) = from_sockaddr(&row.DestinationPrefix.Prefix)
-                && row.DestinationPrefix.PrefixLength == if address.is_ipv6() { 128 } else { 32 }
+                && let Ok(network) = IpNet::new(address, row.DestinationPrefix.PrefixLength)
             {
-                routes.push((address, row.InterfaceLuid.Value));
+                routes.push((row.InterfaceLuid.Value, row.InterfaceIndex, network));
             }
         }
         FreeMibTable(table.cast());
@@ -240,29 +241,24 @@ pub fn host_routes() -> io::Result<Vec<(IpAddr, u64)>> {
     Ok(routes)
 }
 
+/// Host routes (/32, /128) in the table, with their interfaces' LUID values.
+pub fn host_routes() -> io::Result<Vec<(IpAddr, u64)>> {
+    Ok(routes()?
+        .into_iter()
+        .filter(|(_, _, network)| network.prefix_len() == network.max_prefix_len())
+        .map(|(luid, _, network)| (network.addr(), luid))
+        .collect())
+}
+
 /// Destinations currently routed on the adapter, for verification.
 pub fn routes_on(luid: NET_LUID_LH) -> io::Result<Vec<IpNet>> {
-    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-    // SAFETY: the OS allocates `table`; freed below.
-    check(unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) })?;
-    let mut routes = Vec::new();
-    // SAFETY: `NumEntries` rows follow the header.
-    unsafe {
-        let rows =
-            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-        for row in rows {
-            if row.InterfaceLuid.Value != luid.Value {
-                continue;
-            }
-            if let Some(address) = from_sockaddr(&row.DestinationPrefix.Prefix)
-                && let Ok(network) = IpNet::new(address, row.DestinationPrefix.PrefixLength)
-            {
-                routes.push(network);
-            }
-        }
-        FreeMibTable(table.cast());
-    }
-    Ok(routes)
+    // SAFETY: reading the integer view of the LUID union.
+    let wanted = unsafe { luid.Value };
+    Ok(routes()?
+        .into_iter()
+        .filter(|(luid, ..)| *luid == wanted)
+        .map(|(_, _, network)| network)
+        .collect())
 }
 
 /// Pin the tunnel's interface metric so its routes win over equal-length

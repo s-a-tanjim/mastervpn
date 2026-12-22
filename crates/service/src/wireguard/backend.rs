@@ -2,10 +2,10 @@ use super::{
     Backend, EngineError, LinkIdentity,
     domains::{self, DomainState},
     firewall::{Firewall, GuardPolicy},
-    routing::{Inventory, LinuxRoutes, Yield},
+    routing::{Inventory, LinuxRoutes},
     stats::{DeviceStats, parse_stats},
 };
-use crate::other_vpns::{OtherVpn, OtherVpns};
+use crate::other_vpns::{OtherVpn, OtherVpns, Yield};
 use futures_util::TryStreamExt;
 use mastervpn_core::{domain::DomainExit, other_vpn::Detected, policy::RoutePlan};
 use rtnetlink::{
@@ -495,7 +495,7 @@ impl Backend for LinuxBackend {
         // What is new or different stays as the guard has it, and is reported.
         if let Some(others) = self.others.clone() {
             let found = self.detect(&inventory).await?;
-            others.set_changed(super::other_vpns::changed(
+            others.set_changed(crate::other_vpns::changed(
                 others.pinned().unwrap_or_default(),
                 &found,
             ));
@@ -559,19 +559,9 @@ impl Backend for LinuxBackend {
         } else {
             self.resolver().await?.links().await?
         };
-        let pinned = super::other_vpns::pin(others.allowed(), found, &names)?;
-        for vpn in &pinned {
-            crate::log_info!(
-                "routing",
-                "Another VPN on {}: {}.",
-                vpn.interface,
-                match &vpn.reachable {
-                    Some(open) => format!("reachable, {} networks", open.networks.len()),
-                    None => "blocked while connected".into(),
-                }
-            );
-        }
+        let pinned = crate::other_vpns::pin(others.allowed(), found, &names)?;
         others.pin(pinned.clone());
+        others.log_pinned();
         Ok(pinned)
     }
     async fn start_forwarder(

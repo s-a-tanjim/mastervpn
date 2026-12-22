@@ -1,10 +1,13 @@
 //! Other VPN software on this computer, and what a session of our own looks
 //! like on Linux. The controller enforces with these definitions and the
 //! desktop draws with them, so both recognise the same things.
-use crate::policy::RoutePlan;
-use ipnet::IpNet;
+use crate::{connection::model::FailureCode, policy::RoutePlan};
+pub use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+pub mod macos;
+pub mod windows;
 
 /// A Linux session's routing table and mark: this base plus 24 bits of the
 /// session. The derivation is part of the journal's schema.
@@ -128,15 +131,28 @@ pub fn named_program(interface: &str) -> Option<OtherVpnProgram> {
     [
         ("tailscale", OtherVpnProgram::Tailscale),
         ("sdwan", OtherVpnProgram::Twingate),
+        ("Twingate", OtherVpnProgram::Twingate),
     ]
     .into_iter()
     .find(|(prefix, _)| interface.starts_with(prefix))
     .map(|(_, program)| program)
 }
 
-/// An interface name that may be sent, stored and written into a firewall
-/// rule: never one of ours, nor a pattern.
+/// The longest interface name any platform reports, in bytes.
+pub const MAX_INTERFACE: usize = 64;
+
+/// An interface name that may be sent and stored: never one of ours.
 pub fn valid_interface(name: &str) -> bool {
+    if cfg!(windows) {
+        windows::valid_alias(name)
+    } else {
+        valid_link(name)
+    }
+}
+
+/// A Linux or macOS interface name that may also be written into a firewall
+/// rule: no pattern.
+fn valid_link(name: &str) -> bool {
     (1..=15).contains(&name.len())
         && name
             .bytes()
@@ -152,6 +168,31 @@ pub fn valid_selection(names: &[String]) -> bool {
             .iter()
             .enumerate()
             .all(|(position, name)| valid_interface(name) && !names[..position].contains(name))
+}
+
+/// What another VPN does that refuses a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conflict {
+    /// It takes the Internet: a Tailscale exit node is on.
+    ExitNode,
+    /// Tailscale's DNS answers every name.
+    TailscaleDns,
+    /// Another program's DNS answers every name.
+    OtherDns,
+    /// Another program's VPN carries the Internet, where that rules out ours.
+    OtherInternet,
+}
+
+/// The failure a connection beside it ends in.
+impl From<Conflict> for FailureCode {
+    fn from(conflict: Conflict) -> Self {
+        match conflict {
+            Conflict::ExitNode => Self::TailscaleExitNode,
+            Conflict::TailscaleDns => Self::TailscaleDns,
+            Conflict::OtherDns => Self::OtherDns,
+            Conflict::OtherInternet => Self::OtherVpnInternet,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,9 +266,18 @@ pub fn registry_name(name: &str) -> bool {
 /// carries this computer's Internet traffic is its uplink, not an exit
 /// beside ours, and is left out.
 pub fn detect(links: &[Link], routes: &[LinkRoute], tailscale: bool) -> Vec<Detected> {
+    detect_named(valid_link, links, routes, tailscale)
+}
+
+fn detect_named(
+    valid: impl Fn(&str) -> bool,
+    links: &[Link],
+    routes: &[LinkRoute],
+    tailscale: bool,
+) -> Vec<Detected> {
     let mut found: Vec<Detected> = links
         .iter()
-        .filter(|link| link.tunnel && valid_interface(&link.name))
+        .filter(|link| link.tunnel && valid(&link.name))
         .filter_map(|link| {
             let through = |table: u32| {
                 routes
@@ -342,7 +392,7 @@ mod tests {
     #[test]
     fn interface_names_are_bounded_and_never_ours() {
         for good in ["tailscale0", "sdwan0", "wg-lab", "tun0.1", "utun_9"] {
-            assert!(valid_interface(good), "{good}");
+            assert!(valid_link(good), "{good}");
         }
         for bad in [
             "",
@@ -357,7 +407,7 @@ mod tests {
             "mvpn0123456789a",
             "mvpt0",
         ] {
-            assert!(!valid_interface(bad), "{bad}");
+            assert!(!valid_link(bad), "{bad}");
         }
         let names = |values: &[&str]| values.iter().map(|v| (*v).into()).collect::<Vec<String>>();
         assert!(valid_selection(&[]));

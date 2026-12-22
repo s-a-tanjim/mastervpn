@@ -243,7 +243,7 @@ impl Resolved {
     }
 
     /// The DNS servers and domains of every link that has any.
-    pub(super) async fn links(&self) -> Result<Vec<super::other_vpns::LinkNames>, EngineError> {
+    pub(super) async fn links(&self) -> Result<Vec<crate::other_vpns::LinkNames>, EngineError> {
         let manager = self.link_settings().await?;
         Ok(links_from(manager.servers, manager.domains))
     }
@@ -462,8 +462,8 @@ fn plain_server(
 fn links_from(
     servers: Vec<(i32, i32, Vec<u8>, u16, String)>,
     domains: Vec<(i32, String, bool)>,
-) -> Vec<super::other_vpns::LinkNames> {
-    let mut links = std::collections::BTreeMap::<u32, super::other_vpns::LinkNames>::new();
+) -> Vec<crate::other_vpns::LinkNames> {
+    let mut links = std::collections::BTreeMap::<u32, crate::other_vpns::LinkNames>::new();
     for (link, address) in servers.into_iter().filter_map(plain_server) {
         links.entry(link).or_default().servers.push(address);
     }
@@ -478,7 +478,7 @@ fn links_from(
     }
     links
         .into_iter()
-        .map(|(index, link)| super::other_vpns::LinkNames { index, ..link })
+        .map(|(index, link)| crate::other_vpns::LinkNames { index, ..link })
         .collect()
 }
 

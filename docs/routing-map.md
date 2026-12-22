@@ -36,13 +36,13 @@ The Direct exit opens into **This computer**: the default route and every networ
 
 ## Other VPNs
 
-On Linux, a VPN another program runs is an exit of its own, named after the program (**Tailscale**, **Twingate**, else **Other VPN (interface)**) with **Managed by …** under the name (`other-vpns.ts`, `views/OtherVpns.tsx`). Its networks are a read-only row above the map's destinations, because the system applies them first; opened, it lists them and the names its DNS answers, which the exit counts. Neither can be wired or edited.
+A VPN another program runs is an exit of its own, named after the program (**Tailscale**, **Twingate**, else **Other VPN (interface)**) with **Managed by …** under the name (`other-vpns.ts`, `views/OtherVpns.tsx`). Its networks are a read-only row above the map's destinations, because the system applies them first; opened, it lists them and the names its DNS answers, which the exit counts. Neither can be wired or edited.
 
 - **Reachable while connected** is on by default and remembered per program, or per interface for an unknown one (`mastervpn.blockedVpns`). Off, the exit is tagged **Blocked while connected**. At most 4 are kept reachable. One with more than 1024 networks, or an eighth of either family's Internet, is blocked: its switch is disabled and the tag says **Too wide**.
-- An automatic connection keeps reachable only a VPN whose switch the window has shown and that was left on. **New** tags one the first time it is shown; one that is too wide is not recorded until it no longer is.
+- An automatic connection keeps reachable only a VPN whose switch the window has shown and that was left on; never an unknown one on macOS, where the next VPN may get the same `utun` number. **New** tags one the first time it is shown; one that is too wide is not recorded until it no longer is.
 - While connected the tags show what the session holds; a changed switch, or **Routes changed**, takes effect with the next connection.
 - **When you connect** lists its networks with their own exit or Blocked. A blocked unknown VPN's networks follow the map where it sends them to the tunnel. The row's badge and wire say where most of its networks go, from the same rows.
-- A Tailscale exit node, or other software that answers all DNS, claims Everything else: the row says what to turn off, **When you connect** shows only that, and Connect is disabled with the same sentence.
+- A Tailscale exit node, or other software that answers all DNS, claims Everything else: the row says what to turn off, **When you connect** shows only that, and Connect is disabled with the same sentence. So does any VPN that carries the Internet on macOS.
 - Without `otherVpns` from the controller there is no switch, and the exits are tagged **Blocked while connected**.
 
 ## DNS lens

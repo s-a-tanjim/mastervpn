@@ -51,6 +51,14 @@ pub(super) fn get(key: &str) -> io::Result<Option<Value>> {
     Ok(store.get(key).and_then(|list| from_cf(&list.as_CFType())))
 }
 
+/// The keys that match a regular expression.
+pub(super) fn keys(pattern: &str) -> io::Result<Vec<String>> {
+    let keys = open()?
+        .get_keys(pattern)
+        .ok_or_else(|| io::Error::other("The System Configuration store could not be listed."))?;
+    Ok(keys.iter().map(|key| key.to_string()).collect())
+}
+
 pub(super) fn set(key: &str, value: &BTreeMap<String, Value>) -> io::Result<()> {
     let store = open()?;
     if store.set(key, map_to_cf(value)) {

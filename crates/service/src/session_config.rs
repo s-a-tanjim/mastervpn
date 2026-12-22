@@ -2,13 +2,16 @@
 //! Windows and macOS controllers. Linux has its own richer configuration.
 //!
 //! Windows and macOS build every feature Linux does (replacement DNS servers
-//! only for OpenVPN and remote access) except keeping other VPNs reachable.
+//! only for OpenVPN and remote access).
 //! [`FEATURES`] is what each reports in Status; a request that needs anything
 //! else is refused, never ignored. WireGuard refuses replacement servers on
 //! every platform: its profiles name their own.
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
-use crate::names::state::{DomainState, LookupPolicy};
+use crate::{
+    names::state::{DomainState, LookupPolicy},
+    other_vpns::OtherVpns,
+};
 use ipnet::IpNet;
 use mastervpn_core::{
     config::parse_profile,
@@ -25,8 +28,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-/// The features the Windows controller builds: all but keeping other VPN
-/// software reachable.
+/// The features the Windows controller builds.
 pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[
     ControllerFeature::NameRules,
     ControllerFeature::SplitDns,
@@ -34,6 +36,7 @@ pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[
     ControllerFeature::DnsServers,
     ControllerFeature::Lockdown,
     ControllerFeature::DnsRoutes,
+    ControllerFeature::OtherVpns,
 ];
 /// The features the macOS controller builds: the same.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = WINDOWS_FEATURES;
@@ -92,9 +95,10 @@ pub struct Session {
     pub(crate) endpoints: OnceLock<Vec<SocketAddr>>,
     pub(crate) local: Vec<IpNet>,
     /// Name rules and how names are looked up; present only when the
-    /// session needs the DNS forwarder. Windows refuses what would set it.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// session needs the DNS forwarder.
     pub(crate) domains: Option<Arc<DomainState>>,
+    /// Other VPN software to keep reachable.
+    pub(crate) other_vpns: Arc<OtherVpns>,
 }
 
 impl Session {
@@ -213,7 +217,35 @@ impl Session {
             endpoints,
             local: local.to_vec(),
             domains,
+            other_vpns: Arc::default(),
         })
+    }
+
+    /// The other VPNs to keep reachable. Their names need the forwarder.
+    pub(crate) fn with_other_vpns(mut self, allowed: Vec<String>) -> Result<Self, Box<dyn Error>> {
+        refuse_unsupported(FEATURES, None, None, &allowed)?;
+        self.other_vpns =
+            OtherVpns::new(allowed).ok_or("The other VPNs to keep reachable are not valid.")?;
+        if self.domains.is_none() && !self.other_vpns.allowed().is_empty() {
+            let authorized = self
+                .wireguard
+                .peers()
+                .iter()
+                .flat_map(|peer| peer.allowed_ips().iter().copied())
+                .collect();
+            let state = DomainState::with_lookup(
+                DomainRules::none(&self.local),
+                self.routes.clone(),
+                Some(Carriable::new(self.wireguard.addresses(), Some(authorized))),
+                LookupPolicy::default(),
+            );
+            state.set_profile_names(self.wireguard.dns_search_domains().to_vec());
+            self.domains = Some(state);
+        }
+        if let Some(state) = &self.domains {
+            state.set_other_vpns(self.other_vpns.clone());
+        }
+        Ok(self)
     }
 
     pub(crate) fn endpoints(&self) -> Result<&[SocketAddr], FailureCode> {
@@ -380,7 +412,13 @@ pub(crate) mod tests {
             );
         }
         for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
-            assert!(refuse_unsupported(supported, None, None, &["wg0".into()]).is_err());
+            assert!(refuse_unsupported(supported, None, None, &["wg0".into()]).is_ok());
+            let without: Vec<_> = supported
+                .iter()
+                .copied()
+                .filter(|feature| *feature != ControllerFeature::OtherVpns)
+                .collect();
+            assert!(refuse_unsupported(&without, None, None, &["wg0".into()]).is_err());
         }
         // What the desktop sends to a controller without these features:
         // empty rule lists, fixed networks and a neutral DNS choice.
@@ -481,6 +519,21 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!named.domains.unwrap().rules().is_empty());
+    }
+
+    #[test]
+    fn other_vpns_are_checked_and_their_names_need_the_forwarder() {
+        let with = |source: Zeroizing<String>, names: &[&str]| {
+            let destinations = Some(vec!["10.8.0.0/24".into()]);
+            Session::parse_excluding(source, false, destinations, &[], None, None)
+                .unwrap()
+                .with_other_vpns(names.iter().map(|name| (*name).into()).collect())
+        };
+        let session = with(source("192.0.2.2"), &["wg0"]).unwrap();
+        assert_eq!(session.other_vpns.allowed(), ["wg0"]);
+        assert!(session.domains.is_some());
+        assert!(with(source("192.0.2.2"), &[]).unwrap().domains.is_none());
+        assert!(with(source("192.0.2.2"), &["wg0", "wg0"]).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Routes and policy rules from rtnetlink, DNS from systemd-resolved over the
 //! system bus. Dumps need no privilege.
-use super::{MAX_VPNS, interface_text, network_text, owner, resolver, without_repeats};
+use super::{interface_text, network_text, owner, resolver, vpns::listed, without_repeats};
 use crate::system_bus::{self, network_manager};
 use gio::{glib::Variant, prelude::*};
 use mastervpn_core::{
@@ -8,7 +8,7 @@ use mastervpn_core::{
         HostMark, HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin,
         HostRule, HostRuleAction, HostVpn,
     },
-    other_vpn::{self, Link, LinkRoute, MAX_PREFIXES, PolicyRule, RuleSet},
+    other_vpn::{self, Link, LinkRoute, PolicyRule, RuleSet},
 };
 use rtnetlink::{
     packet_core::{
@@ -196,27 +196,7 @@ fn vpns(links: &[Link], routes: &[HostRoute], rules: &[HostRule]) -> (Vec<HostVp
         .collect();
     let tailscale = other_vpn::holds_all(&rules, RuleSet::Tailscale);
     let found = other_vpn::detect(links, &routes, tailscale);
-    let whole = found.len() <= MAX_VPNS
-        && found
-            .iter()
-            .all(|vpn| vpn.destinations.len() <= MAX_PREFIXES);
-    let vpns = found
-        .into_iter()
-        .take(MAX_VPNS)
-        .map(|vpn| HostVpn {
-            interface: vpn.interface,
-            program: vpn.program,
-            destinations: vpn
-                .destinations
-                .iter()
-                .take(MAX_PREFIXES)
-                .map(ToString::to_string)
-                .collect(),
-            everything: vpn.everything,
-            too_wide: vpn.too_wide,
-        })
-        .collect();
-    (vpns, whole)
+    listed(found)
 }
 
 #[derive(Default)]

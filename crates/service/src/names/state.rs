@@ -493,6 +493,14 @@ impl DomainState {
             .clone()
     }
 
+    /// Every resolver asked through a tunnel whose own servers are `own`.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn tunnel_resolvers(&self, own: &[IpAddr]) -> Vec<IpAddr> {
+        let mut servers = own.to_vec();
+        servers.extend(self.lookup.routes.servers(DomainExit::Tunnel));
+        servers
+    }
+
     /// Replaces this computer's own DNS servers. The caller updates the
     /// guard's set first, so no query reaches a server it does not allow.
     pub fn set_direct_servers(&self, servers: Vec<DirectServer>) {
@@ -687,9 +695,19 @@ impl DomainState {
         let _ = self.carriable.set(carriable);
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_other_vpns(&self, others: Arc<OtherVpns>) {
         let _ = self.other_vpns.set(others);
+    }
+
+    /// Every domain the other VPNs claim.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn other_vpn_domains(&self) -> Vec<String> {
+        self.other_vpns
+            .get()
+            .into_iter()
+            .flat_map(|others| others.link_domains())
+            .cloned()
+            .collect()
     }
 
     /// Whether another VPN the session keeps reachable takes `address`.

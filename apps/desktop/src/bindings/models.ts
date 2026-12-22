@@ -441,9 +441,14 @@ export type HostNetwork = {
   rules: Array<HostRule>;
   resolvers: Array<HostResolver>;
   /**
-   * Other VPN software with a tunnel here. Linux only.
+   * Other VPN software with a tunnel here.
    */
   vpns: Array<HostVpn>;
+  /**
+   * Why a controller that keeps other VPNs reachable would refuse to
+   * connect. On Linux the policy rules and resolvers tell.
+   */
+  conflict?: FailureCode;
   /**
    * Something was left out: over a limit, or not readable.
    */
@@ -625,6 +630,7 @@ export type FailureCode =
   | "tailscaleExitNode"
   | "tailscaleDns"
   | "otherDns"
+  | "otherVpnInternet"
   | "otherVpnChanged"
   | "otherVpnTooWide"
   | "protectionLost"

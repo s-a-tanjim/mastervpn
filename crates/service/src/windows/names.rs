@@ -9,6 +9,8 @@
 //!   gateway. Direct routes outlive the tunnel, so they are recorded in the
 //!   data directory before they exist and removed by [`remove_owned`] after a
 //!   crash or on "Restore networking".
+//! - The names other VPNs claim are sent to the forwarder by name rules
+//!   ([`super::name_rules`]), which come before any interface's servers.
 //! - Upstream sockets are bound to their interface (`IP_UNICAST_IF`). Under
 //!   split DNS this computer's own servers are asked outside the tunnel,
 //!   which the name sets permit to the service only.
@@ -320,7 +322,7 @@ pub(super) fn application_id() -> io::Result<Vec<u8>> {
 }
 
 /// LUID values of MasterVPN's own adapters that exist now.
-fn own_adapters() -> Vec<u64> {
+pub(super) fn own_adapters() -> Vec<u64> {
     [super::tunnel::ADAPTER_GUID, super::openvpn::ADAPTER_GUID]
         .iter()
         .filter_map(|guid| net::luid_of(guid).ok())
@@ -360,7 +362,7 @@ pub(super) async fn start_forwarder(
     };
     host.install(&learned)?;
     let index = host.index;
-    Forwarder::start(Context {
+    let forwarder = Forwarder::start(Context {
         state: state.clone(),
         upstream: upstream.to_vec(),
         listen: IpAddr::V4(LISTEN),
@@ -368,11 +370,13 @@ pub(super) async fn start_forwarder(
         host,
     })
     .await
-    .map_err(|error| io::Error::other(format!("the DNS forwarder did not start: {error:?}")))
+    .map_err(|error| io::Error::other(format!("the DNS forwarder did not start: {error:?}")))?;
+    super::name_rules::claim(&state.other_vpn_domains())?;
+    Ok(forwarder)
 }
 
-/// The forwarder runs, this computer's own DNS servers are current, and every
-/// learned address is filtered and routed where its rule says.
+/// The forwarder runs, this computer's own DNS servers are current, other
+/// VPNs' names are sent to the forwarder, and every learned address is filtered and routed where its rule says.
 pub(super) async fn check(
     state: &DomainState,
     forwarder: Option<&Forwarder<WinHost>>,
@@ -386,6 +390,11 @@ pub(super) async fn check(
         return Err(failed(&format!(
             "This computer's own DNS servers could not be read: {error}"
         )));
+    }
+    if !super::name_rules::verify(&state.other_vpn_domains())
+        .map_err(|error| failed(&format!("Reading the name rules failed: {error}")))?
+    {
+        return Err(failed("The rules for other VPNs' names are not in place."));
     }
     let routed = state
         .read_consistent(|learned| async move { forwarder.host().routes_match(&learned) })
@@ -581,9 +590,10 @@ fn parse_route(line: &str) -> Option<HostRoute> {
 }
 
 /// Removes what a session's names left outside the tunnel: the recorded
-/// direct routes. The name sets go with the guard. Removing what is already
-/// gone is success.
+/// direct routes and our name rules. The name sets go with the guard.
+/// Removing what is already gone is success.
 pub(super) fn remove_owned(directory: &Path) -> io::Result<()> {
+    super::name_rules::remove()?;
     for route in recorded(directory) {
         net::delete_host_route(&route)?;
     }
@@ -626,6 +636,8 @@ mod tests {
                 .collect(),
             index: 4,
             suffix: "Corp.Example.".into(),
+            guid: String::new(),
+            kind: 6,
         };
         let (servers, names) = servers_of(&adapter);
         assert_eq!(servers.len(), 1);

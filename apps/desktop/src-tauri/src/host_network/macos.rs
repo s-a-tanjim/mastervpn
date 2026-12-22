@@ -2,7 +2,10 @@
 //! Configuration's dynamic store. UNVERIFIED on a real Mac.
 use super::{network_text, owner};
 use crate::routing_socket::{AF_INET, AF_LINK, Message, RTF_GATEWAY, RTF_IFSCOPE};
-use mastervpn_core::model::{HostRoute, HostRouteKind, HostRouteOrigin};
+use mastervpn_core::{
+    model::{HostRoute, HostRouteKind, HostRouteOrigin},
+    other_vpn::{IpNet, macos::is_tunnel},
+};
 use std::net::{IpAddr, Ipv6Addr};
 
 const RTF_UP: i32 = 0x1;
@@ -79,6 +82,31 @@ fn route(
     })
 }
 
+/// A route on a tunnel as the controller reads it from `netstat`: without
+/// those of single sockets or peers, and without the tunnel's own address,
+/// which is its own gateway.
+fn tunnel_route(
+    message: &Message,
+    interface: impl Fn(u16) -> Option<String>,
+) -> Option<(String, IpNet)> {
+    let flags = message.flags;
+    if flags & (RTF_WASCLONED | RTF_IFSCOPE) != 0 {
+        return None;
+    }
+    let name = interface(message.interface).filter(|name| is_tunnel(name))?;
+    let destination = address(message.destination)?;
+    let host = flags & RTF_HOST != 0;
+    if host && address(message.gateway) == Some(destination) {
+        return None;
+    }
+    let length = if host {
+        if destination.is_ipv4() { 32 } else { 128 }
+    } else {
+        prefix_length(message.netmask, destination.is_ipv4())?
+    };
+    Some((name, IpNet::new(destination, length).ok()?))
+}
+
 /// The route whether or not only sockets bound to its interface use it, and
 /// whether that is so.
 pub(crate) fn unscoped_route(
@@ -129,7 +157,7 @@ pub(super) use store::read;
 mod store {
     use super::*;
     use crate::{
-        host_network::{interface_text, resolver, without_repeats},
+        host_network::{interface_text, resolver, vpns, without_repeats},
         routing_socket::{dump, interface_name, messages},
     };
     use core_foundation::{
@@ -139,17 +167,22 @@ mod store {
         propertylist::CFPropertyList,
         string::CFString,
     };
-    use mastervpn_core::model::{HostNetwork, HostOwner, HostResolver};
+    use mastervpn_core::{
+        model::{HostNetwork, HostOwner, HostResolver},
+        other_vpn::macos::{Resolver, resolver_files, service_resolver},
+    };
     use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
 
     /// The key the controller publishes a session's servers under
     /// (`DNS_SERVICE` in crates/service/src/macos/net.rs).
     const SESSION_SERVICE: &str = "com.mastervpn.tunnel";
+    /// The session's own links in that entry (`LINKS_KEY` there).
+    const SESSION_LINKS: &str = "MasterVPNInterfaces";
     const MAX_SERVICES: usize = 64;
 
     pub(crate) fn read() -> Option<HostNetwork> {
         let store = SCDynamicStoreBuilder::new("mastervpn").build();
-        let services = store.as_ref().map(services).unwrap_or_default();
+        let mut services = store.as_ref().map(services).unwrap_or_default();
         let leased = |interface: &str, gateway: IpAddr| {
             services.iter().any(|service| {
                 service.leased
@@ -158,22 +191,59 @@ mod store {
             })
         };
         let table = dump(0, libc::NET_RT_DUMP, 0)?;
-        let routes = messages(&table)
+        let messages = messages(&table);
+        let interface = |index| interface_text(&interface_name(index)?);
+        let routes = messages
             .iter()
-            .filter_map(|message| {
-                let interface = |index| interface_text(&interface_name(index)?);
-                route(message, interface, leased)
-            })
+            .filter_map(|message| route(message, interface, leased))
             .collect();
+        let own = store.as_ref().map(session_links).unwrap_or_default();
+        let tunnels: Vec<_> = messages
+            .iter()
+            .filter_map(|message| tunnel_route(message, interface))
+            .filter(|(name, _)| !own.contains(name))
+            .collect();
+        let files = resolver_files();
+        let whole = files.is_ok();
+        let known: Vec<Resolver> = services
+            .iter()
+            .filter_map(|service| service.claims.clone())
+            .chain(files.unwrap_or_default())
+            .collect();
+        let seen = vpns::macos(&tunnels, &known);
+        // The files come after every service's.
+        let mut claims = seen.claims.into_iter();
+        for service in services
+            .iter_mut()
+            .filter(|service| service.claims.is_some())
+        {
+            if let (Some(Some((interface, _))), Some(dns)) = (claims.next(), &mut service.dns) {
+                dns.interface = Some(interface);
+            }
+        }
+        let files = known[known.len() - claims.len()..]
+            .iter()
+            .zip(claims)
+            .filter_map(|(file, claim)| {
+                resolver(
+                    claim.map(|(interface, _)| interface),
+                    file.servers.iter().copied(),
+                    file.domains.iter().map(|name| (name.clone(), true)),
+                    HostOwner::Unknown,
+                )
+            })
+            .collect::<Vec<_>>();
         Some(HostNetwork {
             routes: without_repeats(routes),
-            incomplete: store.is_none(),
+            incomplete: store.is_none() || !whole || !seen.whole,
             resolvers: services
                 .into_iter()
                 .filter_map(|service| service.dns)
+                .chain(files)
                 .collect(),
             rules: Vec::new(),
-            vpns: Vec::new(),
+            vpns: seen.vpns,
+            conflict: seen.conflict,
         })
     }
 
@@ -182,6 +252,16 @@ mod store {
         router: Option<IpAddr>,
         leased: bool,
         dns: Option<HostResolver>,
+        /// The same servers as the controller judges them.
+        claims: Option<Resolver>,
+    }
+
+    fn session_links(store: &SCDynamicStore) -> Vec<String> {
+        store
+            .get(format!("State:/Network/Service/{SESSION_SERVICE}/DNS").as_str())
+            .and_then(CFPropertyList::downcast_into::<CFDictionary>)
+            .map(|entry| texts(&entry, SESSION_LINKS))
+            .unwrap_or_default()
     }
 
     fn services(store: &SCDynamicStore) -> Vec<Service> {
@@ -196,10 +276,22 @@ mod store {
         names.sort();
         names.dedup();
         names.truncate(MAX_SERVICES);
-        names.iter().map(|name| service(store, name)).collect()
+        let primary: Vec<String> = ["IPv4", "IPv6"]
+            .iter()
+            .filter_map(|family| {
+                let global = store
+                    .get(format!("State:/Network/Global/{family}").as_str())
+                    .and_then(CFPropertyList::downcast_into::<CFDictionary>)?;
+                text(&global, "PrimaryService")
+            })
+            .collect();
+        names
+            .iter()
+            .map(|name| service(store, name, primary.contains(name)))
+            .collect()
     }
 
-    fn service(store: &SCDynamicStore, name: &str) -> Service {
+    fn service(store: &SCDynamicStore, name: &str, primary: bool) -> Service {
         let entry = |kind: &str| {
             store
                 .get(format!("State:/Network/Service/{name}/{kind}").as_str())
@@ -215,6 +307,24 @@ mod store {
         } else {
             HostOwner::Unknown
         };
+        let claims = dns
+            .as_ref()
+            .filter(|_| name != SESSION_SERVICE)
+            .and_then(|dns| {
+                let servers = texts(dns, "ServerAddresses")
+                    .iter()
+                    .filter_map(|server| server.split('%').next()?.parse().ok())
+                    .collect();
+                let mut search = texts(dns, "SearchDomains");
+                search.extend(text(dns, "DomainName"));
+                service_resolver(
+                    interface.clone(),
+                    servers,
+                    texts(dns, "SupplementalMatchDomains"),
+                    search,
+                    primary,
+                )
+            });
         let dns = dns.and_then(|dns| {
             let servers = texts(&dns, "ServerAddresses");
             let matched = texts(&dns, "SupplementalMatchDomains")
@@ -242,6 +352,7 @@ mod store {
             leased: entry("DHCP").is_some(),
             interface,
             dns,
+            claims,
         }
     }
 
@@ -373,6 +484,36 @@ mod tests {
                 // The interface number inside the gateway is removed.
                 ("2001:db8::/32", Some("fe80::1"), HostOwner::Static),
             ]
+        );
+    }
+
+    #[test]
+    fn a_tunnels_routes_are_told_as_the_controller_tells_them() {
+        let read = |flags, parts: &[Vec<u8>], index| {
+            let dump = message(index, flags, parts);
+            messages(&dump)
+                .iter()
+                .find_map(|message| {
+                    tunnel_route(message, |index| {
+                        Some(["lo0", "en0", "utun4"][usize::from(index) - 1].into())
+                    })
+                })
+                .map(|(name, network)| format!("{name} {network}"))
+        };
+        let network = [inet([198, 51, 100, 0]), link("", &[]), mask(4, &[255; 3])];
+        assert_eq!(
+            read(RTF_UP, &network, 3).as_deref(),
+            Some("utun4 198.51.100.0/24")
+        );
+        assert_eq!(read(RTF_UP, &network, 2), None);
+        assert_eq!(read(RTF_UP | RTF_IFSCOPE, &network, 3), None);
+        assert_eq!(read(RTF_UP | RTF_WASCLONED, &network, 3), None);
+        let own = [inet([192, 0, 2, 9]), inet([192, 0, 2, 9])];
+        assert_eq!(read(RTF_UP | RTF_HOST, &own, 3), None);
+        let peer = [inet([192, 0, 2, 7]), inet([192, 0, 2, 9])];
+        assert_eq!(
+            read(RTF_UP | RTF_HOST, &peer, 3).as_deref(),
+            Some("utun4 192.0.2.7/32")
         );
     }
 

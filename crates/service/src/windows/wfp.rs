@@ -17,15 +17,22 @@
 //!
 //! | Weight | Action | Match | Layers |
 //! | --- | --- | --- | --- |
-//! | 15 | permit | local interface = tunnel LUID | all four |
+//! | 15 | permit | tunnel LUID, a session's resolver inside another VPN's network, port 53, UDP or TCP | all four |
+//! | 14 | block | tunnel LUID, such a resolver: anything but DNS is the other VPN's | all four |
 //! | 14 | permit | loopback flag | all four |
+//! | 13 | permit | local interface = tunnel LUID | all four |
 //! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program | connect (+ recv for UDP and IP protocols) of its family |
 //! | 13 | permit | name sets, split DNS: this computer's own DNS servers, port 53, UDP or TCP, the service only | all four |
+//! | 13 | permit | a reachable VPN's LUID, its DNS servers, port 53, UDP or TCP, the service only | all four |
+//! | 13 | permit | Tailscale's LUID and networks, port 53, UDP or TCP, `tailscaled.exe` as LocalSystem | connect v4/v6 |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
 //! | 12 | block | name sets: learned tunnel-ruled addresses | all four |
 //! | 11 | permit | DHCPv4 (UDP 68→67), DHCPv6 (UDP 546→547), NDP (ICMPv6 133–137) | connect + recv |
-//! | 10 | permit | remote address in a local network the user left off the tunnel | connect + recv |
-//! | 10 | permit | name sets: learned direct-ruled addresses | all four |
+//! | 11 | permit | a reachable VPN's LUID and the networks pinned at connect | all four |
+//! | 10 | block | the LUID of every other VPN found | all four |
+//! | 9 | permit | remote address in a local network the user left off the tunnel | connect + recv |
+//! | 9 | permit | name sets: learned direct-ruled addresses | all four |
+//! | 9 | permit | UDP or TCP of `tailscaled.exe` as LocalSystem, while Tailscale is kept reachable | connect v4/v6 |
 //! | 1 | block | remote address in the protected set (split mode) | connect + recv |
 //! | 0 | block | everything (full tunnel) | all four |
 //!
@@ -35,6 +42,11 @@
 //! Lockdown ("Block traffic without VPN") is a second, standing guard with
 //! its own provider and sublayer ([`standing`]). It lets everything through
 //! while a session's guard is armed, which then decides alone.
+//!
+//! The other VPNs ([`Others`]) are those found when the session connected. A
+//! program is its full path, which only administrators can write to: a copy
+//! elsewhere has another application ID. A reachable VPN of any other
+//! program gets no permit for its own packets outside the tunnel.
 //!
 //! The name sets ([`NameSets`]) change while connected, as the DNS forwarder
 //! learns addresses. They carry a mark in their provider data, so each
@@ -56,6 +68,7 @@
 //! but it **does not** give the Linux "retained after controller failure"
 //! guarantee. Which one ships is a qualification decision (docs/windows.md).
 
+use crate::other_vpns::Reachable;
 use ipnet::IpNet;
 use std::{
     io, mem,
@@ -99,6 +112,7 @@ use windows_sys::{
 };
 
 pub(super) mod standing;
+pub(super) use standing::local_system;
 
 /// MasterVPN's WFP provider for a session's guard. Never reuse for anything else.
 pub const PROVIDER_KEY: GUID = GUID::from_u128(0xd12e9fa5_9bd8_42c8_b567_4ee9fbb11994);
@@ -234,6 +248,28 @@ pub struct Policy {
     pub endpoints: Vec<Endpoint>,
     /// Local networks the user chose to leave off the tunnel.
     pub local: Vec<IpNet>,
+    pub others: Others,
+}
+
+/// The other VPNs a session found, and whose sockets their permits match.
+#[derive(Clone, Debug, Default)]
+pub struct Others {
+    pub tunnels: Vec<OtherTunnel>,
+    /// The service's application ID.
+    pub service: Vec<u8>,
+    /// `tailscaled.exe`'s application ID, while Tailscale is kept reachable
+    /// and its service is what it seems.
+    pub tailscaled: Option<Vec<u8>>,
+    /// The security descriptor only LocalSystem passes.
+    pub system: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OtherTunnel {
+    pub luid: u64,
+    pub tailscale: bool,
+    /// `None`: nothing leaves through it.
+    pub open: Option<Reachable>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -494,7 +530,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Condition {
     LocalInterface(u64),
     /// `FWPM_CONDITION_ALE_APP_ID`: the program that owns the socket.
@@ -690,17 +726,22 @@ fn link_rules(layer: Layer) -> Vec<Rule> {
     rules
 }
 
-/// The permit for `local` networks of the layer's family, if there are any.
-fn local_rule(layer: Layer, local: &[IpNet]) -> Option<Rule> {
-    let conditions: Vec<_> = local
+/// Conditions for the `networks` of the layer's family.
+fn remote_networks(layer: Layer, networks: &[IpNet]) -> Vec<Condition> {
+    networks
         .iter()
         .filter(|network| matches!(network, IpNet::V6(_)) == layer.v6)
         .map(|network| Condition::RemoteNetwork(*network))
-        .collect();
+        .collect()
+}
+
+/// The permit for `local` networks of the layer's family, if there are any.
+fn local_rule(layer: Layer, local: &[IpNet], weight: u8) -> Option<Rule> {
+    let conditions = remote_networks(layer, local);
     (!conditions.is_empty()).then_some(Rule {
         name: "MasterVPN permit local networks",
         layer,
-        weight: 10,
+        weight,
         action: FWP_ACTION_PERMIT,
         conditions,
     })
@@ -754,7 +795,8 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
             });
         }
         rules.extend(link_rules(layer));
-        rules.extend(local_rule(layer, &policy.local));
+        rules.extend(local_rule(layer, &policy.local, 9));
+        rules.extend(other_vpn_rules(layer, &policy.others));
         match &policy.scope {
             Scope::Full => rules.push(Rule {
                 name: "MasterVPN block outside the tunnel",
@@ -764,11 +806,7 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
                 conditions: Vec::new(),
             }),
             Scope::Protected(protected) => {
-                let conditions: Vec<_> = protected
-                    .iter()
-                    .filter(|network| matches!(network, IpNet::V6(_)) == v6)
-                    .map(|network| Condition::RemoteNetwork(*network))
-                    .collect();
+                let conditions = remote_networks(layer, protected);
                 if !conditions.is_empty() {
                     rules.push(Rule {
                         name: "MasterVPN block protected destinations outside the tunnel",
@@ -784,19 +822,133 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
     rules
 }
 
-fn tunnel_rules(luid: NET_LUID_LH) -> Vec<Rule> {
-    // SAFETY: reading the integer view of the LUID union.
-    let value = unsafe { luid.Value };
-    LAYERS
-        .into_iter()
-        .map(|layer| Rule {
+/// Port 53 over UDP and TCP.
+fn dns_port() -> [Condition; 3] {
+    [
+        Condition::RemotePort(53),
+        Condition::Protocol(IPPROTO_UDP as u8),
+        Condition::Protocol(IPPROTO_TCP as u8),
+    ]
+}
+
+fn hosts(addresses: &[IpAddr]) -> Vec<IpNet> {
+    addresses.iter().copied().map(IpNet::from).collect()
+}
+
+fn block_other_vpn(layer: Layer, luid: u64) -> Rule {
+    Rule {
+        name: "MasterVPN block another VPN",
+        layer,
+        weight: 10,
+        action: FWP_ACTION_BLOCK,
+        conditions: vec![Condition::LocalInterface(luid)],
+    }
+}
+
+/// The other VPNs' filters: each tunnel is blocked but for the networks and
+/// DNS servers pinned for a reachable one.
+fn other_vpn_rules(layer: Layer, others: &Others) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    for tunnel in &others.tunnels {
+        rules.push(block_other_vpn(layer, tunnel.luid));
+        let Some(open) = &tunnel.open else {
+            continue;
+        };
+        for chunk in remote_networks(layer, &open.networks).chunks(SET_CHUNK) {
+            let mut conditions = vec![Condition::LocalInterface(tunnel.luid)];
+            conditions.extend_from_slice(chunk);
+            rules.push(Rule {
+                name: "MasterVPN permit another VPN's networks",
+                layer,
+                weight: 11,
+                action: FWP_ACTION_PERMIT,
+                conditions: conditions.clone(),
+            });
+            // MagicDNS asks a tailnet's own DNS servers from this process.
+            if let Some(tailscaled) = &others.tailscaled
+                && tunnel.tailscale
+                && layer.connect
+            {
+                conditions.extend(dns_port());
+                conditions.push(Condition::Application(tailscaled.clone()));
+                conditions.push(Condition::User(others.system.clone()));
+                rules.push(Rule {
+                    name: "MasterVPN permit Tailscale's lookups in its network",
+                    layer,
+                    weight: 13,
+                    action: FWP_ACTION_PERMIT,
+                    conditions,
+                });
+            }
+        }
+        let mut conditions = remote_networks(layer, &hosts(&open.resolvers));
+        if !conditions.is_empty() {
+            conditions.push(Condition::LocalInterface(tunnel.luid));
+            conditions.extend(dns_port());
+            conditions.push(Condition::Application(others.service.clone()));
+            rules.push(Rule {
+                name: "MasterVPN permit another VPN's DNS servers to the service",
+                layer,
+                weight: 13,
+                action: FWP_ACTION_PERMIT,
+                conditions,
+            });
+        }
+    }
+    // Tailscale's own packets to its servers and peers. The DNS block above
+    // it leaves out ports 53, 853, 5353 and 5355.
+    if let Some(tailscaled) = &others.tailscaled
+        && layer.connect
+    {
+        rules.push(Rule {
+            name: "MasterVPN permit Tailscale's own packets",
+            layer,
+            weight: 9,
+            action: FWP_ACTION_PERMIT,
+            conditions: vec![
+                Condition::Protocol(IPPROTO_UDP as u8),
+                Condition::Protocol(IPPROTO_TCP as u8),
+                Condition::Application(tailscaled.clone()),
+                Condition::User(others.system.clone()),
+            ],
+        });
+    }
+    rules
+}
+
+/// `dns_only` are the session's resolvers inside another VPN's networks.
+fn tunnel_rules(luid: u64, dns_only: &[IpAddr]) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    for layer in LAYERS {
+        rules.push(Rule {
             name: "MasterVPN permit tunnel interface",
+            layer,
+            weight: 13,
+            action: FWP_ACTION_PERMIT,
+            conditions: vec![Condition::LocalInterface(luid)],
+        });
+        let mut conditions = remote_networks(layer, &hosts(dns_only));
+        if conditions.is_empty() {
+            continue;
+        }
+        conditions.push(Condition::LocalInterface(luid));
+        rules.push(Rule {
+            name: "MasterVPN block all but DNS to a resolver in another VPN's network",
+            layer,
+            weight: 14,
+            action: FWP_ACTION_BLOCK,
+            conditions: conditions.clone(),
+        });
+        conditions.extend(dns_port());
+        rules.push(Rule {
+            name: "MasterVPN permit DNS to a resolver in another VPN's network",
             layer,
             weight: 15,
             action: FWP_ACTION_PERMIT,
-            conditions: vec![Condition::LocalInterface(value)],
-        })
-        .collect()
+            conditions,
+        });
+    }
+    rules
 }
 
 /// An armed guard. Dropping it does **not** release protection for
@@ -805,6 +957,8 @@ pub struct Guard {
     engine: Engine,
     base: Vec<u64>,
     tunnel: Vec<u64>,
+    /// LUIDs of tunnels that appeared after the guard was armed.
+    late: Vec<u64>,
 }
 
 impl Guard {
@@ -826,15 +980,19 @@ impl Guard {
             engine,
             base,
             tunnel: Vec::new(),
+            late: Vec::new(),
         })
     }
 
     /// Permit the (new) tunnel adapter, atomically replacing any permit for an
     /// earlier adapter from a guarded retry. Protection never lapses.
-    pub fn permit_tunnel(&mut self, luid: NET_LUID_LH) -> io::Result<()> {
+    /// Only DNS reaches the `dns_only` resolvers through it.
+    pub fn permit_tunnel(&mut self, luid: NET_LUID_LH, dns_only: &[IpAddr]) -> io::Result<()> {
+        // SAFETY: reading the integer view of the LUID union.
+        let value = unsafe { luid.Value };
         let old = self.tunnel.clone();
         self.tunnel = self.engine.transaction(|engine| {
-            let added = tunnel_rules(luid)
+            let added = tunnel_rules(value, dns_only)
                 .iter()
                 .map(|rule| engine.add(rule))
                 .collect::<io::Result<Vec<_>>>()?;
@@ -843,6 +1001,27 @@ impl Guard {
             }
             Ok(added)
         })?;
+        Ok(())
+    }
+
+    /// Blocks other VPNs' tunnels that were not there at connect.
+    pub fn block_new(&mut self, luids: &[u64]) -> io::Result<()> {
+        let new: Vec<u64> = luids
+            .iter()
+            .filter(|luid| !self.late.contains(luid))
+            .copied()
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let added = self.engine.transaction(|engine| {
+            new.iter()
+                .flat_map(|luid| LAYERS.map(|layer| block_other_vpn(layer, *luid)))
+                .map(|rule| engine.add(&rule))
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        self.base.extend(added);
+        self.late.extend(new);
         Ok(())
     }
 
@@ -903,7 +1082,7 @@ fn name_rules(sets: &crate::names::state::GuardSets, application: &[u8]) -> Vec<
             rules.push(Rule {
                 name: "MasterVPN permit learned direct addresses",
                 layer,
-                weight: 10,
+                weight: 9,
                 action: FWP_ACTION_PERMIT,
                 conditions: chunk
                     .iter()
@@ -917,12 +1096,8 @@ fn name_rules(sets: &crate::names::state::GuardSets, application: &[u8]) -> Vec<
                 .iter()
                 .map(|address| Condition::RemoteNetwork(IpNet::from(*address)))
                 .collect();
-            conditions.extend([
-                Condition::RemotePort(53),
-                Condition::Protocol(IPPROTO_UDP as u8),
-                Condition::Protocol(IPPROTO_TCP as u8),
-                Condition::Application(application.to_vec()),
-            ]);
+            conditions.extend(dns_port());
+            conditions.push(Condition::Application(application.to_vec()));
             rules.push(Rule {
                 name: "MasterVPN permit this computer's DNS servers to the service",
                 layer,
@@ -1035,6 +1210,7 @@ mod tests {
             scope: Scope::Full,
             endpoints,
             local: Vec::new(),
+            others: Others::default(),
         }
     }
 
@@ -1137,8 +1313,9 @@ mod tests {
         assert!(tunnel.iter().all(|rule| !rule.layer.v6
             && rule.action == FWP_ACTION_BLOCK
             && rule.conditions.len() <= SET_CHUNK));
-        // Direct addresses outrank the guard's blocks but not its DNS block.
-        let direct: Vec<_> = rules.iter().filter(|rule| rule.weight == 10).collect();
+        // Direct addresses outrank the guard's blocks but not its DNS block
+        // or another VPN's.
+        let direct: Vec<_> = rules.iter().filter(|rule| rule.weight == 9).collect();
         assert_eq!(direct.len(), 4);
         assert!(direct.iter().all(|rule| rule.action == FWP_ACTION_PERMIT));
         // The resolver permit outranks the DNS block, for the service only.
@@ -1151,5 +1328,120 @@ mod tests {
                     .contains(&Condition::Application(vec![1, 2, 3]))
         }));
         assert!(name_rules(&Default::default(), &[1]).is_empty());
+    }
+
+    fn others(tailscaled: Option<Vec<u8>>, open: bool) -> Others {
+        Others {
+            tunnels: vec![
+                OtherTunnel {
+                    luid: 5,
+                    tailscale: true,
+                    open: open.then(|| Reachable {
+                        networks: vec!["198.51.100.0/24".parse().unwrap()],
+                        resolvers: vec!["198.51.100.53".parse().unwrap()],
+                    }),
+                },
+                OtherTunnel {
+                    luid: 6,
+                    tailscale: false,
+                    open: None,
+                },
+            ],
+            service: vec![1],
+            tailscaled,
+            system: vec![2],
+        }
+    }
+
+    fn other_rules(others: &Others) -> Vec<Rule> {
+        LAYERS
+            .into_iter()
+            .flat_map(|layer| other_vpn_rules(layer, others))
+            .collect()
+    }
+
+    #[test]
+    fn every_other_vpn_is_blocked_but_for_its_pinned_networks() {
+        let rules = other_rules(&others(Some(vec![7]), true));
+        for luid in [5, 6] {
+            let blocks = rules.iter().filter(|rule| {
+                rule.action == FWP_ACTION_BLOCK
+                    && rule.weight == 10
+                    && rule.conditions == [Condition::LocalInterface(luid)]
+            });
+            assert_eq!(blocks.count(), LAYERS.len());
+        }
+        let network = Condition::RemoteNetwork("198.51.100.0/24".parse().unwrap());
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.action == FWP_ACTION_PERMIT && rule.weight != 9)
+        {
+            // Through its own interface, to pinned addresses only.
+            assert!(!rule.layer.v6);
+            assert!(rule.conditions.contains(&Condition::LocalInterface(5)));
+            assert!(rule.conditions.iter().any(|condition| {
+                *condition == network
+                    || *condition == Condition::RemoteNetwork("198.51.100.53/32".parse().unwrap())
+            }));
+            // Above the DNS block only for a known program on port 53.
+            assert!(
+                rule.weight < 12
+                    || (rule.conditions.contains(&Condition::RemotePort(53))
+                        && rule.conditions.iter().any(|condition| {
+                            matches!(condition, Condition::Application(id) if id == &[1] || id == &[7])
+                        }))
+            );
+        }
+        // Nothing opens a blocked one.
+        let blocked = other_rules(&others(None, false));
+        assert!(blocked.iter().all(|rule| rule.action == FWP_ACTION_BLOCK));
+    }
+
+    #[test]
+    fn only_the_verified_tailscale_service_sends_outside_the_tunnel() {
+        let outside = |others: &Others| -> Vec<Rule> {
+            other_rules(others)
+                .into_iter()
+                .filter(|rule| rule.weight == 9)
+                .collect()
+        };
+        assert!(outside(&others(None, true)).is_empty());
+        let rules = outside(&others(Some(vec![7]), true));
+        assert_eq!(rules.len(), 2);
+        for rule in rules {
+            assert!(rule.layer.connect);
+            assert!(rule.conditions.contains(&Condition::Application(vec![7])));
+            assert!(rule.conditions.contains(&Condition::User(vec![2])));
+        }
+    }
+
+    #[test]
+    fn a_resolver_in_another_vpns_network_gets_dns_alone_through_the_tunnel() {
+        assert_eq!(tunnel_rules(3, &[]).len(), LAYERS.len());
+        let server: IpAddr = "198.51.100.53".parse().unwrap();
+        let rules = tunnel_rules(3, &[server]);
+        assert_eq!(rules.len(), LAYERS.len() + 4);
+        let host = Condition::RemoteNetwork(IpNet::from(server));
+        let of = |action| -> Vec<&Rule> {
+            rules
+                .iter()
+                .filter(|rule| rule.action == action && rule.conditions.contains(&host))
+                .collect()
+        };
+        assert!(
+            of(FWP_ACTION_BLOCK)
+                .iter()
+                .all(|rule| rule.weight == 14 && rule.conditions.len() == 2)
+        );
+        assert!(
+            of(FWP_ACTION_PERMIT)
+                .iter()
+                .all(|rule| rule.weight == 15
+                    && rule.conditions.contains(&Condition::RemotePort(53)))
+        );
+        assert!(rules.iter().all(|rule| {
+            rule.conditions.contains(&Condition::LocalInterface(3))
+                && (rule.weight == 13 || rule.conditions.contains(&host))
+        }));
     }
 }

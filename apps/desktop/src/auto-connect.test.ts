@@ -766,6 +766,15 @@ describe("choices", () => {
         "tailscaleExitNode",
       ),
     ).toBe("Tailscale exit node on");
+    expect(
+      autoConnectProblem(
+        settings,
+        profile("OpenVPN"),
+        null,
+        status(),
+        "otherVpnInternet",
+      ),
+    ).toBe("Other VPN carries Internet");
     expect(candidateTag(null, "L2TP", status())).toBe("Unavailable");
     expect(candidateTag(null, "L2TP", null)).toBeNull();
     expect(candidateTag("sessionOnly", "WireGuard", null)).toBe("Session only");

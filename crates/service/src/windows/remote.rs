@@ -10,8 +10,8 @@
 //!
 //! Sequence per attempt:
 //!
-//! 1. `Prepare`: refuse requests that need controller features Windows does
-//!    not build, and filters from an earlier session; look the server's name
+//! 1. `Prepare`: refuse filters from an earlier session; pin other VPN
+//!    software ([`super::other_vpns`]); look the server's name
 //!    up once, when the user approved it, before any guard exists; work out
 //!    what Windows dials; journal the session, with any hosts pin.
 //! 2. `ArmProtection`: the WFP guard, with permits for the server's
@@ -35,13 +35,14 @@
 //! it up and removes the same pieces.
 use super::{
     names::{self, WinHost},
-    net, ras,
+    net, other_vpns, ras,
     store::{Journal, Record},
-    wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope, Transport},
+    wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
 };
 use crate::{
     executor::Depth,
     names::{forwarder::Forwarder, state::DomainState},
+    other_vpns::Yield,
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
 };
 use ipnet::IpNet;
@@ -76,7 +77,7 @@ const HANG_UP_WAIT: Duration = Duration::from_secs(5);
 
 /// The guard for one session: as for OpenVPN, with the server's transports
 /// for `protocol` permitted for any program.
-fn policy(config: &RemoteAccessConfiguration, server: IpAddr) -> Policy {
+fn policy(config: &RemoteAccessConfiguration, server: IpAddr, others: Others) -> Policy {
     Policy {
         scope: if config.routes.is_full_tunnel() {
             Scope::Full
@@ -107,6 +108,7 @@ fn policy(config: &RemoteAccessConfiguration, server: IpAddr) -> Policy {
             })
             .collect(),
         local: config.local.clone(),
+        others,
     }
 }
 
@@ -215,6 +217,7 @@ impl WindowsRemote {
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
         }
+        other_vpns::pin_found(&config.other_vpns)?;
         let server = self.server(config, clean, cancel).await?;
         if self.server.is_some_and(|pinned| pinned != server) {
             return Err(FailureCode::CleanupIncomplete);
@@ -243,7 +246,7 @@ impl WindowsRemote {
         if self.guard.is_none() {
             let server = self.server.ok_or(FailureCode::CleanupIncomplete)?;
             super::lockdown::arm_session(
-                &policy(config, server),
+                &policy(config, server, other_vpns::guarded(&config.other_vpns)?),
                 self.persistence,
                 &mut self.guard,
             )
@@ -253,7 +256,14 @@ impl WindowsRemote {
             })?;
             // A fresh session: what the link carries is known once it is up.
             self.domains = config.domains.clone().map(|rules| {
-                DomainState::with_lookup(rules, config.routes.clone(), None, config.lookup.clone())
+                let state = DomainState::with_lookup(
+                    rules,
+                    config.routes.clone(),
+                    None,
+                    config.lookup.clone(),
+                );
+                state.set_other_vpns(config.other_vpns.clone());
+                state
             });
         }
         Ok(Event::ProtectionArmed)
@@ -388,7 +398,8 @@ impl WindowsRemote {
                 crate::log_error!("engine", "The negotiated tunnel was refused: {error}");
                 FailureCode::PolicyVerificationFailed
             })?;
-        let routes = plan::without_host(routes.destinations(), server);
+        let yielded = Yield::to(&config.other_vpns, &servers, self.domains.as_deref());
+        let routes = plan::without_host(&yielded.destinations(&routes), server);
         if servers.contains(&server) {
             crate::log_warn!(
                 "engine",
@@ -441,7 +452,7 @@ impl WindowsRemote {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid)
+            .permit_tunnel(luid, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         let priming = self.domains.clone().map(names::prime);
         self.link = Some(Link {
@@ -460,6 +471,11 @@ impl WindowsRemote {
         };
         let forwarder = self.link.as_ref().and_then(|link| link.forwarder.as_ref());
         names::check(state, forwarder).await
+    }
+
+    fn check_others(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
+        let link = self.link.as_ref().ok_or(FailureCode::EngineFailed)?;
+        other_vpns::check(&config.other_vpns, link.luid, self.guard.as_mut())
     }
 
     /// The guard, and the routes on the connection's interface.
@@ -536,6 +552,7 @@ impl WindowsRemote {
                 self.configure(config).await?;
                 self.verify_host()?;
                 self.check_names().await?;
+                self.check_others(config)?;
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     routes_verified: true,
@@ -628,6 +645,7 @@ impl crate::executor::Platform for WindowsRemote {
 
     fn routing(config: &RemoteAccessConfiguration) -> Option<SessionRouting> {
         let mut routing = config.routes.summary();
+        routing.other_vpns = config.other_vpns.summary();
         // Requested servers are known before the link is up; assigned ones
         // are not.
         if !config.requested_dns().is_empty() {
@@ -698,7 +716,7 @@ impl crate::executor::Platform for WindowsRemote {
         &mut self,
         connected: bool,
         depth: Depth,
-        _config: Option<&RemoteAccessConfiguration>,
+        config: Option<&RemoteAccessConfiguration>,
         cancel: watch::Receiver<bool>,
     ) -> Result<Option<CounterSample>, FailureCode> {
         if (depth == Depth::Full || !connected) && !self.guard_intact() {
@@ -711,6 +729,8 @@ impl crate::executor::Platform for WindowsRemote {
             return Err(FailureCode::Transport);
         }
         if depth == Depth::Full {
+            // First: a conflict explains whatever else it breaks.
+            self.check_others(config.ok_or(FailureCode::CleanupIncomplete)?)?;
             self.verify_connected(&cancel).await?;
             self.check_names().await?;
         }
@@ -784,7 +804,11 @@ mod tests {
     #[test]
     fn the_guard_admits_the_servers_transports_for_any_program() {
         let server: IpAddr = "192.0.2.1".parse().unwrap();
-        let pptp = policy(&config("PPTP", &["0.0.0.0/0", "::/0"]), server);
+        let pptp = policy(
+            &config("PPTP", &["0.0.0.0/0", "::/0"]),
+            server,
+            Others::default(),
+        );
         assert_eq!(pptp.scope, Scope::Full);
         assert_eq!(
             pptp.endpoints,
@@ -801,7 +825,11 @@ mod tests {
                 },
             ]
         );
-        let l2tp = policy(&config("L2TP", &["10.8.0.0/24", "2001:db8::/32"]), server);
+        let l2tp = policy(
+            &config("L2TP", &["10.8.0.0/24", "2001:db8::/32"]),
+            server,
+            Others::default(),
+        );
         assert!(matches!(l2tp.scope, Scope::Protected(ref protected)
             if protected.contains(&"2001:db8::/32".parse().unwrap())));
         assert_eq!(l2tp.endpoints.len(), 3);

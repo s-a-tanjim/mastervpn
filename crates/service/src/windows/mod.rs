@@ -40,12 +40,15 @@ pub(crate) mod changes;
 mod dll;
 mod identity;
 pub(crate) mod lockdown;
+mod name_rules;
 mod names;
 mod net;
 mod openvpn;
 mod openvpn_engine;
+mod other_vpns;
 mod pipe;
 mod ras;
+mod registry;
 mod remote;
 pub mod service;
 pub mod store;
@@ -63,8 +66,8 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 }
 
 /// "Restore networking": hangs up MasterVPN's IKEv2, L2TP or PPTP
-/// connection, removes its phonebook and hosts pin, every MasterVPN filter,
-/// the journal and the lockdown setting. For administrators and the
+/// connection, removes its phonebook and hosts pin, every MasterVPN filter and
+/// name rule, the journal and the lockdown setting. For administrators and the
 /// uninstaller, with the service stopped; touches nothing else.
 pub fn restore_networking() -> std::io::Result<()> {
     // A missing or untrusted data directory holds nothing of ours: only the
@@ -75,6 +78,7 @@ pub fn restore_networking() -> std::io::Result<()> {
     } else {
         ras::unpin_hosts()?;
     }
+    name_rules::remove()?;
     match wfp::remove_owned() {
         Ok(()) => {}
         // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base

@@ -1311,6 +1311,7 @@ mod tests {
         let server: IpAddr = "198.51.100.53".parse().unwrap();
         others.pin(vec![OtherVpn {
             index: 7,
+            luid: 0,
             interface: "wg0".into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(Reachable {

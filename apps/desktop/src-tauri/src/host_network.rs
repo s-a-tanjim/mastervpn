@@ -13,6 +13,7 @@ mod owner;
 #[cfg(target_os = "linux")]
 #[path = "host_network/linux.rs"]
 mod platform;
+mod vpns;
 #[cfg(target_os = "macos")]
 use macos as platform;
 #[cfg(windows)]
@@ -36,7 +37,6 @@ const MAX_ROUTES: usize = 2048;
 const MAX_RULES: usize = 256;
 const MAX_RESOLVERS: usize = 128;
 /// As many as a session records (crates/service/src/other_vpns.rs).
-#[cfg(target_os = "linux")]
 const MAX_VPNS: usize = 32;
 const MAX_SERVERS: usize = 16;
 const MAX_DOMAINS: usize = 64;

@@ -11,7 +11,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | IKEv2 and PPTP CI only; L2TP in development |
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | Yes | CI only |
-| Beside another VPN | [See below](#other-vpn-software) | No | No |
+| Beside another VPN | [See below](#other-vpn-software) | Not yet run | Not yet run |
 | Block traffic without VPN | nftables, from boot | WFP, persistent | CI only (pf anchor, from daemon start) |
 | Design | [Linux controller](linux-controller.md) | [Windows](windows.md) | [macOS](macos.md) |
 
@@ -41,19 +41,21 @@ DNS and domain rules on Linux: [ARCHITECTURE.md, section 7](ARCHITECTURE.md#7-dn
 
 ## Other VPN software
 
-Linux only. Each other VPN is an exit on the [routing map](routing-map.md#other-vpns), reachable while connected unless switched off.
+Each other VPN is an exit on the [routing map](routing-map.md#other-vpns), reachable while connected unless switched off.
 
-| Software | Recognised | Tested |
-| --- | --- | --- |
-| Tailscale 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode) | Yes | 1.106.6 in iptables mode (iptables-nft); nftables mode not yet run |
-| A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN** | Kernel WireGuard |
-| Twingate | By its `sdwan` interface | Untested |
+| Software | Linux | Windows | macOS |
+| --- | --- | --- | --- |
+| Tailscale | 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode). Tested: 1.106.6 in iptables mode (iptables-nft); nftables mode not yet run | Yes; not yet run | As **Other VPN**, beside selected destinations only; not yet run |
+| A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN**. Tested: kernel WireGuard | Yes, as **Other VPN**; not yet run | Yes, as **Other VPN**; not yet run |
+| Twingate | By its `sdwan` interface; untested | By its adapter's name; not yet run | As **Other VPN**; not yet run |
+| PPP, RAS and other dialled connections | Not listed | Always blocked; not yet run | Not listed |
 
-- Tailscale's own packets leave outside MasterVPN's tunnel while it is kept reachable ([which](linux-controller.md#other-vpn-software)). Any other VPN's go through the tunnel.
+- Tailscale's own packets leave outside MasterVPN's tunnel while it is kept reachable ([Linux](linux-controller.md#other-vpn-software), [Windows](windows.md#other-vpn-software)), but not on macOS, where a full tunnel silences it. Any other VPN's go through the tunnel, or are blocked if it binds to the physical adapter.
 - **Block traffic without VPN** blocks other VPN software too while MasterVPN is not connected.
 - Connect is refused while a Tailscale exit node is on or its subnet routes add up to a large part of the Internet, or while other software or another network interface answers all DNS.
 - Networks another VPN adds while connected, such as a newly approved Tailscale subnet route, stay blocked until the next connection. So does a Tailscale that was restarted. A VPN started after MasterVPN reaches only what MasterVPN leaves direct.
-- TAP, PPP, GRE, IP-in-IP and IPsec interfaces of other software are not listed. What MasterVPN protects never leaves through them.
+- On Linux, TAP, PPP, GRE, IP-in-IP and IPsec interfaces of other software are not listed. What MasterVPN protects never leaves through them.
+- On macOS, Connect is refused beside a VPN that carries the Internet.
 - Tailscale's rules on OpenWrt with mwan3 and on UBNT devices are not recognised, so Connect is refused there.
 
 Results of [`other-vpn-matrix.py`](../scripts/linux/other-vpn-matrix.py) in the lab of [`lab-headscale.py`](../scripts/linux/lab-headscale.py). Ubuntu 24.04 (kernel 6.8, nft 1.0.9), headscale 0.29.8, over WireGuard. "First" is the VPN started first; one started after MasterVPN has no switch in that connection.

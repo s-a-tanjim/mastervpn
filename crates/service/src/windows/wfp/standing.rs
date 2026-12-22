@@ -106,7 +106,7 @@ fn standing_rules(policy: &StandingPolicy, application: &[u8], system: &[u8]) ->
             });
         }
         kept.extend(link_rules(layer));
-        kept.extend(local_rule(layer, &policy.local));
+        kept.extend(local_rule(layer, &policy.local, 10));
         kept.push(Rule {
             name: "MasterVPN lockdown: block traffic without VPN",
             layer,
@@ -117,6 +117,11 @@ fn standing_rules(policy: &StandingPolicy, application: &[u8], system: &[u8]) ->
         rules.extend(kept.into_iter().map(|rule| (rule, true)));
     }
     rules
+}
+
+/// A security descriptor that only LocalSystem passes.
+pub(crate) fn local_system() -> io::Result<Vec<u8>> {
+    security_descriptor(LOCAL_SYSTEM_ONLY)
 }
 
 /// `sddl` as a self-relative security descriptor.
@@ -164,7 +169,7 @@ impl StandingGuard {
             // Not dynamic: the filters must outlive this handle.
             engine: Engine::open(Persistence::UntilReboot)?,
             application,
-            system: security_descriptor(LOCAL_SYSTEM_ONLY)?,
+            system: local_system()?,
             installed: None,
         })
     }

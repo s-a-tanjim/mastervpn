@@ -261,7 +261,11 @@ impl Charon {
                 return Err(FailureCode::UnsupportedConfiguration);
             }
         }
-        let selectors = plan::remote_selectors(&config.routes, config.requested_dns());
+        let selectors = plan::proposed(config);
+        if selectors.is_empty() {
+            crate::log_error!("engine", "Another VPN takes every selected destination.");
+            return Err(FailureCode::UnsupportedConfiguration);
+        }
         let connection = plan::connection(
             &config.profile,
             server,

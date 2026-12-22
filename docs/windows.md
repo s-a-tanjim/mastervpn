@@ -28,17 +28,35 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 
 | Weight | Action | Match |
 | --- | --- | --- |
-| 15 | permit | tunnel interface |
+| 15 | permit | port 53 on the tunnel to a session's DNS server inside another VPN's networks |
+| 14 | block | anything else on the tunnel to that server |
 | 14 | permit | loopback |
+| 13 | permit | tunnel interface |
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
+| 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `mastervpn-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
 | 12 | block | outbound port 53, 853, 5353, 5355; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
-| 10 | permit | local networks left off the tunnel; learned direct-ruled addresses |
+| 11 | permit | a reachable VPN's interface, to the networks pinned at Connect |
+| 10 | block | the interface of every other VPN found |
+| 9 | permit | local networks left off the tunnel; learned direct-ruled addresses |
+| 9 | permit | outbound UDP and TCP of `tailscaled.exe` as LocalSystem, while Tailscale is reachable |
 | 1 | block | protected destinations (split mode) |
 | 0 | block | everything (full tunnel) |
 
 The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
+
+## Other VPN software
+
+As on [Linux](linux-controller.md#other-vpn-software) unless said here. Never run. Code: `windows/other_vpns.rs`, `windows/name_rules.rs`, decisions in `crates/core/src/other_vpn/windows.rs`.
+
+- **Found:** adapters that are up, not ours, with routes, and either interface type 53 (Wintun, WireGuardNT) or an OpenVPN TAP or DCO driver. The driver is read from the network device class in the registry, which only administrators write. Other vendors' Ethernet-type adapters are not recognised and count as ordinary interfaces.
+- **Dialled connections:** PPP and RAS (interface type 23), and a type 53 adapter without an installed device. Any user can dial one, so it is always blocked and never listed; naming it gives `otherVpnChanged`.
+- **Tailscale:** the adapter GUID `{37217669-42da-4657-a55b-0d995d328250}`. Its outer packets pass only if the `Tailscale` service runs as LocalSystem from `tailscaled.exe` under Program Files; otherwise they stay blocked and the log says so.
+- **Any other VPN:** its outer packets have no permit. It stays up if its sockets follow the session's routes into the tunnel; one that binds to the physical adapter, or whose server is a protected destination in split mode, goes silent.
+- **Names:** its adapter's DNS suffix and the name resolution policy (NRPT) rules whose servers lie in its networks. Our own NRPT rules send those names to the forwarder; the more specific rule wins, and where another program's does, weight 12 drops the query. With group policy rules present Windows ignores ours, and such names fail.
+- **Refused at Prepare:** a Tailscale exit node (`tailscaleExitNode`), and a `.` rule (`tailscaleDns`, `otherDns`). Either one appearing while connected ends the session with the same code at the next full check, guard kept.
+- **While connected:** each full check blocks tunnels that were not there, by LUID.
 
 ## Lockdown
 
@@ -110,4 +128,5 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 6. Service lifecycle, sleep/wake, data-directory planting.
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
-9. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants; see [IKEv2, L2TP and PPTP](remote-access.md#windows).
+9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
+10. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants; see [IKEv2, L2TP and PPTP](remote-access.md#windows).

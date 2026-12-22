@@ -10,7 +10,15 @@ use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
 
 /// The service ID under which DNS is published. A fixed name means a restart
 /// or "restore networking" removes exactly our entry and no one else's.
-const DNS_SERVICE: &str = "com.mastervpn.tunnel";
+pub(super) const DNS_SERVICE: &str = "com.mastervpn.tunnel";
+
+/// Our entry's place among those for the same domain: the lowest is asked
+/// first, and other programs' entries come at 100000 or later.
+const MATCH_ORDER: i64 = 1;
+
+/// Names the session's links in our entry, for the desktop: macOS ignores the
+/// key, and a utun does not tell whose it is.
+const LINKS_KEY: &str = "MasterVPNInterfaces";
 
 /// Only a utun, or an L2TP service's ppp link, is ever configured or routed.
 fn require_link(interface: &str) -> io::Result<()> {
@@ -366,8 +374,18 @@ fn texts(items: impl IntoIterator<Item = String>) -> Value {
 }
 
 /// The DNS entry for the tunnel's resolvers. The empty supplemental match
-/// domain makes them answer every name.
-pub(super) fn dns_entry(servers: &[IpAddr], search: &[String]) -> BTreeMap<String, Value> {
+/// domain makes them answer every name. A longer domain of another program's
+/// entry would win over it, so the domains other VPNs claim are named too.
+pub(super) fn dns_entry(
+    servers: &[IpAddr],
+    search: &[String],
+    claims: &[String],
+) -> BTreeMap<String, Value> {
+    let claims: Vec<String> = claims
+        .iter()
+        .filter(|name| plain_name(name))
+        .cloned()
+        .collect();
     let mut entry = BTreeMap::from([
         (
             "ServerAddresses".to_owned(),
@@ -375,9 +393,15 @@ pub(super) fn dns_entry(servers: &[IpAddr], search: &[String]) -> BTreeMap<Strin
         ),
         (
             "SupplementalMatchDomains".to_owned(),
-            texts([String::new()]),
+            texts([String::new()].into_iter().chain(claims.iter().cloned())),
         ),
     ]);
+    if !claims.is_empty() {
+        entry.insert(
+            "SupplementalMatchOrders".to_owned(),
+            Value::List(vec![Value::Number(MATCH_ORDER); claims.len() + 1]),
+        );
+    }
     let names: Vec<String> = search
         .iter()
         .filter(|name| plain_name(name))
@@ -390,11 +414,18 @@ pub(super) fn dns_entry(servers: &[IpAddr], search: &[String]) -> BTreeMap<Strin
 }
 
 /// Publishes the tunnel's resolvers under our fixed key.
-pub(super) fn set_dns(servers: &[IpAddr], search: &[String]) -> io::Result<()> {
+pub(super) fn set_dns(
+    servers: &[IpAddr],
+    search: &[String],
+    claims: &[String],
+    links: &[String],
+) -> io::Result<()> {
     if servers.is_empty() {
         return Ok(());
     }
-    dynamic_store::set(&dns_key(), &dns_entry(servers, search))
+    let mut entry = dns_entry(servers, search, claims);
+    entry.insert(LINKS_KEY.to_owned(), texts(links.iter().cloned()));
+    dynamic_store::set(&dns_key(), &entry)
 }
 
 /// Search names come from a profile; only plain DNS labels are published.
@@ -411,23 +442,23 @@ pub(super) fn remove_dns() -> io::Result<()> {
     dynamic_store::remove(&dns_key())
 }
 
-/// The nameservers published under our key; empty when there is none.
-pub(super) fn published_dns() -> io::Result<Vec<IpAddr>> {
-    Ok(dynamic_store::get(&dns_key())?
-        .as_ref()
-        .and_then(|entry| entry.get("ServerAddresses"))
-        .map(servers_in)
-        .unwrap_or_default())
+/// Whether our key holds exactly these servers and claimed domains.
+pub(super) fn dns_published(servers: &[IpAddr], claims: &[String]) -> io::Result<bool> {
+    let present = dynamic_store::get(&dns_key())?;
+    Ok(same_dns(present.as_ref(), servers, claims))
 }
 
-fn servers_in(list: &Value) -> Vec<IpAddr> {
-    list.items()
+fn same_dns(present: Option<&Value>, servers: &[IpAddr], claims: &[String]) -> bool {
+    let wanted = dns_entry(servers, &[], claims);
+    present.is_some_and(|present| {
+        [
+            "ServerAddresses",
+            "SupplementalMatchDomains",
+            "SupplementalMatchOrders",
+        ]
         .iter()
-        .filter_map(|item| match item {
-            Value::Text(text) => text.parse().ok(),
-            _ => None,
-        })
-        .collect()
+        .all(|key| present.get(key) == wanted.get(*key))
+    })
 }
 
 #[cfg(test)]
@@ -495,14 +526,44 @@ mod tests {
             "192.0.2.53".parse().unwrap(),
             "2001:db8::53".parse().unwrap(),
         ];
-        let entry = dns_entry(&servers, &["corp.example.com".into(), "bad name".into()]);
-        assert_eq!(servers_in(&entry["ServerAddresses"]), servers);
+        let entry = dns_entry(
+            &servers,
+            &["corp.example.com".into(), "bad name".into()],
+            &[],
+        );
+        assert!(same_dns(Some(&Value::Map(entry.clone())), &servers, &[]));
+        assert!(!same_dns(
+            Some(&Value::Map(entry.clone())),
+            &servers[..1],
+            &[]
+        ));
+        assert!(!same_dns(None, &servers, &[]));
+        assert!(!entry.contains_key("SupplementalMatchOrders"));
         assert_eq!(entry["SupplementalMatchDomains"], texts([String::new()]));
         assert_eq!(
             entry["SearchDomains"],
             texts(["corp.example.com".to_owned()])
         );
-        assert!(!dns_entry(&servers, &[]).contains_key("SearchDomains"));
+        assert!(!dns_entry(&servers, &[], &[]).contains_key("SearchDomains"));
+    }
+
+    #[test]
+    fn other_vpns_domains_are_claimed_first() {
+        let servers: [IpAddr; 1] = ["192.0.2.53".parse().unwrap()];
+        let claims = ["corp.example.com".to_owned(), "bad name".to_owned()];
+        let entry = Value::Map(dns_entry(&servers, &[], &claims));
+        assert_eq!(
+            entry.get("SupplementalMatchDomains"),
+            Some(&texts([String::new(), "corp.example.com".into()]))
+        );
+        assert_eq!(
+            entry
+                .get("SupplementalMatchOrders")
+                .map(|o| o.items().len()),
+            Some(2)
+        );
+        assert!(same_dns(Some(&entry), &servers, &claims));
+        assert!(!same_dns(Some(&entry), &servers, &[]));
     }
 
     #[test]

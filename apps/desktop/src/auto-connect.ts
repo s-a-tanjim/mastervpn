@@ -397,10 +397,9 @@ export function autoConnectProblem(
     return "Lookup not allowed";
   if (settings.traffic === "map" && !routing?.destinations)
     return "Not on the routing map";
-  if (conflict)
-    return conflict === "tailscaleExitNode"
-      ? "Tailscale exit node on"
-      : "Other DNS on";
+  if (conflict === "tailscaleExitNode") return "Tailscale exit node on";
+  if (conflict === "otherVpnInternet") return "Other VPN carries Internet";
+  if (conflict) return "Other DNS on";
   return null;
 }
 

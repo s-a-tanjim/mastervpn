@@ -97,7 +97,7 @@ One nftables `inet` table per session (`wireguard/firewall.rs`):
 
 ## Other VPN software
 
-Prepare detects other VPNs itself (`crates/core/src/other_vpn.rs`, `wireguard/other_vpns.rs`), and pins them by interface index and networks in the guard policy, which the journal and every retry keep.
+Prepare detects other VPNs itself (`crates/core/src/other_vpn.rs`, `other_vpns.rs`, `wireguard/routing.rs`), and pins them by interface index and networks in the guard policy, which the journal and every retry keep.
 
 | | Tailscale | Any other tunnel |
 |---|---|---|

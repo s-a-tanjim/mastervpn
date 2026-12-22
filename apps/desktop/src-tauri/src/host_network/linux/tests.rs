@@ -567,13 +567,13 @@ fn other_vpns_are_found_by_kind_and_rules() {
     assert_eq!(vpns(&links, &routes, &[]).0.len(), 1);
 
     // Every other network, so none of them join.
-    let many: Vec<_> = (0..=MAX_PREFIXES)
+    let many: Vec<_> = (0..=other_vpn::MAX_PREFIXES)
         .map(|index| {
             let net = format!("10.{}.{}.0/24", index / 128, index % 128 * 2);
             route(254, "wg0", &net)
         })
         .collect();
     let (found, whole) = vpns(&links, &many, &[]);
-    assert_eq!(found[0].destinations.len(), MAX_PREFIXES);
+    assert_eq!(found[0].destinations.len(), other_vpn::MAX_PREFIXES);
     assert!(!whole);
 }

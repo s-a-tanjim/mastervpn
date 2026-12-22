@@ -471,6 +471,10 @@ pub struct Adapter {
     pub index: u32,
     /// Its connection-specific DNS suffix, if any.
     pub suffix: String,
+    /// Its GUID in braces.
+    pub guid: String,
+    /// Its `IfType`.
+    pub kind: u32,
 }
 
 impl Adapter {
@@ -568,6 +572,11 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
                     dns,
                     index,
                     suffix: text(row.DnsSuffix),
+                    // SAFETY: a NUL-terminated ANSI string of the list.
+                    guid: std::ffi::CStr::from_ptr(row.AdapterName.cast())
+                        .to_string_lossy()
+                        .into_owned(),
+                    kind: row.IfType,
                 });
                 current = row.Next;
             }

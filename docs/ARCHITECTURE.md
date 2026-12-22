@@ -145,9 +145,9 @@ The grid shows what each action does to each host resource, for WireGuard. OpenV
 
 ### Other VPN software
 
-On Linux a session can run beside another program's VPN, such as Tailscale. The request names the interfaces to keep reachable; the controller detects other VPNs itself, refuses a name that is not one, and pins each by interface index and networks at Connect. The guard lets traffic out through a reachable one to those networks only, and drops everything through the others.
+A session can run beside another program's VPN, such as Tailscale. The request names the interfaces to keep reachable; the controller detects other VPNs itself, refuses a name that is not one, and pins each by interface and networks at Connect. The guard lets traffic out through a reachable one to those networks only, and drops everything through the others.
 
-Tailscale's own encrypted packets then **leave outside the tunnel**, to its peers, relays and control server. The guard requires Tailscale's mark and a root socket together. Any other VPN's daemon has no exception: its packets go through the tunnel like all other traffic. Rules and limits: [Linux controller](linux-controller.md#other-vpn-software).
+Tailscale's own encrypted packets then **leave outside the tunnel**, to its peers, relays and control server. The guard requires Tailscale's mark and a root socket together on Linux, the installed `tailscaled.exe` as LocalSystem on Windows, and has no such pass on macOS. Any other VPN's daemon has no exception: its packets go through the tunnel like all other traffic. Rules and limits: [Linux](linux-controller.md#other-vpn-software), [Windows](windows.md#other-vpn-software), [macOS](macos.md#other-vpn-software).
 
 ### Lockdown
 
@@ -209,7 +209,7 @@ Where to start reading:
 | `apps/desktop/src/auto-connect.ts` | When to connect or disconnect automatically: one pure function. `auto-connect-runner.ts` gathers its facts, acts, and has the backend notify once when only the user can go on. |
 | `apps/desktop/src-tauri/src/network_identity.rs` | Which network this computer is on, for trusted networks. |
 | `apps/desktop/src-tauri/src/host_network.rs` | This computer's own routes, policy rules, DNS servers and other VPNs, for the Routing page. |
-| `crates/core/src/other_vpn.rs` | How other VPN software is recognised, for the controller and the desktop. |
+| `crates/core/src/other_vpn.rs`, `other_vpn/` | How other VPN software is recognised, for the controller and the desktop. |
 
 ## 5. Connection states
 

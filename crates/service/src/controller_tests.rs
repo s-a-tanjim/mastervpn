@@ -560,7 +560,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
         connection::{MAX_TRANSITIONS, model::*},
         domain::{DomainExit, DomainRules, MAX_AUTOMATIC, lookup::MAX_RESOLVERS},
         model::{DnsChoice, DnsResolver, Protocol, UnavailableProtocol, UnavailableReason},
-        other_vpn::{MAX_ALLOWED, OtherVpnProgram},
+        other_vpn::{MAX_ALLOWED, MAX_INTERFACE, OtherVpnProgram},
         policy::RoutePlan,
     };
     let number = || u64::MAX.to_string();
@@ -612,6 +612,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
     let found: Vec<OtherVpn> = (0..MAX_FOUND)
         .map(|n| OtherVpn {
             index: 7,
+            luid: 0,
             interface: interface(n),
             program: OtherVpnProgram::Tailscale,
             reachable: (n < MAX_ALLOWED).then(|| Reachable {
@@ -633,6 +634,10 @@ fn the_largest_status_fits_the_clients_reply_limit() {
         withheld: u32::MAX,
     });
     routing.other_vpns = others.summary();
+    for vpn in &mut routing.other_vpns {
+        // Windows' connection names are the longest.
+        vpn.interface = "é".repeat(MAX_INTERFACE / 2);
+    }
     let dns = routing.dns.as_mut().unwrap();
     assert_eq!(dns.vpn_names.len(), MAX_AUTOMATIC);
     assert_eq!(dns.network_names.len(), MAX_AUTOMATIC);

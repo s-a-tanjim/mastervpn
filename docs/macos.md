@@ -56,9 +56,22 @@ The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "
 - DHCP (ports only) and neighbour discovery;
 - loopback;
 - local networks the user allowed;
+- a reachable VPN's pinned networks on its `utun` ([below](#other-vpn-software));
 - with names, the tables above.
 
 With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With local network access, mDNS to `224.0.0.251` and `ff02::fb` passes, so AirPlay, AirPrint and `.local` work; AirDrop (`awdl0`) does not. After loading, the controller checks the anchor against pf's listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
+
+## Other VPN software
+
+As on [Linux](linux-controller.md#other-vpn-software) unless said here. Never run. Code: `macos/other_vpns.rs`, decisions in `crates/core/src/other_vpn/macos.rs`.
+
+- **Found:** every `utun` with routes in `netstat -rn` that is not the session's. macOS does not say whose it is, so each is **Other VPN (utunN)**, Tailscale's included.
+- **Guard:** per VPN, in this order: DNS ports dropped, `pass out quick on utunN inet to <network>` for each pinned network of a reachable one, then `block drop out quick on utunN all`. Before them, port 53 to its DNS servers for `user 0`, which is the forwarder and any other root process.
+- **Outer packets:** no pass. pf cannot match a program, and `user 0` would open every root process. A VPN whose sockets follow the routing table goes through the tunnel; one that binds to the physical interface, as Tailscale does, goes silent under a full tunnel and works beside a split one.
+- **Names:** resolver entries of its network service and `/etc/resolver` files whose servers lie in its networks. Our DNS entry claims the same names with `SupplementalMatchOrders` 1, so they reach the forwarder; mDNSResponder is not root, so its own queries to another VPN's servers are dropped.
+- **Refused at Prepare:** a `utun` that carries the Internet (`otherVpnInternet`), and one that is the primary service or claims every name (`otherDns`). Either one appearing while connected ends the session with the same code at the next full check, guard kept.
+- **IKEv2:** the selectors leave out a reachable VPN's networks. If nothing is left, Connect is refused.
+- **While connected:** each full check blocks a `utun` that was not there.
 
 ## Lockdown
 
@@ -111,4 +124,5 @@ Everything so far ran only on CI runners.
 7. Split routing with protection; the mDNS passes.
 8. Names: that learned routes follow network changes. CI shows mDNSResponder using the forwarder and pf's `user 0` passing only the controller's direct queries.
 9. IKEv2, L2TP and PPTP: see [IKEv2, L2TP and PPTP](remote-access.md#macos).
-10. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.
+10. Other VPN software: detection, the pf rules and the order of DNS entries, beside Tailscale and the WireGuard app.
+11. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.

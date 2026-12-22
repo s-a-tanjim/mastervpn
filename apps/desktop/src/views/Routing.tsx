@@ -413,7 +413,10 @@ function Outcome({
     check.issues.some((issue) => issue.blocking && !issue.fit) ||
     (!several && !compiled?.valid);
   // While Connect is refused there is no session to describe.
-  const conflict = vpnConflict(hostRouting?.host ?? null);
+  const conflict = vpnConflict(
+    hostRouting?.host ?? null,
+    features.includes("otherVpns"),
+  );
   const result = !conflict && !marked && compiled?.valid ? compiled : null;
   const nameRules = features.includes("nameRules");
   const general = check.issues.filter((issue) => issue.target === "plan");

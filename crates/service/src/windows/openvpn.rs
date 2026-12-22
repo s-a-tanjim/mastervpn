@@ -9,7 +9,8 @@
 //!
 //! Sequence per attempt:
 //!
-//! 1. `Prepare`: refuse if filters from an earlier session remain, look the
+//! 1. `Prepare`: refuse if filters from an earlier session remain, pin other
+//!    VPN software ([`super::other_vpns`]), look the
 //!    server's name up when the user approved it (before any guard exists, as
 //!    on Linux), journal the session, create, pin and authenticate a fresh
 //!    engine handle.
@@ -34,20 +35,21 @@
 //! failures end the attempt: the original credentials are never replayed.
 //!
 //! Not built: pending (web) authentication, which fails as
-//! `unsupportedConfiguration`; name rules and split DNS, refused at parse time
-//! (`openvpn_session_config.rs`); a reconnect inside one engine handle, which
+//! `unsupportedConfiguration`; a reconnect inside one engine handle, which
 //! fails the attempt so the executor's guarded retry starts a fresh one.
 use super::{
     names::{self, WinHost},
     net,
     openvpn_engine::{self, Engine, Library},
+    other_vpns,
     store::{Journal, Record},
-    wfp::{self, Endpoint, Guard, GuardError, Persistence, Policy, Scope, Transport},
+    wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
     wintun,
 };
 use crate::{
     executor::Depth,
     names::{forwarder::Forwarder, state::DomainState},
+    other_vpns::Yield,
 };
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -107,7 +109,12 @@ impl Libraries {
 /// The guard for one session: everything off the tunnel is blocked (full
 /// tunnel) or the selected destinations are (split), except this service's
 /// connection to the pinned server.
-fn policy(config: &OpenVpnConfiguration, target: TransportTarget, application: &[u8]) -> Policy {
+fn policy(
+    config: &OpenVpnConfiguration,
+    target: TransportTarget,
+    application: &[u8],
+    others: Others,
+) -> Policy {
     Policy {
         scope: if config.routes.is_full_tunnel() {
             Scope::Full
@@ -133,6 +140,7 @@ fn policy(config: &OpenVpnConfiguration, target: TransportTarget, application: &
             application: Some(application.to_vec()),
         }],
         local: config.local.clone(),
+        others,
     }
 }
 
@@ -229,6 +237,7 @@ impl WindowsOpenVpn {
             self.authentication_seen = false;
             self.pending = None;
         }
+        other_vpns::pin_found(&config.other_vpns)?;
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
             return Err(FailureCode::CleanupIncomplete);
@@ -264,7 +273,8 @@ impl WindowsOpenVpn {
     fn arm(&mut self, config: &OpenVpnConfiguration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
             let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
-            let policy = policy(config, target, &self.libraries.application);
+            let others = other_vpns::guarded(&config.other_vpns)?;
+            let policy = policy(config, target, &self.libraries.application, others);
             super::lockdown::arm_session(&policy, self.persistence, &mut self.guard).map_err(
                 |error| match error {
                     GuardError::Retained => FailureCode::CleanupIncomplete,
@@ -497,7 +507,13 @@ impl WindowsOpenVpn {
                 net::set_interface_metric(luid, family, 0).map_err(failed)?;
             }
         }
-        for destination in routes.destinations() {
+        let yielded = Yield::to(
+            &config.other_vpns,
+            plan.dns().servers(),
+            config.domains.as_deref(),
+        );
+        let destinations = yielded.destinations(&routes);
+        for destination in &destinations {
             net::add_route(luid, *destination).map_err(failed)?;
         }
         let mut forwarder = None;
@@ -538,7 +554,7 @@ impl WindowsOpenVpn {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid)
+            .permit_tunnel(luid, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         Ok(Tunnel {
             forwarder,
@@ -546,15 +562,22 @@ impl WindowsOpenVpn {
             session,
             adapter,
             generation: plan.generation(),
-            routes: routes.destinations().to_vec(),
+            routes: destinations,
         })
     }
 
     /// Routes on the adapter, the guard and the transport's interface.
-    async fn verify_host(&self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+    async fn verify_host(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
+        // First: a conflict explains whatever else it breaks.
+        let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
+        other_vpns::check(
+            &config.other_vpns,
+            tunnel.adapter.luid(),
+            self.guard.as_mut(),
+        )?;
         if let Some(state) = &config.domains {
             let forwarder = self
                 .tunnel
@@ -779,13 +802,13 @@ impl crate::executor::Platform for WindowsOpenVpn {
 
     fn routing(config: &OpenVpnConfiguration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {
-            return Some(DomainState::session_routing(
-                &config.routes,
-                Some(state),
-                &config.dns_servers,
-            ));
+            return Some(SessionRouting {
+                other_vpns: config.other_vpns.summary(),
+                ..DomainState::session_routing(&config.routes, Some(state), &config.dns_servers)
+            });
         }
         let mut routing = config.routes.summary();
+        routing.other_vpns = config.other_vpns.summary();
         // Replacement servers are known before the tunnel is up; pushed ones
         // are not.
         if !config.dns_servers.is_empty() {
@@ -963,13 +986,13 @@ mod tests {
     fn the_guard_admits_only_the_service_to_the_pinned_server() {
         let full = config(&["0.0.0.0/0", "::/0"], false);
         let target = full.target().unwrap();
-        let policy = policy(&full, target, &[9, 9]);
+        let policy = policy(&full, target, &[9, 9], Others::default());
         assert_eq!(policy.scope, Scope::Full);
         assert!(policy.local.is_empty());
         // Leaving the attached network off the tunnel carves it out of the
         // protected set, which the local permit then admits.
         let lan = config(&["0.0.0.0/0", "::/0"], true);
-        let lan_policy = super::policy(&lan, lan.target().unwrap(), &[9]);
+        let lan_policy = super::policy(&lan, lan.target().unwrap(), &[9], Others::default());
         assert!(matches!(lan_policy.scope, Scope::Protected(ref protected)
             if !protected.contains(&"192.0.2.0/24".parse().unwrap())));
         assert_eq!(
@@ -984,7 +1007,7 @@ mod tests {
             Some(&[9u8, 9][..])
         );
         let split = config(&["10.8.0.0/24"], false);
-        let policy = super::policy(&split, split.target().unwrap(), &[9]);
+        let policy = super::policy(&split, split.target().unwrap(), &[9], Others::default());
         assert!(matches!(policy.scope, Scope::Protected(ref protected)
             if protected.contains(&"10.8.0.0/24".parse().unwrap())));
         assert!(policy.local.is_empty());

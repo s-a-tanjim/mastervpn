@@ -36,7 +36,7 @@ pub struct Request {
     /// Compiled name rules, with this computer's networks wired direct when allowed.
     pub domains: Option<DomainRules>,
     pub local: Vec<ipnet::IpNet>,
-    /// Other VPN software to keep reachable. Linux only.
+    /// Other VPN software to keep reachable.
     pub(crate) other_vpns: Arc<OtherVpns>,
     pub allow_bootstrap_dns: bool,
     /// The server's address: the profile's, or the one lookup's answer,
@@ -61,11 +61,6 @@ impl Request {
             .map_err(|_| RequestError::Profile)?;
         if let Some(reason) = profile.unsupported_on(platform) {
             return Err(RequestError::Unsupported(reason));
-        }
-        if platform != Platform::Linux && !input.other_vpns.is_empty() {
-            return Err(RequestError::Unsupported(
-                "Keeping other VPNs reachable is not supported by this controller yet.",
-            ));
         }
         let other_vpns = OtherVpns::new(input.other_vpns).ok_or(RequestError::Routing)?;
         if profile.requires_password() {
@@ -192,20 +187,20 @@ mod tests {
     }
 
     #[test]
-    fn other_vpns_are_checked_and_only_linux_takes_them() {
+    fn other_vpns_are_checked_on_every_platform() {
         let request = |names: &[&str], platform| {
             let mut input = input(document("L2TP", "192.0.2.1"));
             input.other_vpns = names.iter().map(|name| (*name).into()).collect();
             Request::parse(input, &[], platform)
         };
-        let accepted = request(&["tailscale0"], Platform::Linux).unwrap();
-        assert_eq!(accepted.other_vpns.allowed(), ["tailscale0"]);
-        // Their names need the forwarder.
-        assert!(accepted.domains.is_some());
-        assert!(request(&[], Platform::Linux).unwrap().domains.is_none());
-        assert!(request(&["mvpn0"], Platform::Linux).is_err());
-        assert!(request(&["tailscale0"], Platform::Windows).is_err());
-        assert!(request(&["tailscale0"], Platform::MacOs).is_err());
+        for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
+            let accepted = request(&["tailscale0"], platform).unwrap();
+            assert_eq!(accepted.other_vpns.allowed(), ["tailscale0"]);
+            // Their names need the forwarder.
+            assert!(accepted.domains.is_some());
+            assert!(request(&[], platform).unwrap().domains.is_none());
+            assert!(request(&["wg\n0"], platform).is_err());
+        }
     }
 
     fn document(protocol: &str, server: &str) -> serde_json::Value {

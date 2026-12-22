@@ -10,9 +10,10 @@
 //!
 //! Sequence per attempt:
 //!
-//! 1. `Prepare`: refuse if a guard from an earlier session remains, look the
-//!    server's name up when the user approved it (before any guard exists),
-//!    journal the session, create, pin and authenticate a fresh engine handle.
+//! 1. `Prepare`: refuse if a guard from an earlier session remains, pin
+//!    other VPN software ([`super::other_vpns`]), look the server's name up
+//!    when the user approved it (before any guard exists), journal the
+//!    session, create, pin and authenticate a fresh engine handle.
 //! 2. `ArmProtection`: load the pf anchor. It passes the pinned server's
 //!    address, port and protocol, and blocks the rest.
 //! 3. `StartTunnel`: start the engine.
@@ -46,11 +47,13 @@ use super::{
     names::{self, MacHost},
     net,
     openvpn_engine::{self, Engine, Library},
+    other_vpns,
     utun::Utun,
 };
 use crate::{
     executor::Depth,
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
+    other_vpns::Yield,
     session_journal::{Journal, Record},
 };
 use ipnet::IpNet;
@@ -69,7 +72,7 @@ use mastervpn_core::{
         remote::{TransportProtocol, TransportTarget},
         transport::InterfaceReview,
     },
-    policy::PolicyError,
+    policy::{PolicyError, RoutePlan},
 };
 use std::{net::IpAddr, num::NonZeroU32, os::fd::AsFd, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
@@ -119,6 +122,8 @@ fn policy(config: &OpenVpnConfiguration, target: TransportTarget) -> Policy {
         names: config.domains.as_ref().map(|state| Names {
             split: state.lookup().asks_direct(),
         }),
+        others: other_vpns::guarded(&config.other_vpns),
+        dns_only: Vec::new(),
     }
 }
 
@@ -222,6 +227,7 @@ impl MacOpenVpn {
             self.authentication_seen = false;
             self.pending = None;
         }
+        other_vpns::pin_found(&config.other_vpns).await?;
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
             return Err(FailureCode::CleanupIncomplete);
@@ -441,7 +447,12 @@ impl MacOpenVpn {
             crate::log_error!("engine", "The utun could not be created: {error}");
             FailureCode::EngineFailed
         })?;
-        let routes = carried_routes(config, &plan)?;
+        let yielded = Yield::to(
+            &config.other_vpns,
+            plan.dns().servers(),
+            config.domains.as_deref(),
+        );
+        let routes = yielded.destinations(&carried_routes(config, &plan)?);
         // Recorded at once, so a failure below still closes the utun.
         let tunnel = self.tunnel.insert(Tunnel {
             forwarder: None,
@@ -488,11 +499,17 @@ impl MacOpenVpn {
             .as_ref()
             .map(|tunnel| tunnel.dns.clone())
             .unwrap_or_default();
-        net::set_dns(&published, plan.domains()).map_err(failed)?;
+        net::set_dns(
+            &published,
+            plan.domains(),
+            &claims(config),
+            std::slice::from_ref(&interface),
+        )
+        .map_err(failed)?;
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(&interface)
+            .permit_tunnel(&interface, yielded.dns_only())
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the tunnel: {error}");
@@ -515,12 +532,15 @@ impl MacOpenVpn {
 
     /// Routes on the utun, published DNS, the guard and the transport's
     /// interface.
-    async fn verify_host(&self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
+    async fn verify_host(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
         if !self.guard_intact().await {
             crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
             return Err(FailureCode::ProtectionLost);
         }
         let tunnel = self.tunnel.as_ref().ok_or(FailureCode::EngineFailed)?;
+        // First: a conflict explains whatever else it breaks.
+        let links = [tunnel.utun.name().to_owned()];
+        other_vpns::check(&config.other_vpns, &links, self.guard.as_mut()).await?;
         let routed = net::routes_on(tunnel.utun.name(), &tunnel.routes)
             .await
             .map_err(|error| {
@@ -538,12 +558,10 @@ impl MacOpenVpn {
         if let Some(state) = &config.domains {
             names::check(state, tunnel.forwarder.as_ref()).await?;
         }
-        let published = net::published_dns().map_err(|_| FailureCode::PolicyVerificationFailed)?;
-        if published != tunnel.dns {
-            crate::log_error!(
-                "tunnel",
-                "Published DNS {published:?} differs from the session's."
-            );
+        let published = net::dns_published(&tunnel.dns, &claims(config))
+            .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if !published {
+            crate::log_error!("tunnel", "The published DNS differs from the session's.");
             return Err(FailureCode::PolicyVerificationFailed);
         }
         // The physical network changed under the transport: reconnect afresh.
@@ -820,18 +838,23 @@ fn plan(
     Ok(plan)
 }
 
+/// The domains other VPNs claim, sent to the forwarder.
+fn claims(config: &OpenVpnConfiguration) -> Vec<String> {
+    config
+        .domains
+        .as_ref()
+        .map(|state| state.other_vpn_domains())
+        .unwrap_or_default()
+}
+
 /// The selection, less a family the tunnel does not carry (still blocked by
 /// the guard), plus the resolvers' host routes.
-fn carried_routes(
-    config: &OpenVpnConfiguration,
-    plan: &TunPlan,
-) -> Result<Vec<IpNet>, FailureCode> {
+fn carried_routes(config: &OpenVpnConfiguration, plan: &TunPlan) -> Result<RoutePlan, FailureCode> {
     config
         .routes
         .clone()
         .carried_by(plan.carries(true), plan.carries(false))
         .and_then(|routes| routes.with_resolvers(plan.dns().servers()))
-        .map(|routes| routes.destinations().to_vec())
         .map_err(|error| {
             crate::log_error!(
                 "engine",
@@ -846,13 +869,13 @@ impl crate::executor::Platform for MacOpenVpn {
 
     fn routing(config: &OpenVpnConfiguration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {
-            return Some(DomainState::session_routing(
-                &config.routes,
-                Some(state),
-                &config.dns_servers,
-            ));
+            return Some(SessionRouting {
+                other_vpns: config.other_vpns.summary(),
+                ..DomainState::session_routing(&config.routes, Some(state), &config.dns_servers)
+            });
         }
         let mut routing = config.routes.summary();
+        routing.other_vpns = config.other_vpns.summary();
         // Replacement servers are known before the tunnel is up; pushed ones
         // are not.
         if !config.dns_servers.is_empty() {

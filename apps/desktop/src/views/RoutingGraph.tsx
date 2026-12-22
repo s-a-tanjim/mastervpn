@@ -391,7 +391,10 @@ export function RoutingGraph({
     return { exit: other.id, path: outcome === "own" ? "other" : "blocked" };
   };
 
-  const conflict = vpnConflict(hostRouting?.host ?? null);
+  const conflict = vpnConflict(
+    hostRouting?.host ?? null,
+    features.includes("otherVpns"),
+  );
   const otherNames = hostResolvers(hostRouting?.host ?? null).others;
   const namesOf = (vpn: OtherVpn) =>
     otherNames

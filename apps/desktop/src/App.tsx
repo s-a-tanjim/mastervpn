@@ -214,7 +214,7 @@ export function App() {
     features.includes("otherVpns"),
     sessionVpns,
   );
-  const conflicting = vpnConflict(hostNetwork);
+  const conflicting = vpnConflict(hostNetwork, features.includes("otherVpns"));
   const conflict = conflicting ? failureLabel(conflicting) : "";
   const trayHandler = useRef<(action: TrayAction) => void>(() => {});
   useEffect(

@@ -1,12 +1,16 @@
 //! The other VPN software a session leaves reachable, as pinned when it
-//! connects. Only the Linux controller supports it; elsewhere a request
-//! that names any is refused.
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+//! connects: what each platform's controller found, joined with the user's
+//! choice, and what differs from that later.
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::names::state::DomainState;
 use ipnet::IpNet;
+#[cfg(any(windows, target_os = "macos", test))]
+use mastervpn_core::connection::model::FailureCode;
 use mastervpn_core::{
     connection::model::SessionOtherVpn,
     domain::DomainPattern,
-    other_vpn::{OtherVpnProgram, registry_name, too_wide, valid_interface, valid_selection},
+    other_vpn::{Detected, OtherVpnProgram, registry_name, too_wide, valid_selection},
+    policy::RoutePlan,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,6 +31,9 @@ const MAX_LISTED: usize = 4096;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct OtherVpn {
     pub index: u32,
+    /// What Windows' filters match instead of the index; 0 elsewhere.
+    #[serde(skip)]
+    pub luid: u64,
     pub interface: String,
     pub program: OtherVpnProgram,
     /// `None`: nothing leaves through it.
@@ -50,9 +57,11 @@ pub(crate) struct Reachable {
 }
 
 impl OtherVpn {
+    /// Whether a journal's record can be one this controller wrote.
+    #[cfg(any(target_os = "linux", test))]
     pub fn valid(&self) -> bool {
         self.index != 0
-            && valid_interface(&self.interface)
+            && mastervpn_core::other_vpn::valid_interface(&self.interface)
             && self.domains.len() <= MAX_DOMAINS
             && self.reachable.as_ref().is_none_or(|open| {
                 !open.networks.is_empty()
@@ -65,6 +74,7 @@ impl OtherVpn {
 
     /// The networks the session's own table hands back to the main one.
     /// Tailscale's rules come before the session's, so it needs none.
+    #[cfg(target_os = "linux")]
     pub fn handed_back(&self) -> &[IpNet] {
         match &self.reachable {
             Some(open) if self.program != OtherVpnProgram::Tailscale => &open.networks,
@@ -78,6 +88,192 @@ impl Reachable {
         self.networks
             .iter()
             .any(|network| network.contains(&address))
+    }
+}
+
+/// Why a connection is refused rather than made without what was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    Changed,
+    TooWide,
+}
+
+/// One interface's DNS servers and domains in the system resolver.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkNames {
+    pub index: u32,
+    pub servers: Vec<IpAddr>,
+    pub domains: Vec<String>,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl From<Refused> for FailureCode {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Changed => Self::OtherVpnChanged,
+            Refused::TooWide => Self::OtherVpnTooWide,
+        }
+    }
+}
+
+/// `found` with the user's choice. An interface in `allowed` that is no
+/// other VPN's tunnel, or one whose networks are too many to pin or amount
+/// to the Internet, refuses the connection rather than being left out.
+pub(crate) fn pin(
+    allowed: &[String],
+    found: Vec<Detected>,
+    names: &[LinkNames],
+) -> Result<Vec<OtherVpn>, Refused> {
+    if found.len() > MAX_FOUND
+        || !allowed
+            .iter()
+            .all(|name| found.iter().any(|vpn| vpn.interface == *name))
+    {
+        return Err(Refused::Changed);
+    }
+    found
+        .into_iter()
+        .map(|vpn| {
+            let names = names.iter().find(|names| names.index == vpn.index);
+            let mut domains = names.map(|names| names.domains.clone()).unwrap_or_default();
+            // Reverse zones are the ones left out when not all fit.
+            domains.sort_by_key(|domain| domain.ends_with(".arpa"));
+            domains.truncate(MAX_DOMAINS);
+            let reachable = if allowed.contains(&vpn.interface) {
+                if vpn.destinations.is_empty() {
+                    return Err(Refused::Changed);
+                }
+                if too_wide(&vpn.destinations) {
+                    return Err(Refused::TooWide);
+                }
+                let mut open = Reachable {
+                    networks: vpn.destinations,
+                    resolvers: Vec::new(),
+                };
+                open.resolvers = names
+                    .into_iter()
+                    .flat_map(|names| &names.servers)
+                    .copied()
+                    .filter(|server| open.contains(*server))
+                    .take(MAX_RESOLVERS)
+                    .collect();
+                Some(open)
+            } else {
+                None
+            };
+            Ok(OtherVpn {
+                index: vpn.index,
+                luid: 0,
+                interface: vpn.interface,
+                program: vpn.program,
+                reachable,
+                domains,
+            })
+        })
+        .collect()
+}
+
+/// The pinned VPNs that are no longer what was pinned: gone, another
+/// interface under the same name, or a reachable one with other networks.
+pub(crate) fn changed(pinned: &[OtherVpn], found: &[Detected]) -> BTreeSet<String> {
+    pinned
+        .iter()
+        .filter(|vpn| {
+            !found.iter().any(|now| {
+                now.interface == vpn.interface
+                    && now.index == vpn.index
+                    && now.program == vpn.program
+                    && vpn
+                        .reachable
+                        .as_ref()
+                        .is_none_or(|open| open.networks == now.destinations)
+            })
+        })
+        .map(|vpn| vpn.interface.clone())
+        .collect()
+}
+
+/// What a session's own routes leave to other VPNs: their networks, and the
+/// session's resolvers inside them, which must stay on the tunnel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Yield {
+    pub networks: Vec<IpNet>,
+    pub resolvers: Vec<IpAddr>,
+}
+
+impl Yield {
+    /// Where a more specific route of another VPN's takes what a session's
+    /// own wider one leaves to it: every reachable VPN's networks. `own` are
+    /// the tunnel's DNS servers.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn to(others: &OtherVpns, own: &[IpAddr], state: Option<&DomainState>) -> Self {
+        let networks: Vec<IpNet> = others
+            .pinned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|vpn| vpn.reachable.as_ref())
+            .flat_map(|open| open.networks.iter().copied())
+            .collect();
+        Self {
+            networks: IpNet::aggregate(&networks),
+            resolvers: state.map_or_else(|| own.to_vec(), |state| state.tunnel_resolvers(own)),
+        }
+    }
+
+    /// The resolvers inside another VPN's network. Through the tunnel only
+    /// DNS reaches them.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn dns_only(&self) -> Vec<IpAddr> {
+        let mut servers: Vec<IpAddr> = self
+            .resolvers
+            .iter()
+            .copied()
+            .filter(|server| self.takes(&IpNet::from(*server)))
+            .collect();
+        servers.sort_unstable();
+        servers.dedup();
+        servers
+    }
+
+    pub fn takes(&self, prefix: &IpNet) -> bool {
+        self.networks.iter().any(|network| network.contains(prefix))
+    }
+
+    /// The plan's tunnel routes without what lies in another VPN's networks,
+    /// except the session's own resolvers.
+    pub fn destinations(&self, plan: &RoutePlan) -> Vec<IpNet> {
+        let mut routes = self.outside(plan.destinations());
+        for server in &self.resolvers {
+            let host = IpNet::from(*server);
+            if self.takes(&host) && !routes.contains(&host) {
+                routes.push(host);
+            }
+        }
+        routes
+    }
+
+    pub fn outside(&self, prefixes: &[IpNet]) -> Vec<IpNet> {
+        prefixes
+            .iter()
+            .filter(|prefix| !self.takes(prefix))
+            .copied()
+            .collect()
+    }
+
+    /// The networks a Linux session's table hands back to the main one,
+    /// without one that is itself such a resolver.
+    #[cfg(target_os = "linux")]
+    pub fn thrown(&self) -> Vec<IpNet> {
+        self.networks
+            .iter()
+            .filter(|network| {
+                !self
+                    .resolvers
+                    .iter()
+                    .any(|server| IpNet::from(*server) == **network)
+            })
+            .copied()
+            .collect()
     }
 }
 
@@ -136,6 +332,20 @@ impl OtherVpns {
             .collect();
         let _ = self.names.set(names);
         let _ = self.pinned.set(found);
+    }
+
+    pub fn log_pinned(&self) {
+        for vpn in self.pinned().unwrap_or_default() {
+            crate::log_info!(
+                "routing",
+                "Another VPN on {}: {}.",
+                vpn.interface,
+                match &vpn.reachable {
+                    Some(open) => format!("reachable, {} networks", open.networks.len()),
+                    None => "blocked while connected".into(),
+                }
+            );
+        }
     }
 
     pub fn pinned(&self) -> Option<&[OtherVpn]> {
@@ -239,10 +449,12 @@ impl OtherVpns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mastervpn_core::other_vpn::MAX_PREFIXES;
 
     fn vpn(interface: &str, networks: &[&str], resolvers: &[&str]) -> OtherVpn {
         OtherVpn {
             index: 7,
+            luid: 0,
             interface: interface.into(),
             program: OtherVpnProgram::Unknown,
             reachable: Some(Reachable {
@@ -260,7 +472,7 @@ mod tests {
         assert!(!vpn("wg0", &["0.0.0.0/0"], &[]).valid());
         assert!(!vpn("wg0", &["64.0.0.0/2"], &[]).valid());
         assert!(!vpn("wg0", &[], &[]).valid());
-        assert!(!vpn("mvpn0", &["198.51.100.0/24"], &[]).valid());
+        assert!(!vpn("wg\n0", &["198.51.100.0/24"], &[]).valid());
     }
 
     #[test]
@@ -298,8 +510,40 @@ mod tests {
     }
 
     #[test]
+    fn a_reachable_vpns_networks_are_left_to_it_but_for_the_sessions_resolvers() {
+        let state = OtherVpns::new(vec!["wg0".into()]).unwrap();
+        let blocked = OtherVpn {
+            reachable: None,
+            ..vpn("wg1", &["203.0.113.0/24"], &[])
+        };
+        state.pin(vec![vpn("wg0", &["198.51.100.0/24"], &[]), blocked]);
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let left = Yield::to(&state, &[ip("198.51.100.53"), ip("192.0.2.53")], None);
+        let nets: Vec<IpNet> = ["198.51.100.0/25", "203.0.113.0/24", "192.0.2.0/24"]
+            .map(|text| text.parse().unwrap())
+            .into();
+        let plan = RoutePlan::from_destinations(&nets).unwrap();
+        let mut routes = left.destinations(&plan);
+        routes.sort();
+        assert_eq!(
+            routes,
+            ["192.0.2.0/24", "198.51.100.53/32", "203.0.113.0/24"]
+                .map(|text| text.parse::<IpNet>().unwrap())
+        );
+        assert_eq!(left.dns_only(), [ip("198.51.100.53")]);
+        assert_eq!(
+            FailureCode::from(Refused::TooWide),
+            FailureCode::OtherVpnTooWide
+        );
+        assert_eq!(
+            FailureCode::from(mastervpn_core::other_vpn::Conflict::ExitNode),
+            FailureCode::TailscaleExitNode
+        );
+    }
+
+    #[test]
     fn a_selection_is_validated() {
-        assert!(OtherVpns::new(vec!["mvpt0".into()]).is_none());
+        assert!(OtherVpns::new(vec!["wg\n0".into()]).is_none());
         assert!(OtherVpns::new(vec!["wg*".into()]).is_none());
         assert!(OtherVpns::new((0..5).map(|n| format!("wg{n}")).collect()).is_none());
     }
@@ -343,5 +587,92 @@ mod tests {
             .map(|name| name.len() + 3)
             .sum();
         assert!(bytes <= MAX_LISTED);
+    }
+
+    fn found(interface: &str, index: u32, destinations: &[&str]) -> Detected {
+        Detected {
+            index,
+            interface: interface.into(),
+            program: OtherVpnProgram::Unknown,
+            destinations: destinations.iter().map(|d| d.parse().unwrap()).collect(),
+            everything: false,
+            too_wide: false,
+        }
+    }
+
+    #[test]
+    fn a_named_interface_must_be_another_vpns_tunnel() {
+        let wg = || found("wg0", 7, &["198.51.100.0/24"]);
+        assert!(pin(&["wg0".into()], vec![wg()], &[]).unwrap()[0].valid());
+        for name in ["eth0", "wg1"] {
+            assert_eq!(pin(&[name.into()], vec![wg()], &[]), Err(Refused::Changed));
+        }
+        // Found but not named: recorded, and nothing may leave through it.
+        assert_eq!(pin(&[], vec![wg()], &[]).unwrap()[0].reachable, None);
+        let many: Vec<String> = (0..=MAX_PREFIXES as u32)
+            .map(|n| format!("2001:db8:{:x}:{:x}::/64", n / 256, (n % 256) * 2))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(
+            pin(&["wg0".into()], vec![found("wg0", 7, &many)], &[]),
+            Err(Refused::TooWide)
+        );
+        assert!(pin(&[], vec![found("wg0", 7, &many)], &[]).is_ok());
+        // A large part of the Internet is no network of its own.
+        let part = || found("wg0", 7, &["64.0.0.0/2"]);
+        assert_eq!(
+            pin(&["wg0".into()], vec![part()], &[]),
+            Err(Refused::TooWide)
+        );
+        assert!(pin(&[], vec![part()], &[]).unwrap()[0].valid());
+    }
+
+    #[test]
+    fn only_resolvers_inside_its_networks_are_pinned() {
+        let names = [
+            LinkNames {
+                index: 7,
+                servers: ["198.51.100.53", "192.0.2.53"]
+                    .map(|a| a.parse().unwrap())
+                    .into(),
+                domains: vec!["2.0.192.in-addr.arpa".into(), "corp.example.com".into()],
+            },
+            LinkNames {
+                index: 2,
+                servers: vec!["198.51.100.54".parse().unwrap()],
+                domains: vec!["lan.example.com".into()],
+            },
+        ];
+        let pinned = pin(
+            &["wg0".into()],
+            vec![found("wg0", 7, &["198.51.100.0/24"])],
+            &names,
+        )
+        .unwrap();
+        assert_eq!(
+            pinned[0].reachable.as_ref().unwrap().resolvers,
+            ["198.51.100.53".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            pinned[0].domains,
+            ["corp.example.com", "2.0.192.in-addr.arpa"]
+        );
+    }
+
+    #[test]
+    fn a_change_is_reported_and_never_pinned() {
+        let before = found("wg0", 7, &["198.51.100.0/24"]);
+        let pinned = pin(&["wg0".into()], vec![before.clone()], &[]).unwrap();
+        assert!(changed(&pinned, std::slice::from_ref(&before)).is_empty());
+        for now in [
+            vec![],
+            vec![found("wg0", 8, &["198.51.100.0/24"])],
+            vec![found("wg0", 7, &["198.51.100.0/24", "203.0.113.0/24"])],
+        ] {
+            assert_eq!(changed(&pinned, &now), ["wg0".to_owned()].into());
+        }
+        // The networks of a blocked one change nothing for the session.
+        let blocked = pin(&[], vec![before], &[]).unwrap();
+        assert!(changed(&blocked, &[found("wg0", 7, &["203.0.113.0/24"])]).is_empty());
     }
 }

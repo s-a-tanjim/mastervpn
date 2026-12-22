@@ -13,7 +13,6 @@ use crate::remote_access::Request;
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
-    policy::RoutePlan,
     remote_access::{
         Ikev2Auth, RemoteAccessProfile, RemoteProtocol, ipv4_server, pem::KeyKind, vici::Message,
     },
@@ -185,14 +184,10 @@ pub(crate) fn charon_configuration(dir: &Path, mtu: Option<u16>) -> String {
 /// DNS servers that it does not cover. kernel-libipsec routes exactly what
 /// is negotiated, so this is the routing; unlike Linux, the whole space is
 /// proposed only when the whole space is selected.
-pub(crate) fn remote_selectors(routes: &RoutePlan, dns: &[IpAddr]) -> Vec<String> {
-    let mut selectors: Vec<String> = routes
-        .destinations()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
+pub(crate) fn remote_selectors(destinations: &[IpNet], dns: &[IpAddr]) -> Vec<String> {
+    let mut selectors: Vec<String> = destinations.iter().map(ToString::to_string).collect();
     for server in dns {
-        if !covered(routes.destinations(), *server) {
+        if !covered(destinations, *server) {
             let host = IpNet::from(*server).to_string();
             if !selectors.contains(&host) {
                 selectors.push(host);
@@ -200,6 +195,14 @@ pub(crate) fn remote_selectors(routes: &RoutePlan, dns: &[IpAddr]) -> Vec<String
         }
     }
     selectors
+}
+
+/// [`remote_selectors`] for `request`, less what other VPNs it keeps
+/// reachable take.
+pub(crate) fn proposed(request: &Request) -> Vec<String> {
+    let dns = request.requested_dns();
+    let left = crate::other_vpns::Yield::to(&request.other_vpns, dns, None);
+    remote_selectors(&left.destinations(&request.routes), dns)
 }
 
 /// Whether one of `destinations` holds `address`.
@@ -748,6 +751,7 @@ impl Leftovers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mastervpn_core::policy::RoutePlan;
     use mastervpn_core::{
         model::DnsChoice,
         remote_access::{Platform, vici::Value},
@@ -978,10 +982,13 @@ mod tests {
             RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
                 .unwrap();
         let dns: IpAddr = "198.51.100.53".parse().unwrap();
-        assert_eq!(remote_selectors(&whole, &[dns]), ["0.0.0.0/0", "::/0"]);
+        assert_eq!(
+            remote_selectors(whole.destinations(), &[dns]),
+            ["0.0.0.0/0", "::/0"]
+        );
         let split = RoutePlan::from_destinations(&["203.0.113.0/24".parse().unwrap()]).unwrap();
         assert_eq!(
-            remote_selectors(&split, &[dns, dns]),
+            remote_selectors(split.destinations(), &[dns, dns]),
             ["203.0.113.0/24", "198.51.100.53/32"]
         );
         assert!(covered(

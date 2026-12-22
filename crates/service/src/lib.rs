@@ -851,7 +851,6 @@ fn parse_wireguard(
     dns: Option<mastervpn_core::model::DnsChoice>,
     other_vpns: Vec<String>,
 ) -> Result<WireGuardConfiguration, Box<dyn std::error::Error>> {
-    session_config::refuse_unsupported(SUPPORTED_FEATURES, None, None, &other_vpns)?;
     WireGuardConfiguration::parse_excluding(
         source,
         allow_bootstrap_dns,
@@ -860,6 +859,7 @@ fn parse_wireguard(
         domains,
         dns,
     )
+    .and_then(|config| config.with_other_vpns(other_vpns))
 }
 
 #[cfg(networked)]

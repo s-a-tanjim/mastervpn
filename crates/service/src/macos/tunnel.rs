@@ -8,9 +8,10 @@
 //!
 //! Sequence per attempt:
 //!
-//! 1. `Prepare`: refuse if a guard from an earlier session remains
-//!    (`cleanupIncomplete`), look up hostname endpoints when the user approved
-//!    it (no guard exists yet), journal the session.
+//! 1. `Prepare`: pin other VPN software ([`super::other_vpns`]), refuse if a
+//!    guard from an earlier session remains (`cleanupIncomplete`), look up
+//!    hostname endpoints when the user approved it (no guard exists yet),
+//!    journal the session.
 //! 2. `ArmProtection`: load the pf anchor **before** any tunnel exists.
 //! 3. `StartTunnel`: route the endpoints through the current default route,
 //!    create the utun and start WireGuard, set addresses, MTU and routes,
@@ -29,12 +30,13 @@ use super::{
     commands::is_utun,
     guard::{self, Guard, GuardError, Names, Policy, Scope},
     names::{self, MacHost},
-    net,
+    net, other_vpns,
 };
 use crate::names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState};
 use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
+    other_vpns::Yield,
     session_config::{Session, key},
     session_journal::{Journal, Record},
 };
@@ -88,7 +90,22 @@ impl Configuration {
             names: self.domains.as_ref().map(|state| Names {
                 split: state.lookup().asks_direct(),
             }),
+            others: other_vpns::guarded(&self.other_vpns),
+            dns_only: Vec::new(),
         }
+    }
+
+    /// What the tunnel's routes leave to other VPNs.
+    fn yielded(&self) -> Yield {
+        Yield::to(&self.other_vpns, &self.dns, self.domains.as_deref())
+    }
+
+    /// The domains other VPNs claim, sent to the forwarder.
+    fn claims(&self) -> Vec<String> {
+        self.domains
+            .as_ref()
+            .map(|state| state.other_vpn_domains())
+            .unwrap_or_default()
     }
 
     /// What is published as the tunnel's DNS: the forwarder, else the
@@ -306,8 +323,9 @@ impl MacTunnel {
         )
         .await
         .map_err(failed)?;
-        for destination in config.routes.destinations() {
-            net::add_route(&interface, *destination)
+        let yielded = config.yielded();
+        for destination in yielded.destinations(&config.routes) {
+            net::add_route(&interface, destination)
                 .await
                 .map_err(failed)?;
         }
@@ -320,11 +338,17 @@ impl MacTunnel {
                     .map_err(failed)?,
             );
         }
-        net::set_dns(&config.published(), config.wireguard.dns_search_domains()).map_err(failed)?;
+        net::set_dns(
+            &config.published(),
+            config.wireguard.dns_search_domains(),
+            &config.claims(),
+            std::slice::from_ref(&interface),
+        )
+        .map_err(failed)?;
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(&interface)
+            .permit_tunnel(&interface, yielded.dns_only())
             .await
             .map_err(|error| {
                 crate::log_error!("guard", "The guard could not permit the tunnel: {error}");
@@ -354,6 +378,9 @@ impl MacTunnel {
                 _ = tokio::time::sleep(HANDSHAKE_POLL) => {}
             }
         };
+        if let Err(code) = self.check_others(config).await {
+            return Event::Failed(code);
+        }
         if let Err(code) = self.check(config).await {
             return Event::Failed(code);
         }
@@ -387,12 +414,15 @@ impl MacTunnel {
             crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
             return Err(FailureCode::ProtectionLost);
         }
-        let routed = net::routes_on(&running.interface, config.routes.destinations())
-            .await
-            .map_err(|error| {
-                crate::log_error!("tunnel", "Reading routes failed: {error}");
-                FailureCode::PolicyVerificationFailed
-            })?;
+        let routed = net::routes_on(
+            &running.interface,
+            &config.yielded().destinations(&config.routes),
+        )
+        .await
+        .map_err(|error| {
+            crate::log_error!("tunnel", "Reading routes failed: {error}");
+            FailureCode::PolicyVerificationFailed
+        })?;
         if !routed {
             crate::log_error!(
                 "tunnel",
@@ -405,17 +435,20 @@ impl MacTunnel {
             names::check(state, running.forwarder.as_ref()).await?;
         }
         if !config.dns.is_empty() {
-            let published =
-                net::published_dns().map_err(|_| FailureCode::PolicyVerificationFailed)?;
-            if published != config.published() {
-                crate::log_error!(
-                    "tunnel",
-                    "Published DNS {published:?} differs from the session's."
-                );
+            let published = net::dns_published(&config.published(), &config.claims())
+                .map_err(|_| FailureCode::PolicyVerificationFailed)?;
+            if !published {
+                crate::log_error!("tunnel", "The published DNS differs from the session's.");
                 return Err(FailureCode::PolicyVerificationFailed);
             }
         }
         Ok(())
+    }
+
+    async fn check_others(&mut self, config: &Configuration) -> Result<(), FailureCode> {
+        let running = self.running.as_ref().ok_or(FailureCode::EngineFailed)?;
+        let links = [running.interface.clone()];
+        other_vpns::check(&config.other_vpns, &links, self.guard.as_mut()).await
     }
 
     async fn sample(&self, config: &Configuration) -> Result<CounterSample, FailureCode> {
@@ -534,13 +567,13 @@ impl crate::executor::Platform for MacTunnel {
 
     fn routing(config: &Configuration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {
-            return Some(DomainState::session_routing(
-                &config.routes,
-                Some(state),
-                &config.dns,
-            ));
+            return Some(SessionRouting {
+                other_vpns: config.other_vpns.summary(),
+                ..DomainState::session_routing(&config.routes, Some(state), &config.dns)
+            });
         }
         let mut routing = config.routes.summary();
+        routing.other_vpns = config.other_vpns.summary();
         routing.dns = Some(SessionDns {
             tunnel: config
                 .dns
@@ -575,10 +608,15 @@ impl crate::executor::Platform for MacTunnel {
             return Event::Failed(FailureCode::UnsupportedConfiguration);
         };
         let result = match &effect.action {
-            Action::Prepare { profile } => match self.resolve(config, &cancel).await {
-                Ok(()) => self.prepare(effect.attempt.session_id(), profile).await,
-                Err(code) => Err(code),
-            },
+            Action::Prepare { profile } => {
+                async {
+                    // Before any lookup: beside a conflict nothing is asked.
+                    other_vpns::pin_found(&config.other_vpns).await?;
+                    self.resolve(config, &cancel).await?;
+                    self.prepare(effect.attempt.session_id(), profile).await
+                }
+                .await
+            }
             Action::ArmProtection => self.arm(config).await,
             Action::StartTunnel => self.start(config).await,
             Action::VerifyPolicy => return self.verify(config, cancel).await,
@@ -614,6 +652,9 @@ impl crate::executor::Platform for MacTunnel {
             sample.handshake = self.handshake;
             return Ok(Some(sample));
         }
+        // First: a conflict explains whatever else it breaks, and the server
+        // must not be routed through another VPN.
+        self.check_others(config).await?;
         self.keep_endpoint_routes().await?;
         self.check(config).await?;
         let handshake = sample.handshake.ok_or(FailureCode::PeerUnreachable)?;

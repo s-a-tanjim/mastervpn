@@ -1,17 +1,20 @@
 //! Routes and adapters from the IP Helper, name rules from the registry.
 //! UNVERIFIED on Windows.
-use super::{interface_text, network_text, owner, resolver, without_repeats};
-use mastervpn_core::model::{
-    HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin,
+use super::{interface_text, network_text, owner, resolver, vpns, without_repeats};
+use mastervpn_core::{
+    model::{HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin},
+    other_vpn::{
+        IpNet,
+        windows::{self as other_vpn, NameRule},
+    },
 };
 use std::{collections::HashMap, net::IpAddr, ptr};
 use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
-            FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST,
-            GetAdaptersAddresses, GetIpForwardTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2,
-            MIB_IPFORWARD_TABLE2,
+            FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+            GetIpForwardTable2, IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
         },
         Ndis::IfOperStatusUp,
     },
@@ -46,12 +49,83 @@ pub(super) fn read() -> Option<HostNetwork> {
             })
             .collect(),
     );
+    let (mut resolvers, rules): (Vec<_>, Vec<_>) = name_rules().into_iter().unzip();
+    // Our own name rules send names to the forwarder.
+    let foreign: Vec<NameRule> = rules
+        .iter()
+        .filter(|rule| !rule.servers.iter().copied().any(owner::is_forwarder))
+        .cloned()
+        .collect();
+    let seen = vpns::windows(&tunnels(&adapters), &destinations(&table), &foreign);
+    for (rule, claim) in foreign.iter().zip(seen.claims) {
+        if let Some((interface, owner)) = claim
+            && let Some(at) = rules.iter().position(|known| known == rule)
+            && let Some(resolver) = &mut resolvers[at]
+        {
+            resolver.interface = interface_text(&interface);
+            resolver.owner = owner;
+        }
+    }
+    host.vpns = seen.vpns;
+    host.conflict = seen.conflict;
+    host.incomplete |= !seen.whole;
     host.resolvers = adapters
         .into_values()
         .filter_map(|adapter| adapter.dns)
-        .chain(name_rules())
+        .chain(resolvers.into_iter().flatten())
         .collect();
     Some(host)
+}
+
+/// What the controller's detection needs of the adapters that are up and not
+/// MasterVPN's.
+fn tunnels(adapters: &HashMap<u64, Adapter>) -> Vec<other_vpn::Adapter> {
+    let drivers = drivers();
+    adapters
+        .values()
+        .filter(|adapter| {
+            adapter.up
+                && owner::windows::interface(&adapter.name, &adapter.description)
+                    != Some(HostOwner::MasterVpn)
+        })
+        .map(|adapter| other_vpn::Adapter {
+            driver: drivers
+                .get(&adapter.about.guid.to_ascii_lowercase())
+                .cloned(),
+            ..adapter.about.clone()
+        })
+        .collect()
+}
+
+/// The driver of every installed network device, by its adapter's GUID in
+/// lower case.
+fn drivers() -> HashMap<String, String> {
+    let Some(class) = Key::open(HKEY_LOCAL_MACHINE, &wide(other_vpn::DEVICE_CLASS)) else {
+        return HashMap::new();
+    };
+    class
+        .subkeys()
+        .iter()
+        .filter_map(|device| {
+            let guid = class.text(device, "NetCfgInstanceId", RRF_RT_REG_SZ)?;
+            let driver = class
+                .text(device, "ComponentId", RRF_RT_REG_SZ)
+                .or_else(|| class.text(device, "MatchingDeviceId", RRF_RT_REG_SZ))
+                .filter(|driver| !driver.is_empty())?;
+            Some((guid.to_ascii_lowercase(), driver))
+        })
+        .collect()
+}
+
+fn destinations(table: &[MIB_IPFORWARD_ROW2]) -> Vec<(u32, IpNet)> {
+    table
+        .iter()
+        .filter_map(|row| {
+            let address = ip(&row.DestinationPrefix.Prefix)?;
+            let network = IpNet::new(address, row.DestinationPrefix.PrefixLength).ok()?;
+            Some((row.InterfaceIndex, network))
+        })
+        .collect()
 }
 
 /// The routing table of a family, or of both for `AF_UNSPEC`.
@@ -78,6 +152,8 @@ struct Adapter {
     metrics: [u32; 2],
     up: bool,
     dns: Option<HostResolver>,
+    /// As the controller sees it, without its driver.
+    about: other_vpn::Adapter,
 }
 
 /// The adapter is unknown when it is hidden or went away since.
@@ -142,7 +218,7 @@ pub(crate) fn ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
 
 /// Adapters by LUID, disconnected ones included.
 fn adapters() -> Option<HashMap<u64, Adapter>> {
-    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size = 32 * 1024u32;
     // The list may grow between two calls.
     for _ in 0..3 {
@@ -185,7 +261,32 @@ unsafe fn listed(mut next: *const IP_ADAPTER_ADDRESSES_LH) -> HashMap<u64, Adapt
                 servers.extend(socket_address(&entry.Address));
                 server = entry.Next;
             }
+            let mut addresses = Vec::new();
+            let mut address = adapter.FirstUnicastAddress.cast_const();
+            while let Some(entry) = address.as_ref() {
+                if addresses.len() == MAX_ENTRIES {
+                    break;
+                }
+                addresses.extend(socket_address(&entry.Address));
+                address = entry.Next;
+            }
             let suffix = wide_text(adapter.DnsSuffix);
+            // SAFETY of the union: the IPv4 index is plain data; without IPv4
+            // it is 0 and IPv6's names the adapter.
+            let index = match adapter.Anonymous1.Anonymous.IfIndex {
+                0 => adapter.Ipv6IfIndex,
+                index => index,
+            };
+            let about = other_vpn::Adapter {
+                index,
+                name: name.clone(),
+                guid: ansi_text(adapter.AdapterName),
+                kind: adapter.IfType,
+                driver: None,
+                addresses,
+                dns: servers.clone(),
+                suffix: suffix.clone(),
+            };
             let up = adapter.OperStatus == IfOperStatusUp;
             let owner = owner::windows::interface(&name, &description);
             let dns = up
@@ -203,6 +304,7 @@ unsafe fn listed(mut next: *const IP_ADAPTER_ADDRESSES_LH) -> HashMap<u64, Adapt
                     metrics: [adapter.Ipv4Metric, adapter.Ipv6Metric],
                     up,
                     dns,
+                    about,
                 },
             );
         }
@@ -234,6 +336,18 @@ unsafe fn socket_address(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
 
 /// # Safety
 /// `text`, unless null, is NUL-terminated.
+unsafe fn ansi_text(text: *const u8) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: as the caller vouches.
+    unsafe { std::ffi::CStr::from_ptr(text.cast()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// # Safety
+/// `text`, unless null, is NUL-terminated.
 unsafe fn wide_text(text: *const u16) -> String {
     if text.is_null() {
         return String::new();
@@ -251,13 +365,10 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// The Name Resolution Policy Table: rules of this computer and of a group
-/// policy. Both are readable by every user.
-fn name_rules() -> Vec<HostResolver> {
-    const TABLES: [&str; 2] = [
-        r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig",
-        r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig",
-    ];
-    TABLES
+/// policy. Both are readable by every user. Each as shown, unless nothing of
+/// it can be, and as the controller judges it.
+fn name_rules() -> Vec<(Option<HostResolver>, NameRule)> {
+    [other_vpn::NAME_RULES, other_vpn::POLICY_NAME_RULES]
         .into_iter()
         .filter_map(|table| Key::open(HKEY_LOCAL_MACHINE, &wide(table)))
         .flat_map(|table| {
@@ -269,17 +380,14 @@ fn name_rules() -> Vec<HostResolver> {
                     let servers = table
                         .text(rule, "GenericDNSServers", RRF_RT_REG_SZ)
                         .unwrap_or_default();
-                    resolver(
+                    let rule = NameRule::parse(&names, &servers)?;
+                    let shown = resolver(
                         None,
-                        servers
-                            .split(['\0', ';', ',', ' '])
-                            .filter_map(|server| server.parse().ok()),
-                        names
-                            .split('\0')
-                            .filter(|name| !name.is_empty())
-                            .map(|name| (name.to_owned(), true)),
+                        rule.servers.iter().copied(),
+                        rule.names.iter().map(|name| (name.clone(), true)),
                         HostOwner::Unknown,
-                    )
+                    );
+                    Some((shown, rule))
                 })
                 .collect::<Vec<_>>()
         })
