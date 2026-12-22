@@ -11,6 +11,7 @@
 #   remote-access-peer.sh rekey NAME      rekey connection NAME (eap, cert, psk, l2tp) from the server
 #   remote-access-peer.sh spis            the SPIs of the servers' IPsec SAs, on one line
 #   remote-access-peer.sh wg-peer         the WireGuard server forgets the client's last handshake
+#   remote-access-peer.sh mppe 128|40|none   the encryption the PPTP server takes from now on
 #   remote-access-peer.sh router on|off   namespace mode: the servers' far address and the
 #                                         "internet" lie behind a NAT router with two uplinks
 #   remote-access-peer.sh uplink a|b v4|v6|dual|none [HOST]   the client leaves by this uplink alone,
@@ -385,10 +386,7 @@ debug
 logfile $dir/pppd.log
 auth
 CONF
-  cat > "$dir/options.pptpd" <<CONF
-$(cat "$dir/options.ppp")
-require-mppe-128
-CONF
+  mppe 128
   # One instance per address, each with its own client range in 10.202.0.0/24.
   local first=100 name
   for address in $l2tp_addrs; do
@@ -516,6 +514,16 @@ OVPN
       "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"
   fi
   echo "peer up: server $server_ip ($server_name) user $user; state in $dir"
+}
+
+# pptpd starts a pppd with these options for each call.
+mppe() {
+  local options=require-mppe-128
+  case $1 in
+  40) options=$'require-mppe-40\nnomppe-128' ;;
+  none) options=nomppe ;;
+  esac
+  { cat "$dir/options.ppp"; echo "$options"; } > "$dir/options.pptpd"
 }
 
 # The WireGuard server knows the client afresh. A server remembers the newest handshake time and
@@ -734,5 +742,9 @@ uplink)
   uplink "$2" "$3" "${4:-2}"
   ;;
 wg-peer) wg_peer ;;
-*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer" >&2; exit 2 ;;
+mppe)
+  [[ $EUID -eq 0 && ${2:-} =~ ^(128|40|none)$ ]] || { echo "usage (as root): $0 mppe 128|40|none" >&2; exit 2; }
+  mppe "$2"
+  ;;
+*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
 esac

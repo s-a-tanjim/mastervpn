@@ -263,6 +263,7 @@ cargo build -p mastervpn-service --locked
 | `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
 | `host-network-smoke.py run`, then `arm-reboot`, `after-reboot` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
 | `remote-access-smoke.py` with `remote-access-peer.sh up` | Every protocol against servers in namespaces: leaks, split DNS, a NAT router, changing uplinks, a frozen controller ([cases](remote-access.md#qualification)) |
+| `remote-access-smoke.py --server chr --router openwrt` with `independent-peer.py up` | The same against [servers and a router that are not ours](remote-access.md#independent-servers) |
 | `openvpn-guard-smoke.sh`, `openvpn-tun-smoke.sh` | Socket approval; real TUN through Core |
 | `desktop-lab.sh <controller> [desktop]` | Interactive lab desktop in a NAT'd namespace |
 

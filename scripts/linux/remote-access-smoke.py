@@ -7,11 +7,14 @@ Run as root in the disposable VM with the installed controller and the peer up:
     remote-access-smoke.py [--protocol P] [--case C]   # default: every protocol and case
     remote-access-smoke.py --nat             # the IPsec protocols again, as behind a NAT router
     remote-access-smoke.py --suspend --case suspend   # suspends the VM; needs a wake-up timer
+    remote-access-smoke.py --server chr --router openwrt   # servers that are not ours: independent-peer.py
     remote-access-smoke.py --list
 
 Each case connects through the controller's IPC, checks routing, DNS, the traffic
 guard and cleanup, and prints one PASS or FAIL line with the reason, or SKIP with
-what the VM lacks. More cases: split_dns_cases.py and router_cases.py.
+what the VM or the server lacks. More cases: split_dns_cases.py, router_cases.py and
+independent_cases.py. With --server chr, RouterOS's log of each case is kept in
+/var/tmp/mastervpn-lab/logs.
 """
 import argparse
 import base64
@@ -20,6 +23,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -28,6 +32,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import independent_cases  # noqa: E402
+import independent_servers  # noqa: E402
 import ipc_client  # noqa: E402
 import router_cases  # noqa: E402
 import split_dns_cases  # noqa: E402
@@ -46,7 +52,12 @@ INTERNET = "http://203.0.113.10/"
 INTERNET6 = "http://[2001:db8:113::10]/"
 DIRECT_EXIT, TUNNEL_EXIT, TUNNEL_EXIT6 = "exit=172.31.3.1", "exit=172.31.4.1", "exit=2001:db8:4::1"
 CONNECT_TIMEOUT = 120
-PEER_SCRIPT = Path(__file__).resolve().parent / "remote-access-peer.sh"
+# The direct exit behind the router.
+ROUTED_EXIT = "exit=172.31.8.1"
+PEER_SCRIPT = ["bash", str(Path(__file__).resolve().parent / "remote-access-peer.sh")]
+INDEPENDENT_SCRIPT = [sys.executable, str(Path(__file__).resolve().parent / "independent-peer.py")]
+SERVER_KIND, ROUTER_KIND = "peer", "peer"
+SERVER_LOGS = Path("/var/tmp/mastervpn-lab/logs")
 # The servers' connection for each profile, as remote-access-peer.sh names them.
 SERVER_CONNECTION = {"ikev2-eap": "eap", "ikev2-cert": "cert", "ikev2-psk": "psk", "l2tp": "l2tp"}
 NAT = False
@@ -95,13 +106,15 @@ PROFILES = {
     "sstp": lambda: (sstp(), USER, PASSWORD),
     "wireguard": lambda: (pem("wg-client.conf"), "", ""),
     "openvpn": lambda: (pem("openvpn-client.ovpn"), USER, PASSWORD),
+    "openvpn-tcp": lambda: (pem("openvpn-tcp-client.ovpn"), USER, PASSWORD),
 }
 # The tunnels that carry IPv6 here, which can also reach their server over it.
 IPV6 = {"ikev2-eap", "ikev2-cert", "ikev2-psk", "wireguard", "openvpn"}
 # What each protocol sends outside its tunnel: (protocol, port). IPsec is always inside UDP 4500.
 CARRIERS = {**dict.fromkeys(["ikev2-eap", "ikev2-cert", "ikev2-psk", "l2tp"], [("udp", 500), ("udp", 4500)]),
             "pptp": [("tcp", 1723), ("47", 0)], "sstp": [("tcp", 443)],
-            "wireguard": [("udp", 51820)], "openvpn": [("udp", 1194)]}
+            "wireguard": [("udp", 51820)], "openvpn": [("udp", 1194)],
+            "openvpn-tcp": [("tcp", 1194)]}
 
 
 def carriers(case, address):
@@ -113,7 +126,7 @@ def source_at(case, address):
     source = PROFILES[case]()[0]
     if case == "wireguard":
         return source.replace(f"Endpoint = {SERVER}:", f"Endpoint = {f'[{address}]' if ':' in address else address}:")
-    if case == "openvpn":
+    if case.startswith("openvpn"):
         source = source.replace("proto udp\n", "proto udp6\n") if ":" in address else source
         return source.replace(f"remote {SERVER} ", f"remote {address} ")
     return source if case == "sstp" else json.dumps({**json.loads(source), "server": address})
@@ -130,8 +143,11 @@ def sh(*command, check=False, timeout=20):
 
 
 def peer(*arguments):
-    """Runs a command of the lab server script."""
-    return sh("bash", str(PEER_SCRIPT), *arguments, check=True)
+    """Runs a command of the lab's server script."""
+    if (SERVER_KIND, ROUTER_KIND) == ("peer", "peer"):
+        return sh(*PEER_SCRIPT, *arguments, check=True)
+    # It signs in to another VM, and `rekey` waits for RouterOS.
+    return sh(*INDEPENDENT_SCRIPT, *arguments, check=True, timeout=300)
 
 
 def vm_card():
@@ -172,7 +188,9 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, d
     sign_in = {"username": user if username is None else username, "password": secret if password is None else password}
     if case == "wireguard":
         return send({"type": "connect", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f32", "profileRevision": 1, **common})
-    if case == "openvpn":
+    if case.startswith("openvpn"):
+        if dns is None and SERVER_KIND == "chr":
+            dns = {"split": False, "blockAppDns": False, "servers": ["10.200.0.2"]}
         return send({"type": "connectOpenVpn", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f33", "profileRevision": 1,
                      "configuration": {**common, **sign_in, "remote": 0}})
     return send({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
@@ -621,7 +639,14 @@ def resolved(address):
 
 def case_other_name(case):
     """A certificate the profile's CA vouches for, but for another server."""
-    refused_with(case, "certificateRejected", source=sstp(SSTP_OTHER_NAME))
+    if SERVER_KIND == "peer":
+        refused_with(case, "certificateRejected", source=sstp(SSTP_OTHER_NAME))
+        return
+    peer("certificate", "other-name")
+    try:
+        refused_with(case, "certificateRejected")
+    finally:
+        peer("certificate", "server")
 
 
 def case_relay(case):
@@ -713,6 +738,7 @@ CASES = {
     "far-server": case_far_server,
     **split_dns_cases.CASES,
     **router_cases.CASES,
+    **independent_cases.CASES,
 }
 # Cases that need something the profile lacks are skipped for it.
 APPLIES = {
@@ -728,24 +754,41 @@ APPLIES = {
     "far-server": {"sstp"},
     "router-full-v6": IPV6,
     "roam-to-v6": IPV6,
+    **independent_cases.APPLIES,
 }
 
 
 def needs(protocol):
     """Raises Skip without the protocol's server or a controller that offers it."""
-    file = {"wireguard": "wg-client.conf", "openvpn": "openvpn-client.ovpn"}.get(protocol)
+    file = {"wireguard": "wg-client.conf", "openvpn": "openvpn-client.ovpn", "openvpn-tcp": "openvpn-tcp-client.ovpn"}.get(protocol)
     if file and not (PEER / file).exists():
         raise Skip(f"the lab server has no {protocol} (is it installed?)")
 
 
+def keep_server_log(label):
+    """Keeps what RouterOS logged during the case, and prints what it says about SSTP's TLS and binding."""
+    try:
+        log = peer("log")
+    except RuntimeError as error:
+        print(f"    no log from RouterOS: {error}")
+        return
+    SERVER_LOGS.mkdir(parents=True, exist_ok=True)
+    (SERVER_LOGS / f"{label.replace('/', '-')}.log").write_text(log)
+    if label.startswith("sstp/"):
+        for line in [line for line in log.splitlines() if re.search("bind|crypto|tls|ssl|certificate", line, re.IGNORECASE)][:6]:
+            print(f"    RouterOS: {line.strip()[:200]}")
+
+
 def main():
-    global NAT, SUSPEND
+    global NAT, SUSPEND, SERVER_KIND, ROUTER_KIND, ROUTED_EXIT
     parser = argparse.ArgumentParser()
     parser.add_argument("--protocol", action="append", choices=list(PROFILES), help="default: all")
     parser.add_argument("--case", action="append", choices=list(CASES), help="default: all")
     parser.add_argument("--nat", action="store_true",
                         help="the servers see the client as behind a NAT router; default: the IPsec protocols' traffic cases")
     parser.add_argument("--suspend", action="store_true", help="let the case `suspend` suspend this VM for a minute")
+    parser.add_argument("--server", choices=["peer", "chr"], default="peer", help="which servers independent-peer.py runs")
+    parser.add_argument("--router", choices=["peer", "openwrt"], default="peer", help="which router it runs")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
     if args.list:
@@ -754,8 +797,18 @@ def main():
         return 0
     if os.geteuid():
         sys.exit("run as root")
-    NAT, SUSPEND = args.nat, args.suspend
-    protocols = args.protocol or (list(SERVER_CONNECTION) if NAT else list(PROFILES))
+    NAT, SUSPEND, SERVER_KIND, ROUTER_KIND = args.nat, args.suspend, args.server, args.router
+    serving = sh(*INDEPENDENT_SCRIPT, "serving").strip()
+    if serving != f"{SERVER_KIND} {ROUTER_KIND}":
+        print(f"SKIP everything: independent-peer.py runs `{serving}`, not `{SERVER_KIND} {ROUTER_KIND}`")
+        return 3
+    if NAT and SERVER_KIND != "peer":
+        parser.error("--nat is a trick of our own servers: use the router-full case")
+    if SERVER_KIND == "chr":
+        IPV6.discard("openvpn")
+    if ROUTER_KIND == "openwrt":
+        ROUTED_EXIT = f"exit={independent_cases.OPENWRT}"
+    protocols = args.protocol or (list(SERVER_CONNECTION) if NAT else [name for name in PROFILES if name != "openvpn-tcp" or SERVER_KIND == "chr"])
     cases = args.case or (["connect", "full", "server-down", "transfer", "rekey"] if NAT else list(CASES))
     peer("outage", "off")
     peer("router", "off")
@@ -777,6 +830,9 @@ def run(protocols, cases):
                 continue
             label = f"{protocol}/{case}"
             print(f"== {label}", flush=True)
+            if reason := independent_servers.limit(SERVER_KIND, ROUTER_KIND, protocol, case):
+                print(f"SKIP {label}: {reason}", flush=True)
+                continue
             if status()["phase"] != "disconnected":
                 print("    (disconnecting a session left by an earlier run)")
                 disconnect()
@@ -784,6 +840,8 @@ def run(protocols, cases):
             try:
                 with resolved(SERVER) if protocol == "sstp" else contextlib.nullcontext():
                     needs(protocol)
+                    if SERVER_KIND == "chr":
+                        peer("select", protocol, case)
                     run_case = CASES[case]
                     # The cases of the other modules get this one: its servers, helpers and checks.
                     run_case(protocol) if run_case.__module__ == __name__ else run_case(LAB, protocol)
@@ -797,6 +855,8 @@ def run(protocols, cases):
                     disconnect()
                 except Exception:  # noqa: BLE001
                     pass
+            if SERVER_KIND == "chr":
+                keep_server_log(label)
     return failures
 
 

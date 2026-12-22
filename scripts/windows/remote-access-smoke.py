@@ -14,7 +14,13 @@ remote-access-peer.sh. Windows trusts IKEv2 and SSTP servers by its own
 root store only, so the harness imports ca.pem into LocalMachine\\Root for the run
 (and removes it at the end). The lab VM routes its "internet" through the server:
 a default route on the lab NIC that wins over the management NIC's.
-Prints one PASS or FAIL line per case, or SKIP with what the VM lacks.
+Prints one PASS or FAIL line per case, or SKIP with what the VM or the server lacks.
+
+    python remote-access-smoke.py --server chr --peer "sudo RA_MODE=vm python3 /home/lab/independent-peer.py"
+
+runs the cases against MikroTik CHR beside the lab server, and --router openwrt with OpenWrt as this
+VM's gateway (router-vms.py, ../linux/independent-peer.py). They need independent_servers.py beside
+this file; RouterOS's log of each case is kept in the lab directory.
 """
 import argparse
 import hashlib
@@ -29,6 +35,10 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "linux")]
+import independent_servers  # noqa: E402
 
 PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control"
 SERVER = "172.31.1.2"
@@ -69,6 +79,7 @@ LAB = Path(".")
 SSH = []
 PEER = ""
 NAT = False
+SERVER_KIND, ROUTER_KIND = "peer", "peer"
 # The servers' connection for each profile, as remote-access-peer.sh names them.
 SERVER_CONNECTION = {"ikev2-eap": "eap", "l2tp": "l2tp"}
 # Name lookups of every kind: DNS, DNS over TLS, mDNS, LLMNR.
@@ -192,6 +203,8 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, s
                         "source": source_json, "allowBootstrapDns": False, "allowLan": allow_lan,
                         "destinations": destinations, "domains": domains, "dns": dns})["connection"]
     if case.startswith("openvpn"):
+        if dns is None and SERVER_KIND == "chr":
+            dns = {"split": False, "blockAppDns": False, "servers": [RESOLVER]}
         return request({"type": "connectOpenVpn", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f33", "profileRevision": 1,
                         "configuration": {"source": source_json, "remote": 0, "allowLan": allow_lan,
                                           "destinations": destinations, "domains": domains, "dns": dns,
@@ -881,7 +894,14 @@ def case_untrusted_ca(case):
 
 def case_other_name(case):
     """A trusted certificate for another server's name is rejected."""
-    refused_with(case, "certificateRejected", source=sstp(SSTP_OTHER_NAME))
+    if SERVER_KIND == "peer":
+        refused_with(case, "certificateRejected", source=sstp(SSTP_OTHER_NAME))
+        return
+    peer("certificate other-name")
+    try:
+        refused_with(case, "certificateRejected")
+    finally:
+        peer("certificate server")
 
 
 def case_revocation(case):
@@ -1173,7 +1193,7 @@ def case_rekey(case):
     page = fetch(INTERNET)
     expect(page.startswith(TUNNEL_PREFIX[case]), f"not through the tunnel before the rekey: {page!r}")
     before, retries = peer("spis").strip(), current["retryCount"]
-    print("    " + " / ".join(peer(f"rekey {SERVER_CONNECTION[case]}").split("\n"))[:200])
+    print("    " + " / ".join(peer(f"rekey {SERVER_CONNECTION[case]}", timeout=300).split("\n"))[:200])
     changed, deadline = False, time.time() + 40
     while time.time() < deadline:
         current = status()
@@ -1244,7 +1264,9 @@ def lab_arguments(parser):
     parser.add_argument("--lab-dir", default=r"C:\py\lab")
     parser.add_argument("--ssh", default=r"ssh -i C:\py\labkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ConnectTimeout=8 -o BatchMode=yes lab@172.31.1.2")
     parser.add_argument("--peer", default="sudo RA_MODE=vm bash /home/lab/remote-access-peer.sh",
-                        help="how the server runs remote-access-peer.sh")
+                        help="how the server runs remote-access-peer.sh or independent-peer.py")
+    parser.add_argument("--server", choices=["peer", "chr"], default="peer", help="which servers independent-peer.py set up")
+    parser.add_argument("--router", choices=["peer", "openwrt"], default="peer", help="the gateway of this VM's lab card")
 
 
 def use_lab(args, nat=False):
@@ -1252,21 +1274,31 @@ def use_lab(args, nat=False):
     global LAB, SSH, PEER, NAT, HOSTS_BASELINE
     LAB, SSH, PEER, NAT = Path(args.lab_dir), args.ssh.split(), args.peer, nat
     HOSTS_BASELINE = HOSTS.read_text(errors="replace")
+    use_kinds(args.server, args.router)
+
+
+def use_kinds(server_kind, router_kind):
+    """The addresses of the servers and the router. The CHR translates its clients to its own address."""
+    global SERVER_KIND, ROUTER_KIND, SERVER, FAR, TUNNEL_PREFIX, LAB_GATEWAY, DIRECT_EXIT
+    SERVER_KIND, ROUTER_KIND = server_kind, router_kind
+    if server_kind == "chr":
+        SERVER, FAR = independent_servers.VM_ADDRESS, independent_servers.VM_FAR
+        TUNNEL_PREFIX = dict.fromkeys(TUNNEL_PREFIX, f"exit={SERVER}")
+    if router_kind == "openwrt":
+        LAB_GATEWAY = independent_servers.OPENWRT_VM["lan"][0]
+        DIRECT_EXIT = f"exit={independent_servers.OPENWRT_VM['wan'][0]}"
 
 
 def prepare(args, nat=False):
     """Checks the lab and readies it for a run: the server's outage and NAT switches, the lab name
     in the hosts file and the lab CA among the trusted roots (`trust("off")` at the end)."""
-    global HOSTS_BASELINE
     use_lab(args, nat)
+    if (SERVER_KIND, ROUTER_KIND) != ("peer", "peer") and peer("serving").strip() != f"{SERVER_KIND} {ROUTER_KIND}":
+        sys.exit(f"SKIP everything: the lab server does not run `{SERVER_KIND} {ROUTER_KIND}`: independent-peer.py up")
     peer("outage off")
     peer("nat on" if NAT else "nat off")
     # The lab's name resolves through the hosts file, which a session must leave as it found it.
-    text = HOSTS.read_text(errors="replace")
-    if NAME not in text:
-        with HOSTS.open("a") as hosts:
-            hosts.write(("" if text.endswith("\n") else "\n") + f"{SERVER} {NAME}\n")
-    HOSTS_BASELINE = HOSTS.read_text(errors="replace")
+    point_name(SERVER)
     # The lab itself must be sound, or failures blame the product: a clock apart from the server's
     # makes its certificate invalid, and without the direct route every leak check is blind.
     clock = ""
@@ -1295,6 +1327,8 @@ def main():
         print("protocols:", *PROFILES)
         print("cases:", *CASES)
         return 0
+    if args.nat and args.server != "peer":
+        parser.error("--nat is a trick of our own servers: use --router openwrt with far-server")
     protocols = args.protocol or (list(SERVER_CONNECTION) if args.nat else list(PROFILES))
     cases = args.case or (["connect", "full", "server-down", "transfer", "rekey"] if args.nat else list(CASES))
     prepare(args, args.nat)
@@ -1305,11 +1339,16 @@ def main():
                 continue
             label = f"{protocol}/{case}"
             print(f"== {label}", flush=True)
+            if reason := independent_servers.limit(SERVER_KIND, ROUTER_KIND, protocol, case):
+                print(f"SKIP {label}: {reason}", flush=True)
+                continue
             try:
                 if status()["phase"] != "disconnected":
                     print("    (disconnecting a session left by an earlier run)")
                     disconnect()
                     time.sleep(2)
+                if SERVER_KIND == "chr":
+                    peer(f"select {protocol} {case}")
                 CASES[case](protocol)
                 print(f"PASS {label}", flush=True)
             except Skip as reason:
@@ -1322,6 +1361,8 @@ def main():
                 except Exception:  # noqa: BLE001
                     pass
                 restore_server()
+            if SERVER_KIND == "chr":
+                (LAB / f"chr-{protocol}-{case}.log").write_text(peer("log", check=False), encoding="utf-8")
     trust("off")
     if NAT:
         peer("nat off", check=False)

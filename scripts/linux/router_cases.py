@@ -15,7 +15,6 @@ import time
 import lab_capture
 
 UPLINKS = ("ru0", "rv0")
-ROUTED_EXIT = "exit=172.31.8.1"
 FREEZE_SECONDS, LONG_FREEZE_SECONDS, CLOCK_JUMP = 20, 75, 8 * 3600
 # What a check may report only after something really changed the guard, routes or DNS.
 FALSE_ALARMS = {"protectionLost", "policyVerificationFailed", "cleanupIncomplete", "otherVpnChanged"}
@@ -28,11 +27,11 @@ def router(lab, case, family="dual"):
     lab.peer("router", "on")
     try:
         lab.peer("uplink", "a", family)
-        if case == "pptp" and (lab.PEER / "router-no-pptp").exists():
+        if case == "pptp" and lab.ROUTER_KIND == "peer" and (lab.PEER / "router-no-pptp").exists():
             raise lab.Skip("the kernel has no nf_nat_pptp, so the router cannot pass GRE")
         time.sleep(1)
         page = lab.fetch(lab.INTERNET)
-        lab.expect(page == ROUTED_EXIT, f"the internet page behind the router: {page!r}, expected {ROUTED_EXIT}")
+        lab.expect(page == lab.ROUTED_EXIT, f"the internet page behind the router: {page!r}, expected {lab.ROUTED_EXIT}")
         with lab.resolved(lab.FAR_SERVER) if case == "sstp" else contextlib.nullcontext():
             yield
     finally:
@@ -124,7 +123,7 @@ def router_full(lab, case, server):
             large_packets(lab, address)
         body = lab.download(lab.INSIDE_FILES + "big.bin")
         lab.expect(hashlib.sha256(body).hexdigest() == lab.fetch(lab.INSIDE_FILES + "big.sha256"), "the large download differs")
-        if case in lab.SERVER_CONNECTION:
+        if case in lab.SERVER_CONNECTION and lab.SERVER_KIND == "peer":
             before, watch = lab.peer("spis").strip(), Watch(lab)
             lab.peer("rekey", lab.SERVER_CONNECTION[case])
             time.sleep(5)
@@ -308,7 +307,7 @@ def case_resume_lockdown(lab, case):
             lab.expect(not left, f"left the uplinks under lockdown: {left[:4]}")
         finally:
             lockdown(lab, False)
-        lab.expect(lab.fetch(lab.INTERNET) == ROUTED_EXIT, "the direct path did not return after lockdown")
+        lab.expect(lab.fetch(lab.INTERNET) == lab.ROUTED_EXIT, "the direct path did not return after lockdown")
 
 
 def case_clock_jump(lab, case):

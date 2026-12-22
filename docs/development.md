@@ -182,11 +182,28 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 
 | Script | Cases |
 | --- | --- |
-| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, and every case over WireGuard and OpenVPN |
+| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard and OpenVPN |
+| The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
 | [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`) |
 | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `gateway-change`, `os-doh*` |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe and the data directory against other local users |
+
+**Independent servers.** On a Linux client VM, with `qemu-system-x86 freeradius openssh-client e2fsprogs wireguard-tools` installed and `freeradius` stopped:
+
+```sh
+sudo scripts/linux/independent-peer.py up --server chr --router openwrt
+sudo scripts/linux/remote-access-smoke.py --server chr --router openwrt
+sudo scripts/linux/independent-peer.py clean
+```
+
+For a Windows client VM, on the host and on the server VM (`RA_MODE=vm`):
+
+```sh
+scripts/windows/router-vms.py create chr && scripts/windows/router-vms.py start chr   # host
+sudo RA_MODE=vm python3 independent-peer.py up --server chr > up.log 2>&1              # server VM
+scripts/windows/router-vms.py clean                                                   # host, at the end
+```
 
 Changes to these need the platform's other smokes too, since every session uses them:
 

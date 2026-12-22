@@ -152,4 +152,4 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
 9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
-10. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants, and SSTP altogether, including the TLS version Windows agrees (the lab server logs it and refuses less than 1.2); see [remote access](remote-access.md#windows).
+10. RAS beyond the lab server: [other server software](remote-access.md#independent-servers), a real NAT router, certificate-chain and DNS variants, and SSTP altogether, including the TLS version Windows agrees (the lab server logs it and refuses less than 1.2); see [remote access](remote-access.md#windows).

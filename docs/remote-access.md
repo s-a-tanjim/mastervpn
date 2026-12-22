@@ -13,7 +13,7 @@ Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/s
 
 ## Qualification
 
-`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec, PPTP and SSTP (`sstp-peer.py`) servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. WireGuard and OpenVPN servers run beside them. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`; in namespace mode `router on|off` puts a NAT router with two uplinks before the client, `uplink a|b v4|v6|dual|none [HOST]` chooses one, and `wg-peer` makes the WireGuard server forget the client. Run only in disposable VMs.
+`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec, PPTP and SSTP (`sstp-peer.py`) servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. WireGuard and OpenVPN servers run beside them. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`; in namespace mode `router on|off` puts a NAT router with two uplinks before the client, `uplink a|b v4|v6|dual|none [HOST]` chooses one, and `wg-peer` makes the WireGuard server forget the client; `mppe 128|40|none` sets what the PPTP server takes. Run only in disposable VMs.
 
 - Linux: `scripts/linux/remote-access-smoke.py`, as root.
 - Windows: `scripts/windows/remote-access-smoke.py`, as LocalSystem (it imports the lab CA into the machine's roots and a hosts line for the server name, and reaches the server VM over SSH).
@@ -39,8 +39,32 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `roam-uplink`, `roam-same-link`, `roam-to-v6`, `roam-out-of-reach`, `link-down-3s`, `-30s`, `-75s` (Linux): another uplink, families, gateway or address, or none for a while. WireGuard stays connected through up to 30 s; the others may reconnect; out of retries, the session blocks. Nothing leaves either uplink meanwhile.
 - `resume`, `resume-changed`, `resume-lockdown`, `clock-jump` (Linux): the controller is frozen, or the clock jumps 8 h. That stands in for sleep as the controller sees it, not for what the kernel does. `suspend` (needs `--suspend`) puts the VM to sleep.
 - `gateway-change` (Windows): learned direct routes follow the network's new gateway. `os-doh`, `os-doh-split`, `os-doh-tunnel`: Windows' own DNS over HTTPS leaves only through the tunnel.
+- `no-encryption`, `weak-encryption` (PPTP on Linux): a server without MPPE, or with 40 bits only, is `unsupportedConfiguration`.
 
-Both platforms pass the cases up to `far-server`, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not yet run: the SSTP cases, WireGuard and OpenVPN on Linux, and every case after `far-server`. Not covered: a hardware NAT router, other server software, the installer and the desktop app (the harnesses drive the controller).
+Both platforms pass the cases up to `far-server`, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not yet run: the SSTP cases, WireGuard and OpenVPN on Linux, and every case after `far-server`. Not covered: a hardware NAT router, the installer and the desktop app (the harnesses drive the controller).
+
+### Independent servers
+
+What answers in the lab, and what does not come from this repository:
+
+| Protocol | `remote-access-peer.sh` | Beside it |
+| --- | --- | --- |
+| IKEv2, L2TP/IPsec | strongSwan, xl2tpd, pppd: also the client's own on Linux | MikroTik CHR |
+| PPTP | pptpd and pppd | MikroTik CHR |
+| SSTP | `sstp-peer.py`, ours | MikroTik CHR |
+| WireGuard | The Linux kernel, also the client's own on Linux | MikroTik CHR |
+| OpenVPN | OpenVPN 2 over UDP | MikroTik CHR, over UDP and TCP |
+| Router | A Linux namespace with the PPTP helper | OpenWrt with its default firewall, without that helper |
+
+[`independent-peer.py`](../scripts/linux/independent-peer.py) starts CHR (`--server chr`) and OpenWrt (`--router openwrt`) in the lab's place: under QEMU for a Linux client, as VirtualBox VMs ([`router-vms.py`](../scripts/windows/router-vms.py)) for a Windows one. Both `remote-access-smoke.py` take the same two options and run the same cases. Images are pinned by version and by the vendor's SHA-256, and another file is refused. Not yet run.
+
+- What RouterOS or OpenWrt cannot do is one table, `LIMITS` in [`independent_servers.py`](../scripts/linux/independent_servers.py); those cases print SKIP with the reason.
+- CHR's free licence sends at most 1 Mbit/s per card, so `transfer` takes 1 MiB there and says nothing about speed.
+- RouterOS signs EAP users in through RADIUS only; FreeRADIUS runs on the inside for it. It has no command to rekey: for `rekey` phase 2 lives 3 minutes.
+- `tls-versions` (SSTP with CHR): TLS 1.2 alone, then 1.3 alone. RouterOS's log of every case is kept; for SSTP the run prints its lines on TLS and the crypto binding.
+- With OpenWrt: `gre-through-nat` (PPTP) records whether a session comes up and that nothing leaks; `hairpin`: the server is on the client's own network behind OpenWrt's outer address; `small-path`: a 1400-byte line, with MSS clamping and without; `nat-rebind`: OpenWrt forgets a UDP flow after 10 s and gives it another port. Its IPv6 prefixes are routed to it statically, not delegated by DHCPv6.
+
+Windows Server RRAS is not available in this lab. It would add what CHR cannot: Microsoft's own SSTP and IKEv2 servers, the reference for the crypto binding and for Windows' proposals, and EAP through NPS. An evaluation VM needs 32 GB of disk at least, besides its ISO.
 
 ## Profiles
 
@@ -127,4 +151,4 @@ L2TP, PPTP and SSTP are offered on every Mac; IKEv2 only with the bundled charon
 - **Names.** Name rules, split DNS and Block app DNS run the [shared forwarder](macos.md#names) on the link. IKEv2 carries only its selectors, so a tunnel-ruled address outside the selection is held, and a map of names only is refused.
 - **Recovery.** `remote-access.json` records charon's PID and start time, the session directory and the L2TP service ID; Disconnect and `macos-restore-networking` remove them.
 
-Open: IKEv2 against a server on another host; PPTP against a real server (pptpd, Windows RRAS, MikroTik) and through NAT, where GRE often fails; SSTP, which has not run on a Mac at all; macOS L2TP picks its own IKEv1 proposals; whether the start options carry the secrets (a wrong shared secret may read as `peerUnreachable`); ESP behind NAT; sleep and wake.
+Open: IKEv2 against a server on another host; PPTP on a Mac against a real server (pptpd, Windows RRAS, MikroTik) and through NAT, where GRE often fails; SSTP, which has not run on a Mac at all; macOS L2TP picks its own IKEv1 proposals; whether the start options carry the secrets (a wrong shared secret may read as `peerUnreachable`); ESP behind NAT; sleep and wake.
