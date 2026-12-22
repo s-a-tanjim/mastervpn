@@ -193,6 +193,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     let config = config.ok_or(FailureCode::UnsupportedConfiguration)?;
                     config.profile().validate_at(std::time::SystemTime::now())
                         .map_err(|_| FailureCode::CertificateRejected)?;
+                    self.host.backend.set_other_vpns(config.other_vpns.clone());
+                    self.host.backend.pin_other_vpns().await.map_err(failure)?;
                     let target = config.prepare_target(
                         self.host.journal.record().is_none() && !self.host.guard_armed
                             && !self.host.retry_ready && self.host.engine.is_none() && self.host.tunnel.is_none(),
@@ -207,7 +209,6 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         self.host.dns_servers = config.dns_servers.clone();
                         self.host.policy = config.guard_policy(&target).map_err(failure)?;
                         self.host.backend.set_domains(config.domains.clone());
-                        self.host.backend.set_other_vpns(config.other_vpns.clone());
                         self.host.id = routing::session_id();
                         if self.host.engine.is_none() {
                             self.host.engine = Some((self.create)(config).map_err(failure)?);

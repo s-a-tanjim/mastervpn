@@ -15,6 +15,14 @@ pub const MAX_DESTINATIONS: usize = 256;
 pub const MAX_RESOLVER_ROUTES: usize = 16 + MAX_RESOLVERS * MAX_RESOLVER_SERVERS;
 /// Every prefix a session may route through the tunnel.
 pub const MAX_ROUTES: usize = MAX_DESTINATIONS + MAX_RESOLVER_ROUTES;
+/// Half of a family's Internet: what routes that much is an uplink, or a
+/// tunnel that carries the Internet. Networks sent direct by hand never take
+/// it below, and corporate or provider networks never reach it.
+const UPLINK_PART: u32 = 2;
+/// An eighth of it: too wide to stay reachable as another VPN's networks.
+/// Those of an organisation, or the published ranges of a large service,
+/// never add up to it.
+const WIDE_PART: u32 = 8;
 
 pub enum RouteSelection {
     Profile,
@@ -478,6 +486,12 @@ impl RoutePlan {
     /// Internet, or all of it except the LAN or a few excluded hosts. A split
     /// tunnel to corporate or provider networks stays far below this.
     fn carries_ipv4_internet(destinations: &[IpNet]) -> bool {
+        Self::takes_public_ipv4(destinations, UPLINK_PART)
+    }
+
+    /// Whether aggregated `destinations` hold at least one `part`th of the
+    /// public IPv4 addresses.
+    fn takes_public_ipv4(destinations: &[IpNet], part: u32) -> bool {
         let size = |prefix: &IpNet| 1u64 << (32 - u32::from(prefix.prefix_len()));
         let local: Vec<IpNet> = LOCAL_IPV4
             .iter()
@@ -504,12 +518,17 @@ impl RoutePlan {
                         .sum::<u64>()
             })
             .sum();
-        covered * 2 >= public
+        covered * u64::from(part) >= public
     }
 
     /// At least half of global unicast IPv6 (2000::/3) goes through the
     /// tunnel. A map that tunnels IPv6 but sends a local range direct keeps it.
     fn carries_ipv6_internet(destinations: &[IpNet]) -> bool {
+        Self::takes_public_ipv6(destinations, UPLINK_PART)
+    }
+
+    /// [`takes_public_ipv4`](Self::takes_public_ipv4) for 2000::/3.
+    fn takes_public_ipv6(destinations: &[IpNet], part: u32) -> bool {
         let global: IpNet = "2000::/3".parse().expect("constant network");
         let size = |prefix: &IpNet| 1u128 << (128 - u32::from(prefix.prefix_len()));
         let covered: u128 = destinations
@@ -525,7 +544,7 @@ impl RoutePlan {
                 }
             })
             .sum();
-        covered * 2 >= size(&global)
+        covered >= size(&global) / u128::from(part)
     }
 
     pub fn destinations(&self) -> &[IpNet] {
@@ -575,7 +594,8 @@ impl RoutePlan {
         &self.blocked
     }
 
-    /// Whether aggregated `prefixes` take most of either family's Internet.
+    /// Whether aggregated `prefixes` are an uplink's: they take most of either
+    /// family's Internet ([`UPLINK_PART`]).
     pub fn carries_internet(prefixes: &[IpNet]) -> bool {
         Self::carries_ipv4_internet(prefixes) || Self::carries_ipv6_internet(prefixes)
     }
@@ -587,6 +607,12 @@ impl RoutePlan {
             .filter_map(|text| text.parse().ok())
             .collect();
         Self::carries_internet(&IpNet::aggregate(&prefixes))
+    }
+
+    /// Whether aggregated `prefixes` are too wide to be another VPN's own
+    /// networks ([`WIDE_PART`]).
+    pub fn takes_internet_share(prefixes: &[IpNet]) -> bool {
+        Self::takes_public_ipv4(prefixes, WIDE_PART) || Self::takes_public_ipv6(prefixes, WIDE_PART)
     }
 
     fn mode(&self) -> crate::model::RoutingMode {

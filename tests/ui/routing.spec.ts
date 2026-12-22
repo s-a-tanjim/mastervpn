@@ -1015,6 +1015,17 @@ test("another VPN is a read-only exit with one remembered switch", async ({
           program: "tailscale" as const,
           destinations: [tailnet],
           everything: false,
+          tooWide: false,
+        },
+      ],
+      resolvers: [
+        {
+          interface: "tailscale0",
+          servers: ["198.51.100.100"],
+          domains: ["corp.example", "lab.example", "64.100.in-addr.arpa"].map(
+            (name) => ({ name, routeOnly: true }),
+          ),
+          owner: "tailscale" as const,
         },
       ],
     },
@@ -1029,8 +1040,15 @@ test("another VPN is a read-only exit with one remembered switch", async ({
   await expect(first.first()).toContainText("Own exit");
   await first.first().getByRole("button").click();
   await expect(first.first().getByRole("button")).toHaveCount(1);
+  // Its networks, then the names its DNS answers.
+  await expect(first.first().locator("li")).toHaveText([
+    tailnet,
+    "corp.example",
+    "lab.example",
+  ]);
   const exit = map.locator('.routing-exit[data-exit="other:tailscale0"]');
   await expect(exit).toContainText("Managed by Tailscale");
+  await expect(exit.locator("dd")).toHaveText("corp.example, lab.example");
   const reachable = exit.getByLabel("Reachable while connected");
   await expect(reachable).toBeChecked();
   await expect(exit).not.toContainText("Blocked while connected");
@@ -1099,6 +1117,7 @@ test("a blocked unknown VPN's networks are wired to where they go", async ({
             program: "unknown" as const,
             destinations: [network],
             everything: false,
+            tooWide: false,
           },
         ],
       };
@@ -1120,6 +1139,65 @@ test("a blocked unknown VPN's networks are wired to where they go", async ({
   ).toHaveText(/wg0.*Tunnel$/);
 });
 
+test("another VPN that is too wide is blocked and does not stop Connect", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.addInitScript(
+    (host) => {
+      window.__HOST_NETWORK__ = host;
+    },
+    {
+      ...hostNetwork(),
+      vpns: [
+        {
+          interface: "wg0",
+          program: "unknown" as const,
+          destinations: ["64.0.0.0/2"],
+          everything: false,
+          tooWide: true,
+        },
+      ],
+    },
+  );
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const exit = page
+    .getByRole("region", { name: "Routing map" })
+    .locator('.routing-exit[data-exit="other:wg0"]');
+  await expect(exit).toHaveAttribute("data-path", "blocked");
+  await expect(exit.locator(".routing-tag")).toHaveText(["Too wide"]);
+  const reachable = exit.getByLabel("Reachable while connected");
+  await expect(reachable).toBeDisabled();
+  await expect(reachable).not.toBeChecked();
+  // Without a choice to make, none is recorded, until its networks shrink.
+  const known = () => page.evaluate(() => window.__QUIT__.knownVpns);
+  expect(await known()).toEqual([]);
+  const setWide = (wide: boolean) =>
+    page.evaluate((wide) => {
+      window.__HOST_NETWORK__!.vpns[0].tooWide = wide;
+      window.__QUIT__.wake();
+    }, wide);
+  await setWide(false);
+  await expect(reachable).toBeChecked();
+  await expect(exit.locator(".routing-tag")).toHaveText(["New"]);
+  expect(await known()).toEqual([
+    { program: "unknown", interface: "wg0", reachable: true },
+  ]);
+  await setWide(true);
+  await expect(exit.locator(".routing-tag")).toHaveText(["Too wide"]);
+
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => window.__ROUTING_CALLS__[0]?.otherVpns))
+    .toEqual([]);
+});
+
 test("an exit node marks everything else and disables Connect in the same words", async ({
   page,
 }) => {
@@ -1137,6 +1215,7 @@ test("an exit node marks everything else and disables Connect in the same words"
           program: "tailscale" as const,
           destinations: ["100.64.0.0/10"],
           everything: true,
+          tooWide: false,
         },
       ],
     },

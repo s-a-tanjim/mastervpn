@@ -7,6 +7,7 @@ import type {
   KnownVpn,
 } from "./bindings/models";
 import {
+  claimedNames,
   loadBlockedVpns,
   otherVpns,
   storeReachable,
@@ -16,7 +17,7 @@ import {
   type BlockedVpns,
 } from "./other-vpns";
 import { failureLabel } from "./connection";
-import { OtherVpnExit } from "./views/OtherVpns";
+import { OtherVpnExit, OtherVpnRow } from "./views/OtherVpns";
 
 const vpn = (
   name: string,
@@ -27,6 +28,7 @@ const vpn = (
   program,
   destinations: ["198.51.100.0/24"],
   everything,
+  tooWide: false,
 });
 const host = (
   vpns: HostVpn[],
@@ -119,6 +121,10 @@ describe("other VPNs", () => {
     expect(wanted([], [])).toEqual([]);
     expect(wanted([], known, false)).toEqual([]);
     expect(wantedUnattended(null, [], known, true)).toEqual([]);
+    // Left reachable before its networks grew.
+    const [tailscale, ...others] = network.vpns;
+    const grown = host([{ ...tailscale, tooWide: true }, ...others]);
+    expect(wantedUnattended(grown, [], known, true)).toEqual(["wg1"]);
   });
 
   it("are asked for only as far as the controller takes them", () => {
@@ -133,6 +139,18 @@ describe("other VPNs", () => {
     expect(wantedVpns(otherVpns(many, [], false))).toEqual([]);
   });
 
+  it("are never asked for when too wide, nor take another's place", () => {
+    const [wide, ...rest] = ["a", "b", "c", "d", "e"].map((name) => vpn(name));
+    const all = otherVpns(
+      host([{ ...wide, tooWide: true }, ...rest]),
+      [],
+      true,
+    );
+    expect(all[0]).toMatchObject({ wanted: false, reachable: false });
+    expect(wantedVpns(all)).toEqual(["b", "c", "d", "e"]);
+    expect(loadBlockedVpns()).toEqual([]);
+  });
+
   it("show what the session holds, not the choice made since", () => {
     const [shown, late] = otherVpns(
       host([vpn("wg0"), vpn("wg1")]),
@@ -144,6 +162,8 @@ describe("other VPNs", () => {
           program: "unknown",
           reachable: true,
           changed: true,
+          nameCount: 1,
+          names: ["corp.example.com"],
         },
       ],
     );
@@ -151,8 +171,10 @@ describe("other VPNs", () => {
       wanted: false,
       reachable: true,
       changed: true,
+      claimed: { names: ["corp.example.com"], count: 1 },
     });
     expect(late).toMatchObject({ wanted: true, reachable: false });
+    expect(late.claimed).toBeUndefined();
   });
 });
 
@@ -197,7 +219,7 @@ describe("the exit", () => {
           ...otherVpns(host([vpn("wg0")]), [], true, [])[0],
           changed: true,
         }}
-        names={[]}
+        claimed={claimedNames([])}
         lit={false}
         connected
         onReachable={() => {}}
@@ -213,7 +235,7 @@ describe("the exit", () => {
     renderToStaticMarkup(
       <OtherVpnExit
         vpn={otherVpns(host([vpn("wg0")]), blocked, supported)[0]}
-        names={["corp.example.com"]}
+        claimed={claimedNames(["corp.example.com", "100.51.198.in-addr.arpa"])}
         lit={false}
         connected={false}
         onReachable={supported ? () => {} : undefined}
@@ -228,6 +250,54 @@ describe("the exit", () => {
     expect(html).toContain("corp.example.com");
     expect(html).not.toContain("Blocked while connected");
     expect(render(["interface:wg0"])).toContain("Blocked while connected");
+  });
+
+  it("cannot be switched on when too wide, and says so in one tag", () => {
+    const [wide] = otherVpns(
+      host([{ ...vpn("wg0"), tooWide: true }]),
+      [],
+      true,
+    );
+    const exit = (onReachable?: () => void) =>
+      renderToStaticMarkup(
+        <OtherVpnExit
+          vpn={wide}
+          claimed={claimedNames([])}
+          lit={false}
+          connected={false}
+          onReachable={onReachable}
+        />,
+      );
+    const html = exit(() => {});
+    expect(html).toMatch(/<button[^>]*aria-checked="false"[^>]*disabled=""/);
+    expect(html).toContain('data-path="blocked"');
+    expect(html.match(/routing-tag"/g)).toHaveLength(1);
+    expect(html).toContain('<span class="routing-tag">Too wide</span>');
+    // Without the switch the tag would explain nothing.
+    expect(exit()).toContain("Blocked while connected");
+  });
+
+  it("counts the names a session could not list", () => {
+    const names = ["a.example.com", "b.example.com", "c.example.com"];
+    const [wg0] = otherVpns(host([vpn("wg0")]), [], true);
+    const claimed = { names, count: 128 };
+    const html = renderToStaticMarkup(
+      <>
+        <OtherVpnExit vpn={wg0} claimed={claimed} lit={false} connected />
+        <OtherVpnRow
+          vpn={wg0}
+          claimed={claimed}
+          path="other"
+          via="Own exit"
+          lit={false}
+          open
+          onToggle={() => {}}
+        />
+      </>,
+    );
+    expect(html).toContain("a.example.com, b.example.com +126");
+    expect(html).toMatch(/data-kind="name"[^>]*>c\.example\.com</);
+    expect(html).toContain(">+125</li>");
   });
 
   it("has no switch where the controller cannot keep it reachable", () => {

@@ -213,6 +213,7 @@ fn vpns(links: &[Link], routes: &[HostRoute], rules: &[HostRule]) -> (Vec<HostVp
                 .map(ToString::to_string)
                 .collect(),
             everything: vpn.everything,
+            too_wide: vpn.too_wide,
         })
         .collect();
     (vpns, whole)

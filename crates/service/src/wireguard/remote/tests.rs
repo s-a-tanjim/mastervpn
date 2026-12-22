@@ -396,6 +396,40 @@ fn request(document: serde_json::Value) -> Configuration {
     .unwrap()
 }
 
+#[tokio::test]
+async fn an_exit_node_refuses_before_the_servers_name_is_looked_up() {
+    struct Never;
+    impl Factory for Never {
+        type Engine = FakeEngine;
+        fn create(&mut self, _: &Configuration) -> Result<FakeEngine, EngineError> {
+            panic!("a refused connection starts nothing")
+        }
+    }
+    let directory = Directory::new();
+    let mut backend = FakeBackend::default();
+    backend.fail_at = Some("pin_other_vpns");
+    let journal = Journal::open_remote(&directory.path).unwrap();
+    use mastervpn_core::connection::model::ProtectionMode;
+    let (mut platform, mut manager) =
+        RemotePlatform::new(1000, backend, journal, directory.path.clone(), Never).unwrap();
+    // A lookup would fail with another code.
+    platform.resolve = false;
+    let config = request(serde_json::json!({
+        "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+        "server": "vpn.example.com",
+        "ikev2": {"auth": "eapMschapv2"},
+    }));
+    let effect = manager
+        .connect(1000, profile(), ProtectionMode::WhileActive)
+        .unwrap()
+        .unwrap();
+    let (_cancel, cancelled) = watch::channel(false);
+    assert!(matches!(
+        platform.execute(&effect, Some(&config), cancelled).await,
+        Event::Failed(FailureCode::TailscaleExitNode)
+    ));
+}
+
 #[test]
 fn ikev2_connections_bind_their_sa_to_the_link_and_trust_only_the_profiles_authority() {
     let config = request(serde_json::json!({

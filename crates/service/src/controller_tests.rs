@@ -547,3 +547,189 @@ fn a_single_user_controller_never_accepts_root_or_the_shared_principal() {
     assert_eq!(controller.executor_owner(), 1000);
     assert!(controller.permits(1000) && !controller.permits(1001) && !controller.permits(0));
 }
+
+/// Every list at the limit its own validator sets, with the longest entries
+/// any platform reports.
+#[test]
+fn the_largest_status_fits_the_clients_reply_limit() {
+    use crate::{
+        names::state::{DirectServer, DomainState, LookupPolicy},
+        other_vpns::{MAX_DOMAINS, MAX_FOUND, OtherVpn, OtherVpns, Reachable},
+    };
+    use mastervpn_core::{
+        connection::{MAX_TRANSITIONS, model::*},
+        domain::{DomainExit, DomainRules, MAX_AUTOMATIC, lookup::MAX_RESOLVERS},
+        model::{DnsChoice, DnsResolver, Protocol, UnavailableProtocol, UnavailableReason},
+        other_vpn::{MAX_ALLOWED, OtherVpnProgram},
+        policy::RoutePlan,
+    };
+    let number = || u64::MAX.to_string();
+    let long = "a".repeat(63);
+    let names = |count: usize| -> Vec<String> {
+        (0..count)
+            .map(|n| format!("*.{n:063}.{long}.{long}.{}", &long[..61]))
+            .collect()
+    };
+    let address = |n: usize| -> std::net::IpAddr {
+        format!("2001:db8:ffff:ffff:ffff:ffff:ffff:{:x}", 0xff00 + n)
+            .parse()
+            .unwrap()
+    };
+
+    let choice = DnsChoice {
+        split: true,
+        resolvers: (0..MAX_RESOLVERS)
+            .map(|n| DnsResolver {
+                id: format!("{n:064}"),
+                addresses: vec![address(n).to_string()],
+                exit: DomainExit::Tunnel,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let state = DomainState::with_lookup(
+        DomainRules::none(&[]),
+        RoutePlan::from_destinations(&["198.51.100.0/24".parse().unwrap()]).unwrap(),
+        None,
+        LookupPolicy::from_choice(&choice).unwrap(),
+    );
+    state.set_tunnel_servers(&(0..16).map(address).collect::<Vec<_>>());
+    state.set_direct_servers(
+        (0..16)
+            .map(|n| DirectServer {
+                address: address(n),
+                index: 1,
+                // Windows allows 256 characters; one JSON escapes is longest.
+                interface: "\u{1}".repeat(256),
+            })
+            .collect(),
+    );
+    state.set_vpn_names(names(2 * MAX_AUTOMATIC));
+    state.set_network_names(names(2 * MAX_AUTOMATIC));
+
+    let interface = |n: usize| format!("a-long-name-{n:03}");
+    let others = OtherVpns::new((0..MAX_ALLOWED).map(interface).collect()).unwrap();
+    let found: Vec<OtherVpn> = (0..MAX_FOUND)
+        .map(|n| OtherVpn {
+            index: 7,
+            interface: interface(n),
+            program: OtherVpnProgram::Tailscale,
+            reachable: (n < MAX_ALLOWED).then(|| Reachable {
+                networks: vec!["198.51.100.0/24".parse().unwrap()],
+                resolvers: Vec::new(),
+            }),
+            domains: names(MAX_DOMAINS),
+        })
+        .collect();
+    assert!(found.iter().all(OtherVpn::valid));
+    others.pin(found);
+
+    let mut routing = DomainState::session_routing(state.routes(), Some(&state), &[]);
+    routing.destination_count = u32::MAX;
+    routing.domains = Some(DomainActivity {
+        patterns: u32::MAX,
+        tunnel_addresses: u32::MAX,
+        direct_addresses: u32::MAX,
+        withheld: u32::MAX,
+    });
+    routing.other_vpns = others.summary();
+    let dns = routing.dns.as_mut().unwrap();
+    assert_eq!(dns.vpn_names.len(), MAX_AUTOMATIC);
+    assert_eq!(dns.network_names.len(), MAX_AUTOMATIC);
+    assert_eq!(dns.added.len(), MAX_RESOLVERS);
+    dns.blocked = u32::MAX;
+    for server in dns.tunnel.iter_mut().chain(&mut dns.direct) {
+        (server.answered, server.failed) = (u32::MAX, u32::MAX);
+    }
+    for resolver in &mut dns.added {
+        (resolver.answered, resolver.failed) = (u32::MAX, u32::MAX);
+    }
+
+    let event = ConnectionTransition {
+        sequence: number(),
+        elapsed_millis: number(),
+        unix_millis: Some(number()),
+        phase: ConnectionPhase::AwaitingAuthentication,
+        protection: ProtectionState::Enforcing,
+        cleanup_required: false,
+        retry_count: u32::MAX,
+        failure: Some(FailureCode::EndpointResolutionFailed),
+    };
+    let connection = ConnectionSnapshot {
+        session: Some(SessionIdentity {
+            id: uuid::Uuid::max().to_string(),
+            profile_id: uuid::Uuid::max().to_string(),
+            profile_revision: u32::MAX,
+        }),
+        phase: event.phase,
+        protection: event.protection,
+        sequence: number(),
+        cleanup_required: false,
+        retry_count: u32::MAX,
+        failure: event.failure,
+        statistics: Some(TrafficStatistics {
+            sequence: number(),
+            elapsed_millis: number(),
+            connected_millis: number(),
+            received_bytes: number(),
+            sent_bytes: number(),
+            download_bytes_per_second: Some(number()),
+            upload_bytes_per_second: Some(number()),
+            totals_complete: false,
+            current: false,
+            handshake: Some(HandshakeStatistics {
+                handshaken_peers: u32::MAX,
+                peer_count: u32::MAX,
+                latest_unix_seconds: Some(number()),
+            }),
+            latency: Some(LatencyStatistics {
+                round_trip_micros: Some(u32::MAX),
+            }),
+            direct: Some(DirectTrafficStatistics {
+                received_bytes: number(),
+                sent_bytes: number(),
+                download_bytes_per_second: Some(number()),
+                upload_bytes_per_second: Some(number()),
+                totals_complete: false,
+            }),
+        }),
+        history: ConnectionHistory {
+            truncated: false,
+            events: vec![event; MAX_TRANSITIONS],
+        },
+        routing: Some(routing),
+    };
+    let all = [
+        Protocol::WireGuard,
+        Protocol::OpenVPN,
+        Protocol::IKEv2,
+        Protocol::L2TP,
+        Protocol::PPTP,
+    ];
+    let protocols = Availability {
+        available: all.to_vec(),
+        unavailable: all
+            .into_iter()
+            .map(|protocol| UnavailableProtocol {
+                protocol,
+                reason: UnavailableReason::UntrustedHelper {
+                    path: "/".repeat(256),
+                },
+            })
+            .collect(),
+    };
+    let reply = Response {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: u64::MAX,
+        result: Ok(Reply::Status(Box::new(super::status(
+            connection,
+            protocols,
+            u32::MAX,
+        )))),
+    };
+    let size = mastervpn_ipc::frame::encode(&reply).unwrap().len();
+    assert!(
+        size <= mastervpn_ipc::frame::MAX_REPLY_BYTES * 3 / 4,
+        "{size} bytes"
+    );
+}

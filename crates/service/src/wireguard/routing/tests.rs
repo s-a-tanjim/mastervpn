@@ -705,8 +705,25 @@ fn an_exit_node_conflicts_and_other_tunnels_are_found() {
     );
     assert_eq!(found[0].destinations.len(), 2);
     assert_eq!(inventory.exit_node(), Ok(()));
-    inventory.routes.push(unicast(52, 5, "::/0"));
-    assert_eq!(inventory.exit_node(), Err(EngineError::TailscaleExitNode));
+    for parts in [
+        &["::/0"][..],
+        &["2000::/3"],
+        &["0.0.0.0/1", "128.0.0.0/1"],
+        &["0.0.0.0/1", "128.0.0.0/2"],
+    ] {
+        let kept = inventory.routes.len();
+        for part in parts {
+            inventory.routes.push(unicast(52, 5, part));
+        }
+        assert_eq!(inventory.exit_node(), Err(EngineError::TailscaleExitNode));
+        assert!(inventory.other_vpns(&links)[0].everything);
+        inventory.routes.truncate(kept);
+    }
+    // Every private range is still a tailnet's own.
+    for own in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"] {
+        inventory.routes.push(unicast(52, 5, own));
+    }
+    assert_eq!(inventory.exit_node(), Ok(()));
 }
 
 #[test]

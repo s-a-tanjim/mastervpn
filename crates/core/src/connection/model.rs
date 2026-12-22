@@ -53,6 +53,9 @@ pub enum FailureCode {
     /// A VPN the request keeps reachable is not there, or not as a tunnel
     /// beside ours.
     OtherVpnChanged,
+    /// A VPN the request keeps reachable takes too many networks, or too
+    /// much of the Internet.
+    OtherVpnTooWide,
     ProtectionLost,
     CleanupIncomplete,
     ControllerStopped,
@@ -188,6 +191,13 @@ pub struct SessionOtherVpn {
     /// Its interface, networks or rules are not the ones pinned; what is new
     /// stays blocked until the next connection.
     pub changed: bool,
+    /// How many names its DNS answers, unless the map or the session holds
+    /// them; while it is blocked they have no answer.
+    pub name_count: u32,
+    /// Those names, as far as they fit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub names: Vec<String>,
 }
 
 /// Where the session sends name lookups.

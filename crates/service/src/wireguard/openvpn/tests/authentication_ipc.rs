@@ -16,7 +16,7 @@ async fn exchange(controller: &Controller, uid: u32, version: u16, command: Comm
     let request = frame::read(&mut message.as_slice()).await.unwrap();
     let reply = controller.handle(uid, request).await;
     let encoded = frame::encode(&reply).unwrap();
-    let reply: Response = frame::read_bounded(&mut encoded.as_slice(), frame::MAX_STATUS_BYTES)
+    let reply: Response = frame::read_bounded(&mut encoded.as_slice(), frame::MAX_REPLY_BYTES)
         .await
         .unwrap();
     assert_eq!(

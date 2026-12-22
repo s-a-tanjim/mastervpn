@@ -514,6 +514,7 @@ describe("now and after", () => {
       program,
       destinations: [],
       everything: false,
+      tooWide: false,
     });
     const network = host(
       [

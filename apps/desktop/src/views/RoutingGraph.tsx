@@ -42,7 +42,12 @@ import {
 } from "../host-routes";
 import { failureLabel } from "../connection";
 import { loadAllowLan } from "../lan-access";
-import { reachableVpns, vpnConflict, type OtherVpn } from "../other-vpns";
+import {
+  claimedNames,
+  reachableVpns,
+  vpnConflict,
+  type OtherVpn,
+} from "../other-vpns";
 import { serverAssignsDns } from "../profile";
 import {
   BLOCKED,
@@ -393,6 +398,8 @@ export function RoutingGraph({
       .filter((resolver) => resolver.interface === vpn.interface)
       .flatMap((resolver) => resolver.names)
       .filter((name) => name !== ".");
+  const claimedBy = (vpn: OtherVpn) =>
+    vpn.claimed ?? claimedNames(namesOf(vpn));
   const answer =
     asked && asked.kind !== "unreadable" && compiled
       ? whereItGoes(asked, {
@@ -914,6 +921,7 @@ export function RoutingGraph({
                       <OtherVpnRow
                         key={other.id}
                         vpn={other}
+                        claimed={claimedBy(other)}
                         path={path}
                         via={
                           path === "vpn"
@@ -1052,7 +1060,7 @@ export function RoutingGraph({
                   <OtherVpnExit
                     key={vpn.id}
                     vpn={vpn}
-                    names={namesOf(vpn)}
+                    claimed={claimedBy(vpn)}
                     lit={endsAt(vpn.id)}
                     connected={connected !== undefined}
                     onReachable={

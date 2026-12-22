@@ -432,8 +432,8 @@ impl DomainState {
     }
 
     /// The domains the forwarder accepts besides the root, for the tunnel
-    /// link's routing domains: those of other VPNs the session keeps
-    /// reachable, and under split DNS this computer's search domains.
+    /// link's routing domains: those other VPNs claim, and under split DNS
+    /// this computer's search domains.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn link_domains(&self) -> Vec<String> {
         let mut names: BTreeSet<String> = self
@@ -700,10 +700,19 @@ impl DomainState {
     }
 
     /// The other VPN `name` belongs to: its interface and the servers that
-    /// may be asked, none while it is blocked. A name on the user's map
-    /// comes first.
+    /// may be asked, none while it is blocked. A name on the user's map comes
+    /// first, then one the profile or our server assigned: another VPN's
+    /// administrator cannot claim it.
     pub fn other_vpn_servers(&self, name: &str) -> Option<(u32, &[IpAddr])> {
-        if self.lookup.routes.wired(&self.rules, name).is_some() {
+        let ours = || {
+            self.automatic
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .vpn()
+                .iter()
+                .any(|pattern| pattern.matches(name))
+        };
+        if self.lookup.routes.wired(&self.rules, name).is_some() || ours() {
             return None;
         }
         self.other_vpns.get()?.resolvers_for(name)

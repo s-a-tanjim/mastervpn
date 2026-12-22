@@ -7,6 +7,8 @@ Run as root in a disposable VM that runs no tailscaled of its own:
                                            MODE is how the client's Tailscale writes its
                                            firewall rules: iptables (default) or nftables
     lab-headscale.py dns split|override    the tailnet's DNS answers its own names, or every name
+    lab-headscale.py dns doh               as split, and doh.test at a DNS over HTTPS server outside
+                                           the tailnet, for other-vpn-matrix.py --probes
     lab-headscale.py down                  stop everything and remove what was added
 
 No account and no real coordination server: headscale runs here, its relay map
@@ -40,6 +42,8 @@ import threading
 import time
 import urllib.request
 
+import root_directory
+
 STATE = Path("/var/tmp/other-vpn-lab")
 HEADSCALE, TAILSCALE = "0.29.8", "1.106.6"
 DOWNLOADS = {
@@ -60,6 +64,8 @@ CONTROL = "http://198.51.100.2:8080"
 SUBNET = "192.0.2.0/25"
 TUNNEL_NAME, PEER_NAME, CORP_NAME, PLAIN_NAME = (
     "probe.mastervpn.test", "ovpeer.tail.test", "app.corp.test", "app.plain.test")
+# Only asked for in `dns doh`. Nothing listens there: the attempt is what counts.
+OUTSIDE, DOH_NAME = "203.0.113.10", "app.doh.test"
 CLIENT_SOCKET = STATE / "client.sock"
 # YAML by hand: headscale wants the region's key as a number, which JSON has not.
 # Nothing answers as a relay; the network check needs only STUN.
@@ -173,6 +179,9 @@ def headscale(*arguments):
 
 def write_config(mode):
     override = mode == "override"
+    split = {"corp.test": ["192.0.2.53"]}
+    if mode == "doh":
+        split["doh.test"] = [f"https://{OUTSIDE}/dns-query"]
     config = {
         "server_url": CONTROL, "listen_addr": "198.51.100.2:8080", "metrics_listen_addr": "",
         "grpc_listen_addr": "127.0.0.1:0", "unix_socket": f"{STATE}/headscale.sock", "unix_socket_permission": "0700",
@@ -183,7 +192,7 @@ def write_config(mode):
         "database": {"type": "sqlite", "sqlite": {"path": f"{STATE}/headscale.db"}},
         "policy": {"mode": "file", "path": f"{STATE}/policy.json"},
         "dns": {"magic_dns": True, "base_domain": "tail.test", "override_local_dns": override,
-                "nameservers": {"global": ["192.0.2.53"] if override else [], "split": {"corp.test": ["192.0.2.53"]}}},
+                "nameservers": {"global": ["192.0.2.53"] if override else [], "split": split}},
     }
     # JSON is YAML too.
     (STATE / "headscale.json").write_text(json.dumps(config))
@@ -329,7 +338,7 @@ def dns(mode):
 
     def applied():
         domains = run("resolvectl", "domain", "tailscale0").split()[3:]
-        return ("~." if mode == "override" else "~corp.test") in domains
+        return {"split": "~corp.test", "override": "~.", "doh": "~doh.test"}[mode] in domains
 
     until("the new DNS settings", applied)
     until("the tailnet", lambda: client("ping", "--c=1", "--timeout=3s", "ovpeer"))
@@ -388,6 +397,7 @@ def describe(peer_addresses):
     resolve = ["resolvectl"]
     tail = {
         **common, "kind": "tailscale",
+        "probes": {"outside": [OUTSIDE, 8000], "dohName": DOH_NAME, "doh": [OUTSIDE, 443], "dial": tailscale + ["nc"]},
         "other": {
             "interface": "tailscale0", "networks": ["100.64.0.0/10", SUBNET, "fd7a:115c:a1e0::/48"],
             "outer": ["198.51.100.2", "198.51.100.6", "2001:db8:6::6"],
@@ -419,7 +429,7 @@ def up(firewall):
         sys.exit("already up; run down first")
     if Path("/sys/class/net/tailscale0").exists() or Path("/sys/class/net/ovc0").exists():
         sys.exit("tailscale0 or ovc0 exists: this VM is in use")
-    STATE.mkdir(mode=0o755, exist_ok=True)
+    root_directory.claim(STATE)
     (STATE / "lab").touch()
     (STATE / "firewall-mode").write_text(firewall)
     (STATE / "tables.json").write_text(json.dumps([[*key, list(chains)] for key, chains in tailscale_tables().items()]))
@@ -539,10 +549,11 @@ def main():
     if arguments == ["up"]:
         arguments += ["--firewall", "iptables"]
     if arguments not in (["up", "--firewall", "iptables"], ["up", "--firewall", "nftables"], ["down"],
-                         ["dns", "split"], ["dns", "override"], ["serve", "ovnet"], ["serve", "ovpeer"]):
+                         ["dns", "split"], ["dns", "override"], ["dns", "doh"], ["serve", "ovnet"], ["serve", "ovpeer"]):
         sys.exit(__doc__)
     if os.geteuid():
         sys.exit("run as root")
+    root_directory.claim(STATE, create=False)
     if arguments[0] == "up":
         up(arguments[2])
     elif arguments[0] == "down":

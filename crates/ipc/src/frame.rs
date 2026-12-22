@@ -5,7 +5,12 @@ use zeroize::Zeroizing;
 
 // A 256 KiB profile can expand sixfold when JSON uses Unicode escapes.
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+/// A request where only Status is answered.
 pub const MAX_STATUS_BYTES: usize = 16 * 1024;
+/// Every reply but `Command::Logs`. What a server, a network or other
+/// software can put into Status is bounded in the controller, whose tests
+/// hold the largest one against this.
+pub const MAX_REPLY_BYTES: usize = 128 * 1024;
 /// A reply to `Command::Logs`; the controller keeps each batch under
 /// `mastervpn_core::logs::BATCH_BYTES`.
 pub const MAX_LOG_BYTES: usize = 256 * 1024;

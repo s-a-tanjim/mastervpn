@@ -2,7 +2,7 @@
 //! differs from that later.
 use super::EngineError;
 use crate::other_vpns::{MAX_DOMAINS, MAX_FOUND, MAX_RESOLVERS, OtherVpn, Reachable};
-use mastervpn_core::other_vpn::{Detected, MAX_PREFIXES};
+use mastervpn_core::other_vpn::{Detected, too_wide};
 use std::{collections::BTreeSet, net::IpAddr};
 
 /// One interface's DNS servers and domains in the system resolver.
@@ -14,8 +14,8 @@ pub(super) struct LinkNames {
 }
 
 /// `found` with the user's choice. An interface in `allowed` that is no
-/// other VPN's tunnel, or one with more networks than can be pinned, refuses
-/// the connection rather than being left out.
+/// other VPN's tunnel, or one whose networks are too many to pin or amount
+/// to the Internet, refuses the connection rather than being left out.
 pub(super) fn pin(
     allowed: &[String],
     found: Vec<Detected>,
@@ -37,8 +37,11 @@ pub(super) fn pin(
             domains.sort_by_key(|domain| domain.ends_with(".arpa"));
             domains.truncate(MAX_DOMAINS);
             let reachable = if allowed.contains(&vpn.interface) {
-                if vpn.destinations.is_empty() || vpn.destinations.len() > MAX_PREFIXES {
+                if vpn.destinations.is_empty() {
                     return Err(EngineError::OtherVpnChanged);
+                }
+                if too_wide(&vpn.destinations) {
+                    return Err(EngineError::OtherVpnTooWide);
                 }
                 let mut open = Reachable {
                     networks: vpn.destinations,
@@ -89,7 +92,7 @@ pub(super) fn changed(pinned: &[OtherVpn], found: &[Detected]) -> BTreeSet<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mastervpn_core::other_vpn::OtherVpnProgram;
+    use mastervpn_core::other_vpn::{MAX_PREFIXES, OtherVpnProgram};
 
     fn found(interface: &str, index: u32, destinations: &[&str]) -> Detected {
         Detected {
@@ -98,6 +101,7 @@ mod tests {
             program: OtherVpnProgram::Unknown,
             destinations: destinations.iter().map(|d| d.parse().unwrap()).collect(),
             everything: false,
+            too_wide: false,
         }
     }
 
@@ -117,8 +121,18 @@ mod tests {
             .map(|n| format!("2001:db8:{:x}:{:x}::/64", n / 256, (n % 256) * 2))
             .collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert!(pin(&["wg0".into()], vec![found("wg0", 7, &many)], &[]).is_err());
+        assert_eq!(
+            pin(&["wg0".into()], vec![found("wg0", 7, &many)], &[]),
+            Err(EngineError::OtherVpnTooWide)
+        );
         assert!(pin(&[], vec![found("wg0", 7, &many)], &[]).is_ok());
+        // A large part of the Internet is no network of its own.
+        let part = || found("wg0", 7, &["64.0.0.0/2"]);
+        assert_eq!(
+            pin(&["wg0".into()], vec![part()], &[]),
+            Err(EngineError::OtherVpnTooWide)
+        );
+        assert!(pin(&[], vec![part()], &[]).unwrap()[0].valid());
     }
 
     #[test]

@@ -1159,11 +1159,11 @@ impl Inventory {
     }
 
     /// An exit node's default route is ahead of the session's rule, so
-    /// nothing would reach our tunnel.
+    /// nothing would reach our tunnel. Subnet routes that amount to the
+    /// Internet are the same.
     pub fn exit_node(&self) -> Result<(), EngineError> {
-        let everything = self.routes.iter().filter_map(link_route).any(|route| {
-            route.table == other_vpn::TAILSCALE_TABLE && route.destination.prefix_len() == 0
-        });
+        let everything =
+            other_vpn::tailscale_takes_internet(self.routes.iter().filter_map(link_route));
         let asked = self.rules.iter().any(|rule| {
             RuleView::parse(rule)
                 .and_then(|view| view.policy(rule))

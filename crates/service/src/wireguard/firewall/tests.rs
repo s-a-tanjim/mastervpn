@@ -2257,6 +2257,13 @@ fn a_reachable_vpn_takes_only_what_it_was_pinned_with() {
         assert!(!passes(&one, "100.64.1.2", 5));
         assert!(passes(&one, "198.51.100.9", 7));
     }
+    // Renamed, it keeps its index and stays blocked in a split session.
+    let mut renamed = beside(true, false, &["10.0.0.0/8"]);
+    assert!(!passes(&renamed, "203.0.113.9", 5));
+    renamed.other_vpns[0].interface = "before".into();
+    assert!(!passes(&renamed, "203.0.113.9", 5));
+    assert!(!passes(&renamed, "100.64.1.2", 5));
+    assert!(passes(&renamed, "203.0.113.9", 2));
     // The networks stay protected on the physical interface.
     assert!(!passes(
         &beside(true, true, &["0.0.0.0/0"]),
@@ -2414,4 +2421,125 @@ async fn other_vpns_verify_by_coverage_and_survive_the_journal() {
     ] {
         assert!(policy.clone().with_other_vpns(vec![bad]).is_err());
     }
+}
+
+#[test]
+fn a_tunnel_resolver_inside_another_vpn_gets_lookups_and_nothing_else() {
+    let id = Uuid::new_v4();
+    let dns = |servers: Value| serde_json::from_value(json!({"servers": servers})).unwrap();
+    let mut open = beside(true, true, &["0.0.0.0/0", "::/0"]);
+    open.dns = Some(dns(json!(["198.51.100.7", "2001:db8:52::7", "10.8.0.1"])));
+    let sent = |policy: &GuardPolicy, destination: &str, udp_port, tcp_port| {
+        let packet = Packet {
+            destination: destination.parse().unwrap(),
+            interface: 42,
+            mark: 0,
+            udp_port,
+            tcp_port,
+            uid: 1000,
+        };
+        allowed(policy, id, Some(42), packet)
+    };
+    for server in ["198.51.100.7", "2001:db8:52::7"] {
+        assert!(sent(&open, server, 53, 0) && sent(&open, server, 0, 53));
+        assert!(!sent(&open, server, 0, 443));
+        assert!(!sent(&open, server, 853, 0));
+        assert!(!sent(&open, server, 0, 0));
+    }
+    // One outside those networks, and every other address, keep the tunnel;
+    // so does a resolver in a VPN that is blocked.
+    assert!(sent(&open, "10.8.0.1", 0, 443));
+    assert!(sent(&open, "203.0.113.9", 0, 443));
+    let mut closed = beside(false, false, &["0.0.0.0/0", "::/0"]);
+    closed.dns = open.dns.clone();
+    assert!(sent(&closed, "198.51.100.7", 0, 443));
+}
+
+/// As nft prints it: its JSON has a space after every colon and comma, and
+/// each object a handle.
+fn listed_bytes(objects: &[Value]) -> usize {
+    objects
+        .iter()
+        .map(|object| {
+            let text = object.to_string();
+            text.len()
+                + text.matches([':', ',']).count()
+                + r#", "handle": 18446744073709551615"#.len()
+        })
+        .sum()
+}
+
+#[test]
+fn the_largest_guard_can_be_listed_and_released() {
+    use crate::other_vpns::{MAX_DOMAINS, MAX_RESOLVERS, Reachable};
+    use mastervpn_core::{
+        domain::{MAX_LEARNED, MAX_RETIRED},
+        other_vpn::{MAX_ALLOWED, MAX_PREFIXES},
+    };
+    // Addresses and prefixes that print at full length, and never merge.
+    let address = |space: u32, n: u32| -> IpAddr {
+        format!(
+            "2001:db8:{space:04x}:1111:1111:1111:{:04x}:{:04x}",
+            0x1111 + (n >> 12),
+            0x1000 + (n & 0xfff) * 4
+        )
+        .parse()
+        .unwrap()
+    };
+    let networks = |space: u32, count: usize| -> Vec<IpNet> {
+        let all = (0..count as u32)
+            .map(|n| IpNet::new(address(space, n), 127).unwrap())
+            .collect();
+        IpNet::aggregate(&all)
+    };
+    let dns = |space: u32| -> Vec<IpAddr> { (0..16).map(|n| address(space, n)).collect() };
+    let mut policy = domain_policy(&["10.0.0.0/8"]);
+    policy.destinations = networks(0x1000, MAX_ROUTES);
+    policy.blocked = networks(0x1001, MAX_DESTINATIONS);
+    policy.endpoints = (0..64)
+        .map(|n| SocketAddr::new(address(0x1002, n), 51820))
+        .collect();
+    // Assigned after the guard is armed, so they may lie anywhere.
+    policy.remote = Some(GuardRemote {
+        link: "mvpi0123456789a".into(),
+        reqid: Some(u32::MAX),
+        helpers: Vec::new(),
+    });
+    policy.dns = Some(serde_json::from_value(json!({"servers": dns(0x2000)})).unwrap());
+    policy.domains.as_mut().unwrap().split = true;
+    let vpns = (0..MAX_FOUND as u32)
+        .map(|n| OtherVpn {
+            index: u32::MAX - n,
+            interface: format!("interface-{n:05}"),
+            program: OtherVpnProgram::Tailscale,
+            reachable: (n < MAX_ALLOWED as u32).then(|| Reachable {
+                networks: networks(0x2000 + n, MAX_PREFIXES),
+                resolvers: (0..MAX_RESOLVERS as u32)
+                    .map(|r| address(0x2000 + n, r))
+                    .collect(),
+            }),
+            domains: vec!["corp.example.com".into(); MAX_DOMAINS],
+        })
+        .collect();
+    let policy = policy.with_other_vpns(vpns).unwrap();
+    assert_eq!(policy.resolvers_in_other_vpns().count(), 16);
+
+    let id = Uuid::new_v4();
+    let mut objects = policy.objects(id, Some(u32::MAX));
+    // The most the forwarder's sets hold: every learned address, every
+    // retired one, and more direct resolvers than any network has.
+    let sets = DomainElements {
+        direct: Vec::new(),
+        tunnel: (0..(MAX_LEARNED + MAX_RETIRED) as u32)
+            .map(|n| address(0x3000, n))
+            .collect(),
+        resolvers: (0..1024).map(|n| address(0x3001, n)).collect(),
+    };
+    let commands = element_commands("add", id, &policy, &sets)
+        .unwrap()
+        .unwrap();
+    objects.extend(commands["nftables"].as_array().unwrap().iter().cloned());
+    assert!(objects.len() < MAX_OBJECTS / 2, "{} objects", objects.len());
+    let bytes = listed_bytes(&objects);
+    assert!(bytes < MAX_DOCUMENT * 3 / 4, "{bytes} bytes");
 }

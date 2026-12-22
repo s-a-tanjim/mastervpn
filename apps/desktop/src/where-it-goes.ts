@@ -132,8 +132,8 @@ function families(
 /**
  * Where a name or an address goes in a session with this plan. Names follow
  * the controller's order (docs/ARCHITECTURE.md, section 7): refused app DNS,
- * the longest name on the map, other VPNs' names, the session's own, reverse lookups by
- * their address, then everything else. CNAME ties exist only in a session,
+ * the longest name on the map, names our own VPN assigned, other VPNs' names,
+ * this network's, reverse lookups by their address, then everything else. CNAME ties exist only in a session,
  * so they are not known here.
  */
 export function whereItGoes(
@@ -230,12 +230,12 @@ export function whereItGoes(
       .map(({ vpn, names }) => ({ vpn, length: longest(names) }))
       .filter(({ length }) => length > 0)
       .sort((a, b) => b.length - a.length)[0] ?? {};
-  if (other)
+  const vpn = longest(facts.vpnNames);
+  if (other && vpn === 0)
     return {
       ...answer(other.id, other.reachable ? "other" : "blocked", []),
       other,
     };
-  const vpn = longest(facts.vpnNames);
   const network = longest(facts.networkNames);
   if (network > vpn)
     return answer(

@@ -1,19 +1,23 @@
 import { useEffect, useId, useState } from "react";
 import { Network } from "lucide-react";
 import { backend } from "../bridge";
-import type { OtherVpn } from "../other-vpns";
+import type { Claimed, OtherVpn } from "../other-vpns";
 import { Switch } from "@/components/ui/switch";
 import { Chips } from "@/components/app/chips";
 import type { Path } from "./RoutingNodes";
 
 export const BLOCKED_WHILE_CONNECTED = "Blocked while connected";
 
-const listed = (values: string[]) =>
-  `${values.slice(0, 2).join(", ")}${values.length > 2 ? ` +${values.length - 2}` : ""}`;
+const listed = (values: string[], count = values.length) => {
+  const shown = values.slice(0, 2);
+  const rest = count - shown.length;
+  return `${shown.join(", ")}${rest > 0 ? ` +${rest}` : ""}`;
+};
 
 /** What another program's VPN takes, before any destination of the map. */
 export function OtherVpnRow({
   vpn,
+  claimed,
   path,
   via,
   lit,
@@ -21,6 +25,7 @@ export function OtherVpnRow({
   onToggle,
 }: {
   vpn: OtherVpn;
+  claimed: Claimed;
   /** What becomes of its networks, as a wire and in words. */
   path: Path;
   via: string;
@@ -55,6 +60,16 @@ export function OtherVpnRow({
       {open && (
         <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
           <Chips values={vpn.destinations} />
+          {claimed.count > 0 && (
+            <Chips
+              kind="name"
+              values={claimed.names}
+              more={
+                claimed.count > claimed.names.length &&
+                `+${claimed.count - claimed.names.length}`
+              }
+            />
+          )}
         </div>
       )}
       <span
@@ -86,29 +101,30 @@ function useFirstShown(vpn: OtherVpn, offered: boolean): boolean {
     window.addEventListener("focus", shown);
     return () => window.removeEventListener("focus", shown);
   }, [offered, program, name, wanted]);
-  return isNew;
+  return isNew && offered;
 }
 
 /** Another program's VPN as an exit: read-only but for one switch. */
 export function OtherVpnExit({
   vpn,
-  names,
+  claimed,
   lit,
   connected,
   onReachable,
 }: {
   vpn: OtherVpn;
-  /** The names its DNS answers. */
-  names: string[];
+  claimed: Claimed;
   lit: boolean;
   connected: boolean;
   /** Absent when the controller cannot keep it reachable. */
   onReachable?: (reachable: boolean) => void;
 }) {
   const id = useId();
-  const isNew = useFirstShown(vpn, onReachable !== undefined);
   // A session keeps what it pinned when it connected.
   const stale = connected && (vpn.changed || vpn.wanted !== vpn.reachable);
+  const tooWide = vpn.tooWide && onReachable !== undefined;
+  // One that is too wide offers no choice, so none is recorded as the user's.
+  const isNew = useFirstShown(vpn, onReachable !== undefined && !vpn.tooWide);
   return (
     <div
       className="routing-node routing-exit"
@@ -127,25 +143,32 @@ export function OtherVpnExit({
           <small>{vpn.managedBy}</small>
         </span>
       </div>
-      {names.length > 0 && (
+      {claimed.count > 0 && (
         <dl className="routing-facts">
-          <div title={names.slice(0, 40).join(", ")}>
+          <div title={claimed.names.slice(0, 40).join(", ")}>
             <dt>Names</dt>
-            <dd>{listed(names)}</dd>
+            <dd>{listed(claimed.names, claimed.count)}</dd>
           </div>
         </dl>
       )}
       {onReachable && (
         <div className="routing-exit-line justify-between">
           <label htmlFor={id}>Reachable while connected</label>
-          <Switch id={id} checked={vpn.wanted} onCheckedChange={onReachable} />
+          <Switch
+            id={id}
+            checked={vpn.wanted}
+            disabled={vpn.tooWide}
+            onCheckedChange={onReachable}
+          />
         </div>
       )}
-      {(isNew || !vpn.reachable || vpn.changed || stale) && (
+      {(isNew || tooWide || !vpn.reachable || vpn.changed || stale) && (
         <p className="routing-exit-line routing-tagged">
           {isNew && <span className="routing-tag">New</span>}
-          {!vpn.reachable && (
-            <span className="routing-tag">{BLOCKED_WHILE_CONNECTED}</span>
+          {(tooWide || !vpn.reachable) && (
+            <span className="routing-tag">
+              {tooWide ? "Too wide" : BLOCKED_WHILE_CONNECTED}
+            </span>
           )}
           {vpn.changed && <span className="routing-tag">Routes changed</span>}
           {stale && <small>Reconnect to apply</small>}

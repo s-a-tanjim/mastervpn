@@ -187,6 +187,12 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
 }
 
 impl Backend for FakeBackend {
+    async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
+        if self.fail_at == Some("pin_other_vpns") {
+            return Err(EngineError::TailscaleExitNode);
+        }
+        Ok(Vec::new())
+    }
     async fn verify_addresses(
         &mut self,
         _index: u32,

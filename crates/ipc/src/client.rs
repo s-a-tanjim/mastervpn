@@ -127,7 +127,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
         let limit = if matches!(command, Command::Logs { .. }) {
             frame::MAX_LOG_BYTES
         } else {
-            frame::MAX_STATUS_BYTES
+            frame::MAX_REPLY_BYTES
         };
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let mut stream =
@@ -290,7 +290,7 @@ mod windows {
         let limit = if matches!(command, Command::Logs { .. }) {
             frame::MAX_LOG_BYTES
         } else {
-            frame::MAX_STATUS_BYTES
+            frame::MAX_REPLY_BYTES
         };
         tokio::time::timeout(Duration::from_secs(3), async {
             let mut pipe = open().await?;

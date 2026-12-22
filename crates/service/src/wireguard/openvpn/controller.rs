@@ -56,18 +56,20 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         cancel: watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
         if let State::Dormant(context) = &mut self.state {
-            let (_, journal, create) = context
+            let (backend, journal, create) = context
                 .as_deref_mut()
                 .expect("dormant controller owns its context");
             if journal.record().is_some() {
                 return Err(EngineError::ProtectionRetained);
             }
+            backend.set_cancellation(cancel.clone());
+            backend.set_other_vpns(config.other_vpns.clone());
+            backend.pin_other_vpns().await?;
             let target = config.prepare_target(true, &cancel).await?;
             let policy = config.guard_policy(&target)?;
             let engine = create(config)?;
             let (mut backend, journal, create) = *context.take().unwrap();
             backend.set_domains(config.domains.clone());
-            backend.set_other_vpns(config.other_vpns.clone());
             self.state = State::Active(Box::new(Session::new(
                 Protected {
                     engine: Some(engine),

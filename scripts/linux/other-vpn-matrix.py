@@ -7,15 +7,21 @@ Run as root in a disposable VM with the installed controller, disconnected:
     other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --output DIR
     other-vpn-matrix.py /var/tmp/other-vpn-lab/unknown.json --output DIR
     other-vpn-matrix.py FILE --only "other full on off on"    # one row, as printed
+    other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --probes --output DIR
 
 The JSON file describes an enrolled VPN and a MasterVPN WireGuard profile; see
-describe() in lab-headscale.py. DIR gets matrix-<kind>.json and .md.
+describe() in lab-headscale.py. DIR, a directory of root's, gets matrix-<kind>.json
+and .md.
 
 Each row checks that MasterVPN connects or refuses with the expected failure, what
 is reachable, which resolver sees which name, what leaves the uplinks (captured on
 the wire, and by socket owner and mark after the guard), and that the other VPN is
 as it was after Disconnect. A VPN started second cannot be named in the request, so
 those rows have no Reachable choice.
+
+--probes runs no row. In one full-tunnel session with Tailscale reachable it tries
+three ways to make tailscaled, or its mark, carry something outside the tunnel, and
+prints for each whether it left. Run `lab-headscale.py dns doh` first for the first.
 """
 import argparse
 import ipaddress
@@ -33,6 +39,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ipc_client  # noqa: E402
+import root_directory  # noqa: E402
 
 PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
 OBSERVER = "ov_observer"
@@ -409,6 +416,58 @@ def check_session(lab, capture, full, pinned, first):
     expect(not found, f"Left the uplink: {found}")
 
 
+# What the guard passes for Tailscale, used by others.
+
+MARKED = """import socket, sys
+s = socket.socket()
+s.settimeout(4)
+s.setsockopt(socket.SOL_SOCKET, 36, 0x80000)
+s.connect((sys.argv[1], int(sys.argv[2])))
+s.sendall(b"GET / HTTP/1.0\\r\\n\\r\\n")
+print(s.makefile().read().split()[-1])
+"""
+
+
+def probes(lab):
+    """[what was tried, whether it left an uplink, what came back]"""
+    other, wanted = lab["other"], lab["probes"]
+    host, port = wanted["outside"]
+    disconnect()
+    run_all(other["dnsOn"] + other["exitOff"] + other["up"])
+    settle(lab, False)
+    claims_doh = "~" + wanted["dohName"].split(".", 1)[1] in link_dns(other["interface"])[1].split()
+    user = ["setpriv", f"--reuid={NOBODY}", f"--regid={NOBODY}", "--clear-groups"]
+    get = "GET / HTTP/1.0\r\n\r\n"
+    tries = [
+        ("a user's dial through tailscaled", (host, "tcp", port),
+         lambda: run(*user, *wanted["dial"], host, str(port), check=False, stdin=get, timeout=10)),
+        # What root is in a container on the host's network.
+        ("root with the mark, in namespaces of its own", (host, "tcp", port),
+         lambda: run("unshare", "--mount", "--pid", "--ipc", "--uts", "--fork",
+                     sys.executable, "-I", "-c", MARKED, host, str(port), check=False, timeout=10)),
+    ]
+    if claims_doh:
+        tries.insert(0, ("a split-DNS name over HTTPS", (wanted["doh"][0], "tcp", wanted["doh"][1]),
+                         lambda: resolve(wanted["dohName"])))
+    else:
+        print("SKIP a split-DNS name over HTTPS | run lab-headscale.py dns doh first")
+    results = []
+    now = connect(lab, True, [other["interface"]])
+    expect(now["phase"] == "connected", f"Connect gave {now['phase']}, failure {now['failure']}")
+    try:
+        expect(fetch(lab["internet"]["pages"][0]) == lab["internet"]["tunnelExits"][0], "The tunnel does not carry the page")
+        for what, packet, attempt in tries:
+            with Capture(lab) as capture:
+                answer = attempt()
+                capture.collect()
+            left = packet in capture.seen
+            results.append([what, left, (answer or "").strip().splitlines()[-1:]])
+            print("LEFT" if left else "HELD", what, "|", *results[-1][2], flush=True)
+    finally:
+        disconnect()
+    return results
+
+
 def rows(kind):
     exits = ("off", "on") if kind == "tailscale" else ("-",)
     yield from itertools.product(("other",), ("full", "split"), ("on", "off"), exits, ("on", "off"))
@@ -419,13 +478,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("lab", type=Path)
     parser.add_argument("--output", type=Path, default=Path("."))
+    parser.add_argument("--probes", action="store_true")
     parser.add_argument("--only", action="append", help="first routing dns exit reachable")
     arguments = parser.parse_args()
     if os.geteuid():
         sys.exit("run as root")
+    output = root_directory.claim(arguments.output)
     lab = json.loads(arguments.lab.read_text())
     expect("otherVpns" in ipc({"type": "status"})["supportedFeatures"], "The controller does not report otherVpns")
     run_all(lab.get("prepare", []))
+    if arguments.probes:
+        (output / "probes.json").write_text(json.dumps(probes(lab), indent=1) + "\n")
+        return 0
     results = []
     for cell in rows(lab["kind"]):
         if arguments.only and " ".join(cell) not in arguments.only:
@@ -440,12 +504,11 @@ def main():
         disconnect()
     finally:
         run_all(lab["other"]["down"], check=False)
-    arguments.output.mkdir(parents=True, exist_ok=True)
-    (arguments.output / f"matrix-{lab['kind']}.json").write_text(json.dumps(results, indent=1) + "\n")
+    (output / f"matrix-{lab['kind']}.json").write_text(json.dumps(results, indent=1) + "\n")
     lines = ["| First | MasterVPN routing | Other DNS | Exit node | Reachable | Result |", "| --- | --- | --- | --- | --- | --- |"]
     lines += [f"| {'MasterVPN' if r['first'] == 'mastervpn' else 'Other'} | {r['routing']} | {r['dns']} | {r['exitNode']} | "
               f"{r['reachable']} | {'' if r['passed'] else 'FAIL: '}{r['result'].replace('|', '/')} |" for r in results]
-    (arguments.output / f"matrix-{lab['kind']}.md").write_text("\n".join(lines) + "\n")
+    (output / f"matrix-{lab['kind']}.md").write_text("\n".join(lines) + "\n")
     return 0 if results and all(result["passed"] for result in results) else 1
 
 

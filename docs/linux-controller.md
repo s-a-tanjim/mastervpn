@@ -51,13 +51,13 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (28). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (29). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
 | Frame | 4-byte big-endian length + UTF-8 JSON, one request per connection, unknown fields rejected |
 | Request | 2 MiB (16 KiB on read-only `serve`); profile text 256 KiB |
-| Reply | 16 KiB; `logs` 256 KiB |
+| Reply | 128 KiB; `logs` 256 KiB. The largest Status fits, whatever a server or another VPN supplies |
 | Connections | 16, 8 per UID, 4 kept for root |
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
@@ -93,7 +93,7 @@ One nftables `inet` table per session (`wireguard/firewall.rs`):
 - Postrouting chain, priority 300: allows loopback, marked packets to the exact endpoint address/port/protocol, ICMPv6 133/135/136 with hop limit 255, and (after setup) the tunnel's kernel index. Drops protected prefixes (interval sets) and off-tunnel TCP/UDP 53, 853, 5353, 5355.
 - Output chain `local_dns`, priority 300: rejects the host's own off-tunnel DNS so resolvers fail over at once.
 - `count_sent`/`count_received` count traffic outside the tunnel (`statistics.direct`).
-- Flowtables are refused. Each change is one `nft` JSON transaction (5 s, 512 KiB, 4096 objects). Verification reads only the session's table and compares rules exactly; a tampered table is replaced by the blocking guard.
+- Flowtables are refused. Each change is one `nft` JSON transaction (5 s, 2 MiB, 4096 objects). Verification reads only the session's table and compares rules exactly; a tampered table is replaced by the blocking guard.
 
 ## Other VPN software
 
@@ -106,10 +106,11 @@ Prepare detects other VPNs itself (`crates/core/src/other_vpn.rs`, `wireguard/ot
 | Pinned | The routes in table 52 at Connect, not all of `100.64.0.0/10` | Its routes in the main table at Connect |
 | Outer packets | Pass outside the tunnel: TCP or UDP, `meta mark & 0xff0000 == 0x80000` **and** `meta skuid 0`, never DNS ports. That is everything tailscaled sends itself: to peers, relays and its control server, and port mapping requests to the local gateway (UDP 5351, 1900) | No exception: they follow the session's routes |
 
-- A name in `otherVpns` that is no such tunnel, has no networks or more than 1024 refuses Connect with `otherVpnChanged`. A tunnel that carries most of the Internet is this computer's uplink and is not listed.
-- Guard, after the DNS drops: `accept` for `oif <index> oifname <name>` to the set `other_vpn<n>_4/6` of a reachable VPN, then `drop` for `oifname <name>` of every detected one, in every routing mode. The drop goes by name, so an interface made anew stays blocked.
-- DNS: only the forwarder's marked sockets reach a reachable VPN's own servers, on its interface. Tailscale's daemon may also ask servers inside its pinned networks (`skuid 0`), for split DNS of a tailnet. Port 53 only.
-- Refused at Prepare, and a failure while connected: a default route in table 52 (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns` on Tailscale's, `otherDns` on any other, VPN or not).
+- A name in `otherVpns` that is no such tunnel or has no networks refuses Connect with `otherVpnChanged`; one with more than 1024 networks, or an eighth of public IPv4 or of `2000::/3`, with `otherVpnTooWide`. The desktop applies the same limits and never asks for those. A tunnel that carries half of either is this computer's uplink and is not listed. TAP, PPP, GRE, IP-in-IP and IPsec interfaces are not listed either: the guard still drops what the session protects on them.
+- Guard, after the DNS drops: `accept` for `oif <index> oifname <name>` to the set `other_vpn<n>_4/6` of a reachable VPN, then `drop` for `oifname <name>` and for `oif <index>` of every detected one, in every routing mode: an interface made anew or renamed stays blocked.
+- DNS: only the forwarder's marked sockets reach a reachable VPN's own servers, on its interface. Tailscale's daemon may also ask servers inside its pinned networks (`skuid 0`), for split DNS of a tailnet. Port 53 only. A DNS server of the session's own inside a reachable VPN's networks gets port 53 through the tunnel; the rest to that address is dropped.
+- Names: those another VPN's link claims, up to 128, except registry names (`co.uk`). The user's map and the names our VPN assigned come first. Status lists them in `routing.otherVpns` (`nameCount`; `names`, 4 KiB for all VPNs, without reverse zones).
+- Refused at Prepare, before the server's name is looked up, and a failure while connected: an eighth or more of either family's Internet in table 52, a default route included (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns` on Tailscale's, `otherDns` on any other, VPN or not).
 - The health check compares each pinned VPN with what is there. New or changed networks, a new interface index or a missing tunnel set `changed` in `routing.otherVpns` and log one line; nothing new is let through before the next Connect. A VPN started during a session is not pinned: the guard blocks what the session protects, and the rest is ordinary direct traffic. Stopping tailscaled removes its policy rules, which the session tolerates; started again it has a new interface index. An unrecognised policy rule still fails the session.
 - Lockdown's standing guard has no such exception.
 
@@ -158,7 +159,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 `dns.split` (desktop default **This network**) or `dns.blockAppDns` starts the forwarder without rules.
 
-- Order: user rules (exit and resolver), other VPNs' domains (their own servers or no one), VPN-assigned names (tunnel), this computer's search domains (direct), CNAME targets, reverse names by route plan, "everything else".
+- Order: user rules (exit and resolver), VPN-assigned names (tunnel), other VPNs' domains (their own servers or no one), this computer's search domains (direct), CNAME targets, reverse names by route plan, "everything else".
 - Own servers come from resolved's `DNSEx` for every other link except other VPNs' (port 53, no loopback). Direct queries use sockets bound to that link with the session mark; `direct_dns4/6` admit only marked queries from root's sockets.
 - The map's resolvers (`dns.resolvers`, `dns.assignments`, `dns.fallback`; `crates/core/src/domain/lookup.rs`): direct ones join `direct_dns4/6` and are asked on the link of the main table's best route, never another VPN's; tunnel ones get a host route. One that another VPN's networks hold is not asked.
 - Block app DNS refuses the 16 hosts in `APP_DNS_HOSTS`.

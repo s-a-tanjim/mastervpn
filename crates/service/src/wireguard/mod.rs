@@ -112,6 +112,8 @@ pub enum EngineError {
     OtherDns,
     #[error("A VPN to keep reachable has no tunnel this session can pin.")]
     OtherVpnChanged,
+    #[error("A VPN to keep reachable takes too many networks or too much of the Internet.")]
+    OtherVpnTooWide,
     #[error("The nftables helper is missing or fails ownership/permissions checks.")]
     FirewallHelperUnavailable,
     #[error("The existing firewall state conflicts with the requested traffic guard.")]
@@ -230,7 +232,9 @@ trait Backend {
     /// ignore them.
     fn set_other_vpns(&mut self, _others: std::sync::Arc<OtherVpns>) {}
     /// Finds other VPN software and pins what the session's guard says about
-    /// each; the same answer for every retry of a connection.
+    /// each; the same answer for every retry of a connection. Every engine
+    /// calls it before it looks up the server's name, which other software
+    /// that takes all traffic or all DNS would otherwise see.
     async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
         Ok(Vec::new())
     }

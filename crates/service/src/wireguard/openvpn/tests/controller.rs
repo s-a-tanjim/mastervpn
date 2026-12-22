@@ -1,7 +1,13 @@
 use super::super::controller::ControllerPlatform;
 use super::*;
-use crate::{Controller, executor::Executor};
-use mastervpn_core::connection::model::{ConnectionPhase, ProtectionState};
+use crate::{
+    Controller,
+    executor::{Executor, Platform},
+};
+use mastervpn_core::connection::{
+    Event,
+    model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
+};
 use mastervpn_ipc::{Command, ErrorCode, OpenVpnInput, PROTOCOL_VERSION, Request};
 
 fn input(address: &str) -> OpenVpnInput {
@@ -474,4 +480,30 @@ async fn native_factory_refusal_leaves_no_guard_or_recovery_record() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn an_exit_node_refuses_before_the_servers_name_is_looked_up() {
+    let directory = Directory::new();
+    let mut backend = FakeBackend::default();
+    backend.fail_at = Some("pin_other_vpns");
+    let factory = |_: &Configuration| -> Result<Engine, EngineError> {
+        panic!("a refused connection starts nothing")
+    };
+    let journal = Journal::open_transport(&directory.path).unwrap();
+    let (mut platform, mut manager) =
+        ControllerPlatform::new(1000, backend, journal, factory).unwrap();
+    let mut input = input("vpn.example.com");
+    input.allow_bootstrap_dns = true;
+    let config = Configuration::parse(input).unwrap();
+    let effect = manager
+        .connect(1000, profile_ref(), ProtectionMode::WhileActive)
+        .unwrap()
+        .unwrap();
+    // Cancelled, so a lookup would end at once, with another result.
+    let (_cancel, cancelled) = watch::channel(true);
+    assert!(matches!(
+        platform.execute(&effect, Some(&config), cancelled).await,
+        Event::Failed(FailureCode::TailscaleExitNode)
+    ));
 }

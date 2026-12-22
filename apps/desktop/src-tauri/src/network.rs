@@ -18,6 +18,8 @@ pub(super) const ENABLED: bool = cfg!(all(
     feature = "network"
 ));
 
+const DISABLED: &str = "VPN controls are disabled in this build.";
+
 trait ControllerClient: Sync {
     fn request(
         &self,
@@ -47,7 +49,7 @@ impl ControllerClient for SystemController {
 
 async fn available(client: &impl ControllerClient) -> Result<ControllerStatus, String> {
     if !ENABLED {
-        return Err("VPN controls are disabled in this build.".into());
+        return Err(DISABLED.into());
     }
     let status = client
         .request(Command::Status {})
@@ -245,24 +247,30 @@ async fn disconnect_using(
     session_id: String,
     client: &impl ControllerClient,
 ) -> Result<RuntimeStatus, String> {
-    let status = available(client).await?;
+    if !ENABLED {
+        return Err(DISABLED.into());
+    }
     let id = Uuid::parse_str(&session_id)
         .ok()
         .filter(|id| !id.is_nil())
         .ok_or("The session identity is invalid. Refresh controller status.")?
         .to_string();
-    let Some(session) = &status.connection.session else {
-        return Ok(controller_status(Ok(status)));
-    };
-    if session.id != id {
-        return Err(ClientError::StaleSession.to_string());
-    }
     // Recovery needs only the controller-owned identity, even if a local profile was deleted.
-    let result = client
-        .request(Command::Disconnect { session_id: id })
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(controller_status(Ok(result)))
+    // Nothing is read first: an unreadable status must not keep a session up.
+    let result = match client.request(Command::Disconnect { session_id: id }).await {
+        Err(ClientError::StaleSession) => {
+            let status = available(client).await?;
+            if status.connection.session.is_some() {
+                return Err(ClientError::StaleSession.to_string());
+            }
+            // It had already ended.
+            Ok(status)
+        }
+        result => result,
+    };
+    result
+        .map(|status| controller_status(Ok(status)))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

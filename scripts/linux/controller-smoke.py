@@ -77,7 +77,7 @@ def malformed_messages():
         body = b'{"protocolVersion":999,"requestId":42,"command":{"type":"status"}}'
         stream.sendall(struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(stream, 4))[0]
-        require(0 < length <= 16384, "Response exceeds the protocol bound.")
+        require(0 < length <= 131072, "Response exceeds the protocol bound.")
         response = json.loads(exact(stream, length))
         require(response["requestId"] == 42, "Request ID not preserved.")
         require(response["result"] == {"Err": "unsupportedVersion"}, "Version mismatch was accepted.")
@@ -91,7 +91,7 @@ def malformed_messages():
             body = json.dumps({"protocolVersion": 29, "requestId": 43, "command": command}).encode()
             stream.sendall(struct.pack(">I", len(body)) + body)
             length = struct.unpack(">I", exact(stream, 4))[0]
-            require(0 < length <= 16384, "Response exceeds the protocol bound.")
+            require(0 < length <= 131072, "Response exceeds the protocol bound.")
             response = json.loads(exact(stream, length))
             require(response["result"] == {"Err": "networkingUnavailable"}, "Read-only service accepted a networking command.")
 

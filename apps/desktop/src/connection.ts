@@ -72,6 +72,8 @@ const failures: Record<FailureCode, string> = {
   tailscaleDns: "Tailscale answers all DNS. Turn off its DNS to connect.",
   otherDns: "Another program answers all DNS. Turn off its DNS to connect.",
   otherVpnChanged: "The other VPN changed. Connect again.",
+  otherVpnTooWide:
+    "The other VPN is too wide to stay reachable. Connect again to block it.",
   protectionLost: "Traffic protection could not be confirmed.",
   cleanupIncomplete:
     "Networking cleanup is incomplete. Restore networking before reconnecting.",

@@ -353,6 +353,7 @@ describe("where an address goes", () => {
       program: "unknown" as const,
       destinations: ["198.51.100.0/24"],
       everything: false,
+      tooWide: false,
     };
     const routing = new HostRouting({
       ...network,
@@ -381,6 +382,9 @@ describe("where an address goes", () => {
     });
     // A name on the map is the user's, whoever else claims it.
     expect(ask("corp.example.com", given([])).row).toBe("Office");
+    // So is one the connected VPN assigned, which the claim cannot take.
+    const assigned = { ...given([]), vpnNames: ["nas.example.com"] };
+    expect(ask("nas.example.com", assigned).resolver).toBe("tunnel");
     const off = given(["interface:wg0"]);
     expect(ask("198.51.100.8", off).leaves).toEqual([{ to: "blocked" }]);
     expect(ask("nas.example.com", off).resolver).toBe("blocked");

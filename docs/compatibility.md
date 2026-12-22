@@ -51,8 +51,9 @@ Linux only. Each other VPN is an exit on the [routing map](routing-map.md#other-
 
 - Tailscale's own packets leave outside MasterVPN's tunnel while it is kept reachable ([which](linux-controller.md#other-vpn-software)). Any other VPN's go through the tunnel.
 - **Block traffic without VPN** blocks other VPN software too while MasterVPN is not connected.
-- Connect is refused while a Tailscale exit node is on, or while other software or another network interface answers all DNS.
+- Connect is refused while a Tailscale exit node is on or its subnet routes add up to a large part of the Internet, or while other software or another network interface answers all DNS.
 - Networks another VPN adds while connected, such as a newly approved Tailscale subnet route, stay blocked until the next connection. So does a Tailscale that was restarted. A VPN started after MasterVPN reaches only what MasterVPN leaves direct.
+- TAP, PPP, GRE, IP-in-IP and IPsec interfaces of other software are not listed. What MasterVPN protects never leaves through them.
 - Tailscale's rules on OpenWrt with mwan3 and on UBNT devices are not recognised, so Connect is refused there.
 
 Results of [`other-vpn-matrix.py`](../scripts/linux/other-vpn-matrix.py) in the lab of [`lab-headscale.py`](../scripts/linux/lab-headscale.py). Ubuntu 24.04 (kernel 6.8, nft 1.0.9), headscale 0.29.8, over WireGuard. "First" is the VPN started first; one started after MasterVPN has no switch in that connection.

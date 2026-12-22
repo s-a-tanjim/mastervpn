@@ -15,7 +15,9 @@ use std::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
-const MAX_DOCUMENT: usize = 512 * 1024;
+/// Above the listing of the largest guard the validators allow (a test
+/// renders it): one that could not be read back could not be released.
+const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 const MAX_OBJECTS: usize = 4096;
 const CHAIN: &str = "egress";
 /// Marks the packets of IKEv2/L2TP/PPTP helpers that cannot mark their own
@@ -566,6 +568,21 @@ impl GuardPolicy {
             if let Some(link) = self.link_name(id) {
                 expressions.push(equal(meta("oifname"), json!(link)));
             }
+            for server in self.resolvers_in_other_vpns() {
+                let mut to_server = expressions.clone();
+                to_server.push(equal(
+                    payload(if server.is_ipv4() { "ip" } else { "ip6" }, "daddr"),
+                    json!(server.to_string()),
+                ));
+                for protocol in ["udp", "tcp"] {
+                    let mut lookup = to_server.clone();
+                    lookup.push(equal(payload(protocol, "dport"), json!(53)));
+                    lookup.push(json!({"accept": null}));
+                    rule("tunnel-dns", lookup);
+                }
+                to_server.push(json!({"drop": null}));
+                rule("tunnel-dns", to_server);
+            }
             expressions.push(json!({"accept": null}));
             rule("tunnel", expressions);
         }
@@ -867,6 +884,18 @@ impl GuardPolicy {
         rules
     }
 
+    /// The session's DNS servers inside a reachable VPN's networks. Each has
+    /// a route into our tunnel, for lookups alone: the server that assigned
+    /// it must not receive what the other VPN's host at that address is sent.
+    fn resolvers_in_other_vpns(&self) -> impl Iterator<Item = &IpAddr> {
+        self.dns.iter().flat_map(DnsPlan::servers).filter(|server| {
+            self.other_vpns
+                .iter()
+                .filter_map(|vpn| vpn.reachable.as_ref())
+                .any(|open| open.contains(**server))
+        })
+    }
+
     /// (name, ipv4, networks) for each family a reachable VPN was pinned with.
     fn other_vpn_sets(&self) -> Vec<(String, bool, Vec<IpNet>)> {
         let mut sets = Vec::new();
@@ -889,8 +918,9 @@ impl GuardPolicy {
 
     /// Other VPNs, after the DNS drops: a reachable one takes what it routed
     /// at Connect, on the interface it had then; nothing else leaves through
-    /// any of them, whatever a later rule accepts. The drop goes by name, so
-    /// it also holds for an interface made anew.
+    /// any of them, whatever a later rule accepts. It is dropped by name,
+    /// which holds for an interface made anew, and by index, which holds for
+    /// one renamed.
     ///
     /// Tailscale's own encrypted packets leave outside the tunnel. A mark
     /// proves nothing (CAP_NET_RAW is enough to set one), so the socket must
@@ -918,13 +948,12 @@ impl GuardPolicy {
                     ));
                 }
             }
-            rules.push((
-                "other-vpn-blocked",
-                vec![
-                    equal(meta("oifname"), json!(vpn.interface)),
-                    json!({"drop": null}),
-                ],
-            ));
+            for link in [
+                equal(meta("oifname"), json!(vpn.interface)),
+                equal(meta("oif"), json!(vpn.index)),
+            ] {
+                rules.push(("other-vpn-blocked", vec![link, json!({"drop": null})]));
+            }
         }
         if self.tailscale_reachable() {
             for protocol in [libc::IPPROTO_UDP, libc::IPPROTO_TCP] {

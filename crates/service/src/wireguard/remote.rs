@@ -713,24 +713,28 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
         config: &Configuration,
         cancel: watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
-        let clean = match &self.state {
+        let (backend, clean) = match &mut self.state {
             State::Dormant(context) => {
-                let (_, journal) = context
-                    .as_deref()
+                let (backend, journal) = context
+                    .as_deref_mut()
                     .expect("dormant platform owns its context");
                 if journal.record().is_some() {
                     return Err(EngineError::ProtectionRetained);
                 }
-                true
+                (backend, true)
             }
             State::Active(host) => {
-                host.journal.record().is_none()
+                let clean = host.journal.record().is_none()
                     && !host.guard_armed
                     && !host.retry_ready
                     && host.engine.is_none()
-                    && host.link.is_none()
+                    && host.link.is_none();
+                (&mut host.backend, clean)
             }
         };
+        LinkBackend::set_cancellation(backend, cancel.clone());
+        backend.set_other_vpns(config.other_vpns.clone());
+        backend.pin_other_vpns().await?;
         let server = self.server(config, clean, &cancel).await?;
         let fresh = match &self.state {
             State::Dormant(_) => true,
@@ -764,9 +768,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
                     return Err(error);
                 }
             };
-            LinkBackend::set_cancellation(&mut backend, cancel.clone());
             backend.set_domains(domains);
-            backend.set_other_vpns(config.other_vpns.clone());
             self.state = State::Active(Box::new(Host {
                 engine: None,
                 backend,

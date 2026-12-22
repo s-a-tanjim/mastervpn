@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 struct Fake {
     snapshot: Mutex<ConnectionSnapshot>,
     calls: Mutex<Vec<&'static str>>,
+    /// Its replies to Status cannot be read.
+    unreadable: bool,
     available: bool,
     protocols: Vec<mastervpn_core::model::Protocol>,
     destinations: Mutex<Option<Vec<String>>>,
@@ -29,6 +31,7 @@ impl Fake {
         Self {
             snapshot: Mutex::new(ConnectionSnapshot::default()),
             calls: Mutex::new(vec![]),
+            unreadable: false,
             available,
             destinations: Mutex::new(None),
             other_vpns: Mutex::default(),
@@ -44,6 +47,9 @@ impl Fake {
 
 impl ControllerClient for Fake {
     async fn request(&self, command: Command) -> Result<ControllerStatus, ClientError> {
+        if self.unreadable && matches!(command, Command::Status {}) {
+            return Err(ClientError::InvalidResponse);
+        }
         let mut snapshot = self.snapshot.lock().unwrap();
         self.calls.lock().unwrap().push(match command {
             Command::Authentication { .. } | Command::AnswerAuthentication { .. } => {
@@ -86,7 +92,9 @@ impl ControllerClient for Fake {
                 }
             }
             Command::Disconnect { session_id } => {
-                assert_eq!(snapshot.session.as_ref().unwrap().id, session_id);
+                if snapshot.session.as_ref().map(|session| &session.id) != Some(&session_id) {
+                    return Err(ClientError::StaleSession);
+                }
                 *snapshot = ConnectionSnapshot::default();
                 "disconnect"
             }
@@ -714,9 +722,27 @@ fn mismatched_controller_protocol_refuses_connect_before_loading_profile() {
             profile_revision: 1,
         });
         disconnect_using(id, &client).await.unwrap();
-        assert_eq!(
-            *client.calls.lock().unwrap(),
-            ["status", "status", "disconnect"]
-        );
+        assert_eq!(*client.calls.lock().unwrap(), ["status", "disconnect"]);
+    });
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "network"
+))]
+#[test]
+fn an_unreadable_status_never_keeps_a_session_up() {
+    tauri::async_runtime::block_on(async {
+        let mut client = Fake::new(true);
+        client.unreadable = true;
+        let id = Uuid::new_v4().to_string();
+        client.snapshot.lock().unwrap().session = Some(SessionIdentity {
+            id: id.clone(),
+            profile_id: Uuid::new_v4().to_string(),
+            profile_revision: 1,
+        });
+        disconnect_using(id, &client).await.unwrap();
+        assert_eq!(*client.calls.lock().unwrap(), ["disconnect"]);
+        assert!(client.snapshot.lock().unwrap().session.is_none());
     });
 }

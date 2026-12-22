@@ -131,12 +131,14 @@ sudo env MASTERVPN_DESKTOP=target/debug/mastervpn-desktop MASTERVPN_TAURI_DRIVER
 sudo bash scripts/linux/openvpn-live-smoke.sh target/openvpn/openvpn_guard_lab profile.ovpn [--allow-legacy-crypto] [--dual-stack]
 ```
 
-**Other VPN software.** Runs the installed controller beside a tailnet of the VM's own (headscale, no account) and beside a plain WireGuard interface. `up --firewall nftables` runs the client's Tailscale in its other firewall mode. `dns override` makes the tailnet answer every name, which must refuse Connect; `dns split` undoes it.
+**Other VPN software.** Runs the installed controller beside a tailnet of the VM's own (headscale, no account) and beside a plain WireGuard interface. `up --firewall nftables` runs the client's Tailscale in its other firewall mode. `dns override` makes the tailnet answer every name, which must refuse Connect; `dns split` undoes it. The output directory must be root's. `--probes` tries to send something outside a full tunnel by way of tailscaled or its mark and prints `LEFT` or `HELD` for each; it needs `dns doh` first.
 
 ```sh
 sudo scripts/linux/lab-headscale.py up
 sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --output /var/tmp/other-vpn-results
 sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/unknown.json --output /var/tmp/other-vpn-results
+sudo scripts/linux/lab-headscale.py dns doh
+sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --probes --output /var/tmp/other-vpn-results
 sudo scripts/linux/lab-headscale.py down
 ```
 

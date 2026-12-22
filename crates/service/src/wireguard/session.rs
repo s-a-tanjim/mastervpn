@@ -301,10 +301,11 @@ impl Platform for LinuxPlatform {
             match action {
                 Action::Prepare { profile } => {
                     self.device.backend.enable_configuration()?;
+                    self.device.backend.set_other_vpns(config.other_vpns.clone());
+                    self.device.backend.pin_other_vpns().await?;
                     let endpoints = config.endpoints(self.device.journal.record().is_none() && !self.device.retry_ready && self.device.guard.is_none(), &cancel).await?;
                     self.device.journal.session(SessionOwner::new(self.owner, effect.attempt.session_id(), profile)?)?;
                     self.device.set_domains(config.domains.clone());
-                    self.device.backend.set_other_vpns(config.other_vpns.clone());
                     self.device.prepare(&config.wireguard, endpoints, Some(&config.routes), self.device.retry_ready).await?;
                     Ok(Event::Prepared)
                 }
@@ -450,6 +451,7 @@ pub(super) fn failure(error: EngineError) -> FailureCode {
         EngineError::TailscaleDns => FailureCode::TailscaleDns,
         EngineError::OtherDns => FailureCode::OtherDns,
         EngineError::OtherVpnChanged => FailureCode::OtherVpnChanged,
+        EngineError::OtherVpnTooWide => FailureCode::OtherVpnTooWide,
         EngineError::Netlink
         | EngineError::NotRunning
         | EngineError::HelperFailed

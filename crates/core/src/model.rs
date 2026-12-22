@@ -776,6 +776,9 @@ pub struct HostVpn {
     pub destinations: Vec<String>,
     /// It takes everything else too: a Tailscale exit node is on.
     pub everything: bool,
+    /// Its networks are too many, or too much of the Internet, for the
+    /// controller to keep it reachable.
+    pub too_wide: bool,
 }
 
 /// DNS servers and the names they are asked for.

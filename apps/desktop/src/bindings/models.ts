@@ -559,6 +559,11 @@ export type HostVpn = {
    * It takes everything else too: a Tailscale exit node is on.
    */
   everything: boolean;
+  /**
+   * Its networks are too many, or too much of the Internet, for the
+   * controller to keep it reachable.
+   */
+  tooWide: boolean;
 };
 
 export type DirectStatistics = {
@@ -621,6 +626,7 @@ export type FailureCode =
   | "tailscaleDns"
   | "otherDns"
   | "otherVpnChanged"
+  | "otherVpnTooWide"
   | "protectionLost"
   | "cleanupIncomplete"
   | "controllerStopped";
@@ -782,6 +788,15 @@ export type SessionOtherVpn = {
    * stays blocked until the next connection.
    */
   changed: boolean;
+  /**
+   * How many names its DNS answers, unless the map or the session holds
+   * them; while it is blocked they have no answer.
+   */
+  nameCount: number;
+  /**
+   * Those names, as far as they fit.
+   */
+  names?: Array<string>;
 };
 
 export type SessionRouting = {

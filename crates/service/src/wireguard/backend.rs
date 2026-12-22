@@ -548,8 +548,8 @@ impl Backend for LinuxBackend {
             return Ok(pinned.to_vec());
         }
         // An exit node, or a DNS server that answers every name, refuses the
-        // connection before anything is sent. The exit node goes first: it
-        // may be what answers all DNS.
+        // connection. The exit node goes first: it may be what answers all
+        // DNS.
         let inventory = self.routes().inventory().await?;
         inventory.exit_node()?;
         self.dns_available().await?;

@@ -39,7 +39,7 @@ def request(uid, command):
                 body = json.dumps({"protocolVersion": 29, "requestId": 19, "command": command}).encode()
                 stream.sendall(struct.pack(">I", len(body)) + body)
                 length = struct.unpack(">I", exact(stream, 4))[0]
-                require(0 < length <= 16384, "Oversized response.")
+                require(0 < length <= 131072, "Oversized response.")
                 response = json.loads(exact(stream, length))
                 require(response["protocolVersion"] == 29 and response["requestId"] == 19, "Invalid response identity.")
                 result = response["result"]

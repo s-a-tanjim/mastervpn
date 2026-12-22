@@ -1303,6 +1303,40 @@ mod tests {
     }
 
     #[test]
+    fn the_map_and_the_sessions_names_come_before_another_vpns_claim() {
+        use crate::other_vpns::{OtherVpn, OtherVpns, Reachable};
+        let state = state(&["wired.example.com"], &[], &[], &["10.0.0.0/8"], false);
+        state.set_vpn_names(vec!["office.example".into()]);
+        let others = OtherVpns::new(vec!["wg0".into()]).unwrap();
+        let server: IpAddr = "198.51.100.53".parse().unwrap();
+        others.pin(vec![OtherVpn {
+            index: 7,
+            interface: "wg0".into(),
+            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            reachable: Some(Reachable {
+                networks: vec!["198.51.100.0/24".parse().unwrap()],
+                resolvers: vec![server],
+            }),
+            domains: ["example.com", "office.example", "db.office.example"]
+                .map(String::from)
+                .into(),
+        }]);
+        state.set_other_vpns(others);
+        // A longer claim does not beat the session's name either.
+        for ours in [
+            "wired.example.com",
+            "www.office.example",
+            "db.office.example",
+        ] {
+            assert_eq!(state.other_vpn_servers(ours), None, "{ours}");
+        }
+        assert_eq!(
+            state.other_vpn_servers("www.example.com"),
+            Some((7, &[server][..]))
+        );
+    }
+
+    #[test]
     fn priming_looks_up_a_bounded_number_of_the_shortest_exact_names() {
         let strings = |values: &[&str]| {
             values

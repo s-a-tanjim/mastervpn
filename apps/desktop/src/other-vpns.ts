@@ -75,7 +75,18 @@ export type OtherVpn = HostVpn & {
   reachable: boolean;
   /** Something about it is new since the session pinned it. */
   changed: boolean;
+  /** The names a session leaves to its DNS; without one, see its resolver. */
+  claimed?: Claimed;
 };
+
+/** Names another VPN's DNS answers: all of them counted, some listed. */
+export type Claimed = { names: string[]; count: number };
+
+/** What its resolver claims, without the reverse zones of its addresses. */
+export function claimedNames(names: readonly string[]): Claimed {
+  const forward = names.filter((name) => !name.endsWith(".arpa"));
+  return { names: forward, count: forward.length };
+}
 
 export const otherExit = (name: string) => `other:${name}`;
 
@@ -92,7 +103,10 @@ export function otherVpns(
   let room = supported ? MAX_OTHER_VPNS : 0;
   return (host?.vpns ?? []).map((vpn) => {
     const wanted =
-      blocked !== null && !blocked.includes(keyOf(vpn)) && room > 0;
+      !vpn.tooWide &&
+      blocked !== null &&
+      !blocked.includes(keyOf(vpn)) &&
+      room > 0;
     if (wanted) room -= 1;
     const live = session?.find((other) => other.interface === vpn.interface);
     const program = PROGRAMS[vpn.program];
@@ -105,6 +119,7 @@ export function otherVpns(
       // One that started after the session is not reachable through it.
       reachable: session ? live?.reachable === true : wanted,
       changed: live?.changed === true,
+      claimed: live && { names: live.names ?? [], count: live.nameCount },
     };
   });
 }
