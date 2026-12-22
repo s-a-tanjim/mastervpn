@@ -165,15 +165,8 @@ export function vpnConflict(
   host: HostNetwork | null,
   supported: boolean,
 ): FailureCode | null {
-  // Linux, which has policy rules, tells by its rules and resolvers.
+  // On Linux, which has policy rules, every controller refuses these.
   if (!host?.rules.length) return (supported && host?.conflict) || null;
   if (host.vpns.some((vpn) => vpn.everything)) return "tailscaleExitNode";
-  const all = host.resolvers.find(
-    ({ owner, interface: name, domains }) =>
-      owner !== "masterVpn" &&
-      name !== null &&
-      domains.some((domain) => domain.name === "."),
-  );
-  if (!all) return null;
-  return all.owner === "tailscale" ? "tailscaleDns" : "otherDns";
+  return host.conflict ?? null;
 }

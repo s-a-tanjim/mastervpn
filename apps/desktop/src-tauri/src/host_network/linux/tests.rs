@@ -456,6 +456,52 @@ fn a_loopback_server_belongs_to_the_link_that_lists_it() {
 }
 
 #[test]
+fn only_dns_of_other_software_that_answers_every_name_is_a_conflict() {
+    let link = |name: &str, kind: Option<InfoKind>| {
+        let mut link = LinkMessage::default();
+        link.header.link_layer_type = LinkLayerType::Ether;
+        link.attributes = vec![LinkAttribute::IfName(name.into())];
+        link.attributes
+            .extend(kind.map(|kind| LinkAttribute::LinkInfo(vec![LinkInfo::Kind(kind)])));
+        lan_name(&RouteNetlinkMessage::NewLink(link))
+    };
+    let lan: Vec<_> = [
+        link("eth0", None),
+        link("tap0", Some(InfoKind::Tun)),
+        link("br0", Some(InfoKind::Bridge)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_eq!(lan, ["eth0", "br0"]);
+    let conflict = |listed: &[(&str, &str)]| {
+        let resolvers: Vec<_> = listed
+            .iter()
+            .filter_map(|(interface, domain)| {
+                let owner = owner::linux::interface(interface).unwrap_or(HostOwner::Unknown);
+                let domains = vec![((*domain).to_owned(), true)];
+                resolver(Some((*interface).into()), Vec::new(), domains, owner)
+            })
+            .collect();
+        answers_all(&resolvers, &lan)
+    };
+    assert_eq!(conflict(&[("wg0", ".")]), Some(Conflict::OtherDns));
+    assert_eq!(conflict(&[("tap0", ".")]), Some(Conflict::OtherDns));
+    assert_eq!(
+        conflict(&[("eth0", "."), ("tailscale0", ".")]),
+        Some(Conflict::TailscaleDns)
+    );
+    // What a local network advertised, a tailnet's own names, our session.
+    for listed in [
+        ("eth0", "."),
+        ("tailscale0", "ts.net"),
+        ("mvpn0123456789a", "."),
+    ] {
+        assert_eq!(conflict(&[listed]), None, "{listed:?}");
+    }
+}
+
+#[test]
 fn global_servers_have_no_interface_and_fallbacks_wait_for_need() {
     let none = Vec::<(i32, String, bool)>::new().to_variant();
     let domains = vec![(0, "example.com".to_owned(), false)].to_variant();

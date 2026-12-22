@@ -675,6 +675,24 @@ fn tunnel_link(index: u32, name: &str, kind: InfoKind) -> LinkMessage {
 }
 
 #[test]
+fn a_local_network_is_a_real_adapter_or_a_kind_that_passes_one_on() {
+    let ethernet = |kind: Option<InfoKind>| {
+        let mut link = LinkMessage::default();
+        link.header.link_layer_type = LinkLayerType::Ether;
+        // The name says nothing.
+        link.attributes = vec![LinkAttribute::IfName("tailscale0".into())];
+        link.attributes
+            .extend(kind.map(|kind| LinkAttribute::LinkInfo(vec![LinkInfo::Kind(kind)])));
+        link
+    };
+    for kind in [None, Some(InfoKind::Bridge), Some(InfoKind::Veth)] {
+        assert!(is_lan(&ethernet(kind.clone())), "{kind:?}");
+    }
+    assert!(!is_lan(&ethernet(Some(InfoKind::Tun))));
+    assert!(!is_lan(&tunnel_link(7, "eth0", InfoKind::Wireguard)));
+}
+
+#[test]
 fn an_exit_node_conflicts_and_other_tunnels_are_found() {
     let mut rules = default_rules(AddressFamily::Inet);
     rules.extend(tailscale_rules(AddressFamily::Inet));

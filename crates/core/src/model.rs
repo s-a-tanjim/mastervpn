@@ -852,7 +852,8 @@ pub struct HostNetwork {
     /// Other VPN software with a tunnel here.
     pub vpns: Vec<HostVpn>,
     /// Why a controller that keeps other VPNs reachable would refuse to
-    /// connect. On Linux the policy rules and resolvers tell.
+    /// connect. On Linux only DNS that answers every name, which every
+    /// controller refuses; an exit node shows in `vpns`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub conflict: Option<crate::connection::model::FailureCode>,

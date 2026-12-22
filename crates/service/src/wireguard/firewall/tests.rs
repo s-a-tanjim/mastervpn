@@ -2318,6 +2318,18 @@ fn a_reachable_vpn_takes_only_what_it_was_pinned_with() {
     assert!(!passes(&renamed, "203.0.113.9", 5));
     assert!(!passes(&renamed, "100.64.1.2", 5));
     assert!(passes(&renamed, "203.0.113.9", 2));
+    // The same holds for an interface made later that is given the index of one
+    // that is gone: its rules still stand, and without its name only the drop
+    // matches. One with neither is ordinary: a full tunnel drops it.
+    let mut gone = beside(true, true, &["10.0.0.0/8"]);
+    gone.other_vpns[1].interface = "gone".into();
+    assert!(!passes(&gone, "198.51.100.9", 7) && !passes(&gone, "203.0.113.9", 7));
+    assert!(!passes(&gone, "10.0.0.9", 99) && passes(&gone, "203.0.113.9", 99));
+    assert!(!passes(
+        &beside(true, true, &["0.0.0.0/0"]),
+        "203.0.113.9",
+        99
+    ));
     // The networks stay protected on the physical interface.
     assert!(!passes(
         &beside(true, true, &["0.0.0.0/0"]),

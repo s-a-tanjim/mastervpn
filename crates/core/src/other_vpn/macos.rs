@@ -149,7 +149,8 @@ impl Resolver {
 
 /// A network service's DNS servers. Without `matched` domains only a tunnel's
 /// own service counts, by its `search` domains and, when it is the `primary`
-/// one, for every name: this Mac's ordinary servers may lie behind a VPN.
+/// one, for every name: this Mac's ordinary servers may lie behind a VPN. What
+/// a local network advertises is `search` domains and never `matched` ones.
 pub fn service_resolver(
     interface: Option<String>,
     servers: Vec<IpAddr>,

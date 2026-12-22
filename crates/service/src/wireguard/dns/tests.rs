@@ -81,6 +81,7 @@ fn empty() -> LinkDns {
 struct FakeResolver {
     state: RefCell<Option<LinkDns>>,
     changes: RefCell<Vec<Change>>,
+    lan: RefCell<Vec<String>>,
     fail_after: Cell<Option<usize>>,
     cancel_after: Option<watch::Sender<bool>>,
 }
@@ -90,6 +91,7 @@ impl Default for FakeResolver {
         Self {
             state: RefCell::new(Some(empty())),
             changes: RefCell::new(vec![]),
+            lan: RefCell::default(),
             fail_after: Cell::new(None),
             cancel_after: None,
         }
@@ -97,9 +99,9 @@ impl Default for FakeResolver {
 }
 
 impl Resolver for FakeResolver {
-    async fn context(&self, index: u32) -> Result<(), EngineError> {
-        assert_eq!(index, 42);
-        Ok(())
+    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<String>, EngineError> {
+        assert_eq!((index, lan), (42, &[2][..]));
+        Ok(self.lan.borrow().clone())
     }
     async fn read(&self, index: u32) -> Result<Option<LinkDns>, EngineError> {
         assert_eq!(index, 42);
@@ -138,11 +140,11 @@ impl Resolver for FakeResolver {
 async fn configures_verified_global_tunnel_dns_and_reverts_only_the_owned_link() {
     let resolver = FakeResolver::default();
     let (_sender, cancellation) = watch::channel(false);
-    apply(&resolver, 42, &plan(), &[], &cancellation)
+    apply(&resolver, 42, &[2], &plan(), &[], &cancellation)
         .await
         .unwrap();
     assert_eq!(resolver.changes.borrow().len(), 5);
-    verify(&resolver, 42, &plan(), &[]).await.unwrap();
+    verify(&resolver, 42, &[2], &plan(), &[]).await.unwrap();
     clear(&resolver, 42, &plan()).await.unwrap();
     assert!(resolver.state.borrow().as_ref().unwrap().pristine());
     *resolver.state.borrow_mut() = None;
@@ -157,7 +159,7 @@ async fn partial_dns_setup_can_be_reconciled_without_silencing_failures() {
         resolver.fail_after.set(Some(count));
         let (_sender, cancellation) = watch::channel(false);
         assert_eq!(
-            apply(&resolver, 42, &plan(), &[], &cancellation).await,
+            apply(&resolver, 42, &[2], &plan(), &[], &cancellation).await,
             Err(EngineError::DnsConflict)
         );
         resolver.fail_after.set(None);
@@ -172,7 +174,7 @@ async fn refuses_foreign_dns_and_preserves_changes_during_cleanup() {
     resolver.state.borrow_mut().as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
     let (_sender, cancellation) = watch::channel(false);
     assert_eq!(
-        apply(&resolver, 42, &plan(), &[], &cancellation).await,
+        apply(&resolver, 42, &[2], &plan(), &[], &cancellation).await,
         Err(EngineError::DnsConflict)
     );
     assert_eq!(
@@ -181,12 +183,12 @@ async fn refuses_foreign_dns_and_preserves_changes_during_cleanup() {
     );
     assert!(resolver.changes.borrow().is_empty());
     *resolver.state.borrow_mut() = Some(empty());
-    apply(&resolver, 42, &plan(), &[], &cancellation)
+    apply(&resolver, 42, &[2], &plan(), &[], &cancellation)
         .await
         .unwrap();
     resolver.state.borrow_mut().as_mut().unwrap().domains = vec![("corp.example".into(), true)];
     assert_eq!(
-        verify(&resolver, 42, &plan(), &[]).await,
+        verify(&resolver, 42, &[2], &plan(), &[]).await,
         Err(EngineError::DnsVerification)
     );
     assert_eq!(
@@ -203,7 +205,7 @@ async fn cancellation_stops_between_acknowledged_mutations() {
         ..Default::default()
     };
     assert_eq!(
-        apply(&resolver, 42, &plan(), &[], &cancellation).await,
+        apply(&resolver, 42, &[2], &plan(), &[], &cancellation).await,
         Err(EngineError::Cancelled)
     );
     assert_eq!(resolver.changes.borrow().len(), 1);
@@ -232,13 +234,13 @@ fn rejects_malformed_dbus_dns_records_and_nonstandard_transports() {
 #[test]
 fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains() {
     for mode in ["stub", "static"] {
-        check_context(mode, "yes", "no", &[], 0, |_| None).unwrap();
+        check_context(mode, "yes", "no", &[], 0, &[], |_| None).unwrap();
     }
-    assert!(check_context("foreign", "yes", "no", &[], 0, |_| None).is_err());
-    assert!(check_context("uplink", "yes", "no", &[], 0, |_| None).is_err());
-    assert!(check_context("stub", "no", "no", &[], 0, |_| None).is_err());
-    assert!(check_context("stub", "yes", "yes", &[], 0, |_| None).is_err());
-    assert!(check_context("stub", "yes", "opportunistic", &[], 0, |_| None).is_err());
+    assert!(check_context("foreign", "yes", "no", &[], 0, &[], |_| None).is_err());
+    assert!(check_context("uplink", "yes", "no", &[], 0, &[], |_| None).is_err());
+    assert!(check_context("stub", "no", "no", &[], 0, &[], |_| None).is_err());
+    assert!(check_context("stub", "yes", "yes", &[], 0, &[], |_| None).is_err());
+    assert!(check_context("stub", "yes", "opportunistic", &[], 0, &[], |_| None).is_err());
     for domains in [
         vec![(7, ".".into(), true)],
         vec![(7, ".".into(), false)],
@@ -246,9 +248,19 @@ fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains(
         vec![(42, ".".into(), false)],
         vec![(-1, "corp.example".into(), false)],
     ] {
-        assert!(check_context("stub", "yes", "no", &domains, 42, |_| None).is_err());
+        let interface = |_| Some("wg0".to_owned());
+        assert!(check_context("stub", "yes", "no", &domains, 42, &[], interface).is_err());
     }
-    check_context("stub", "yes", "no", &[(42, ".".into(), true)], 42, |_| None).unwrap();
+    check_context(
+        "stub",
+        "yes",
+        "no",
+        &[(42, ".".into(), true)],
+        42,
+        &[],
+        |_| None,
+    )
+    .unwrap();
     // Ordinary DHCP search and split-DNS routing domains on other links, or
     // global ones, remain: the guard blocks their off-tunnel queries.
     check_context(
@@ -262,6 +274,7 @@ fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains(
             (42, ".".into(), true),
         ],
         42,
+        &[],
         |_| None,
     )
     .unwrap();
@@ -269,29 +282,101 @@ fn rejects_resolver_bypass_modes_tls_downgrades_and_competing_catch_all_domains(
 
 #[test]
 fn a_catch_all_of_other_software_is_named_and_its_own_domains_are_not_a_conflict() {
-    let interface = |index| (index == 7).then(|| "tailscale0".to_owned());
+    let interface = |index| Some(if index == 7 { "tailscale0" } else { "wg0" }.to_owned());
     // MagicDNS alone: route-only domains, no root.
     let magic = vec![
         (7, "example-tailnet.ts.net".into(), false),
         (7, "ts.net".into(), true),
         (7, "64.100.in-addr.arpa".into(), true),
     ];
-    check_context("stub", "yes", "no", &magic, 0, interface).unwrap();
+    check_context("stub", "yes", "no", &magic, 0, &[], interface).unwrap();
     // "Override local DNS" adds the root.
     let mut overriding = magic;
     overriding.push((7, ".".into(), true));
     assert_eq!(
-        check_context("stub", "yes", "no", &overriding, 0, interface),
+        check_context("stub", "yes", "no", &overriding, 0, &[], interface),
         Err(EngineError::TailscaleDns)
     );
     assert_eq!(
-        check_context("stub", "yes", "no", &[(8, ".".into(), true)], 0, interface),
+        check_context(
+            "stub",
+            "yes",
+            "no",
+            &[(8, ".".into(), true)],
+            0,
+            &[],
+            interface
+        ),
         Err(EngineError::OtherDns)
     );
     assert_eq!(
-        check_context("stub", "yes", "no", &[(0, ".".into(), true)], 0, interface),
+        check_context(
+            "stub",
+            "yes",
+            "no",
+            &[(0, ".".into(), true)],
+            0,
+            &[],
+            interface
+        ),
         Err(EngineError::DnsConflict)
     );
+}
+
+#[test]
+fn a_catch_all_the_local_network_advertised_is_no_conflict() {
+    let interface = |index| (index != 9).then(|| "tailscale0".to_owned());
+    let check = |domains: &[(i32, String, bool)]| {
+        check_context("stub", "yes", "no", domains, 42, &[2], interface)
+    };
+    // At Connect, during a session, and whatever the link is called.
+    check(&[(2, ".".into(), true)]).unwrap();
+    check(&[(2, ".".into(), false), (42, ".".into(), true)]).unwrap();
+    // It hides nobody else's.
+    assert_eq!(
+        check(&[(2, ".".into(), true), (7, ".".into(), true)]),
+        Err(EngineError::TailscaleDns)
+    );
+    // Link 9 went away after resolved listed it.
+    check(&[(9, ".".into(), true)]).unwrap();
+}
+
+#[tokio::test]
+async fn the_tunnels_link_takes_the_domains_the_local_network_claims() {
+    let domains = [
+        (2, ".".into(), true),
+        (2, "Example.COM".into(), false),
+        (2, "od\\032d.test".into(), false),
+        (7, "corp.example".into(), true),
+        (42, "example.net".into(), true),
+    ];
+    assert_eq!(lan_domains(&domains, 42, &[2, 42]), ["example.com"]);
+
+    let resolver = FakeResolver::default();
+    let (_sender, cancellation) = watch::channel(false);
+    apply(&resolver, 42, &[2], &plan(), &[], &cancellation)
+        .await
+        .unwrap();
+    // One that arrives during a session is added, however many there are.
+    let many: Vec<String> = (0..300).map(|n| format!("n{n}.example")).collect();
+    resolver.lan.replace(many);
+    let own = ["corp.example".to_owned()];
+    verify(&resolver, 42, &[2], &plan(), &own).await.unwrap();
+    let names = |resolver: &FakeResolver| -> Vec<String> {
+        let state = resolver.state.borrow();
+        let domains = &state.as_ref().unwrap().domains;
+        domains.iter().rev().map(|(name, _)| name.clone()).collect()
+    };
+    assert_eq!(names(&resolver).len(), MAX_LINK_DOMAINS);
+    assert_eq!(names(&resolver)[..3], [".", "corp.example", "n0.example"]);
+    // The old list is gone before a new one of the same length is set.
+    resolver
+        .lan
+        .replace(vec!["Example.com".into(), "example.COM".into()]);
+    let before = resolver.changes.borrow().len();
+    verify(&resolver, 42, &[2], &plan(), &[]).await.unwrap();
+    assert!(matches!(&resolver.changes.borrow()[before], Change::Domains(none) if none.is_empty()));
+    assert_eq!(names(&resolver), [".", "Example.com"]);
 }
 
 #[test]
@@ -462,34 +547,34 @@ async fn this_computers_search_domains_follow_the_link_without_reapplying() {
     let resolver = FakeResolver::default();
     let (_sender, cancellation) = watch::channel(false);
     let lan = vec!["lan".to_owned(), "corp.example".to_owned()];
-    apply(&resolver, 42, &plan(), &lan, &cancellation)
+    apply(&resolver, 42, &[2], &plan(), &lan, &cancellation)
         .await
         .unwrap();
-    verify(&resolver, 42, &plan(), &lan).await.unwrap();
+    verify(&resolver, 42, &[2], &plan(), &lan).await.unwrap();
     assert_eq!(resolver.changes.borrow().len(), 5);
     // The network's names changed: only the domains are set again.
     let moved = vec!["home.arpa".to_owned()];
-    verify(&resolver, 42, &plan(), &moved).await.unwrap();
+    verify(&resolver, 42, &[2], &plan(), &moved).await.unwrap();
     assert!(matches!(
         resolver.changes.borrow().last(),
         Some(Change::Domains(extra)) if *extra == moved
     ));
-    verify(&resolver, 42, &plan(), &[]).await.unwrap();
-    assert_eq!(resolver.changes.borrow().len(), 7);
+    verify(&resolver, 42, &[2], &plan(), &[]).await.unwrap();
+    assert_eq!(resolver.changes.borrow().len(), 9);
     // Any other difference is not repaired.
     resolver.state.borrow_mut().as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
     assert_eq!(
-        verify(&resolver, 42, &plan(), &[]).await,
+        verify(&resolver, 42, &[2], &plan(), &[]).await,
         Err(EngineError::DnsVerification)
     );
     resolver.state.borrow_mut().as_mut().unwrap().servers = plan().servers().to_vec();
     resolver.state.borrow_mut().as_mut().unwrap().domains =
         vec![("lan".into(), false), (".".into(), true)];
     assert_eq!(
-        verify(&resolver, 42, &plan(), &[]).await,
+        verify(&resolver, 42, &[2], &plan(), &[]).await,
         Err(EngineError::DnsVerification)
     );
-    assert_eq!(resolver.changes.borrow().len(), 7);
+    assert_eq!(resolver.changes.borrow().len(), 9);
     // Owned route-only domains are still this session's to revert.
     resolver.state.borrow_mut().as_mut().unwrap().domains =
         vec![("lan".into(), true), (".".into(), true)];

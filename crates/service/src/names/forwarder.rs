@@ -986,16 +986,16 @@ async fn ask<H: Host>(
     let context = &shared.context;
     let start = preferred.load(Ordering::Relaxed) % upstreams.len();
     let state = &context.state;
-    let (server, reply) = hedged(upstreams.len(), start, |position| {
-        let upstream = upstreams[position];
-        async move {
-            let result = context.host.exchange(upstream, message, tcp).await;
+    let (server, reply) = hedged(
+        upstreams.len(),
+        start,
+        |position| context.host.exchange(upstreams[position], message, tcp),
+        |position, answered| {
             if let Some(target) = counted {
-                state.count(target, upstream.target.ip(), result.is_ok());
+                state.count(target, upstreams[position].target.ip(), answered);
             }
-            result
-        }
-    })
+        },
+    )
     .await?;
     preferred.store(server, Ordering::Relaxed);
     Some(reply)
@@ -1016,7 +1016,14 @@ fn direct_target(address: IpAddr, index: u32) -> SocketAddr {
 /// one, or at once when every server asked so far has failed; earlier ones
 /// keep their chance to answer. Each server gets [`UPSTREAM_TIMEOUT`], so the
 /// whole query is bounded by `(count - 1) * HEDGE_DELAY + UPSTREAM_TIMEOUT`.
-async fn hedged<F, Fut>(count: usize, start: usize, ask: F) -> Option<(usize, Vec<u8>)>
+/// `settled` hears each server that answered (true), or that failed or was
+/// silent for its whole time; one still asked when another answers is neither.
+async fn hedged<F, Fut>(
+    count: usize,
+    start: usize,
+    ask: F,
+    settled: impl Fn(usize, bool),
+) -> Option<(usize, Vec<u8>)>
 where
     F: Fn(usize) -> Fut,
     Fut: Future<Output = io::Result<Vec<u8>>>,
@@ -1040,7 +1047,9 @@ where
         }
         tokio::select! {
             Some((position, result)) = running.next() => {
-                if let Ok(Ok(reply)) = result {
+                let reply = result.ok().and_then(Result::ok);
+                settled(position, reply.is_some());
+                if let Some(reply) = reply {
                     return Some((position, reply));
                 }
                 // That server failed: ask the next one now.
@@ -1305,8 +1314,13 @@ mod tests {
     #[test]
     fn the_map_and_the_sessions_names_come_before_another_vpns_claim() {
         use crate::other_vpns::{OtherVpn, OtherVpns, Reachable};
-        let state = state(&["wired.example.com"], &[], &[], &["10.0.0.0/8"], false);
-        state.set_vpn_names(vec!["office.example".into()]);
+        let state = state(
+            &["wired.example.com"],
+            &["direct.example.com"],
+            &[],
+            &["10.0.0.0/8"],
+            false,
+        );
         let others = OtherVpns::new(vec!["wg0".into()]).unwrap();
         let server: IpAddr = "198.51.100.53".parse().unwrap();
         others.pin(vec![OtherVpn {
@@ -1323,13 +1337,25 @@ mod tests {
                 .into(),
         }]);
         state.set_other_vpns(others);
-        // A longer claim does not beat the session's name either.
-        for ours in [
-            "wired.example.com",
-            "www.office.example",
-            "db.office.example",
-        ] {
+        for ours in ["wired.example.com", "www.direct.example.com"] {
             assert_eq!(state.other_vpn_servers(ours), None, "{ours}");
+        }
+        // The session's names: the profile's, or those its server assigned. A
+        // longer claim does not beat them either.
+        let office = ["www.office.example", "db.office.example"];
+        for own in [DomainState::set_profile_names, DomainState::set_vpn_names] {
+            own(&state, Vec::new());
+            assert!(
+                office
+                    .iter()
+                    .all(|name| state.other_vpn_servers(name).is_some())
+            );
+            own(&state, vec!["office.example".into()]);
+            assert!(
+                office
+                    .iter()
+                    .all(|name| state.other_vpn_servers(name).is_none())
+            );
         }
         assert_eq!(
             state.other_vpn_servers("www.example.com"),
@@ -1922,7 +1948,7 @@ mod tests {
                 Ok(vec![position as u8])
             }
         };
-        assert_eq!(hedged(3, 0, ask).await, Some((1, vec![1])));
+        assert_eq!(hedged(3, 0, ask, |_, _| {}).await, Some((1, vec![1])));
         let elapsed = begun.elapsed();
         let fast = HEDGE_DELAY + Duration::from_millis(50);
         assert!(
@@ -1940,35 +1966,50 @@ mod tests {
 
         // Starting with the server that answered last costs no hedge delay.
         let begun = Instant::now();
-        let reply = hedged(3, 1, |position: usize| async move {
-            if position == 1 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Ok(vec![position as u8])
-        })
+        let reply = hedged(
+            3,
+            1,
+            |position: usize| async move {
+                if position == 1 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok(vec![position as u8])
+            },
+            |_, _| {},
+        )
         .await;
         assert_eq!(reply, Some((1, vec![1])));
         assert!(begun.elapsed() < Duration::from_millis(60));
 
         // A server that fails at once hands over at once.
         let begun = Instant::now();
-        let reply = hedged(2, 0, |position: usize| async move {
-            if position == 0 {
-                Err(io::ErrorKind::ConnectionRefused.into())
-            } else {
-                Ok(vec![1])
-            }
-        })
+        let reply = hedged(
+            2,
+            0,
+            |position: usize| async move {
+                if position == 0 {
+                    Err(io::ErrorKind::ConnectionRefused.into())
+                } else {
+                    Ok(vec![1])
+                }
+            },
+            |_, _| {},
+        )
         .await;
         assert_eq!(reply, Some((1, vec![1])));
         assert!(begun.elapsed() < Duration::from_millis(5));
 
         // Nobody answers: each server keeps its own bound, overlapping.
         let begun = Instant::now();
-        let reply = hedged(3, 0, |_| async {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-            Ok(Vec::new())
-        })
+        let reply = hedged(
+            3,
+            0,
+            |_| async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(Vec::new())
+            },
+            |_, _| {},
+        )
         .await;
         assert_eq!(reply, None);
         let bound = 2 * HEDGE_DELAY + UPSTREAM_TIMEOUT;
@@ -1977,7 +2018,7 @@ mod tests {
             elapsed >= bound && elapsed < bound + Duration::from_millis(10),
             "{elapsed:?}"
         );
-        assert_eq!(hedged(0, 0, ask).await, None);
+        assert_eq!(hedged(0, 0, ask, |_, _| {}).await, None);
     }
 
     fn split_state(destinations: &[&str], split: bool) -> Arc<DomainState> {
@@ -2299,6 +2340,8 @@ mod tests {
     struct Servers {
         asked: std::sync::Mutex<Vec<Upstream>>,
         replies: std::sync::Mutex<HashMap<IpAddr, Vec<u8>>>,
+        /// Servers that say nothing at all.
+        silent: std::sync::Mutex<Vec<IpAddr>>,
         applied: std::sync::Mutex<Vec<Work>>,
     }
 
@@ -2328,6 +2371,9 @@ mod tests {
 
         async fn exchange(&self, upstream: Upstream, _: &[u8], _: bool) -> io::Result<Vec<u8>> {
             self.asked.lock().unwrap().push(upstream);
+            if self.silent.lock().unwrap().contains(&upstream.target.ip()) {
+                return std::future::pending().await;
+            }
             self.replies
                 .lock()
                 .unwrap()
@@ -2481,6 +2527,55 @@ mod tests {
             .map(|resolver| (resolver.id.as_str(), resolver.answered, resolver.failed))
             .collect();
         assert_eq!(added, [("office", 1, 0), ("home", 2, 0)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_failed_unless_another_answered_before_its_time_was_up() {
+        let shared = wired(None, &["198.51.100.0/24"]).await;
+        let slow = "192.0.2.2";
+        shared.context.state.set_direct_servers(
+            [NETWORK_DNS, slow]
+                .map(|address| DirectServer {
+                    address: ip(address),
+                    index: 2,
+                    interface: "eth0".into(),
+                })
+                .into(),
+        );
+        let silence = |servers: &[&str]| {
+            *shared.context.host.silent.lock().unwrap() =
+                servers.iter().map(|server| ip(server)).collect();
+        };
+        silence(&[VPN_DNS, HOME_DNS, NETWORK_DNS, slow]);
+        for name in ["tunneled.example", "follows.example"] {
+            for _ in 0..2 {
+                let reply = ask_with(&shared, name, &[], &[]).await;
+                assert_eq!(rcode(&reply), RCODE_SERVFAIL, "{name}");
+            }
+        }
+        let summary = || shared.context.state.dns_summary();
+        let counts =
+            |servers: &[mastervpn_core::connection::model::ResolverActivity]| -> Vec<(u32, u32)> {
+                servers
+                    .iter()
+                    .map(|server| (server.answered, server.failed))
+                    .collect()
+            };
+        assert_eq!(summary().added[1].failed, 2);
+        assert_eq!(counts(&summary().direct), [(0, 2), (0, 2)]);
+
+        // Asked first and overtaken, the slower server is in neither count.
+        silence(&[NETWORK_DNS]);
+        let name = "follows.example";
+        ask_with(&shared, name, &[slow], &[(name, 1, vec![203, 0, 113, 5])]).await;
+        assert_eq!(counts(&summary().direct), [(0, 2), (1, 2)]);
+
+        // Without servers of this network the tunnel's is asked.
+        shared.context.state.set_direct_servers(Vec::new());
+        shared.context.state.set_tunnel_servers(&[ip(VPN_DNS)]);
+        silence(&[VPN_DNS]);
+        ask_with(&shared, name, &[], &[]).await;
+        assert_eq!(counts(&summary().tunnel), [(0, 1)]);
     }
 
     #[tokio::test]

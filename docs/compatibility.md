@@ -46,14 +46,15 @@ Each other VPN is an exit on the [routing map](routing-map.md#other-vpns), reach
 
 | Software | Linux | Windows | macOS |
 | --- | --- | --- | --- |
-| Tailscale | 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode). Tested: 1.106.6 in iptables mode (iptables-nft); nftables mode not yet run | Yes; not yet run | As **Other VPN**, beside selected destinations only; not yet run |
+| Tailscale | 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode). Tested: 1.106.6 in both modes (iptables-nft; nftables, its `ts-*` chains beside MasterVPN's own table) | Yes; not yet run | As **Other VPN**, beside selected destinations only; not yet run |
 | A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN**. Tested: kernel WireGuard | Yes, as **Other VPN**; not yet run | Yes, as **Other VPN**; not yet run |
 | Twingate | By its `sdwan` interface; untested | By its adapter's name; not yet run | As **Other VPN**; not yet run |
 | PPP, RAS and other dialled connections | Not listed | Always blocked; not yet run | Not listed |
 
 - Tailscale's own packets leave outside MasterVPN's tunnel while it is kept reachable ([Linux](linux-controller.md#other-vpn-software), [Windows](windows.md#other-vpn-software)), but not on macOS, where a full tunnel silences it. Any other VPN's go through the tunnel, or are blocked if it binds to the physical adapter.
+- Names a tailnet claims are resolved by Tailscale, which may ask its resolvers outside MasterVPN's tunnel. Names on the map or of the session's VPN never reach it.
 - **Block traffic without VPN** blocks other VPN software too while MasterVPN is not connected.
-- Connect is refused while a Tailscale exit node is on or its subnet routes add up to a large part of the Internet, or while other software or another network interface answers all DNS.
+- Connect is refused while a Tailscale exit node is on or its subnet routes add up to a large part of the Internet, or while other software answers all DNS. A local network that advertises itself for all DNS is ignored.
 - Networks another VPN adds while connected, such as a newly approved Tailscale subnet route, stay blocked until the next connection. So does a Tailscale that was restarted. A VPN started after MasterVPN reaches only what MasterVPN leaves direct.
 - On Linux, TAP, PPP, GRE, IP-in-IP and IPsec interfaces of other software are not listed. What MasterVPN protects never leaves through them.
 - On macOS, Connect is refused beside a VPN that carries the Internet.

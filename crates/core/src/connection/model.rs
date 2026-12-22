@@ -262,6 +262,8 @@ pub struct ResolverActivity {
     #[ts(optional)]
     pub interface: Option<String>,
     pub answered: u32,
+    /// Queries it refused or left unanswered for the whole time it had. One
+    /// given up because another server answered first is in neither count.
     pub failed: u32,
 }
 

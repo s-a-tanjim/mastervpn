@@ -221,20 +221,32 @@ impl LinuxRoutes {
 
     /// The links other VPN software could use.
     pub async fn links(&self) -> Result<Vec<other_vpn::Link>, EngineError> {
-        let links = self
-            .dump(
-                RouteNetlinkMessage::GetLink(LinkMessage::default()),
-                |message| {
-                    if let RouteNetlinkMessage::NewLink(link) = message {
-                        Some(link)
-                    } else {
-                        None
-                    }
-                },
-                true,
-            )
-            .await?;
-        Ok(links.iter().map(link_view).collect())
+        Ok(self.dump_links().await?.iter().map(link_view).collect())
+    }
+
+    /// The links to local networks (see [`other_vpn::lan_link`]), by index.
+    pub async fn lan_links(&self) -> Result<Vec<u32>, EngineError> {
+        let links = self.dump_links().await?;
+        Ok(links
+            .iter()
+            .filter(|link| is_lan(link))
+            .map(|link| link.header.index)
+            .collect())
+    }
+
+    async fn dump_links(&self) -> Result<Vec<LinkMessage>, EngineError> {
+        self.dump(
+            RouteNetlinkMessage::GetLink(LinkMessage::default()),
+            |message| {
+                if let RouteNetlinkMessage::NewLink(link) = message {
+                    Some(link)
+                } else {
+                    None
+                }
+            },
+            true,
+        )
+        .await
     }
 
     async fn add_route(&self, message: RouteMessage, cancellable: bool) -> Result<(), EngineError> {
@@ -1209,6 +1221,22 @@ fn link_view(link: &LinkMessage) -> other_vpn::Link {
         }
     }
     view
+}
+
+fn is_lan(link: &LinkMessage) -> bool {
+    let kind = link.attributes.iter().find_map(|attribute| {
+        let LinkAttribute::LinkInfo(info) = attribute else {
+            return None;
+        };
+        info.iter().find_map(|value| match value {
+            LinkInfo::Kind(kind) => Some(kind.to_string()),
+            _ => None,
+        })
+    });
+    other_vpn::lan_link(
+        link.header.link_layer_type == LinkLayerType::Ether,
+        kind.as_deref(),
+    )
 }
 
 fn check_addresses(

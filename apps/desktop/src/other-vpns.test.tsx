@@ -1,11 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import type {
-  HostNetwork,
-  HostResolver,
-  HostVpn,
-  KnownVpn,
-} from "./bindings/models";
+import type { HostNetwork, HostVpn, KnownVpn } from "./bindings/models";
 import {
   claimedNames,
   loadBlockedVpns,
@@ -30,10 +25,7 @@ const vpn = (
   everything,
   tooWide: false,
 });
-const host = (
-  vpns: HostVpn[],
-  resolvers: HostResolver[] = [],
-): HostNetwork => ({
+const host = (vpns: HostVpn[] = []): HostNetwork => ({
   routes: [],
   rules: [
     {
@@ -50,7 +42,7 @@ const host = (
       owner: "kernel",
     },
   ],
-  resolvers,
+  resolvers: [],
   vpns,
   incomplete: false,
 });
@@ -186,17 +178,6 @@ describe("other VPNs", () => {
 });
 
 describe("conflicts", () => {
-  const resolver = (
-    name: string | null,
-    owner: HostResolver["owner"],
-    domain: string,
-  ): HostResolver => ({
-    interface: name,
-    servers: [],
-    domains: [{ name: domain, routeOnly: true }],
-    owner,
-  });
-
   it("are what the controller refuses, in the same words", () => {
     expect(vpnConflict(null, true)).toBeNull();
     expect(
@@ -209,17 +190,16 @@ describe("conflicts", () => {
     expect(failureLabel(exitNode!)).toBe(
       "Tailscale exit node is on. Turn it off to connect.",
     );
-    const dns = (...of: Parameters<typeof resolver>) =>
-      vpnConflict(host([], [resolver(...of)]), true);
-    expect(dns("tailscale0", "tailscale", ".")).toBe("tailscaleDns");
-    expect(dns("wg0", "unknown", ".")).toBe("otherDns");
-    expect(dns("tailscale0", "tailscale", "ts.net")).toBeNull();
-    expect(dns("mvpn0123456789a", "masterVpn", ".")).toBeNull();
+    // Older controllers refuse DNS that answers every name, too.
+    for (const supported of [true, false])
+      expect(
+        vpnConflict({ ...host(), conflict: "tailscaleDns" }, supported),
+      ).toBe("tailscaleDns");
   });
 
   it("come from the reader on systems without policy rules", () => {
     const mac: HostNetwork = {
-      ...host([], [resolver("utun4", "unknown", ".")]),
+      ...host(),
       rules: [],
     };
     expect(vpnConflict(mac, true)).toBeNull();

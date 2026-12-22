@@ -8,7 +8,7 @@ use mastervpn_core::{
         HostMark, HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin,
         HostRule, HostRuleAction, HostVpn,
     },
-    other_vpn::{self, Link, LinkRoute, PolicyRule, RuleSet},
+    other_vpn::{self, Conflict, Link, LinkRoute, PolicyRule, RuleSet},
 };
 use rtnetlink::{
     packet_core::{
@@ -73,6 +73,7 @@ pub(super) fn read() -> Option<HostNetwork> {
         return None;
     }
     host.routes = without_repeats(host.routes);
+    let mut lan = Vec::new();
     if let Some((messages, whole)) = dump(
         &socket,
         RouteNetlinkMessage::GetLink(LinkMessage::default()),
@@ -81,6 +82,7 @@ pub(super) fn read() -> Option<HostNetwork> {
         let (vpns, all) = vpns(&links, &host.routes, &host.rules);
         host.vpns = vpns;
         host.incomplete |= !whole || !all;
+        lan = messages.iter().filter_map(lan_name).collect();
     } else {
         host.incomplete = true;
     }
@@ -89,6 +91,7 @@ pub(super) fn read() -> Option<HostNetwork> {
         name_managed_routes(&mut host.routes, |interface| managed(bus, interface));
     }
     if let Some((resolvers, whole)) = bus.and_then(|bus| resolved(&bus, &mut interfaces)) {
+        host.conflict = answers_all(&resolvers, &lan).map(Into::into);
         host.resolvers = resolvers;
         host.incomplete |= !whole;
     } else if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
@@ -157,6 +160,43 @@ fn link(message: &RouteNetlinkMessage) -> Option<Link> {
         }
     }
     Some(found)
+}
+
+/// The interface's name if it leads to a local network. As the controller's
+/// `is_lan` (crates/service/src/wireguard/routing.rs).
+fn lan_name(message: &RouteNetlinkMessage) -> Option<String> {
+    let RouteNetlinkMessage::NewLink(message) = message else {
+        return None;
+    };
+    let ethernet = message.header.link_layer_type == LinkLayerType::Ether;
+    let (mut name, mut kind) = (None, None);
+    for attribute in &message.attributes {
+        match attribute {
+            LinkAttribute::IfName(value) => name = interface_text(value),
+            LinkAttribute::LinkInfo(info) => {
+                kind = info.iter().find_map(|value| match value {
+                    LinkInfo::Kind(kind) => Some(kind.to_string()),
+                    _ => None,
+                });
+            }
+            _ => {}
+        }
+    }
+    name.filter(|_| other_vpn::lan_link(ethernet, kind.as_deref()))
+}
+
+/// Other software whose DNS server answers every name, as the controller's
+/// `check_context` (crates/service/src/wireguard/dns.rs) refuses it.
+fn answers_all(resolvers: &[HostResolver], lan: &[String]) -> Option<Conflict> {
+    resolvers
+        .iter()
+        .filter(|resolver| {
+            resolver.owner != HostOwner::MasterVpn
+                && resolver.domains.iter().any(|domain| domain.name == ".")
+        })
+        .filter_map(|resolver| resolver.interface.as_ref())
+        .find(|interface| !lan.contains(interface))
+        .map(|interface| other_vpn::answers_all(interface))
 }
 
 /// The other VPNs, and whether that is all of them with all their networks.

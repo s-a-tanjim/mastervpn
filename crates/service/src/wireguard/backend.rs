@@ -515,7 +515,9 @@ impl Backend for LinuxBackend {
         Ok(())
     }
     async fn dns_available(&mut self) -> Result<(), EngineError> {
-        super::dns::Resolver::context(self.resolver().await?, 0).await
+        let lan = self.routes().lan_links().await?;
+        super::dns::Resolver::context(self.resolver().await?, 0, &lan).await?;
+        Ok(())
     }
     async fn apply_dns(
         &mut self,
@@ -524,7 +526,16 @@ impl Backend for LinuxBackend {
     ) -> Result<(), EngineError> {
         let cancelled = self.cancelled.clone();
         let extra = self.link_domains();
-        super::dns::apply(self.resolver().await?, index, plan, &extra, &cancelled).await
+        let lan = self.routes().lan_links().await?;
+        super::dns::apply(
+            self.resolver().await?,
+            index,
+            &lan,
+            plan,
+            &extra,
+            &cancelled,
+        )
+        .await
     }
     async fn verify_dns(
         &mut self,
@@ -532,7 +543,8 @@ impl Backend for LinuxBackend {
         plan: &mastervpn_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
         let extra = self.link_domains();
-        super::dns::verify(self.resolver().await?, index, plan, &extra).await
+        let lan = self.routes().lan_links().await?;
+        super::dns::verify(self.resolver().await?, index, &lan, plan, &extra).await
     }
     async fn clear_dns(
         &mut self,

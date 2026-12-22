@@ -2,7 +2,7 @@
 pub(crate) mod changes;
 use super::EngineError;
 use mastervpn_core::{
-    other_vpn::{OtherVpnProgram, named_program},
+    other_vpn::{self, Conflict, named_program},
     policy::DnsPlan,
 };
 use std::{
@@ -65,17 +65,22 @@ impl LinkDns {
     }
 }
 
-/// The tunnel link's route-only domains: every name, and under split DNS
-/// this computer's own search domains too. resolved sends a name to every
-/// link whose longest matching domain ties, so those names also reach the
-/// forwarder instead of only the network's server, which the guard refuses.
+/// What systemd-resolved takes for one link (`LINK_SEARCH_DOMAINS_MAX`).
+const MAX_LINK_DOMAINS: usize = 256;
+
+/// The tunnel link's route-only domains: every name, and those other links
+/// claim. resolved sends a name to every link whose longest matching domain
+/// ties, so those names also reach the tunnel's server or the forwarder
+/// instead of only the network's server, which the guard refuses.
 fn routing_domains(extra: &[String]) -> Vec<&str> {
     let mut names = vec!["."];
     for name in extra {
-        if name != "." && !names.contains(&name.as_str()) {
+        // resolved keeps one of two names that differ in case.
+        if name != "." && !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
             names.push(name);
         }
     }
+    names.truncate(MAX_LINK_DOMAINS);
     names
 }
 
@@ -91,19 +96,24 @@ pub(super) enum Change {
 }
 
 pub(super) trait Resolver {
-    async fn context(&self, index: u32) -> Result<(), EngineError>;
+    /// Checks everything but the tunnel's own link, `index` (see
+    /// [`check_context`]), and returns the domains the `lan` links claim.
+    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<String>, EngineError>;
     async fn read(&self, index: u32) -> Result<Option<LinkDns>, EngineError>;
     async fn change(&self, index: u32, change: Change) -> Result<(), EngineError>;
 }
 
+/// `lan`: the links to local networks. Their domains go on the tunnel's link
+/// after `extra`.
 pub(super) async fn apply(
     resolver: &impl Resolver,
     index: u32,
+    lan: &[u32],
     plan: &DnsPlan,
     extra: &[String],
     cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
-    resolver.context(index).await?;
+    let extra = [extra, &resolver.context(index, lan).await?].concat();
     let deadline = tokio::time::Instant::now() + DEADLINE;
     let state = loop {
         if *cancellation.borrow() {
@@ -125,7 +135,7 @@ pub(super) async fn apply(
         Change::Mdns,
         Change::Servers(plan.servers().to_vec()),
         Change::DefaultRoute,
-        Change::Domains(extra.to_vec()),
+        Change::Domains(extra.clone()),
     ] {
         // A cancellation never abandons a sent mutation while its reply is pending.
         if *cancellation.borrow() {
@@ -133,7 +143,7 @@ pub(super) async fn apply(
         }
         resolver.change(index, change).await?;
     }
-    verify(resolver, index, plan, extra).await
+    verify(resolver, index, lan, plan, &extra).await
 }
 
 /// Checks the link. When only its routing domains differ, because this
@@ -141,26 +151,29 @@ pub(super) async fn apply(
 pub(super) async fn verify(
     resolver: &impl Resolver,
     index: u32,
+    lan: &[u32],
     plan: &DnsPlan,
     extra: &[String],
 ) -> Result<(), EngineError> {
-    resolver.context(index).await?;
+    let extra = [extra, &resolver.context(index, lan).await?].concat();
     let Some(state) = resolver.read(index).await? else {
         return Err(EngineError::DnsVerification);
     };
-    if state.matches(plan, extra) {
+    if state.matches(plan, &extra) {
         return Ok(());
     }
     if !state.settings_match(plan) || !state.owned_domains() || state.domains.is_empty() {
         return Err(EngineError::DnsVerification);
     }
-    resolver
-        .change(index, Change::Domains(extra.to_vec()))
-        .await?;
+    // resolved counts the old domains against its limit until the new ones are
+    // all in, so they go first.
+    for domains in [Vec::new(), extra.clone()] {
+        resolver.change(index, Change::Domains(domains)).await?;
+    }
     if resolver
         .read(index)
         .await?
-        .is_some_and(|state| state.matches(plan, extra))
+        .is_some_and(|state| state.matches(plan, &extra))
     {
         Ok(())
     } else {
@@ -537,10 +550,8 @@ pub(super) fn interface_name(index: u32) -> Option<String> {
         return None;
     }
     // SAFETY: on success the buffer holds a NUL-terminated name.
-    unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
-        .to_str()
-        .ok()
-        .map(str::to_owned)
+    let name = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
 }
 
 /// One link's resolver settings.
@@ -569,7 +580,7 @@ async fn read_call<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T, 
 }
 
 impl Resolver for Resolved {
-    async fn context(&self, index: u32) -> Result<(), EngineError> {
+    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<String>, EngineError> {
         self.stable_owner().await?;
         let manager: ManagerProperties = self.properties(PATH, MANAGER).await?;
         check_context(
@@ -578,9 +589,11 @@ impl Resolver for Resolved {
             &manager.tls,
             &manager.domains,
             index,
+            lan,
             interface_name,
         )?;
-        self.stable_owner().await
+        self.stable_owner().await?;
+        Ok(lan_domains(&manager.domains, index, lan))
     }
 
     async fn read(&self, index: u32) -> Result<Option<LinkDns>, EngineError> {
@@ -685,12 +698,32 @@ fn checked_index(index: u32) -> Result<i32, EngineError> {
         .ok_or(EngineError::InvalidConfiguration)
 }
 
+/// The domains the `lan` links claim, as the tunnel's link takes them. Names
+/// resolved could store in another spelling are left out.
+fn lan_domains(domains: &[(i32, String, bool)], index: u32, lan: &[u32]) -> Vec<String> {
+    domains
+        .iter()
+        .filter(|(link, name, _)| {
+            let link = *link as u32;
+            link != index
+                && lan.contains(&link)
+                && name != "."
+                && name.len() <= 253
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        })
+        .map(|(_, name, _)| name.to_ascii_lowercase())
+        .collect()
+}
+
 fn check_context(
     mode: &str,
     stub: &str,
     tls: &str,
     domains: &[(i32, String, bool)],
     index: u32,
+    lan: &[u32],
     interface: impl Fn(u32) -> Option<String>,
 ) -> Result<(), EngineError> {
     if !matches!(mode, "stub" | "static")
@@ -701,28 +734,29 @@ fn check_context(
     {
         return Err(EngineError::DnsConflict);
     }
-    // A catch-all on another link or globally would compete with the tunnel
-    // for every name. More specific search or routing domains elsewhere, as
-    // DHCP, NetworkManager and Tailscale's MagicDNS set, cannot leak: the guard
-    // drops off-tunnel DNS ports, so their names fail while connected unless
-    // the forwarder may ask that VPN's own server.
-    match domains
-        .iter()
-        .find(|(link, domain, route_only)| {
-            domain == "." && (*link == 0 || *link as u32 != index || !route_only)
-        })
-        .map(|(link, _, _)| *link as u32)
-    {
-        None => Ok(()),
-        Some(link) if link == 0 || link == index => Err(EngineError::DnsConflict),
-        Some(link)
-            if interface(link).and_then(|name| named_program(&name))
-                == Some(OtherVpnProgram::Tailscale) =>
-        {
-            Err(EngineError::TailscaleDns)
+    // A catch-all globally or on another VPN's link would compete with the
+    // tunnel for every name. One on a local network's link is only what that
+    // network advertised: resolved then asks both links, and the guard refuses
+    // the network's. Nor can more specific search or routing domains leak:
+    // the guard drops off-tunnel DNS ports, so another VPN's names fail while
+    // connected unless the forwarder may ask that VPN's own server.
+    for (link, _, route_only) in domains.iter().filter(|(_, domain, _)| domain == ".") {
+        let link = *link as u32;
+        if link == 0 || (link == index && !route_only) {
+            return Err(EngineError::DnsConflict);
         }
-        Some(_) => Err(EngineError::OtherDns),
+        if link == index || lan.contains(&link) {
+            continue;
+        }
+        // Without a name the link is gone.
+        if let Some(name) = interface(link) {
+            return Err(match other_vpn::answers_all(&name) {
+                Conflict::TailscaleDns => EngineError::TailscaleDns,
+                _ => EngineError::OtherDns,
+            });
+        }
     }
+    Ok(())
 }
 
 fn decode_servers(servers: Vec<(i32, Vec<u8>, u16, String)>) -> Result<Vec<IpAddr>, EngineError> {

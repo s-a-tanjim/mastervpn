@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import time
 
 SOCKET = Path("/run/mastervpn/control.sock")
 
@@ -64,3 +65,11 @@ def request(uid, command):
     return output
 
 
+def request_connect(uid, command):
+    """`request` for a Connect, of which the controller takes one per 500 ms."""
+    for _ in range(4):
+        reply = request(uid, command)
+        if reply.get("response") != {"Err": "rateLimited"}:
+            break
+        time.sleep(0.5)
+    return reply

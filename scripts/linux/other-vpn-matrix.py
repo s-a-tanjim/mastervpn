@@ -8,6 +8,7 @@ Run as root in a disposable VM with the installed controller, disconnected:
     other-vpn-matrix.py /var/tmp/other-vpn-lab/unknown.json --output DIR
     other-vpn-matrix.py FILE --only "other full on off on"    # one row, as printed
     other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --probes --output DIR
+    other-vpn-matrix.py /var/tmp/other-vpn-lab/unknown.json --local-network --output DIR
 
 The JSON file describes an enrolled VPN and a MasterVPN WireGuard profile; see
 describe() in lab-headscale.py. DIR, a directory of root's, gets matrix-<kind>.json
@@ -22,6 +23,11 @@ those rows have no Reachable choice.
 --probes runs no row. In one full-tunnel session with Tailscale reachable it tries
 three ways to make tailscaled, or its mark, carry something outside the tunnel, and
 prints for each whether it left. Run `lab-headscale.py dns doh` first for the first.
+
+--local-network runs no row either. NetworkManager joins a network whose router
+advertises the domains `~` (which it turns into `~.`, every name) and that of the
+tunnel's own name, before Connect and during a session. Neither may refuse or end a
+session, take a lookup or slow one down; the same claim on another VPN still refuses.
 """
 import argparse
 import ipaddress
@@ -38,6 +44,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hostile_network  # noqa: E402
 import ipc_client  # noqa: E402
 import root_directory  # noqa: E402
 
@@ -79,12 +86,7 @@ def run_all(commands, check=True):
 # The controller.
 
 def ipc(command):
-    # The controller takes one Connect per 500 ms.
-    for _ in range(4):
-        reply = ipc_client.request(0, command)
-        if reply.get("response") != {"Err": "rateLimited"}:
-            break
-        time.sleep(0.5)
+    reply = ipc_client.request_connect(0, command)
     if "Ok" not in reply.get("response", {}):
         raise Failure(f"IPC refused: {reply}")
     return reply["response"]["Ok"]
@@ -104,10 +106,10 @@ def wait(done, timeout, what):
     raise Failure(f"{what}: timed out in phase {current['phase']}, failure {current['failure']}")
 
 
-def connect(lab, full, names):
+def connect(lab, full, names, domains=None, dns=None):
     ipc({"type": "connect", "profileId": PROFILE_ID, "profileRevision": 1, "source": Path(lab["profile"]).read_text(),
          "allowLan": True, "destinations": None if full else lab["tunnel"]["networks"], "otherVpns": names,
-         "domains": None, "dns": None})
+         "domains": domains, "dns": dns})
     return wait(lambda now: now["phase"] in ("connected", "failed") or now["failure"], CONNECTED_TIMEOUT, "Connect")
 
 
@@ -257,14 +259,18 @@ class Capture:
 
 
 def parse(data, ethertype):
-    """(destination, protocol, destination port or 0); None for other traffic."""
+    """(destination, protocol, destination port, ICMPv6 type or 0); None for other traffic."""
     if ethertype == 0x0800 and len(data) >= 20:
         protocol, address, start = data[9], data[16:20], (data[0] & 15) * 4
     elif ethertype == 0x86DD and len(data) >= 40:
         protocol, address, start = data[6], data[24:40], 40
     else:
         return None
-    port = struct.unpack("!H", data[start + 2:start + 4])[0] if protocol in (6, 17) and len(data) >= start + 4 else 0
+    port = 0
+    if protocol in (6, 17) and len(data) >= start + 4:
+        port = struct.unpack("!H", data[start + 2:start + 4])[0]
+    elif protocol == 58 and len(data) > start:
+        port = data[start]
     return str(ipaddress.ip_address(address)), {6: "tcp", 17: "udp"}.get(protocol, str(protocol)), port
 
 
@@ -278,8 +284,11 @@ def leaks(lab, seen, full, reachable):
         ip = ipaddress.ip_address(address)
         if [address, protocol, port] in lab["transport"]:
             continue
-        # Neighbour discovery and IGMP stay on the link; so does DHCP.
+        # ICMPv6 and IGMP to these stay on the link; so does DHCP.
         if protocol in ("58", "0", "2") and (ip.is_link_local or ip.is_multicast):
+            continue
+        # Neighbour discovery asks a known neighbour at its own address too.
+        if protocol == "58" and port in (135, 136):
             continue
         if protocol == "udp" and port in (67, 547):
             continue
@@ -418,6 +427,8 @@ def check_session(lab, capture, full, pinned, first):
 
 # What the guard passes for Tailscale, used by others.
 
+DIAL = "a user's dial through tailscaled"
+
 MARKED = """import socket, sys
 s = socket.socket()
 s.settimeout(4)
@@ -428,19 +439,41 @@ print(s.makefile().read().split()[-1])
 """
 
 
+def dial(command, request):
+    """What answers `request`. The dialler's input stays open meanwhile: tailscale
+    ends the connection with it."""
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            process.stdin.write(request.encode())
+            process.stdin.flush()
+            answer, deadline = b"", time.monotonic() + 10
+            while b"exit=" not in answer and (left := deadline - time.monotonic()) > 0:
+                if not select.select([process.stdout], [], [], left)[0]:
+                    break
+                if not (chunk := os.read(process.stdout.fileno(), 4096)):
+                    break
+                answer += chunk
+            return answer.decode()
+        except BrokenPipeError:
+            return ""
+        finally:
+            process.kill()
+
+
 def probes(lab):
     """[what was tried, whether it left an uplink, what came back]"""
     other, wanted = lab["other"], lab["probes"]
     host, port = wanted["outside"]
     disconnect()
+    # `tailscale up` without options is refused while it is up.
+    run_all(other["down"], check=False)
     run_all(other["dnsOn"] + other["exitOff"] + other["up"])
     settle(lab, False)
     claims_doh = "~" + wanted["dohName"].split(".", 1)[1] in link_dns(other["interface"])[1].split()
     user = ["setpriv", f"--reuid={NOBODY}", f"--regid={NOBODY}", "--clear-groups"]
     get = "GET / HTTP/1.0\r\n\r\n"
     tries = [
-        ("a user's dial through tailscaled", (host, "tcp", port),
-         lambda: run(*user, *wanted["dial"], host, str(port), check=False, stdin=get, timeout=10)),
+        (DIAL, (host, "tcp", port), lambda: dial([*user, *wanted["dial"], host, str(port)], get)),
         # What root is in a container on the host's network.
         ("root with the mark, in namespaces of its own", (host, "tcp", port),
          lambda: run("unshare", "--mount", "--pid", "--ipc", "--uts", "--fork",
@@ -461,10 +494,109 @@ def probes(lab):
                 answer = attempt()
                 capture.collect()
             left = packet in capture.seen
+            if what == DIAL:
+                # Held means nothing unless the dial works; the page names its exit.
+                exits = lab["internet"]["directExits" if left else "tunnelExits"]
+                expect(answer.startswith("HTTP/") and answer.strip().endswith(f"exit={exits[0]}"),
+                       f"The dial {'left' if left else 'was held'}, and got {answer!r}")
             results.append([what, left, (answer or "").strip().splitlines()[-1:]])
             print("LEFT" if left else "HELD", what, "|", *results[-1][2], flush=True)
     finally:
         disconnect()
+    return results
+
+
+# What a local network advertises.
+
+def look_up(name):
+    """(address or None, seconds, how it ended)"""
+    run("resolvectl", "flush-caches")
+    start = time.monotonic()
+    result = subprocess.run(["resolvectl", "query", "--legend=no", "-4", name], capture_output=True, text=True,
+                            timeout=30, check=False)
+    seconds = round(time.monotonic() - start, 3)
+    address = next((word for word in result.stdout.split() if word.count(".") == 3
+                    and word.replace(".", "").isdigit()), None)
+    return address, seconds, (result.stderr.strip() or "answered")
+
+
+def check_advertised(lab, network, plain):
+    """Names, their time beside `plain` (without the claims), and that nobody else was asked."""
+    asked = network.asked()
+    found = {}
+    with Capture(lab) as capture:
+        for name in plain or (lab["tunnel"]["name"], "absent.mastervpn.test", "absent.example.com"):
+            address, seconds, outcome = look_up(name)
+            wanted = lab["tunnel"]["address"] if name == lab["tunnel"]["name"] else None
+            expect(address == wanted, f"{name} resolved to {address}: {outcome}")
+            expect(not plain or seconds < plain[name][0] + 1, f"{name} took {seconds} s, not {plain and plain[name][0]}")
+            found[name] = [seconds, outcome]
+        capture.collect()
+    dns = [packet for packet in capture.seen if packet[1] in ("tcp", "udp") and packet[2] in DNS_PORTS]
+    expect(not dns, f"Lookups left an uplink: {dns}")
+    expect(network.asked() == asked, f"The local network's server was asked: {network.asked()[len(asked):]}")
+    now = status()
+    expect(now["phase"] == "connected" and now["protection"] == "enforcing",
+           f"The session ended in {now['phase']}, failure {now['failure']}")
+    return found
+
+
+def local_network(lab):
+    """{case: {name: [seconds, how the lookup ended]}}"""
+    expect(lab["kind"] == "unknown", "--local-network needs unknown.json")
+    tunnel, other = lab["tunnel"], lab["other"]
+    claims = ("~", tunnel["name"].split(".", 1)[1])
+    results = {}
+
+    def session(case, full, *arguments):
+        now = connect(lab, full, *arguments)
+        expect(now["phase"] == "connected", f"{case}: Connect gave {now['phase']}, failure {now['failure']}")
+
+    def passed(case, found):
+        results[case] = found
+        print("PASS", case, "|", found, flush=True)
+
+    disconnect()
+    run_all(other["down"], check=False)
+    lab = {**lab, "uplinks": [*lab["uplinks"], hostile_network.INTERFACE]}
+    try:
+        with hostile_network.HostileNetwork(run) as network:
+            for routing in ("full", "split"):
+                full = routing == "full"
+                network.advertise()
+                session(routing, full)
+                plain = check_advertised(lab, network, None)
+                passed(f"{routing}: nothing advertised", plain)
+                network.advertise(*claims)
+                time.sleep(6)  # Past the next full check.
+                passed(f"{routing}: advertised during the session", check_advertised(lab, network, plain))
+                disconnect()
+                session(routing, full)
+                passed(f"{routing}: advertised before Connect", check_advertised(lab, network, plain))
+                disconnect()
+            # The map decides: its tunnel name stays with the tunnel's server, its direct one never goes there.
+            direct = "direct.example.com"
+            before = log_size(tunnel["dnsLog"])
+            asked = network.asked()
+            session("map", False, [], {"tunnel": [claims[1]], "direct": [direct], "fixed": tunnel["networks"]},
+                    {"split": True, "blockAppDns": False, "servers": []})
+            address, seconds, outcome = look_up(tunnel["name"])
+            expect(address == tunnel["address"], f"{tunnel['name']} resolved to {address}: {outcome}")
+            look_up(direct)
+            expect(direct not in names_since(tunnel["dnsLog"], before), "The tunnel's DNS was asked for a direct name")
+            expect(tunnel["name"] not in network.asked()[len(asked):], "The local network was asked for a tunnel name")
+            disconnect()
+            passed("split: names on the map", {tunnel["name"]: [seconds, outcome]})
+            # The same claim on another VPN, beside the network's.
+            run_all(other["up"] + other["dnsOn"] + [["resolvectl", "domain", other["interface"], "~."]])
+            now = connect(lab, True, [])
+            expect(now["failure"] == "otherDns", f"Connect gave {now['phase']}, failure {now['failure']}")
+            passed("another VPN that answers every name", "refused: otherDns")
+    finally:
+        try:
+            disconnect()
+        finally:
+            run_all(other["down"], check=False)
     return results
 
 
@@ -479,6 +611,7 @@ def main():
     parser.add_argument("lab", type=Path)
     parser.add_argument("--output", type=Path, default=Path("."))
     parser.add_argument("--probes", action="store_true")
+    parser.add_argument("--local-network", action="store_true")
     parser.add_argument("--only", action="append", help="first routing dns exit reachable")
     arguments = parser.parse_args()
     if os.geteuid():
@@ -489,6 +622,9 @@ def main():
     run_all(lab.get("prepare", []))
     if arguments.probes:
         (output / "probes.json").write_text(json.dumps(probes(lab), indent=1) + "\n")
+        return 0
+    if arguments.local_network:
+        (output / "local-network.json").write_text(json.dumps(local_network(lab), indent=1) + "\n")
         return 0
     results = []
     for cell in rows(lab["kind"]):

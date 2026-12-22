@@ -133,10 +133,13 @@ ip -n mvpn-client -6 route add fdc0:200::2/128 via 2001:db8:0::2 dev lan0
 ip -n mvpn-client route add 203.0.113.10/32 via 192.0.2.2 dev lan0
 ip -n mvpn-client -6 route add 2001:db8:200::10/128 via 2001:db8:0::2 dev lan0
 # Resolvers a routing map adds: one on the uplink, one behind the tunnel that
-# the uplink reaches too, so a lookup leaving the wrong way would be answered.
+# the uplink reaches too, so a lookup leaving the wrong way would be answered,
+# and one on the uplink where nobody answers (.54).
 ip -n mvpn-server address add 192.0.2.53/32 dev lan0
 ip -n mvpn-server address add 203.0.113.53/32 dev lo
-ip -n mvpn-client route add 203.0.113.53/32 via 192.0.2.2 dev lan0
+for resolver in 203.0.113.53 192.0.2.53 192.0.2.54; do
+  ip -n mvpn-client route add "$resolver/32" via 192.0.2.2 dev lan0
+done
 ip netns exec mvpn-client nft add table inet unrelated_mastervpn_test
 # Later than the guard (priority 300): DNS that escapes onto the underlay is counted here.
 ip netns exec mvpn-client nft -f - <<'NFT_OBSERVER'

@@ -113,7 +113,7 @@ Prepare detects other VPNs itself (`crates/core/src/other_vpn.rs`, `other_vpns.r
 - Guard, after the DNS drops: `accept` for `oif <index> oifname <name>` to the set `other_vpn<n>_4/6` of a reachable VPN, then `drop` for `oifname <name>` and for `oif <index>` of every detected one, in every routing mode: an interface made anew or renamed stays blocked.
 - DNS: only the forwarder's marked sockets reach a reachable VPN's own servers, on its interface. Tailscale's daemon may also ask servers inside its pinned networks (`skuid 0`), for split DNS of a tailnet. Port 53 only. A DNS server of the session's own inside a reachable VPN's networks gets port 53 through the tunnel; the rest to that address is dropped.
 - Names: those another VPN's link claims, up to 128, except registry names (`co.uk`). The user's map and the names our VPN assigned come first. Status lists them in `routing.otherVpns` (`nameCount`; `names`, 4 KiB for all VPNs, without reverse zones).
-- Refused at Prepare, before the server's name is looked up, and a failure while connected: an eighth or more of either family's Internet in table 52, a default route included (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns` on Tailscale's, `otherDns` on any other, VPN or not).
+- Refused at Prepare, before the server's name is looked up, and a failure while connected: an eighth or more of either family's Internet in table 52, a default route included (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns` on Tailscale's, `otherDns` on any other), unless it is a local network's.
 - The health check compares each pinned VPN with what is there. New or changed networks, a new interface index or a missing tunnel set `changed` in `routing.otherVpns` and log one line; nothing new is let through before the next Connect. A VPN started during a session is not pinned: the guard blocks what the session protects, and the rest is ordinary direct traffic. Stopping tailscaled removes its policy rules, which the session tolerates; started again it has a new interface index. An unrecognised policy rule still fails the session.
 - Lockdown's standing guard has no such exception.
 
@@ -132,8 +132,8 @@ Link DNS goes through systemd-resolved's D-Bus API (`wireguard/dns.rs`):
 
 - 1 to 16 profile servers inside the tunnel routes; no fallback resolver.
 - Only `/run/dbus/system_bus_socket`, with root peer checks; bus daemon and resolved must share the controller's namespaces (hence `CAP_SYS_PTRACE` for `/proc/<pid>/ns`).
-- Preflight needs resolved in `stub` or `static` mode, no DNS-over-TLS and no foreign catch-all `.` domain. Other domains on other links are no conflict.
-- The owned link gets the servers or forwarder, the `~.` route-only domain, default route, and no LLMNR/mDNS. Calls have 5 s; an uncertain write requires recovery.
+- Preflight needs resolved in `stub` or `static` mode, no DNS-over-TLS and no foreign catch-all `.` domain. Other domains on other links are no conflict, nor is a catch-all on a local network's link, as a router advertisement can cause: Ethernet framing (Wi-Fi's too) and either no link kind or one that passes a network on (`LAN_KINDS` in `crates/core/src/other_vpn.rs`).
+- The owned link gets the servers or forwarder, the `~.` route-only domain, those of local networks' links and of other VPNs (256 in all), default route, and no LLMNR/mDNS. resolved asks every link whose domain matches a name equally well and takes the first answer; the guard refuses the others' queries at once. Calls have 5 s; an uncertain write requires recovery.
 
 Hostname endpoints need `allowBootstrapDns`. Prepare resolves once with `ResolveHostname` (no search expansion), before the guard; 1 to 64 usable addresses, first one pinned with the profile port for the whole session; 5 s per lookup, 10 s total; failure is `endpointResolutionFailed`. OpenVPN resolves only the selected remote.
 
@@ -152,7 +152,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 | Tunnel-rule expiry, when the session's addresses are full | TTL + 15 min |
 | Expired tunnel addresses the guard keeps blocking | 4096 |
 
-- The forwarder listens on `127.77.x.y:53` and accepts only loopback sources from `lo` or the tunnel device. Upstream: 2 s per server, next one after 400 ms.
+- The forwarder listens on `127.77.x.y:53` and accepts only loopback sources from `lo` or the tunnel device. Upstream: 2 s per server, next one after 400 ms. Status counts a server as failed for each query it refused or left unanswered for its 2 s; one given up because another answered first is not counted.
 - Tunnel rules: host routes plus `domain_tunnel4/6`; an address the tunnel cannot carry is removed from the answer. Direct rules: `throw` routes plus `domain_direct4/6`, still subject to the DNS-port drops.
 - Precedence: hand-wired and local networks, then the longest name, then "everything else". A learned address keeps its first placement.
 - WireGuard `DNS =` search domains place every address; OpenVPN-pushed ones only local addresses.
@@ -277,7 +277,7 @@ Packaged builds on Ubuntu 24.04, Ubuntu 26.04 and Debian 13 VMs:
 
 ## Known gaps
 
-- Without split DNS, local search-domain names fail while connected.
+- Without split DNS, local search-domain names are asked at the VPN's DNS, which rarely knows them.
 - Blocked IPv6 also blocks IPv6 LAN hosts; an IPv6-only selection does not block IPv4.
 - Local network access covers networks attached at connect time.
 - Apps with their own DNS-over-HTTPS bypass domain rules.

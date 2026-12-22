@@ -216,6 +216,30 @@ pub struct Link {
     pub tunnel: bool,
 }
 
+/// The kinds of virtual Ethernet device that pass a local network on.
+const LAN_KINDS: [&str; 11] = [
+    "bond", "bridge", "dsa", "ipvlan", "ipvtap", "macsec", "macvlan", "macvtap", "team", "veth",
+    "vlan",
+];
+
+/// Whether a Linux link attaches this computer to a local network, by what the
+/// kernel says it is and never by its name: Ethernet framing, Wi-Fi's too, on
+/// a real adapter (no `kind`) or on a kind that passes such a network on. The
+/// domains such a link has are what that network advertised, no other VPN's
+/// claim. TAP devices, tunnels and kinds not listed are not such links.
+pub fn lan_link(ethernet: bool, kind: Option<&str>) -> bool {
+    ethernet && kind.is_none_or(|kind| LAN_KINDS.contains(&kind))
+}
+
+/// What a Linux link that answers every name, neither ours nor a
+/// [`lan_link`], refuses a connection with.
+pub fn answers_all(interface: &str) -> Conflict {
+    match named_program(interface) {
+        Some(OtherVpnProgram::Tailscale) => Conflict::TailscaleDns,
+        _ => Conflict::OtherDns,
+    }
+}
+
 /// A unicast route through one interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkRoute {
@@ -470,6 +494,19 @@ mod tests {
         assert_eq!(wide(TAILSCALE_TABLE, &many), (true, false));
         // An exit node refuses the connection by itself.
         assert_eq!(wide(TAILSCALE_TABLE, &[quarter]), (false, true));
+    }
+
+    #[test]
+    fn a_local_network_is_told_by_what_carries_it() {
+        for kind in [None, Some("bridge"), Some("vlan"), Some("veth")] {
+            assert!(lan_link(true, kind), "{kind:?}");
+            assert!(!lan_link(false, kind), "{kind:?}");
+        }
+        for kind in ["tun", "wireguard", "vxlan", "gretap", "dummy", "new"] {
+            assert!(!lan_link(true, Some(kind)), "{kind}");
+        }
+        assert_eq!(answers_all("tailscale0"), Conflict::TailscaleDns);
+        assert_eq!(answers_all("wg0"), Conflict::OtherDns);
     }
 
     #[test]

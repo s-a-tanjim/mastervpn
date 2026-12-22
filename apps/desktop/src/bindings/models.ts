@@ -576,7 +576,8 @@ export type HostNetwork = {
   vpns: Array<HostVpn>;
   /**
    * Why a controller that keeps other VPNs reachable would refuse to
-   * connect. On Linux the policy rules and resolvers tell.
+   * connect. On Linux only DNS that answers every name, which every
+   * controller refuses; an exit node shows in `vpns`.
    */
   conflict?: FailureCode;
   /**
@@ -1024,6 +1025,10 @@ export type ResolverActivity = {
    */
   interface?: string;
   answered: number;
+  /**
+   * Queries it refused or left unanswered for the whole time it had. One
+   * given up because another server answered first is in neither count.
+   */
   failed: number;
 };
 

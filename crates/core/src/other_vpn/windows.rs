@@ -241,7 +241,8 @@ pub fn tailscaled(image_path: &str, account: &str, program_files: &str) -> Optio
 }
 
 /// What refuses a connection. The exit node goes first: it may be what
-/// answers every name.
+/// answers every name. Only an administrator writes such a rule: the domains a
+/// local network advertises are its adapter's and never one.
 pub fn conflict(found: &[Found], rules: &[NameRule]) -> Option<Conflict> {
     if found.iter().any(|found| found.vpn.everything) {
         return Some(Conflict::ExitNode);

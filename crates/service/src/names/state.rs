@@ -432,11 +432,11 @@ impl DomainState {
     }
 
     /// The domains the forwarder accepts besides the root, for the tunnel
-    /// link's routing domains: those other VPNs claim, and under split DNS
+    /// link's routing domains: those other VPNs claim, then under split DNS
     /// this computer's search domains.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn link_domains(&self) -> Vec<String> {
-        let mut names: BTreeSet<String> = self
+        let mut names: Vec<String> = self
             .other_vpns
             .get()
             .iter()
@@ -444,7 +444,7 @@ impl DomainState {
             .cloned()
             .collect();
         if !self.lookup.split {
-            return names.into_iter().collect();
+            return names;
         }
         let network = self
             .automatic
@@ -455,7 +455,7 @@ impl DomainState {
             .map(|pattern| pattern.name().to_owned())
             .collect::<Vec<_>>();
         names.extend(network);
-        names.into_iter().collect()
+        names
     }
 
     /// This computer's own search domains; their names go direct. Ignored

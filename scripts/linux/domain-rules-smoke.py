@@ -13,6 +13,9 @@ import sys
 import time
 
 here = Path(__file__).resolve().parent
+sys.path.insert(0, str(here))
+from ipc_client import request_connect  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("controller_smoke", here / "network-controller-smoke.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
@@ -82,7 +85,8 @@ def connect(base, destinations, domains, label, dns=None):
     command = {**base, "destinations": destinations, "domains": domains}
     if dns is not None:
         command["dns"] = dns
-    accepted(command)
+    reply = request_connect(smoke.OWNER, command)
+    require("Ok" in reply.get("response", {}), f"{label}: Connect was refused: {reply}")
     try:
         connected = wait_phase(PROCESS, "connected")
     except RuntimeError:
@@ -248,10 +252,17 @@ def direct_names(base):
 
 
 def observe_lookups(interface):
-    """Count DNS after the guard, on both links, per server and exit."""
+    """Count DNS after the guard, on both links, per server and exit.
+
+    The controller's latency probe is no lookup: `. NS` over UDP to the VPN's
+    server through the tunnel. The question follows 8 bytes of UDP and 12 of
+    DNS header: the root's empty name, then type 2."""
     ways = {"home": ("lan0", [HOME]), "office": (interface, [OFFICE]), "down": ("lan0", [DOWN]),
             "vpn": (interface, ["10.200.0.2", "fdc0:200::2"])}
     counters = "\n".join(f" counter {name} {{}}" for name in [*ways, "astray"])
+    probe = "\n".join(
+        f'  oifname "{interface}" {"ip6" if ":" in server else "ip"} daddr {server} udp dport 53 @th,160,24 0x2 accept'
+        for server in ways["vpn"][1])
     rules = "\n".join(
         f'  oifname "{device}" {"ip6" if ":" in server else "ip"} daddr {server} meta l4proto {{ tcp, udp }}'
         f" th dport 53 counter name {name} accept"
@@ -261,6 +272,7 @@ table inet lookup_observer {{
 {counters}
  chain egress {{
   type filter hook postrouting priority 400; policy accept;
+{probe}
 {rules}
   oifname != "lo" meta l4proto {{ tcp, udp }} th dport 53 counter name astray
  }}
@@ -382,7 +394,9 @@ def added_resolvers(base):
     for exit, address in (("direct", "10.200.0.2"), ("tunnel", "127.0.0.53")):
         choice = dns("home")
         choice["resolvers"][0] = {"id": "home", "addresses": [address], "exit": exit}
-        refused = smoke.request(smoke.OWNER, {**base, "destinations": TUNNEL_DNS, "domains": domains, "dns": choice})
+        refused = request_connect(smoke.OWNER,
+                                  {**base, "destinations": TUNNEL_DNS, "domains": domains, "dns": choice})
+        require(refused.get("response") != {"Err": "rateLimited"}, "The controller never took the request.")
         if "Ok" in refused.get("response", {}):
             failed = wait_phase(PROCESS, "failed")
             require(failed["protection"] != "enforcing", f"{address} was accepted as a {exit} resolver.")
