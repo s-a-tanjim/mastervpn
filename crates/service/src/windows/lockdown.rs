@@ -309,11 +309,13 @@ pub(super) fn arm_session(
 pub(super) fn release_session(guard: Option<Guard>) -> io::Result<()> {
     {
         let mut state = state();
-        if std::mem::take(&mut state.session)
-            && state.settings.is_some()
+        // Whenever lockdown is on, even for a session this process never
+        // armed: a crashed run may have left its pass in place.
+        let was_open = std::mem::take(&mut state.session);
+        if state.settings.is_some()
             && let Err(error) = state.apply()
         {
-            state.session = true;
+            state.session = was_open;
             return Err(error);
         }
     }

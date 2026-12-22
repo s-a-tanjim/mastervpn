@@ -61,7 +61,7 @@ With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With loc
 
 ## Lockdown
 
-"Block traffic without VPN" is a second anchor, `com.apple/251.mastervpn.lockdown` (`guard/standing.rs`, state in `lockdown.rs`), with its own pf reference token. `anchor "com.apple/*"` evaluates anchors in name order and the first `quick` match ends evaluation, so the session's anchor always decides first. The lockdown anchor passes:
+"Block traffic without VPN" is a second anchor, `com.apple/251.mastervpn.lockdown` (`guard/standing.rs`, state in `lockdown.rs`), with its own pf reference token, taken afresh by each daemon run. `anchor "com.apple/*"` evaluates anchors in name order and the first `quick` match ends evaluation, so the session's anchor always decides first. The lockdown anchor passes:
 
 - everything, as its first rule, while a session's guard is armed or a pause runs;
 - loopback, DHCP and neighbour discovery;

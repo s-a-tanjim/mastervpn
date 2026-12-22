@@ -336,11 +336,13 @@ pub(super) async fn release_session(
 ) -> io::Result<()> {
     {
         let mut state = STATE.lock().await;
-        if std::mem::take(&mut state.session)
-            && state.settings.is_some()
+        // Whenever lockdown is on, even for a session this process never
+        // armed: a crashed run may have left its pass in place.
+        let was_open = std::mem::take(&mut state.session);
+        if state.settings.is_some()
             && let Err(error) = state.apply().await
         {
-            state.session = true;
+            state.session = was_open;
             return Err(error);
         }
     }

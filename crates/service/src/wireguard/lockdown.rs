@@ -49,6 +49,9 @@ struct State {
     sessions: BTreeSet<Uuid>,
     paused_until: Option<Instant>,
     enforced: bool,
+    /// The policy could not be built, so everything is blocked: no pause or
+    /// session passes, whatever was asked.
+    blocking_all: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -80,6 +83,33 @@ fn saved_settings(directory: &Path) -> Option<Settings> {
     }
 }
 
+/// Users whose sockets may send DHCP under lockdown: root (NetworkManager,
+/// dhclient) and systemd-networkd's own user, when the system has one.
+fn dhcp_client_users() -> Vec<u32> {
+    let mut users = vec![0];
+    users.extend(system_user_id("systemd-network"));
+    users
+}
+
+/// A user's ID from `/etc/passwd`, which only root can change.
+fn system_user_id(name: &str) -> Option<u32> {
+    use std::io::Read;
+    let mut passwd = Vec::new();
+    std::fs::File::open("/etc/passwd")
+        .ok()?
+        .take(1024 * 1024)
+        .read_to_end(&mut passwd)
+        .ok()?;
+    passwd.split(|&byte| byte == b'\n').find_map(|line| {
+        let mut fields = line.split(|&byte| byte == b':');
+        if fields.next()? != name.as_bytes() {
+            return None;
+        }
+        fields.next()?;
+        std::str::from_utf8(fields.next()?).ok()?.parse().ok()
+    })
+}
+
 fn local_networks() -> Vec<ipnet::IpNet> {
     mastervpn_core::policy::local_networks(&crate::linux::interface_addresses())
 }
@@ -96,16 +126,45 @@ impl State {
         let result = match self.settings {
             None => guard.remove().await.map(|()| (true, false)),
             Some(settings) => {
-                self.sessions = guard.existing_sessions(&self.sessions).await?;
-                let policy = StandingPolicy::new(
-                    settings.allow_lan,
-                    &local_networks(),
-                    &self.sessions,
-                    self.paused(),
-                )?;
-                match guard.install(&policy).await {
-                    Ok(replaced) => guard.check(&policy).await.map(|exact| (exact, replaced)),
+                self.blocking_all = false;
+                let policy = match guard.existing_sessions(&self.sessions).await {
+                    Ok(sessions) => {
+                        self.sessions = sessions;
+                        StandingPolicy::new(
+                            settings.allow_lan,
+                            &local_networks(),
+                            &self.sessions,
+                            self.paused(),
+                            &dhcp_client_users(),
+                        )
+                    }
                     Err(error) => Err(error),
+                };
+                match policy {
+                    Ok(policy) => match guard.install(&policy).await {
+                        Ok(replaced) => guard.check(&policy).await.map(|exact| (exact, replaced)),
+                        Err(error) => Err(error),
+                    },
+                    // The policy could not be built (too many local networks,
+                    // or the sessions could not be read): block everything a
+                    // standing guard may block, never keep an older pass.
+                    Err(error) => {
+                        crate::log_warn!(
+                            "lockdown",
+                            "The local networks or sessions could not be listed ({error}); blocking them too."
+                        );
+                        self.blocking_all = true;
+                        if let Ok(blocking) = StandingPolicy::new(
+                            false,
+                            &[],
+                            &BTreeSet::new(),
+                            false,
+                            &dhcp_client_users(),
+                        ) {
+                            let _ = guard.install(&blocking).await;
+                        }
+                        Err(error)
+                    }
                 }
             }
         };
@@ -118,7 +177,8 @@ impl State {
         if let Ok(mut published) = PUBLISHED.lock() {
             *published = Some(Published {
                 settings: self.settings,
-                paused_until: self.paused_until,
+                // A pause the fallback does not let through is not reported.
+                paused_until: self.paused_until.filter(|_| !self.blocking_all),
                 enforced: self.enforced,
             });
         }
@@ -310,10 +370,13 @@ pub(super) async fn session_armed(id: Uuid) -> Result<(), EngineError> {
 }
 
 /// Called before a session's own guard is released: the standing guard
-/// blocks again first. On error the session's guard must stay.
+/// blocks again first. On error the session's guard must stay. Applied
+/// whenever lockdown is on, even for a session this process never armed: a
+/// crashed run may have left its pass in the table.
 pub(super) async fn session_releasing(id: Uuid) -> Result<(), EngineError> {
     let mut state = STATE.lock().await;
-    if !state.sessions.remove(&id) || state.settings.is_none() {
+    state.sessions.remove(&id);
+    if state.settings.is_none() {
         return Ok(());
     }
     state.apply().await.map(|_| ())
@@ -325,12 +388,15 @@ pub async fn restore(directory: &Path) -> Result<bool, Box<dyn std::error::Error
     let Some(settings) = saved_settings(directory) else {
         return Ok(false);
     };
+    // Too many local networks to list: block them too rather than nothing.
     let policy = StandingPolicy::new(
         settings.allow_lan,
         &local_networks(),
         &BTreeSet::new(),
         false,
-    )?;
+        &dhcp_client_users(),
+    )
+    .or_else(|_| StandingPolicy::new(false, &[], &BTreeSet::new(), false, &dhcp_client_users()))?;
     guard().install(&policy).await?;
     Ok(true)
 }

@@ -282,7 +282,8 @@ mod hosts {
     ) -> Vec<IpAddr> {
         let wanted = hostname.trim_end_matches('.');
         let contents = contents.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(contents);
-        let mut found: Vec<IpAddr> = Vec::new();
+        // At most 64 per family, so a huge file stays linear.
+        let (mut ipv4, mut ipv6): (Vec<IpAddr>, Vec<IpAddr>) = (Vec::new(), Vec::new());
         for line in contents.split(|&byte| byte == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.len() > MAX_LINE_BYTES
@@ -305,14 +306,21 @@ mod hosts {
                 let name = name.strip_suffix(b".").unwrap_or(name);
                 name.eq_ignore_ascii_case(wanted.as_bytes())
             });
-            if names_it && !found.contains(&address) {
-                found.push(address);
+            if names_it {
+                let family = if address.is_ipv4() {
+                    &mut ipv4
+                } else {
+                    &mut ipv6
+                };
+                if family.len() < MAX_ADDRESSES && !family.contains(&address) {
+                    family.push(address);
+                }
             }
         }
-        // Stable: each family keeps the file's order.
-        found.sort_by_key(|address| address.is_ipv6());
-        found.truncate(MAX_ADDRESSES);
-        found
+        // IPv4 first; each family keeps the file's order.
+        ipv4.extend(ipv6);
+        ipv4.truncate(MAX_ADDRESSES);
+        ipv4
     }
 
     /// The hosts file at `path`, `None` when it cannot be read or is not an

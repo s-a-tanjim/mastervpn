@@ -98,7 +98,7 @@ One nftables `inet` table per session (`wireguard/firewall.rs`):
 
 "Block traffic without VPN": the table `mvpn_lockdown` (`wireguard/firewall/standing.rs`, `wireguard/lockdown.rs`), described in [ARCHITECTURE](ARCHITECTURE.md#lockdown).
 
-- Postrouting chain, priority 310, rules in order: one `accept` per session whose guard is armed, `accept` while paused, loopback, the controller's lookups (mark `0x6d000000`, UDP 53), DHCP 68→67, DHCPv6 546→547, ICMPv6 133/135/136 with hop limit 255, with local networks the sets `local4`/`local6` (attached private subnets, at most 64, and link-scope discovery), then `drop`.
+- Postrouting chain, priority 310, rules in order: one `accept` per session whose guard is armed, `accept` while paused, loopback, the controller's lookups (mark `0x6d000000` and `meta skuid 0`, UDP 53), DHCP 68→67 and DHCPv6 546→547 from root's sockets and, where it exists, the `systemd-network` user's, ICMPv6 133/135/136 with hop limit 255, with local networks the sets `local4`/`local6` (attached private subnets, at most 64, and link-scope discovery), then `drop`.
 - Checked every 5 s and replaced whole in one transaction when it differs; `enforced` is false while it is missing or wrong. Flowtables count as not enforced.
 - Server names are looked up at this computer's DNS servers (from systemd-resolved) by the controller itself: A and AAAA over UDP from sockets marked `0x6d000000` and bound to the server's link, 2 s per server, at most 64 addresses.
 - Setting: `/var/lib/mastervpn/lockdown.json`, root-owned, mode 0600, at most 1 KiB, opened without following links. A file that cannot be read counts as on without local networks. The pause is kept in memory only.

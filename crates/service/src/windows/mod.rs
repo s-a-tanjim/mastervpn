@@ -75,19 +75,16 @@ pub fn restore_networking() -> std::io::Result<()> {
     } else {
         ras::unpin_hosts()?;
     }
-    let lockdown_directory = trusted.then(store::directory_path);
-    for removal in [
-        wfp::remove_owned(),
-        lockdown::turn_off(lockdown_directory.as_deref()),
-    ] {
-        match removal {
-            Ok(()) => {}
-            // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the
-            // Base Filtering Engine no filter exists, so there is nothing to release.
-            Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => {}
-            Err(error) => return Err(error),
-        }
+    match wfp::remove_owned() {
+        Ok(()) => {}
+        // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base
+        // Filtering Engine no session filter exists; they never persist.
+        Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => {}
+        Err(error) => return Err(error),
     }
+    // Lockdown's filters are persistent: the engine loads them again when it
+    // starts, so they must really be removed, or the uninstall fails.
+    lockdown::turn_off(trusted.then(store::directory_path).as_deref())?;
     if trusted {
         names::remove_owned(&store::directory_path())?;
         store::Journal::in_directory(&store::directory_path()).clear()?;

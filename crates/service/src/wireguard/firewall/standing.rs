@@ -20,8 +20,9 @@ const CHAIN: &str = "egress";
 const PRIORITY: i32 = 310;
 /// The mark of the controller's own server-name lookups while lockdown
 /// holds: the high byte MasterVPN's routing marks share (`routing::table_id`)
-/// with zero low bits. Only a process with CAP_NET_ADMIN can mark its
-/// sockets, so these packets are the controller's. A session's transport
+/// with zero low bits. A mark alone proves nothing (CAP_NET_RAW, which
+/// `ping` and `mtr-packet` hold, may set it), so the rule also requires a
+/// socket of root's, as the controller's are. A session's transport
 /// needs no allowance here: its own accept rule comes first once its guard is
 /// armed, before anything of the session is sent.
 pub(crate) const LOOKUP_MARK: u32 = 0x6d00_0000;
@@ -47,6 +48,9 @@ pub(crate) struct StandingPolicy {
     /// Sessions whose own guard decides while it exists.
     sessions: BTreeSet<Uuid>,
     paused: bool,
+    /// Users whose sockets may send DHCP: root and, where it exists,
+    /// systemd-networkd's own user. Never anyone else's, nor forwarded packets.
+    dhcp_users: Vec<u32>,
 }
 
 impl StandingPolicy {
@@ -55,20 +59,25 @@ impl StandingPolicy {
         local: &[IpNet],
         sessions: &BTreeSet<Uuid>,
         paused: bool,
+        dhcp_users: &[u32],
     ) -> Result<Self, EngineError> {
         let local = if allow_lan {
             IpNet::aggregate(&local.to_vec())
         } else {
             Vec::new()
         };
-        if local.len() > MAX_LOCAL || sessions.len() > MAX_SESSIONS {
+        if local.len() > MAX_LOCAL || sessions.len() > MAX_SESSIONS || dhcp_users.len() > 4 {
             return Err(EngineError::InvalidConfiguration);
         }
+        let mut dhcp_users = dhcp_users.to_vec();
+        dhcp_users.sort_unstable();
+        dhcp_users.dedup();
         Ok(Self {
             local,
             allow_lan,
             sessions: sessions.clone(),
             paused,
+            dhcp_users,
         })
     }
 
@@ -122,25 +131,31 @@ impl StandingPolicy {
             "loopback".into(),
             vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
         );
-        // DNS queries only: the lookups never use another port.
+        // DNS queries only, from root's sockets: the lookups never use
+        // another port, and the controller runs as root.
         rule(
             "lookup".into(),
             vec![
                 equal(meta("mark"), json!(LOOKUP_MARK)),
+                equal(meta("skuid"), json!(0)),
                 equal(payload("udp", "dport"), json!(53)),
                 json!({"accept": null}),
             ],
         );
-        // Address configuration: DHCP, DHCPv6 and neighbour discovery.
+        // Address configuration: DHCP and DHCPv6 from the clients' own
+        // sockets, and neighbour discovery.
         for (tag, client, server) in [("dhcp", 68, 67), ("dhcp6", 546, 547)] {
-            rule(
-                tag.into(),
-                vec![
-                    equal(payload("udp", "sport"), json!(client)),
-                    equal(payload("udp", "dport"), json!(server)),
-                    json!({"accept": null}),
-                ],
-            );
+            for user in &self.dhcp_users {
+                rule(
+                    tag.into(),
+                    vec![
+                        equal(meta("skuid"), json!(user)),
+                        equal(payload("udp", "sport"), json!(client)),
+                        equal(payload("udp", "dport"), json!(server)),
+                        json!({"accept": null}),
+                    ],
+                );
+            }
         }
         for kind in [133, 135, 136] {
             rule(

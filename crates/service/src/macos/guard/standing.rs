@@ -78,6 +78,9 @@ pub(in crate::macos) struct StandingGuard {
     directory: PathBuf,
     /// What the last install put in place, and what pf reported for it.
     installed: Option<(StandingPolicy, String)>,
+    /// This process took a pf reference of its own. A token file from an
+    /// earlier run may be from before a reboot and name nothing.
+    holds_reference: bool,
 }
 
 impl StandingGuard {
@@ -85,6 +88,7 @@ impl StandingGuard {
         Self {
             directory,
             installed: None,
+            holds_reference: false,
         }
     }
 
@@ -111,9 +115,24 @@ impl StandingGuard {
         self.installed = None;
         let token_path = self.directory.join(TOKEN_FILE);
         // A token from before a reboot is stale: take a new one whenever pf
-        // is off, or when we hold none.
-        if !enabled || !token_path.exists() {
+        // is off, when we hold none, and once per run, giving back whatever
+        // an earlier run left first.
+        if !enabled || !self.holds_reference || !token_path.exists() {
+            // The new reference first, so pf never turns off in between.
+            let earlier = std::fs::read_to_string(&token_path).ok();
             take_pf_reference(&token_path).await?;
+            if let Some(earlier) = earlier.map(|token| token.trim().to_owned())
+                && !earlier.is_empty()
+                && earlier.bytes().all(|byte| byte.is_ascii_digit())
+                && std::fs::read_to_string(&token_path)
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                    != Some(earlier.as_str())
+            {
+                let _ = run(PFCTL, &["-X", &earlier]).await;
+            }
+            self.holds_reference = true;
         }
         let path = self.directory.join(RULES_FILE);
         write_private(&path, &render(policy))?;
@@ -133,6 +152,7 @@ impl StandingGuard {
     /// Takes the standing guard away and gives back its pf reference.
     pub(in crate::macos) async fn remove(&mut self) -> io::Result<()> {
         self.installed = None;
+        self.holds_reference = false;
         remove_standing(&self.directory).await
     }
 }
@@ -181,7 +201,8 @@ mod tests {
         let text = render(&policy(false));
         let lookups: Vec<_> = text
             .lines()
-            .filter(|line| line.contains("port 53"))
+            // Not mDNS's port 5353.
+            .filter(|line| line.contains(" port 53 "))
             .collect();
         assert_eq!(
             lookups,
