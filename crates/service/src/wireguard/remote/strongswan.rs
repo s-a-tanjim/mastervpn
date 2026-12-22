@@ -8,7 +8,9 @@ pub(super) use crate::strongswan_vici::classify;
 use crate::strongswan_vici::{Vici, ViciFailure};
 use crate::wireguard::{backend::trusted_program, journal::ChildRecord};
 use mastervpn_core::remote_access::{
-    Ikev2Auth, RemoteAccessProfile, RemoteProtocol, pem::KeyKind, vici::Message,
+    Ikev2Auth, RemoteAccessProfile, RemoteProtocol,
+    pem::{self, KeyKind},
+    vici::Message,
 };
 use std::{
     net::IpAddr,
@@ -278,29 +280,10 @@ fn credentials(
     Ok(requests)
 }
 
-/// The DER of every certificate in the system's bundle.
-fn system_authorities() -> Result<Vec<Vec<u8>>, EngineError> {
-    use base64::Engine as _;
+/// The trusted authorities when a profile names none.
+pub(super) fn system_authorities() -> Result<Vec<Vec<u8>>, EngineError> {
     let text = std::fs::read_to_string(SYSTEM_CAS).map_err(|_| EngineError::HelperUnavailable)?;
-    let mut authorities = Vec::new();
-    let mut body: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line == "-----BEGIN CERTIFICATE-----" {
-            body = Some(String::new());
-        } else if line == "-----END CERTIFICATE-----" {
-            if let Some(encoded) = body.take()
-                && let Ok(der) = base64::engine::general_purpose::STANDARD.decode(encoded)
-            {
-                authorities.push(der);
-            }
-        } else if let Some(encoded) = &mut body {
-            encoded.push_str(line);
-        }
-        if authorities.len() > 1024 {
-            break;
-        }
-    }
+    let authorities = pem::bundle(&text);
     if authorities.is_empty() {
         return Err(EngineError::HelperUnavailable);
     }

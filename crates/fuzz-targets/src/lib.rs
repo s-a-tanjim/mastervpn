@@ -8,20 +8,24 @@ mod host_edit;
 mod input;
 mod ipc;
 mod openvpn_engine;
+mod ppp;
 mod pptp;
 mod profiles;
 mod routing;
+mod sstp;
 mod vici;
 
 pub use dns::{dns_answer, dns_query};
 pub use host_edit::host_edit;
 pub use ipc::{ipc_reply, ipc_request};
 pub use openvpn_engine::{openvpn_records, openvpn_tun_offer};
+pub use ppp::ppp_link;
 pub use pptp::{pptp_control, pptp_packet, pptp_session};
 pub use profiles::{
     certificate_der, certificate_pem, openvpn_profile, remote_access_profile, wireguard_profile,
 };
 pub use routing::{claimed_names, connect_map, other_vpns};
+pub use sstp::{sstp_packet, sstp_reply, sstp_session};
 pub use vici::vici_packet;
 
 /// One fuzz target. Its name is that of its binary, its corpus and its
@@ -62,10 +66,14 @@ targets! {
     openvpn_records: 1100,
     openvpn_tun_offer: 16 * 1024,
     other_vpns: 16 * 1024,
+    ppp_link: 8192,
     pptp_control: 4096,
     pptp_packet: 2100,
     pptp_session: 8192,
     remote_access_profile: PROFILE,
+    sstp_packet: 2 * (mastervpn_sstp::packet::MAX_PACKET + 1),
+    sstp_reply: mastervpn_sstp::http::MAX_REPLY + 1,
+    sstp_session: 16 * 1024,
     vici_packet: mastervpn_core::remote_access::vici::MAX_PACKET + 1,
     wireguard_profile: PROFILE,
 }

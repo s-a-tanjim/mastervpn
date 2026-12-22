@@ -8,7 +8,7 @@
 | --- | --- |
 | WireGuard | Addresses, DNS servers, MTU, listen port; per peer: endpoint, allowed routes, keepalive. Peer count and order are fixed |
 | OpenVPN | One to eight servers, each with port and UDP/TCP transport (optionally IPv4/IPv6 only), and the [advanced settings](#openvpn-advanced-settings) |
-| IKEv2, L2TP, PPTP, SSTP | Server, DNS servers, MTU; IKEv2 remote ID; SSTP port. See [remote access](remote-access.md) |
+| IKEv2, L2TP, PPTP, SSTP | Server, DNS servers, MTU; IKEv2 remote ID; SSTP port and certificate SHA-256. See [remote access](remote-access.md) |
 
 **Review changes** rebuilds the configuration in native code, runs the import parser and shows the normalized result; for OpenVPN, each changed setting, with a warning tag on one that lowers protection. Save uses that review's single-use token, which expires after ten minutes. Saving normalizes the text and drops comments. Certificate dates are checked at review and save; an expired saved profile can still be renamed and deleted.
 

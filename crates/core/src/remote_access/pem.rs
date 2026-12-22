@@ -114,6 +114,41 @@ pub fn certificates(text: &str) -> Result<Vec<(Vec<u8>, Dates)>, ImportError> {
         .collect()
 }
 
+/// Whether rustls takes the certificate as an authority to chain to.
+pub fn check_authority(der: &[u8]) -> Result<(), ImportError> {
+    rustls::RootCertStore::empty()
+        .add(der.to_vec().into())
+        .map_err(|_| error("This certificate cannot be used as a CA."))
+}
+
+/// The most certificates read from a system bundle.
+const MAX_BUNDLE: usize = 1024;
+
+/// The certificates of a system's PEM bundle, such as `/etc/ssl/cert.pem`,
+/// which has names and comments between them. What is unreadable is skipped:
+/// it vouches for nothing.
+pub fn bundle(text: &str) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    let mut body: Option<String> = None;
+    for line in text.lines().map(str::trim) {
+        if line == "-----BEGIN CERTIFICATE-----" {
+            body = Some(String::new());
+        } else if line == "-----END CERTIFICATE-----" {
+            if let Some(encoded) = body.take()
+                && let Ok(der) = STANDARD.decode(encoded)
+            {
+                found.push(der);
+            }
+        } else if let Some(encoded) = &mut body {
+            encoded.push_str(line);
+        }
+        if found.len() >= MAX_BUNDLE {
+            break;
+        }
+    }
+    found
+}
+
 pub fn private_key(text: &str) -> Result<PrivateKey, ImportError> {
     let mut blocks = blocks(text)?;
     if blocks.len() != 1 {

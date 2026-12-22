@@ -52,7 +52,8 @@ pub(super) struct Policy {
     pub scope: Scope,
     /// Peer endpoints, reachable on the physical network over UDP.
     pub endpoints: Vec<SocketAddr>,
-    /// Servers reached over TCP: OpenVPN over TCP, PPTP's control channel.
+    /// Servers reached over TCP: OpenVPN over TCP, PPTP's control
+    /// channel, SSTP.
     pub tcp_endpoints: Vec<SocketAddr>,
     /// Hosts that GRE may reach (a PPTP server's data channel).
     pub gre: Vec<IpAddr>,

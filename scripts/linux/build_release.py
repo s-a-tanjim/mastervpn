@@ -143,7 +143,7 @@ def merge(controller_deb, desktop_deb, output, epoch):
             ('Conflicts', ', '.join([controller_fields['Package'], desktop_fields['Package'], *others])),
             ('Replaces', ', '.join([controller_fields['Package'], *others])),
             ('Description', 'MasterVPN desktop app and connection controller\n'
-                            ' The MasterVPN app for WireGuard, OpenVPN, IKEv2, L2TP and PPTP\n'
+                            ' The MasterVPN app for WireGuard, OpenVPN, IKEv2, L2TP, PPTP and SSTP\n'
                             ' profiles, with the controller it uses to change networking.\n .\n' + description),
         ]
         (root / 'DEBIAN/control').write_text(''.join(f'{name}: {value}\n' for name, value in control))

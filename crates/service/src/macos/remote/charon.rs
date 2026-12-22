@@ -159,9 +159,9 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// The trusted authorities when a profile names none.
-fn system_authorities() -> Result<Vec<Vec<u8>>, FailureCode> {
+pub(super) fn system_authorities() -> Result<Vec<Vec<u8>>, FailureCode> {
     let text = fs::read_to_string(plan::SYSTEM_CAS).map_err(|_| FailureCode::EngineFailed)?;
-    let found = plan::bundle_certificates(&text);
+    let found = mastervpn_core::remote_access::pem::bundle(&text);
     if found.is_empty() {
         return Err(FailureCode::EngineFailed);
     }

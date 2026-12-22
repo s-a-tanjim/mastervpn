@@ -160,7 +160,7 @@ def build(binary, output, epoch, openvpn_library=None):
             depends += ', ' + NETWORK_DEPENDS
             relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {REPLACED}\nReplaces: {REPLACED}\n'
             description = '''MasterVPN connection controller
- Runs the WireGuard, OpenVPN, IKEv2, L2TP and PPTP connection controller as a system
+ Runs the WireGuard, OpenVPN, IKEv2, L2TP, PPTP and SSTP connection controller as a system
  service, enabled and started on installation. Users signed in at this
  computer (polkit action app.mastervpn.network-control) can connect and
  disconnect; connections change this computer's routes, DNS and firewall.

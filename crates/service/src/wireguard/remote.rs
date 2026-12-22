@@ -1,6 +1,6 @@
-//! IKEv2, L2TP and PPTP on Linux: strongSwan's charon, xl2tpd and pppd run
-//! as private helper processes inside the same guard, routing table and DNS
-//! handling as the other engines.
+//! IKEv2, L2TP, PPTP and SSTP on Linux. strongSwan's charon, xl2tpd and pppd
+//! run as private helper processes, SSTP as a thread of this service, inside
+//! the same guard, routing table and DNS handling as the other engines.
 //!
 //! UNVERIFIED: the helpers' configuration, the hook and the guard's IPsec
 //! and helper rules have unit tests only; no live server has been reached.
@@ -23,6 +23,7 @@ use mastervpn_core::{
 };
 use std::{
     net::{IpAddr, SocketAddr, SocketAddrV4},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -32,6 +33,7 @@ use uuid::Uuid;
 
 mod helpers;
 mod ppp;
+mod sstp;
 mod strongswan;
 #[cfg(test)]
 mod tests;
@@ -49,6 +51,8 @@ pub(super) struct Session<'a> {
     /// The routing mark of the session's own transport; also the xfrm
     /// interface id and the IPsec request id.
     pub mark: u32,
+    /// The TUN for an engine that moves the packets itself (SSTP).
+    pub device: Option<OwnedFd>,
 }
 
 /// One protocol's helpers. `stop` must have ended every helper when it
@@ -67,6 +71,9 @@ pub(super) trait LinkBackend: Backend {
     fn set_cancellation(&mut self, cancellation: watch::Receiver<bool>);
     /// Creates an xfrm interface for IPsec SAs with `if_id`; returns its index.
     async fn create_xfrm(&mut self, name: &str, if_id: u32, mtu: u16) -> Result<u32, EngineError>;
+    /// Creates a TUN that lasts as long as the returned descriptor.
+    async fn create_device(&mut self, name: &str, mtu: u16) -> Result<OwnedFd, EngineError>;
+    async fn limit_mtu(&mut self, index: u32, mtu: u16) -> Result<(), EngineError>;
     /// The named link's index (checked against `index` when given) and its
     /// counters (received, sent).
     async fn inspect_link(
@@ -87,10 +94,12 @@ pub(super) fn link_name(protocol: RemoteProtocol, id: Uuid) -> String {
 }
 
 /// The guard for `protocol` to `server`: IKE on UDP 500 and 4500 from the
-/// session's marked sockets, and the helpers' own transports.
+/// session's marked sockets, and the helpers' own transports. `port` is
+/// SSTP's; the others have fixed ones.
 pub(super) fn guard_policy(
     protocol: RemoteProtocol,
     server: IpAddr,
+    port: Option<u16>,
     routes: &RoutePlan,
     id: Uuid,
     domains: Option<&DomainState>,
@@ -118,8 +127,16 @@ pub(super) fn guard_policy(
                 ],
             )
         }
-        // Refused before this: no engine here runs it ([`availability`]).
-        RemoteProtocol::Sstp => return Err(EngineError::InvalidConfiguration),
+        RemoteProtocol::Sstp => {
+            let (Some(server), Some(port)) = (ipv4_server(server), port) else {
+                return Err(EngineError::InvalidConfiguration);
+            };
+            (
+                &[],
+                None,
+                vec![HelperTransport::Sstp(SocketAddrV4::new(server, port))],
+            )
+        }
     };
     let policy = GuardPolicy::remote_access(
         routes,
@@ -276,12 +293,18 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             let mtu = self.mtu();
             self.backend.create_xfrm(&name, self.mark(), mtu).await?;
         }
+        let device = if self.protocol == RemoteProtocol::Sstp {
+            Some(self.backend.create_device(&name, self.mtu()).await?)
+        } else {
+            None
+        };
         self.current()?;
         let session = Session {
             dir: &dir,
             link: &name,
             server: self.server,
             mark: self.mark(),
+            device,
         };
         let started = engine.start(&session).await;
         // Record whatever started, even when a later helper failed.
@@ -371,8 +394,13 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         self.current()?;
         self.policy = self.journal.prepare_link(dns)?;
         self.journal.record_index(index)?;
-        if self.protocol == RemoteProtocol::Ikev2 {
-            // charon leaves its virtual addresses to us (install_virtual_ip = no).
+        if let Some(mtu) = report.mtu.filter(|mtu| *mtu < self.mtu()) {
+            self.owned(index).await?;
+            self.backend.limit_mtu(index, mtu).await?;
+        }
+        if matches!(self.protocol, RemoteProtocol::Ikev2 | RemoteProtocol::Sstp) {
+            // charon leaves its virtual addresses to us (install_virtual_ip =
+            // no), and SSTP's link is ours.
             for address in &addresses {
                 self.owned(index).await?;
                 self.backend
@@ -760,6 +788,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
             let policy = match guard_policy(
                 config.protocol(),
                 server,
+                config.profile.sstp_port(),
                 &config.routes,
                 id,
                 domains.as_deref(),
@@ -1045,7 +1074,7 @@ fn root_owned(candidates: &[&str]) -> bool {
 }
 
 /// What each protocol with an engine here needs, in the order the UI lists them.
-const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 3] = [
+const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 4] = [
     (
         mastervpn_core::model::Protocol::IKEv2,
         &[&CHARON, &EAP_MSCHAPV2, &EAP_IDENTITY],
@@ -1055,24 +1084,18 @@ const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 3] = [
         &[&CHARON, &PPPD, &XL2TPD],
     ),
     (mastervpn_core::model::Protocol::PPTP, &[&PPPD, &PPTP]),
+    // This service's own client.
+    (mastervpn_core::model::Protocol::SSTP, &[]),
 ];
 
 /// The protocols whose helpers are installed, and why each of the others is
-/// not. Cheap enough to run for every status. SSTP is never offered: the
-/// distributions' sstpc accepts any trusted certificate, whatever server name
-/// it carries.
+/// not. Cheap enough to run for every status.
 pub(crate) fn availability() -> crate::Availability {
-    use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
-    let mut result = assess(
+    assess(
         &NEEDS,
         |need| (need.found)(),
         |path| std::path::Path::new(path).exists(),
-    );
-    result.unavailable.push(UnavailableProtocol {
-        protocol: Protocol::SSTP,
-        reason: UnavailableReason::NotOnThisSystem,
-    });
-    result
+    )
 }
 
 /// A helper that is present but refused is reported by its path, since a
@@ -1119,7 +1142,7 @@ fn assess(
 }
 
 /// The production factory: strongSwan for IKEv2 and L2TP's IPsec, pppd for
-/// PPP.
+/// their PPP, pptp for PPTP and the service itself for SSTP.
 struct Helpers;
 
 impl Factory for Helpers {
@@ -1129,7 +1152,7 @@ impl Factory for Helpers {
     }
 }
 
-/// The IKEv2, L2TP and PPTP controller. Restores a saved session's owner
+/// The IKEv2, L2TP, PPTP and SSTP controller. Restores a saved session's owner
 /// without parsing credentials or starting helpers.
 pub(crate) fn controller(
     owner: u32,

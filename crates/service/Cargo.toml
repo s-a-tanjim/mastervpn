@@ -23,6 +23,15 @@ uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 ipnet = { version = "2", features = ["serde"] }
 
+[target.'cfg(unix)'.dependencies]
+# SSTP, and the PPP client it shares with the macOS PPTP engine; our own
+# sans-IO crates.
+mastervpn-pptp = { path = "../pptp" }
+mastervpn-sstp = { path = "../sstp" }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+# `all` for the socket mark (Linux) and raw sockets (macOS, PPTP's GRE).
+socket2 = { version = "0.6", features = ["all"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 rtnetlink = "0.24"
@@ -63,17 +72,14 @@ gotatun = { version = "=0.11.0", features = ["device", "tun"] }
 ipnetwork = "0.21"
 futures-util = "0.3"
 libc = "0.2"
-# `all` for raw sockets (PPTP's GRE).
-socket2 = { version = "0.6", features = ["all"] }
 # DNS through SCDynamicStore and the console session list (MIT OR Apache-2.0).
 system-configuration = "0.8"
 core-foundation = "0.10"
 # The caller's code signature, checked against a build-time requirement.
 security-framework = "3"
-# PPTP, which macOS dropped; our own sans-IO client.
-mastervpn-pptp = { path = "../pptp" }
+
+[target.'cfg(unix)'.dev-dependencies]
+mastervpn-sstp = { path = "../sstp", features = ["test-peer"] }
 
 [dev-dependencies]
-# The macOS PPTP failure mapping is tested on every Unix host.
-mastervpn-pptp = { path = "../pptp" }
 tokio = { workspace = true, features = ["test-util"] }

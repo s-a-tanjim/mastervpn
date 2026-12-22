@@ -7,6 +7,7 @@ const CA: &str = include_str!("../../../../tests/fixtures/openvpn/server-ca.crt"
 const P256_CERT: &str = include_str!("../../../../tests/fixtures/openvpn/p256.crt");
 const P256_KEY: &str = include_str!("../../../../tests/fixtures/openvpn/p256.key");
 const RSA_KEY: &str = include_str!("../../../../tests/fixtures/openvpn/rsa.key");
+const SSTP_CA: &str = include_str!("../../../../tests/fixtures/sstp/ca.crt");
 const EXPIRED: &str = include_str!("../../../../tests/fixtures/openvpn/expired.crt");
 
 fn document(protocol: &str) -> Value {
@@ -415,7 +416,7 @@ fn sstp_has_a_port_and_no_way_around_the_certificate() {
         json!({ "port": 0 }),
         json!({ "port": 65536 }),
         json!({ "port": 443, "ignoreCertificate": true }),
-        json!({ "port": 443, "caCertificates": [CA] }),
+        json!({ "port": 443, "caCertificates": ["not PEM"] }),
         json!({ "port": 443, "proxy": "proxy.example.com:3128" }),
     ] {
         value["sstp"] = sstp.clone();
@@ -430,7 +431,7 @@ fn sstp_has_a_port_and_no_way_around_the_certificate() {
     for protocol in ["IKEv2", "L2TP", "PPTP"] {
         let mut other = document(protocol);
         other["sstp"] = json!({ "port": 443 });
-        assert!(message(&other).contains("port"), "{protocol}");
+        assert!(message(&other).contains("SSTP settings"), "{protocol}");
         assert!(
             parse_consented(&document(protocol))
                 .unwrap()
@@ -441,19 +442,90 @@ fn sstp_has_a_port_and_no_way_around_the_certificate() {
 }
 
 #[test]
-fn sstp_runs_on_windows_alone() {
+fn sstp_trusts_a_ca_or_one_certificate_instead_of_the_system() {
+    let mut value = document("SSTP");
+    let plain = parse(&value).unwrap();
+    assert!(plain.ca_certificates().is_empty() && plain.certificate_pin().is_none());
+
+    value["sstp"] = json!({ "port": 443, "caCertificates": [SSTP_CA] });
+    let ca = parse(&value).unwrap();
+    assert_eq!(ca.ca_certificates().len(), 1);
+    assert!(ca.certificate_pin().is_none());
+    // The authority survives saving and editing.
+    let mut settings = ca.settings();
+    settings.port = Some(8443);
+    let edited = ca.with_settings(&settings).unwrap();
+    assert_eq!(edited.ca_certificates(), ca.ca_certificates());
+    // Too many, and one no chain could end at.
+    value["sstp"]["caCertificates"] = json!(vec![SSTP_CA; 17]);
+    assert!(message(&value).contains("at most 16"));
+    assert!(pem::check_authority(b"not a certificate").is_err());
+
+    let digits = "0A".repeat(32);
+    let colons = vec!["0a"; 32].join(":");
+    for text in [&digits, &colons, &format!(" {digits}\n")] {
+        value["sstp"] = json!({ "port": 443, "certificateSha256": text });
+        let pinned = parse(&value).unwrap();
+        assert_eq!(pinned.certificate_pin(), Some(&[0x0a; 32]));
+        // One spelling is kept.
+        assert_eq!(
+            pinned.settings().certificate_sha256.as_deref(),
+            Some("0a".repeat(32).as_str())
+        );
+    }
+    for text in [
+        String::new(),
+        "0a".repeat(31),
+        "0a".repeat(20),
+        "0g".repeat(32),
+        format!("{}:", "0a:".repeat(31)),
+        "é".repeat(32),
+        "+a".repeat(32),
+    ] {
+        value["sstp"] = json!({ "port": 443, "certificateSha256": text });
+        assert!(message(&value).contains("SHA-256"), "{text}");
+    }
+    value["sstp"] =
+        json!({ "port": 443, "caCertificates": [SSTP_CA], "certificateSha256": digits });
+    assert!(message(&value).contains("not both"));
+}
+
+#[test]
+fn windows_checks_an_sstp_server_against_its_own_roots() {
     let mut value = document("SSTP");
     let sstp = parse(&value).unwrap();
-    assert!(sstp.unsupported_on(Platform::Windows).is_none());
-    assert!(sstp.unsupported_on(Platform::Linux).is_some());
-    assert!(sstp.unsupported_on(Platform::MacOs).is_some());
-    value["server"] = json!(format!("{}example.com", "a.".repeat(60)));
-    assert!(
-        parse(&value)
-            .unwrap()
-            .unsupported_on(Platform::Windows)
-            .is_some()
-    );
+    for platform in [Platform::Windows, Platform::Linux, Platform::MacOs] {
+        assert!(sstp.unsupported_on(platform).is_none());
+    }
+    for trust in [
+        json!({ "port": 443, "caCertificates": [SSTP_CA] }),
+        json!({ "port": 443, "certificateSha256": "0a".repeat(32) }),
+    ] {
+        value["sstp"] = trust;
+        let profile = parse(&value).unwrap();
+        assert!(
+            profile
+                .unsupported_on(Platform::Windows)
+                .unwrap()
+                .starts_with("Windows roots only")
+        );
+        assert!(profile.unsupported_on(Platform::Linux).is_none());
+        assert!(profile.unsupported_on(Platform::MacOs).is_none());
+    }
+    let mut long = document("SSTP");
+    long["server"] = json!(format!("{}example.com", "a.".repeat(60)));
+    let long = parse(&long).unwrap();
+    assert!(long.unsupported_on(Platform::Windows).is_some());
+    assert!(long.unsupported_on(Platform::Linux).is_none());
+}
+
+#[test]
+fn a_system_bundle_yields_each_certificate() {
+    let text = "junk\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
+                -----BEGIN CERTIFICATE-----\nBA\nUG\n-----END CERTIFICATE-----\n\
+                -----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n";
+    assert_eq!(pem::bundle(text), [vec![1, 2, 3], vec![4, 5, 6]]);
+    assert!(pem::bundle("").is_empty());
 }
 
 #[test]
@@ -468,9 +540,20 @@ fn an_edit_changes_the_sstp_port() {
         settings.port = port;
         assert!(profile.with_settings(&settings).is_err());
     }
+    // A fingerprint can be added, and removed again.
+    let mut settings = profile.settings();
+    settings.certificate_sha256 = Some("0a".repeat(32));
+    let pinned = profile.with_settings(&settings).unwrap();
+    assert!(pinned.certificate_pin().is_some());
+    settings.certificate_sha256 = Some(" ".into());
+    let plain = pinned.with_settings(&settings).unwrap();
+    assert!(plain.certificate_pin().is_none());
     let l2tp = parse(&document("L2TP")).unwrap();
     let mut settings = l2tp.settings();
     assert_eq!(settings.port, None);
+    settings.certificate_sha256 = Some("0a".repeat(32));
+    assert!(l2tp.with_settings(&settings).is_err());
+    settings.certificate_sha256 = None;
     settings.port = Some(1701);
     assert!(l2tp.with_settings(&settings).is_err());
 }

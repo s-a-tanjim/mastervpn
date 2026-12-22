@@ -8,11 +8,14 @@ const SERVER: &str = "203.0.113.10";
 struct FakeEngine {
     polls: VecDeque<Result<Option<Report>, EngineError>>,
     stopped: Rc<Cell<bool>>,
+    moves_packets: bool,
 }
 
 impl Engine for FakeEngine {
     async fn start(&mut self, session: &Session<'_>) -> Result<Vec<ChildRecord>, EngineError> {
         assert!(session.dir.is_dir());
+        // Only an engine that moves the packets itself is given a device.
+        assert_eq!(session.device.is_some(), self.moves_packets);
         // A PID that no process has: recovery must leave it alone.
         Ok(vec![ChildRecord {
             pid: 4_194_301,
@@ -36,6 +39,7 @@ fn report(link: Option<&str>, addresses: &[&str], dns: &[&str]) -> Report {
         link: link.map(str::to_owned),
         addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
         dns: dns.iter().map(|a| a.parse().unwrap()).collect(),
+        mtu: None,
     }
 }
 
@@ -54,7 +58,7 @@ fn host(protocol: RemoteProtocol, directory: &Directory) -> Host<FakeEngine, Fak
         id,
         protocol,
         server,
-        policy: guard_policy(protocol, server, &routes, id, None).unwrap(),
+        policy: guard_policy(protocol, server, Some(443), &routes, id, None).unwrap(),
         routes,
         dns_servers: Vec::new(),
         cancellation,
@@ -75,6 +79,7 @@ fn engine(polls: Vec<Result<Option<Report>, EngineError>>) -> (FakeEngine, Rc<Ce
         FakeEngine {
             polls: polls.into(),
             stopped: stopped.clone(),
+            moves_packets: false,
         },
         stopped,
     )
@@ -160,6 +165,60 @@ async fn ikev2_creates_its_xfrm_link_first_and_assigns_the_virtual_addresses() {
     assert!(blocked.is_empty());
     host.reconcile(true).await.unwrap();
     assert_eq!(host.backend.flushed, Some(host.mark()));
+}
+
+#[tokio::test]
+async fn sstp_moves_packets_on_its_own_tun_which_gets_the_agreed_address_and_mtu() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::Sstp, &directory);
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let up = Report {
+        mtu: Some(1300),
+        ..report(None, &["10.77.0.2"], &["198.51.100.53"])
+    };
+    let (mut engine, stopped) = engine(vec![Ok(Some(up))]);
+    engine.moves_packets = true;
+    host.start(engine).await.unwrap();
+    assert!(host.negotiate().await.unwrap());
+    assert_eq!(host.backend.mtu, Some(1300));
+    let steps: Vec<_> = host
+        .backend
+        .history
+        .iter()
+        .copied()
+        .filter(|step| {
+            [
+                "arm_guard",
+                "create_device",
+                "limit_mtu",
+                "address",
+                "activate",
+                "permit_guard",
+            ]
+            .contains(step)
+        })
+        .collect();
+    assert_eq!(
+        steps[steps
+            .iter()
+            .position(|step| *step == "create_device")
+            .unwrap()..],
+        [
+            "create_device",
+            "limit_mtu",
+            "address",
+            "activate",
+            "permit_guard"
+        ]
+    );
+    host.reconcile(true).await.unwrap();
+    assert!(stopped.get());
+    assert!(!host.backend.has_link());
+    assert_eq!(host.backend.flushed, None);
+    assert!(host.journal.record().is_none());
 }
 
 #[tokio::test]
@@ -311,13 +370,14 @@ fn guards_name_each_protocols_transports() {
     let routes = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
     let id = Uuid::new_v4();
     let v6: IpAddr = "2001:db8::10".parse().unwrap();
-    assert!(guard_policy(RemoteProtocol::Ikev2, v6, &routes, id, None).is_ok());
+    assert!(guard_policy(RemoteProtocol::Ikev2, v6, None, &routes, id, None).is_ok());
     // L2TP and PPTP run over IPv4 only.
-    assert!(guard_policy(RemoteProtocol::L2tp, v6, &routes, id, None).is_err());
-    assert!(guard_policy(RemoteProtocol::Pptp, v6, &routes, id, None).is_err());
+    assert!(guard_policy(RemoteProtocol::L2tp, v6, None, &routes, id, None).is_err());
+    assert!(guard_policy(RemoteProtocol::Pptp, v6, None, &routes, id, None).is_err());
     let pptp = guard_policy(
         RemoteProtocol::Pptp,
         SERVER.parse().unwrap(),
+        None,
         &routes,
         id,
         None,
@@ -326,6 +386,17 @@ fn guards_name_each_protocols_transports() {
     let remote = pptp.remote().unwrap();
     assert_eq!(remote.reqid, None);
     assert_eq!(remote.helpers.len(), 2);
+    // SSTP too, on the profile's port only.
+    let sstp = |server, port| guard_policy(RemoteProtocol::Sstp, server, port, &routes, id, None);
+    assert!(sstp(v6, Some(443)).is_err());
+    assert!(sstp(SERVER.parse().unwrap(), None).is_err());
+    let sstp = sstp(SERVER.parse().unwrap(), Some(8443)).unwrap();
+    assert_eq!(
+        sstp.remote().unwrap().helpers,
+        [HelperTransport::Sstp(
+            format!("{SERVER}:8443").parse().unwrap()
+        )]
+    );
     assert_eq!(link_name(RemoteProtocol::Ikev2, id).len(), 15);
 }
 
@@ -443,6 +514,7 @@ fn ikev2_connections_bind_their_sa_to_the_link_and_trust_only_the_profiles_autho
         link: "mvpi0123456789a",
         server: SERVER.parse().unwrap(),
         mark: 77,
+        device: None,
     };
     let message = strongswan::connection(&config.profile, session.server, &session, "alice");
     let conn = message.section_of("mvpn").unwrap();
@@ -479,6 +551,7 @@ fn l2tp_protects_only_its_own_udp_1701_in_transport_mode() {
         link: "mvpp0123456789a",
         server: SERVER.parse().unwrap(),
         mark: 77,
+        device: None,
     };
     let message = strongswan::connection(&config.profile, session.server, &session, "alice");
     let conn = message.section_of("mvpn").unwrap();
@@ -622,7 +695,7 @@ mod availability {
     #[test]
     fn a_desktop_with_only_ppp_and_pptp_names_the_strongswan_and_xl2tpd_packages() {
         let result = run(&["ppp", "pptp-linux"], &[]);
-        assert_eq!(result.available, [Protocol::PPTP]);
+        assert_eq!(result.available, [Protocol::PPTP, Protocol::SSTP]);
         let charon = [
             "charon-systemd",
             "libstrongswan-standard-plugins",
@@ -645,7 +718,7 @@ mod availability {
     }
 
     #[test]
-    fn every_helper_installed_offers_all_three_in_order() {
+    fn every_helper_installed_offers_all_four_in_order() {
         let all = [
             "charon-systemd",
             "libcharon-extauth-plugins",
@@ -657,25 +730,25 @@ mod availability {
         let result = run(&all, &[]);
         assert_eq!(
             result.available,
-            [Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP]
+            [
+                Protocol::IKEv2,
+                Protocol::L2TP,
+                Protocol::PPTP,
+                Protocol::SSTP
+            ]
         );
         assert!(result.unavailable.is_empty());
     }
 
     #[test]
-    fn sstp_is_never_offered_whatever_is_installed() {
-        let result = super::super::availability();
-        assert!(!result.available.contains(&Protocol::SSTP));
-        assert!(result.unavailable.contains(&UnavailableProtocol {
-            protocol: Protocol::SSTP,
-            reason: UnavailableReason::NotOnThisSystem,
-        }));
+    fn sstp_needs_nothing_installed() {
+        assert_eq!(run(&[], &[]).available, [Protocol::SSTP]);
     }
 
     #[test]
     fn charon_without_the_eap_plugins_still_runs_l2tp() {
         let result = run(&["charon-systemd", "ppp", "xl2tpd"], &[]);
-        assert_eq!(result.available, [Protocol::L2TP]);
+        assert_eq!(result.available, [Protocol::L2TP, Protocol::SSTP]);
         assert_eq!(
             result.unavailable,
             [

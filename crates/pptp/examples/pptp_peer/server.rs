@@ -1,10 +1,4 @@
-//! A PPTP server for smoke tests on one disposable host, run as root (raw
-//! GRE). It serves one call at a time on TCP 1723, assigns fixed addresses,
-//! and answers ICMP echo requests sent through the tunnel to its own address
-//! itself, so a ping makes a real round trip without touching the host's
-//! routing. Never part of a product: the server role needs `test-peer`.
-//!
-//! pptp_peer LISTEN USERNAME PASSWORD LOCAL ASSIGNED DNS
+//! The listener, its raw GRE socket and the echo replies.
 use mastervpn_pptp::{Config, Output, ServerConfig, Session, gre};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
@@ -17,7 +11,7 @@ use zeroize::Zeroizing;
 
 const POLL: Duration = Duration::from_millis(100);
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [listen, username, password, local, assigned, dns] = args.as_slice() else {
         return Err("usage: pptp_peer LISTEN USERNAME PASSWORD LOCAL ASSIGNED DNS".into());

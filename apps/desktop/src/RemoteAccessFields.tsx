@@ -106,6 +106,28 @@ export function RemoteAccessFields({
           )}
         </FormField>
       )}
+      {settings.remoteProtocol === "SSTP" && (
+        <FormField label="Certificate SHA-256">
+          {(id) => (
+            <Input
+              id={id}
+              className="font-mono text-[13px]"
+              value={settings.certificateSha256 ?? ""}
+              placeholder="Any trusted"
+              autoCapitalize="none"
+              spellCheck={false}
+              maxLength={128}
+              disabled={busy}
+              onChange={(event) =>
+                onChange({
+                  ...settings,
+                  certificateSha256: event.target.value || null,
+                })
+              }
+            />
+          )}
+        </FormField>
+      )}
       <FormField label="DNS servers">
         {(id) => (
           <Textarea

@@ -34,7 +34,7 @@ flowchart LR
     ctl["Controller<br/><small>peer UID · polkit · dispatch</small>"]
     wg["WireGuard executor"]
     ovpn["OpenVPN executor"]
-    ra["IKEv2 · L2TP · PPTP executor"]
+    ra["IKEv2 · L2TP · PPTP · SSTP executor"]
     ctl -- "may this process?" --> polkit
     ctl --> wg
     ctl --> ovpn
@@ -64,7 +64,7 @@ flowchart LR
 | Controller | Started by systemd as `mastervpn.service` (source: `packaging/linux/mastervpn-network.service`) with a few capabilities and a system-call deny-list ([unit](linux-controller.md#systemd-unit)). Checks each request, then passes it to an executor. | `crates/service/src/linux.rs`, `lib.rs` |
 | WireGuard executor | Runs a WireGuard connection with the kernel WireGuard device, the `wg` tool, netlink and nft. | `wireguard/session.rs`, `executor.rs` |
 | OpenVPN executor | Runs an OpenVPN connection through the OpenVPN 3 Core C++ library, linked only with the `openvpn-native` feature. | `wireguard/openvpn.rs`, `lib.rs` |
-| Remote-access executor | IKEv2, L2TP and PPTP through strongSwan, xl2tpd and pppd ([remote access](remote-access.md)). Only one engine may hold a session at a time. | `wireguard/remote.rs` |
+| Remote-access executor | IKEv2, L2TP and PPTP through strongSwan, xl2tpd and pppd, SSTP through our own client ([remote access](remote-access.md)). Only one engine may hold a session at a time. | `wireguard/remote.rs` |
 | nftables guard | One `inet` table per session. Drops traffic to the tunnel's destinations unless it leaves through the tunnel link, goes to the VPN endpoint, or goes to loopback. Drops off-tunnel DNS (ports 53, 853, 5353, 5355). | `wireguard/firewall.rs` |
 | Tunnel link | WireGuard: a kernel `mvpn…` device configured with `wg`. OpenVPN: a TUN device `mvpt…` whose packets Core reads. | `wireguard/mod.rs`, `openvpn/tun.rs` |
 | Routes + rules | A routing table for this session and rules that send traffic into it. The tunnel's own encrypted packets carry a firewall mark so they skip that table. | `wireguard/routing.rs` |

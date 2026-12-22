@@ -98,7 +98,7 @@ pub(super) struct GuardRemote {
     pub helpers: Vec<HelperTransport>,
 }
 
-/// Transports of helper programs that cannot mark their own sockets.
+/// Transports to the server beside the policy's endpoints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "address")]
 pub(super) enum HelperTransport {
@@ -109,12 +109,20 @@ pub(super) enum HelperTransport {
     PptpControl(SocketAddrV4),
     /// pptp's GRE data channel: marked, and accepted from root.
     Gre(Ipv4Addr),
+    /// This service's own SSTP connection, which marks its socket: accepted
+    /// from root. No rule marks it, so other programs' connections to that
+    /// address and port stay in the tunnel.
+    Sstp(SocketAddrV4),
 }
 
 impl HelperTransport {
+    /// Whether a rule marks it, for a program that cannot mark its sockets.
+    fn marked(&self) -> bool {
+        !matches!(self, Self::Sstp(_))
+    }
     fn address(&self) -> Ipv4Addr {
         match self {
-            Self::L2tp(address) | Self::PptpControl(address) => *address.ip(),
+            Self::L2tp(address) | Self::PptpControl(address) | Self::Sstp(address) => *address.ip(),
             Self::Gre(address) => *address,
         }
     }
@@ -122,14 +130,18 @@ impl HelperTransport {
     fn protocol(&self) -> Value {
         match self {
             Self::L2tp(address) => equal(payload("udp", "dport"), json!(address.port())),
-            Self::PptpControl(address) => equal(payload("tcp", "dport"), json!(address.port())),
+            Self::PptpControl(address) | Self::Sstp(address) => {
+                equal(payload("tcp", "dport"), json!(address.port()))
+            }
             Self::Gre(_) => equal(meta("l4proto"), json!(GRE)),
         }
     }
     fn reply(&self) -> Value {
         match self {
             Self::L2tp(address) => equal(payload("udp", "sport"), json!(address.port())),
-            Self::PptpControl(address) => equal(payload("tcp", "sport"), json!(address.port())),
+            Self::PptpControl(address) | Self::Sstp(address) => {
+                equal(payload("tcp", "sport"), json!(address.port()))
+            }
             Self::Gre(_) => equal(meta("l4proto"), json!(GRE)),
         }
     }
@@ -394,7 +406,7 @@ impl GuardPolicy {
                         address.is_unspecified()
                             || address.is_multicast()
                             || address.is_broadcast()
-                            || matches!(helper, HelperTransport::L2tp(a) | HelperTransport::PptpControl(a) if a.port() == 0)
+                            || matches!(helper, HelperTransport::L2tp(a) | HelperTransport::PptpControl(a) | HelperTransport::Sstp(a) if a.port() == 0)
                     })
             })
             || self.destinations.len() > MAX_ROUTES
@@ -719,7 +731,7 @@ impl GuardPolicy {
         let Some(remote) = self
             .remote
             .as_ref()
-            .filter(|remote| !remote.helpers.is_empty())
+            .filter(|remote| remote.helpers.iter().any(HelperTransport::marked))
         else {
             return;
         };
@@ -728,7 +740,7 @@ impl GuardPolicy {
             json!({"chain": {"family": "inet", "table": table, "name": MARK_CHAIN,
                 "type": "route", "hook": "output", "prio": -150, "policy": "accept"}}),
         );
-        for helper in &remote.helpers {
+        for helper in remote.helpers.iter().filter(|helper| helper.marked()) {
             objects.push(json!({"rule": {
                 "family": "inet", "table": table, "chain": MARK_CHAIN,
                 "comment": format!("mastervpn:{id}:mark"),
@@ -1083,7 +1095,13 @@ impl GuardPolicy {
             "loopback",
             vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
         );
-        for endpoint in &self.endpoints {
+        // SSTP is the helper whose port the user chooses.
+        let sstp = self.remote.iter().flat_map(|remote| &remote.helpers);
+        let sstp = sstp.filter_map(|helper| match helper {
+            HelperTransport::Sstp(address) => Some(SocketAddr::V4(*address)),
+            _ => None,
+        });
+        for endpoint in self.endpoints.iter().copied().chain(sstp) {
             if !DNS_PORTS.iter().any(|(_, port)| *port == endpoint.port()) {
                 continue;
             }

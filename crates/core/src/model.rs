@@ -310,6 +310,9 @@ pub struct RemoteAccessSettings {
     /// SSTP: the server's TCP port. Absent for the others, whose ports are
     /// fixed.
     pub port: Option<u16>,
+    /// SSTP: the SHA-256 fingerprint of the one certificate the server may
+    /// present, in place of a trusted authority.
+    pub certificate_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -1041,8 +1044,6 @@ pub enum UnavailableReason {
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.
     EngineNotLoaded,
-    /// No build for this operating system runs it.
-    NotOnThisSystem,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

@@ -6,7 +6,7 @@
 //! Nothing outlives the controller: the utun goes with its descriptor, and
 //! the thread's sockets with the process. The endpoint route, the guard and
 //! the DNS entry are [`super::MacRemote`]'s, as for the other protocols.
-use crate::{macos::utun::Utun, remote_access_macos as plan};
+use crate::macos::utun::Utun;
 use mastervpn_core::connection::model::FailureCode;
 use mastervpn_pptp::{Config, Failure, Link, Output, Session, gre};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -98,7 +98,7 @@ impl Pptp {
                     Ok(()) => FailureCode::ControllerStopped,
                     Err(Stop::Failure(failure)) => {
                         crate::log_error!("engine", "PPTP: {failure}.");
-                        plan::pptp_failure(failure)
+                        crate::remote_access::ppp_failure(failure)
                     }
                     Err(Stop::Connect(error)) => {
                         crate::log_error!(

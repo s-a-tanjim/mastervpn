@@ -34,6 +34,8 @@ export type RemoteAccessDraft = {
   dnsServers: string;
   legacyCrypto: boolean;
   caCertificate: string | null;
+  /** SSTP only: the one server certificate accepted, in place of a CA. */
+  certificateSha256: string;
   clientCertificate: string | null;
   clientKey: string | null;
 };
@@ -48,6 +50,7 @@ export const emptyDraft = (): RemoteAccessDraft => ({
   dnsServers: "",
   legacyCrypto: false,
   caCertificate: null,
+  certificateSha256: "",
   clientCertificate: null,
   clientKey: null,
 });
@@ -82,7 +85,11 @@ export function remoteAccessDocument(draft: RemoteAccessDraft): string {
   } else if (draft.protocol === "L2TP") {
     document.l2tp = { psk: draft.psk };
   } else if (draft.protocol === "SSTP") {
-    document.sstp = { port: Number(draft.port) };
+    const sstp: Record<string, unknown> = { port: Number(draft.port) };
+    if (draft.caCertificate) sstp.caCertificates = [draft.caCertificate];
+    if (draft.certificateSha256.trim())
+      sstp.certificateSha256 = draft.certificateSha256.trim();
+    document.sstp = sstp;
   }
   return JSON.stringify(document);
 }
@@ -156,7 +163,7 @@ export function RemoteAccessForm({
     (draft.protocol === "IKEv2" && draft.auth === "psk");
   return (
     <form
-      className="grid gap-4"
+      className="flex flex-col gap-4"
       onSubmit={(event) => {
         event.preventDefault();
         setLocalError("");
@@ -282,6 +289,34 @@ export function RemoteAccessForm({
             </div>
           )}
         </>
+      )}
+      {draft.protocol === "SSTP" && (
+        <div className="grid gap-4 sm:grid-cols-2">
+          <PemFile
+            label="CA certificate"
+            value={draft.caCertificate}
+            disabled={busy || !!draft.certificateSha256.trim()}
+            onChange={(caCertificate) => set({ caCertificate })}
+            onError={setLocalError}
+          />
+          <FormField label="Certificate SHA-256">
+            {(id) => (
+              <Input
+                id={id}
+                className="font-mono text-[13px]"
+                value={draft.certificateSha256}
+                onChange={(event) =>
+                  set({ certificateSha256: event.target.value })
+                }
+                placeholder="Any trusted"
+                autoCapitalize="none"
+                spellCheck={false}
+                maxLength={128}
+                disabled={busy || !!draft.caCertificate}
+              />
+            )}
+          </FormField>
+        </div>
       )}
       {usesPsk && (
         <FormField label="Pre-shared key">

@@ -3,7 +3,11 @@ import { NO_DNS_ROUTES, type ConnectRouting } from "./routing-plan";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RemoteAccessConnect, remoteDestinations } from "./RemoteAccessConnect";
 import { RemoteAccessFields } from "./RemoteAccessFields";
-import { emptyDraft, remoteAccessDocument } from "./RemoteAccessForm";
+import {
+  emptyDraft,
+  remoteAccessDocument,
+  type RemoteAccessDraft,
+} from "./RemoteAccessForm";
 import { isProfileFile, nameFromFile, protocolTags } from "./profile";
 import type {
   Protocol,
@@ -124,7 +128,7 @@ describe("remote-access documents", () => {
 });
 
 describe("SSTP documents", () => {
-  const document = (port: string) =>
+  const document = (port: string, trust: Partial<RemoteAccessDraft> = {}) =>
     JSON.parse(
       remoteAccessDocument({
         ...emptyDraft(),
@@ -132,12 +136,12 @@ describe("SSTP documents", () => {
         server: "vpn.example.com",
         port,
         psk: "ignored",
-        caCertificate: "ignored",
         legacyCrypto: true,
+        ...trust,
       }),
     );
 
-  it("carries the port and nothing about certificates", () => {
+  it("carries the port, and a CA or a certificate only when given", () => {
     expect(emptyDraft().port).toBe("443");
     expect(document("8443")).toEqual({
       format: "mastervpn-remote-access",
@@ -148,9 +152,17 @@ describe("SSTP documents", () => {
       legacyCrypto: false,
       sstp: { port: 8443 },
     });
+    expect(document("443", { caCertificate: "CA" }).sstp).toEqual({
+      port: 443,
+      caCertificates: ["CA"],
+    });
+    expect(document("443", { certificateSha256: " 0A:0B " }).sstp).toEqual({
+      port: 443,
+      certificateSha256: "0A:0B",
+    });
   });
 
-  it("edits the port of an SSTP profile only", () => {
+  it("edits the port and the certificate of an SSTP profile only", () => {
     const fields = (protocol: Protocol, port: number | null) =>
       renderToStaticMarkup(
         <RemoteAccessFields
@@ -161,6 +173,7 @@ describe("SSTP documents", () => {
             mtu: null,
             remoteId: null,
             port,
+            certificateSha256: port === null ? null : "0a0b",
           }}
           dns=""
           busy={false}
@@ -168,8 +181,12 @@ describe("SSTP documents", () => {
           onDns={() => {}}
         />,
       );
-    expect(fields("SSTP", 8443)).toContain('value="8443"');
-    expect(fields("L2TP", null)).not.toContain("Port");
+    const sstp = fields("SSTP", 8443);
+    expect(sstp).toContain('value="8443"');
+    expect(sstp).toContain('value="0a0b"');
+    const l2tp = fields("L2TP", null);
+    expect(l2tp).not.toContain("Port");
+    expect(l2tp).not.toContain("SHA-256");
   });
 });
 

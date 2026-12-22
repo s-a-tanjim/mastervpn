@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify IKEv2, L2TP and PPTP against the servers of remote-access-peer.sh.
+"""Qualify IKEv2, L2TP, PPTP and SSTP against the servers of remote-access-peer.sh.
 
 Run as root in the disposable VM with the installed controller and the peer up:
 
@@ -12,6 +12,8 @@ Each case connects through the controller's IPC, checks routing, DNS, the traffi
 guard and cleanup, and prints one PASS or FAIL line with the reason.
 """
 import argparse
+import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -27,6 +29,8 @@ import ipc_client  # noqa: E402
 
 PEER = Path("/var/tmp/ra-peer")
 SERVER = "172.31.1.2"
+# The same server behind a router, for SSTP.
+FAR_SERVER = "198.18.0.2"
 NAME = "vpn.lab.test"
 USER, PASSWORD, WRONG = "alice", "lab-password-1", "not-the-password"
 PSK = "lab-shared-secret-1"
@@ -40,6 +44,11 @@ PEER_SCRIPT = Path(__file__).resolve().parent / "remote-access-peer.sh"
 # The servers' connection for each profile, as remote-access-peer.sh names them.
 SERVER_CONNECTION = {"ikev2-eap": "eap", "ikev2-cert": "cert", "ikev2-psk": "psk", "l2tp": "l2tp"}
 NAT = False
+# SSTP servers a client must refuse (sstp-peer.py): a certificate for another name, a relay with a
+# valid certificate of its own, and one with the SHA-1 crypto binding only.
+SSTP_OTHER_NAME, SSTP_RELAY, SSTP_SHA1 = 4431, 4432, 4434
+SSTP_LOG = PEER / "sstp.log"
+HOSTS = Path("/etc/hosts")
 
 
 def pem(name):
@@ -60,6 +69,15 @@ def ikev2(auth, **fields):
     return profile("IKEv2", ikev2=body)
 
 
+def sstp(port=443, **trust):
+    """The server by the name in its certificate; it trusts the lab's CA unless told otherwise."""
+    return profile("SSTP", server=NAME, sstp={"port": port, **(trust or {"caCertificates": [pem("ca.pem")]})})
+
+
+def fingerprint(name):
+    return hashlib.sha256(base64.b64decode("".join(pem(name).splitlines()[1:-1]))).hexdigest()
+
+
 PROFILES = {
     "ikev2-eap": lambda: (ikev2("eapMschapv2"), USER, PASSWORD),
     "ikev2-cert": lambda: (ikev2("certificate", localId="client@lab.test", clientCertificate=pem("client.pem"),
@@ -67,6 +85,7 @@ PROFILES = {
     "ikev2-psk": lambda: (ikev2("psk", localId="psk@lab.test", psk=PSK, caCertificates=[]), "", ""),
     "l2tp": lambda: (profile("L2TP", l2tp={"psk": PSK}), USER, PASSWORD),
     "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
+    "sstp": lambda: (sstp(), USER, PASSWORD),
 }
 
 
@@ -106,7 +125,8 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, d
     if source is not None:
         source_json = source
     command = {"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
-               "configuration": {"source": source_json, "allowBootstrapDns": False, "allowLegacyCrypto": True,
+               "configuration": {"source": source_json, "allowBootstrapDns": NAME == json.loads(source_json)["server"],
+                                 "allowLegacyCrypto": True,
                                  "allowLan": allow_lan, "destinations": destinations, "domains": None,
                                  "dns": dns, "username": user if username is None else username,
                                  "password": secret if password is None else password}}
@@ -303,7 +323,7 @@ def case_untrusted_ca(case):
     """A server certificate that does not chain to the profile's CA is rejected as such."""
     source, user, secret = PROFILES[case]()
     document = json.loads(source)
-    document["ikev2"]["caCertificates"] = [pem("client.pem")]
+    document["ikev2" if "ikev2" in document else "sstp"]["caCertificates"] = [pem("client.pem")]
     refused_with(case, "certificateRejected", source=json.dumps(document))
 
 
@@ -484,6 +504,97 @@ def case_rekey(case):
     expect(not leftovers(), f"left behind: {leftovers()}")
 
 
+@contextlib.contextmanager
+def resolved(address):
+    """The server's name leads to `address`, through this disposable machine's hosts file."""
+    before = HOSTS.read_text()
+
+    def write(text):
+        HOSTS.write_text(text)
+        # systemd-resolved looks at the file again after two seconds.
+        time.sleep(3)
+
+    others = [line for line in before.splitlines() if NAME not in line.split()]
+    write("\n".join([*others, f"{address} {NAME}", ""]))
+    try:
+        yield
+    finally:
+        write(before)
+
+
+def case_other_name(case):
+    """A certificate the profile's CA vouches for, but for another server."""
+    refused_with(case, "certificateRejected", source=sstp(SSTP_OTHER_NAME))
+
+
+def case_relay(case):
+    """An attacker in the path with a valid certificate for the server's name, who also rewrites the
+    client's crypto binding: the server refuses its MAC and the tunnel never comes up."""
+    refused = "crypto binding refused: wrong MAC"
+    before = SSTP_LOG.read_text().count(refused)
+    refused_with(case, "certificateRejected", source=sstp(SSTP_RELAY))
+    expect(SSTP_LOG.read_text().count(refused) > before, "the server never refused the relay's binding by its MAC")
+
+
+def case_sha1_only(case):
+    """A server that offers only the SHA-1 crypto binding gets no sign-in."""
+    refused_with(case, "unsupportedConfiguration", source=sstp(SSTP_SHA1))
+
+
+def case_pin(case):
+    """The pinned certificate connects without any CA; another one is refused."""
+    refused_with(case, "certificateRejected", source=sstp(certificateSha256=fingerprint("relay.pem")))
+    connect(case, ["10.200.0.0/24"], source=sstp(certificateSha256=fingerprint("server.pem")))
+    current = wait({"connected", "failed"})
+    expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
+    inside = fetch(INSIDE)
+    expect(inside == "hello through remote access", f"inside page: {inside}")
+    disconnect()
+    time.sleep(1)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def case_leak(case):
+    """While connected with everything selected, only the TLS connection leaves for the server or the
+    internet; another program cannot use the guard's opening for it."""
+    connect(case, everything_but_lan())
+    current = wait({"connected", "failed"})
+    expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
+    captures = [subprocess.Popen(["tcpdump", "-nn", "-l", "-Q", "out", "-i", link, "ip or (ip6 and not icmp6)"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for link in ("ra0", "rd0")]
+    time.sleep(1)
+    expect(fetch(INTERNET) == TUNNEL_EXIT, "not through the tunnel")
+    fetch(f"http://{SERVER}:443/", 3)
+    fetch(f"http://{SERVER}:4431/", 3)
+    sh("ping", "-c", "2", "-W", "1", "203.0.113.10")
+    time.sleep(1)
+    seen = []
+    for capture in captures:
+        capture.terminate()
+        seen.append(capture.communicate()[0].splitlines())
+    # tcpdump -nn: "TIME IP SOURCE.PORT > ADDRESS.PORT: ..."; ARP and neighbour discovery are not captured.
+    stray = [line for line in seen[0] if f"> {SERVER}.443:" not in line] + seen[1]
+    ports = {line.split()[2].rsplit(".", 1)[1] for line in seen[0] if f"> {SERVER}.443:" in line}
+    expect(not stray, f"left outside the tunnel: {stray[:3]}")
+    expect(len(ports) == 1, f"more than the one TLS connection left for the server: ports {sorted(ports)}")
+    disconnect()
+    time.sleep(1)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def case_far_server(case):
+    """A server behind a router, inside the selected destinations: its own connection stays outside."""
+    with resolved(FAR_SERVER):
+        connect(case, everything_but_lan())
+        current = wait({"connected", "failed"})
+        expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
+        expect(fetch(INTERNET) == TUNNEL_EXIT, "not through the tunnel")
+        expect(FAR_SERVER in sh("ss", "-tn", "state", "established"), "no connection to the far address")
+        disconnect()
+    time.sleep(1)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
 CASES = {
     "connect": case_connect,
     "full": case_full,
@@ -496,13 +607,25 @@ CASES = {
     "ipv6-block": case_ipv6_block,
     "transfer": case_transfer,
     "rekey": case_rekey,
+    "other-name": case_other_name,
+    "relay": case_relay,
+    "sha1-only": case_sha1_only,
+    "pin": case_pin,
+    "leak": case_leak,
+    "far-server": case_far_server,
 }
 # Cases that need something the profile lacks are skipped for it.
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
-    "wrong-secret": {"ikev2-eap", "l2tp", "pptp"},
+    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp"},
     "wrong-psk": {"ikev2-psk", "l2tp"},
-    "untrusted-ca": {"ikev2-eap", "ikev2-cert"},
+    "untrusted-ca": {"ikev2-eap", "ikev2-cert", "sstp"},
+    "other-name": {"sstp"},
+    "relay": {"sstp"},
+    "sha1-only": {"sstp"},
+    "pin": {"sstp"},
+    "leak": {"sstp"},
+    "far-server": {"sstp"},
 }
 
 
@@ -548,7 +671,8 @@ def run(protocols, cases):
                 disconnect()
                 time.sleep(2)
             try:
-                CASES[case](protocol)
+                with resolved(SERVER) if protocol == "sstp" else contextlib.nullcontext():
+                    CASES[case](protocol)
                 print(f"PASS {label}", flush=True)
             except (Failure, RuntimeError, OSError, KeyError) as error:
                 failures += 1

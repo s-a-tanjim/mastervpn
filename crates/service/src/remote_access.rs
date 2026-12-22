@@ -165,6 +165,32 @@ impl Request {
     }
 }
 
+/// The failure a PPTP or SSTP session's PPP ended with, as the connection
+/// model reports it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn ppp_failure(
+    failure: mastervpn_pptp::Failure,
+) -> mastervpn_core::connection::model::FailureCode {
+    use mastervpn_core::connection::model::FailureCode;
+    use mastervpn_pptp::Failure;
+    match failure {
+        // A server that cannot prove the password may be an impostor; to the
+        // user it is a failed sign-in either way.
+        Failure::AuthenticationRejected | Failure::ServerNotProven => {
+            FailureCode::AuthenticationRejected
+        }
+        Failure::Credentials | Failure::AuthenticationMethod | Failure::Encryption => {
+            FailureCode::UnsupportedConfiguration
+        }
+        // A busy server, or one that went quiet, may answer a retry.
+        Failure::ControlRefused(_) | Failure::CallRefused(_) | Failure::PeerUnreachable => {
+            FailureCode::PeerUnreachable
+        }
+        Failure::PeerClosed | Failure::Protocol => FailureCode::Transport,
+        Failure::Negotiation => FailureCode::EngineFailed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,14 +301,18 @@ mod tests {
             assert!(Request::parse(input(document("PPTP", "192.0.2.1")), &[], platform).is_ok());
         }
         // Refused here too, whatever the desktop let through.
-        for (platform, runs) in [
-            (Platform::Windows, true),
-            (Platform::Linux, false),
-            (Platform::MacOs, false),
+        let mut pinned = document("SSTP", "192.0.2.1");
+        pinned["sstp"] = json!({ "port": 443, "certificateSha256": "0a".repeat(32) });
+        for (platform, pins) in [
+            (Platform::Windows, false),
+            (Platform::Linux, true),
+            (Platform::MacOs, true),
         ] {
-            let sstp = Request::parse(input(document("SSTP", "192.0.2.1")), &[], platform);
-            assert_eq!(sstp.is_ok(), runs, "{platform:?}");
-            assert!(runs || matches!(sstp, Err(RequestError::Unsupported(_))));
+            let sstp = input(document("SSTP", "192.0.2.1"));
+            assert!(Request::parse(sstp, &[], platform).is_ok());
+            let sstp = Request::parse(input(pinned.clone()), &[], platform);
+            assert_eq!(sstp.is_ok(), pins, "{platform:?}");
+            assert!(pins || matches!(sstp, Err(RequestError::Unsupported(_))));
         }
         let mut psk = document("IKEv2", "192.0.2.1");
         psk["ikev2"] = json!({ "auth": "psk", "psk": "secret" });
@@ -337,5 +367,25 @@ mod tests {
         // L2TP carries no IPv6; around the tunnel that does not matter.
         assert!(parse("2001:db8::53", Tunnel).is_err());
         assert!(parse("2001:db8::53", Direct).is_ok());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ppp_failures_map_to_what_the_user_can_act_on() {
+        use mastervpn_core::connection::model::FailureCode;
+        use mastervpn_pptp::Failure;
+        assert_eq!(
+            ppp_failure(Failure::ServerNotProven),
+            FailureCode::AuthenticationRejected
+        );
+        assert_eq!(
+            ppp_failure(Failure::Encryption),
+            FailureCode::UnsupportedConfiguration
+        );
+        assert_eq!(
+            ppp_failure(Failure::CallRefused(3)),
+            FailureCode::PeerUnreachable
+        );
+        assert_eq!(ppp_failure(Failure::PeerClosed), FailureCode::Transport);
     }
 }

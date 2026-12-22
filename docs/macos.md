@@ -6,7 +6,7 @@
 | --- | --- |
 | WireGuard | [gotatun](https://crates.io/crates/gotatun) 0.11.0 (userspace) on a `utun` device |
 | OpenVPN | OpenVPN 3 Core as `libmastervpn_openvpn.dylib` on a utun the controller creates; see [OpenVPN](#openvpn) |
-| IKEv2, L2TP, PPTP | Bundled strongSwan charon; System Configuration L2TP; our own PPTP client (`crates/pptp`) on a utun. See [IKEv2, L2TP and PPTP](remote-access.md#macos) |
+| IKEv2, L2TP, PPTP, SSTP | Bundled strongSwan charon; System Configuration L2TP; our own PPTP and SSTP clients (`crates/pptp`, `crates/sstp`) on a utun. See [IKEv2, L2TP, PPTP and SSTP](remote-access.md#macos) |
 | Addresses and routes | `/sbin/ifconfig`, `/sbin/route`; endpoint host routes re-pointed at the default route after network changes |
 | DNS | `State:/Network/Service/com.mastervpn.tunnel/DNS` in SCDynamicStore, `SupplementalMatchDomains` `[""]` |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on the lo0 alias `127.77.77.53`; see [Names](#names) |
@@ -16,7 +16,7 @@
 | State | `/Library/Application Support/MasterVPN` (root, 0700): journal, guard files, endpoint routes |
 | Logs | `/Library/Logs/MasterVPN` (root:admin, 0750), `service.log` rotated |
 
-Status reports every feature in `supportedFeatures`, as Linux does. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on Linux. A map of names only is refused for IKEv2, whose selectors are the selected networks. Hostname endpoints are looked up only after the user approves, before any guard exists. Only wired networks can be trusted, by the gateway's hardware address; the Wi-Fi name would need the Location permission. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
+Status reports every feature in `supportedFeatures`, as Linux does. Replacement DNS servers work for OpenVPN, IKEv2, L2TP, PPTP and SSTP; WireGuard refuses them, as on Linux. A map of names only is refused for IKEv2, whose selectors are the selected networks. Hostname endpoints are looked up only after the user approves, before any guard exists. Only wired networks can be trusted, by the gateway's hardware address; the Wi-Fi name would need the Location permission. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
 
 A root daemon was chosen over a NetworkExtension: it runs in CI without Apple entitlements, pf blocks without `includeAllNetworks` exceptions, and split routing follows the Linux rules. The cost is root attack surface and pf and route changes Apple discourages. The unfinished extension sources stay in `native/macos` (never compiled, signed or run, not shipped).
 
@@ -39,7 +39,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **This Mac's resolvers (split DNS):** the primary service's DNS entry in SCDynamicStore, re-read on each full check. Queries to them leave by the physical interface (`IP_BOUND_IF`); the guard passes them to `<mvpn_dns>` port 53 for root only (`user 0`).
 - **The map's resolvers:** direct ones join `<mvpn_dns>` and are asked on the physical default route's interface, so one behind a second interface does not answer; the pass comes before the block of `<mvpn_tunnel>`, which may hold the same address. Tunnel ones get a host route into the utun.
 - **At connect:** `dscacheutil -flushcache`, `killall -HUP mDNSResponder`, then a lookup of each exact ruled name.
-- **Per engine:** WireGuard knows what the tunnel carries from its peers; OpenVPN and PPTP from the assigned addresses; IKEv2 from its selectors. L2TP routes into its ppp link.
+- **Per engine:** WireGuard knows what the tunnel carries from its peers; OpenVPN, PPTP and SSTP from the assigned addresses; IKEv2 from its selectors. L2TP routes into its ppp link.
 
 ## Authorization
 
@@ -123,6 +123,6 @@ Everything so far ran only on CI runners.
 6. Other software that loads pf rules or changes routes.
 7. Split routing with protection; the mDNS passes.
 8. Names: that learned routes follow network changes. CI shows mDNSResponder using the forwarder and pf's `user 0` passing only the controller's direct queries.
-9. IKEv2, L2TP and PPTP: see [IKEv2, L2TP and PPTP](remote-access.md#macos).
+9. IKEv2, L2TP, PPTP and SSTP: see [IKEv2, L2TP, PPTP and SSTP](remote-access.md#macos).
 10. Other VPN software: detection, the pf rules and the order of DNS entries, beside Tailscale and the WireGuard app.
 11. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.

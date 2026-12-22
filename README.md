@@ -15,14 +15,14 @@ A rich desktop VPN client with custom routing support.
 | IKEv2/IPsec | Works          | Works          | CI only        |
 | L2TP/IPsec  | Works          | Works          | In development |
 | PPTP        | Works          | Works          | CI only        |
-| SSTP        | No             | In development | No             |
+| SSTP        | In development | In development | In development |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs. MFA prompts, sleep/wake and servers beyond the test servers are not yet qualified.
 - **CI only:** passes a smoke test against a local peer on a hosted Mac.
 - **In development:** written and unit-tested, never connected to a server.
 - PPTP is insecure; use it only when nothing else is offered.
 - On Linux, IKEv2, L2TP and PPTP need strongSwan, xl2tpd and pptp packages that MasterVPN does not install; the app shows the command for what is missing.
-- Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [IKEv2, L2TP and PPTP](docs/remote-access.md).
+- Windows IKEv2 signs in with a username and password only and trusts the server certificate through Windows' own root store. Windows offers only the 1024-bit MODP key exchange, so a server that refuses it, as many current setups do, cannot be reached. See [IKEv2, L2TP, PPTP and SSTP](docs/remote-access.md).
 - Routing by hostname and split DNS work on Linux and pass CI on macOS; on Windows both pass in the VM.
 
 ## Install or update

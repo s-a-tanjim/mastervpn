@@ -56,6 +56,9 @@ mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_journal;
 mod slots;
+/// The SSTP engine of the Linux and macOS controllers.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sstp;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod strongswan_vici;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

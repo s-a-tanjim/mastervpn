@@ -84,10 +84,12 @@ pub(crate) struct Transport {
     pub gre: Vec<IpAddr>,
 }
 
-/// The guard's transport to the server.
+/// The guard's transport to the server. `port` is SSTP's; the others have
+/// fixed ones.
 pub(crate) fn transport(
     protocol: RemoteProtocol,
     server: IpAddr,
+    port: Option<u16>,
 ) -> Result<Transport, FailureCode> {
     let ike = |server: IpAddr| vec![SocketAddr::new(server, 500), SocketAddr::new(server, 4500)];
     let ipv4 = || {
@@ -119,29 +121,14 @@ pub(crate) fn transport(
                 ..Default::default()
             }
         }
-        RemoteProtocol::Sstp => return Err(FailureCode::UnsupportedConfiguration),
+        RemoteProtocol::Sstp => Transport {
+            tcp: vec![SocketAddr::new(
+                ipv4()?,
+                port.ok_or(FailureCode::UnsupportedConfiguration)?,
+            )],
+            ..Default::default()
+        },
     })
-}
-
-/// The failure a PPTP session ended with, as the connection model reports it.
-pub(crate) fn pptp_failure(failure: mastervpn_pptp::Failure) -> FailureCode {
-    use mastervpn_pptp::Failure;
-    match failure {
-        // A server that cannot prove the password may be an impostor; to the
-        // user it is a failed sign-in either way.
-        Failure::AuthenticationRejected | Failure::ServerNotProven => {
-            FailureCode::AuthenticationRejected
-        }
-        Failure::Credentials | Failure::AuthenticationMethod | Failure::Encryption => {
-            FailureCode::UnsupportedConfiguration
-        }
-        // A busy server, or one that went quiet, may answer a retry.
-        Failure::ControlRefused(_) | Failure::CallRefused(_) | Failure::PeerUnreachable => {
-            FailureCode::PeerUnreachable
-        }
-        Failure::PeerClosed | Failure::Protocol => FailureCode::Transport,
-        Failure::Negotiation => FailureCode::EngineFailed,
-    }
 }
 
 /// strongswan.conf for one session: its own VICI socket, random local ports
@@ -369,30 +356,6 @@ pub(crate) fn credentials(
         }
     }
     Ok(requests)
-}
-
-/// The DER of every certificate in a PEM bundle, at most 1024.
-pub(crate) fn bundle_certificates(text: &str) -> Vec<Vec<u8>> {
-    use base64::Engine as _;
-    let mut found = Vec::new();
-    let mut body: Option<String> = None;
-    for line in text.lines().map(str::trim) {
-        if line == "-----BEGIN CERTIFICATE-----" {
-            body = Some(String::new());
-        } else if line == "-----END CERTIFICATE-----" {
-            if let Some(encoded) = body.take()
-                && let Ok(der) = base64::engine::general_purpose::STANDARD.decode(encoded)
-            {
-                found.push(der);
-            }
-        } else if let Some(encoded) = &mut body {
-            encoded.push_str(line);
-        }
-        if found.len() >= 1024 {
-            break;
-        }
-    }
-    found
 }
 
 /// The bytes charon has moved through the session's CHILD_SAs, from one
@@ -848,27 +811,9 @@ mod tests {
     }
 
     #[test]
-    fn pptp_failures_map_to_what_the_user_can_act_on() {
-        use mastervpn_pptp::Failure;
-        assert_eq!(
-            pptp_failure(Failure::ServerNotProven),
-            FailureCode::AuthenticationRejected
-        );
-        assert_eq!(
-            pptp_failure(Failure::Encryption),
-            FailureCode::UnsupportedConfiguration
-        );
-        assert_eq!(
-            pptp_failure(Failure::CallRefused(3)),
-            FailureCode::PeerUnreachable
-        );
-        assert_eq!(pptp_failure(Failure::PeerClosed), FailureCode::Transport);
-    }
-
-    #[test]
     fn the_guard_passes_each_protocols_own_transport() {
         let server: IpAddr = "192.0.2.1".parse().unwrap();
-        let ikev2 = transport(RemoteProtocol::Ikev2, server).unwrap();
+        let ikev2 = transport(RemoteProtocol::Ikev2, server, None).unwrap();
         assert_eq!(
             ikev2.udp,
             [
@@ -877,22 +822,34 @@ mod tests {
             ]
         );
         assert!(ikev2.esp.is_empty() && ikev2.tcp.is_empty() && ikev2.gre.is_empty());
-        let l2tp = transport(RemoteProtocol::L2tp, server).unwrap();
+        let l2tp = transport(RemoteProtocol::L2tp, server, None).unwrap();
         assert!(l2tp.udp.contains(&"192.0.2.1:1701".parse().unwrap()));
         assert_eq!(l2tp.udp.len(), 3);
         assert_eq!(l2tp.esp, [server]);
         assert_eq!(
-            transport(RemoteProtocol::Pptp, server).unwrap(),
+            transport(RemoteProtocol::Pptp, server, None).unwrap(),
             Transport {
                 tcp: vec!["192.0.2.1:1723".parse().unwrap()],
                 gre: vec![server],
                 ..Default::default()
             }
         );
-        for protocol in [RemoteProtocol::L2tp, RemoteProtocol::Pptp] {
-            assert!(transport(protocol, "2001:db8::1".parse().unwrap()).is_err());
+        assert_eq!(
+            transport(RemoteProtocol::Sstp, server, Some(8443)).unwrap(),
+            Transport {
+                tcp: vec!["192.0.2.1:8443".parse().unwrap()],
+                ..Default::default()
+            }
+        );
+        assert!(transport(RemoteProtocol::Sstp, server, None).is_err());
+        for protocol in [
+            RemoteProtocol::L2tp,
+            RemoteProtocol::Pptp,
+            RemoteProtocol::Sstp,
+        ] {
+            assert!(transport(protocol, "2001:db8::1".parse().unwrap(), Some(443)).is_err());
         }
-        assert!(transport(RemoteProtocol::Ikev2, "2001:db8::1".parse().unwrap()).is_ok());
+        assert!(transport(RemoteProtocol::Ikev2, "2001:db8::1".parse().unwrap(), None).is_ok());
     }
 
     #[test]
@@ -1022,15 +979,6 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].1.str("type"), Some("IKE"));
         assert!(loaded[0].1.get("owners").is_none());
-    }
-
-    #[test]
-    fn a_pem_bundle_yields_each_certificate() {
-        let text = "junk\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n\
-                    -----BEGIN CERTIFICATE-----\nBA\nUG\n-----END CERTIFICATE-----\n\
-                    -----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n";
-        assert_eq!(bundle_certificates(text), [vec![1, 2, 3], vec![4, 5, 6]]);
-        assert!(bundle_certificates("").is_empty());
     }
 
     #[test]

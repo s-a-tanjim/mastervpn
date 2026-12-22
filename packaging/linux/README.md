@@ -87,7 +87,7 @@ only suggests strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp and
 pptp-linux, because `charon-systemd` and `xl2tpd` start system daemons on
 installation that MasterVPN does not use. The controller offers IKEv2, L2TP and
 PPTP when they are installed; for the others the app shows the install command
-(see [IKEv2, L2TP and PPTP](../../docs/remote-access.md#linux)).
+(see [remote access](../../docs/remote-access.md#linux)). SSTP needs none of them.
 `/usr/lib/mastervpn/remote-hook` reports those links to the controller.
 
 Ubuntu uses systemd-resolved already. A Debian desktop usually does not:

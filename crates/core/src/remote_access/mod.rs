@@ -162,12 +162,21 @@ pub struct L2tpDocument {
     pub psk: Zeroizing<String>,
 }
 
-/// SSTP proves its server by the certificate for the server's name or
-/// address, against the system's trusted roots.
+/// SSTP proves its server by a TLS certificate for the server's name or
+/// address, on every connection. What vouches for that certificate is the
+/// system's trusted roots unless the profile names something else.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SstpDocument {
     pub port: u16,
+    /// PEM authorities the certificate must chain to, in place of the
+    /// system's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ca_certificates: Vec<String>,
+    /// The SHA-256 fingerprint of the one certificate accepted, in place of a
+    /// chain: 64 hexadecimal digits, with or without colons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_sha256: Option<String>,
 }
 
 /// The stored profile. Holds secrets: never derive Debug or log it.
@@ -242,6 +251,7 @@ pub struct RemoteAccessProfile {
     server: Server,
     dns_servers: Vec<IpAddr>,
     ca_der: Vec<Vec<u8>>,
+    pin: Option<[u8; 32]>,
     client_der: Option<Vec<u8>>,
     client_key: Option<pem::PrivateKey>,
     certificate_dates: Vec<pem::Dates>,
@@ -278,7 +288,7 @@ impl RemoteAccessProfile {
     }
 
     /// Check a document and store it in its canonical form.
-    pub fn from_document(document: Document, allow_legacy: bool) -> Result<Self, ImportError> {
+    pub fn from_document(mut document: Document, allow_legacy: bool) -> Result<Self, ImportError> {
         if document.format != FORMAT {
             return Err(error(
                 "This is not a MasterVPN IKEv2, L2TP, PPTP or SSTP profile.",
@@ -321,10 +331,11 @@ impl RemoteAccessProfile {
             return Err(error("The MTU must be between 576 and 1500."));
         }
         if document.sstp.is_some() && protocol != RemoteProtocol::Sstp {
-            return Err(error("Only SSTP profiles have a server port."));
+            return Err(error("Only SSTP profiles have SSTP settings."));
         }
         let mut legacy = Vec::new();
         let mut ca_der = Vec::new();
+        let mut pin = None;
         let mut client_der = None;
         let mut client_key = None;
         let mut certificate_dates = Vec::new();
@@ -426,8 +437,32 @@ impl RemoteAccessProfile {
                 if document.legacy_crypto {
                     return Err(error("SSTP has no algorithm choice."));
                 }
-                if document.sstp.as_ref().is_some_and(|sstp| sstp.port == 0) {
-                    return Err(error("The port must be between 1 and 65535."));
+                if let Some(sstp) = &mut document.sstp {
+                    if sstp.port == 0 {
+                        return Err(error("The port must be between 1 and 65535."));
+                    }
+                    for text in &sstp.ca_certificates {
+                        for (der, dates) in pem::certificates(text)? {
+                            pem::check_authority(&der)?;
+                            ca_der.push(der);
+                            certificate_dates.push(dates);
+                        }
+                    }
+                    if ca_der.len() > 16 {
+                        return Err(error("Use at most 16 CA certificates."));
+                    }
+                    if let Some(text) = &mut sstp.certificate_sha256 {
+                        if !ca_der.is_empty() {
+                            return Err(error(
+                                "Use a CA certificate or a certificate fingerprint, not both.",
+                            ));
+                        }
+                        let hash = fingerprint(text).ok_or_else(|| {
+                            error("Enter the certificate's SHA-256 fingerprint: 64 hexadecimal digits.")
+                        })?;
+                        *text = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+                        pin = Some(hash);
+                    }
                 }
             }
         }
@@ -471,6 +506,7 @@ impl RemoteAccessProfile {
             server,
             dns_servers,
             ca_der,
+            pin,
             client_der,
             client_key,
             certificate_dates,
@@ -523,6 +559,10 @@ impl RemoteAccessProfile {
     /// the system's trusted roots.
     pub fn ca_certificates(&self) -> &[Vec<u8>] {
         &self.ca_der
+    }
+    /// The SHA-256 of the one certificate an SSTP server may present.
+    pub fn certificate_pin(&self) -> Option<&[u8; 32]> {
+        self.pin.as_ref()
     }
     pub fn client_certificate(&self) -> Option<&[u8]> {
         self.client_der.as_deref()
@@ -605,15 +645,15 @@ impl RemoteAccessProfile {
                     None
                 }
             }
-            (Platform::Windows, RemoteProtocol::Sstp) => (self.host_and_port().len()
-                > MAX_WINDOWS_PHONE)
-                .then_some("Windows dials an SSTP server name of at most 128 characters."),
-            // Its client, sstpc, accepts any trusted certificate, whatever
-            // server name it carries.
-            (Platform::Linux, RemoteProtocol::Sstp) => {
-                Some("SSTP does not run on Linux: its client does not check the server's name.")
+            (Platform::Windows, RemoteProtocol::Sstp) => {
+                if !self.ca_der.is_empty() || self.pin.is_some() {
+                    Some("Windows roots only: this profile names its own CA or certificate.")
+                } else if self.host_and_port().len() > MAX_WINDOWS_PHONE {
+                    Some("Windows dials an SSTP server name of at most 128 characters.")
+                } else {
+                    None
+                }
             }
-            (Platform::MacOs, RemoteProtocol::Sstp) => Some("SSTP does not run on macOS."),
             _ => None,
         }
     }
@@ -626,6 +666,11 @@ impl RemoteAccessProfile {
             mtu: self.document.mtu,
             remote_id: self.ikev2().and_then(|ikev2| ikev2.remote_id.clone()),
             port: self.sstp_port(),
+            certificate_sha256: self
+                .document
+                .sstp
+                .as_ref()
+                .and_then(|sstp| sstp.certificate_sha256.clone()),
         }
     }
 
@@ -654,11 +699,23 @@ impl RemoteAccessProfile {
             (None, Some(_)) => return Err(error("Only IKEv2 profiles have a server identity.")),
             (None, None) => {}
         }
-        match (self.document.protocol, settings.port) {
-            (RemoteProtocol::Sstp, Some(port)) => document.sstp = Some(SstpDocument { port }),
-            (RemoteProtocol::Sstp, None) => return Err(error("Enter the server's port.")),
-            (_, Some(_)) => return Err(error("Only SSTP profiles have a server port.")),
-            (_, None) => {}
+        if self.document.protocol == RemoteProtocol::Sstp {
+            let port = settings
+                .port
+                .ok_or_else(|| error("Enter the server's port."))?;
+            document.sstp = Some(SstpDocument {
+                port,
+                ca_certificates: document
+                    .sstp
+                    .map(|sstp| sstp.ca_certificates)
+                    .unwrap_or_default(),
+                certificate_sha256: settings
+                    .certificate_sha256
+                    .clone()
+                    .filter(|text| !text.trim().is_empty()),
+            });
+        } else if settings.port.is_some() || settings.certificate_sha256.is_some() {
+            return Err(error("Only SSTP profiles have SSTP settings."));
         }
         Self::from_document(document, !self.legacy.is_empty())
     }
@@ -670,6 +727,29 @@ fn host_and_port(server: &Server, sstp: Option<&SstpDocument>) -> String {
         Some(sstp) if sstp.port != SSTP_PORT => format!("{}:{}", server.host(), sstp.port),
         _ => server.host(),
     }
+}
+
+/// 32 bytes as hexadecimal, bare or with a colon between every two digits as
+/// OpenSSL and browsers print them.
+fn fingerprint(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    let digits = if text.contains(':') {
+        let pairs: Vec<&str> = text.split(':').collect();
+        if pairs.iter().any(|pair| pair.len() != 2) {
+            return None;
+        }
+        pairs.concat()
+    } else {
+        text.to_owned()
+    };
+    if digits.len() != 64 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hash = [0; 32];
+    for (byte, pair) in hash.iter_mut().zip(digits.as_bytes().chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(hash)
 }
 
 fn parse_server(value: &str) -> Result<Server, ImportError> {

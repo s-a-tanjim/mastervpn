@@ -195,7 +195,7 @@ async function desktopFixture(
                 supportCalls.push({ command, args });
                 return '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}';
               case "runtime_status": {
-                // A running controller that has no SSTP engine.
+                // A running controller built without SSTP.
                 const noSstp = Boolean(Reflect.get(window, "__NO_SSTP__"));
                 return {
                   platform: "linux",
@@ -206,7 +206,7 @@ async function desktopFixture(
                     ? [
                         {
                           protocol: "SSTP",
-                          reason: { kind: "notOnThisSystem" },
+                          reason: { kind: "notInBuild" },
                         },
                       ]
                     : [],
@@ -1043,7 +1043,7 @@ test("legacy encryption needs explicit per-profile consent before review", async
   ).toHaveCount(0);
 });
 
-test("an SSTP server is added with its port where nothing runs it", async ({
+test("an SSTP server is added with its port and pinned certificate where nothing runs it", async ({
   page,
 }) => {
   await desktopFixture(page);
@@ -1059,11 +1059,13 @@ test("an SSTP server is added with its port where nothing runs it", async ({
   await expect(dialog.getByLabel("Port", { exact: true })).toHaveCount(0);
   await dialog.getByLabel("Type", { exact: true }).selectOption("SSTP");
   await expect(
-    dialog.getByText("Not on this system", { exact: true }),
+    dialog.getByText("Not in this build", { exact: true }),
   ).toBeVisible();
   await expect(dialog.getByText("Legacy algorithms")).toHaveCount(0);
-  await expect(dialog.getByLabel("CA certificate")).toHaveCount(0);
   await dialog.getByLabel("Server", { exact: true }).fill("vpn.example.com");
+  const fingerprint = Array(32).fill("0A").join(":");
+  await dialog.getByLabel("Certificate SHA-256").fill(fingerprint);
+  await expect(dialog.getByLabel("CA certificate")).toBeDisabled();
   await expect(dialog.getByLabel("Port", { exact: true })).toHaveValue("443");
   await dialog.getByLabel("Port", { exact: true }).fill("8443");
   await page.screenshot({ path: "test-results/sstp.png" });
@@ -1089,9 +1091,35 @@ test("an SSTP server is added with its port where nothing runs it", async ({
       server: "vpn.example.com",
       dnsServers: [],
       legacyCrypto: false,
-      sstp: { port: 8443 },
+      sstp: {
+        port: 8443,
+        certificateSha256: Array(32).fill("0A").join(":"),
+      },
     },
   ]);
+});
+
+test("the add form keeps its buttons in view in the smallest window", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await openImport(page);
+  await page
+    .getByRole("button", { name: "Add IKEv2, L2TP, PPTP or SSTP" })
+    .click();
+  await page.setViewportSize({ width: 760, height: 620 });
+  const dialog = page.getByRole("dialog");
+  const next = dialog.getByRole("button", { name: "Continue" });
+  for (const protocol of ["IKEv2", "L2TP", "PPTP", "SSTP"]) {
+    await dialog.getByLabel("Type", { exact: true }).selectOption(protocol);
+    if (protocol === "IKEv2")
+      await dialog.getByLabel("Sign in with").selectOption("certificate");
+    for (const end of [0, 10_000]) {
+      await dialog.evaluate((element, top) => element.scrollTo({ top }), end);
+      await expect(next).toBeInViewport({ ratio: 1 });
+    }
+  }
 });
 
 test("invalid import reports the backend error without creating a profile", async ({

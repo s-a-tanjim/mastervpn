@@ -52,7 +52,7 @@ pub enum EngineError {
     OpenVpnFailure(mastervpn_core::connection::model::FailureCode),
     #[error("The OpenVPN engine closed its established tunnel; the connection ended.")]
     OpenVpnTunnelClosed,
-    #[error("The IKEv2, L2TP or PPTP helpers reported a connection failure.")]
+    #[error("The IKEv2, L2TP, PPTP or SSTP engine reported a connection failure.")]
     RemoteFailure(mastervpn_core::connection::model::FailureCode),
     #[error("The WireGuard helper is missing or fails ownership/permissions checks.")]
     HelperUnavailable,

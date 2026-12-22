@@ -2111,6 +2111,59 @@ mod remote_access {
     }
 
     #[test]
+    fn sstp_accepts_only_roots_marked_connection_and_marks_nobody_elses() {
+        let id = Uuid::new_v4();
+        let endpoint: SocketAddrV4 = format!("{SERVER}:8443").parse().unwrap();
+        let policy = |endpoint| {
+            GuardPolicy::remote_access(
+                &plan(),
+                &[],
+                remote(
+                    "mvpp0123456789a",
+                    None,
+                    vec![HelperTransport::Sstp(endpoint)],
+                ),
+            )
+        };
+        let objects = policy(endpoint).unwrap().objects(id, None);
+        let egress = rules(&objects, CHAIN);
+        let transports = tagged(&egress, "transport");
+        assert_eq!(transports.len(), 1);
+        assert_eq!(
+            transports[0]["expr"],
+            json!([
+                equal(meta("mark"), json!(routing::table_id(id).get())),
+                equal(payload("ip", "daddr"), json!(SERVER)),
+                equal(payload("tcp", "dport"), json!(8443)),
+                equal(meta("skuid"), json!(0)),
+                {"accept": null}
+            ])
+        );
+        assert!(
+            !objects
+                .iter()
+                .any(|o| o.get("chain").is_some_and(|c| c["name"] == MARK_CHAIN))
+        );
+        assert_eq!(tagged(&rules(&objects, SENT_CHAIN), "transport").len(), 1);
+        let received = rules(&objects, RECEIVED_CHAIN);
+        assert_eq!(
+            tagged(&received, "transport")[0]["expr"][1],
+            equal(payload("tcp", "sport"), json!(8443))
+        );
+        assert!(policy(format!("{SERVER}:0").parse().unwrap()).is_err());
+        // On a DNS port it is not refused early either.
+        for (port, passes) in [(853, 1), (8443, 0)] {
+            let policy = policy(format!("{SERVER}:{port}").parse().unwrap()).unwrap();
+            let objects = policy.objects(id, None);
+            assert_eq!(
+                tagged(&rules(&objects, LOCAL_CHAIN), "transport").len(),
+                passes,
+                "{port}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_bad_links_missing_transports_and_mixing_with_openvpn() {
         for link in [
             "mvpn0123456789a",

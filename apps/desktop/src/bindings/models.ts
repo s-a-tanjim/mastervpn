@@ -176,6 +176,11 @@ export type RemoteAccessSettings = {
    * fixed.
    */
   port: number | null;
+  /**
+   * SSTP: the SHA-256 fingerprint of the one certificate the server may
+   * present, in place of a trusted authority.
+   */
+  certificateSha256: string | null;
 };
 
 export type EditableSettings =
@@ -869,8 +874,7 @@ export type UnavailableReason =
   | { kind: "missingPackages"; packages: Array<string> }
   | { kind: "untrustedHelper"; path: string }
   | { kind: "notInBuild" }
-  | { kind: "engineNotLoaded" }
-  | { kind: "notOnThisSystem" };
+  | { kind: "engineNotLoaded" };
 
 export type UnavailableProtocol = {
   protocol: Protocol;

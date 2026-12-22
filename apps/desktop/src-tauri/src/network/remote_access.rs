@@ -362,11 +362,16 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(windows))]
-    fn an_sstp_profile_is_kept_but_not_connected_where_nothing_runs_it() {
+    #[cfg(windows)]
+    fn an_sstp_profile_with_its_own_authority_is_kept_but_not_connected() {
         let app = app();
         tauri::async_runtime::block_on(async {
-            let record = save(&app, document("SSTP", "192.0.2.1")).await;
+            let mut pinned: serde_json::Value =
+                serde_json::from_str(&document("SSTP", "192.0.2.1")).unwrap();
+            pinned["sstp"] = serde_json::json!({
+                "port": 443, "certificateSha256": "0a".repeat(32),
+            });
+            let record = save(&app, pinned.to_string()).await;
             let state = app.state::<SharedState>().inner().clone();
             // Even a controller that claims the protocol gets no request.
             let client = Recording {

@@ -45,7 +45,10 @@ Declared for `cfg(target_os = "macos")` in `crates/service/Cargo.toml`. Linux-ge
 | `system-configuration` | 0.8 | MIT OR Apache-2.0 | DNS entry, console session list |
 | `core-foundation` | 0.10 | MIT OR Apache-2.0 | Property lists and audit tokens |
 | `security-framework` | 3 | MIT OR Apache-2.0 | Caller code-signature check |
-| `mastervpn-pptp` | workspace | workspace | PPTP client; brings `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require |
+
+## SSTP client
+
+`crates/sstp` runs in the Linux and macOS controllers. TLS is `rustls` 0.23 (Apache-2.0 OR ISC OR MIT) with `aws-lc-rs` 1 (ISC AND (Apache-2.0 OR ISC)), which `crates/core` already uses to check keys; `aws-lc-rs` also makes the crypto binding's HMAC. PPP comes from `crates/pptp`, the macOS PPTP client, with `md4` 0.10, `des` 0.8, `rc4` 0.1 and `sha1` 0.10 (RustCrypto, MIT OR Apache-2.0), which MS-CHAPv2 and MPPE require.
 
 ## Desktop login item
 

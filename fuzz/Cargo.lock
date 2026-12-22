@@ -474,6 +474,7 @@ dependencies = [
  "mastervpn-core",
  "mastervpn-ipc",
  "mastervpn-pptp",
+ "mastervpn-sstp",
  "serde_json",
  "zeroize",
 ]
@@ -500,6 +501,16 @@ dependencies = [
  "md4",
  "rc4",
  "sha1",
+ "zeroize",
+]
+
+[[package]]
+name = "mastervpn-sstp"
+version = "0.2.1"
+dependencies = [
+ "aws-lc-rs",
+ "mastervpn-pptp",
+ "rustls",
  "zeroize",
 ]
 

@@ -1,4 +1,7 @@
-use crate::input::Input;
+use crate::{
+    input::Input,
+    ppp::{CLIENT_CHALLENGE, PASSWORD, SERVER_CHALLENGE, USERNAME, encryption},
+};
 use mastervpn_pptp::{
     Config, Output, Session,
     control::{Message, Reader},
@@ -9,12 +12,8 @@ use mastervpn_pptp::{
 };
 use std::time::Duration;
 
-const USERNAME: &str = "user";
-const PASSWORD: &str = "synthetic";
 const CLIENT_CALL: u16 = 1;
 const SERVER_CALL: u16 = 2;
-const CLIENT_CHALLENGE: [u8; 16] = [1; 16];
-const SERVER_CHALLENGE: [u8; 16] = [2; 16];
 
 /// Input: what a server writes on the control connection.
 pub fn pptp_control(data: &[u8]) -> bool {
@@ -32,14 +31,6 @@ pub fn pptp_control(data: &[u8]) -> bool {
         }
     }
     !messages.is_empty()
-}
-
-/// Both ends' keys after the MS-CHAPv2 exchange the constants above give.
-fn encryption() -> (Mppe, Mppe) {
-    let answer = mschapv2::answer(USERNAME, PASSWORD, &SERVER_CHALLENGE, &CLIENT_CHALLENGE);
-    let hash_hash = mschapv2::password_hash_hash(&answer.hash);
-    let keys = |server| Mppe::new(&hash_hash, &answer.nt_response, server);
-    (keys(false), keys(true))
 }
 
 /// Input: an IPv4 datagram from the raw GRE socket, or a GRE packet.

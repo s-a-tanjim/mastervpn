@@ -54,7 +54,7 @@ struct Link {
 
 pub(super) struct MacHost {
     /// Where tunnel-ruled addresses are routed, per family: one utun for
-    /// WireGuard, OpenVPN and PPTP, a ppp link for L2TP, and for IKEv2 a
+    /// WireGuard, OpenVPN, PPTP and SSTP, a ppp link for L2TP, and for IKEv2 a
     /// utun per virtual address.
     v4: Option<Link>,
     v6: Option<Link>,

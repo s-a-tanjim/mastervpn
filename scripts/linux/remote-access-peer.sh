@@ -1,7 +1,7 @@
 #!/bin/bash
-# Local IKEv2, L2TP/IPsec, PPTP and (VM mode) SSTP servers for qualifying the remote-access engine.
+# Local IKEv2, L2TP/IPsec, PPTP and SSTP servers for qualifying the remote-access engine.
 # Run as root in a disposable VM (mvpn-lab); it never touches the VM's own routes
-# except 172.31.1.0/24 and 203.0.113.0/24, and uses only documentation ranges.
+# except 172.31.1.0/24, 203.0.113.0/24 and 198.18.0.2, and uses only documentation ranges.
 #
 #   remote-access-peer.sh up      start the servers (state in /var/tmp/ra-peer)
 #   remote-access-peer.sh down    stop them and remove every namespace and link
@@ -26,8 +26,9 @@ set -euo pipefail
 dir=/var/tmp/ra-peer
 here=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")")
 server_ip=172.31.1.2
-# VM mode: the servers also answer on an address behind the client's default gateway (this VM),
-# which a full tunnel's own routes cover. The client must keep its carrier off the tunnel.
+# An address of the server behind a router, which a full tunnel's own routes cover: the client must
+# keep its carrier off the tunnel. In VM mode every server answers there, behind the client's
+# default gateway (this VM); in namespace mode SSTP does.
 far_ip=198.18.0.2
 client_ip=172.31.1.1
 nat_ip=172.31.1.77
@@ -58,7 +59,7 @@ kill_tree() {
   kill "$1" 2>/dev/null || true
 }
 
-# SSTP for the Windows qualification: sstp-peer.py on TCP 443, and on 4431 to 4433 the servers a
+# SSTP: sstp-peer.py on TCP 443, and on 4431 to 4434 the servers a
 # client must refuse. Clients get addresses in 10.206.0.0/24. The certificates of the refused ones
 # come from the same CA, so only what each is for can be the reason.
 sstp_server() {
@@ -74,7 +75,7 @@ sstp_server() {
       -out "$dir/$name.pem" -days 30 -extfile "$dir/$name.ext" 2>/dev/null
     chmod 600 "$dir/$name.key"
   done
-  (python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
+  (in_srv python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
 }
 
 up() {
@@ -107,6 +108,8 @@ up() {
     ip -n rasrv addr add "$server_ip/24" dev ra1; ip -n rasrv link set ra1 up; ip -n rasrv link set lo up
     ip -n rasrv addr add 172.31.4.1/24 dev rs0; ip -n rasrv link set rs0 up
     ip -n rasrv addr add 10.200.0.2/32 dev lo
+    ip -n rasrv addr add "$far_ip/32" dev lo
+    ip route add "$far_ip/32" via "$server_ip"
     ip -n rainet addr add 172.31.3.2/24 dev rd1; ip -n rainet link set rd1 up
     ip -n rainet addr add 172.31.4.2/24 dev rs1; ip -n rainet link set rs1 up; ip -n rainet link set lo up
     ip -n rainet addr add 203.0.113.10/32 dev lo
@@ -121,7 +124,7 @@ up() {
     in_srv sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
     in_srv nft -f - <<NFT
 table ip lab_nat {
-  chain post { type nat hook postrouting priority 100; ip saddr { 10.201.0.0/24, 10.202.0.0/24, 10.203.0.0/24 } oifname "rs0" masquerade; }
+  chain post { type nat hook postrouting priority 100; ip saddr { 10.201.0.0/24, 10.202.0.0/24, 10.203.0.0/24, 10.206.0.0/24 } oifname "rs0" masquerade; }
 }
 NFT
 
@@ -357,7 +360,7 @@ CONF
   cp -a /etc/ppp/chap-secrets "$dir/chap-secrets.orig" 2>/dev/null || true
   cp "$dir/chap-secrets" /etc/ppp/chap-secrets
   (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd.pid" > "$dir/pptpd.log" 2>&1 < /dev/null &)
-  [[ $mode == ns ]] || sstp_server
+  sstp_server
   sleep 1
   in_srv ss -lntup | sed 's/^/  server: /'
   # A WireGuard server for the Windows qualification (VM mode, wireguard-tools installed): the

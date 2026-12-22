@@ -1,12 +1,13 @@
-//! IKEv2, L2TP/IPsec and PPTP for the macOS controller. PPTP runs in CI
-//! against a test peer; IKEv2 and L2TP have never connected to a server. See
+//! IKEv2, L2TP/IPsec, PPTP and SSTP for the macOS controller. PPTP runs in CI
+//! against a test peer; the others have never connected to a server. See
 //! the module root and `docs/remote-access.md`.
 //!
 //! [`MacRemote`] implements the executor's `Platform` trait with the same pf
 //! guard, endpoint routes, routes, DNS entry and journal as WireGuard
 //! ([`super::tunnel`]). IKEv2 runs the bundled strongSwan charon
 //! ([`charon`]); L2TP runs a System Configuration L2TP service ([`l2tp`]);
-//! PPTP, which macOS dropped, runs our own client on a utun ([`pptp`]).
+//! PPTP, which macOS dropped, and SSTP, which it never had, run our own
+//! clients on a utun ([`pptp`], [`crate::sstp`]).
 //!
 //! Sequence per attempt:
 //!
@@ -15,17 +16,18 @@
 //!    pin other VPN software ([`super::other_vpns`]); look the server up once when the user approved it, before any guard;
 //!    journal the session with its protocol.
 //! 2. `ArmProtection`: the pf anchor, passing UDP 500 and 4500 to the server,
-//!    for L2TP also UDP 1701 and ESP; for PPTP only TCP 1723 and GRE.
+//!    for L2TP also UDP 1701 and ESP; for PPTP only TCP 1723 and GRE,
+//!    for SSTP only its TCP port.
 //! 3. `StartTunnel`: IKEv2 routes the server through the physical default
 //!    route, starts charon, loads credentials and the connection over VICI
 //!    and initiates. L2TP creates the service and starts it with the
 //!    credentials and shared secret as user options. What starts is recorded
-//!    first ([`Leftovers`]). PPTP routes the server like IKEv2 and starts its
-//!    thread; nothing of it outlives the process.
+//!    first ([`Leftovers`]). PPTP and SSTP route the server like IKEv2 and
+//!    start a thread; nothing of it outlives the process.
 //! 4. `VerifyPolicy`: once the link is up (IKEv2: the hook's report and the
 //!    utun holding each virtual address; L2TP: the service connected and its
-//!    `State:` entities; PPTP: IPCP done, then the utun addressed), route the
-//!    server around it and the selection into it (L2TP and PPTP; for IKEv2
+//!    `State:` entities; PPTP and SSTP: IPCP done, then the utun addressed), route the
+//!    server around it and the selection into it (all but IKEv2, where
 //!    kernel-libipsec routes what was negotiated), start the DNS forwarder
 //!    for name rules or split DNS, publish DNS, permit the link in the guard
 //!    and check the routes. IKEv2 carries only its selectors, so a
@@ -68,14 +70,15 @@ use tokio::{sync::watch, task::JoinHandle};
 mod charon;
 mod l2tp;
 mod pptp;
+mod sstp;
 
 /// How long a link may take to come up.
 const NEGOTIATION: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(250);
 
 /// The protocols this Mac can run: IKEv2 only when the bundled charon and
-/// its hook are installed; L2TP (System Configuration) and PPTP (built in)
-/// always; SSTP, which has no client here, never.
+/// its hook are installed; L2TP (System Configuration), PPTP and SSTP (built
+/// in) always.
 pub(super) fn availability() -> crate::Availability {
     use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
@@ -93,10 +96,7 @@ pub(super) fn availability() -> crate::Availability {
     }
     result.available.push(Protocol::L2TP);
     result.available.push(Protocol::PPTP);
-    result.unavailable.push(UnavailableProtocol {
-        protocol: Protocol::SSTP,
-        reason: UnavailableReason::NotOnThisSystem,
-    });
+    result.available.push(Protocol::SSTP);
     result
 }
 
@@ -117,7 +117,7 @@ pub(super) async fn remove_leftovers(directory: &Path) -> std::io::Result<()> {
 }
 
 fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
-    let transport = plan::transport(config.protocol(), server)?;
+    let transport = plan::transport(config.protocol(), server, config.profile.sstp_port())?;
     Ok(Policy {
         scope: if config.routes.is_full_tunnel() {
             Scope::Full
@@ -152,10 +152,11 @@ enum Engine {
     L2tp(l2tp::L2tp),
     /// The client, and whether its utun is addressed yet.
     Pptp(pptp::Pptp, bool),
+    Sstp(sstp::Sstp),
 }
 
 /// Each tunnel address with the interface that holds it: one ppp link for
-/// L2TP, one utun for PPTP; for IKEv2 the utun of each virtual address,
+/// L2TP, one utun for PPTP and SSTP; for IKEv2 the utun of each virtual address,
 /// which kernel-pfroute may give a utun of its own.
 type Links = Vec<(String, IpAddr)>;
 
@@ -290,7 +291,7 @@ impl MacRemote {
         }
         other_vpns::pin_found(&config.other_vpns).await?;
         let server = self.resolve(config, cancel).await?;
-        plan::transport(config.protocol(), server)?;
+        plan::transport(config.protocol(), server, config.profile.sstp_port())?;
         if let Some(journal) = &self.journal {
             let record = Record::for_protocol(session, profile, config.protocol().model())
                 .map_err(|_| FailureCode::CleanupIncomplete)?;
@@ -438,8 +439,13 @@ impl MacRemote {
                 .map_err(failed)?;
                 self.engine = Some(Engine::Pptp(client, false));
             }
-            // Refused before this: no engine here runs it ([`availability`]).
-            RemoteProtocol::Sstp => return Err(FailureCode::UnsupportedConfiguration),
+            RemoteProtocol::Sstp => {
+                let IpAddr::V4(address) = server else {
+                    return Err(FailureCode::UnsupportedConfiguration);
+                };
+                self.route_server(server).await?;
+                self.engine = Some(Engine::Sstp(sstp::Sstp::start(config, address)?));
+            }
         }
         Ok(Event::TunnelStarted)
     }
@@ -513,6 +519,7 @@ impl MacRemote {
                     dns: up.link.dns.into_iter().map(IpAddr::V4).collect(),
                 }))
             }
+            Engine::Sstp(client) => client.poll().await,
         }
     }
 
@@ -556,7 +563,7 @@ impl MacRemote {
         }
         if protocol == RemoteProtocol::L2tp {
             // macOS's own host route to the server goes with the link; ours
-            // stays until reconciled. (PPTP routed it before connecting.)
+            // stays until reconciled. (PPTP and SSTP routed it before connecting.)
             let server = *config.server.get().ok_or(FailureCode::EngineFailed)?;
             self.route_server(server).await?;
         }
@@ -575,7 +582,7 @@ impl MacRemote {
             dns: dns.clone(),
         });
         // kernel-libipsec routes what was negotiated into each utun; the
-        // check below confirms it. The L2TP service and PPTP add no routes.
+        // check below confirms it. The others add no routes.
         if protocol != RemoteProtocol::Ikev2 {
             for destination in &routes {
                 let interface = interface_for(&up.links, destination.addr().is_ipv4())
@@ -754,6 +761,7 @@ impl MacRemote {
             Engine::Ikev2(charon) => charon.counters().await?,
             Engine::L2tp(service) => service.counters()?,
             Engine::Pptp(client, _) => client.counters()?,
+            Engine::Sstp(client) => client.counters(),
         };
         Some(CounterSample {
             received_bytes,
@@ -782,6 +790,7 @@ impl MacRemote {
                 Some(up) if Some(&up.interface) == interface.as_ref() => Ok(()),
                 _ => Err(FailureCode::Transport),
             },
+            Engine::Sstp(client) => client.alive(),
         }
     }
 
@@ -819,6 +828,7 @@ impl MacRemote {
             Some(Engine::Ikev2(mut charon)) => charon.stop().await,
             Some(Engine::L2tp(mut service)) => service.stop(),
             Some(Engine::Pptp(mut client, _)) => client.stop().await,
+            Some(Engine::Sstp(mut client)) => client.stop().await,
             None => Ok(()),
         }
     }

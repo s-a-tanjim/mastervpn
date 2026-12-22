@@ -20,7 +20,7 @@ use std::{
     future::Future,
     net::IpAddr,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::PathBuf,
@@ -336,6 +336,18 @@ impl super::remote::LinkBackend for LinuxBackend {
             return Err(EngineError::OwnershipChanged);
         }
         Ok(identity.index)
+    }
+
+    async fn create_device(&mut self, name: &str, mtu: u16) -> Result<OwnedFd, EngineError> {
+        Ok(self.create_named_tun(name, mtu).await?.0)
+    }
+
+    async fn limit_mtu(&mut self, index: u32, mtu: u16) -> Result<(), EngineError> {
+        let message = rtnetlink::LinkUnspec::new_with_index(index)
+            .mtu(mtu.into())
+            .build();
+        self.netlink(self.handle.link().set(message).execute(), true)
+            .await
     }
 
     async fn inspect_link(

@@ -12,6 +12,7 @@ on:
       - crates/ipc/**
       - crates/core/**
       - crates/pptp/**
+      - crates/sstp/**
       - scripts/macos/smoke.py
       - scripts/macos/openvpn-smoke.py
       - scripts/macos/pptp-smoke.py

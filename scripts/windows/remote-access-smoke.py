@@ -153,7 +153,7 @@ def exact(stream, size):
 
 
 def request(command):
-    body = json.dumps({"protocolVersion": 32, "requestId": 19, "command": command}).encode()
+    body = json.dumps({"protocolVersion": 33, "requestId": 19, "command": command}).encode()
     with open(PIPE, "r+b", buffering=0) as pipe:
         pipe.write(struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(pipe, 4))[0]
@@ -663,7 +663,7 @@ def case_relay(case):
     """An attacker in the path with a valid certificate for the server's name: the crypto binding
     makes the real server refuse the relayed call, so no tunnel comes up."""
     log = "/var/tmp/ra-peer/sstp.log"
-    refused = f"grep -c 'crypto binding refused: another certificate' {log} || true"
+    refused = f"grep -c 'crypto binding refused: wrong MAC' {log} || true"
     before = int(server(refused).strip())
     connect(case, ["10.200.0.0/24"], source=sstp(SSTP_RELAY))
     deadline = time.time() + 30
@@ -673,7 +673,7 @@ def case_relay(case):
         time.sleep(1)
     current = status()
     print(f"    behind the relay: phase={current['phase']} failure={current['failure']}")
-    expect(int(server(refused).strip()) > before, "the server never saw a binding to the relay's certificate")
+    expect(int(server(refused).strip()) > before, "the server never refused the relay's binding by its MAC")
     disconnect()
     time.sleep(2)
     expect(not leftovers(), f"left behind: {leftovers()}")

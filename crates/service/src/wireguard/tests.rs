@@ -64,6 +64,7 @@ pub(super) struct FakeBackend {
     /// Delete the link when this step runs, then fail it, as a concurrent
     /// `ip link del` would.
     lose_link_at: Option<&'static str>,
+    pub(super) mtu: Option<u16>,
     /// The request id of the last IPsec flush.
     pub(super) flushed: Option<u32>,
 }
@@ -96,6 +97,22 @@ impl super::remote::LinkBackend for FakeBackend {
         self.add_link(name);
         self.link.as_mut().unwrap().up = false;
         Ok(42)
+    }
+    async fn create_device(
+        &mut self,
+        name: &str,
+        _: u16,
+    ) -> Result<std::os::fd::OwnedFd, EngineError> {
+        self.step("create_device")?;
+        self.configured = true;
+        self.add_link(name);
+        self.link.as_mut().unwrap().up = false;
+        Ok(fs::File::open("/dev/null").unwrap().into())
+    }
+    async fn limit_mtu(&mut self, index: u32, mtu: u16) -> Result<(), EngineError> {
+        assert_eq!(index, 42);
+        self.mtu = Some(mtu);
+        self.step("limit_mtu")
     }
     async fn inspect_link(
         &mut self,

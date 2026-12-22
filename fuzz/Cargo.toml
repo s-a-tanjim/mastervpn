@@ -107,6 +107,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ppp_link"
+path = "fuzz_targets/ppp_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pptp_control"
 path = "fuzz_targets/pptp_control.rs"
 test = false
@@ -130,6 +137,27 @@ bench = false
 [[bin]]
 name = "remote_access_profile"
 path = "fuzz_targets/remote_access_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstp_packet"
+path = "fuzz_targets/sstp_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstp_reply"
+path = "fuzz_targets/sstp_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sstp_session"
+path = "fuzz_targets/sstp_session.rs"
 test = false
 doc = false
 bench = false

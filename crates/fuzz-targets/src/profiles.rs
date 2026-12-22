@@ -8,7 +8,7 @@ use mastervpn_core::{
     },
     model::{EditableSettings, ProxySignIn},
     openvpn::profile::{Consents, OpenVpnDraft},
-    remote_access::{Platform, RemoteAccessProfile, pem},
+    remote_access::{Platform, RemoteAccessProfile, RemoteProtocol, pem},
 };
 use std::{net::IpAddr, time::UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -255,6 +255,13 @@ pub fn remote_access_profile(data: &[u8]) -> bool {
 }
 
 fn check_remote_access(profile: &RemoteAccessProfile) {
+    if profile.protocol() == RemoteProtocol::Sstp {
+        let (own, pin) = (profile.ca_certificates(), profile.certificate_pin());
+        assert!(own.len() <= 16 && (own.is_empty() || pin.is_none()));
+        // Windows would leave out either check, so it refuses both.
+        let refused = profile.unsupported_on(Platform::Windows).is_some();
+        assert!(refused || (own.is_empty() && pin.is_none()));
+    }
     for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
         let _ = profile.unsupported_on(platform);
     }

@@ -1,5 +1,5 @@
 //! Helper processes, the session directory and the hook's reports.
-use super::{Configuration, Engine, EngineError, FailureCode, Session, ppp, strongswan};
+use super::{Configuration, Engine, EngineError, FailureCode, Session, ppp, sstp, strongswan};
 use crate::wireguard::journal::ChildRecord;
 use mastervpn_core::remote_access::RemoteProtocol;
 use std::{
@@ -31,6 +31,8 @@ pub(in crate::wireguard) struct Report {
     pub link: Option<String>,
     pub addresses: Vec<IpAddr>,
     pub dns: Vec<IpAddr>,
+    /// The largest packet the link takes, when the engine agreed on it.
+    pub mtu: Option<u16>,
 }
 
 impl Report {
@@ -306,6 +308,7 @@ pub(in crate::wireguard) enum Any {
     Ikev2(Box<strongswan::Ikev2>),
     L2tp(Box<ppp::L2tp>),
     Pptp(Box<ppp::Pptp>),
+    Sstp(Box<sstp::Sstp>),
 }
 
 impl Any {
@@ -314,7 +317,7 @@ impl Any {
             RemoteProtocol::Ikev2 => Self::Ikev2(Box::new(strongswan::Ikev2::new(config)?)),
             RemoteProtocol::L2tp => Self::L2tp(Box::new(ppp::L2tp::new(config)?)),
             RemoteProtocol::Pptp => Self::Pptp(Box::new(ppp::Pptp::new(config)?)),
-            RemoteProtocol::Sstp => return Err(EngineError::InvalidConfiguration),
+            RemoteProtocol::Sstp => Self::Sstp(Box::new(sstp::Sstp::new(config)?)),
         })
     }
 }
@@ -325,6 +328,7 @@ impl Engine for Any {
             Self::Ikev2(engine) => engine.start(session).await,
             Self::L2tp(engine) => engine.start(session).await,
             Self::Pptp(engine) => engine.start(session).await,
+            Self::Sstp(engine) => engine.start(session).await,
         }
     }
     async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
@@ -332,6 +336,7 @@ impl Engine for Any {
             Self::Ikev2(engine) => engine.poll().await,
             Self::L2tp(engine) => engine.poll().await,
             Self::Pptp(engine) => engine.poll().await,
+            Self::Sstp(engine) => engine.poll().await,
         }
     }
     async fn stop(&mut self) {
@@ -339,6 +344,7 @@ impl Engine for Any {
             Self::Ikev2(engine) => engine.stop().await,
             Self::L2tp(engine) => engine.stop().await,
             Self::Pptp(engine) => engine.stop().await,
+            Self::Sstp(engine) => engine.stop().await,
         }
     }
 }

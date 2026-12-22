@@ -113,6 +113,8 @@ Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads u
 | `dns_query`, `dns_answer` | Messages the DNS forwarder reads |
 | `vici_packet` | charon's replies and events |
 | `pptp_control`, `pptp_packet`, `pptp_session` | Control stream, GRE with PPP and MPPE, and a hostile server from each phase on |
+| `ppp_link` | PPP frames of a hostile server from each phase on, with MPPE or inside TLS |
+| `sstp_reply`, `sstp_packet`, `sstp_session` | The HTTP reply, packets and control messages, and a hostile server from each phase on, its stream in any pieces |
 
 ```sh
 rustup toolchain install nightly --profile minimal && cargo install cargo-fuzz --locked

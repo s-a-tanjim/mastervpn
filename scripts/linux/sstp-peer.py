@@ -4,20 +4,22 @@ Run by remote-access-peer.sh in its server VM, as root:
 
     sstp-peer.py DIR PPP_OPTIONS
 
-DIR holds the lab's certificates. Four ports, one certificate each:
+DIR holds the lab's certificates and chap-secrets. Five ports:
 
     443   server.pem       the server's own certificate
     4431  other-name.pem   from the same authority, for another name
     4432  relay.pem        for the right name, but not the server's: what an attacker with a valid
-                           certificate would show. Relays to 443, which must refuse the call,
-                           because the client's crypto binding names the wrong certificate
+                           certificate would show. Relays to 443 and writes 443's certificate
+                           into the client's crypto binding, which 443 must refuse by its MAC:
+                           only the two ends of the sign-in have the key
     4433  revocation.pem   the right name, with a revocation list nobody can fetch
+    4434  server.pem       offers only the SHA-1 crypto binding
 
-The certificate hash and nonce of the crypto binding are checked; its MAC, keyed by the
-sign-in, is not. Clients get 10.206.0.100 and up.
+TLS below 1.2 is refused, and the version agreed is logged. Clients get 10.206.0.100 and up.
 """
 import asyncio
 import hashlib
+import hmac
 import itertools
 import re
 import secrets
@@ -30,7 +32,8 @@ INSIDE, POOL = "10.200.0.2", "10.206.0."
 REQUEST = b"SSTP_DUPLEX_POST /sra_{BA195980-CD49-458b-9E23-C84EE0ADCD75}/ "
 CONNECT_REQUEST, CONNECT_ACK, CONNECTED, ABORT, DISCONNECT, DISCONNECT_ACK, ECHO, ECHO_REPLY = 1, 2, 4, 5, 6, 7, 8, 9
 BINDING, BINDING_REQUEST = 3, 4
-SHA256 = 2
+VALUE_NOT_SUPPORTED = 4
+SHA1, SHA256 = 1, 2
 hosts = itertools.cycle(range(100, 200))
 
 
@@ -79,20 +82,70 @@ def message(kind, *attributes):
     return packet(body, True)
 
 
-def binding_error(body, nonce, certificate):
+def md4(data):
+    """RFC 1320. OpenSSL 3 offers it only with its legacy provider."""
+    def rotate(value, count):
+        value &= 0xFFFFFFFF
+        return (value << count | value >> 32 - count) & 0xFFFFFFFF
+
+    state = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476]
+    padded = data + b"\x80" + bytes((55 - len(data)) % 64) + struct.pack("<Q", 8 * len(data))
+    rounds = (
+        (lambda x, y, z: x & y | ~x & z, 0, range(16), (3, 7, 11, 19)),
+        (lambda x, y, z: x & y | x & z | y & z, 0x5A827999, [i // 4 + i % 4 * 4 for i in range(16)], (3, 5, 9, 13)),
+        (lambda x, y, z: x ^ y ^ z, 0x6ED9EBA1, (0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15), (3, 9, 11, 15)),
+    )
+    for start in range(0, len(padded), 64):
+        words, (a, b, c, d) = struct.unpack("<16I", padded[start:start + 64]), state
+        for mix, constant, order, shifts in rounds:
+            for step, word in enumerate(order):
+                a, b, c, d = d, rotate(a + mix(b, c, d) + words[word] + constant, shifts[step % 4]), b, c
+        state = [old + new & 0xFFFFFFFF for old, new in zip(state, (a, b, c, d))]
+    return struct.pack("<4I", *state)
+
+
+def chap_response(frame):
+    """The name and NT response of an MS-CHAPv2 Response, if the PPP frame is one."""
+    frame = frame.removeprefix(b"\xff\x03")
+    if frame[:3] != b"\xc2\x23\x02" or len(frame) < 56 or frame[6] != 49:
+        return None
+    length = struct.unpack(">H", frame[4:6])[0]
+    return frame[56:2 + length].decode("latin-1"), frame[31:55]
+
+
+def binding_key(password, response):
+    """The Higher-Layer Authentication Key: the MPPE keys of RFC 3079 for this sign-in."""
+    twice = md4(md4(password.encode("utf-16-le")))
+    master = hashlib.sha1(twice + response + b"This is the MPPE Master Key").digest()[:16]
+
+    def start_key(magic):
+        return hashlib.sha1(master + bytes(40) + magic + b"\xf2" * 40).digest()[:16]
+
+    return (start_key(b"On the client side, this is the send key; on the server side, it is the receive key.")
+            + start_key(b"On the client side, this is the receive key; on the server side, it is the send key."))
+
+
+def binding_error(body, nonce, certificate, key):
     """What is wrong with the crypto binding of a Call Connected message, if anything."""
     number, length = struct.unpack(">xBH", body[4:8]) if len(body) >= 8 else (0, 0)
     if number != BINDING or length != 104 or len(body) != 108:
         return "missing"
     if body[11] != SHA256 or body[12:44] != nonce:
         return "wrong nonce or hash"
-    return None if body[44:76] == hashlib.sha256(certificate).digest() else "another certificate"
+    if body[44:76] != hashlib.sha256(certificate).digest():
+        return "another certificate"
+    if key is None:
+        return "no sign-in"
+    compound = hmac.digest(key, b"SSTP inner method derived CMK\x20\x00\x01", "sha256")
+    unsigned = packet(body[:76] + bytes(32), True)
+    return None if body[76:] == hmac.digest(compound, unsigned, "sha256") else "wrong MAC"
 
 
 class Session:
-    def __init__(self, reader, writer, certificate, command):
+    def __init__(self, reader, writer, certificate, command, passwords, hashes):
         self.reader, self.writer, self.certificate, self.command = reader, writer, certificate, command
-        self.nonce, self.pppd, self.forwarding = secrets.token_bytes(32), None, None
+        self.passwords, self.hashes = passwords, hashes
+        self.nonce, self.pppd, self.forwarding, self.key = secrets.token_bytes(32), None, None, None
 
     async def send(self, data):
         self.writer.write(data)
@@ -118,20 +171,23 @@ class Session:
             body = await self.reader.readexactly((length & 0xFFF) - 4)
             if not control & 1:
                 if self.pppd:
+                    if response := chap_response(body):
+                        name, proof = response
+                        self.key = binding_key(self.passwords.get(name, ""), proof)
                     self.pppd.stdin.write(to_serial(body))
                     await self.pppd.stdin.drain()
                 continue
             kind = struct.unpack(">H", body[:2])[0]
             if kind == CONNECT_REQUEST and not self.pppd:
-                await self.send(message(CONNECT_ACK, (BINDING_REQUEST, bytes((0, 0, 0, SHA256)) + self.nonce)))
+                await self.send(message(CONNECT_ACK, (BINDING_REQUEST, bytes((0, 0, 0, self.hashes)) + self.nonce)))
                 self.pppd = await asyncio.create_subprocess_exec(
                     *self.command, f"{INSIDE}:{POOL}{next(hosts)}",
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
                 self.forwarding = asyncio.create_task(self.from_pppd())
             elif kind == CONNECTED:
-                if error := binding_error(body, self.nonce, self.certificate):
+                if error := binding_error(body, self.nonce, self.certificate, self.key):
                     log(f"crypto binding refused: {error}")
-                    await self.send(message(ABORT))
+                    await self.send(message(ABORT, (2, bytes((0, 0, 0, BINDING, 0, 0, 0, VALUE_NOT_SUPPORTED)))))
                     return
                 log("crypto binding accepted")
             elif kind == ECHO:
@@ -153,15 +209,18 @@ class Session:
             await self.pppd.wait()
 
 
-async def relay(reader, writer, port):
-    """Passes the call on to the real server over a TLS connection of its own."""
+async def relay(reader, writer, port, shown):
+    """Passes the call on to the real server over a TLS connection of its own, and claims in the
+    client's name that it saw that server's certificate instead of the one `shown` here."""
     context = ssl.create_default_context()
     context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
     server_reader, server_writer = await asyncio.open_connection("127.0.0.1", port, ssl=context)
+    real = server_writer.get_extra_info("ssl_object").getpeercert(True)
+    hashes = [hashlib.sha256(certificate).digest() for certificate in (shown, real)]
 
     async def copy(source, target):
         while data := await source.read(65536):
-            target.write(data)
+            target.write(data.replace(*hashes))
             await target.drain()
 
     ways = [asyncio.create_task(copy(reader, server_writer)), asyncio.create_task(copy(server_reader, writer))]
@@ -172,17 +231,23 @@ async def relay(reader, writer, port):
     server_writer.close()
 
 
-async def serve(port, directory, name, command, relay_to=None):
+def read_passwords(directory):
+    """The names and passwords of pppd's chap-secrets."""
+    lines = [line.split() for line in (directory / "chap-secrets").read_text().splitlines()]
+    return {line[0]: line[2] for line in lines if len(line) >= 3}
+
+
+async def serve(port, directory, name, command, relay_to=None, hashes=SHA256):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(directory / f"{name}.pem", directory / f"{name}.key")
     certificate = ssl.PEM_cert_to_DER_cert((directory / f"{name}.pem").read_text())
 
     async def handle(reader, writer):
-        log(f"{port}: call from {writer.get_extra_info('peername')[0]}")
-        session = Session(reader, writer, certificate, command)
+        log(f"{port}: call from {writer.get_extra_info('peername')[0]} over {writer.get_extra_info('ssl_object').version()}")
+        session = Session(reader, writer, certificate, command, read_passwords(directory), hashes)
         try:
-            await (relay(reader, writer, relay_to) if relay_to else session.run())
+            await (relay(reader, writer, relay_to, certificate) if relay_to else session.run())
         except (OSError, EOFError, asyncio.LimitOverrunError, struct.error) as error:
             log(f"{port}: {error}")
         finally:
@@ -201,6 +266,7 @@ async def main():
         await serve(4431, directory, "other-name", pppd),
         await serve(4432, directory, "relay", pppd, relay_to=443),
         await serve(4433, directory, "revocation", pppd),
+        await serve(4434, directory, "server", pppd, hashes=SHA1),
     ]
     log("ready")
     await asyncio.gather(*(server.serve_forever() for server in servers))

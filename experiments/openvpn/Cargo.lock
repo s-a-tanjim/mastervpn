@@ -1215,7 +1215,9 @@ dependencies = [
  "mastervpn-core",
  "mastervpn-ipc",
  "mastervpn-pptp",
+ "mastervpn-sstp",
  "rtnetlink",
+ "rustls",
  "security-framework",
  "serde",
  "serde_json",
@@ -1227,6 +1229,16 @@ dependencies = [
  "windows-service",
  "windows-sys 0.61.2",
  "zbus",
+ "zeroize",
+]
+
+[[package]]
+name = "mastervpn-sstp"
+version = "0.2.1"
+dependencies = [
+ "aws-lc-rs",
+ "mastervpn-pptp",
+ "rustls",
  "zeroize",
 ]
 
