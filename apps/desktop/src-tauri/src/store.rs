@@ -12,10 +12,14 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod auto_connect;
+mod secret_text;
 
+/// Holds each secret as [`ProfileStore`] encodes it: one line of printable
+/// ASCII (see [`secret_text`]). Loading returns what is stored, which can be
+/// an older value as it was. `None`: nothing is stored.
 pub trait CredentialStore: Send {
     fn save(&self, id: &str, secret: &str) -> Result<(), String>;
-    fn load(&self, id: &str) -> Result<Zeroizing<String>, String>;
+    fn load(&self, id: &str) -> Result<Option<Zeroizing<String>>, String>;
     fn delete(&self, id: &str) -> Result<(), String>;
     /// A profile's remembered sign-in, kept apart from its settings.
     fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String>;
@@ -62,18 +66,19 @@ impl SystemKeychain {
 }
 
 impl CredentialStore for SystemKeychain {
-    fn load(&self, id: &str) -> Result<Zeroizing<String>, String> {
+    fn load(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
         #[cfg(windows)]
         match windows_vault::load(&self.vault, id) {
-            Ok(Some(secret)) => return Ok(secret),
+            Ok(Some(secret)) => return Ok(Some(secret)),
             // Profiles saved before the vault existed are in Credential Manager.
             Ok(None) => {}
             Err(_) => return Err(LOAD_FAILED.into()),
         }
-        keyring::Entry::new(PROFILES, id)
-            .and_then(|e| e.get_password())
-            .map(Zeroizing::new)
-            .map_err(|_| LOAD_FAILED.into())
+        match keyring::Entry::new(PROFILES, id).and_then(|e| e.get_password()) {
+            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(LOAD_FAILED.into()),
+        }
     }
     fn save(&self, id: &str, secret: &str) -> Result<(), String> {
         #[cfg(windows)]
@@ -94,7 +99,7 @@ impl CredentialStore for SystemKeychain {
         Self::delete_keyring_profile(id)
     }
     fn load_login(&self, id: &str) -> Result<Option<Zeroizing<String>>, String> {
-        match keyring::Entry::new(LOGINS, id).and_then(|e| e.get_password()) {
+        match keyring::Entry::new(LOGINS, id).and_then(|e| read_login(&e)) {
             Ok(secret) => Ok(Some(Zeroizing::new(secret))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(_) => {
@@ -103,7 +108,7 @@ impl CredentialStore for SystemKeychain {
         }
     }
     fn save_login(&self, id: &str, secret: &str) -> Result<(), String> {
-        keyring::Entry::new(LOGINS, id).and_then(|e| e.set_password(secret))
+        keyring::Entry::new(LOGINS, id).and_then(|e| write_login(&e, secret))
             .map_err(|_| "Could not save the password to your system keychain. Unlock it and retry, or turn off Remember.".into())
     }
     fn delete_login(&self, id: &str) -> Result<(), String> {
@@ -113,6 +118,38 @@ impl CredentialStore for SystemKeychain {
                 Err("Could not remove the saved password. Unlock your keychain and retry.".into())
             }
         }
+    }
+}
+
+#[cfg(not(windows))]
+fn write_login(entry: &keyring::Entry, secret: &str) -> keyring::Result<()> {
+    entry.set_password(secret)
+}
+#[cfg(not(windows))]
+fn read_login(entry: &keyring::Entry) -> keyring::Result<String> {
+    entry.get_password()
+}
+
+/// As bytes: `set_password` stores UTF-16, twice the size of this ASCII text,
+/// and a credential holds at most 2560 bytes. A long sign-in outside ASCII can
+/// be shorter in UTF-16 than encoded; Credential Manager keeps any text intact.
+#[cfg(windows)]
+fn write_login(entry: &keyring::Entry, secret: &str) -> keyring::Result<()> {
+    match (
+        entry.set_secret(secret.as_bytes()),
+        secret_text::decode(secret),
+    ) {
+        (Err(keyring::Error::TooLong(..)), Some(plain)) => entry.set_password(&plain),
+        (result, _) => result,
+    }
+}
+/// UTF-16 are the sign-ins too long for the one-line form or older than it.
+#[cfg(windows)]
+fn read_login(entry: &keyring::Entry) -> keyring::Result<String> {
+    let bytes = Zeroizing::new(entry.get_secret()?);
+    match std::str::from_utf8(&bytes) {
+        Ok(text) if text.starts_with(secret_text::PREFIX) => Ok(text.to_owned()),
+        _ => entry.get_password(),
     }
 }
 
@@ -272,6 +309,31 @@ pub struct LoadedProfile {
     pub profile: ImportedProfile,
 }
 
+/// Why a stored profile or sign-in could not be loaded, with the text to show.
+#[derive(Debug)]
+pub enum LoadError {
+    /// The keychain is locked or unreachable, or the request is wrong.
+    Unavailable(String),
+    /// What the keychain holds is not what was saved.
+    Damaged(String),
+}
+impl From<String> for LoadError {
+    fn from(message: String) -> Self {
+        Self::Unavailable(message)
+    }
+}
+impl From<LoadError> for String {
+    fn from(error: LoadError) -> Self {
+        let (LoadError::Unavailable(message) | LoadError::Damaged(message)) = error;
+        message
+    }
+}
+
+/// Rewrites an older value in the one-line form as soon as it was read
+/// intact, before a restart of the keyring can damage it. Only on Linux: no
+/// other keychain has the problem, and macOS may ask before an item changes.
+const REWRITE_ON_READ: bool = cfg!(target_os = "linux");
+
 pub struct ProfileStore<V: CredentialStore> {
     db: Connection,
     vault: V,
@@ -343,6 +405,23 @@ fn decode(id: &str, row: StoredRow) -> Result<(ProfileRecord, String), String> {
         },
         credential_id(&credential)?,
     ))
+}
+
+fn parse_stored(
+    record: ProfileRecord,
+    source: Zeroizing<String>,
+) -> Result<LoadedProfile, LoadError> {
+    // Consent comes from the record; the summary comparison below then
+    // refuses a stored source that names legacy algorithms without it.
+    let profile = parse_import_with(source, record.summary.legacy_crypto).map_err(|_| {
+        LoadError::Damaged("Stored profile settings are invalid. Import the profile again.".into())
+    })?;
+    if *profile.summary() != record.summary {
+        return Err(LoadError::Damaged(
+            "Stored profile settings have changed. Import the profile again to review them.".into(),
+        ));
+    }
+    Ok(LoadedProfile { record, profile })
 }
 
 impl<V: CredentialStore> ProfileStore<V> {
@@ -516,7 +595,7 @@ impl<V: CredentialStore> ProfileStore<V> {
         self.db
             .execute("INSERT INTO credential_slots (id) VALUES (?1)", [id])
             .map_err(database_error)?;
-        self.vault.save(id, source)
+        self.vault.save(id, &secret_text::encode(source))
     }
 
     pub fn save(
@@ -613,24 +692,30 @@ impl<V: CredentialStore> ProfileStore<V> {
     }
 
     pub fn load(&self, id: &str) -> Result<LoadedProfile, String> {
+        self.try_load(id).map_err(String::from)
+    }
+
+    pub fn try_load(&self, id: &str) -> Result<LoadedProfile, LoadError> {
         let id = valid_id(id)?;
-        let (record, source) = if let Some((record, source)) = self.session.get(&id) {
-            (record.clone(), source.clone())
-        } else {
-            let (record, credential) = self.metadata(&id)?;
-            (record, self.vault.load(&credential)?)
-        };
-        // Consent comes from the record; the summary comparison below then
-        // refuses a stored source that names legacy algorithms without it.
-        let profile = parse_import_with(source, record.summary.legacy_crypto)
-            .map_err(|_| "Stored profile settings are invalid. Import the profile again.")?;
-        if *profile.summary() != record.summary {
-            return Err(
-                "Stored profile settings have changed. Import the profile again to review them."
-                    .into(),
-            );
+        if let Some((record, source)) = self.session.get(&id) {
+            return parse_stored(record.clone(), source.clone());
         }
-        Ok(LoadedProfile { record, profile })
+        let (record, credential) = self.metadata(&id)?;
+        let stored = self
+            .vault
+            .load(&credential)?
+            .ok_or_else(|| LoadError::Damaged(LOAD_FAILED.into()))?;
+        let Some(source) = secret_text::decode(&stored) else {
+            let loaded = parse_stored(record, stored)?;
+            if REWRITE_ON_READ {
+                // The old value stays when this fails; the next read retries.
+                let _ = self
+                    .vault
+                    .save(&credential, &secret_text::encode(loaded.profile.source()));
+            }
+            return Ok(loaded);
+        };
+        parse_stored(record, source)
     }
 
     /// Only profiles kept in the keychain can remember a sign-in.
@@ -645,13 +730,20 @@ impl<V: CredentialStore> ProfileStore<V> {
         Ok(id)
     }
 
-    pub fn saved_login(&self, id: &str) -> Result<Option<SavedLogin>, String> {
+    pub fn saved_login(&self, id: &str) -> Result<Option<SavedLogin>, LoadError> {
         let id = self.kept(id)?;
-        let Some(secret) = self.vault.load_login(&id)? else {
+        let Some(value) = self.vault.load_login(&id)? else {
             return Ok(None);
         };
-        let stored: StoredLogin = serde_json::from_str(&secret)
-            .map_err(|_| "The saved password is damaged. Enter it again.")?;
+        let decoded = secret_text::decode(&value);
+        let secret = decoded.as_ref().unwrap_or(&value);
+        let stored: StoredLogin = serde_json::from_str(secret).map_err(|_| {
+            LoadError::Damaged("The saved password is damaged. Enter it again.".into())
+        })?;
+        if REWRITE_ON_READ && decoded.is_none() {
+            // As for profiles in `try_load`.
+            let _ = self.vault.save_login(&id, &secret_text::encode(secret));
+        }
         Ok(Some(SavedLogin {
             username: stored.username,
             password: stored.password,
@@ -672,7 +764,7 @@ impl<V: CredentialStore> ProfileStore<V> {
             })
             .map_err(|_| "Could not encode the password.")?,
         );
-        self.vault.save_login(&id, &secret)
+        self.vault.save_login(&id, &secret_text::encode(&secret))
     }
 
     pub fn forget_login(&mut self, id: &str) -> Result<(), String> {

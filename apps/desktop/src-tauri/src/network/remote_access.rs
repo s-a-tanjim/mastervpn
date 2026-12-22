@@ -99,7 +99,7 @@ async fn saved(
         return Ok(None);
     }
     let id = record.id.clone();
-    access(state, move |state| state.profiles.saved_login(&id)).await
+    access(state, move |state| Ok(state.profiles.saved_login(&id)?)).await
 }
 
 pub(crate) async fn connect(

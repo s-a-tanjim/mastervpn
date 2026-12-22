@@ -41,7 +41,7 @@ Look in `crates/service/src` and `packaging/`.
 
 Look in `apps/desktop/src-tauri/src` (`store.rs`, `network.rs`), `crates/core/src`, and each engine adapter.
 
-- **SEC-1** Keys, pre-shared keys, passwords and full profiles persist only in the OS credential store (Secret Service, Keychain, DPAPI vault), with no plaintext fallback. SQLite holds metadata only, in an owner-only directory. Session-only profiles never reach disk.
+- **SEC-1** Keys, pre-shared keys, passwords and full profiles persist only in the OS credential store (Secret Service, Keychain, DPAPI vault), with no plaintext fallback. Each is written as one line of printable ASCII, which no keyring file format can split; on Windows a sign-in too long for that is UTF-16. SQLite holds metadata only, in an owner-only directory. Session-only profiles never reach disk.
 - **SEC-2** Secrets are held in zeroizing types with no `Debug` output, and are serialized only into the IPC request to the service. They never appear in logs, errors, Status, diagnostics, journals, process arguments, environment variables or anything returned to the WebView.
 - **SEC-3** A helper gets its secrets over stdin or a private socket. Where a file is unavoidable it is owner-only, in the session directory, and deleted once used, at cleanup and by crash recovery.
 - **SEC-4** Sign-ins are remembered only when the user opts in. One-time codes and challenge responses are never stored or sent twice.

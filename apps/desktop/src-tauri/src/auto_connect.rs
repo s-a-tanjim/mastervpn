@@ -3,13 +3,13 @@
 use crate::{
     SharedState, access,
     network_identity::{self, Tracker},
-    store::{CredentialStore, ProfileStore},
+    store::{CredentialStore, LoadError, ProfileStore},
 };
 use mastervpn_core::{
     import::ImportedProfile,
     model::{
         AutoConnectBlock, AutoConnectCandidate, AutoConnectInput, AutoConnectSettings,
-        NetworkState, ProfileRecord, Protocol, StorageMode,
+        NetworkState, ProfileRecord, StorageMode,
     },
     remote_access::Platform,
 };
@@ -26,30 +26,28 @@ pub(crate) fn block<V: CredentialStore>(
     if record.storage == StorageMode::Session {
         return Some(AutoConnectBlock::SessionOnly);
     }
-    let requires_password = match record.summary.protocol {
-        // Its keys are part of the profile.
-        Protocol::WireGuard => return None,
-        _ => match profiles.load(&record.id) {
-            Ok(loaded) => match loaded.profile {
-                ImportedProfile::OpenVpn(profile) => profile.requires_password(),
-                ImportedProfile::RemoteAccess(profile) => {
-                    if profile.unsupported_on(Platform::current()).is_some() {
-                        return Some(AutoConnectBlock::Unsupported);
-                    }
-                    profile.requires_password()
+    let requires_password = match profiles.try_load(&record.id) {
+        Ok(loaded) => match loaded.profile {
+            // Its keys are part of the profile.
+            ImportedProfile::WireGuard(_) => false,
+            ImportedProfile::OpenVpn(profile) => profile.requires_password(),
+            ImportedProfile::RemoteAccess(profile) => {
+                if profile.unsupported_on(Platform::current()).is_some() {
+                    return Some(AutoConnectBlock::Unsupported);
                 }
-                _ => false,
-            },
-            Err(_) => return Some(AutoConnectBlock::KeychainLocked),
+                profile.requires_password()
+            }
         },
+        Err(LoadError::Damaged(_)) => return Some(AutoConnectBlock::Damaged),
+        Err(LoadError::Unavailable(_)) => return Some(AutoConnectBlock::KeychainLocked),
     };
     if !requires_password {
         return None;
     }
     match profiles.saved_login(&record.id) {
         Ok(Some(_)) => None,
-        Ok(None) => Some(AutoConnectBlock::PasswordNotSaved),
-        Err(_) => Some(AutoConnectBlock::KeychainLocked),
+        Ok(None) | Err(LoadError::Damaged(_)) => Some(AutoConnectBlock::PasswordNotSaved),
+        Err(LoadError::Unavailable(_)) => Some(AutoConnectBlock::KeychainLocked),
     }
 }
 

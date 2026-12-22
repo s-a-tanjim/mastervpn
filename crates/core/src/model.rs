@@ -523,6 +523,8 @@ pub enum AutoConnectBlock {
     Unsupported,
     /// The keychain did not return the profile or its sign-in.
     KeychainLocked,
+    /// The keychain no longer holds the profile as it was saved.
+    Damaged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]

@@ -327,7 +327,11 @@ export type AutoConnectSettings = {
 };
 
 export type AutoConnectBlock =
-  "sessionOnly" | "passwordNotSaved" | "unsupported" | "keychainLocked";
+  | "sessionOnly"
+  | "passwordNotSaved"
+  | "unsupported"
+  | "keychainLocked"
+  | "damaged";
 
 export type AutoConnectCandidate = {
   profileId: string;

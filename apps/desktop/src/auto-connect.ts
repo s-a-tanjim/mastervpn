@@ -20,7 +20,7 @@ import { loadTrafficChoice } from "./traffic-choice";
 
 /** Waits before the second, third and fourth attempt; there is no fifth. */
 export const RETRY_DELAYS = [30_000, 120_000, 300_000];
-/** A session that was up this long starts the attempts over when it fails. */
+/** A session that was connected this long in all starts the attempts over when it fails. */
 export const STABLE_MILLIS = 300_000;
 
 /** What earlier wake-ups left. Kept until the app quits. */
@@ -62,15 +62,33 @@ export const freshMemory = (adopted: string | null = null): Memory => ({
   notifiedGiveUp: false,
 });
 
-/** How long the latest session was connected; null if it never was. */
-export function connectedMillis(history: ConnectionHistory): number | null {
-  const last = history.events.at(-1);
-  for (const event of [...history.events].reverse()) {
-    if (event.phase === "connected" || event.phase === "reconnecting")
-      return Number(last!.elapsedMillis) - Number(event.elapsedMillis);
-    if (event.phase === "disconnected") return null;
-  }
-  return history.truncated ? 0 : null;
+/**
+ * Whether the latest session was ever connected, and for how long in all.
+ * Only `connected` proves it: the controller also reports `reconnecting`
+ * while it retries a first connection that never came up. When the start of
+ * the session fell out of the history nobody can tell, so the session counts
+ * as one that was up, which keeps its guard, but not for any length of time,
+ * which keeps the attempts counted.
+ */
+export function connectedTime(history: ConnectionHistory): {
+  connected: boolean;
+  millis: number;
+} {
+  const { events } = history;
+  const before = events.map(({ phase }) => phase).lastIndexOf("disconnected");
+  const own = events.slice(before + 1);
+  let millis = 0;
+  own.forEach(({ phase, elapsedMillis }, index) => {
+    const next = own[index + 1];
+    if (phase === "connected" && next)
+      millis += Number(next.elapsedMillis) - Number(elapsedMillis);
+  });
+  return {
+    connected:
+      own.some(({ phase }) => phase === "connected") ||
+      (before < 0 && history.truncated),
+    millis,
+  };
 }
 
 /** One more attempt did not work out. */
@@ -106,7 +124,7 @@ export function observeStatus(
     connection.phase === "failed" &&
     next.failedSession !== current
   ) {
-    if ((connectedMillis(connection.history) ?? 0) >= STABLE_MILLIS)
+    if (connectedTime(connection.history).millis >= STABLE_MILLIS)
       next.failures = 0;
     next = { ...attemptFailed(next, now), failedSession: current! };
   }
@@ -210,7 +228,7 @@ function rule(facts: Facts): Decision {
     const holds =
       connection.protection !== "off" &&
       !lockdown &&
-      connectedMillis(connection.history) !== null;
+      connectedTime(connection.history).connected;
     if (connection.cleanupRequired || holds) return nothing("guarded");
     if (facts.problem) return nothing("problem");
     return limit() ?? { action: "disconnect", reason: "retry" };
@@ -273,6 +291,8 @@ export function candidateTag(
       return "Unsupported";
     case "keychainLocked":
       return "Keychain locked";
+    case "damaged":
+      return "Import again";
   }
   return status?.controllerReachable &&
     !status.supportedProtocols.includes(protocol)

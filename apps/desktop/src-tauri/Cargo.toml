@@ -29,6 +29,7 @@ mastervpn-ipc = { path = "../../../crates/ipc" }
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
+base64 = "0.22"
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 uuid = { version = "1", features = ["v4"] }
 tauri-plugin-single-instance = "2"

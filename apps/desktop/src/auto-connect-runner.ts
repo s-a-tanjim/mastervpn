@@ -189,6 +189,9 @@ export class AutoConnectRunner {
     )
       return;
     try {
+      // Every further read could ask for the keychain password again.
+      if (settings.block === "keychainLocked")
+        throw new Error("The profile could not be read. Unlock your keychain.");
       const result = await this.starting(() => host.connect(settings, profile));
       // The user answers or closes the dialog; it is not opened twice.
       if (result === "prompt") this.stop();

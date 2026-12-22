@@ -13,7 +13,7 @@ import {
   autoConnectInput,
   autoConnectProblem,
   candidateTag,
-  connectedMillis,
+  connectedTime,
   decide,
   failureNotice,
   firstChoice,
@@ -445,28 +445,129 @@ describe("memory", () => {
     expect(waits).toEqual([...RETRY_DELAYS, RETRY_DELAYS.at(-1)]);
   });
 
-  it("starts the attempts over only after a session that lasted", () => {
-    const after = (millis: number) =>
+  it("starts the attempts over only after a session that was connected long enough", () => {
+    const after = (...phases: Parameters<typeof history>) =>
       observeStatus(
         memory({ ...auto, failures: 3 }),
-        session("failed", {
-          history: history(["connected", 0], ["failed", millis]),
-        }),
+        session("failed", { history: history(...phases) }),
         NOW,
       ).failures;
-    expect(after(STABLE_MILLIS)).toBe(1);
-    expect(after(STABLE_MILLIS - 1)).toBe(4);
+    expect(after(["connected", 0], ["failed", STABLE_MILLIS])).toBe(1);
+    expect(after(["connected", 0], ["failed", STABLE_MILLIS - 1])).toBe(4);
+    // Time spent reconnecting does not count, separate connected times do.
+    expect(
+      after(
+        ["connected", 0],
+        ["reconnecting", 1000],
+        ["failed", 2 * STABLE_MILLIS],
+      ),
+    ).toBe(4);
+    expect(
+      after(
+        ["connected", 0],
+        ["reconnecting", STABLE_MILLIS / 2],
+        ["connected", STABLE_MILLIS],
+        ["failed", STABLE_MILLIS * 1.5],
+      ),
+    ).toBe(1);
   });
 
   it("reads only the latest session from the history", () => {
-    expect(connectedMillis(worked)).toBe(1000);
-    expect(connectedMillis(never)).toBeNull();
-    expect(
-      connectedMillis(
-        history("connected", ...(["disconnected", "failed"] as const)),
-      ),
-    ).toBeNull();
-    expect(connectedMillis({ ...history("failed"), truncated: true })).toBe(0);
+    expect(connectedTime(worked)).toEqual({ connected: true, millis: 1000 });
+    const none = { connected: false, millis: 0 };
+    expect(connectedTime(never)).toEqual(none);
+    const earlier = history("connected", "disconnected", "failed");
+    expect(connectedTime(earlier)).toEqual(none);
+    // The latest session is there from its start.
+    expect(connectedTime({ ...earlier, truncated: true })).toEqual(none);
+  });
+});
+
+describe("a session that failed while blocking", () => {
+  const retries = (from: number) =>
+    [0, 1, 2, 3, 4].map((retry): [ConnectionPhase, number] => [
+      "reconnecting",
+      from + retry * 60_000,
+    ]);
+  const failed = (events: ReturnType<typeof history>) =>
+    session("failed", { protection: "blocking", history: events });
+  const judge = (before: Memory, current: RuntimeStatus, now: number) => {
+    const seen = observeStatus(before, current, now);
+    const decision = decide({
+      settings,
+      problem: null,
+      network: network(),
+      status: current,
+      memory: seen,
+      busy: false,
+      now: seen.retryAt,
+    });
+    const { notice } = failureNotice(seen, decision, current);
+    return { memory: seen, reason: decision.reason, notice };
+  };
+
+  it("is retried when its server never answered, four attempts in all", () => {
+    const silent = failed(
+      history(["preparing", 0], ["authenticating", 1000], ...retries(46_000), [
+        "failed",
+        2 * STABLE_MILLIS,
+      ]),
+    );
+    let before = memory();
+    const seen = [1, 2, 3, 4].map((attempt) => {
+      const id = `s${attempt}`;
+      const current = structuredClone(silent);
+      current.connection!.session!.id = id;
+      const { memory: after, ...outcome } = judge(
+        { ...before, session: { id, auto: true } },
+        current,
+        NOW * attempt,
+      );
+      before = after;
+      return outcome;
+    });
+    const retry = { reason: "retry", notice: null };
+    expect(seen).toEqual([
+      retry,
+      retry,
+      retry,
+      { reason: "gaveUp", notice: { blocking: true } },
+    ]);
+  });
+
+  it("keeps its guard once it had connected, however briefly", () => {
+    const up = (millis: number) =>
+      judge(
+        memory({ ...auto, failures: 2 }),
+        failed(
+          history(
+            ["preparing", 0],
+            ["connected", 1000],
+            ...retries(1000 + millis),
+            ["failed", 1000 + millis + 300_000],
+          ),
+        ),
+        NOW,
+      );
+    const guarded = { reason: "guarded", notice: { blocking: true } };
+    expect(up(360_000)).toMatchObject(guarded);
+    expect(up(360_000).memory.failures).toBe(1);
+    expect(up(10_000)).toMatchObject(guarded);
+    expect(up(10_000).memory.failures).toBe(3);
+  });
+
+  it("keeps its guard and its attempts when the start is unknown", () => {
+    const events = {
+      ...history(...retries(0), ["failed", 2 * STABLE_MILLIS]),
+      truncated: true,
+    };
+    const outcome = judge(
+      memory({ ...auto, failures: 2 }),
+      failed(events),
+      NOW,
+    );
+    expect(outcome.reason).toBe("guarded");
+    expect(outcome.memory.failures).toBe(3);
   });
 });
 
@@ -543,6 +644,7 @@ describe("choices", () => {
     expect(problem({})).toBeNull();
     expect(problem({ block: "passwordNotSaved" })).toBe("Password not saved");
     expect(problem({ block: "keychainLocked" })).toBeNull();
+    expect(problem({ block: "damaged" })).toBe("Import again");
     expect(problem({ serverNames: ["vpn.example.com"] })).toBe(
       "Lookup not allowed",
     );

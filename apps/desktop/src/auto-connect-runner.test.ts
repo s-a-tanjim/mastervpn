@@ -4,6 +4,7 @@ import { AutoConnectRunner } from "./auto-connect-runner";
 import { ControllerState } from "./controller";
 
 const notify = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+const stored = vi.hoisted(() => ({ block: null as string | null }));
 vi.mock("./bridge", () => ({
   isDesktop: () => true,
   errorMessage: String,
@@ -17,7 +18,7 @@ vi.mock("./bridge", () => ({
         serverNames: [],
         lookupApproved: false,
         stayOffTrusted: false,
-        block: null,
+        block: stored.block,
       }),
     networkState: () =>
       Promise.resolve({
@@ -90,4 +91,41 @@ it("notifies once however often the desktop wakes it, and leaves the guard alone
   expect(notify.mock.calls).toEqual([[true]]);
   expect(disconnect).not.toHaveBeenCalled();
   expect(connect).not.toHaveBeenCalled();
+});
+
+it("counts a locked keychain as an attempt without reading the profile again", async () => {
+  vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {} });
+  stored.block = "keychainLocked";
+  const idle = structuredClone(failed);
+  Object.assign(idle.connection!, {
+    session: null,
+    phase: "disconnected",
+    protection: "off",
+  });
+  const unused = () => Promise.reject(new Error("unused"));
+  const runner = new AutoConnectRunner(
+    new ControllerState({
+      status: () => Promise.resolve(structuredClone(idle)),
+      connect: unused,
+      disconnect: unused,
+      setLockdown: unused,
+      pauseLockdown: unused,
+      authentication: unused,
+      answerAuthentication: unused,
+    }),
+  );
+  const connect = vi.fn(() => Promise.resolve("started" as const));
+  const report = vi.fn();
+  runner.setHost({
+    busy: () => false,
+    problem: () => null,
+    connect,
+    authenticate: () => {},
+    failed: report,
+  });
+  await runner.wake();
+  await runner.wake();
+  expect(connect).not.toHaveBeenCalled();
+  // The second wake-up waits for the next attempt.
+  expect(report).toHaveBeenCalledTimes(1);
 });

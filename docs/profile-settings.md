@@ -23,9 +23,11 @@ Connect sends the saved revision to the controller, which keeps that configurati
 | Item | Where |
 | --- | --- |
 | Name, summary, revision, credential reference | SQLite `profiles.db` (schema 3) in the app data directory |
-| Raw configuration and secrets | System keychain, under a credential slot |
+| Raw configuration and secrets | System keychain, under a credential slot, as `mvpn1:` and Base64 on one line |
 | Owned keychain slots | `credential_slots` table |
 | Session-only profiles | Memory; gone when the app exits |
+
+The one-line form is for gnome-keyring, which writes a keyring without a password as a plain text file and loses multi-line values when it restarts. Values without the prefix are read as they are; Linux rewrites them on the first successful read, other systems on the next save. On Windows a sign-in that would exceed Credential Manager's 2560 bytes in this form is stored unencoded.
 
 The app holds an exclusive `profiles.lock` for its lifetime, so a second instance cannot open the store. SQLite runs with foreign keys on and `synchronous = FULL`. Lock and backup files are mode `0600` on Unix.
 
@@ -38,7 +40,7 @@ An edit:
 
 If step 2 or 3 fails, the old profile stays usable and the new slot is queued for cleanup. If step 4 fails, the edit stands and the app shows a cleanup notice.
 
-Delete removes the metadata first, then cleans up. If the keychain is locked, the profile disappears and an error says its credentials remain; **Retry credential cleanup** removes them later. New imports and edits retry pending cleanup first and stop if it fails. Startup and listing never unlock the keychain.
+Delete removes the metadata first, then cleans up. If the keychain is locked, the profile disappears and an error says its credentials remain; **Retry credential cleanup** removes them later. New imports and edits retry pending cleanup first and stop if it fails. Startup and listing never unlock the keychain; auto-connect reads its marked profile at startup, and choosing one in Settings reads every saved profile.
 
 ## Migration and recovery
 

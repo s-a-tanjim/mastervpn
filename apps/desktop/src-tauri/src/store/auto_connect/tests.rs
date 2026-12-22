@@ -243,4 +243,14 @@ fn a_profile_qualifies_only_when_nothing_has_to_be_typed() {
     );
     store.remember_login(&password.id, "user", "pass").unwrap();
     assert_eq!(block(&store, &password), None);
+
+    // What the keychain returns is not what was saved.
+    let cut = crate::store::secret_text::encode("[Interface]");
+    store.vault.save_login(&password.id, &cut).unwrap();
+    assert_eq!(
+        block(&store, &password),
+        Some(AutoConnectBlock::PasswordNotSaved)
+    );
+    store.vault.save(&kept.id, &cut).unwrap();
+    assert_eq!(block(&store, &kept), Some(AutoConnectBlock::Damaged));
 }
