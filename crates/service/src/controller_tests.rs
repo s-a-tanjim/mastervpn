@@ -559,6 +559,139 @@ async fn shared_access_authorizes_each_change_and_lets_any_authorized_user_disco
     worker.await.unwrap();
 }
 
+/// An engine whose server holds every connection for a web sign-in.
+#[cfg(target_os = "linux")]
+struct HeldForSignIn;
+#[cfg(target_os = "linux")]
+impl Platform for HeldForSignIn {
+    type Configuration = openvpn::Configuration;
+    fn sign_in(config: &Self::Configuration) -> Option<&crate::sign_in::SignIn> {
+        config.sign_in().map(AsRef::as_ref)
+    }
+    async fn execute(
+        &mut self,
+        effect: &Effect,
+        config: Option<&Self::Configuration>,
+        mut cancel: watch::Receiver<bool>,
+    ) -> Event {
+        if effect.action != Action::StartTunnel {
+            return Fake::default().execute(effect, config, cancel).await;
+        }
+        let sign_in = config.and_then(Self::sign_in).unwrap();
+        let page = mastervpn_core::openvpn::web_sign_in::SignInPage::from_url(
+            "https://login.example.com/start",
+        );
+        sign_in.begin(page.unwrap(), None).unwrap();
+        let mut look = tokio::time::interval(std::time::Duration::from_millis(5));
+        loop {
+            tokio::select! {
+                _ = cancel.changed() => {
+                    sign_in.end();
+                    return Event::Failed(FailureCode::SignInTimedOut);
+                }
+                _ = look.tick() => {
+                    if let Some(request) = sign_in.requested() {
+                        sign_in.opened(request.reply);
+                    }
+                }
+            }
+        }
+    }
+    async fn inspect(
+        &mut self,
+        _: bool,
+        _: crate::executor::Depth,
+        _: Option<&Self::Configuration>,
+        _: watch::Receiver<bool>,
+    ) -> Result<Option<CounterSample>, FailureCode> {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sign_in_page_opens_for_who_started_the_session_in_both_kinds_of_access() {
+    for shared in [false, true] {
+        let mut controller = if shared {
+            Controller::shared(local_session)
+        } else {
+            Controller::new(1000).unwrap()
+        };
+        let (handle, executor) = Executor::with_manager(
+            controller.executor_owner(),
+            HeldForSignIn,
+            ConnectionManager::default(),
+        )
+        .unwrap();
+        let worker = tokio::spawn(executor.run());
+        controller.networks.openvpn = Some(handle);
+        let peer = |uid| Peer { uid, pid: Some(7) };
+        let connect = || {
+            let mut request = connect_openvpn();
+            let Command::ConnectOpenVpn { configuration, .. } = &mut request.command else {
+                unreachable!()
+            };
+            configuration.web_sign_in =
+                Some(mastervpn_core::model::OpenVpnWebSignIn { sites: Vec::new() });
+            request
+        };
+        let started = controller.handle_peer(peer(1000), connect()).await;
+        assert!(started.result.is_ok());
+        let session = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let shown = status(&controller).await.connection;
+                if shown.web_sign_in.is_some() {
+                    break shown.session.unwrap().id;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let open = |approve| {
+            request(Command::OpenSignIn {
+                session_id: session.clone(),
+                host: "login.example.com".into(),
+                approve,
+            })
+        };
+        // Connecting again keeps the session, and whose it is.
+        *controller.last_connect.lock().unwrap() = None;
+        let again = controller.handle_peer(peer(1001), connect()).await;
+        assert_eq!(again.result.is_ok(), shared);
+        for uid in [0, 1001, 2000] {
+            assert!(matches!(
+                controller.handle_peer(peer(uid), open(true)).await.result,
+                Err(ErrorCode::PermissionDenied)
+            ));
+        }
+        assert!(matches!(
+            controller.handle_peer(peer(1000), open(false)).await.result,
+            Err(ErrorCode::SignInNotApproved)
+        ));
+        let Ok(Reply::SignIn(page)) = controller.handle_peer(peer(1000), open(true)).await.result
+        else {
+            panic!("the page did not open");
+        };
+        assert_eq!(page.url.as_str(), "https://login.example.com/start");
+        // Any authorized user may still end it.
+        let ender = if shared { 1001 } else { 1000 };
+        let end = request(Command::Disconnect {
+            session_id: session,
+        });
+        assert!(
+            controller
+                .handle_peer(peer(ender), end)
+                .await
+                .result
+                .is_ok()
+        );
+        settled(&controller, ConnectionPhase::Disconnected).await;
+        drop(controller);
+        worker.await.unwrap();
+    }
+}
+
 #[test]
 fn a_single_user_controller_never_accepts_root_or_the_shared_principal() {
     for uid in [0, SHARED_OWNER, u32::MAX] {

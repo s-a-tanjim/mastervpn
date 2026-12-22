@@ -20,6 +20,8 @@ use std::{
     time::Duration,
 };
 
+/// Under shared access, no user's. Sessions here are started by 1000.
+const OWNER: u32 = crate::SHARED_OWNER;
 const URL: &str = "https://login.example.com/start?code=synthetic";
 
 fn asks(request: &str, timeout_seconds: u32) -> SignInOffer {
@@ -79,7 +81,7 @@ impl Attempt {
     }
     async fn open(&self, uid: u32, host: &str, approve: bool) -> Result<SignInPage, Error> {
         self.handle
-            .open_sign_in(uid, self.session(), host.into(), approve)
+            .open_sign_in(OWNER, uid, self.session(), host.into(), approve)
             .await
     }
     fn names(&self) -> Option<Vec<String>> {
@@ -104,11 +106,14 @@ async fn held(sites: Option<&[&str]>, offer: SignInOffer, controls: impl AsyncFn
     let window = host.backend.sign_in.clone();
     let other_dns = host.backend.other_dns.clone();
     let configuration = allowing(sites);
+    if let Some(sign_in) = configuration.sign_in() {
+        sign_in.started_by(1000);
+    }
     // A web sign-in is never repeated without the user.
-    let platform = super::super::session::Session::new(host, 1000, |_: &Configuration| {
+    let platform = super::super::session::Session::new(host, OWNER, |_: &Configuration| {
         panic!("a second attempt")
     });
-    let (handle, executor) = Executor::new(1000, platform).unwrap();
+    let (handle, executor) = Executor::new(OWNER, platform).unwrap();
     let attempt = Attempt {
         handle,
         engine,
@@ -120,7 +125,7 @@ async fn held(sites: Option<&[&str]>, offer: SignInOffer, controls: impl AsyncFn
         attempt
             .handle
             .connect(
-                1000,
+                OWNER,
                 profile_ref(),
                 ProtectionMode::WhileActive,
                 configuration,
@@ -131,7 +136,7 @@ async fn held(sites: Option<&[&str]>, offer: SignInOffer, controls: impl AsyncFn
         controls(&attempt).await;
         attempt
             .handle
-            .disconnect(1000, attempt.session())
+            .disconnect(OWNER, attempt.session())
             .await
             .unwrap();
         phase(&attempt.handle, ConnectionPhase::Disconnected).await;
@@ -162,6 +167,8 @@ async fn a_page_opens_only_for_its_owner_its_host_and_an_approved_site() {
             let host = "login.example.com";
             for (uid, host, approve, refusal) in [
                 (1001, host, true, "PermissionDenied"),
+                (0, host, true, "PermissionDenied"),
+                (OWNER, host, true, "PermissionDenied"),
                 (1000, "other.example.com", true, "StaleChallenge"),
                 (1000, host, false, "SignInNotApproved"),
             ] {
@@ -172,7 +179,7 @@ async fn a_page_opens_only_for_its_owner_its_host_and_an_approved_site() {
             assert!(matches!(
                 attempt
                     .handle
-                    .open_sign_in(1000, Uuid::new_v4().to_string(), host.into(), true)
+                    .open_sign_in(OWNER, 1000, Uuid::new_v4().to_string(), host.into(), true)
                     .await,
                 Err(Error::Control(ControlError::StaleSession))
             ));
@@ -198,7 +205,7 @@ async fn a_page_opens_only_for_its_owner_its_host_and_an_approved_site() {
 #[tokio::test]
 async fn the_tunnel_follows_a_finished_sign_in_once_the_window_is_closed() {
     held(
-        Some(&["example.com"]),
+        Some(&["*.example.com"]),
         asks(&format!("OPEN_URL:{URL}"), 60),
         async |attempt| {
             assert!(!attempt.waiting().await.needs_approval);
@@ -270,7 +277,7 @@ async fn every_other_ending_has_its_reason_closes_the_window_and_is_not_repeated
         (0, 3, FailureCode::SignInTimedOut),
     ] {
         held(
-            Some(&["example.com"]),
+            Some(&["*.example.com"]),
             asks(&format!("WEB_AUTH::{URL}"), timeout),
             async |attempt| {
                 attempt.waiting().await;
@@ -294,7 +301,7 @@ async fn every_other_ending_has_its_reason_closes_the_window_and_is_not_repeated
 async fn a_window_ends_when_the_computer_wakes_too_late_or_another_vpn_takes_every_name() {
     for slept in [true, false] {
         held(
-            Some(&["example.com"]),
+            Some(&["*.example.com"]),
             asks(&format!("WEB_AUTH::{URL}"), 120),
             async |attempt| {
                 attempt.waiting().await;

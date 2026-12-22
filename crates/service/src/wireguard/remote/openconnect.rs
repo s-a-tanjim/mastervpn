@@ -9,7 +9,9 @@ use super::{
 };
 use crate::{
     openconnect_report::{CHANNEL, PROGRAM, read, shuttle, wait},
-    wireguard::{backend::trusted_program, journal::ChildRecord, lockdown::system_user},
+    wireguard::{
+        backend::trusted_program, journal::ChildRecord, lockdown::system_user, process::Role,
+    },
 };
 use mastervpn_core::{
     openvpn::web_sign_in::{PageRefusal, SignInPage},
@@ -95,9 +97,8 @@ fn version_text(program: &Path, user: (u32, u32)) -> io::Result<String> {
         &[OsStr::new("--version")],
         &[],
         Launch {
-            user: Some(user),
             stdout: Some(stdout.into()),
-            ..Launch::default()
+            ..Launch::new(Role::User(user.0, user.1))
         },
     )
     .into_std()
@@ -645,12 +646,11 @@ impl OpenConnect {
                 ("LC_ALL", OsStr::new("C.UTF-8")),
             ],
             Launch {
-                user: Some(self.user),
                 stdin: Some(attempt.answers()?),
                 stdout: Some(stdout.into()),
                 stderr: Some(stderr.into()),
                 inherited,
-                ..Launch::default()
+                ..Launch::new(Role::User(self.user.0, self.user.1))
             },
         )
         .map_err(io::Error::other)?;

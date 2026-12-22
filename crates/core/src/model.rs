@@ -256,7 +256,8 @@ pub struct OpenVpnAdvanced {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenVpnWebSignIn {
-    /// The provider's sites, as `example.com` or `*.example.com`.
+    /// The provider's sites: `example.com` for that host alone, or
+    /// `*.example.com` for the names under it.
     pub sites: Vec<String>,
 }
 

@@ -1,4 +1,15 @@
 # Preserve the verified checkout. Compile reviewed, hash-checked header overlays.
+# Every patch goes through this: a text that a new Core no longer has must stop
+# the build, not leave the header as it was.
+function(patch_header variable anchor replacement)
+  string(FIND "${${variable}}" "${anchor}" anchor_at)
+  if(anchor_at EQUAL -1)
+    message(FATAL_ERROR "OpenVPN patch anchor not found for ${variable}: ${anchor}")
+  endif()
+  string(REPLACE "${anchor}" "${replacement}" patched "${${variable}}")
+  set(${variable} "${patched}" PARENT_SCOPE)
+endfunction()
+
 set(core_header "${OPENVPN3_SOURCE_DIR}/openvpn/client/cliproto.hpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${core_header}")
 file(SHA256 "${core_header}" core_header_hash)
@@ -6,8 +17,8 @@ if(NOT core_header_hash STREQUAL "9d271b7243f021799087d5924189ae73043ddd324ed342
   message(FATAL_ERROR "OpenVPN control policy patch requires the verified 3.11.8 cliproto.hpp")
 endif()
 file(READ "${core_header}" core_header_text)
-string(REPLACE "namespace openvpn::ClientProto {"
-  "#include \"push_policy.hpp\"\n\nnamespace openvpn::ClientProto {" core_header_text "${core_header_text}")
+patch_header(core_header_text "namespace openvpn::ClientProto {"
+  "#include \"push_policy.hpp\"\n\nnamespace openvpn::ClientProto {")
 set(control_anchor "    void control_recv(BufferPtr &&app_bp) override\n    {\n        const std::string msg = ProtoContext::read_control_string<std::string>(*app_bp);")
 set(control_hook [=[
         // MasterVPN: inspect push text before Core ignores or transforms options.
@@ -18,7 +29,7 @@ set(control_hook [=[
             return;
         }
 ]=])
-string(REPLACE "${control_anchor}" "${control_anchor}\n${control_hook}" core_header_text "${core_header_text}")
+patch_header(core_header_text "${control_anchor}" "${control_anchor}\n${control_hook}")
 set(member_anchor "    OptionListContinuation received_options;")
 set(policy_member [=[
     ::mastervpn::PushPolicy mastervpn_push_policy;
@@ -26,10 +37,10 @@ set(policy_member [=[
     friend struct ::mastervpn::ControlPolicyTest;
 #endif
 ]=])
-string(REPLACE "${member_anchor}" "${member_anchor}\n${policy_member}" core_header_text "${core_header_text}")
+patch_header(core_header_text "${member_anchor}" "${member_anchor}\n${policy_member}")
 set(core_overlay "${CMAKE_CURRENT_BINARY_DIR}/core-overlay")
 file(MAKE_DIRECTORY "${core_overlay}/openvpn/client")
-string(REPLACE "creds->get_password(), buf" "creds->take_auth_password(), buf" core_header_text "${core_header_text}")
+patch_header(core_header_text "creds->get_password(), buf" "creds->take_auth_password(), buf")
 file(CONFIGURE OUTPUT "${core_overlay}/openvpn/client/cliproto.hpp" CONTENT "${core_header_text}" @ONLY)
 
 set(creds_header "${OPENVPN3_SOURCE_DIR}/openvpn/client/clicreds.hpp")
@@ -39,7 +50,7 @@ if(NOT creds_header_hash STREQUAL "74c69dd455d24977f7bae9715ef0bc835cd7eaa4e49d5
   message(FATAL_ERROR "OpenVPN authentication patch requires the verified 3.11.8 clicreds.hpp")
 endif()
 file(READ "${creds_header}" creds_header_text)
-string(REPLACE "#include <string>" "#include <string>\n#include <openvpn/error/excode.hpp>" creds_header_text "${creds_header_text}")
+patch_header(creds_header_text "#include <string>" "#include <string>\n#include <openvpn/error/excode.hpp>")
 set(auth_hook [=[
     // MasterVPN: a fresh TLS authentication must never replay a challenge reply.
     // Transport retransmission uses Core's existing encrypted packet buffers.
@@ -54,8 +65,8 @@ set(auth_hook [=[
     }
 
 ]=])
-string(REPLACE "    std::string get_password() const" "${auth_hook}    std::string get_password() const" creds_header_text "${creds_header_text}")
-string(REPLACE "    bool need_user_interaction_ = false;" "    bool need_user_interaction_ = false;\n    bool mastervpn_response_used = false;" creds_header_text "${creds_header_text}")
+patch_header(creds_header_text "    std::string get_password() const" "${auth_hook}    std::string get_password() const")
+patch_header(creds_header_text "    bool need_user_interaction_ = false;" "    bool need_user_interaction_ = false;\n    bool mastervpn_response_used = false;")
 file(CONFIGURE OUTPUT "${core_overlay}/openvpn/client/clicreds.hpp" CONTENT "${creds_header_text}" @ONLY)
 
 # Upstream utf8_length() clamps a sequence to the whole string, not the bytes left,
@@ -78,11 +89,7 @@ set(unicode_fix [=[
         if ((size_t)len > size - pos)
             len = 1;
 ]=])
-string(FIND "${unicode_header_text}" "${unicode_anchor}" unicode_anchor_at)
-if(unicode_anchor_at EQUAL -1)
-  message(FATAL_ERROR "OpenVPN UTF-8 bounds patch anchor not found")
-endif()
-string(REPLACE "${unicode_anchor}" "${unicode_fix}" unicode_header_text "${unicode_header_text}")
+patch_header(unicode_header_text "${unicode_anchor}" "${unicode_fix}")
 file(MAKE_DIRECTORY "${core_overlay}/openvpn/common")
 file(CONFIGURE OUTPUT "${core_overlay}/openvpn/common/unicode.hpp" CONTENT "${unicode_header_text}" @ONLY)
 
@@ -96,15 +103,7 @@ if(NOT proxy_header_hash STREQUAL "b02456586a844e3a7ed34eea76551cc79539874a1db82
   message(FATAL_ERROR "OpenVPN HTTP proxy patch requires the verified 3.11.8 httpcli.hpp")
 endif()
 file(READ "${proxy_header}" proxy_header_text)
-function(patch_proxy anchor replacement)
-  string(FIND "${proxy_header_text}" "${anchor}" anchor_at)
-  if(anchor_at EQUAL -1)
-    message(FATAL_ERROR "OpenVPN HTTP proxy patch anchor not found: ${anchor}")
-  endif()
-  string(REPLACE "${anchor}" "${replacement}" patched "${proxy_header_text}")
-  set(proxy_header_text "${patched}" PARENT_SCOPE)
-endfunction()
-patch_proxy([=[                        else if (ntlm_phase_2_response_pending)
+patch_header(proxy_header_text [=[                        else if (ntlm_phase_2_response_pending)
                             ntlm_auth_phase_2_pre();
 ]=] [=[                        else
                         {
@@ -112,13 +111,13 @@ patch_proxy([=[                        else if (ntlm_phase_2_response_pending)
                             return;
                         }
 ]=])
-patch_proxy([=[if (method == Any || method == Ntlm)]=] [=[if (method == Ntlm)]=])
-patch_proxy([=[throw Exception("HTTP proxy authentication is disabled");]=]
+patch_header(proxy_header_text [=[if (method == Any || method == Ntlm)]=] [=[if (method == Ntlm)]=])
+patch_header(proxy_header_text [=[throw Exception("HTTP proxy authentication is disabled");]=]
   [=[{
                     proxy_error(Error::PROXY_NEED_CREDS, "HTTP proxy authentication is disabled");
                     return;
                 }]=])
-patch_proxy([=[throw Exception("HTTP proxy basic authentication not allowed by user preference");
+patch_header(proxy_header_text [=[throw Exception("HTTP proxy basic authentication not allowed by user preference");
 
                         basic_auth(*pa);]=]
   [=[{
@@ -127,25 +126,25 @@ patch_proxy([=[throw Exception("HTTP proxy basic authentication not allowed by u
                         }
 
                         basic_auth(*pa);]=])
-patch_proxy([=[throw Exception("HTTP proxy-authenticate method not allowed / supported");]=]
+patch_header(proxy_header_text [=[throw Exception("HTTP proxy-authenticate method not allowed / supported");]=]
   [=[proxy_error(Error::PROXY_NEED_CREDS, "HTTP proxy authentication method not allowed");
                 return;]=])
-patch_proxy([=[                     || http_reply.status_code == HTTP::Status::ServiceUnavailable)]=]
+patch_header(proxy_header_text [=[                     || http_reply.status_code == HTTP::Status::ServiceUnavailable)]=]
   [=[                     || http_reply.status_code == HTTP::Status::ServiceUnavailable
                      || http_reply.status_code == 504)]=])
-patch_proxy([=[proxy_error(Error::UNDEF, "HTTP proxy server could not connect to OpenVPN server");]=]
+patch_header(proxy_header_text [=[proxy_error(Error::UNDEF, "HTTP proxy server could not connect to OpenVPN server");]=]
   [=[proxy_error(Error::PROXY_ERROR, "MasterVPN proxy could not reach the server");]=])
-patch_proxy([=[        os << "on " << proxy_host << ':' << proxy_port << ": " << what;
+patch_header(proxy_header_text [=[        os << "on " << proxy_host << ':' << proxy_port << ": " << what;
 ]=] [=[        os << what;
 ]=])
-patch_proxy([=[        os << "Transport error on '" << server_host]=]
+patch_header(proxy_header_text [=[        os << "Transport error on '" << server_host]=]
   [=[        if (!proxy_established)
         {
             proxy_error(Error::PROXY_ERROR, "MasterVPN proxy unreachable");
             return;
         }
         os << "Transport error on '" << server_host]=])
-patch_proxy([=[                stop();
+patch_header(proxy_header_text [=[                stop();
                 parent->transport_error(Error::UNDEF, os.str());
             }
         }
@@ -192,17 +191,13 @@ if(NOT proto_header_hash STREQUAL "f36354f3ff93b11b17217b906189a7f97f5ac5770c6fb
 endif()
 file(READ "${proto_header}" proto_header_text)
 set(rekey_anchor "        {\n            new_secondary_key(false);\n            return true;\n")
-string(FIND "${proto_header_text}" "${rekey_anchor}" rekey_anchor_at)
-if(rekey_anchor_at EQUAL -1)
-  message(FATAL_ERROR "OpenVPN rekey patch anchor not found")
-endif()
-string(REPLACE "${rekey_anchor}" [=[
+patch_header(proto_header_text "${rekey_anchor}" [=[
         {
             // MasterVPN: never discard an established key for one still in negotiation.
             if (secondary && secondary->data_channel_ready() && !secondary->invalidated())
                 promote_secondary_to_primary();
             new_secondary_key(false);
             return true;
-]=] proto_header_text "${proto_header_text}")
+]=])
 file(MAKE_DIRECTORY "${core_overlay}/openvpn/ssl")
 file(CONFIGURE OUTPUT "${core_overlay}/openvpn/ssl/proto.hpp" CONTENT "${proto_header_text}" @ONLY)

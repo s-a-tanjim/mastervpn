@@ -58,6 +58,15 @@ Declared for `cfg(target_os = "macos")` in `crates/service/Cargo.toml`. Linux-ge
 
 `npm audit` reports one picomatch ReDoS advisory ([GHSA-fc5q-39xc-vjpf](https://github.com/advisories/GHSA-fc5q-39xc-vjpf), versions through 4.0.7, no patched release) in the Vite/Vitest development chain. `npm audit --omit=dev`, which CI runs, is clean. The dev server binds to localhost and profiles are never used as glob patterns. Do not run `npm audit fix --force`: it downgrades the build stack.
 
+CI runs `cargo audit` on `Cargo.lock`, `fuzz/Cargo.lock` and `experiments/openvpn/Cargo.lock`. It fails on a vulnerability or an unsound crate that [`.cargo/audit.toml`](../.cargo/audit.toml) does not list. That file holds exactly these, and an entry goes when its crate does:
+
+| Advisory | Crate | Where | Why accepted |
+| --- | --- | --- | --- |
+| RUSTSEC-2024-0429 | `glib` 0.18.5 | Desktop, Linux | Unsound only in `VariantStrIter`, which `Variant::array_iter_str` returns. Nothing in this project or in the crates it builds calls either. The fix is in 0.20; Tauri 2's GTK 3 crates need 0.18. |
+| RUSTSEC-2024-0370 | `proc-macro-error` 1.0.4 | Desktop, Linux, build time | Unmaintained. Used by the macros of `glib` 0.18 and GTK 3; it goes with them. |
+| RUSTSEC-2026-0543 | `chrono` 0.4.45 | Lockfile only | Unmaintained. An optional dependency of `serde_with` (through `tauri-utils`) that no build enables. |
+| RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372 | `zvariant`, `zbus_names`, `zvariant_derive` | Linux controller (`zbus` 4.4); desktop (`zbus` 5, through Tauri's single-instance and notification plugins) | Unmaintained as crates of their own: merged into `zbus` 6. No fault is known. `zbus` 6 is a breaking change for the controller, and the plugins choose theirs. |
+
 ## Current evidence and release work
 
 Before distribution:
@@ -65,4 +74,4 @@ Before distribution:
 - Validate inventories with the official CycloneDX schema and the intended consumer.
 - Bind them to the source revision, toolchain and final artifact digests.
 - Collect license and notice texts, including MPL-2.0 obligations for `gotatun`.
-- Review Rust and native advisories.
+- Review native advisories (OpenSSL, LZ4, Asio, OpenVPN Core).

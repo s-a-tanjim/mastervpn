@@ -110,6 +110,7 @@ enum Command<C> {
     },
     OpenSignIn {
         owner: u32,
+        user: u32,
         session: String,
         host: String,
         approve: bool,
@@ -172,10 +173,11 @@ impl<C> Handle<C> {
         result.await.map_err(|_| Error::Unavailable)?
     }
     /// The page of the web sign-in this session waits for, once its sites are
-    /// let through.
+    /// let through. `user` is who asks; under shared access `owner` is not.
     pub async fn open_sign_in(
         &self,
         owner: u32,
+        user: u32,
         session: String,
         host: String,
         approve: bool,
@@ -184,6 +186,7 @@ impl<C> Handle<C> {
         self.commands
             .send(Command::OpenSignIn {
                 owner,
+                user,
                 session,
                 host,
                 approve,
@@ -295,6 +298,7 @@ impl<C> State<C> {
             }
             Command::OpenSignIn {
                 owner,
+                user,
                 session,
                 host,
                 approve,
@@ -306,7 +310,7 @@ impl<C> State<C> {
                     self.manager.check_owner(owner, &session)
                 };
                 match (allowed, self.sign_in()) {
-                    (Ok(()), Some(sign_in)) => sign_in.ask(&host, approve, reply),
+                    (Ok(()), Some(sign_in)) => sign_in.ask(user, &host, approve, reply),
                     (allowed, _) => {
                         let error = allowed.err().unwrap_or(ControlError::StaleChallenge);
                         let _ = reply.send(Err(error.into()));

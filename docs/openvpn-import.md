@@ -97,7 +97,7 @@ Some servers accept the password or certificate, then hold the connection until 
 
 - **Page:** `WEB_AUTH` with no flags or `external`, or `OPEN_URL`. The address must be `https` on port 443 of a public DNS name, at most 2048 bytes, with no user part, IP address or control characters. Anything else ends the attempt.
 - **Flow:** Overview shows the page's host and the time left. **Open sign-in** opens it in the system browser; nothing opens by itself, also after a retry. The server learns the result from its provider, and the tunnel comes up.
-- **Sites:** the page's host and the profile's *Sign-in sites* (up to 16, `example.com` or `*.example.com`) are reachable outside the VPN until the sign-in ends. Other sites the page loads stay blocked. A host the list does not cover is added to it by pressing **Open sign-in**.
+- **Sites:** the page's host and the profile's *Sign-in sites* (up to 16; `example.com` is that host alone, `*.example.com` the names under it) are reachable outside the VPN until the sign-in ends. Other sites the page loads stay blocked. A host the list does not cover is added to it, alone, by pressing **Open sign-in**.
 - **Time:** what the server allows, at most 5 minutes and at most half of *Renew keys*.
 - A profile that allows it does not connect automatically. With an HTTP proxy, only the VPN connection uses the proxy.
 

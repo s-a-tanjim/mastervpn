@@ -10,7 +10,8 @@ with lockdown off, and no other VPN:
 
 DIR, a directory of root's, gets app-rules.json. The BINARYs are the unit test programs
 of the desktop and of the controller, built in the VM: an ignored test of the first opens
-an app through the user's systemd, one of the second calls bpf(2) as a helper.
+an app through the user's systemd, two of the second try as a helper to call bpf(2) and
+to write the memory of the process that started it.
 `docs/development.md` has the commands.
 
 Two exits in namespaces, a veth link ("uplink") and MasterVPN's WireGuard server
@@ -66,6 +67,8 @@ CGROUPS = Path("/sys/fs/cgroup")
 DIRECT, TUNNEL_ONLY = "mastervpn-direct.slice", "mastervpn-tunnel.slice"
 # crates/core/src/app_rules.rs
 MARKS = {DIRECT: 0x6E000001, TUNNEL_ONLY: 0x6E000002}
+# NET_BIND_SERVICE, NET_ADMIN and NET_RAW: the most a helper keeps (wireguard/process.rs).
+HELPER_CAPABILITIES = 1 << 10 | 1 << 12 | 1 << 13
 SESSION_LINKS = ("mvpn", "mvpt", "mvpi", "mvpp")
 
 # "The Internet": WIDE is what only a full tunnel carries, NARROW what a split one does too.
@@ -808,18 +811,26 @@ def engine_uses(question, app, exit):
         row(f"{question} {kind}4", passed, show(result))
 
 
-def seccomp_filters(pid):
-    status = Path(f"/proc/{pid}/status").read_text()
-    return next(int(line.split()[1]) for line in status.splitlines() if line.startswith("Seccomp_filters:"))
+def credentials(pid):
+    """Its capability sets, seccomp filters and the like, from the kernel."""
+    lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+    return {name: value.strip() for name, value in (line.split(":", 1) for line in lines)}
 
 
-def helpers_are_filtered(question):
-    """Every process of the unit but the controller has one filter more than it."""
+def helpers_are_confined(question):
+    """Every process of the unit but the controller has one filter more than it, and none of the
+    capabilities that are the controller's alone."""
     main, group = (run("systemctl", "show", f"--property={name}", "--value", UNIT) for name in ("MainPID", "ControlGroup"))
     helpers = [pid for pid in Path(f"{CGROUPS}{group}/cgroup.procs").read_text().split() if pid != main]
-    found = {f"{Path(f'/proc/{pid}/comm').read_text().strip()} {pid}": seccomp_filters(pid) for pid in helpers}
-    own = seccomp_filters(main)
-    row(question, bool(found) and all(count == own + 1 for count in found.values()), f"controller {own}; {found}")
+    found = {f"{(held := credentials(pid))['Name']} {pid}": held for pid in helpers}
+    own = int(credentials(main)["Seccomp_filters"])
+    filters = {name: int(held["Seccomp_filters"]) for name, held in found.items()}
+    row(f"{question}.filtered", bool(found) and all(count == own + 1 for count in filters.values()), f"controller {own}; {filters}")
+    for name, held in found.items():
+        sets = {kind: int(held[kind], 16) for kind in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")}
+        passed = (not sets["CapInh"] and not sets["CapAmb"] and all(not value & ~HELPER_CAPABILITIES for value in sets.values())
+                  and held["NoNewPrivs"] == "1" and held["Seccomp"] == "2")
+        row(f"{question}.{name.split()[0]}.capabilities", passed, {kind: hex(value) for kind, value in sets.items()})
 
 
 @contextlib.contextmanager
@@ -855,7 +866,7 @@ def case_engines():
         for name, command in engines.items():
             establish(command("direct", True), "direct")
             if name != "openvpn":
-                helpers_are_filtered(f"engines.{name}.helpers-are-filtered")
+                helpers_are_confined(f"engines.{name}.helpers")
             capable = ("--inh-caps=+net_raw", "--ambient-caps=+net_raw")
             with App() as plain, App(slice=DIRECT) as direct, App(command=user_command(STRANGER, [], capable)) as forger:
                 engine_uses(f"engines.{name}.full.others", plain, "tunnel")
@@ -917,7 +928,12 @@ def case_sign_in():
                 with App(slice=name) as app:
                     for state in ("waiting", "open"):
                         if state == "open":
-                            reply = ipc({"type": "openSignIn", "sessionId": session, "host": SIGN_IN_PAGE, "approve": False})
+                            opening = {"type": "openSignIn", "sessionId": session, "host": SIGN_IN_PAGE, "approve": False}
+                            # Also authorized by polkit, but it is not this user's session.
+                            reply = ipc(opening, STRANGER)
+                            row(f"sign-in.{mode}.another-user-cannot-open-it",
+                                "Ok" not in reply and not connection()["webSignIn"]["open"], reply)
+                            reply = ipc(opening)
                             expect("Ok" in reply and connection()["webSignIn"]["open"], f"The window did not open: {reply}")
                         for kind in ("tcp", "udp"):
                             result = probe(app, PEER_INTERNET, kind)
@@ -931,14 +947,15 @@ def case_sign_in():
 
 
 def case_helpers():
-    """bpf(2) is the controller's alone"""
+    """bpf(2) and the controller's memory are the controller's alone"""
     connect("direct")
-    if SERVICE_TESTS:
-        said = run(SERVICE_TESTS, "--ignored", "--exact", "--nocapture",
-                   "wireguard::app_rules::tests::a_helper_cannot_load_the_program", check=False)
-        row("helpers.cannot-load-a-program", "test result: ok. 1 passed" in said, said.splitlines()[-1:] or "no output")
-    else:
-        row("helpers.cannot-load-a-program", "SKIP", "needs --service-tests")
+    for question, test in (("cannot-load-a-program", "app_rules::tests::a_helper_cannot_load_the_program"),
+                           ("cannot-write-the-controllers-memory", "process::tests::a_helper_cannot_write_its_parents_memory")):
+        if SERVICE_TESTS:
+            said = run(SERVICE_TESTS, "--ignored", "--exact", "--nocapture", f"wireguard::{test}", check=False)
+            row(f"helpers.{question}", "test result: ok. 1 passed" in said, said.splitlines()[-1:] or "no output")
+        else:
+            row(f"helpers.{question}", "SKIP", "needs --service-tests")
     # The controller still can: a slice made anew needs the program attached again.
     stop_slices()
     start_slices()
@@ -985,7 +1002,8 @@ def case_sandbox():
                 "ProtectControlGroups,RestrictNamespaces,LockPersonality,SystemCallFilter")
     settings = dict(line.split("=", 1) for line in shown.splitlines())
     held = set(settings["CapabilityBoundingSet"].split())
-    row("sandbox.capabilities", held == {"cap_net_admin", "cap_sys_ptrace", "cap_net_bind_service", "cap_net_raw", "cap_bpf"},
+    row("sandbox.capabilities", held == {"cap_net_admin", "cap_sys_ptrace", "cap_net_bind_service", "cap_net_raw", "cap_setuid",
+                                           "cap_setgid", "cap_kill", "cap_bpf", "cap_setpcap"},
         " ".join(sorted(held)))
     row("sandbox.settings", all(settings[name] == wanted for name, wanted in (
         ("NoNewPrivileges", "yes"), ("ProtectSystem", "strict"), ("ProtectControlGroups", "yes"),

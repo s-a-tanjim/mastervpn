@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+from ipc_client import PROTOCOL_VERSION
+
 SOCKET = Path("/run/mastervpn/control.sock")
 ALLOWED_UID = 65534
 OTHER_UID = 65533
@@ -56,10 +58,8 @@ def exact(stream, size):
 
 
 def malformed_messages():
-    bodies = [
-        b'{"protocolVersion":17,"requestId":1,"command":{"type":"shell"}}',
-        b'{"protocolVersion":17,"requestId":1,"command":{"type":"status","uid":0}}',
-    ]
+    bodies = [json.dumps({"protocolVersion": PROTOCOL_VERSION, "requestId": 1, "command": command}).encode()
+              for command in ({"type": "shell"}, {"type": "status", "uid": 0})]
     messages = [struct.pack(">I", len(body)) + body for body in bodies]
     messages += [struct.pack(">I", 0), struct.pack(">I", 16385), struct.pack(">I", 0xFFFFFFFF)]
     for message in messages:
@@ -88,7 +88,7 @@ def malformed_messages():
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(3)
             stream.connect(str(SOCKET))
-            body = json.dumps({"protocolVersion": 36, "requestId": 43, "command": command}).encode()
+            body = json.dumps({"protocolVersion": PROTOCOL_VERSION, "requestId": 43, "command": command}).encode()
             stream.sendall(struct.pack(">I", len(body)) + body)
             length = struct.unpack(">I", exact(stream, 4))[0]
             require(0 < length <= 131072, "Response exceeds the protocol bound.")

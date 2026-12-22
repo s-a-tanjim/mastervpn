@@ -61,8 +61,23 @@ pub(super) struct Profile {
 }
 
 impl Profile {
+    /// Of a kind MasterVPN never edits, or made for another program.
+    pub(super) fn never_edited(&self) -> bool {
+        self.foreign || !self.settings.editable()
+    }
+
     pub(super) fn editable(&self) -> bool {
-        !self.foreign && self.settings.editable()
+        !self.never_edited() && !self.settings.interface().is_some_and(belongs_to_a_program)
+    }
+
+    /// Whether it may be written now: `active` tells the interface of one that
+    /// does not name it.
+    pub(super) fn writable(&self, active: &[Active]) -> bool {
+        let id = self.settings.id();
+        let mut uses = active
+            .iter()
+            .filter(|active| active.profile.settings.id() == id);
+        self.editable() && uses.all(Active::editable)
     }
 }
 

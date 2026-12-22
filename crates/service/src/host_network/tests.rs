@@ -1,7 +1,7 @@
 use super::{
     fields::{Section, Settings, Wire},
     gate::Permit,
-    manager::Pending,
+    manager::{Pending, Profile},
     *,
 };
 use crate::linux::polkit::CALLER_START;
@@ -153,6 +153,8 @@ struct Saved {
 struct World {
     connections: BTreeMap<String, Saved>,
     stopped: bool,
+    /// Where a connection is in use, if not on `wlan0`.
+    interfaces: HashMap<String, String>,
     /// Updates of this connection are refused.
     refuses: Option<String>,
     updates: usize,
@@ -217,11 +219,15 @@ impl Manager for Fake {
         self.answer(|world| {
             Ok(world
                 .connections
-                .values()
-                .filter(|saved| saved.applied.is_some())
-                .map(|saved| Active {
+                .iter()
+                .filter(|(_, saved)| saved.applied.is_some())
+                .map(|(id, saved)| Active {
                     profile: profile_of(saved),
-                    interface: "wlan0".into(),
+                    interface: world
+                        .interfaces
+                        .get(id)
+                        .map_or("wlan0", String::as_str)
+                        .into(),
                     addresses: vec!["192.0.2.20/24".parse().unwrap()],
                 })
                 .collect())
@@ -1065,6 +1071,64 @@ async fn a_restore_by_root_that_misses_nothing_forgets_the_backup() {
         assert_eq!(lab.manager.world().fields(OFFICE), before);
         assert!(!file.exists());
     }
+}
+
+/// Either the connection names the interface, or it is in use on it.
+fn hand_over(world: &mut World, id: &str, interface: &str, named: bool) {
+    if named {
+        let connection = world.connections.get_mut(id).unwrap();
+        let section = connection.wire.get_mut("connection").unwrap();
+        section.insert("interface-name".into(), value(interface.to_owned()));
+    } else {
+        world.interfaces.insert(id.into(), interface.into());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_a_program_took_over_is_not_restored_and_its_backup_stays() {
+    for (interface, named) in [
+        ("docker0", true),
+        ("virbr0", false),
+        ("tailscale0", false),
+        ("mvpn0123456789a", true),
+    ] {
+        let lab = Lab::new();
+        lab.unlock().await;
+        for id in [OFFICE, LAB] {
+            let pending = lab.apply(vec![route_to(id, "10.8.0.0/16")]).await;
+            lab.state(HostNetworkRequest::Keep { change: pending.id })
+                .await
+                .unwrap();
+        }
+        let edited = lab.manager.world().fields(LAB);
+        hand_over(&mut lab.manager.world(), LAB, interface, named);
+        let reply = lab.ask(ROOT, HostNetworkRequest::RestoreOriginal {}).await;
+        let Ok(Reply::HostNetwork(state)) = reply else {
+            panic!("wrong reply");
+        };
+        assert_eq!(state.not_restored, ["Lab"], "{interface}");
+        assert_eq!(lab.manager.world().fields(LAB), edited);
+        assert_ne!(lab.manager.world().fields(OFFICE), edited);
+        assert!(lab.directory.file("original.json").exists());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unkept_change_is_not_reverted_on_a_programs_interface() {
+    let lab = Lab::new();
+    let before = lab.manager.world().fields(LAB);
+    lab.unlock().await;
+    lab.apply(vec![route_to(LAB, "10.8.0.0/16")]).await;
+    let edited = lab.manager.world().fields(LAB);
+    hand_over(&mut lab.manager.world(), LAB, "docker0", false);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(lab.manager.world().fields(LAB), edited);
+    // The change stays recorded, and goes back once the program is gone.
+    assert!(lab.directory.file("pending.json").exists());
+    lab.manager.world().interfaces.clear();
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(lab.manager.world().fields(LAB), before);
+    assert!(!lab.directory.file("pending.json").exists());
 }
 
 /// Purging the package leaves this directory for the next installation.

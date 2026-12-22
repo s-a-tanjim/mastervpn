@@ -7,10 +7,10 @@ use crate::{clock::boot_time, executor::Error};
 use mastervpn_core::{
     connection::{ControlError, model::WebSignInStatus},
     domain::DomainPattern,
-    openvpn::web_sign_in::{MAX_WINDOW, ProviderError, SignInPage, providers},
+    openvpn::web_sign_in::{MAX_WINDOW, ProviderError, SignInPage, covers, providers},
 };
 use std::{
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -18,6 +18,9 @@ use tokio::sync::oneshot;
 type Reply = oneshot::Sender<Result<SignInPage, Error>>;
 
 pub(crate) struct SignIn {
+    /// Who started the session. Only that user approves a host for it, and only
+    /// they get the page's address, which can hold a one-time code.
+    user: OnceLock<u32>,
     /// The profile's sites.
     sites: Vec<DomainPattern>,
     /// The longest a sign-in may take, and how long one does when the server
@@ -46,7 +49,7 @@ pub(crate) struct Sites {
 
 impl Sites {
     pub fn cover(&self, name: &str) -> bool {
-        name == self.host || self.listed.iter().any(|site| site.matches(name))
+        name == self.host || self.listed.iter().any(|site| covers(site, name))
     }
     /// The domains whose lookups the window takes; it answers fewer. The
     /// system's resolver asks only the link with the longest one, so those
@@ -86,6 +89,7 @@ impl SignIn {
             });
         let limit = MAX_WINDOW.min(renewal);
         Ok(Self {
+            user: OnceLock::new(),
             sites: providers(sites)?,
             limit,
             usual: attempt.min(limit),
@@ -93,12 +97,17 @@ impl SignIn {
         })
     }
 
+    /// Set once, when the session is requested.
+    pub fn started_by(&self, user: u32) {
+        let _ = self.user.set(user);
+    }
+
     fn state(&self) -> MutexGuard<'_, Option<Waiting>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn covered(&self, host: &str) -> bool {
-        self.sites.iter().any(|site| site.matches(host))
+        self.sites.iter().any(|site| covers(site, host))
     }
 
     /// `None` when the clock cannot be read.
@@ -146,10 +155,11 @@ impl SignIn {
         })
     }
 
-    /// The user asks for the page on `host`. The engine answers through
-    /// `reply` once the window is open.
-    pub fn ask(&self, host: &str, approve: bool, reply: Reply) {
+    /// `user` asks for the page on `host`. The engine answers through `reply`
+    /// once the window is open.
+    pub fn ask(&self, user: u32, host: &str, approve: bool, reply: Reply) {
         let refusal = match self.state().as_mut() {
+            _ if self.user.get() != Some(&user) => Error::Control(ControlError::PermissionDenied),
             Some(waiting) if waiting.page.host() == host => {
                 if waiting.open || approve || self.covered(host) {
                     waiting.asked = Some(reply);
@@ -196,6 +206,27 @@ impl Waiting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plain_site_is_one_host_and_a_wildcard_the_names_under_it() {
+        let listed = ["login.example.com", "*.idp.example"].map(String::from);
+        let sites = Sites {
+            host: "page.example.net".into(),
+            listed: providers(&listed).unwrap(),
+        };
+        let sign_in = SignIn::new(&listed, Duration::from_secs(60), None).unwrap();
+        for (name, listed) in [
+            ("login.example.com", true),
+            ("evil.login.example.com", false),
+            ("example.com", false),
+            ("a.idp.example", true),
+            ("idp.example", false),
+        ] {
+            assert_eq!(sites.cover(name), listed, "{name}");
+            assert_eq!(sign_in.covered(name), listed, "{name}");
+        }
+        assert!(sites.cover("page.example.net") && !sites.cover("a.page.example.net"));
+    }
 
     #[test]
     fn the_local_networks_domains_are_taken_only_below_a_listed_site() {

@@ -167,16 +167,17 @@ The unit keeps `CAP_NET_ADMIN` (links, routes, rules, nftables, TUN, socket
 marks) and `CAP_SYS_PTRACE` (reading the resolver's and bus daemon's namespace
 links in `/proc` to prove they serve this namespace), plus
 `CAP_NET_BIND_SERVICE` for the domain-rule DNS forwarder on port 53 of a
-per-session loopback address, `CAP_NET_RAW` for PPTP, `CAP_SETUID`,
-`CAP_SETGID` and `CAP_KILL` to start `openconnect` as its own user and end it,
-and `CAP_BPF` for app rules. It allows only `/dev/net/tun`, `/dev/ppp` and
-pseudo-terminals, and otherwise keeps the read-only unit's sandboxing. A system
-call deny-list (`@clock @cpu-emulation @debug @module @mount @obsolete @raw-io
-@reboot @swap`, failing with `EPERM`) also binds the helpers it starts: charon,
-pppd, xl2tpd, pptp, openconnect, nft, ip and wg. Those get a further filter
-against `bpf(2)` and a change of user. Recovery journals live in
-`/run/mastervpn/{wireguard,openvpn,remote-access}`, so they last exactly as
-long as the kernel objects they describe. `Restart=on-failure` brings a crashed
+per-session loopback address, `CAP_NET_RAW` for PPTP, `CAP_SETUID`, `CAP_SETGID`
+and `CAP_KILL` to start `openconnect` as its own user and end it, `CAP_BPF` for
+app rules, and `CAP_SETPCAP` to take capabilities from helpers. It allows only
+`/dev/net/tun`, `/dev/ppp` and pseudo-terminals, and otherwise keeps the
+read-only unit's sandboxing. A system call deny-list (`@clock @cpu-emulation
+@debug @module @mount @obsolete @raw-io @reboot @swap`, failing with `EPERM`)
+also binds the helpers it starts: charon, pppd, xl2tpd, pptp, openconnect, nft,
+ip and wg. Those keep only the capabilities they need and get a further filter
+([helpers](../../docs/linux-controller.md)). Recovery journals live in
+`/run/mastervpn/{wireguard,openvpn,remote-access}`, so they last exactly as long
+as the kernel objects they describe. `Restart=on-failure` brings a crashed
 controller back; it reports the saved session as needing cleanup, and a user's
 Disconnect releases protection after verified cleanup. Stopping the service
 while connected removes the tunnel but keeps the blocking guard until the next

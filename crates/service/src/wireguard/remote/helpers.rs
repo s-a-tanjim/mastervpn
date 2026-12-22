@@ -2,7 +2,10 @@
 use super::{
     Configuration, Engine, EngineError, FailureCode, Session, openconnect, ppp, sstp, strongswan,
 };
-use crate::wireguard::{journal::ChildRecord, process};
+use crate::wireguard::{
+    journal::ChildRecord,
+    process::{self, Role},
+};
 use mastervpn_core::{
     openvpn::web_sign_in::{PageRefusal, SignInPage},
     remote_access::RemoteProtocol,
@@ -196,18 +199,15 @@ pub(super) struct Helper {
     status: Option<ExitStatus>,
 }
 
-/// How a helper differs from an ordinary one, which runs as root with
-/// nothing on its standard descriptors.
-#[derive(Default)]
+/// How a helper differs from an ordinary one, which has nothing on its
+/// standard descriptors.
 pub(super) struct Launch {
+    /// What it may do. One that runs as another user dies with this service.
+    pub role: Role,
     /// Asks AppArmor to run it without the package's profile, whose paths
     /// exclude the session directory; a system without AppArmor ignores the
     /// request.
     pub unconfined: bool,
-    /// Runs it as this user and group, without a way back to more: no
-    /// capability, supplementary group or set-user-ID program. It dies with
-    /// this service.
-    pub user: Option<(u32, u32)>,
     pub stdin: Option<OwnedFd>,
     pub stdout: Option<OwnedFd>,
     pub stderr: Option<OwnedFd>,
@@ -215,21 +215,32 @@ pub(super) struct Launch {
     pub inherited: Vec<OwnedFd>,
 }
 
+impl Launch {
+    pub fn new(role: Role) -> Self {
+        Self {
+            role,
+            unconfined: false,
+            stdin: None,
+            stdout: None,
+            stderr: None,
+            inherited: Vec::new(),
+        }
+    }
+}
+
 fn stdio(fd: Option<OwnedFd>) -> Stdio {
     fd.map_or_else(Stdio::null, Stdio::from)
 }
 
-/// `process::command` with what `launch` names. Between fork and exec the child
-/// drops the groups, group and user (the standard library, before any closure),
-/// confines itself (`process::command`, so no filter stands in the way of the
-/// drop), and arms the death signal, which a change of user clears.
+/// `process::command` with what `launch` names. The death signal is armed after
+/// the change of user, which clears it.
 pub(super) fn command(
     program: &Path,
     args: &[&OsStr],
     env: &[(&str, &OsStr)],
     launch: Launch,
 ) -> Command {
-    let mut command = process::command(program);
+    let mut command = process::command(program, launch.role);
     command
         .args(args)
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
@@ -239,12 +250,8 @@ pub(super) fn command(
     for (key, value) in env {
         command.env(key, value);
     }
-    if let Some((uid, gid)) = launch.user {
-        // Started by root, this drops the supplementary groups too.
-        command.uid(uid).gid(gid);
-    }
-    let (unconfined, drops, inherited) =
-        (launch.unconfined, launch.user.is_some(), launch.inherited);
+    let (unconfined, inherited) = (launch.unconfined, launch.inherited);
+    let drops = matches!(launch.role, Role::User(..));
     // SAFETY: getpid has no arguments.
     let parent = unsafe { libc::getpid() };
     // SAFETY: the closure makes only syscalls, on constant buffers and

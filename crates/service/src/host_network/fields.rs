@@ -441,6 +441,11 @@ impl Settings {
         mastervpn_core::text::printable(self.connection("id").unwrap_or_default(), NAME_CHARACTERS)
     }
 
+    /// The only interface it may be used on, when it names one.
+    pub(super) fn interface(&self) -> Option<&str> {
+        self.connection("interface-name")
+    }
+
     /// A kind of connection this computer reaches its networks through, and
     /// not a port of a bridge or bond, which has no addresses of its own.
     pub(super) fn editable(&self) -> bool {

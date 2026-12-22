@@ -156,7 +156,7 @@ An app counts by the systemd slice it runs in, in the user's own manager: `user.
 Link DNS goes through systemd-resolved's D-Bus API (`wireguard/dns.rs`):
 
 - 1 to 16 profile servers inside the tunnel routes; no fallback resolver.
-- Only `/run/dbus/system_bus_socket`, with root peer checks; bus daemon and resolved must share the controller's namespaces (hence `CAP_SYS_PTRACE` for `/proc/<pid>/ns`).
+- Only `/run/dbus/system_bus_socket`, with root peer checks; bus daemon and resolved must share the controller's namespaces (hence `CAP_SYS_PTRACE`: the kernel shows another user's `/proc/<pid>/ns` links to no less).
 - Preflight needs resolved in `stub` or `static` mode, no DNS-over-TLS and no foreign catch-all `.` domain. Other domains on other links are no conflict, nor is a catch-all on a local network's link, as a router advertisement can cause: Ethernet framing (Wi-Fi's too) and either no link kind or one that passes a network on (`LAN_KINDS` in `crates/core/src/other_vpn.rs`).
 - The owned link gets the servers or forwarder, the `~.` route-only domain, those of local networks' links and of other VPNs (256 in all), default route, and no LLMNR/mDNS. resolved asks every link whose domain matches a name equally well and takes the first answer; the guard refuses the others' queries at once. Calls have 5 s; an uncertain write requires recovery.
 
@@ -216,8 +216,17 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 `packaging/linux/mastervpn-network.service`, installed as `mastervpn.service` ([package rules](../packaging/linux/README.md)).
 
-- Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (namespace links only), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE), `CAP_BPF` ([app rules](#app-rules): loads and attaches one constant program), `CAP_SETUID` and `CAP_SETGID` (start `openconnect` as its own user, which has none of these), `CAP_KILL` (signal that process: root needs it for another user's, for the parent-death signal too).
-- Helpers (`wg`, `ip`, `nft`, charon, `pppd`, `xl2tpd`, `openconnect`) start through `wireguard/process.rs` under a seccomp filter that their children inherit. It refuses with `EPERM`: `bpf(2)`, calls of another architecture, and every `set*uid`, `set*gid` and `setgroups` call that names a user or group but root. An `openconnect` child is given its user and group before the filter.
+- Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (reads namespace links), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE), `CAP_BPF` ([app rules](#app-rules): loads and attaches one constant program), `CAP_SETUID` and `CAP_SETGID` (start `openconnect` as its own user, which has none of these), `CAP_KILL` (signal that process: root needs it for another user's, for the parent-death signal too), `CAP_SETPCAP` (only to take capabilities from helpers).
+- Helpers start through `wireguard/process.rs`, which confines the child before exec; what it starts inherits that.
+
+  | Helper | Capabilities kept | `AF_UNIX` sockets |
+  | --- | --- | --- |
+  | `nft`, `ip`, `wg` | `CAP_NET_ADMIN` | No |
+  | `xl2tpd` and its `pppd` | `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW` | No |
+  | charon; PPTP's `pppd` and `pptp` | The same | Yes: VICI, and pptp's call manager |
+  | `openconnect` and its relay | None | Yes |
+
+  A seccomp filter also refuses, with `EPERM`: `bpf`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`, `io_uring_setup`, calls of another architecture, and every `set*uid`, `set*gid` and `setgroups` call that names a user or group but root. An `openconnect` child is given its user and group before the filter.
 - Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.
 - Native system calls only; `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` fail with `EPERM` for the controller and its helpers.
 - `RuntimeDirectoryPreserve=yes`, `Restart=on-failure`, `KillMode=mixed`, `TimeoutStopSec=45`, `MemoryMax=256M`, `TasksMax=256`.

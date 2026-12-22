@@ -210,7 +210,7 @@ sudo RA_MODE=vm python3 independent-peer.py up --server chr > up.log 2>&1       
 scripts/windows/router-vms.py clean                                                   # host, at the end
 ```
 
-**App rules.** Runs the installed controller between two exits in namespaces, with apps of two test users, and reads from packet sockets which link each probe left by. It turns lockdown on for one case and kills the controller in another. `--desktop-tests` adds the desktop's own way to open an app, `--service-tests` a helper's try at `bpf(2)`. The cases `engines` and `sign_in` start `remote-access-peer.sh` themselves; `list` names the cases and `clean` undoes a run that was interrupted.
+**App rules.** Runs the installed controller between two exits in namespaces, with apps of two test users, and reads from packet sockets which link each probe left by. It turns lockdown on for one case and kills the controller in another. `--desktop-tests` adds the desktop's own way to open an app, `--service-tests` a helper's tries at `bpf(2)` and at the controller's memory. The cases `engines` and `sign_in` start `remote-access-peer.sh` themselves; `list` names the cases and `clean` undoes a run that was interrupted.
 
 ```sh
 cargo test -p mastervpn-desktop -p mastervpn-service --lib --locked --no-run   # prints the paths of the test programs

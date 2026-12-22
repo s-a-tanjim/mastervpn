@@ -17,7 +17,8 @@
 import Foundation
 
 public enum ControlMessages {
-    /// Must equal `mastervpn_ipc::PROTOCOL_VERSION`.
+    /// The version these messages were written for. `mastervpn_ipc::PROTOCOL_VERSION`
+    /// is 36: the messages here must be brought up to it before this can equal it.
     public static let protocolVersion: UInt16 = 16
     /// `startVPNTunnel(options:)` key holding an encoded Connect request.
     public static let optionsKey = "app.mastervpn.request"

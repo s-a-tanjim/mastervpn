@@ -173,11 +173,12 @@ async fn a_helper_cannot_load_the_program() {
         .await
         .unwrap();
     assert!(free.status.success());
-    let helper = crate::wireguard::process::command(&program)
-        .args(arguments)
-        .output()
-        .await
-        .unwrap();
+    let helper =
+        crate::wireguard::process::command(&program, crate::wireguard::process::Role::Daemon)
+            .args(arguments)
+            .output()
+            .await
+            .unwrap();
     assert!(!helper.status.success());
     let said = String::from_utf8_lossy(&helper.stderr).into_owned()
         + &String::from_utf8_lossy(&helper.stdout);

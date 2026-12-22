@@ -8,6 +8,7 @@ use super::{
 use crate::wireguard::{
     backend::{trusted_program, trusted_setuid_program},
     journal::ChildRecord,
+    process::Role,
 };
 use std::{
     ffi::OsStr,
@@ -266,7 +267,7 @@ impl Pptp {
             &pppd()?,
             &[OsStr::new("file"), path.as_os_str()],
             &[],
-            Launch::default(),
+            Launch::new(Role::Daemon),
         )?;
         let record = helper.record;
         self.pppd = Some(helper);
@@ -361,7 +362,7 @@ impl L2tp {
                 pid.as_os_str(),
             ],
             &[],
-            Launch::default(),
+            Launch::new(Role::Dialer),
         )?;
         children.push(helper.record);
         self.xl2tpd = Some(helper);

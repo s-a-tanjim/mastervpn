@@ -900,7 +900,9 @@ fn windows_logins_of_any_script_fit_wherever_they_fitted_as_utf16() {
 
 #[test]
 fn an_approved_sign_in_site_joins_a_stored_profile_that_allows_web_sign_in() {
-    use mastervpn_core::{import::parse_import_with, model::OpenVpnWebSignIn};
+    use mastervpn_core::{
+        import::parse_import_with, model::OpenVpnWebSignIn, openvpn::web_sign_in::covers,
+    };
     let mut store =
         ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
     let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
@@ -919,6 +921,10 @@ fn an_approved_sign_in_site_joins_a_stored_profile_that_allows_web_sign_in() {
     assert_eq!(loaded.revision, on.revision);
     let sites = loaded.summary.web_sign_in.unwrap().sites;
     assert_eq!(sites, ["a.example.com", "login.example.com"]);
+    // An approval, also one stored before, is for that host alone.
+    let sites = mastervpn_core::openvpn::web_sign_in::providers(&sites).unwrap();
+    let covered = |name| sites.iter().any(|site| covers(site, name));
+    assert!(covered("login.example.com") && !covered("evil.login.example.com"));
     assert!(store.approve_sign_in(&on.id, "192.0.2.1").is_err());
 
     let off = store.save("Off", &parse(None), true).unwrap();

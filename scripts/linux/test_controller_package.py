@@ -51,7 +51,7 @@ class NetworkArchive(unittest.TestCase):
         self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network\n', unit)
         self.assertNotIn('EnvironmentFile', unit)
         self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW '
-                      'CAP_SETUID CAP_SETGID CAP_KILL CAP_BPF\n', unit)
+                      'CAP_SETUID CAP_SETGID CAP_KILL CAP_BPF CAP_SETPCAP\n', unit)
         self.assertIn('DeviceAllow=/dev/net/tun rw', unit)
         self.assertIn('DeviceAllow=/dev/ppp rw', unit)
         self.assertIn('SystemCallArchitectures=native\n', unit)

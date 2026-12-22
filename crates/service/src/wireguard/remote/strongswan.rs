@@ -6,7 +6,7 @@ use super::{
 };
 pub(super) use crate::strongswan_vici::classify;
 use crate::strongswan_vici::{Vici, ViciFailure};
-use crate::wireguard::{backend::trusted_program, journal::ChildRecord};
+use crate::wireguard::{backend::trusted_program, journal::ChildRecord, process::Role};
 use mastervpn_core::remote_access::{
     Ikev2Auth, RemoteAccessProfile, RemoteProtocol,
     pem::{self, KeyKind},
@@ -333,7 +333,7 @@ impl Charon {
             &[("STRONGSWAN_CONF", conf.as_os_str())],
             Launch {
                 unconfined: true,
-                ..Launch::default()
+                ..Launch::new(Role::Daemon)
             },
         )?;
         let record = helper.record;

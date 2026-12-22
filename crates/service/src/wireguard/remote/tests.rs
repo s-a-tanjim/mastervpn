@@ -991,14 +991,10 @@ mod sign_in {
     }
 
     fn sites() -> Arc<SignIn> {
-        Arc::new(
-            SignIn::new(
-                &["login.example.com".into()],
-                Duration::from_secs(300),
-                None,
-            )
-            .unwrap(),
-        )
+        let sites = ["login.example.com".into()];
+        let sign_in = SignIn::new(&sites, Duration::from_secs(300), None).unwrap();
+        sign_in.started_by(1000);
+        Arc::new(sign_in)
     }
 
     #[tokio::test]
@@ -1010,7 +1006,7 @@ mod sign_in {
         assert!(host.waits_for_sign_in());
         assert!(!host.backend.history.contains(&"open_sign_in"));
         let (reply, answer) = tokio::sync::oneshot::channel();
-        sign_in.ask("login.example.com", false, reply);
+        sign_in.ask(1000, "login.example.com", false, reply);
         assert!(!host.negotiate().await.unwrap());
         assert_eq!(answer.await.unwrap().unwrap().url(), page().url());
         assert!(host.backend.sign_in.lock().unwrap().is_some());

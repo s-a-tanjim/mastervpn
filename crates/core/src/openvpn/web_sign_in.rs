@@ -156,6 +156,17 @@ fn provider(text: &str) -> Result<DomainPattern, ProviderError> {
     Ok(pattern)
 }
 
+/// Whether a profile's site lets `name` through. Unlike a domain rule,
+/// `example.com` is that host alone: a page's host the user approves is kept
+/// this way, and approving it says nothing about the names under it.
+pub fn covers(site: &DomainPattern, name: &str) -> bool {
+    if site.subdomains_only() {
+        site.matches(name)
+    } else {
+        site.name() == name
+    }
+}
+
 /// A profile's provider names in their stored form: sorted, without duplicates.
 pub fn providers(names: &[String]) -> Result<Vec<DomainPattern>, ProviderError> {
     if names.len() > MAX_PROVIDERS {

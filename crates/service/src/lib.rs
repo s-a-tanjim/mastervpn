@@ -352,6 +352,7 @@ impl Networks {
     async fn open_sign_in(
         &self,
         owner: u32,
+        caller: u32,
         session: String,
         host: String,
         approve: bool,
@@ -359,9 +360,13 @@ impl Networks {
         if let Some(handle) = &self.remote
             && holds(&handle.snapshots, &session)
         {
-            handle.open_sign_in(owner, session, host, approve).await
+            handle
+                .open_sign_in(owner, caller, session, host, approve)
+                .await
         } else if let Some(handle) = &self.openvpn {
-            handle.open_sign_in(owner, session, host, approve).await
+            handle
+                .open_sign_in(owner, caller, session, host, approve)
+                .await
         } else {
             Err(executor::Error::Unavailable)
         }
@@ -632,11 +637,12 @@ impl Controller {
                             .as_ref()
                             .map_or(0, |d| d.tunnel.len() + d.direct.len()),
                     );
-                    let config =
-                        parse_openvpn(configuration, &local, app_rules).map_err(|error| {
+                    let config = parse_openvpn(configuration, &local, caller, app_rules).map_err(
+                        |error| {
                             log_warn!("request", "Refused the OpenVPN profile: {error}");
                             ErrorCode::InvalidProfile
-                        })?;
+                        },
+                    )?;
                     let _exclusive = networks.begin_connect(Engine::OpenVpn).await?;
                     handle
                         .connect(owner, profile, ProtectionMode::WhileActive, config)
@@ -663,8 +669,8 @@ impl Controller {
                         .app_rules
                         .map(|mode| request_app_rules(mode, caller, &local))
                         .transpose()?;
-                    let request =
-                        parse_remote_access(configuration, &local, app_rules).map_err(|error| {
+                    let request = parse_remote_access(configuration, &local, caller, app_rules)
+                        .map_err(|error| {
                             log_warn!("request", "Refused the remote-access profile: {error}");
                             ErrorCode::InvalidProfile
                         })?;
@@ -750,7 +756,7 @@ impl Controller {
                     approve,
                 } => {
                     let page = networks
-                        .open_sign_in(caller, session_id, host, approve)
+                        .open_sign_in(owner, caller, session_id, host, approve)
                         .await
                         .map_err(control_error)?;
                     return Ok(Reply::SignIn(mastervpn_ipc::SignInUrl {
@@ -1024,10 +1030,14 @@ fn local_networks() -> Vec<ipnet::IpNet> {
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
+    caller: u32,
     app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
     let mut config = openvpn::Configuration::parse_excluding(input, local)?;
     config.app_rules = app_rules;
+    if let Some(sign_in) = config.sign_in() {
+        sign_in.started_by(caller);
+    }
     Ok(config)
 }
 
@@ -1035,9 +1045,10 @@ fn parse_openvpn(
 fn parse_openvpn(
     input: mastervpn_ipc::OpenVpnInput,
     local: &[ipnet::IpNet],
+    caller: u32,
     app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
-    let _ = app_rules;
+    let _ = (caller, app_rules);
     OpenVpnConfiguration::parse_excluding(input, local)
 }
 
@@ -1087,6 +1098,7 @@ fn parse_wireguard(
 fn parse_remote_access(
     input: mastervpn_ipc::RemoteAccessInput,
     local: &[ipnet::IpNet],
+    caller: u32,
     app_rules: Option<SessionApps>,
 ) -> Result<RemoteAccessConfiguration, remote_access::RequestError> {
     let request = remote_access::Request::parse(
@@ -1094,6 +1106,9 @@ fn parse_remote_access(
         local,
         mastervpn_core::remote_access::Platform::current(),
     )?;
+    if let Some(sign_in) = &request.sign_in {
+        sign_in.started_by(caller);
+    }
     #[cfg(target_os = "linux")]
     let request = remote_access::Request {
         app_rules,

@@ -266,9 +266,10 @@ def case_helper(lab, case):
             print(f"    {name}: uid {fields['Uid'][0]} caps {fields['CapEff'][0]} no_new_privs {fields['NoNewPrivs'][0]}")
             lab.expect(uid != "0" and set(fields["Uid"]) == {uid}, f"{name} runs as {fields['Uid']}, not {uid}")
             lab.expect(set(fields["Gid"]) != {"0"} and not fields["Groups"], f"{name} has groups {fields['Gid']} {fields['Groups']}")
-            for kind in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
+            for kind in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
                 lab.expect(int(fields[kind][0], 16) == 0, f"{name} has {kind} {fields[kind]}")
             lab.expect(fields["NoNewPrivs"] == ["1"], f"{name} may gain privileges")
+            lab.expect(fields["Seccomp"] == ["2"], f"{name} has no seccomp filter")
             lab.expect(not any("/dev/net/tun" in file for file in files), f"{name} holds the tunnel device")
             for secret in (lab.USER, lab.PASSWORD):
                 lab.expect(secret.encode() not in command, f"{name} shows a credential in its command line")

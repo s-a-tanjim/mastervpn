@@ -13,7 +13,7 @@ use crate::{Peer, linux::polkit::Caller};
 use fields::Fields;
 use gate::{Administrators, Gate};
 use grants::Grants;
-use manager::{Active, HostError, Manager, NetworkManager, Profile};
+use manager::{Active, HostError, Manager, NetworkManager};
 use mastervpn_core::host_edit::{
     HostConnection, HostConnectionChange, HostEditPreview, HostEditProblem, HostEditReason,
     HostEditState, KEEP_SECONDS, MAX_CONNECTIONS, PendingHostEdit, rows, validate,
@@ -752,13 +752,11 @@ async fn write(
     expected: Option<&Fields>,
     target: &Fields,
 ) -> Result<(), HostError> {
-    let Profile {
-        mut settings,
-        foreign,
-    } = manager.profile(id).await?;
-    if foreign || !settings.editable() {
+    let profile = manager.profile(id).await?;
+    if !profile.writable(&manager.active().await?) {
         return Err(HostError::Refused);
     }
+    let mut settings = profile.settings;
     let current = settings.fields();
     if expected.is_some_and(|expected| !expected.holds_in(&current)) {
         return Err(HostError::Changed);
@@ -881,6 +879,7 @@ async fn restoration(
         return Ok(None);
     };
     let profiles = manager.profiles().await?;
+    let active = manager.active().await?;
     let mut restoration = Restoration {
         steps: Vec::new(),
         missing: Vec::new(),
@@ -897,7 +896,14 @@ async fn restoration(
         };
         let (before, after) = Fields::difference(&profile.settings.fields(), &original.fields);
         // The types this feature never edits have nothing to restore.
-        if profile.editable() && !after.is_empty() {
+        if profile.never_edited() || after.is_empty() {
+            continue;
+        }
+        if !profile.writable(&active) {
+            if restoration.missing.len() < MAX_REPORTED {
+                restoration.missing.push(original.name);
+            }
+        } else {
             restoration.steps.push(Step {
                 connection: id,
                 before,

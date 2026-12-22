@@ -109,6 +109,14 @@ jobs:
         run: npm run test:e2e
       - name: Audit production JavaScript dependencies
         run: npm audit --omit=dev --audit-level=high
+      # Accepted advisories: .cargo/audit.toml. The Rust cache keeps the program.
+      - name: Audit Rust dependencies
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          for lockfile in Cargo.lock fuzz/Cargo.lock experiments/openvpn/Cargo.lock; do
+            cargo audit --deny unsound --file "$lockfile"
+          done
 
   # Builds the OpenVPN 3 Core adapter with MSVC (static C runtime, pinned
   # vcpkg), runs its ABI test and loads it from the service's Windows code, then

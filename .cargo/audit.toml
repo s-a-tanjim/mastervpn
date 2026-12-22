@@ -1,0 +1,11 @@
+# Advisories reviewed and accepted, for `cargo audit`. The reasons in full:
+# docs/dependencies.md, "Known advisories". Remove an entry with its crate.
+[advisories]
+ignore = [
+  "RUSTSEC-2024-0429", # glib: VariantStrIter is unsound; nothing here calls it, and GTK 3 pins glib 0.18
+  "RUSTSEC-2024-0370", # proc-macro-error: unmaintained; build time only, comes with GTK 3
+  "RUSTSEC-2026-0543", # chrono: unmaintained; in the lockfile, in no build
+  "RUSTSEC-2026-0370", # zvariant: unmaintained, merged into zbus 6; no fault known
+  "RUSTSEC-2026-0371", # zbus_names: the same
+  "RUSTSEC-2026-0372", # zvariant_derive: the same
+]

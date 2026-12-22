@@ -181,7 +181,7 @@ impl Configuration {
             ..DomainState::session_routing(&self.routes, self.domains.as_deref(), &self.dns_servers)
         }
     }
-    pub(super) fn sign_in(&self) -> Option<&Arc<SignIn>> {
+    pub(crate) fn sign_in(&self) -> Option<&Arc<SignIn>> {
         self.sign_in.as_ref()
     }
     pub fn profile(&self) -> &OpenVpnProfile {
