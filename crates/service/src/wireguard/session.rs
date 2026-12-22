@@ -436,6 +436,7 @@ pub(crate) fn controller(
     } else {
         ConnectionManager::default()
     };
+    super::app_rules::resume(journal.record().and_then(|record| record.guard.as_ref()));
     let (_sender, cancelled) = watch::channel(false);
     let platform = LinuxPlatform {
         device: Device::new(LinuxBackend::for_recovery(cancelled)?, journal),

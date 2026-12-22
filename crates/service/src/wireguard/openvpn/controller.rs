@@ -231,6 +231,7 @@ pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
     let left = journal
         .record()
         .and_then(|record| Some((record.device_id, record.guard.clone()?)));
+    crate::wireguard::app_rules::resume(left.as_ref().map(|(_, guard)| guard));
     let (_cancel, cancel) = watch::channel(false);
     let backend = LinuxBackend::for_recovery(cancel.clone())?;
     let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create)?;

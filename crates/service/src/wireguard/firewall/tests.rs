@@ -2954,8 +2954,14 @@ fn a_tunnel_only_app_leaves_through_the_tunnel_or_to_the_local_network() {
         assert!(!passes(index, app("192.168.2.9", 2)));
     }
     assert!(passes(Some(42), app("203.0.113.7", 42)));
-    // Another VPN left reachable takes its own networks from it too.
-    assert!(passes(Some(42), app("100.64.1.2", 5)));
+    // Another VPN left reachable takes its networks from everyone else only:
+    // Tailscale's own rules come before the app's, so the route may lead there.
+    for index in [None, Some(42)] {
+        assert!(passes(index, from_app("100.64.1.2", 5, 0, 0)));
+        assert!(!passes(index, app("100.64.1.2", 5)));
+    }
+    // Nor is a local network reached over another VPN's interface.
+    assert!(!passes(Some(42), app("192.168.1.9", 5)));
     // A name wired direct moves everyone else only.
     let sets = DomainElements {
         direct: vec!["203.0.113.7".parse().unwrap()],

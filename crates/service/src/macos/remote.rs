@@ -36,7 +36,6 @@
 //!    service, then the endpoint routes, DNS entry and permit; the guard goes
 //!    only when the state machine asks.
 use super::{
-    commands::is_link,
     guard::{self, Guard, GuardError, Names, Policy, Scope},
     names::{self, MacHost},
     net, other_vpns,
@@ -363,17 +362,11 @@ impl MacRemote {
             crate::log_error!("engine", "Routing the server failed: {error}");
             FailureCode::PolicyVerificationFailed
         };
-        let via = net::default_route(server.is_ipv6())
+        let via = net::physical_default(server.is_ipv6())
             .await
             .map_err(|_| FailureCode::PeerUnreachable)?
-            .filter(|via| !is_link(&via.interface))
             .ok_or(FailureCode::PeerUnreachable)?;
-        let mut record = net::recorded_endpoint_routes(&self.directory);
-        if !record.contains(&server) {
-            record.push(server);
-        }
-        net::record_endpoint_routes(&self.directory, &record).map_err(failed)?;
-        net::add_endpoint_route(server, &via)
+        net::add_endpoint_route(&self.directory, server, &via)
             .await
             .map_err(failed)?;
         self.endpoint_routes.push(server);
@@ -381,10 +374,15 @@ impl MacRemote {
     }
 
     async fn start(&mut self, config: &Request) -> Result<Event, FailureCode> {
-        if self.guard.is_none() {
+        let Some(guard) = self.guard.as_mut() else {
             return Err(FailureCode::ProtectionLost);
-        }
-        // A retained engine from a failed attempt is replaced, never reused.
+        };
+        // A retained engine from a failed attempt is replaced, never reused,
+        // and its link's number may go to another program.
+        guard
+            .revoke_tunnel()
+            .await
+            .map_err(|_| FailureCode::ProtectionLost)?;
         self.stop_engine()
             .await
             .map_err(|_| FailureCode::CleanupIncomplete)?;
@@ -601,7 +599,7 @@ impl MacRemote {
             for server in yielded.dns_only() {
                 let interface = interface_for(&up.links, server.is_ipv4())
                     .ok_or(FailureCode::PolicyVerificationFailed)?;
-                net::add_tunnel_host(interface, server)
+                net::add_tunnel_host(interface, server, false)
                     .await
                     .map_err(failed)?;
             }
@@ -807,10 +805,9 @@ impl MacRemote {
             FailureCode::PolicyVerificationFailed
         };
         for &endpoint in &self.endpoint_routes {
-            let Some(physical) = net::default_route(endpoint.is_ipv6())
+            let Some(physical) = net::physical_default(endpoint.is_ipv6())
                 .await
                 .map_err(failed)?
-                .filter(|physical| !is_link(&physical.interface))
             else {
                 continue;
             };
@@ -820,7 +817,7 @@ impl MacRemote {
                     "The network changed; routing {endpoint} through {} again.",
                     physical.interface
                 );
-                net::add_endpoint_route(endpoint, &physical)
+                net::add_endpoint_route(&self.directory, endpoint, &physical)
                     .await
                     .map_err(failed)?;
             }
@@ -840,6 +837,10 @@ impl MacRemote {
 
     /// Remove owned link resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        // Before anything that can fail, and before the utun or ppp link closes.
+        if let Some(guard) = self.guard.as_mut() {
+            guard.revoke_tunnel().await?;
+        }
         self.link = None;
         self.stop_engine().await?;
         // Includes what a killed controller recorded before this one started.
@@ -848,9 +849,6 @@ impl MacRemote {
         net::delete_recorded_endpoint_routes(&self.directory).await?;
         net::remove_dns()?;
         names::remove_owned(&self.directory).await?;
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel().await?;
-        }
         if release_protection {
             // A restarted controller has no guard object, only rules.
             super::lockdown::release_session(self.guard.take(), &self.directory).await?;

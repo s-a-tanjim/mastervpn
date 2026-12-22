@@ -42,6 +42,7 @@ use super::{
     net,
     openvpn_engine::{self, Engine, Library},
     other_vpns,
+    ras::PublishedDns,
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
     wintun,
@@ -194,6 +195,8 @@ pub struct WindowsOpenVpn {
     /// The physical interface the transport socket is bound to.
     bound: Option<(u32, NET_LUID_LH)>,
     guard: Option<Guard>,
+    /// The DNS servers set on the tunnel's interface, until they are gone.
+    dns: Option<PublishedDns>,
     target: Option<TransportTarget>,
     libraries: Libraries,
     journal: Option<Journal>,
@@ -211,6 +214,7 @@ impl WindowsOpenVpn {
             tunnel: None,
             bound: None,
             guard: None,
+            dns: None,
             target: None,
             libraries,
             journal,
@@ -557,15 +561,23 @@ impl WindowsOpenVpn {
             );
             published = vec![IpAddr::V4(names::LISTEN)];
         }
-        net::set_dns(luid, &published).map_err(failed)?;
+        let dns = self
+            .dns
+            .insert(PublishedDns::set(luid, &published).map_err(failed)?);
         let session = adapter.start_session().map_err(|error| {
             crate::log_error!("engine", "The tunnel session could not start: {error}");
             FailureCode::EngineFailed
         })?;
+        dns.confirm().await.map_err(failed)?;
+        let addresses: Vec<IpAddr> = plan
+            .addresses()
+            .iter()
+            .map(|address| address.address.addr())
+            .collect();
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid, &yielded.dns_only())
+            .permit_tunnel(luid, &addresses, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         Ok(Tunnel {
             forwarder,
@@ -641,8 +653,8 @@ impl WindowsOpenVpn {
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     routes_verified: true,
-                    // DNS is set on the adapter and off-tunnel DNS is blocked
-                    // by the guard; reading resolver state back is future work.
+                    // Read back when it was set; off-tunnel DNS is blocked by
+                    // the guard.
                     dns_verified: true,
                     ipv6_verified: true,
                     protection: ProtectionState::Enforcing,
@@ -796,6 +808,10 @@ impl WindowsOpenVpn {
         // Join the engine before its session ends and its adapter closes.
         self.engine = None;
         self.tunnel = None;
+        if let Some(dns) = &self.dns {
+            dns.confirm_gone()?;
+            self.dns = None;
+        }
         // Learned direct routes are on the physical interface.
         names::remove_owned(&self.directory)?;
         self.bound = None;

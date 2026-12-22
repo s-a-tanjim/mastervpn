@@ -11,7 +11,11 @@
 //! recovery can find and remove exactly ours and nothing else. Filters live in
 //! the four ALE authorization layers:
 //! `ALE_AUTH_CONNECT_V4/V6` (outbound) and `ALE_AUTH_RECV_ACCEPT_V4/V6`
-//! (inbound).
+//! (inbound). They decide per connection and take an interface for the one
+//! that holds the local address. What a packet arrived on is therefore judged
+//! before them, per packet, in `INBOUND_IPPACKET_V4/V6`: nobody on another
+//! network reaches the tunnel's address, whatever the interfaces' weak-host
+//! setting (CVE-2019-14899). That rule has not run on Windows yet.
 //!
 //! # Filter layout (weights inside our sublayer; highest match decides)
 //!
@@ -20,6 +24,7 @@
 //! | 15 | permit | tunnel LUID, a session's resolver inside another VPN's network, port 53, UDP or TCP | all four |
 //! | 14 | block | tunnel LUID, such a resolver: anything but DNS is the other VPN's | all four |
 //! | 14 | permit | loopback flag | all four |
+//! | 14 | block | local address = one of the tunnel's, interface index other than the tunnel's, not loopback | inbound IP packet v4/v6 |
 //! | 13 | permit | local interface = tunnel LUID | all four |
 //! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program; for SSTP its one TCP port, `svchost.exe` only | connect (+ recv for UDP and IP protocols) of its family |
 //! | 13 | permit | name sets, split DNS: this computer's own DNS servers, port 53, UDP or TCP, the service only | all four |
@@ -68,9 +73,11 @@
 //! but it **does not** give the Linux "retained after controller failure"
 //! guarantee. Which one ships is a qualification decision (docs/windows.md).
 
+use super::net;
 use crate::other_vpns::Reachable;
 use ipnet::IpNet;
 use std::{
+    collections::BTreeSet,
     io, mem,
     net::{IpAddr, SocketAddr},
     path::Path,
@@ -85,22 +92,24 @@ use windows_sys::{
                 FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB,
                 FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_CONDITION_VALUE0,
                 FWP_CONDITION_VALUE0_0, FWP_FILTER_ENUM_OVERLAPPING, FWP_MATCH_EQUAL,
-                FWP_MATCH_FLAGS_ALL_SET, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8, FWP_UINT16,
-                FWP_UINT32, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-                FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0,
-                FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID,
-                FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE,
+                FWP_MATCH_FLAGS_ALL_SET, FWP_MATCH_FLAGS_NONE_SET, FWP_MATCH_NOT_EQUAL,
+                FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_UINT64,
+                FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+                FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_APP_ID,
+                FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_FLAGS, FWPM_CONDITION_INTERFACE_INDEX,
+                FWPM_CONDITION_IP_LOCAL_ADDRESS, FWPM_CONDITION_IP_LOCAL_INTERFACE,
                 FWPM_CONDITION_IP_LOCAL_PORT, FWPM_CONDITION_IP_PROTOCOL,
                 FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
                 FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
                 FWPM_FILTER_FLAG_NONE, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_FILTER0_0,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                FWPM_LAYER_INBOUND_IPPACKET_V4, FWPM_LAYER_INBOUND_IPPACKET_V6,
                 FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_PROVIDER0, FWPM_SESSION_FLAG_DYNAMIC,
                 FWPM_SESSION0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0,
                 FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
                 FwpmFilterDeleteById0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0,
-                FwpmFilterGetById0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0,
+                FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0,
                 FwpmProviderDeleteByKey0, FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0,
                 FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
             },
@@ -173,6 +182,21 @@ const LAYERS: [Layer; 4] = [
     },
     Layer {
         key: FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        v6: true,
+        connect: false,
+    },
+];
+
+/// Where every packet that arrives is judged, before any connection it is
+/// part of.
+const PACKET_LAYERS: [Layer; 2] = [
+    Layer {
+        key: FWPM_LAYER_INBOUND_IPPACKET_V4,
+        v6: false,
+        connect: false,
+    },
+    Layer {
+        key: FWPM_LAYER_INBOUND_IPPACKET_V6,
         v6: true,
         connect: false,
     },
@@ -445,17 +469,7 @@ impl Engine {
         }
     }
 
-    fn exists(&self, id: u64) -> bool {
-        let mut filter: *mut FWPM_FILTER0 = ptr::null_mut();
-        // SAFETY: the OS allocates `filter`; freed below.
-        let found = unsafe { FwpmFilterGetById0(self.0, id, &mut filter) } == 0;
-        if !filter.is_null() {
-            unsafe { FwpmFreeMemory0((&mut filter as *mut *mut FWPM_FILTER0).cast()) };
-        }
-        found
-    }
-
-    /// IDs of every filter of a session's guard, in all four layers.
+    /// IDs of every filter of a session's guard, in every layer.
     fn owned(&self) -> io::Result<Vec<u64>> {
         self.owned_by(&SESSION, |_| true)
     }
@@ -470,14 +484,14 @@ impl Engine {
         })
     }
 
-    /// IDs of `owner`'s filters that `keep` selects, in all four layers.
+    /// IDs of `owner`'s filters that `keep` selects, in every layer.
     fn owned_by(
         &self,
         owner: &Owner,
         keep: impl Fn(&FWPM_FILTER0) -> bool,
     ) -> io::Result<Vec<u64>> {
         let mut ids = Vec::new();
-        for layer in LAYERS {
+        for layer in LAYERS.into_iter().chain(PACKET_LAYERS) {
             let mut provider_key = owner.provider;
             // SAFETY: an all-zero template is valid.
             let mut template: FWPM_FILTER_ENUM_TEMPLATE0 = unsafe { mem::zeroed() };
@@ -533,6 +547,10 @@ fn wide(text: &str) -> Vec<u16> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Condition {
     LocalInterface(u64),
+    LocalAddress(IpAddr),
+    /// The packet's interface has another index than this.
+    OtherInterface(u32),
+    NotLoopback,
     /// `FWPM_CONDITION_ALE_APP_ID`: the program that owns the socket.
     Application(Vec<u8>),
     /// `FWPM_CONDITION_ALE_USER_ID`: the socket's user passes an access
@@ -607,14 +625,31 @@ impl Storage {
                     FWP_CONDITION_VALUE0_0 { sd: pointer },
                 )
             }
-            Condition::Loopback => (
+            Condition::OtherInterface(index) => (
+                FWPM_CONDITION_INTERFACE_INDEX,
+                FWP_MATCH_NOT_EQUAL,
+                FWP_UINT32,
+                FWP_CONDITION_VALUE0_0 { uint32: *index },
+            ),
+            Condition::Loopback | Condition::NotLoopback => (
                 FWPM_CONDITION_FLAGS,
-                FWP_MATCH_FLAGS_ALL_SET,
+                if matches!(condition, Condition::Loopback) {
+                    FWP_MATCH_FLAGS_ALL_SET
+                } else {
+                    FWP_MATCH_FLAGS_NONE_SET
+                },
                 FWP_UINT32,
                 FWP_CONDITION_VALUE0_0 {
                     uint32: FWP_CONDITION_FLAG_IS_LOOPBACK,
                 },
             ),
+            Condition::LocalAddress(address) => {
+                let network = Condition::RemoteNetwork(IpNet::from(*address));
+                return FWPM_FILTER_CONDITION0 {
+                    fieldKey: FWPM_CONDITION_IP_LOCAL_ADDRESS,
+                    ..self.condition(&network)
+                };
+            }
             Condition::RemoteNetwork(IpNet::V4(network)) => {
                 // WFP takes IPv4 addresses and masks in host byte order.
                 let mut boxed = Box::new(FWP_V4_ADDR_AND_MASK {
@@ -745,6 +780,32 @@ fn local_rule(layer: Layer, local: &[IpNet], weight: u8) -> Option<Rule> {
         action: FWP_ACTION_PERMIT,
         conditions,
     })
+}
+
+/// Drops what arrives for one of the tunnel's `addresses` on an interface
+/// other than the tunnel's.
+fn arrival_rules(index: u32, addresses: &[IpAddr]) -> Vec<Rule> {
+    PACKET_LAYERS
+        .into_iter()
+        .filter_map(|layer| {
+            let mut conditions: Vec<Condition> = addresses
+                .iter()
+                .filter(|address| address.is_ipv6() == layer.v6)
+                .map(|address| Condition::LocalAddress(*address))
+                .collect();
+            if conditions.is_empty() {
+                return None;
+            }
+            conditions.extend([Condition::OtherInterface(index), Condition::NotLoopback]);
+            Some(Rule {
+                name: "MasterVPN block the tunnel's address on other interfaces",
+                layer,
+                weight: 14,
+                action: FWP_ACTION_BLOCK,
+                conditions,
+            })
+        })
+        .collect()
 }
 
 /// The rules installed when protection is armed, before any adapter exists.
@@ -986,14 +1047,22 @@ impl Guard {
 
     /// Permit the (new) tunnel adapter, atomically replacing any permit for an
     /// earlier adapter from a guarded retry. Protection never lapses.
-    /// Only DNS reaches the `dns_only` resolvers through it.
-    pub fn permit_tunnel(&mut self, luid: NET_LUID_LH, dns_only: &[IpAddr]) -> io::Result<()> {
+    /// Only DNS reaches the `dns_only` resolvers through it, and its
+    /// `addresses` are reached only through it.
+    pub fn permit_tunnel(
+        &mut self,
+        luid: NET_LUID_LH,
+        addresses: &[IpAddr],
+        dns_only: &[IpAddr],
+    ) -> io::Result<()> {
         // SAFETY: reading the integer view of the LUID union.
         let value = unsafe { luid.Value };
+        let arrival = arrival_rules(net::index_of(luid)?, addresses);
         let old = self.tunnel.clone();
         self.tunnel = self.engine.transaction(|engine| {
             let added = tunnel_rules(value, dns_only)
                 .iter()
+                .chain(&arrival)
                 .map(|rule| engine.add(rule))
                 .collect::<io::Result<Vec<_>>>()?;
             for id in &old {
@@ -1027,21 +1096,27 @@ impl Guard {
 
     /// Withdraw the tunnel permit (adapter gone) while keeping the blocks.
     pub fn revoke_tunnel(&mut self) -> io::Result<()> {
-        let old = mem::take(&mut self.tunnel);
         self.engine.transaction(|engine| {
-            for id in &old {
+            for id in &self.tunnel {
                 engine.delete(*id)?;
             }
             Ok(())
-        })
+        })?;
+        self.tunnel.clear();
+        Ok(())
     }
 
-    /// Every filter we added is still present.
+    /// Every filter we added is still present and ours. An added filter
+    /// cannot be changed, only deleted, so its ID stands for its content; the
+    /// provider tells it from another's after BFE restarted its count.
     pub fn verify(&self) -> bool {
-        self.base
-            .iter()
-            .chain(&self.tunnel)
-            .all(|id| self.engine.exists(*id))
+        self.engine.owned().is_ok_and(|owned| {
+            let owned: BTreeSet<u64> = owned.into_iter().collect();
+            self.base
+                .iter()
+                .chain(&self.tunnel)
+                .all(|id| owned.contains(id))
+        })
     }
 
     /// Explicit release after safe cleanup (user Disconnect).
@@ -1412,6 +1487,28 @@ mod tests {
             assert!(rule.layer.connect);
             assert!(rule.conditions.contains(&Condition::Application(vec![7])));
             assert!(rule.conditions.contains(&Condition::User(vec![2])));
+        }
+    }
+
+    #[test]
+    fn the_tunnels_address_is_reached_through_the_tunnel_alone() {
+        let v4: IpAddr = "10.0.0.2".parse().unwrap();
+        let v6: IpAddr = "2001:db8::2".parse().unwrap();
+        assert!(arrival_rules(7, &[]).is_empty());
+        assert_eq!(arrival_rules(7, &[v4]).len(), 1);
+        let rules = arrival_rules(7, &[v4, v6]);
+        assert_eq!(rules.len(), PACKET_LAYERS.len());
+        for (rule, address) in rules.iter().zip([v4, v6]) {
+            assert_eq!(rule.layer.v6, address.is_ipv6());
+            assert_eq!(rule.action, FWP_ACTION_BLOCK);
+            assert_eq!(
+                rule.conditions,
+                [
+                    Condition::LocalAddress(address),
+                    Condition::OtherInterface(7),
+                    Condition::NotLoopback
+                ]
+            );
         }
     }
 

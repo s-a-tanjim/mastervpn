@@ -25,6 +25,7 @@ use crate::names::{
         table_commands,
     },
     forwarder::{Apply, Context, Forwarder, Host, Upstream, Work, primed_names},
+    host_routes::Step,
     state::{DirectServer, DomainState},
 };
 use mastervpn_core::{
@@ -59,7 +60,8 @@ pub(super) struct MacHost {
     v4: Option<Link>,
     v6: Option<Link>,
     directory: PathBuf,
-    /// Direct host routes installed this session.
+    /// Direct host routes this session made; one of another program's that
+    /// leads the same way is not among them.
     direct: Mutex<BTreeSet<IpAddr>>,
 }
 
@@ -123,6 +125,20 @@ impl MacHost {
 
     async fn install(&self, add: &[(IpAddr, Placement)]) -> io::Result<()> {
         let additions = darwin::additions(add);
+        // Before anything changes: another program's route is never moved, so
+        // an address that has one elsewhere is not learned.
+        let mut direct = Vec::new();
+        for address in &additions.direct {
+            let via = net::default_route(address.is_ipv6())
+                .await?
+                .ok_or_else(|| io::Error::other("no route outside the tunnel"))?;
+            let known = self.installed().contains(address);
+            let step = net::plan_host_route(*address, &via, |route| {
+                known || self.is_tunnel(&route.interface)
+            })
+            .await?;
+            direct.push((*address, via, step));
+        }
         table(TUNNEL_TABLE, TableVerb::Add, &additions.protected).await?;
         table(DIRECT_TABLE, TableVerb::Add, &additions.direct).await?;
         for address in &additions.routed {
@@ -131,24 +147,27 @@ impl MacHost {
             let link = self
                 .link_for(*address)
                 .ok_or_else(|| io::Error::other("the tunnel does not carry this family"))?;
-            net::add_tunnel_host(&link.name, *address).await?;
+            let known = self.installed().contains(address);
+            net::add_tunnel_host(&link.name, *address, known).await?;
+            if self.installed().remove(address) {
+                self.record()?;
+            }
         }
-        if additions.direct.is_empty() {
+        direct.retain(|(_, _, step)| *step != Step::Present);
+        if direct.is_empty() {
             return Ok(());
         }
         // Recorded before it exists, so a crash never leaves one unrecorded.
-        self.installed().extend(additions.direct.iter().copied());
+        self.installed()
+            .extend(direct.iter().map(|(address, ..)| *address));
         self.record()?;
-        let families: BTreeSet<bool> = additions.direct.iter().map(IpAddr::is_ipv6).collect();
-        let mut via = BTreeMap::new();
-        for ipv6 in families {
-            let route = net::default_route(ipv6)
-                .await?
-                .ok_or_else(|| io::Error::other("no route outside the tunnel"))?;
-            via.insert(ipv6, route);
-        }
-        for address in &additions.direct {
-            net::add_endpoint_route(*address, &via[&address.is_ipv6()]).await?;
+        for (address, via, step) in &direct {
+            let placed = net::place_host_route(*address, via, *step).await;
+            if placed.as_ref().is_err_and(net::already_there) {
+                self.installed().remove(address);
+                self.record()?;
+            }
+            placed?;
         }
         Ok(())
     }
@@ -158,8 +177,10 @@ impl MacHost {
     /// guard still passes it, then the table entry.
     async fn remove_expired(&self, addresses: &[IpAddr]) -> io::Result<()> {
         for address in addresses {
-            net::delete_endpoint_route(*address).await?;
-            self.installed().remove(address);
+            if self.installed().contains(address) {
+                net::delete_endpoint_route(*address).await?;
+                self.installed().remove(address);
+            }
         }
         self.record()?;
         table(DIRECT_TABLE, TableVerb::Delete, addresses).await
@@ -356,10 +377,9 @@ async fn has_listener() -> io::Result<bool> {
 /// listener alias. The tables go with the guard's anchor. Removing what is
 /// already gone is success.
 pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
-    for address in recorded(directory) {
-        net::delete_endpoint_route(address).await?;
-    }
-    record(directory, &[])?;
+    let (left, removed) = net::delete_host_routes(recorded(directory)).await;
+    record(directory, &left)?;
+    removed?;
     if has_listener().await? {
         let removed = run(IFCONFIG, &["lo0", "-alias", &LISTEN.to_string()]).await?;
         if !removed.success {

@@ -25,7 +25,7 @@ A root daemon was chosen over a NetworkExtension: it runs in CI without Apple en
 CI only: the `protocols` job in `macos-smoke.yml` builds the engine and connects to a local OpenVPN 2 server; never run on a real Mac.
 
 - **Engine:** the Linux Core adapter (`experiments/openvpn`), built by [`build-openvpn.sh`](../packaging/macos/build-openvpn.sh) with static OpenSSL, LZ4 and Asio from the vcpkg pin Windows uses (`arm64-osx`). The controller loads it at start from beside itself (`dylib.rs`). It loads only if the file and its directory are root's and writable by no one else. Without it OpenVPN is not offered: status reports it as `notInBuild` when the file is absent, otherwise `engineNotLoaded`.
-- **Transport:** before any tunnel route exists, the controller asks `route get` which interface reaches the server, refuses a utun, and binds Core's socket to it with `IP_BOUND_IF`. The guard passes the server's address, port and protocol (UDP or TCP) from any process. A full check reconnects if that interface disappears, or if it carried the default route and no longer does.
+- **Transport:** before any tunnel route exists, the controller asks `route get` which interface reaches the server, refuses a tunnel (`utun`, `ipsec`, `ppp`; not a PPPoE or modem line), and binds Core's socket to it with `IP_BOUND_IF`. The guard passes the server's address, port and protocol (UDP or TCP) from any process. A full check reconnects if that interface disappears, or if it carried the default route and no longer does.
 - **Tunnel:** the controller checks the pushed settings against the selection and creates a utun (`utun.rs`). It sets addresses, MTU, routes and the pushed DNS, permits the utun, and lends Core a duplicate of its descriptor. Core adds and strips the utun's 4-byte family header. On disconnect, the engine is joined and the permit withdrawn before the utun closes.
 - **CRV1 challenge:** as on Linux. The asking engine is joined with its challenge kept, the tunnel is removed under the retained guard, and the prompt is published; the answer goes to a fresh engine handle without credentials. After a challenge, failures end the session instead of retrying.
 - **Not built:** web authentication (`unsupportedConfiguration`), and a reconnect inside the engine, which ends the attempt for the executor to retry.
@@ -56,10 +56,12 @@ The anchor `com.apple/250.mastervpn` is loaded with `pfctl`; the stock `anchor "
 - DHCP (ports only) and neighbour discovery;
 - loopback;
 - local networks the user allowed;
-- a reachable VPN's pinned networks on its `utun` ([below](#other-vpn-software));
+- a reachable VPN's pinned networks on its link ([below](#other-vpn-software));
 - with names, the tables above.
 
 Before each tunnel's pass, `block drop in quick on ! utunN inet to <address>` (`inet6` for IPv6) drops packets for each of its addresses that arrive on another link; loopback has passed before. pf looks for a state before it reads rules, so the tunnel's own passes end in `keep state (if-bound)`: a floating state would let in a forged packet that fits an open connection. An address rule exists only while its link is permitted. The rules are the same for a utun and for L2TP's ppp link. Not yet run on a Mac. XNU itself drops packets for a `utun` address on another interface unless forwarding is on, but not for a ppp link, and answers ARP only for the receiving interface's own addresses.
+
+The passes for local networks, direct names and other VPNs' networks are `no state`: a state would outlive the guard and keep a connection open under lockdown. Replies need no pass, since the anchor blocks nothing else inbound; a `block in` of the user's own in `/etc/pf.conf` does stop them. pf names links, not their index, so the tunnel's pass is withdrawn before its link closes, also by a daemon that finds a killed one's guard. On release the controller ends the states bound to each link it used (`pfctl -i utunN -F states`) and those to the server (`pfctl -k`); a failure is only logged. Not yet run on a Mac.
 
 With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With local network access, mDNS to `224.0.0.251` and `ff02::fb` passes, so AirPlay, AirPrint and `.local` work; AirDrop (`awdl0`) does not. After loading, the controller checks the anchor against pf's listing, that pf is enabled, and that the main ruleset still evaluates `com.apple/*`.
 
@@ -67,13 +69,13 @@ With tunnel DNS it also blocks off-tunnel ports 53, 853, 5353 and 5355. With loc
 
 As on [Linux](linux-controller.md#other-vpn-software) unless said here. Never run. Code: `macos/other_vpns.rs`, decisions in `crates/core/src/other_vpn/macos.rs`.
 
-- **Found:** every `utun` with routes in `netstat -rn` that is not the session's. macOS does not say whose it is, so each is **Other VPN (utunN)**, Tailscale's included.
-- **Guard:** per VPN, in this order: DNS ports dropped, `pass out quick on utunN inet to <network>` for each pinned network of a reachable one, then `block drop out quick on utunN all`. Before them, port 53 to its DNS servers for `user 0`, which is the forwarder and any other root process.
+- **Found:** every `utun`, `ipsec` (macOS' own IKEv2) and `ppp` link (its L2TP) with routes in `netstat -rn` that is not the session's. macOS does not say whose it is, so each is **Other VPN (utunN)**, Tailscale's included. A `ppp` link whose network service System Configuration lists as type `PPP`, sub-type `PPPoE` or `PPPSerial`, is this Mac's line to the Internet and no VPN; without a service, or if it cannot be read, it counts as one. Such a line is no local network: its other end is the provider.
+- **Guard:** per VPN, in this order: DNS ports dropped, `pass out quick on utunN inet to <network> no state` for each pinned network of a reachable one, then `block drop out quick on utunN all`. Before them, port 53 to its DNS servers for `user 0`, which is the forwarder and any other root process.
 - **Outer packets:** no pass. pf cannot match a program, and `user 0` would open every root process. A VPN whose sockets follow the routing table goes through the tunnel; one that binds to the physical interface, as Tailscale does, goes silent under a full tunnel and works beside a split one.
 - **Names:** resolver entries of its network service and `/etc/resolver` files whose servers lie in its networks. Our DNS entry claims the same names with `SupplementalMatchOrders` 1, so they reach the forwarder; mDNSResponder is not root, so its own queries to another VPN's servers are dropped.
-- **Refused at Prepare:** a `utun` that carries the Internet (`otherVpnInternet`), and one that is the primary service or claims every name (`otherDns`). Either one appearing while connected ends the session with the same code at the next full check, guard kept.
+- **Refused at Prepare:** a link that carries the Internet (`otherVpnInternet`), and one that is the primary service or claims every name (`otherDns`). Either one appearing while connected ends the session with the same code at the next full check, guard kept.
 - **IKEv2:** the selectors leave out a reachable VPN's networks. If nothing is left, Connect is refused.
-- **While connected:** each full check blocks a `utun` that was not there.
+- **While connected:** each full check blocks a link that was not there.
 
 ## Lockdown
 
@@ -89,12 +91,13 @@ then blocks everything outbound. Every pass but the lookups is `no state`, so no
 - **Boot:** pf forgets rules at a reboot; the daemon loads the anchor first thing when launchd starts it, before it recovers a session. Until then nothing of ours is enforced.
 - **Server names:** with lockdown on, endpoint names are looked up in `/etc/hosts` first, then asked of this Mac's DNS servers directly, from root's sockets bound to the primary interface, not through mDNSResponder, whose queries stay blocked.
 - **Checks:** every 5 s the daemon re-reads local networks and DNS servers and reloads the anchor if they or the setting changed, if pf's listing differs, or if pf or `com.apple/*` evaluation is off.
+- **Pause:** at most 300 s of a clock that counts sleep, looked at every second.
 - **Setting:** `/Library/Application Support/MasterVPN/lockdown.json`, root-owned, mode 0600, opened without following links. Unreadable counts as on without local networks.
 - **Off:** `SetLockdown` off, or `macos-restore-networking` (and so uninstall), which also removes the setting. CI covers on, pause, a session, SIGKILL and off in [`smoke.py`](../scripts/macos/smoke.py).
 
 ## Recovery
 
-The journal and the retained guard survive SIGKILL; after a restart the controller keeps protection until Disconnect. Root commands:
+The journal and the retained guard survive SIGKILL; after a restart the controller keeps protection until Disconnect. Host routes are recorded before they exist (`endpoint-routes`, `learned-routes`), and only those the controller makes: `route get` is asked first, another program's route that fits is used and left, one that leads elsewhere refuses the server or the name. One that cannot be removed stays recorded. Root commands:
 
 - `macos-restore-networking` removes both anchors (with their tables), their pf references, the lockdown setting, endpoint and learned routes, the forwarder's lo0 alias, DNS entry, journal, and any IKEv2/L2TP leftovers in `remote-access.json`.
 - `macos-session-active` exits 0 when idle, 1 when a session or guard exists, other codes when unknown.
@@ -126,6 +129,8 @@ Everything so far ran only on CI runners.
 7. Split routing with protection; the mDNS passes.
 8. Names: that learned routes follow network changes. CI shows mDNSResponder using the forwarder and pf's `user 0` passing only the controller's direct queries.
 9. IKEv2, L2TP, PPTP and SSTP: see [IKEv2, L2TP, PPTP and SSTP](remote-access.md#macos).
-10. Other VPN software: detection, the pf rules and the order of DNS entries, beside Tailscale and the WireGuard app.
+10. Other VPN software: detection, the pf rules and the order of DNS entries, beside Tailscale, the WireGuard app and macOS' own IKEv2 and L2TP. A PPPoE uplink: Connect with every engine, the server's route through it, an L2TP VPN over it, and no `ppp` network under **Allow local network**.
+    Host routes: `route get` flags for a route of another program's, and what `route delete` says for a missing one.
 11. The tunnel address rule: from a second host on the LAN, packets for the tunnel's address (IPv4 and IPv6, a TCP connection open through the tunnel among them) and ARP for it get no answer, with Internet Sharing on too. The Mac still reaches its own tunnel address as it does without the guard. Open connections survive a reconnect that keeps the same `utun` number.
+    No connection to a local network, a direct name or another VPN's network outlives Disconnect under lockdown, and they work without state.
 12. OpenVPN: everything above against a real server, IPv6 transport, and a network change while the socket is bound. CI builds the dylib and connects over UDP and TCP to a local OpenVPN 2 server.

@@ -178,12 +178,14 @@ class Application:
         self.sockets = {}
 
     @staticmethod
-    def create(kind, host, mark=None):
+    def create(kind, host, mark=None, link=None):
         made = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET,
                              socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM)
         made.settimeout(1.5)
         if mark is not None:
             made.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+        if link is not None:
+            made.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, link.encode())
         return made
 
     @staticmethod
@@ -200,8 +202,8 @@ class Application:
         with self.create("udp", "127.0.0.1") as made:
             return {"mark": made.getsockopt(socket.SOL_SOCKET, socket.SO_MARK)}
 
-    def probe(self, kind, host, port, mark=None):
-        with self.create(kind, host, mark) as made:
+    def probe(self, kind, host, port, mark=None, link=None):
+        with self.create(kind, host, mark, link) as made:
             return self.exchange(made, kind, host, port)
 
     def open(self, host, port):
@@ -759,6 +761,9 @@ def case_unknown_vpn():
             uses("unknown-vpn.tunnel-only-app", tunnelled, "tunnel", {4: WIDE[4]})
             result = probe(tunnelled, OTHER_FAR)
             row("unknown-vpn.tunnel-only-app.its-network", set(result[1]) <= {"tunnel"}, show(result))
+            # Bound to that VPN's interface no route decides: only the guard can stop it.
+            result = probe(tunnelled, OTHER_FAR, link=OTHER)
+            row("unknown-vpn.tunnel-only-app.its-interface", "exit" not in result[0] and not result[1], show(result))
         disconnect()
     finally:
         WIRES.links.pop("other", None)

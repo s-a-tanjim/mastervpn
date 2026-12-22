@@ -42,7 +42,6 @@
 //! starts once the utun is configured, relays to the server's (or the
 //! replacement) DNS servers, and is the only one published.
 use super::{
-    commands::is_utun,
     guard::{self, Guard, GuardError, Names, Policy, Scope},
     names::{self, MacHost},
     net,
@@ -396,13 +395,13 @@ impl MacOpenVpn {
         if offer.state != 1 {
             return Ok(());
         }
-        // Asked before any tunnel route exists; a utun (ours or another
+        // Asked before any tunnel route exists; a tunnel (ours or another
         // VPN's) is never a way out.
         let interface = net::route_to(target.address().ip())
             .await
             .map_err(|_| FailureCode::Transport)?
             .map(|route| route.interface)
-            .filter(|interface| !is_utun(interface))
+            .filter(|interface| !net::carried_by_tunnel(interface))
             .ok_or(FailureCode::Transport)?;
         let index = net::interface_index(&interface).map_err(|_| FailureCode::Transport)?;
         let default = net::default_route(target.address().is_ipv6())

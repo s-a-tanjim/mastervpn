@@ -70,8 +70,8 @@ pub(super) struct Record {
 
 /// What recovery needs to remove an IKEv2, L2TP or PPTP session's own
 /// objects: the link, the IPsec state of its request id, and its helper
-/// processes, each identified by PID and start time so a reused PID is
-/// never signalled.
+/// processes, each identified by PID, start time and program so a reused PID
+/// is never signalled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RemoteRecord {
@@ -88,6 +88,10 @@ pub(super) struct ChildRecord {
     pub pid: u32,
     /// Clock ticks after boot, from /proc/<pid>/stat field 22.
     pub start_time: u64,
+    /// The program's file, which keeps its number while it runs, also after
+    /// a package replaced it.
+    pub program_device: u64,
+    pub program_inode: u64,
 }
 
 impl RemoteRecord {

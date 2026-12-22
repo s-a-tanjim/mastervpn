@@ -120,10 +120,12 @@ describe("other VPNs", () => {
   });
 
   it("under a number macOS gives out again stay blocked automatically", () => {
-    const known: KnownVpn[] = [
-      { program: "unknown", interface: "utun4", reachable: true },
-    ];
-    expect(wantedUnattended(host([vpn("utun4")]), [], known, true)).toEqual([]);
+    for (const name of ["utun4", "ipsec0", "ppp0"]) {
+      const known: KnownVpn[] = [
+        { program: "unknown", interface: name, reachable: true },
+      ];
+      expect(wantedUnattended(host([vpn(name)]), [], known, true)).toEqual([]);
+    }
   });
 
   it("are asked for only as far as the controller takes them", () => {

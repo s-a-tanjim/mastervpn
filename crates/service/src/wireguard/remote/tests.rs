@@ -1,6 +1,6 @@
 use super::*;
 use crate::wireguard::{journal::tests::Directory, tests::FakeBackend};
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, os::unix::fs::MetadataExt, rc::Rc};
 
 const SERVER: &str = "203.0.113.10";
 
@@ -20,6 +20,8 @@ impl Engine for FakeEngine {
         Ok(vec![ChildRecord {
             pid: 4_194_301,
             start_time: 1,
+            program_device: 1,
+            program_inode: 1,
         }])
     }
     async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
@@ -80,6 +82,7 @@ fn host(protocol: RemoteProtocol, directory: &Directory) -> Host<FakeEngine, Fak
         guard_armed: false,
         sign_in: None,
         signing_in: false,
+        routes_checked: None,
     }
 }
 
@@ -913,6 +916,37 @@ fn the_family_needs_its_user_and_an_ipv4_server_and_dtls_only_when_asked() {
     }
 }
 
+#[tokio::test]
+async fn a_recorded_helper_is_ended_only_while_it_runs_its_program() {
+    let mut child = std::process::Command::new("/usr/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let file = std::fs::metadata("/usr/bin/sleep").unwrap();
+    let record = ChildRecord {
+        pid: child.id(),
+        start_time: helpers::start_time(child.id()).unwrap(),
+        program_device: file.dev(),
+        program_inode: file.ino(),
+    };
+    for other in [
+        ChildRecord {
+            program_inode: record.program_inode + 1,
+            ..record
+        },
+        ChildRecord {
+            start_time: record.start_time + 1,
+            ..record
+        },
+    ] {
+        helpers::terminate(other).await.unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+    }
+    // Nobody has reaped it when this returns.
+    helpers::terminate(record).await.unwrap();
+    assert!(!child.wait().unwrap().success());
+}
+
 mod sign_in {
     use super::*;
     use std::sync::Arc;
@@ -972,6 +1006,7 @@ mod sign_in {
             guard_armed: false,
             sign_in,
             signing_in: false,
+            routes_checked: None,
         };
         host.prepare(1000, Uuid::new_v4(), &profile())
             .await
@@ -1043,6 +1078,30 @@ mod sign_in {
             assert_eq!(host.backend.guard_state, Some(None));
             host.reconcile(true).await.unwrap();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vpn_that_takes_the_internet_meanwhile_ends_the_sign_in_within_a_second() {
+        let directory = Directory::new();
+        let sign_in = sites();
+        let (mut host, _) = waiting(&directory, Ok(page()), Some(sign_in.clone())).await;
+        let checks = |host: &Host<_, FakeBackend>| {
+            let history = &host.backend.history;
+            history.iter().filter(|s| **s == "routes_available").count()
+        };
+        assert!(!host.negotiate().await.unwrap());
+        let before = checks(&host);
+        // Looks between two checks read nothing.
+        tokio::time::advance(Duration::from_millis(900)).await;
+        assert!(!host.negotiate().await.unwrap());
+        assert_eq!(checks(&host), before);
+        host.backend.fail_at = Some("routes_available");
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(host.negotiate().await.is_err());
+        assert!(!sign_in.waiting());
+        assert_eq!(host.backend.guard_state, Some(None));
+        host.backend.fail_at = None;
+        host.reconcile(true).await.unwrap();
     }
 
     #[tokio::test]

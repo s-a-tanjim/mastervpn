@@ -717,6 +717,8 @@ fn schemas_nine_and_ten_track_remote_access_links_helpers_and_dns() {
     let child = ChildRecord {
         pid: 4242,
         start_time: 99,
+        program_device: 1,
+        program_inode: 2,
     };
     journal.record_child(child).unwrap();
     drop(journal);

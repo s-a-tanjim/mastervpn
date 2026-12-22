@@ -959,6 +959,37 @@ fn rules_for_apps_are_foreign_without_their_session_and_exact() {
 }
 
 #[test]
+fn only_the_sessions_own_helper_route_is_its_rule() {
+    let table = table_id(Uuid::from_u128(7)).get();
+    let route = HelperRoute {
+        uid: 990,
+        server: "203.0.113.10".parse().unwrap(),
+    };
+    let foreign = |expected, present: HelperRoute| {
+        let mut rules = default_rules(AddressFamily::Inet);
+        rules.push(present.message());
+        !accepted(
+            rules
+                .iter()
+                .filter(|rule| !session_rule(rule, table, expected, None)),
+            true,
+        )
+    };
+    assert!(!foreign(Some(route), route));
+    // An engine without such a helper has none.
+    assert!(foreign(None, route));
+    for other in [
+        HelperRoute { uid: 0, ..route },
+        HelperRoute {
+            server: "203.0.113.11".parse().unwrap(),
+            ..route
+        },
+    ] {
+        assert!(foreign(Some(route), other));
+    }
+}
+
+#[test]
 fn a_helpers_route_is_recognised_only_as_it_was_made() {
     type Alter = fn(&mut RuleMessage);
     let route = HelperRoute {

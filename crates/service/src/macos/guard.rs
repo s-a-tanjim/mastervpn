@@ -19,7 +19,8 @@ use super::{
 };
 pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
 use crate::guard_macos::{
-    evaluates_anchor, family, normalise, render, write_basic_rules, write_bonjour_rules,
+    evaluates_anchor, family, hosts_with_state, normalise, render, without_tunnel,
+    write_basic_rules, write_bonjour_rules,
 };
 use crate::names::{
     darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE, parse_table, table_file},
@@ -81,6 +82,8 @@ pub(super) struct Guard {
     policy: Policy,
     /// The links permitted.
     tunnels: Vec<Tunnel>,
+    /// Every link this session was permitted, for the states left on them.
+    used: BTreeSet<String>,
     /// What pf reported for the anchor right after we loaded it. pf expands
     /// and normalises rules, so the listing is compared with itself, never with
     /// the text we wrote.
@@ -98,6 +101,7 @@ impl Guard {
             directory: directory.to_path_buf(),
             policy: policy.clone(),
             tunnels: Vec::new(),
+            used: BTreeSet::new(),
             loaded: String::new(),
             domains: None,
         };
@@ -199,6 +203,8 @@ impl Guard {
         {
             return Err(io::Error::other("not a tunnel with an address"));
         }
+        self.used
+            .extend(tunnels.iter().map(|tunnel| tunnel.interface.clone()));
         self.tunnels = tunnels;
         self.policy.dns_only = dns_only;
         self.load().await
@@ -226,11 +232,19 @@ impl Guard {
         self.load().await
     }
 
+    /// Before a link is closed: pf matches it by name, and the next program
+    /// that asks for a tunnel may be given the same one. After a failure the
+    /// link is still permitted, and the next call tries again.
     pub(super) async fn revoke_tunnel(&mut self) -> io::Result<()> {
-        if !std::mem::take(&mut self.tunnels).is_empty() {
-            self.load().await?;
+        if self.tunnels.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let tunnels = std::mem::take(&mut self.tunnels);
+        let revoked = self.load().await;
+        if revoked.is_err() {
+            self.tunnels = tunnels;
+        }
+        revoked
     }
 
     /// The anchor still lists exactly what pf reported when we loaded it, pf
@@ -251,8 +265,57 @@ impl Guard {
     }
 
     pub(super) async fn release(self) -> io::Result<()> {
-        remove_owned(&self.directory).await
+        remove_owned(&self.directory).await?;
+        end_link_states(&self.used).await;
+        Ok(())
     }
+}
+
+/// Takes the tunnel's passes out of a guard that a stopped daemon left. Its
+/// utun went with it, and the number is free for another VPN.
+pub(super) async fn revoke_left_tunnel(directory: &Path) -> io::Result<()> {
+    let path = directory.join(RULES_FILE);
+    let (rules, links) = without_tunnel(&std::fs::read_to_string(&path)?);
+    if links.is_empty() {
+        return Ok(());
+    }
+    write_private(&path, &rules)?;
+    let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path.to_string_lossy()]).await?;
+    if !loaded.success {
+        return Err(commands::failed("pfctl -f", &loaded));
+    }
+    end_link_states(&links).await;
+    Ok(())
+}
+
+/// Ends the states bound to the session's own links. `pfctl -F states` does
+/// not look at an anchor: only the interface keeps it to these.
+async fn end_link_states(links: &BTreeSet<String>) {
+    for link in links {
+        log_left_states(run(PFCTL, &["-i", link, "-F", "states"]).await);
+    }
+}
+
+/// Ends the states to the servers that `rules` let out, whichever rule made
+/// them: pf on a Mac ends states by address only.
+async fn end_host_states(rules: &str) {
+    for host in hosts_with_state(rules) {
+        let anywhere = if host.is_ipv4() { "0.0.0.0/0" } else { "::/0" };
+        log_left_states(run(PFCTL, &["-k", anywhere, "-k", &host.to_string()]).await);
+    }
+}
+
+/// The rules are gone either way; a state that stays ends by its timeout.
+fn log_left_states(ended: io::Result<commands::Output>) {
+    let error = match ended {
+        Ok(output) if output.success => return,
+        Ok(output) => commands::failed("pfctl", &output),
+        Err(error) => error,
+    };
+    crate::log_warn!(
+        "firewall",
+        "Connections of the last session could not be ended in pf: {error}"
+    );
 }
 
 fn tables(sets: &GuardSets) -> [(&'static str, &[IpAddr]); 3] {
@@ -301,8 +364,12 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     if !flushed.success {
         return Err(commands::failed("pfctl -F", &flushed));
     }
+    let rules = directory.join(RULES_FILE);
+    if let Ok(rules) = std::fs::read_to_string(&rules) {
+        end_host_states(&rules).await;
+    }
     return_pf_reference(&directory.join(TOKEN_FILE)).await;
-    let _ = std::fs::remove_file(directory.join(RULES_FILE));
+    let _ = std::fs::remove_file(rules);
     for table in [TUNNEL_TABLE, DIRECT_TABLE, DNS_TABLE] {
         let _ = std::fs::remove_file(directory.join(format!("table-{table}")));
     }

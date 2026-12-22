@@ -764,6 +764,21 @@ impl GuardPolicy {
                 );
             }
         }
+        // Before the other VPNs' passes, whichever of them the route chose.
+        if self.app_mode() == Some(AppMode::TunnelOnly) {
+            for vpn in &self.other_vpns {
+                for link in other_vpn_links(vpn) {
+                    rule(
+                        "app-other-vpn",
+                        vec![
+                            equal(meta("mark"), json!(TUNNEL_ONLY_MARK)),
+                            link,
+                            json!({"drop": null}),
+                        ],
+                    );
+                }
+            }
+        }
         for (tag, expressions) in self.other_vpn_rules() {
             rule(tag, expressions);
         }
@@ -896,7 +911,8 @@ impl GuardPolicy {
     /// noted, and passes only while the session has its tunnel: until then, a
     /// sign-in window included, the app is blocked like everything else. A
     /// tunnel-only app's packet that did not leave through the tunnel goes
-    /// nowhere but to the networks left reachable.
+    /// nowhere but to the local networks left reachable; those of other VPNs
+    /// were dropped before.
     fn app_mark_rules(&self, id: Uuid, index: Option<u32>) -> Vec<(&'static str, Vec<Value>)> {
         let Some(apps) = &self.app_rules else {
             return Vec::new();
@@ -1225,9 +1241,7 @@ impl GuardPolicy {
 
     /// Other VPNs, after the DNS drops: a reachable one takes what it routed
     /// at Connect, on the interface it had then; nothing else leaves through
-    /// any of them, whatever a later rule accepts. It is dropped by name,
-    /// which holds for an interface made anew, and by index, which holds for
-    /// one renamed.
+    /// any of them, whatever a later rule accepts.
     ///
     /// Tailscale's own encrypted packets leave outside the tunnel. A mark
     /// proves nothing (CAP_NET_RAW is enough to set one), so the socket must
@@ -1255,10 +1269,7 @@ impl GuardPolicy {
                     ));
                 }
             }
-            for link in [
-                equal(meta("oifname"), json!(vpn.interface)),
-                equal(meta("oif"), json!(vpn.index)),
-            ] {
+            for link in other_vpn_links(vpn) {
                 rules.push(("other-vpn-blocked", vec![link, json!({"drop": null})]));
             }
         }
@@ -1450,6 +1461,15 @@ impl GuardPolicy {
 }
 
 const OTHER_VPN_SET: &str = "other_vpn";
+
+/// Matches on another VPN's interface: by name, which holds for one made anew,
+/// and by index, which holds for one renamed.
+fn other_vpn_links(vpn: &OtherVpn) -> [Value; 2] {
+    [
+        equal(meta("oifname"), json!(vpn.interface)),
+        equal(meta("oif"), json!(vpn.index)),
+    ]
+}
 
 /// The set of one VPN's pinned networks, by its place in the policy: an
 /// interface name may hold bytes a set name may not.

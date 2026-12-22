@@ -15,7 +15,10 @@ use super::{
         standing::{StandingGuard, StandingPolicy},
     },
 };
-use crate::lockdown::{self as setting, Settings};
+use crate::{
+    clock::boot_time,
+    lockdown::{self as setting, Pause, Settings, next_check},
+};
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
     io,
@@ -25,7 +28,7 @@ use std::{
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::sync::Notify;
 
 /// How often the standing guard is checked and local networks and DNS
 /// servers read again.
@@ -47,7 +50,7 @@ struct State {
     settings: Option<Settings>,
     /// A session's own guard is armed and decides.
     session: bool,
-    paused_until: Option<Instant>,
+    pause: Option<Pause>,
     enforced: bool,
 }
 
@@ -74,7 +77,7 @@ fn saved_settings(directory: &Path) -> Option<Settings> {
 
 impl State {
     fn paused(&self) -> bool {
-        self.paused_until.is_some_and(|end| Instant::now() < end)
+        self.pause.is_some_and(|pause| !pause.over(boot_time()))
     }
 
     fn guard(&mut self) -> io::Result<&mut StandingGuard> {
@@ -160,18 +163,15 @@ pub(super) fn check_now() {
 /// the guard back if anything changed it.
 async fn maintain() {
     loop {
-        let wait = state().paused_until.map_or(CHECK_INTERVAL, |end| {
-            end.saturating_duration_since(Instant::now())
-                .min(CHECK_INTERVAL)
-        });
+        let pause = state().pause;
         tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+            () = next_check(pause, CHECK_INTERVAL, boot_time) => {}
             () = WAKE.notified() => {}
         }
         let mut state = state();
-        let pause_ended = state.paused_until.is_some() && !state.paused();
+        let pause_ended = state.pause.is_some() && !state.paused();
         if pause_ended {
-            state.paused_until = None;
+            state.pause = None;
             crate::log_info!(
                 "lockdown",
                 "The pause ended; blocking traffic without VPN again."
@@ -210,10 +210,10 @@ async fn maintain() {
 pub(crate) fn status() -> Option<LockdownStatus> {
     let state = state();
     state.directory.as_ref()?;
-    let paused_seconds = state.settings.and(state.paused_until).and_then(|end| {
-        let left = end.saturating_duration_since(Instant::now());
-        (!left.is_zero()).then(|| left.as_secs_f64().ceil() as u32)
-    });
+    let paused_seconds = state
+        .settings
+        .and(state.pause)
+        .and_then(|pause| pause.seconds_left(boot_time()));
     Some(LockdownStatus {
         enabled: state.settings.is_some(),
         allow_lan: state.settings.is_some_and(|settings| settings.allow_lan),
@@ -255,7 +255,7 @@ pub(crate) fn set(enabled: bool, allow_lan: bool) -> io::Result<()> {
     } else {
         setting::clear(&directory)?;
         state.settings = None;
-        state.paused_until = None;
+        state.pause = None;
     }
     crate::log_info!(
         "lockdown",
@@ -281,11 +281,12 @@ pub(crate) fn pause(seconds: u32) -> io::Result<()> {
     if state.settings.is_none() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    state.paused_until =
-        (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
     if seconds > 0 {
+        let pause = Pause::begin(seconds, boot_time());
+        state.pause = Some(pause.ok_or(io::ErrorKind::TimedOut)?);
         crate::log_info!("lockdown", "Traffic without VPN allowed for {seconds} s.");
     } else {
+        state.pause = None;
         crate::log_info!("lockdown", "The pause was ended early.");
     }
     apply_change(&mut state);

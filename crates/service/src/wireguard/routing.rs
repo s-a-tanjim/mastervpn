@@ -85,7 +85,7 @@ pub(super) struct AppRoutes {
     pub ipv4: bool,
     pub ipv6: bool,
     /// What a tunnel-only app reaches as every other app does: the local
-    /// networks and those of other VPNs left reachable.
+    /// networks. Those of other VPNs left reachable go to the tunnel.
     pub thrown: Vec<IpNet>,
 }
 
@@ -133,6 +133,11 @@ impl HelperRoute {
             RuleAttribute::Protocol(PROTOCOL),
         ];
         message
+    }
+
+    /// Whether `rule` is exactly this helper's route.
+    fn owns(self, rule: &RuleMessage) -> bool {
+        Self::read(rule) == Some(self)
     }
 
     /// The helper's route a rule is; `None` for a rule that says anything
@@ -183,6 +188,8 @@ pub(super) struct Inventory {
 pub(super) struct LinuxRoutes {
     handle: Handle,
     cancellation: watch::Receiver<bool>,
+    /// The session's own helper's route. Every other one is a foreign rule.
+    helper: Option<HelperRoute>,
 }
 
 impl LinuxRoutes {
@@ -190,7 +197,13 @@ impl LinuxRoutes {
         Self {
             handle,
             cancellation,
+            helper: None,
         }
+    }
+
+    pub fn with_helper(mut self, helper: Option<HelperRoute>) -> Self {
+        self.helper = helper;
+        self
     }
 
     async fn bounded<T>(
@@ -266,8 +279,8 @@ impl LinuxRoutes {
             .await
     }
 
-    /// Whether a session may start beside the rules and routes in place.
-    /// `apps`: whether it sets apps apart.
+    /// Whether a session may start, or wait for its server, beside the rules
+    /// and routes in place. `apps`: whether it sets apps apart.
     pub async fn available(
         &self,
         table: u32,
@@ -286,8 +299,13 @@ impl LinuxRoutes {
         for (version, family) in families() {
             let routes = self.routes(family, true).await?;
             let rules = self.rules(version, true).await?;
-            let foreign = foreign_rules(rules.iter(), ipsec_idle(&routes))
-                .ok_or(EngineError::RoutingConflict)?;
+            let foreign = foreign_rules(
+                rules
+                    .iter()
+                    .filter(|rule| !self.helper.is_some_and(|helper| helper.owns(rule))),
+                ipsec_idle(&routes),
+            )
+            .ok_or(EngineError::RoutingConflict)?;
             // All of Tailscale's rules or none: a part is not its set.
             if foreign.iter().any(|(set, _)| *set == RuleSet::Tailscale)
                 && !holds_tailscale(&foreign)
@@ -546,11 +564,9 @@ impl LinuxRoutes {
             // Tailscale's own rules may come and go: whatever they divert, the
             // guard lets out only what it pinned.
             if foreign_rules(
-                rules.iter().filter(|rule| {
-                    !owns_rule(rule, table)
-                        && HelperRoute::read(rule).is_none()
-                        && !apps.is_some_and(|apps| owns_app_rule(rule, apps.mode))
-                }),
+                rules
+                    .iter()
+                    .filter(|rule| !session_rule(rule, table, self.helper, apps)),
                 ipsec_idle(&all_routes),
             )
             .is_none()
@@ -1354,6 +1370,18 @@ impl RuleView {
             },
         })
     }
+}
+
+/// Whether the connected session itself put `rule` in place.
+fn session_rule(
+    rule: &RuleMessage,
+    table: u32,
+    helper: Option<HelperRoute>,
+    apps: Option<&AppRoutes>,
+) -> bool {
+    owns_rule(rule, table)
+        || helper.is_some_and(|helper| helper.owns(rule))
+        || apps.is_some_and(|apps| owns_app_rule(rule, apps.mode))
 }
 
 /// Whether cleanup removes the rule: the session's own, and a helper's

@@ -185,6 +185,12 @@ async fn recover(
             Ok((Protocol::WireGuard, ConnectionManager::default()))
         }
         startup => {
+            if let Err(error) = guard::revoke_left_tunnel(directory).await {
+                crate::log_error!(
+                    "firewall",
+                    "The last session's tunnel could not be taken out of the traffic guard: {error}"
+                );
+            }
             let record = match startup {
                 Startup::Recover(record) => record,
                 _ => {

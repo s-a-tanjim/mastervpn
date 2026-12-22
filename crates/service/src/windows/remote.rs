@@ -36,7 +36,8 @@
 //! it up and removes the same pieces.
 use super::{
     names::{self, WinHost},
-    net, other_vpns, ras,
+    net, other_vpns,
+    ras::{self, PublishedDns},
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
 };
@@ -153,6 +154,8 @@ pub struct WindowsRemote {
     dial: Option<ras::Dial>,
     link: Option<Link>,
     guard: Option<Guard>,
+    /// The DNS servers set on the tunnel's interface, until they are gone.
+    dns: Option<PublishedDns>,
     /// The server's address, kept for every retry of the session.
     server: Option<IpAddr>,
     target: Option<DialTarget>,
@@ -175,6 +178,7 @@ impl WindowsRemote {
             dial: None,
             link: None,
             guard: None,
+            dns: None,
             server: None,
             target: None,
             protocol: None,
@@ -477,14 +481,17 @@ impl WindowsRemote {
                     .await
                     .map_err(logged)?,
             );
-            net::set_dns(luid, &[IpAddr::V4(names::LISTEN)]).map_err(failed)?;
+            self.dns = Some(PublishedDns::set(luid, &[IpAddr::V4(names::LISTEN)]).map_err(failed)?);
         } else if !replacement.is_empty() {
-            net::set_dns(luid, &servers).map_err(failed)?;
+            self.dns = Some(PublishedDns::set(luid, &servers).map_err(failed)?);
+        }
+        if let Some(dns) = &self.dns {
+            dns.confirm().await.map_err(failed)?;
         }
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid, &yielded.dns_only())
+            .permit_tunnel(luid, &projected, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         let priming = self.domains.clone().map(names::prime);
         self.link = Some(Link {
@@ -593,9 +600,8 @@ impl WindowsRemote {
                 return Ok(Event::Verified(Verification {
                     tunnel_established: true,
                     routes_verified: true,
-                    // DNS is set on the interface and off-tunnel DNS is
-                    // blocked by the guard; reading resolver state back is
-                    // future work, as for OpenVPN.
+                    // Read back when it was set; off-tunnel DNS is blocked by
+                    // the guard.
                     dns_verified: true,
                     ipv6_verified: true,
                     protection: ProtectionState::Enforcing,
@@ -647,12 +653,18 @@ impl WindowsRemote {
 
     /// Remove owned connection resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
-        self.remove_connection().await?;
-        // Learned direct routes are on the physical interface.
-        names::remove_owned(&self.directory)?;
+        // Before anything that can fail: Windows may give the interface's
+        // LUID to the next connection.
         if let Some(guard) = self.guard.as_mut() {
             guard.revoke_tunnel()?;
         }
+        self.remove_connection().await?;
+        if let Some(dns) = &self.dns {
+            dns.confirm_gone()?;
+            self.dns = None;
+        }
+        // Learned direct routes are on the physical interface.
+        names::remove_owned(&self.directory)?;
         if release_protection {
             // Without a guard object (a restarted service), only filters remain.
             super::lockdown::release_session(self.guard.take())?;

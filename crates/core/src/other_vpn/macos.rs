@@ -1,20 +1,70 @@
-//! Other VPN software on macOS. Every tunnel is a `utun` whose number says
-//! nothing about its owner, and only root or an entitled network extension
-//! makes one, so a tunnel is told by its routes alone and never named.
+//! Other VPN software on macOS. A tunnel is a `utun`, an `ipsec` (macOS' own
+//! IKEv2) or a `ppp` link, unless System Configuration says the link is a
+//! PPPoE or modem line ([`Uplinks`]). The number says nothing about its owner,
+//! and only root or an entitled network extension makes one, so a tunnel is
+//! told by its routes alone and never named.
 use super::{Conflict, Detected, Link, LinkRoute, MAIN_TABLE, OtherVpnProgram, too_wide};
 use crate::policy::RoutePlan;
 use ipnet::IpNet;
-use std::{fs, io, net::IpAddr};
+use std::{collections::BTreeSet, fs, io, net::IpAddr};
 
+/// By the name alone, so a PPPoE or modem line counts too.
 pub fn is_tunnel(interface: &str) -> bool {
-    interface
-        .strip_prefix("utun")
-        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    ["utun", "ipsec", "ppp"]
+        .iter()
+        .filter_map(|kind| interface.strip_prefix(kind))
+        .any(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The utuns among `links` with networks of their own. Unlike on Linux one
+/// A network service as System Configuration describes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Service {
+    /// `InterfaceName` of its `IPv4`, `IPv6` and `PPP` state.
+    pub links: Vec<String>,
+    /// `Type` and `SubType` of its configured `Interface`.
+    pub kind: Option<String>,
+    pub subtype: Option<String>,
+}
+
+/// The `ppp` links that are this Mac's line to the Internet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Uplinks(BTreeSet<String>);
+
+impl Uplinks {
+    /// A link counts only if every service that names it dials PPPoE or a
+    /// modem. Without a service, or with a type that could not be read, it
+    /// stays a tunnel.
+    pub fn of(services: &[Service]) -> Self {
+        let dials = |service: &&Service| {
+            service.kind.as_deref() == Some("PPP")
+                && matches!(service.subtype.as_deref(), Some("PPPoE" | "PPPSerial"))
+        };
+        let (lines, others): (Vec<_>, Vec<_>) = services.iter().partition(dials);
+        let links = |services: Vec<&Service>| -> BTreeSet<String> {
+            services
+                .into_iter()
+                .flat_map(|service| service.links.iter().cloned())
+                .collect()
+        };
+        let others = links(others);
+        Self(
+            links(lines)
+                .into_iter()
+                .filter(|link| link.starts_with("ppp") && !others.contains(link))
+                .collect(),
+        )
+    }
+
+    /// [`is_tunnel`], but for these links.
+    pub fn is_tunnel(&self, interface: &str) -> bool {
+        is_tunnel(interface) && !self.0.contains(interface)
+    }
+}
+
+/// The tunnels among `links` with networks of their own. Unlike on Linux one
 /// that carries the Internet is listed, as too wide: a session needs the
-/// physical default route, so it is no uplink.
+/// physical default route, so it is no uplink. `routes` leave out those of
+/// [`Uplinks`].
 pub fn detect(links: &[Link], routes: &[LinkRoute]) -> Vec<Detected> {
     let mut found: Vec<Detected> = links
         .iter()
@@ -50,10 +100,10 @@ pub fn route(index: u32, destination: IpNet) -> LinkRoute {
     }
 }
 
-/// The networks on utuns in a `netstat -rn` listing of one family, with their
-/// interface. `None` when a utun's route cannot be read, so that none is ever
+/// The networks on tunnels in a `netstat -rn` listing of one family, with their
+/// interface. `None` when a tunnel's route cannot be read, so that none is ever
 /// overlooked.
-pub fn listed_routes(listing: &str, ipv4: bool) -> Option<Vec<(String, IpNet)>> {
+pub fn listed_routes(listing: &str, ipv4: bool, uplinks: &Uplinks) -> Option<Vec<(String, IpNet)>> {
     let mut found = Vec::new();
     for line in listing.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -63,7 +113,7 @@ pub fn listed_routes(listing: &str, ipv4: bool) -> Option<Vec<(String, IpNet)>> 
         };
         // `I`: only sockets bound to the interface. `W`: a copy of a network's
         // route for one peer.
-        if !is_tunnel(interface) || flags.contains(['I', 'W']) {
+        if !uplinks.is_tunnel(interface) || flags.contains(['I', 'W']) {
             continue;
         }
         let network = listed_network(destination, flags.contains('H'), ipv4)?;
@@ -157,10 +207,14 @@ pub fn service_resolver(
     matched: Vec<String>,
     search: Vec<String>,
     primary: bool,
+    uplinks: &Uplinks,
 ) -> Option<Resolver> {
     let domains = if !matched.is_empty() {
         matched
-    } else if interface.as_deref().is_some_and(is_tunnel) {
+    } else if interface
+        .as_deref()
+        .is_some_and(|name| uplinks.is_tunnel(name))
+    {
         let all = primary.then(String::new);
         search.into_iter().chain(all).collect()
     } else {
@@ -285,9 +339,114 @@ mod tests {
         assert_eq!(found[0].interface, "utun4");
         assert_eq!(found[0].program, OtherVpnProgram::Unknown);
         assert!(!found[0].too_wide && takes_all(&found).is_none());
-        for bad in ["utun", "utun4x", "tun4", "ipsec0"] {
+        for bad in ["utun", "utun4x", "tun4", "ipsec", "ipsec-0", "ppp", "xppp0"] {
             assert!(!is_tunnel(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_systems_own_vpns_are_other_vpns_too() {
+        // IKEv2 for one network, and L2TP that takes the Internet.
+        let listing = "\
+default            192.0.2.1          UGScg                 en0
+198.51.100         ipsec0             USc                 ipsec0
+203.0.113.9        203.0.113.9        UH                  ipsec0
+";
+        let routes = listed_routes(listing, true, &Uplinks::default()).unwrap();
+        assert_eq!(
+            routes,
+            [("ipsec0".into(), "198.51.100.0/24".parse().unwrap())]
+        );
+        let found = detect(&[link(7, "ipsec0")], &[to(7, "198.51.100.0/24")]);
+        assert_eq!(found[0].interface, "ipsec0");
+        assert_eq!(conflict(&found, &[]), None);
+
+        let listing = "\
+default            198.51.100.1       UGScg                ppp0
+default            192.0.2.1          UGScIg                en0
+198.51.100.1       198.51.100.7       UH                   ppp0
+";
+        let routes: Vec<_> = listed_routes(listing, true, &Uplinks::default())
+            .unwrap()
+            .into_iter()
+            .map(|(_, network)| route(8, network))
+            .collect();
+        assert_eq!(routes.len(), 2);
+        let found = detect(&[link(8, "ppp0")], &routes);
+        assert_eq!(conflict(&found, &[]), Some(Conflict::OtherInternet));
+        // Its DNS counts as a tunnel's.
+        assert!(
+            service_resolver(
+                Some("ipsec0".into()),
+                vec!["198.51.100.53".parse().unwrap()],
+                Vec::new(),
+                Vec::new(),
+                true,
+                &Uplinks::default(),
+            )
+            .unwrap()
+            .answers_all()
+        );
+    }
+
+    fn service(link: &str, kind: &str, subtype: &str) -> Service {
+        Service {
+            links: vec![link.into()],
+            kind: Some(kind.into()),
+            subtype: (!subtype.is_empty()).then(|| subtype.into()),
+        }
+    }
+
+    #[test]
+    fn only_a_line_the_system_dials_is_no_tunnel() {
+        for subtype in ["PPPoE", "PPPSerial"] {
+            let uplinks = Uplinks::of(&[service("ppp0", "PPP", subtype)]);
+            assert!(!uplinks.is_tunnel("ppp0"), "{subtype}");
+            assert!(uplinks.is_tunnel("ppp1") && uplinks.is_tunnel("utun4"));
+        }
+        for (kind, subtype) in [
+            ("PPP", "L2TP"),
+            ("PPP", "PPTP"),
+            ("PPP", ""),
+            ("VPN", "PPPoE"),
+        ] {
+            let uplinks = Uplinks::of(&[service("ppp0", kind, subtype)]);
+            assert!(uplinks.is_tunnel("ppp0"), "{kind} {subtype}");
+        }
+        // No service, no readable type, or another kind of link.
+        assert!(Uplinks::of(&[]).is_tunnel("ppp0"));
+        let unread = Service {
+            links: vec!["ppp0".into()],
+            ..Default::default()
+        };
+        assert!(Uplinks::of(std::slice::from_ref(&unread)).is_tunnel("ppp0"));
+        assert!(Uplinks::of(&[service("ipsec0", "PPP", "PPPoE")]).is_tunnel("ipsec0"));
+        // One service that is no such line is enough.
+        assert!(Uplinks::of(&[service("ppp0", "PPP", "PPPoE"), unread]).is_tunnel("ppp0"));
+    }
+
+    #[test]
+    fn a_pppoe_line_is_no_vpn_and_one_over_it_still_is() {
+        let uplinks = Uplinks::of(&[service("ppp0", "PPP", "PPPoE")]);
+        let listing = "\
+default            198.51.100.1       UGScg                ppp0
+198.51.100.1       198.51.100.7       UH                   ppp0
+203.0.113          ppp1               USc                  ppp1
+";
+        assert_eq!(
+            listed_routes(listing, true, &uplinks).unwrap(),
+            [("ppp1".into(), "203.0.113.0/24".parse().unwrap())]
+        );
+        // Its DNS servers are this Mac's ordinary ones.
+        let own = service_resolver(
+            Some("ppp0".into()),
+            vec!["198.51.100.53".parse().unwrap()],
+            Vec::new(),
+            Vec::new(),
+            true,
+            &uplinks,
+        );
+        assert_eq!(own, None);
     }
 
     #[test]
@@ -321,7 +480,7 @@ default            link#20            UCSIg               utun4
 198.51.100         utun4              USc                 utun4
 203.0.113.7        utun4              UHS                 utun4
 ";
-        let routes = listed_routes(listing, true).unwrap();
+        let routes = listed_routes(listing, true, &Uplinks::default()).unwrap();
         assert_eq!(
             routes
                 .iter()
@@ -342,13 +501,14 @@ default                 fe80::%utun0      UGcIg    utun0
 fe80::%utun0/64         fe80::1%utun0     UcI      utun0
 ff00::/8                fe80::1%utun0     UmC      utun0
 ";
-        let routes = listed_routes(listing, false).unwrap();
+        let routes = listed_routes(listing, false, &Uplinks::default()).unwrap();
         assert_eq!(routes[0].1, "2001:db8:1::/48".parse().unwrap());
         assert_eq!(routes[1].1, "2001:db8::7/128".parse().unwrap());
-        assert!(listed_routes("198.51.x/24  utun4  USc  utun4", true).is_none());
-        assert!(listed_routes("198.51.100  utun4  UHS  utun4", true).is_none());
+        let read = |line| listed_routes(line, true, &Uplinks::default());
+        assert!(read("198.51.x/24  utun4  USc  utun4").is_none());
+        assert!(read("198.51.100  utun4  UHS  utun4").is_none());
         // Other interfaces' routes are not ours to judge.
-        assert!(listed_routes("odd  x  U  en0", true).unwrap().is_empty());
+        assert!(read("odd  x  U  en0").unwrap().is_empty());
     }
 
     #[test]
@@ -360,6 +520,7 @@ ff00::/8                fe80::1%utun0     UmC      utun0
                 matched.iter().map(|name| (*name).into()).collect(),
                 vec!["example.net".into()],
                 primary,
+                &Uplinks::default(),
             )
         };
         assert_eq!(service("en0", &[], true), None);

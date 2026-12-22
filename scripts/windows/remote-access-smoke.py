@@ -670,7 +670,8 @@ def weak_receivers(text):
 
 def case_neighbour(case):
     """Windows takes a packet for the tunnel's address only from the tunnel: no interface is set to
-    do otherwise, and a host of the lab network that connects to that address gets no answer."""
+    do otherwise, and a host of the lab network that connects to that address gets no answer, also
+    once both interfaces are set to take and send packets of each other's addresses."""
     connected(case, ["10.200.0.0/24"])
     route = powershell(f"$source = @(Find-NetRoute -RemoteIPAddress {RESOLVER})[0]; $source.InterfaceAlias + '|' + $source.IPAddress").strip()
     tunnel, _, address = route.partition("|")
@@ -683,11 +684,22 @@ def case_neighbour(case):
     available = NEIGHBOUR in server(f"ip -o -4 addr show to {NEIGHBOUR}", check=False)
     if available:
         neighbour_knocks(address)
+        weak_hosts(tunnel, "Enabled")
+        try:
+            neighbour_knocks(address)
+        finally:
+            weak_hosts(tunnel, "Disabled")
     disconnect()
     time.sleep(2)
     expect(not leftovers(), f"left behind: {leftovers()}")
     if not available:
         raise Skip(f"the settings are right, but no second host at {NEIGHBOUR} can try it")
+
+
+def weak_hosts(tunnel, state):
+    """Without the tunnel's weak send the answer would stay unseen, whatever the guard does."""
+    powershell(f"Set-NetIPInterface -InterfaceAlias '{LAB_CARD}','{tunnel}' -AddressFamily IPv4 "
+               f"-WeakHostReceive {state} -WeakHostSend {state}")
 
 
 def neighbour_knocks(address):

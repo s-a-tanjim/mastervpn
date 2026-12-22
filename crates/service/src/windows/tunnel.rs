@@ -31,6 +31,7 @@
 use super::{
     names::{self, WinHost},
     net, other_vpns,
+    ras::PublishedDns,
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope},
     wireguard_nt::{self, Adapter, Library},
@@ -137,6 +138,8 @@ pub struct WindowsTunnel {
     library: Option<Arc<Library>>,
     adapter: Option<Adapter>,
     guard: Option<Guard>,
+    /// The DNS servers set on the tunnel's interface, until they are gone.
+    dns: Option<PublishedDns>,
     journal: Option<Journal>,
     /// Handshake details from the last full check, shown between full checks.
     handshake: Option<HandshakeSample>,
@@ -160,6 +163,7 @@ impl WindowsTunnel {
             library: None,
             adapter: None,
             guard: None,
+            dns: None,
             journal,
             handshake: None,
             liveness: Liveness::default(),
@@ -301,14 +305,23 @@ impl WindowsTunnel {
                     .map_err(logged)?,
             );
         }
-        net::set_dns(luid, &config.published()).map_err(failed)?;
+        let dns = self
+            .dns
+            .insert(PublishedDns::set(luid, &config.published()).map_err(failed)?);
         adapter
             .set_up(true)
             .map_err(|_| FailureCode::EngineFailed)?;
+        dns.confirm().await.map_err(failed)?;
+        let addresses: Vec<IpAddr> = config
+            .wireguard
+            .addresses()
+            .iter()
+            .map(|address| address.addr())
+            .collect();
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid, &yielded.dns_only())
+            .permit_tunnel(luid, &addresses, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         self.adapter = Some(adapter);
         self.latency = net::index_of(luid)
@@ -338,9 +351,8 @@ impl WindowsTunnel {
                     return Event::Verified(Verification {
                         tunnel_established: true,
                         routes_verified: true,
-                        // DNS is set on the adapter and off-tunnel DNS is
-                        // blocked by the guard; reading resolver state back is
-                        // future work, so this asserts configuration only.
+                        // Read back when it was set; off-tunnel DNS is
+                        // blocked by the guard.
                         dns_verified: true,
                         ipv6_verified: true,
                         protection: ProtectionState::Enforcing,
@@ -422,6 +434,10 @@ impl WindowsTunnel {
         self.latency = None;
         // Closing the adapter removes its addresses, routes and DNS settings.
         self.adapter = None;
+        if let Some(dns) = &self.dns {
+            dns.confirm_gone()?;
+            self.dns = None;
+        }
         // Learned direct routes are on the physical interface.
         names::remove_owned(&self.directory)?;
         self.handshake = None;

@@ -253,10 +253,15 @@ impl MacTunnel {
     }
 
     async fn start(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
-        if self.guard.is_none() {
+        let Some(guard) = self.guard.as_mut() else {
             return Err(FailureCode::ProtectionLost);
-        }
-        // A retained tunnel from a failed attempt is replaced, never reused.
+        };
+        // A retained tunnel from a failed attempt is replaced, never reused,
+        // and its number may go to another program.
+        guard
+            .revoke_tunnel()
+            .await
+            .map_err(|_| FailureCode::ProtectionLost)?;
         self.stop_tunnel().await;
         self.liveness = Liveness::default();
         self.handshake = None;
@@ -271,21 +276,13 @@ impl MacTunnel {
             if !net::needs_endpoint_route(ip) || self.endpoint_routes.contains(&ip) {
                 continue;
             }
-            let via = net::default_route(ip.is_ipv6())
+            let via = net::physical_default(ip.is_ipv6())
                 .await
                 .map_err(|_| FailureCode::PeerUnreachable)?
-                .filter(|via| !is_utun(&via.interface))
                 .ok_or(FailureCode::PeerUnreachable)?;
-            // Recorded before it exists, so a controller killed in between
-            // still removes it. Earlier records are kept until reconciled.
-            let mut record = net::recorded_endpoint_routes(&self.directory);
-            for known in self.endpoint_routes.iter().chain([&ip]) {
-                if !record.contains(known) {
-                    record.push(*known);
-                }
-            }
-            net::record_endpoint_routes(&self.directory, &record).map_err(failed)?;
-            net::add_endpoint_route(ip, &via).await.map_err(failed)?;
+            net::add_endpoint_route(&self.directory, ip, &via)
+                .await
+                .map_err(failed)?;
             // Listed only once it exists, so a retry tries a failed one again.
             self.endpoint_routes.push(ip);
         }
@@ -505,10 +502,9 @@ impl MacTunnel {
         for &endpoint in &self.endpoint_routes {
             // No default route, or only another tunnel's: nothing physical to
             // point at, and the liveness check reports the peer unreachable.
-            let Some(physical) = net::default_route(endpoint.is_ipv6())
+            let Some(physical) = net::physical_default(endpoint.is_ipv6())
                 .await
                 .map_err(failed)?
-                .filter(|physical| !is_utun(&physical.interface))
             else {
                 continue;
             };
@@ -518,7 +514,7 @@ impl MacTunnel {
                     "The network changed; routing {endpoint} through {} again.",
                     physical.interface
                 );
-                net::add_endpoint_route(endpoint, &physical)
+                net::add_endpoint_route(&self.directory, endpoint, &physical)
                     .await
                     .map_err(failed)?;
             }
@@ -540,6 +536,10 @@ impl MacTunnel {
 
     /// Remove owned tunnel resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        // Before anything that can fail, and before the utun closes.
+        if let Some(guard) = self.guard.as_mut() {
+            guard.revoke_tunnel().await?;
+        }
         self.stop_tunnel().await;
         self.handshake = None;
         // Includes routes a killed controller recorded before this one started.
@@ -547,9 +547,6 @@ impl MacTunnel {
         net::delete_recorded_endpoint_routes(&self.directory).await?;
         net::remove_dns()?;
         names::remove_owned(&self.directory).await?;
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel().await?;
-        }
         if release_protection {
             // A restarted controller has no guard object, only rules.
             super::lockdown::release_session(self.guard.take(), &self.directory).await?;

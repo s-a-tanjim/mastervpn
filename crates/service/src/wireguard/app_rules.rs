@@ -9,7 +9,7 @@
 //! one, a second attach replaces it, and it can be taken off without its
 //! descriptor. So it outlasts a crash of this service, which keeps a
 //! tunnel-only app from going direct meanwhile; recovery takes it off.
-use super::EngineError;
+use super::{EngineError, firewall::GuardPolicy};
 use mastervpn_core::app_rules::{AppMode, AppRules, AppRulesStatus};
 use std::{
     ffi::CString,
@@ -180,6 +180,16 @@ pub(super) fn hold(rules: &AppRules) -> Result<(), EngineError> {
         active.hold();
     }
     Ok(())
+}
+
+/// A session an earlier run left, before any request is served: its slice may
+/// have been made anew meanwhile, and only one that is followed is reported.
+pub(super) fn resume(left: Option<&GuardPolicy>) {
+    if let Some(rules) = left.and_then(GuardPolicy::app_rules) {
+        // The failure is logged, and the check of the session's guard ends
+        // with it again.
+        let _ = hold(rules);
+    }
 }
 
 /// Cleanup, also of a session an earlier run left. A mark that stays behind

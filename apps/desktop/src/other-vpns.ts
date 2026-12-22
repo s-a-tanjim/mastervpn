@@ -133,7 +133,7 @@ const sameVpn = (a: KnownVpn, b: HostVpn) =>
 
 /** macOS numbers tunnels as they come, so the name may be another VPN's now. */
 const reused = ({ program, interface: name }: HostVpn) =>
-  program === "unknown" && /^utun\d+$/.test(name);
+  program === "unknown" && /^(utun|ipsec|ppp)\d+$/.test(name);
 
 /**
  * The interfaces an automatic connection keeps reachable: only VPNs the user

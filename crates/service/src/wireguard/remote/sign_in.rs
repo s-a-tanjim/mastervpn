@@ -2,6 +2,10 @@
 //! at a web page. As for OpenVPN (`wireguard::openvpn`), nothing opens before
 //! the user asks for it.
 use super::{Engine, EngineError, FailureCode, Host, LinkBackend, PageRefusal};
+use std::time::Duration;
+
+/// How often the routes are read again while the server waits for the user.
+const ROUTE_CHECK: Duration = Duration::from_secs(1);
 
 impl<E: Engine, B: LinkBackend> Host<E, B> {
     /// Whether the server's page waits for the user, who has until the
@@ -35,9 +39,18 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.signing_in = true;
             sign_in.begin(page, None).ok_or(EngineError::Timeout)?;
         }
-        // Another VPN that takes every name ends a sign-in as it refuses
-        // Connect.
+        // Another VPN that takes every name, or the Internet, ends a sign-in
+        // as it refuses Connect.
         self.backend.dns_available().await?;
+        if self
+            .routes_checked
+            .is_none_or(|at| at.elapsed() >= ROUTE_CHECK)
+        {
+            self.backend
+                .routes_available(self.mark(), &self.routes)
+                .await?;
+            self.routes_checked = Some(tokio::time::Instant::now());
+        }
         if sign_in.expired() {
             return ended(FailureCode::SignInTimedOut);
         }
@@ -66,6 +79,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
     /// Forgets the page. The caller blocks the guard, which ends the window.
     pub(super) fn end_sign_in(&mut self) {
         self.signing_in = false;
+        self.routes_checked = None;
         if let Some(sign_in) = &self.sign_in {
             sign_in.end();
         }

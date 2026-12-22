@@ -21,6 +21,7 @@ use super::{
 };
 use crate::names::{
     forwarder::{Apply, Context, Forwarder, Host, RawSock, Upstream, Work, primed_names},
+    host_routes::{Step, plan},
     state::{DirectServer, DomainState, GuardSets},
 };
 use ipnet::IpNet;
@@ -85,7 +86,8 @@ pub(super) struct WinHost {
     exclude: Vec<u64>,
     directory: PathBuf,
     sets: Mutex<(NameSets, Sets)>,
-    /// Direct host routes installed this session.
+    /// Direct host routes this session made; one of another program's that
+    /// leads the same way is not among them.
     routes: Mutex<Vec<HostRoute>>,
 }
 
@@ -139,11 +141,8 @@ impl WinHost {
         filters.replace(&sets.guard_sets())
     }
 
-    fn record(&self) -> io::Result<()> {
-        record(&self.directory, &lock(&self.routes))
-    }
-
     fn install(&self, add: &[(IpAddr, Placement)]) -> io::Result<()> {
+        let planned = self.plan_direct(add)?;
         self.change_sets(|sets| {
             for (address, placement) in add {
                 match placement {
@@ -160,24 +159,42 @@ impl WinHost {
             }
         })?;
         let tunnel = NET_LUID_LH { Value: self.luid };
-        let mut direct = Vec::new();
         for (address, placement) in add {
-            match placement {
-                Placement::Tunnel => {
-                    // A family the tunnel lacks is never placed in it (it is
-                    // not carriable), so this is only a backstop.
-                    if !self.carries(*address) {
-                        return Err(io::Error::other("the tunnel does not carry this family"));
-                    }
-                    net::add_route(tunnel, IpNet::from(*address))?;
+            if *placement == Placement::Tunnel {
+                // A family the tunnel lacks is never placed in it (it is
+                // not carriable), so this is only a backstop.
+                if !self.carries(*address) {
+                    return Err(io::Error::other("the tunnel does not carry this family"));
                 }
-                Placement::Direct => direct.push(*address),
-                _ => {}
+                net::add_route(tunnel, IpNet::from(*address))?;
             }
         }
-        if direct.is_empty() {
+        if planned.is_empty() {
             return Ok(());
         }
+        // Recorded before they exist, so a crash never leaves one unrecorded.
+        let mut routes = lock(&self.routes);
+        routes.extend(&planned);
+        record(&self.directory, &routes)?;
+        for route in &planned {
+            if !net::add_host_route(route)? {
+                // Another program made it meanwhile: it stays that program's.
+                routes.retain(|known| known != route);
+                record(&self.directory, &routes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The routes to make for the direct addresses of `add`, before anything
+    /// changes: an address another program routes elsewhere is an error, and
+    /// one it routes the same way needs no route of ours.
+    fn plan_direct(&self, add: &[(IpAddr, Placement)]) -> io::Result<Vec<HostRoute>> {
+        let direct: Vec<IpAddr> = add
+            .iter()
+            .filter(|(_, placement)| *placement == Placement::Direct)
+            .map(|(address, _)| *address)
+            .collect();
         let mut planned = Vec::new();
         for ipv6 in [false, true] {
             if !direct.iter().any(|address| address.is_ipv6() == ipv6) {
@@ -196,19 +213,14 @@ impl WinHost {
                     }),
             );
         }
-        // Recorded before they exist, so a crash never leaves one unrecorded.
-        {
-            let mut routes = lock(&self.routes);
-            for route in &planned {
-                routes.retain(|known| known.destination != route.destination);
-                routes.push(*route);
-            }
+        if planned.is_empty() {
+            return Ok(planned);
         }
-        self.record()?;
-        for route in &planned {
-            net::add_host_route(route)?;
-        }
-        Ok(())
+        let existing: Vec<HostRoute> = net::host_routes()?
+            .into_iter()
+            .filter(|route| route.interface != self.luid)
+            .collect();
+        missing_routes(planned, &existing, &lock(&self.routes))
     }
 
     /// The reverse of [`Self::install`] for expired direct addresses: the
@@ -250,10 +262,14 @@ impl WinHost {
             return Ok(());
         }
         // Old and new are both recorded while both may exist.
+        let known = routes.clone();
         routes.extend(moved.iter().map(|(_, new)| *new));
         record(&self.directory, &routes)?;
         for (old, new) in &moved {
-            net::add_host_route(new)?;
+            // One that was there already is another program's, unless recorded.
+            if !net::add_host_route(new)? && !known.contains(new) {
+                routes.retain(|route| route != new);
+            }
             net::delete_host_route(old)?;
         }
         routes.retain(|route| !moved.iter().any(|(old, _)| old == route));
@@ -292,13 +308,34 @@ impl WinHost {
         }
         let routes = net::host_routes()?;
         let on = |address: &IpAddr, tunnel: bool| {
-            routes
-                .iter()
-                .any(|(destination, luid)| destination == address && (*luid == self.luid) == tunnel)
+            routes.iter().any(|route| {
+                route.destination == *address && (route.interface == self.luid) == tunnel
+            })
         };
         Ok(learned.tunnel().iter().all(|address| on(address, true))
             && learned.direct().iter().all(|address| on(address, false)))
     }
+}
+
+/// Those of `wanted` that are not there yet. `recorded` are the session's own.
+fn missing_routes(
+    wanted: Vec<HostRoute>,
+    existing: &[HostRoute],
+    recorded: &[HostRoute],
+) -> io::Result<Vec<HostRoute>> {
+    let mut missing = Vec::new();
+    for route in wanted {
+        let there: Vec<HostRoute> = existing
+            .iter()
+            .filter(|other| other.destination == route.destination)
+            .copied()
+            .collect();
+        // One of ours that leads elsewhere is moved by `follow_default`.
+        if plan(&route, &there, |other| recorded.contains(other))? != Step::Present {
+            missing.push(route);
+        }
+    }
+    Ok(missing)
 }
 
 /// The routes that do not leave by their family's default route, each with
@@ -683,6 +720,24 @@ mod tests {
         assert_eq!(parse_route("203.0.113.7 1689399632855040"), None);
         assert_eq!(parse_route("203.0.113.7 x 192.0.2.1"), None);
         assert_eq!(parse_route("203.0.113.7 1 192.0.2.1 extra"), None);
+    }
+
+    #[test]
+    fn another_programs_host_route_is_neither_recorded_nor_overruled() {
+        let route = |interface, next_hop: &str| HostRoute {
+            destination: "203.0.113.7".parse().unwrap(),
+            interface,
+            next_hop: next_hop.parse().unwrap(),
+        };
+        let (wanted, elsewhere) = (route(1, "192.0.2.1"), route(2, "198.51.100.1"));
+        let missing = |existing: &[HostRoute], recorded: &[HostRoute]| {
+            missing_routes(vec![wanted], existing, recorded)
+        };
+        assert_eq!(missing(&[], &[]).unwrap(), [wanted]);
+        assert_eq!(missing(&[wanted], &[]).unwrap(), []);
+        assert!(missing(&[elsewhere], &[]).is_err());
+        // Our own from before a network change.
+        assert_eq!(missing(&[elsewhere], &[elsewhere]).unwrap(), [wanted]);
     }
 
     #[test]

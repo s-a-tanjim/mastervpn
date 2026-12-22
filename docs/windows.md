@@ -26,13 +26,14 @@ Status reports every feature in `supportedFeatures` but `webSignIn`: OpenVPN [we
 
 ## Traffic guard (WFP)
 
-Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bcde-f706308642cd`, in the four ALE authorization layers. The highest-weight match decides:
+Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bcde-f706308642cd`, in the four ALE authorization layers and, for the rule on the tunnel's address, the two inbound IP packet layers. The highest-weight match decides:
 
 | Weight | Action | Match |
 | --- | --- | --- |
 | 15 | permit | port 53 on the tunnel to a session's DNS server inside another VPN's networks |
 | 14 | block | anything else on the tunnel to that server |
 | 14 | permit | loopback |
+| 14 | block | inbound packets for one of the tunnel's addresses on another interface (its index), loopback excepted; not yet run |
 | 13 | permit | tunnel interface |
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
@@ -47,6 +48,10 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 0 | block | everything (full tunnel) |
 
 The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
+
+The periodic check enumerates our provider's filters and looks for every ID. WFP cannot change an added filter, only delete it, so an ID stands for its content.
+
+The tunnel's DNS servers are read back from the interface list when they are set, and after its interface is closed no interface with its LUID may still list them; otherwise Connect or the cleanup fails. Not yet run.
 
 ## Other VPN software
 
@@ -86,7 +91,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 
 - **Listener:** `127.77.77.53:53` (all of 127/8 is loopback), set as the tunnel interface's only DNS server.
 - **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
-- **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route that is not MasterVPN's. Direct routes are written to `learned-routes` before they exist, move to the new gateway when that default route changes (checked every 5 s), and are removed on cleanup, at start and by `windows-restore-networking`.
+- **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route that is not MasterVPN's, unless another program has that route already; one that leads elsewhere refuses the address. Direct routes of our own are written to `learned-routes` before they exist, move to the new gateway when that default route changes (checked every 5 s), and are removed on cleanup, at start and by `windows-restore-networking`.
 - **Upstream:** sockets bound with `IP_UNICAST_IF`; under split DNS this computer's servers are read from the adapter holding the physical default route. The map's direct resolvers are asked through that adapter too, so one reached only through a second adapter does not answer. Never run with added resolvers.
 - **Cache:** `ipconfig /flushdns` at connect, then the exact ruled names are looked up.
 

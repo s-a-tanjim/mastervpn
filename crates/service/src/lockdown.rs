@@ -18,7 +18,9 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
 };
-use std::{io, path::Path};
+use std::{io, path::Path, time::Duration};
+#[cfg(networked)]
+use tokio::time::Instant;
 
 /// Root-only state that must survive reboots (`StateDirectory=` in the unit).
 #[cfg(target_os = "linux")]
@@ -27,6 +29,9 @@ const FILE: &str = "lockdown.json";
 #[cfg(windows)]
 const TEMPORARY: &str = "lockdown.json.new";
 const MAX_BYTES: u64 = 1024;
+/// How often a pause is compared with the clock.
+#[cfg(networked)]
+const PAUSE_STEP: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -38,6 +43,62 @@ pub struct Settings {
 impl Settings {
     /// What an unreadable setting file means: blocking, local networks too.
     pub const FAIL_CLOSED: Self = Self { allow_lan: false };
+}
+
+/// A time during which traffic passes with lockdown on. It ends at a time of
+/// the boot clock (`crate::clock`), which counts suspended time and ignores
+/// wall-clock changes. A clock that cannot be read ends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(networked)]
+pub(crate) struct Pause {
+    ends: Duration,
+}
+
+#[cfg(networked)]
+impl Pause {
+    /// `None` without a clock to end it by.
+    pub fn begin(seconds: u32, now: Option<Duration>) -> Option<Self> {
+        let ends = now?.checked_add(Duration::from_secs(seconds.into()))?;
+        Some(Self { ends })
+    }
+
+    /// Nothing is left once it is over.
+    pub fn left(self, now: Option<Duration>) -> Duration {
+        now.map_or(Duration::ZERO, |now| self.ends.saturating_sub(now))
+    }
+
+    pub fn over(self, now: Option<Duration>) -> bool {
+        self.left(now).is_zero()
+    }
+
+    /// For Status, rounded up; `None` once it is over.
+    pub fn seconds_left(self, now: Option<Duration>) -> Option<u32> {
+        let left = self.left(now);
+        (!left.is_zero()).then(|| left.as_secs_f64().ceil() as u32)
+    }
+}
+
+/// Returns after `interval`, or as soon as `pause` is over. In short steps:
+/// timers stand still while the computer sleeps, so a pause that ends in a
+/// sleep ends within a second of the wake-up.
+#[cfg(networked)]
+pub(crate) async fn next_check(
+    pause: Option<Pause>,
+    interval: Duration,
+    clock: impl Fn() -> Option<Duration>,
+) {
+    let check = Instant::now() + interval;
+    let Some(pause) = pause else {
+        return tokio::time::sleep_until(check).await;
+    };
+    loop {
+        let left = pause.left(clock());
+        let now = Instant::now();
+        if left.is_zero() || now >= check {
+            return;
+        }
+        tokio::time::sleep(left.min(check - now).min(PAUSE_STEP)).await;
+    }
 }
 
 /// The saved setting, `None` when lockdown is off. `owner` is the user the
@@ -219,5 +280,80 @@ mod windows_tests {
         assert_eq!(load(&path).unwrap(), None);
         clear(&path).unwrap();
         fs::remove_dir(&path).unwrap();
+    }
+}
+
+#[cfg(all(test, networked))]
+mod pause_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const fn at(seconds: u64) -> Option<Duration> {
+        Some(Duration::from_secs(seconds))
+    }
+
+    #[test]
+    fn a_pause_counts_a_sleep_and_ends_without_a_clock() {
+        let pause = Pause::begin(300, at(1000)).unwrap();
+        assert!(!pause.over(at(1299)));
+        assert_eq!(pause.seconds_left(at(1299)), Some(1));
+        assert_eq!(
+            pause.seconds_left(Some(Duration::from_millis(1_000_500))),
+            Some(300)
+        );
+        assert!(pause.over(at(1300)));
+        assert_eq!(pause.seconds_left(at(9000)), None);
+        assert!(pause.over(None));
+        assert_eq!(Pause::begin(300, None), None);
+    }
+
+    /// Awake time is tokio's; a sleep moves only the boot clock.
+    struct Computer {
+        started: Instant,
+        slept: Cell<Duration>,
+    }
+
+    impl Computer {
+        fn new() -> Self {
+            Self {
+                started: Instant::now(),
+                slept: Cell::default(),
+            }
+        }
+
+        fn clock(&self) -> Option<Duration> {
+            Some(self.started.elapsed() + self.slept.get())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_that_ends_in_a_sleep_is_noticed_within_a_second_of_waking() {
+        let computer = Computer::new();
+        let interval = Duration::from_secs(5);
+        let pause = Pause::begin(300, computer.clock()).unwrap();
+        // A round while it lasts takes the ordinary time.
+        next_check(Some(pause), interval, || computer.clock()).await;
+        assert_eq!(computer.started.elapsed(), interval);
+        let sleep = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            computer.slept.set(Duration::from_secs(3600));
+        };
+        tokio::join!(
+            next_check(Some(pause), interval, || computer.clock()),
+            sleep
+        );
+        assert!(pause.over(computer.clock()));
+        assert!(computer.started.elapsed() <= interval + PAUSE_STEP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_ends_on_time_and_without_one_the_interval_decides() {
+        let computer = Computer::new();
+        let interval = Duration::from_secs(5);
+        let pause = Pause::begin(2, computer.clock()).unwrap();
+        next_check(Some(pause), interval, || computer.clock()).await;
+        assert_eq!(computer.started.elapsed(), Duration::from_secs(2));
+        next_check(None, interval, || computer.clock()).await;
+        assert_eq!(computer.started.elapsed(), Duration::from_secs(7));
     }
 }

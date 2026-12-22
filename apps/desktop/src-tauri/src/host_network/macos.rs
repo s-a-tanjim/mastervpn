@@ -4,7 +4,7 @@ use super::{network_text, owner};
 use crate::routing_socket::{AF_INET, AF_LINK, Message, RTF_GATEWAY, RTF_IFSCOPE};
 use mastervpn_core::{
     model::{HostRoute, HostRouteKind, HostRouteOrigin},
-    other_vpn::{IpNet, macos::is_tunnel},
+    other_vpn::{IpNet, macos::Uplinks},
 };
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -28,6 +28,7 @@ fn route(
     message: &Message,
     interface: impl Fn(u16) -> Option<String>,
     leased: impl Fn(&str, IpAddr) -> bool,
+    uplinks: &Uplinks,
 ) -> Option<HostRoute> {
     let flags = message.flags;
     if flags & RTF_UP == 0 || flags & NOT_POLICY != 0 {
@@ -66,9 +67,7 @@ fn route(
     };
     let interface = interface(message.interface);
     let name = interface.as_deref().unwrap_or_default();
-    let tunnel = ["utun", "ipsec", "ppp"]
-        .iter()
-        .any(|kind| name.starts_with(kind));
+    let tunnel = uplinks.is_tunnel(name);
     let leased = gateway.is_some_and(|gateway| leased(name, gateway));
     Some(HostRoute {
         destination: network_text(destination, length),
@@ -88,12 +87,13 @@ fn route(
 fn tunnel_route(
     message: &Message,
     interface: impl Fn(u16) -> Option<String>,
+    uplinks: &Uplinks,
 ) -> Option<(String, IpNet)> {
     let flags = message.flags;
     if flags & (RTF_WASCLONED | RTF_IFSCOPE) != 0 {
         return None;
     }
-    let name = interface(message.interface).filter(|name| is_tunnel(name))?;
+    let name = interface(message.interface).filter(|name| uplinks.is_tunnel(name))?;
     let destination = address(message.destination)?;
     let host = flags & RTF_HOST != 0;
     if host && address(message.gateway) == Some(destination) {
@@ -118,7 +118,10 @@ pub(crate) fn unscoped_route(
         ..*message
     };
     let scoped = message.flags & RTF_IFSCOPE != 0;
-    Some((route(&plain, interface, |_, _| false)?, scoped))
+    Some((
+        route(&plain, interface, |_, _| false, &Uplinks::default())?,
+        scoped,
+    ))
 }
 
 fn address(bytes: &[u8]) -> Option<IpAddr> {
@@ -169,7 +172,7 @@ mod store {
     };
     use mastervpn_core::{
         model::{HostNetwork, HostOwner, HostResolver},
-        other_vpn::macos::{Resolver, resolver_files, service_resolver},
+        other_vpn::macos::{self, Resolver, resolver_files, service_resolver},
     };
     use system_configuration::dynamic_store::{SCDynamicStore, SCDynamicStoreBuilder};
 
@@ -182,7 +185,13 @@ mod store {
 
     pub(crate) fn read() -> Option<HostNetwork> {
         let store = SCDynamicStoreBuilder::new("mastervpn").build();
-        let mut services = store.as_ref().map(services).unwrap_or_default();
+        // As the controller reads them (`uplinks` in
+        // crates/service/src/macos/net.rs).
+        let uplinks = store.as_ref().map(uplinks).unwrap_or_default();
+        let mut services = store
+            .as_ref()
+            .map(|store| services(store, &uplinks))
+            .unwrap_or_default();
         let leased = |interface: &str, gateway: IpAddr| {
             services.iter().any(|service| {
                 service.leased
@@ -195,12 +204,12 @@ mod store {
         let interface = |index| interface_text(&interface_name(index)?);
         let routes = messages
             .iter()
-            .filter_map(|message| route(message, interface, leased))
+            .filter_map(|message| route(message, interface, leased, &uplinks))
             .collect();
         let own = store.as_ref().map(session_links).unwrap_or_default();
         let tunnels: Vec<_> = messages
             .iter()
-            .filter_map(|message| tunnel_route(message, interface))
+            .filter_map(|message| tunnel_route(message, interface, &uplinks))
             .filter(|(name, _)| !own.contains(name))
             .collect();
         let files = resolver_files();
@@ -264,7 +273,34 @@ mod store {
             .unwrap_or_default()
     }
 
-    fn services(store: &SCDynamicStore) -> Vec<Service> {
+    fn uplinks(store: &SCDynamicStore) -> Uplinks {
+        let dictionary = |key: &str| {
+            store
+                .get(key)
+                .and_then(CFPropertyList::downcast_into::<CFDictionary>)
+        };
+        let keys: Vec<String> = store
+            .get_keys("State:/Network/Service/[^/]+/(IPv4|IPv6|PPP)")
+            .map(|keys| keys.iter().map(|key| key.to_string()).collect())
+            .unwrap_or_default();
+        let services: Vec<_> = keys
+            .iter()
+            .filter_map(|key| {
+                let link = text(&dictionary(key)?, "InterfaceName")?;
+                let id = key.split('/').nth(3)?;
+                let setup = dictionary(&format!("Setup:/Network/Service/{id}/Interface"));
+                let field = |name: &str| setup.as_ref().and_then(|entry| text(entry, name));
+                Some(macos::Service {
+                    links: vec![link],
+                    kind: field("Type"),
+                    subtype: field("SubType"),
+                })
+            })
+            .collect();
+        Uplinks::of(&services)
+    }
+
+    fn services(store: &SCDynamicStore, uplinks: &Uplinks) -> Vec<Service> {
         let mut names: Vec<String> = store
             .get_keys("State:/Network/Service/[^/]+/(IPv4|IPv6|DNS)")
             .map(|keys| {
@@ -287,11 +323,11 @@ mod store {
             .collect();
         names
             .iter()
-            .map(|name| service(store, name, primary.contains(name)))
+            .map(|name| service(store, name, primary.contains(name), uplinks))
             .collect()
     }
 
-    fn service(store: &SCDynamicStore, name: &str, primary: bool) -> Service {
+    fn service(store: &SCDynamicStore, name: &str, primary: bool, uplinks: &Uplinks) -> Service {
         let entry = |kind: &str| {
             store
                 .get(format!("State:/Network/Service/{name}/{kind}").as_str())
@@ -323,6 +359,7 @@ mod store {
                     texts(dns, "SupplementalMatchDomains"),
                     search,
                     primary,
+                    uplinks,
                 )
             });
         let dns = dns.and_then(|dns| {
@@ -391,7 +428,7 @@ mod tests {
         fixture::{inet, link, message},
         messages,
     };
-    use mastervpn_core::model::HostOwner;
+    use mastervpn_core::{model::HostOwner, other_vpn::macos};
     use std::net::Ipv4Addr;
 
     fn inet6(address: &str) -> Vec<u8> {
@@ -418,6 +455,7 @@ mod tests {
                     message,
                     |index| Some(["lo0", "en0", "utun4"][usize::from(index) - 1].into()),
                     |interface, gateway| interface == "en0" && gateway == router,
+                    &Uplinks::default(),
                 )
             })
             .collect()
@@ -494,9 +532,11 @@ mod tests {
             messages(&dump)
                 .iter()
                 .find_map(|message| {
-                    tunnel_route(message, |index| {
-                        Some(["lo0", "en0", "utun4"][usize::from(index) - 1].into())
-                    })
+                    tunnel_route(
+                        message,
+                        |index| Some(["lo0", "en0", "utun4"][usize::from(index) - 1].into()),
+                        &Uplinks::default(),
+                    )
                 })
                 .map(|(name, network)| format!("{name} {network}"))
         };
@@ -515,6 +555,29 @@ mod tests {
             read(RTF_UP | RTF_HOST, &peer, 3).as_deref(),
             Some("utun4 192.0.2.7/32")
         );
+    }
+
+    #[test]
+    fn a_pppoe_lines_routes_are_a_networks_and_no_tunnels() {
+        let service = |subtype: &str| macos::Service {
+            links: vec!["ppp0".into()],
+            kind: Some("PPP".into()),
+            subtype: Some(subtype.into()),
+        };
+        let network = [inet([198, 51, 100, 0]), link("", &[]), mask(4, &[255; 3])];
+        let dump = message(1, RTF_UP, &network);
+        for (subtype, owner, tunnel) in [
+            ("PPPoE", HostOwner::Kernel, false),
+            ("L2TP", HostOwner::Unknown, true),
+        ] {
+            let uplinks = Uplinks::of(&[service(subtype)]);
+            let name = |_| Some("ppp0".to_owned());
+            for message in messages(&dump) {
+                let seen = route(&message, name, |_, _| false, &uplinks).unwrap();
+                assert_eq!(seen.owner, owner);
+                assert_eq!(tunnel_route(&message, name, &uplinks).is_some(), tunnel);
+            }
+        }
     }
 
     #[test]

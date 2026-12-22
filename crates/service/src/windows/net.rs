@@ -200,12 +200,13 @@ fn connected_metric(luid: NET_LUID_LH, family: ADDRESS_FAMILY) -> Option<u32> {
     row.Connected.then_some(row.Metric)
 }
 
-/// Adds a host route outside the tunnel. An identical one is accepted.
-pub fn add_host_route(route: &HostRoute) -> io::Result<()> {
+/// Adds a host route outside the tunnel. False when the same one was there
+/// already: whose it is, the caller knows.
+pub fn add_host_route(route: &HostRoute) -> io::Result<bool> {
     // SAFETY: fully initialized row.
     match unsafe { CreateIpForwardEntry2(&route.row()) } {
-        ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
-        code => check(code),
+        ERROR_OBJECT_ALREADY_EXISTS => Ok(false),
+        code => check(code).map(|()| true),
     }
 }
 
@@ -221,6 +222,14 @@ pub fn delete_host_route(route: &HostRoute) -> io::Result<()> {
 /// Every route of both families: its interface's LUID value and index, and
 /// its destination.
 pub fn routes() -> io::Result<Vec<(u64, u32, IpNet)>> {
+    Ok(table()?
+        .into_iter()
+        .map(|(luid, index, network, _)| (luid, index, network))
+        .collect())
+}
+
+/// [`routes`] with each route's next hop.
+fn table() -> io::Result<Vec<(u64, u32, IpNet, IpAddr)>> {
     let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
     // SAFETY: the OS allocates `table`; freed below.
     check(unsafe { GetIpForwardTable2(AF_UNSPEC, &mut table) })?;
@@ -232,8 +241,14 @@ pub fn routes() -> io::Result<Vec<(u64, u32, IpNet)>> {
         for row in rows {
             if let Some(address) = from_sockaddr(&row.DestinationPrefix.Prefix)
                 && let Ok(network) = IpNet::new(address, row.DestinationPrefix.PrefixLength)
+                && let Some(next_hop) = from_sockaddr(&row.NextHop)
             {
-                routes.push((row.InterfaceLuid.Value, row.InterfaceIndex, network));
+                routes.push((
+                    row.InterfaceLuid.Value,
+                    row.InterfaceIndex,
+                    network,
+                    next_hop,
+                ));
             }
         }
         FreeMibTable(table.cast());
@@ -241,12 +256,16 @@ pub fn routes() -> io::Result<Vec<(u64, u32, IpNet)>> {
     Ok(routes)
 }
 
-/// Host routes (/32, /128) in the table, with their interfaces' LUID values.
-pub fn host_routes() -> io::Result<Vec<(IpAddr, u64)>> {
-    Ok(routes()?
+/// Host routes (/32, /128) in the table.
+pub fn host_routes() -> io::Result<Vec<HostRoute>> {
+    Ok(table()?
         .into_iter()
-        .filter(|(_, _, network)| network.prefix_len() == network.max_prefix_len())
-        .map(|(luid, _, network)| (network.addr(), luid))
+        .filter(|(_, _, network, _)| network.prefix_len() == network.max_prefix_len())
+        .map(|(interface, _, network, next_hop)| HostRoute {
+            destination: network.addr(),
+            interface,
+            next_hop,
+        })
         .collect())
 }
 

@@ -47,6 +47,8 @@ pub(super) struct LinuxBackend {
     pub(super) domains: Option<Arc<DomainState>>,
     pub(super) others: Option<Arc<OtherVpns>>,
     apps: Option<AppRules>,
+    /// The policy rule of a helper with its own user, while it is in place.
+    helper_route: Option<HelperRoute>,
     /// Whether the tunnel has an IPv4 and an IPv6 address, for the apps.
     app_families: (bool, bool),
     /// Every other VPN's interface at the last look: none of their DNS
@@ -102,6 +104,7 @@ impl LinuxBackend {
             domains: None,
             others: None,
             apps: None,
+            helper_route: None,
             app_families: (false, false),
             other_links: Vec::new(),
             forwarder: None,
@@ -188,7 +191,7 @@ impl LinuxBackend {
     }
 
     fn routes(&self) -> LinuxRoutes {
-        LinuxRoutes::new(self.handle.clone(), self.cancelled.clone())
+        LinuxRoutes::new(self.handle.clone(), self.cancelled.clone()).with_helper(self.helper_route)
     }
 
     /// What the session's table leaves to other VPNs the user keeps
@@ -215,14 +218,14 @@ impl LinuxBackend {
         }
     }
 
-    fn app_routes(&self, yielded: &Yield) -> Option<AppRoutes> {
+    fn app_routes(&self) -> Option<AppRoutes> {
         let apps = self.apps.as_ref()?;
         let (ipv4, ipv6) = self.app_families;
         Some(AppRoutes {
             mode: apps.mode,
             ipv4,
             ipv6,
-            thrown: ipnet::IpNet::aggregate(&[&apps.local[..], &yielded.networks].concat()),
+            thrown: ipnet::IpNet::aggregate(&apps.local),
         })
     }
 
@@ -389,6 +392,8 @@ impl super::remote::LinkBackend for LinuxBackend {
     }
 
     async fn route_helper(&mut self, route: HelperRoute) -> Result<(), EngineError> {
+        // Known before it is added: a failed attempt may still leave it.
+        self.helper_route = Some(route);
         self.routes().add_helper(route).await
     }
 
@@ -534,7 +539,7 @@ impl Backend for LinuxBackend {
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         let (routes, yielded) = (self.routes(), self.yielded());
-        let apps = self.app_routes(&yielded);
+        let apps = self.app_routes();
         let apps = apps.as_ref();
         let inventory = match &self.domains {
             Some(state) => {
@@ -818,14 +823,16 @@ impl Backend for LinuxBackend {
         policy: &super::firewall::GuardPolicy,
     ) -> Result<(), EngineError> {
         self.sign_in = None;
-        if let Some(apps) = policy.app_rules() {
-            super::app_rules::stop(apps);
-        }
         // Lockdown's standing guard blocks again before this guard goes.
         super::lockdown::session_releasing(id).await?;
         super::firewall::Firewall::new(self.cancelled.clone())
             .release(id)
-            .await
+            .await?;
+        // Last: while a guard stays, so do the marks it goes by.
+        if let Some(apps) = policy.app_rules() {
+            super::app_rules::stop(apps);
+        }
+        Ok(())
     }
     async fn direct_counters(
         &mut self,
@@ -997,7 +1004,7 @@ impl Backend for LinuxBackend {
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
         let (routes, yielded) = (self.routes(), self.yielded());
-        let apps = self.app_routes(&yielded);
+        let apps = self.app_routes();
         let apps = apps.as_ref();
         match &self.domains {
             // Re-adds learned host routes on a guarded retry's new link.
@@ -1013,7 +1020,9 @@ impl Backend for LinuxBackend {
     }
 
     async fn remove_rules(&mut self, table: u32) -> Result<(), EngineError> {
-        self.routes().remove_rules(table).await
+        self.routes().remove_rules(table).await?;
+        self.helper_route = None;
+        Ok(())
     }
 
     async fn verify_routes_removed(&mut self, table: u32) -> Result<(), EngineError> {

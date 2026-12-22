@@ -22,12 +22,13 @@ use std::io;
 async fn detect(own: &[String]) -> io::Result<Vec<Detected>> {
     let mut links: Vec<Link> = Vec::new();
     let mut routes = Vec::new();
+    let uplinks = net::uplinks();
     for (family, ipv4) in [("inet", true), ("inet6", false)] {
         let listed = run(NETSTAT, &["-rn", "-f", family]).await?;
         if !listed.success {
             return Err(commands::failed("netstat", &listed));
         }
-        let found = macos::listed_routes(&listed.stdout, ipv4)
+        let found = macos::listed_routes(&listed.stdout, ipv4, &uplinks)
             .ok_or_else(|| io::Error::other("a tunnel's route could not be read"))?;
         for (interface, network) in found {
             if own.contains(&interface) {
@@ -70,6 +71,7 @@ fn resolvers(own: &[String]) -> io::Result<Vec<Resolver>> {
             })
             .collect()
     };
+    let uplinks = net::uplinks();
     let mut primary = Vec::new();
     for family in ["IPv4", "IPv6"] {
         let global = dynamic_store::get(&format!("State:/Network/Global/{family}"))?;
@@ -105,6 +107,7 @@ fn resolvers(own: &[String]) -> io::Result<Vec<Resolver>> {
             texts(&entry, "SupplementalMatchDomains"),
             search,
             primary.iter().any(|name| name == service),
+            &uplinks,
         ));
     }
     Ok(found)

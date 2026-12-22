@@ -5,7 +5,9 @@ use super::{
     dynamic_store::{self, Value},
     store::write_private,
 };
+use crate::names::host_routes::{Listed, Step, already_gone, listed, plan};
 use ipnet::IpNet;
+use mastervpn_core::other_vpn::macos::{self, Uplinks, is_tunnel};
 use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
 
 /// The service ID under which DNS is published. A fixed name means a restart
@@ -113,20 +115,71 @@ pub(super) async fn add_route(interface: &str, destination: IpNet) -> io::Result
     Ok(())
 }
 
+/// What is to be done so that `host` leaves by `via`, given the host route
+/// there is. `known`: it is the session's own.
+pub(super) async fn plan_host_route(
+    host: IpAddr,
+    via: &DefaultRoute,
+    known: impl Fn(&DefaultRoute) -> bool,
+) -> io::Result<Step> {
+    let output = run(
+        ROUTE,
+        &["-n", "get", host_flag(host), "-host", &host.to_string()],
+    )
+    .await?;
+    let listed = listed(&output.stdout);
+    let existing: Vec<DefaultRoute> = if listed == Listed::None {
+        Vec::new()
+    } else {
+        parse_default(&output.stdout).into_iter().collect()
+    };
+    plan(via, &existing, |route| {
+        listed == Listed::Redirect || known(route)
+    })
+}
+
+/// Carries out a plan for a host route.
+pub(super) async fn place_host_route(
+    host: IpAddr,
+    via: &DefaultRoute,
+    step: Step,
+) -> io::Result<()> {
+    let verb = match step {
+        Step::Create => "add",
+        Step::Replace => "change",
+        Step::Present => return Ok(()),
+    };
+    let gateway = via
+        .gateway
+        .map(|gateway| gateway_argument(gateway, &via.interface));
+    let target: &[&str] = match &gateway {
+        Some(gateway) => &[gateway],
+        None => &["-interface", &via.interface],
+    };
+    let host_text = host.to_string();
+    let args = [&["-n", verb, host_flag(host), "-host", &host_text], target].concat();
+    check_route(&args).await
+}
+
+/// Whether another program's route was there first, so none of ours was made.
+pub(super) fn already_there(error: &io::Error) -> bool {
+    error.to_string().contains("File exists")
+}
+
+fn host_flag(host: IpAddr) -> &'static str {
+    if host.is_ipv4() { "-inet" } else { "-inet6" }
+}
+
 /// A host route into the tunnel, for a tunnel-ruled address the tunnel's
-/// routes do not carry. A route left by a crashed run is changed, not kept.
-pub(super) async fn add_tunnel_host(interface: &str, host: IpAddr) -> io::Result<()> {
+/// routes do not carry. `known`: the host route there is the session's own.
+pub(super) async fn add_tunnel_host(interface: &str, host: IpAddr, known: bool) -> io::Result<()> {
     require_link(interface)?;
-    let flag = if host.is_ipv4() { "-inet" } else { "-inet6" };
-    let host = host.to_string();
-    let mut failure = None;
-    for verb in ["add", "change"] {
-        match check_route(&["-n", verb, flag, "-host", &host, "-interface", interface]).await {
-            Ok(()) => return Ok(()),
-            Err(error) => failure = Some(error),
-        }
-    }
-    Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
+    let via = DefaultRoute {
+        gateway: None,
+        interface: interface.to_owned(),
+    };
+    let step = plan_host_route(host, &via, |route| known || route.interface == interface).await?;
+    place_host_route(host, &via, step).await
 }
 
 /// Whether the endpoint needs a route around the tunnel. Loopback never uses
@@ -136,32 +189,30 @@ pub(super) fn needs_endpoint_route(endpoint: IpAddr) -> bool {
 }
 
 /// Keeps the tunnel's own packets off the tunnel: the endpoint is reached
-/// through whatever carried the default route before we added ours. A route
-/// that already exists (left by a crashed run) is changed, not deleted.
-pub(super) async fn add_endpoint_route(endpoint: IpAddr, via: &DefaultRoute) -> io::Result<()> {
-    let flag = if endpoint.is_ipv4() {
-        "-inet"
-    } else {
-        "-inet6"
-    };
-    let host = endpoint.to_string();
-    let gateway = via
-        .gateway
-        .map(|gateway| gateway_argument(gateway, &via.interface));
-    let target: Vec<&str> = match &gateway {
-        Some(gateway) => vec![gateway],
-        None => vec!["-interface", &via.interface],
-    };
-    let mut failure = None;
-    for verb in ["add", "change"] {
-        let mut args = vec!["-n", verb, flag, "-host", &host];
-        args.extend(&target);
-        match check_route(&args).await {
-            Ok(()) => return Ok(()),
-            Err(error) => failure = Some(error),
-        }
+/// through whatever carried the default route before we added ours. Recorded
+/// before it exists, so a controller killed in between still removes it, and
+/// only when it is ours: another program's that fits is used and left alone.
+pub(super) async fn add_endpoint_route(
+    directory: &Path,
+    endpoint: IpAddr,
+    via: &DefaultRoute,
+) -> io::Result<()> {
+    let mut record = recorded_endpoint_routes(directory);
+    let known = record.contains(&endpoint);
+    let step = plan_host_route(endpoint, via, |_| known).await?;
+    if step == Step::Present {
+        return Ok(());
     }
-    Err(failure.unwrap_or_else(|| io::Error::other("route failed")))
+    if !known {
+        record.push(endpoint);
+        record_endpoint_routes(directory, &record)?;
+    }
+    let placed = place_host_route(endpoint, via, step).await;
+    if !known && placed.as_ref().is_err_and(already_there) {
+        record.pop();
+        record_endpoint_routes(directory, &record)?;
+    }
+    placed
 }
 
 /// A link-local IPv6 gateway is only meaningful on its interface, so `route`
@@ -178,24 +229,31 @@ pub(super) async fn delete_endpoint_route(endpoint: IpAddr) -> io::Result<()> {
     if !needs_endpoint_route(endpoint) {
         return Ok(());
     }
-    let flag = if endpoint.is_ipv4() {
-        "-inet"
-    } else {
-        "-inet6"
-    };
-    let _ = run(
+    let output = run(
         ROUTE,
-        &["-n", "delete", flag, "-host", &endpoint.to_string()],
+        &[
+            "-n",
+            "delete",
+            host_flag(endpoint),
+            "-host",
+            &endpoint.to_string(),
+        ],
     )
     .await?;
-    Ok(())
+    let refused = output.stderr.trim();
+    if output.success && refused.is_empty() || already_gone(refused) || already_gone(&output.stdout)
+    {
+        Ok(())
+    } else {
+        Err(commands::failed(ROUTE, &output))
+    }
 }
 
 /// Endpoint host routes are recorded beside the journal, so a restarted
 /// controller or "restore networking" can remove those a killed one left.
 const ENDPOINT_ROUTES: &str = "endpoint-routes";
 
-pub(super) fn recorded_endpoint_routes(directory: &Path) -> Vec<IpAddr> {
+fn recorded_endpoint_routes(directory: &Path) -> Vec<IpAddr> {
     std::fs::read_to_string(directory.join(ENDPOINT_ROUTES))
         .map(|text| {
             text.lines()
@@ -205,7 +263,7 @@ pub(super) fn recorded_endpoint_routes(directory: &Path) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
-pub(super) fn record_endpoint_routes(directory: &Path, routes: &[IpAddr]) -> io::Result<()> {
+fn record_endpoint_routes(directory: &Path, routes: &[IpAddr]) -> io::Result<()> {
     let path = directory.join(ENDPOINT_ROUTES);
     if routes.is_empty() {
         return match std::fs::remove_file(path) {
@@ -217,12 +275,25 @@ pub(super) fn record_endpoint_routes(directory: &Path, routes: &[IpAddr]) -> io:
     write_private(&path, &text)
 }
 
-/// Removes every recorded endpoint route, then the record.
+/// Removes every recorded endpoint route. One that could not be removed stays
+/// recorded, for the next attempt.
 pub(super) async fn delete_recorded_endpoint_routes(directory: &Path) -> io::Result<()> {
-    for endpoint in recorded_endpoint_routes(directory) {
-        delete_endpoint_route(endpoint).await?;
+    let (left, result) = delete_host_routes(recorded_endpoint_routes(directory)).await;
+    record_endpoint_routes(directory, &left)?;
+    result
+}
+
+/// Those of `hosts` whose routes are still there, and why.
+pub(super) async fn delete_host_routes(hosts: Vec<IpAddr>) -> (Vec<IpAddr>, io::Result<()>) {
+    let mut left = Vec::new();
+    let mut result = Ok(());
+    for host in hosts {
+        if let Err(error) = delete_endpoint_route(host).await {
+            left.push(host);
+            result = Err(error);
+        }
     }
-    record_endpoint_routes(directory, &[])
+    (left, result)
 }
 
 /// The kernel's index for an interface name, for `IP_BOUND_IF`.
@@ -263,11 +334,63 @@ pub(super) async fn default_route(ipv6: bool) -> io::Result<Option<DefaultRoute>
         .flatten())
 }
 
+/// [`default_route`], if a physical network or a line this Mac dials has it.
+pub(super) async fn physical_default(ipv6: bool) -> io::Result<Option<DefaultRoute>> {
+    Ok(default_route(ipv6)
+        .await?
+        .filter(|route| !carried_by_tunnel(&route.interface)))
+}
+
+pub(super) fn carried_by_tunnel(interface: &str) -> bool {
+    is_tunnel(interface) && uplinks().is_tunnel(interface)
+}
+
+/// The PPPoE and modem lines. None when System Configuration cannot be read,
+/// so that every `ppp` link counts as a tunnel.
+pub(super) fn uplinks() -> Uplinks {
+    let services = services().unwrap_or_else(|error| {
+        crate::log_warn!("routing", "Network services could not be read: {error}");
+        Vec::new()
+    });
+    Uplinks::of(&services)
+}
+
+fn services() -> io::Result<Vec<macos::Service>> {
+    let text = |key: &str, field: &str| -> io::Result<Option<String>> {
+        Ok(
+            match dynamic_store::get(key)?
+                .as_ref()
+                .and_then(|entry| entry.get(field))
+            {
+                Some(Value::Text(text)) => Some(text.clone()),
+                _ => None,
+            },
+        )
+    };
+    let mut found: BTreeMap<String, macos::Service> = BTreeMap::new();
+    for key in dynamic_store::keys("State:/Network/Service/[^/]+/(IPv4|IPv6|PPP)")? {
+        let Some(link) = text(&key, "InterfaceName")?.filter(|link| link.starts_with("ppp")) else {
+            continue;
+        };
+        let id = key.split('/').nth(3).unwrap_or_default().to_owned();
+        found.entry(id).or_default().links.push(link);
+    }
+    for (id, service) in &mut found {
+        let interface = format!("Setup:/Network/Service/{id}/Interface");
+        service.kind = text(&interface, "Type")?;
+        service.subtype = text(&interface, "SubType")?;
+    }
+    Ok(found.into_values().collect())
+}
+
 /// The route the kernel uses for one host: the endpoint route, or whatever
 /// carries the endpoint once that route is gone.
 pub(super) async fn route_to(host: IpAddr) -> io::Result<Option<DefaultRoute>> {
-    let flag = if host.is_ipv4() { "-inet" } else { "-inet6" };
-    let output = run(ROUTE, &["-n", "get", flag, "-host", &host.to_string()]).await?;
+    let output = run(
+        ROUTE,
+        &["-n", "get", host_flag(host), "-host", &host.to_string()],
+    )
+    .await?;
     Ok(output
         .success
         .then(|| parse_default(&output.stdout))
@@ -314,7 +437,8 @@ pub(super) async fn all_interfaces() -> io::Result<String> {
 }
 
 /// Addresses on this computer's own networks (`ifconfig -a`), for "allow local
-/// network access". Loopback and tunnel interfaces carry no local network.
+/// network access". Loopback and tunnel interfaces carry no local network, nor
+/// does a PPPoE or modem line: the other end is the provider.
 pub(super) fn local_addresses() -> Vec<(IpAddr, u8)> {
     let output = std::process::Command::new(IFCONFIG)
         .arg("-a")
@@ -337,7 +461,7 @@ pub(super) fn parse_addresses(text: &str) -> Vec<(IpAddr, u8)> {
         if !line.starts_with([' ', '\t']) {
             // "en0: flags=8863<UP,...> mtu 1500"
             let name = line.split(':').next().unwrap_or("");
-            skip = name == "lo0" || name.starts_with("utun") || name.starts_with("ppp");
+            skip = name == "lo0" || is_tunnel(name);
             continue;
         }
         if skip {

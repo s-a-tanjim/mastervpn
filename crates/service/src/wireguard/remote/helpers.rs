@@ -319,9 +319,15 @@ pub(super) fn spawn(
         .spawn()
         .map_err(|_| EngineError::HelperUnavailable)?;
     let pid = child.id().ok_or(EngineError::NotRunning)?;
+    // One that has already ended has no program to look at.
+    let file = running_program(pid)
+        .or_else(|_| fs::metadata(program))
+        .map_err(|_| EngineError::NotRunning)?;
     let record = ChildRecord {
         pid,
         start_time: start_time(pid).ok_or(EngineError::NotRunning)?,
+        program_device: file.dev(),
+        program_inode: file.ino(),
     };
     Ok(Helper {
         child,
@@ -359,27 +365,50 @@ impl Helper {
     }
 }
 
+/// The file a process runs. Another user's needs CAP_SYS_PTRACE.
+fn running_program(pid: u32) -> std::io::Result<fs::Metadata> {
+    fs::metadata(format!("/proc/{pid}/exe"))
+}
+
+/// Whether the recorded helper still runs. A process that cannot be told
+/// apart from it is an error, not a helper that is gone.
+fn runs(record: &ChildRecord) -> Result<bool, EngineError> {
+    if start_time(record.pid) != Some(record.start_time) {
+        return Ok(false);
+    }
+    match running_program(record.pid) {
+        Ok(file) => Ok((file.dev(), file.ino()) == (record.program_device, record.program_inode)),
+        // It ended: a process that nobody has reaped yet runs no program.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Ok(false)
+        }
+        Err(_) => Err(EngineError::CleanupIncomplete),
+    }
+}
+
 /// Ends a recorded helper of an earlier service run, if it still runs with
-/// the recorded start time; a reused PID is left alone.
+/// the recorded start time and program; a reused PID is left alone.
 pub(super) async fn terminate(record: ChildRecord) -> Result<(), EngineError> {
     let Ok(pid) = i32::try_from(record.pid) else {
         return Err(EngineError::JournalInvalid);
     };
-    let alive = || start_time(record.pid) == Some(record.start_time);
     for (signal, wait) in [(libc::SIGTERM, 50), (libc::SIGKILL, 20)] {
-        if !alive() {
+        if !runs(&record)? {
             return Ok(());
         }
-        // SAFETY: kill has no pointer arguments; the start time was checked.
+        // SAFETY: kill has no pointer arguments; identity was checked above.
         unsafe { libc::kill(pid, signal) };
         for _ in 0..wait {
-            if !alive() {
+            if !runs(&record)? {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
-    if alive() {
+    if runs(&record)? {
         Err(EngineError::CleanupIncomplete)
     } else {
         Ok(())

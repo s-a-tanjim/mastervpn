@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{self, ERROR_BUFFER_OVERFLOW, ERROR_INVALID_HANDLE, NO_ERROR},
@@ -610,6 +610,76 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
         return Ok(adapters);
     }
     Err(io::Error::other("the adapter list did not fit"))
+}
+
+/// How long an interface may take to show its DNS servers, or to go.
+const SETTLE: Duration = Duration::from_secs(3);
+const SETTLE_STEP: Duration = Duration::from_millis(50);
+
+/// The DNS servers a session put on its tunnel's interface.
+pub struct PublishedDns {
+    luid: u64,
+    servers: Vec<IpAddr>,
+}
+
+impl PublishedDns {
+    pub fn set(luid: NET_LUID_LH, servers: &[IpAddr]) -> io::Result<Self> {
+        super::net::set_dns(luid, servers)?;
+        Ok(Self {
+            // SAFETY: reading the integer view of the LUID union.
+            luid: unsafe { luid.Value },
+            servers: servers.to_vec(),
+        })
+    }
+
+    /// The interface lists every server of a family it has an address of.
+    pub async fn confirm(&self) -> io::Result<()> {
+        let deadline = Instant::now() + SETTLE;
+        while !adapters()?.iter().any(|adapter| self.listed_on(adapter)) {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("the DNS servers did not take effect"));
+            }
+            tokio::time::sleep(SETTLE_STEP).await;
+        }
+        Ok(())
+    }
+
+    fn listed_on(&self, adapter: &Adapter) -> bool {
+        let has = |ipv6| {
+            adapter
+                .view
+                .addresses
+                .iter()
+                .any(|address| address.is_ipv6() == ipv6)
+        };
+        adapter.view.luid == self.luid
+            && self
+                .servers
+                .iter()
+                .filter(|server| has(server.is_ipv6()))
+                .all(|server| adapter.dns.contains(server))
+    }
+
+    /// Once the interface was closed: no interface with its LUID still lists
+    /// one of the servers.
+    pub fn confirm_gone(&self) -> io::Result<()> {
+        let deadline = Instant::now() + SETTLE;
+        while adapters()?.iter().any(|adapter| self.left_on(adapter)) {
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("the tunnel's DNS servers are still set"));
+            }
+            std::thread::sleep(SETTLE_STEP);
+        }
+        Ok(())
+    }
+
+    fn left_on(&self, adapter: &Adapter) -> bool {
+        adapter.view.luid == self.luid
+            && self
+                .servers
+                .iter()
+                .any(|server| adapter.dns.contains(server))
+    }
 }
 
 /// `%SystemRoot%\System32`.

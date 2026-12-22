@@ -273,6 +273,8 @@ pub(super) struct Host<E: Engine, B: LinkBackend> {
     sign_in: Option<Arc<SignIn>>,
     /// This attempt's server named a page.
     signing_in: bool,
+    /// When the routes were last looked at while it waits.
+    routes_checked: Option<tokio::time::Instant>,
 }
 
 impl<E: Engine, B: LinkBackend> Host<E, B> {
@@ -921,6 +923,7 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
                 guard_armed: false,
                 sign_in: config.sign_in.clone(),
                 signing_in: false,
+                routes_checked: None,
             }));
         }
         let State::Active(host) = &mut self.state else {
@@ -1349,6 +1352,7 @@ pub(crate) fn controller(
     let left = journal
         .record()
         .and_then(|record| Some((record.device_id, record.guard.clone()?)));
+    super::app_rules::resume(left.as_ref().map(|(_, guard)| guard));
     let (_cancel, cancelled) = watch::channel(false);
     let backend = LinuxBackend::for_recovery(cancelled.clone())?;
     let (platform, manager) =
