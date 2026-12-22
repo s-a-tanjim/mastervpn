@@ -163,6 +163,7 @@ function protocolDetail(reason: UnavailableReason) {
   switch (reason.kind) {
     case "untrustedHelper":
     case "unsuitableHelper":
+    case "missingCapabilities":
       return unavailableRemedy(reason);
     case "engineNotLoaded":
       return "Engine did not load. Reinstall MasterVPN.";

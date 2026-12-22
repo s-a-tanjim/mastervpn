@@ -269,6 +269,8 @@ export function unavailableTag(reason: UnavailableReason | undefined): string {
       return "Unsafe permissions";
     case "unsuitableHelper":
       return "Unsuitable version";
+    case "missingCapabilities":
+      return "Missing privileges";
     default:
       return "Unavailable";
   }
@@ -286,6 +288,8 @@ export function unavailableText(
       return untrustedText(reason.path);
     case "unsuitableHelper":
       return unsuitableText(reason.path);
+    case "missingCapabilities":
+      return `${protocol} needs ${reason.capabilities.join(", ")}.`;
     case "notInBuild":
       return `${protocol} is not in this build.`;
     case "engineNotLoaded":
@@ -311,6 +315,8 @@ export function unavailableRemedy(
       return untrustedText(reason.path);
     case "unsuitableHelper":
       return unsuitableText(reason.path);
+    case "missingCapabilities":
+      return reason.capabilities.join(", ");
     case "engineNotLoaded":
       return "Reinstall MasterVPN.";
     default:

@@ -172,6 +172,7 @@ pub async fn serve_network(
     if deployment == crate::wireguard::Deployment::System {
         crate::wireguard::lockdown::start(crate::lockdown::STATE_DIRECTORY.into()).await;
     }
+    crate::wireguard::process::check_capabilities();
     crate::wireguard::app_rules::probe();
     let (handle, worker) = crate::wireguard::controller(uid, deployment)?;
     controller.networks.wireguard = Some(handle);

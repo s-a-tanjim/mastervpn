@@ -88,13 +88,14 @@ class Missing(unittest.TestCase):
     STATUS = {"supportedProtocols": ["WireGuard", "IKEv2"], "unavailableProtocols": [
         {"protocol": "AnyConnect", "reason": {"kind": "missingPackages", "packages": ["openconnect"]}},
         {"protocol": "SSTP", "reason": {"kind": "unsuitableHelper", "path": "/usr/sbin/pppd"}},
-        {"protocol": "PPTP", "reason": {"kind": "untrustedHelper", "path": "/usr/sbin/pptp"}}]}
+        {"protocol": "PPTP", "reason": {"kind": "untrustedHelper", "path": "/usr/sbin/pptp"}},
+        {"protocol": "Fortinet", "reason": {"kind": "missingCapabilities", "capabilities": ["CAP_SETUID"]}}]}
 
     def test_a_program_this_computer_lacks(self):
         self.assertIsNone(ipc_client.missing(self.STATUS, "IKEv2"))
         self.assertEqual(ipc_client.missing(self.STATUS, "AnyConnect"), "AnyConnect needs openconnect")
         self.assertIn("/usr/sbin/pppd", ipc_client.missing(self.STATUS, "SSTP"))
-        for protocol in ("PPTP", "L2TP"):
+        for protocol in ("PPTP", "Fortinet", "L2TP"):
             with self.subTest(protocol=protocol), self.assertRaises(RuntimeError):
                 ipc_client.missing(self.STATUS, protocol)
 

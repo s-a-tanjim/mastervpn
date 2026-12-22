@@ -715,6 +715,7 @@ mod availability {
     fn run(installed: &[&str], present: &[&str]) -> crate::Availability {
         assess(
             &NEEDS,
+            u64::MAX,
             |need: &Need| {
                 if installed.contains(&need.packages[0]) {
                     Installed::Yes
@@ -826,9 +827,41 @@ mod availability {
     }
 
     #[test]
+    fn a_service_that_cannot_change_user_says_so_and_starts_no_openconnect() {
+        // What systemd 255 leaves a unit with User=root.
+        let held = 0x80_0008_3560;
+        let result = assess(
+            &NEEDS,
+            held,
+            |need: &Need| {
+                assert_ne!(need.packages[0], "openconnect");
+                Installed::Yes
+            },
+            |_| true,
+        );
+        assert_eq!(
+            result.available,
+            [
+                Protocol::IKEv2,
+                Protocol::L2TP,
+                Protocol::PPTP,
+                Protocol::SSTP
+            ]
+        );
+        assert_eq!(result.unavailable.len(), 3);
+        assert!(result.unavailable.iter().all(|item| {
+            item.reason
+                == UnavailableReason::MissingCapabilities {
+                    capabilities: vec!["CAP_SETUID".into()],
+                }
+        }));
+    }
+
+    #[test]
     fn an_openconnect_that_does_not_suit_is_named_by_path_with_its_own_reason() {
         let result = assess(
             &NEEDS,
+            u64::MAX,
             |need: &Need| {
                 if need.packages[0] == "openconnect" {
                     Installed::Unsuitable

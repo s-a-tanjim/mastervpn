@@ -69,6 +69,9 @@ DIRECT, TUNNEL_ONLY = "mastervpn-direct.slice", "mastervpn-tunnel.slice"
 MARKS = {DIRECT: 0x6E000001, TUNNEL_ONLY: 0x6E000002}
 # NET_BIND_SERVICE, NET_ADMIN and NET_RAW: the most a helper keeps (wireguard/process.rs).
 HELPER_CAPABILITIES = 1 << 10 | 1 << 12 | 1 << 13
+# What the unit gives the controller (docs/linux-controller.md), by number.
+CONTROLLER_CAPABILITIES = {"cap_kill": 5, "cap_setgid": 6, "cap_setuid": 7, "cap_setpcap": 8, "cap_net_bind_service": 10,
+                           "cap_net_admin": 12, "cap_net_raw": 13, "cap_sys_ptrace": 19, "cap_bpf": 39}
 SESSION_LINKS = ("mvpn", "mvpt", "mvpi", "mvpp")
 
 # "The Internet": WIDE is what only a full tunnel carries, NARROW what a split one does too.
@@ -1015,9 +1018,12 @@ def case_sandbox():
                 "ProtectControlGroups,RestrictNamespaces,LockPersonality,SystemCallFilter")
     settings = dict(line.split("=", 1) for line in shown.splitlines())
     held = set(settings["CapabilityBoundingSet"].split())
-    row("sandbox.capabilities", held == {"cap_net_admin", "cap_sys_ptrace", "cap_net_bind_service", "cap_net_raw", "cap_setuid",
-                                           "cap_setgid", "cap_kill", "cap_bpf", "cap_setpcap"},
-        " ".join(sorted(held)))
+    row("sandbox.capabilities", held == set(CONTROLLER_CAPABILITIES), " ".join(sorted(held)))
+    # systemd can take one that the unit lists, so ask the kernel what the controller has.
+    controller = credentials(run("systemctl", "show", "--property=MainPID", "--value", UNIT))
+    wanted = sum(1 << number for number in CONTROLLER_CAPABILITIES.values())
+    for kind in ("CapEff", "CapPrm", "CapBnd"):
+        row(f"sandbox.controller-{kind}", int(controller[kind], 16) == wanted, f"{controller[kind]}, wanted {wanted:016x}")
     row("sandbox.settings", all(settings[name] == wanted for name, wanted in (
         ("NoNewPrivileges", "yes"), ("ProtectSystem", "strict"), ("ProtectControlGroups", "yes"),
         ("RestrictNamespaces", "yes"), ("LockPersonality", "yes"))), {k: v for k, v in settings.items() if len(v) < 40})

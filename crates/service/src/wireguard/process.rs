@@ -159,14 +159,66 @@ pub(crate) enum Role {
 }
 
 /// Numbers of linux/capability.h.
-mod capability {
+pub(super) mod capability {
     pub const KILL: u32 = 5;
     pub const SETGID: u32 = 6;
     pub const SETUID: u32 = 7;
     pub const SETPCAP: u32 = 8;
+    pub const NET_BIND_SERVICE: u32 = 10;
     pub const NET_ADMIN: u32 = 12;
+    pub const NET_RAW: u32 = 13;
     pub const SYS_PTRACE: u32 = 19;
     pub const BPF: u32 = 39;
+
+    /// All that the unit gives the controller.
+    pub const UNIT: [(u32, &str); 9] = [
+        (KILL, "CAP_KILL"),
+        (SETGID, "CAP_SETGID"),
+        (SETUID, "CAP_SETUID"),
+        (SETPCAP, "CAP_SETPCAP"),
+        (NET_BIND_SERVICE, "CAP_NET_BIND_SERVICE"),
+        (NET_ADMIN, "CAP_NET_ADMIN"),
+        (NET_RAW, "CAP_NET_RAW"),
+        (SYS_PTRACE, "CAP_SYS_PTRACE"),
+        (BPF, "CAP_BPF"),
+    ];
+}
+
+/// What starting a [`Role::User`] and ending it takes.
+pub(super) const CHANGE_USER: u64 = 1 << capability::SETUID
+    | 1 << capability::SETGID
+    | 1 << capability::SETPCAP
+    | 1 << capability::KILL;
+
+/// The names of the unit's capabilities that are in `needed` but not in
+/// `held`.
+pub(super) fn lacking(needed: u64, held: u64) -> Vec<&'static str> {
+    capability::UNIT
+        .iter()
+        .filter(|(number, _)| needed & !held & 1 << number != 0)
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+/// The effective capabilities of this process; none if the kernel does not
+/// say.
+pub(super) fn effective() -> u64 {
+    held().map_or(0, |held| {
+        u64::from(held[1].effective) << 32 | u64::from(held[0].effective)
+    })
+}
+
+/// Logs which of the unit's capabilities the controller started without.
+/// systemd can take one that the unit lists.
+pub(crate) fn check_capabilities() {
+    let missing = lacking(u64::MAX, effective());
+    if !missing.is_empty() {
+        crate::log_error!(
+            "controller",
+            "The service started without {}.",
+            missing.join(", ")
+        );
+    }
 }
 
 /// What the unit holds for the controller alone.
@@ -261,7 +313,21 @@ struct CapabilityData {
     permitted: u32,
     inheritable: u32,
 }
-const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+const CAPABILITY_HEADER: CapabilityHeader = CapabilityHeader {
+    // _LINUX_CAPABILITY_VERSION_3
+    version: 0x2008_0522,
+    pid: 0,
+};
+
+/// The capability sets of this process, by one system call.
+fn held() -> io::Result<[CapabilityData; 2]> {
+    // The kernel writes to it if it does not know the version.
+    let mut header = CAPABILITY_HEADER;
+    let mut data = [CapabilityData::default(); 2];
+    // SAFETY: version 3 writes two elements of `data`.
+    done(unsafe { libc::syscall(libc::SYS_capget, &raw mut header, data.as_mut_ptr()) })?;
+    Ok(data)
+}
 
 // The ids are set by raw calls: the C library's would signal the threads that
 // the parent had.
@@ -302,20 +368,15 @@ impl Privileges for Caller {
         done(unsafe { libc::syscall(libc::SYS_setresuid, uid, uid, uid) })
     }
     fn keep(&mut self, mask: u64) -> io::Result<()> {
-        let header = CapabilityHeader {
-            version: CAPABILITY_VERSION_3,
-            pid: 0,
-        };
-        let mut data = [CapabilityData::default(); 2];
-        // SAFETY: version 3 reads and writes two elements of `data`.
-        done(unsafe { libc::syscall(libc::SYS_capget, &raw const header, data.as_mut_ptr()) })?;
+        let header = CAPABILITY_HEADER;
+        let mut data = held()?;
         for (half, held) in data.iter_mut().enumerate() {
             let mask = (mask >> (32 * half)) as u32;
             held.effective &= mask;
             held.permitted &= mask;
             held.inheritable = 0;
         }
-        // SAFETY: as above.
+        // SAFETY: version 3 reads two elements of `data`.
         done(unsafe { libc::syscall(libc::SYS_capset, &raw const header, data.as_ptr()) })
     }
 }
@@ -685,19 +746,10 @@ mod tests {
                 .find_map(|line| line.strip_prefix("CapabilityBoundingSet="))
                 .unwrap();
             let bounding = held.split(' ').fold(0, |set, name| {
-                set | 1
-                    << match name {
-                        "CAP_KILL" => 5,
-                        "CAP_SETGID" => 6,
-                        "CAP_SETUID" => 7,
-                        "CAP_SETPCAP" => 8,
-                        "CAP_NET_BIND_SERVICE" => 10,
-                        "CAP_NET_ADMIN" => 12,
-                        "CAP_NET_RAW" => 13,
-                        "CAP_SYS_PTRACE" => 19,
-                        "CAP_BPF" => 39,
-                        other => panic!("state what helpers get of {other}"),
-                    }
+                let known = capability::UNIT.iter().find(|(_, known)| *known == name);
+                let (number, _) =
+                    known.unwrap_or_else(|| panic!("state what helpers get of {name}"));
+                set | 1 << number
             });
             Self {
                 root,
@@ -874,6 +926,30 @@ print('writev', 'written' if wrote == 1 else errno.errorcode[ctypes.get_errno()]
                 .map(|byte| char::from(byte.load(Ordering::Relaxed)));
             assert_eq!(String::from_iter(held), holds);
         }
+    }
+
+    #[test]
+    fn a_capability_that_systemd_took_is_named() {
+        let unit = Watched::new(true).bounding;
+        assert_eq!(unit, 0x80_0008_35e0);
+        assert_eq!(lacking(u64::MAX, unit), [""; 0]);
+        // What systemd 255 leaves a unit with User=root.
+        let held = 0x80_0008_3560;
+        assert_eq!(lacking(u64::MAX, held), ["CAP_SETUID"]);
+        assert_eq!(lacking(CHANGE_USER, held), ["CAP_SETUID"]);
+        assert_eq!(lacking(1 << capability::NET_RAW, held), [""; 0]);
+        assert_eq!(
+            lacking(CHANGE_USER, 0),
+            ["CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP"]
+        );
+    }
+
+    #[test]
+    fn the_effective_set_is_the_one_the_kernel_shows() {
+        let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+        let shown = status.lines().find_map(|line| line.strip_prefix("CapEff:"));
+        let shown = u64::from_str_radix(shown.unwrap().trim(), 16).unwrap();
+        assert_eq!(effective(), shown);
     }
 
     #[test]

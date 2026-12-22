@@ -6,7 +6,8 @@ After=network.target systemd-resolved.service dbus.service polkit.service
 
 [Service]
 Type=simple
-User=root
+# No User=, which is root anyway: with it, NoNewPrivileges= and the seccomp
+# filters below, systemd 255 and newer take CAP_SETUID from the service.
 # polkit (app.mastervpn.network-control) authorizes each networking command.
 ExecStart=/usr/lib/mastervpn/mastervpn-service serve-network
 # Holds the socket, startup lock and the per-boot recovery journals. A crash

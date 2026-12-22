@@ -217,6 +217,8 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 `packaging/linux/mastervpn-network.service`, installed as `mastervpn.service` ([package rules](../packaging/linux/README.md)).
 
 - Capabilities: `CAP_NET_ADMIN`, `CAP_SYS_PTRACE` (reads namespace links), `CAP_NET_BIND_SERVICE` (forwarder), `CAP_NET_RAW` (PPTP GRE), `CAP_BPF` ([app rules](#app-rules): loads and attaches one constant program), `CAP_SETUID` and `CAP_SETGID` (start `openconnect` as its own user, which has none of these), `CAP_KILL` (signal that process: root needs it for another user's, for the parent-death signal too), `CAP_SETPCAP` (only to take capabilities from helpers).
+- No `User=`: a system service is root without it. With it, `NoNewPrivileges=` and any setting that systemd enforces with seccomp, systemd 255 and newer take `CAP_SETUID` from the service although the unit lists it.
+- At start the controller logs each of these capabilities that its effective set lacks. A protocol that needs one is unavailable as `missingCapabilities`: AnyConnect, GlobalProtect and Fortinet need `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP` and `CAP_KILL`, PPTP needs `CAP_NET_RAW`.
 - Helpers start through `wireguard/process.rs`, which confines the child before exec; what it starts inherits that.
 
   | Helper | Capabilities kept | `AF_UNIX` sockets |

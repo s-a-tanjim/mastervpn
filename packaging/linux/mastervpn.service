@@ -4,7 +4,6 @@ After=local-fs.target
 
 [Service]
 Type=simple
-User=root
 EnvironmentFile=/etc/mastervpn/controller.env
 ExecStart=/usr/lib/mastervpn/mastervpn-service serve --allow-uid ${MASTERVPN_ALLOWED_UID}
 RuntimeDirectory=mastervpn

@@ -982,6 +982,7 @@ export type UnavailableReason =
   | { kind: "missingPackages"; packages: Array<string> }
   | { kind: "untrustedHelper"; path: string }
   | { kind: "unsuitableHelper"; path: string }
+  | { kind: "missingCapabilities"; capabilities: Array<string> }
   | { kind: "notInBuild" }
   | { kind: "engineNotLoaded" };
 

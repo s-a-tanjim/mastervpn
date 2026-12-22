@@ -1116,6 +1116,9 @@ pub enum UnavailableReason {
     /// Linux: a helper is installed but too old, or built without what the
     /// protocol needs.
     UnsuitableHelper { path: String },
+    /// Linux: the service was started without capabilities that the protocol
+    /// needs, by their names in capabilities(7).
+    MissingCapabilities { capabilities: Vec<String> },
     /// macOS: the package was built without this protocol.
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.

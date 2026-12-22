@@ -1224,26 +1224,41 @@ fn root_owned(candidates: &[&str]) -> bool {
     })
 }
 
-/// What each protocol with an engine here needs, in the order the UI lists them.
-const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 7] = [
-    (
-        mastervpn_core::model::Protocol::IKEv2,
-        &[&CHARON, &EAP_MSCHAPV2, &EAP_IDENTITY],
-    ),
-    (
-        mastervpn_core::model::Protocol::L2TP,
-        &[&CHARON, &PPPD, &XL2TPD],
-    ),
-    (mastervpn_core::model::Protocol::PPTP, &[&PPPD, &PPTP]),
-    // This service's own client.
-    (mastervpn_core::model::Protocol::SSTP, &[]),
-    (mastervpn_core::model::Protocol::AnyConnect, &[&OPENCONNECT]),
-    (
-        mastervpn_core::model::Protocol::GlobalProtect,
-        &[&OPENCONNECT],
-    ),
-    (mastervpn_core::model::Protocol::Fortinet, &[&OPENCONNECT]),
-];
+/// What a protocol with an engine here needs.
+struct Needs {
+    protocol: mastervpn_core::model::Protocol,
+    /// Of the controller, beyond what every connection takes.
+    capabilities: u64,
+    helpers: &'static [&'static Need],
+}
+
+const fn needs(
+    protocol: mastervpn_core::model::Protocol,
+    capabilities: u64,
+    helpers: &'static [&'static Need],
+) -> Needs {
+    Needs {
+        protocol,
+        capabilities,
+        helpers,
+    }
+}
+
+/// In the order the UI lists them.
+const NEEDS: [Needs; 7] = {
+    use super::process::{CHANGE_USER, capability::NET_RAW};
+    use mastervpn_core::model::Protocol;
+    [
+        needs(Protocol::IKEv2, 0, &[&CHARON, &EAP_MSCHAPV2, &EAP_IDENTITY]),
+        needs(Protocol::L2TP, 0, &[&CHARON, &PPPD, &XL2TPD]),
+        needs(Protocol::PPTP, 1 << NET_RAW, &[&PPPD, &PPTP]),
+        // This service's own client.
+        needs(Protocol::SSTP, 0, &[]),
+        needs(Protocol::AnyConnect, CHANGE_USER, &[&OPENCONNECT]),
+        needs(Protocol::GlobalProtect, CHANGE_USER, &[&OPENCONNECT]),
+        needs(Protocol::Fortinet, CHANGE_USER, &[&OPENCONNECT]),
+    ]
+};
 
 impl Need {
     fn state(&self) -> Installed {
@@ -1267,25 +1282,42 @@ enum Installed {
 /// The protocols whose helpers are installed, and why each of the others is
 /// not. Cheap enough to run for every status.
 pub(crate) fn availability() -> crate::Availability {
-    assess(&NEEDS, Need::state, |path| {
+    assess(&NEEDS, super::process::effective(), Need::state, |path| {
         std::path::Path::new(path).exists()
     })
 }
 
-/// A helper that is present but refused is reported by its path, since a
-/// package would not fix it; otherwise the missing packages are listed once
-/// each, in order.
+/// A capability the controller lacks comes first: no package or other helper
+/// would fix it. A helper that is present but refused is reported by its path,
+/// since a package would not fix it; otherwise the missing packages are listed
+/// once each, in order.
 fn assess(
-    table: &[(mastervpn_core::model::Protocol, &[&Need])],
+    table: &[Needs],
+    held: u64,
     state: impl Fn(&Need) -> Installed,
     exists: impl Fn(&str) -> bool,
 ) -> crate::Availability {
     use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
-    for (protocol, needs) in table {
+    for Needs {
+        protocol,
+        capabilities,
+        helpers,
+    } in table
+    {
+        let lacking = super::process::lacking(*capabilities, held);
+        if !lacking.is_empty() {
+            result.unavailable.push(UnavailableProtocol {
+                protocol: protocol.clone(),
+                reason: UnavailableReason::MissingCapabilities {
+                    capabilities: lacking.into_iter().map(String::from).collect(),
+                },
+            });
+            continue;
+        }
         let mut packages: Vec<String> = Vec::new();
         let mut refused = None;
-        for need in *needs {
+        for need in *helpers {
             let state = state(need);
             if state == Installed::Yes {
                 continue;

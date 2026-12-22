@@ -169,7 +169,9 @@ links in `/proc` to prove they serve this namespace), plus
 `CAP_NET_BIND_SERVICE` for the domain-rule DNS forwarder on port 53 of a
 per-session loopback address, `CAP_NET_RAW` for PPTP, `CAP_SETUID`, `CAP_SETGID`
 and `CAP_KILL` to start `openconnect` as its own user and end it, `CAP_BPF` for
-app rules, and `CAP_SETPCAP` to take capabilities from helpers. It allows only
+app rules, and `CAP_SETPCAP` to take capabilities from helpers. No unit sets
+`User=`, in a drop-in either: with it systemd takes `CAP_SETUID` from the
+controller, and `openconnect` cannot start. The unit allows only
 `/dev/net/tun`, `/dev/ppp` and pseudo-terminals, and otherwise keeps the
 read-only unit's sandboxing. A system call deny-list (`@clock @cpu-emulation
 @debug @module @mount @obsolete @raw-io @reboot @swap`, failing with `EPERM`)

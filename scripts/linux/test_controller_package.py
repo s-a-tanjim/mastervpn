@@ -63,6 +63,8 @@ class NetworkArchive(unittest.TestCase):
         self.assertNotIn('EnvironmentFile', unit)
         self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_PTRACE CAP_NET_BIND_SERVICE CAP_NET_RAW '
                       'CAP_SETUID CAP_SETGID CAP_KILL CAP_BPF CAP_SETPCAP\n', unit)
+        # With it systemd takes CAP_SETUID, which starting openconnect needs.
+        self.assertNotIn('\nUser=', unit)
         self.assertIn('DeviceAllow=/dev/net/tun rw', unit)
         self.assertIn('DeviceAllow=/dev/ppp rw', unit)
         self.assertIn('SystemCallArchitectures=native\n', unit)
@@ -77,6 +79,7 @@ class NetworkArchive(unittest.TestCase):
         self.assertIn('DefaultDependencies=no\n', boot)
         self.assertIn('Before=network-pre.target', boot)
         self.assertIn('CapabilityBoundingSet=CAP_NET_ADMIN\n', boot)
+        self.assertNotIn('\nUser=', boot)
         hook =self.files['usr/lib/mastervpn/remote-hook'][0]
         self.assertEqual((hook.mode, hook.uid, hook.gid), (0o755, 0, 0))
         for name in package.REMOTE_HOOK_LINKS:
@@ -192,6 +195,7 @@ class Archive(unittest.TestCase):
         unit = self.files['usr/lib/systemd/system/mastervpn.service'][1].decode()
         self.assertIn('ExecStart=/usr/lib/mastervpn/mastervpn-service serve --allow-uid ${MASTERVPN_ALLOWED_UID}\n', unit)
         self.assertIn('CapabilityBoundingSet=\n', unit)
+        self.assertNotIn('\nUser=', unit)
         self.assertIn('PrivateDevices=yes\n', unit)
         self.assertIn('RuntimeDirectoryPreserve=yes\n', unit)
         self.assertNotIn('serve-lab', unit)

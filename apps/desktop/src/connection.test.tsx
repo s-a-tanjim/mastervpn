@@ -11,6 +11,7 @@ import {
   connectionControl,
   installCommand,
   supportedFeatures,
+  unavailableRemedy,
   unavailableTag,
   unavailableText,
 } from "./connection";
@@ -144,6 +145,15 @@ describe("protocols the controller cannot run", () => {
       }),
     ).toBe(
       "/usr/sbin/openconnect must be version 9.1 or newer, built with GnuTLS.",
+    );
+    const restricted = {
+      kind: "missingCapabilities" as const,
+      capabilities: ["CAP_SETUID"],
+    };
+    expect(unavailableTag(restricted)).toBe("Missing privileges");
+    expect(unavailableRemedy(restricted)).toBe("CAP_SETUID");
+    expect(unavailableText("AnyConnect", restricted)).toBe(
+      "AnyConnect needs CAP_SETUID.",
     );
   });
 

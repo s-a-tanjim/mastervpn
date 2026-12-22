@@ -256,13 +256,19 @@ def processes():
 
 
 def case_helper(lab, case):
-    """openconnect and its relay run as their own user without any capability, cannot gain one, hold
-    no tunnel device, and show no secret in their command lines."""
+    """The installed unit offers the three protocols of openconnect and starts it. openconnect and its
+    relay run as their own user without any capability, cannot gain one, hold no tunnel device, and
+    show no secret in their command lines."""
+    reported = lab.controller()
+    for protocol in ("AnyConnect", "GlobalProtect", "Fortinet"):
+        lab.expect(protocol in reported["supportedProtocols"], f"{protocol} is not offered: {reported['unavailableProtocols']}")
+    unit = lab.sh("systemctl", "show", "--property=MainPID", "--value", "mastervpn.service").strip()
     uid = lab.sh("id", "-u", USER).strip()
     with lab.session(case, ["10.200.0.0/24"]):
         works(lab)
         found = list(processes())
         lab.expect(len(found) == 2, f"expected openconnect and its relay, found {[name for name, *_ in found]}")
+        lab.expect(any(fields["PPid"] == [unit] for _, fields, *_ in found), f"mastervpn.service ({unit}) did not start openconnect")
         for name, fields, command, files in found:
             print(f"    {name}: uid {fields['Uid'][0]} caps {fields['CapEff'][0]} no_new_privs {fields['NoNewPrivs'][0]}")
             lab.expect(uid != "0" and set(fields["Uid"]) == {uid}, f"{name} runs as {fields['Uid']}, not {uid}")

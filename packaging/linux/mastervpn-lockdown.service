@@ -13,7 +13,6 @@ Conflicts=shutdown.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-User=root
 ExecStart=/usr/lib/mastervpn/mastervpn-service lockdown restore
 UMask=0077
 # No core dumps: 1 also stops those handed to a program, which 0 does not.
