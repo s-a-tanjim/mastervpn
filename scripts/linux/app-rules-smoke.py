@@ -781,6 +781,8 @@ def engine_requests():
     """{engine: request(mode, full)}"""
     spec = importlib.util.spec_from_file_location("remote_access_smoke", HERE / "remote-access-smoke.py")
     remote = importlib.util.module_from_spec(spec)
+    # It looks itself up there while it loads.
+    sys.modules[spec.name] = remote
     spec.loader.exec_module(remote)
 
     def command(kind, source, user, password, extra):

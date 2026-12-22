@@ -72,8 +72,8 @@ class Judging(unittest.TestCase):
                 self.assertEqual(len(self.left(packet)), 1)
 
     def test_an_ignored_network(self):
-        self.assertEqual(self.left(("10.97.0.1", "tcp", 50000, ""), ignored=("10.97.0.0/24", "fd00::/8")), [])
-        self.assertEqual(len(self.left(("10.98.0.1", "tcp", 50000, ""), ignored=("10.97.0.0/24",))), 1)
+        self.assertEqual(self.left(("192.0.2.1", "tcp", 50000, ""), ignored=("192.0.2.0/24", "fd00::/8")), [])
+        self.assertEqual(len(self.left(("198.51.100.1", "tcp", 50000, ""), ignored=("192.0.2.0/24",))), 1)
 
 
 if __name__ == "__main__":

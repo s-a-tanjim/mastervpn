@@ -6,7 +6,10 @@
 use super::{
     Backend, EngineError,
     backend::LinuxBackend,
-    firewall::{Firewall, GuardPolicy, sign_in::Passes},
+    firewall::{
+        Firewall, GuardPolicy,
+        sign_in::{LINK_ADDRESS, Passes},
+    },
     names_host::set_mark,
     routing,
 };
@@ -21,17 +24,13 @@ use crate::{
 };
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     os::fd::{OwnedFd, RawFd},
     sync::Arc,
     time::Duration,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
-
-/// The address that lets systemd-resolved use the link: IPv4's dummy address
-/// (RFC 7600), which nothing routes.
-const LINK_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
 
 /// An open sign-in window.
 pub(super) struct Window {

@@ -198,8 +198,8 @@ class Lab:
 
     def guard_tables(self):
         rules = json.loads(subprocess.check_output(["nft", "-j", "list", "ruleset"], timeout=5))
-        return [item["table"]["name"] for item in rules["nftables"]
-                if "table" in item and item["table"]["name"].startswith("mvpn_")]
+        return sorted((item["table"]["name"], item["table"]["family"]) for item in rules["nftables"]
+                      if "table" in item and item["table"]["name"].startswith("mvpn_"))
 
     def require_tunnel(self):
         snapshot = self.status()
@@ -207,7 +207,8 @@ class Lab:
                 "The UI reported protection the controller did not confirm.")
         links = self.owned_links()
         require(len(links) == 1 and links[0]["ifname"].startswith("mvpn"), "No single owned WireGuard link.")
-        require(len(self.guard_tables()) == 1, "No single owned traffic guard.")
+        names, families = zip(*self.guard_tables() or [("", "")])
+        require(len(set(names)) == 1 and families == ("arp", "inet"), "No single owned traffic guard.")
         for address in PROTECTED:
             route = json.loads(subprocess.check_output(["ip", "-j", "route", "get", address], timeout=5))
             require(route[0]["dev"] == links[0]["ifname"], "A protected destination bypasses the tunnel.")

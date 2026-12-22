@@ -23,6 +23,7 @@ VM's gateway (router-vms.py, ../linux/independent-peer.py). They need independen
 this file; RouterOS's log of each case is kept in the lab directory.
 """
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -68,7 +69,8 @@ GUARD_PROVIDER = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
 LOCKDOWN_PROVIDER = "54120230-cad2-4d45-a52d-44b84dc7217c"
 WFP_DUMP = Path(r"C:\py\wfp.xml")
 FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
-DIRECT_EXIT = "exit=172.31.1.1"
+CLIENT = "172.31.1.1"
+DIRECT_EXIT = f"exit={CLIENT}"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
                  "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205.", "sstp": "exit=10.206."}
 # SSTP servers a client must refuse (sstp-peer.py): a certificate for another name, a relay with its
@@ -630,6 +632,77 @@ def case_names_direct(case):
     resolve_ruled()
     expect(fetch(INTERNET) == DIRECT_EXIT, "after the lookup the internet page did not leave direct")
     names_done()
+
+
+# The lab server's second address: a host of the lab network that no session talks to.
+NEIGHBOUR = "172.31.1.3"
+NEIGHBOUR_RULE = "mastervpn-lab-neighbour"
+# Run on the server: connects from the neighbour's address to a port of each address, through the
+# client's address on the lab network whatever route the server itself has.
+KNOCK = """import errno, json, socket, subprocess, sys
+source, client, port, *addresses = sys.argv[1:]
+MARK, TABLE = 0x6c6162, "4199"
+ip = lambda *arguments: subprocess.run(["ip", *arguments], check=True, capture_output=True, text=True).stdout
+card = json.loads(ip("-j", "route", "get", client))[0]["dev"]
+ip("rule", "add", "fwmark", hex(MARK), "lookup", TABLE, "priority", "90")
+try:
+    for address in addresses:
+        ip("route", "replace", address, *(["via", client] if address != client else []), "dev", card, "table", TABLE)
+        with socket.socket() as stream:
+            stream.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, MARK)
+            stream.bind((source, 0))
+            stream.settimeout(4)
+            code = stream.connect_ex((address, int(port)))
+            print(address, "answered" if code in (0, errno.ECONNREFUSED) else "silence")
+finally:
+    ip("rule", "del", "fwmark", hex(MARK), "lookup", TABLE, "priority", "90")
+    subprocess.run(["ip", "route", "flush", "table", TABLE], capture_output=True)
+"""
+
+
+def weak_receivers(text):
+    """The interfaces that take packets for another interface's address, of lines
+    `interface|family|WeakHostReceive|WeakHostSend`."""
+    settings = [line.strip().split("|") for line in text.splitlines() if line.count("|") == 3]
+    expect(settings, f"Windows listed no interface: {text.strip()[:200]}")
+    return [f"{name} {family}" for name, family, receive, _ in settings if receive != "Disabled"]
+
+
+def case_neighbour(case):
+    """Windows takes a packet for the tunnel's address only from the tunnel: no interface is set to
+    do otherwise, and a host of the lab network that connects to that address gets no answer."""
+    connected(case, ["10.200.0.0/24"])
+    route = powershell(f"$source = @(Find-NetRoute -RemoteIPAddress {RESOLVER})[0]; $source.InterfaceAlias + '|' + $source.IPAddress").strip()
+    tunnel, _, address = route.partition("|")
+    expect(address and tunnel != LAB_CARD, f"no tunnel address found: {route[:200]}")
+    settings = powershell(f"Get-NetIPInterface -InterfaceAlias '{LAB_CARD}','{tunnel}' | ForEach-Object "
+                          "{ '{0}|{1}|{2}|{3}' -f $_.InterfaceAlias, $_.AddressFamily, $_.WeakHostReceive, $_.WeakHostSend }")
+    print("    interface|family|WeakHostReceive|WeakHostSend: " + ", ".join(settings.split("\n")).strip()[:300])
+    weak = weak_receivers(settings)
+    expect(not weak, f"these take packets for the tunnel's address: {weak}")
+    available = NEIGHBOUR in server(f"ip -o -4 addr show to {NEIGHBOUR}", check=False)
+    if available:
+        neighbour_knocks(address)
+    disconnect()
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+    if not available:
+        raise Skip(f"the settings are right, but no second host at {NEIGHBOUR} can try it")
+
+
+def neighbour_knocks(address):
+    """A program listens on every address; the neighbour reaches it at the lab card's, not at the tunnel's."""
+    with socket.create_server(("0.0.0.0", 0)) as listener:
+        port = listener.getsockname()[1]
+        powershell(f"New-NetFirewallRule -Name {NEIGHBOUR_RULE} -DisplayName {NEIGHBOUR_RULE} -Direction Inbound "
+                   f"-Protocol TCP -LocalPort {port} -Action Allow -Profile Any | Out-Null")
+        try:
+            script = base64.b64encode(KNOCK.encode()).decode()
+            answers = server(f"echo {script} | base64 -d | sudo python3 - {NEIGHBOUR} {CLIENT} {port} {CLIENT} {address}").split("\n")
+        finally:
+            powershell(f"Remove-NetFirewallRule -Name {NEIGHBOUR_RULE}")
+    expect(f"{CLIENT} answered" in answers, f"the neighbour cannot reach even {CLIENT}, so the case proves nothing: {answers}")
+    expect(f"{address} silence" in answers, f"the tunnel's address answered a neighbour: {answers}")
 
 
 def direct_route():
@@ -1238,6 +1311,7 @@ CASES = {
     "os-doh": case_os_doh,
     "os-doh-split": case_os_doh_split,
     "os-doh-tunnel": case_os_doh_tunnel,
+    "neighbour": case_neighbour,
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),

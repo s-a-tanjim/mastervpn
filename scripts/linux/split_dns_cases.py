@@ -32,7 +32,7 @@ LINK = "rd0"
 def network_dns(lab, *servers):
     """The computer's network has these DNS servers, on the lab's link, and the search domain HOME.
     The VM's own card gets none: its real resolver would answer for the network's."""
-    card = lab.vm_card()
+    card = lab.VM_CARD
     try:
         file = json.loads(lab.sh("networkctl", "status", card, "--json=short", check=True))["NetworkFile"]
     except (RuntimeError, ValueError, KeyError) as error:
@@ -122,7 +122,7 @@ def name_leaks(packets, servers, private):
 @contextlib.contextmanager
 def watched(lab, servers, private):
     """Only `servers` are asked for names on the uplinks, and never for one of `private`."""
-    with lab_capture.Uplinks(["ra0", LINK, lab.vm_card()]) as wire:
+    with lab_capture.Uplinks(["ra0", LINK, lab.VM_CARD]) as wire:
         yield Resolvers(lab)
         time.sleep(1)
     leaked = name_leaks(wire.packets, servers, private)

@@ -414,7 +414,9 @@ impl<B: Backend> Device<B> {
             .map(|plan| {
                 let dns = DnsPlan::compile(config, plan)
                     .map_err(|_| EngineError::InvalidConfiguration)?;
-                let guard = GuardPolicy::compile(plan, endpoints)?.with_dns(dns)?;
+                let guard = GuardPolicy::compile(plan, endpoints)?
+                    .with_dns(dns)?
+                    .with_tunnel_addresses(config.addresses())?;
                 match &self.domains {
                     Some(state) => guard
                         .with_domains(state.rules().clone(), listen)?

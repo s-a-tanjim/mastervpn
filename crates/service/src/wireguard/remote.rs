@@ -396,7 +396,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             .map_err(|_| EngineError::RoutingVerification)?;
         self.backend.dns_available().await?;
         self.current()?;
-        self.policy = self.journal.prepare_link(dns)?;
+        self.policy = self.journal.prepare_link(dns, &addresses)?;
         self.journal.record_index(index)?;
         if let Some(mtu) = report.mtu.filter(|mtu| *mtu < self.mtu()) {
             self.owned(index).await?;

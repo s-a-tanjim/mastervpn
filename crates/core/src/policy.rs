@@ -726,7 +726,7 @@ mod tests {
         let address = |text: &str, prefix| (text.parse::<IpAddr>().unwrap(), prefix);
         let local = local_networks(&[
             address("192.168.1.23", 24),
-            address("10.97.0.142", 24),
+            address("10.20.30.40", 24),
             address("fd12:3456:789a:1::5", 64),
             // Never exempted: public, loopback, too broad, single host, link-local v6.
             address("203.0.113.7", 24),
@@ -739,7 +739,7 @@ mod tests {
         let shown: Vec<_> = local.iter().map(ToString::to_string).collect();
         assert_eq!(
             shown,
-            ["10.97.0.0/24", "192.168.1.0/24", "fd12:3456:789a:1::/64"]
+            ["10.20.30.0/24", "192.168.1.0/24", "fd12:3456:789a:1::/64"]
         );
 
         // All IPv4: the LAN leaves the tunnel, IPv6 stays blocked, the rest is untouched.

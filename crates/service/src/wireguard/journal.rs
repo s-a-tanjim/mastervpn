@@ -407,6 +407,7 @@ impl Journal {
     pub fn prepare_link(
         &mut self,
         dns: mastervpn_core::policy::DnsPlan,
+        addresses: &[ipnet::IpNet],
     ) -> Result<GuardPolicy, EngineError> {
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
         if self.kind != Kind::Remote || record.version != 9 {
@@ -416,7 +417,8 @@ impl Journal {
             .guard
             .clone()
             .ok_or(EngineError::JournalInvalid)?
-            .with_dns(dns)?;
+            .with_dns(dns)?
+            .with_tunnel_addresses(addresses)?;
         record.version = 10;
         record.routing = Some(true);
         record.guard = Some(guard.clone());
@@ -450,10 +452,11 @@ impl Journal {
     }
 
     /// Durably authorize one nonpersistent TUN and its DNS/routes before creation.
-    /// Adding DNS does not change the already-armed OpenVPN firewall objects.
+    /// Adding DNS and the addresses does not change the already-armed OpenVPN firewall objects.
     pub fn prepare_tun(
         &mut self,
         dns: mastervpn_core::policy::DnsPlan,
+        addresses: &[ipnet::IpNet],
     ) -> Result<GuardPolicy, EngineError> {
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
         if self.kind != Kind::OpenVpn || record.version != 7 {
@@ -463,7 +466,8 @@ impl Journal {
             .guard
             .clone()
             .ok_or(EngineError::JournalInvalid)?
-            .with_dns(dns)?;
+            .with_dns(dns)?
+            .with_tunnel_addresses(addresses)?;
         record.version = 8;
         record.routing = Some(true);
         record.guard = Some(guard.clone());

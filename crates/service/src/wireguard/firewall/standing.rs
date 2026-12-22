@@ -8,7 +8,7 @@
 //! see a packet, and a drop in either is final. The rule is added only after
 //! the session's guard is armed and removed before that guard is released
 //! (`wireguard::lockdown`), so at every moment one of the two guards blocks.
-use super::{EngineError, Listing, Nft, Snapshot, coverage, element, equal, meta, payload};
+use super::{EngineError, INET, Listing, Nft, Snapshot, coverage, element, equal, meta, payload};
 use ipnet::IpNet;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -197,10 +197,10 @@ impl<N: Nft> StandingGuard<N> {
     /// there is no table.
     async fn read(&self, policy: &StandingPolicy) -> Result<Option<(u64, bool)>, EngineError> {
         let tables = Snapshot::read(&self.nft.list(Listing::Tables, false).await?)?;
-        let Some(handle) = tables.handle_of(TABLE)? else {
+        let Some(handle) = tables.handle_of(INET, TABLE)? else {
             return Ok(None);
         };
-        let listing = Snapshot::read(&self.nft.list(Listing::Table(TABLE), false).await?)?;
+        let listing = Snapshot::read(&self.nft.list(Listing::Table(INET, TABLE), false).await?)?;
         Ok(Some((handle, listing.holds(TABLE, &expected(policy)?)?)))
     }
 
@@ -215,7 +215,7 @@ impl<N: Nft> StandingGuard<N> {
         let tables = Snapshot::read(&self.nft.list(Listing::Tables, false).await?)?;
         let mut existing = BTreeSet::new();
         for id in sessions {
-            if tables.handle_of(&super::table_name(*id))?.is_some() {
+            if tables.handle_of(INET, &super::table_name(*id))?.is_some() {
                 existing.insert(*id);
             }
         }
@@ -240,7 +240,7 @@ impl<N: Nft> StandingGuard<N> {
         }
         let mut commands = Vec::new();
         if let Some((handle, _)) = previous {
-            commands.push(super::delete_table(handle));
+            commands.push(super::delete_table((INET, handle)));
         }
         for (position, object) in policy.objects().into_iter().enumerate() {
             commands.push(if position == 0 {
@@ -260,14 +260,17 @@ impl<N: Nft> StandingGuard<N> {
     /// Removes the table, whatever it holds.
     pub async fn remove(&self) -> Result<(), EngineError> {
         let handle_now = || async {
-            Snapshot::read(&self.nft.list(Listing::Tables, false).await?)?.handle_of(TABLE)
+            Snapshot::read(&self.nft.list(Listing::Tables, false).await?)?.handle_of(INET, TABLE)
         };
         let Some(handle) = handle_now().await? else {
             return Ok(());
         };
         let result = self
             .nft
-            .run(json!({"nftables": [super::delete_table(handle)]}), false)
+            .run(
+                json!({"nftables": [super::delete_table((INET, handle))]}),
+                false,
+            )
             .await;
         match handle_now().await? {
             None => Ok(()),

@@ -65,7 +65,7 @@ flowchart LR
 | WireGuard executor | Runs a WireGuard connection with the kernel WireGuard device, the `wg` tool, netlink and nft. | `wireguard/session.rs`, `executor.rs` |
 | OpenVPN executor | Runs an OpenVPN connection through the OpenVPN 3 Core C++ library, linked only with the `openvpn-native` feature. | `wireguard/openvpn.rs`, `lib.rs` |
 | Remote-access executor | IKEv2, L2TP and PPTP through strongSwan, xl2tpd and pppd, SSTP through our own client ([remote access](remote-access.md)). Only one engine may hold a session at a time. | `wireguard/remote.rs` |
-| nftables guard | One `inet` table per session. Drops traffic to the tunnel's destinations unless it leaves through the tunnel link, goes to the VPN endpoint, or goes to loopback. Drops off-tunnel DNS (ports 53, 853, 5353, 5355). | `wireguard/firewall.rs` |
+| nftables guard | One `inet` and one `arp` table per session. Drops traffic to the tunnel's destinations unless it leaves through the tunnel link, goes to the VPN endpoint, or goes to loopback. Drops off-tunnel DNS (ports 53, 853, 5353, 5355), and packets and ARP requests for the tunnel's own address that another interface brings. | `wireguard/firewall.rs` |
 | Tunnel link | WireGuard: a kernel `mvpn…` device configured with `wg`. OpenVPN: a TUN device `mvpt…` whose packets Core reads. | `wireguard/mod.rs`, `openvpn/tun.rs` |
 | Routes + rules | A routing table for this session and rules that send traffic into it. The tunnel's own encrypted packets carry a firewall mark so they skip that table. | `wireguard/routing.rs` |
 | Link DNS | The DNS servers for the tunnel link, set through systemd-resolved's D-Bus API: the controller's DNS forwarder when it runs, otherwise the profile's servers (see [section 7](#7-dns-and-domain-rules)). | `wireguard/dns.rs` |
@@ -129,7 +129,7 @@ The grid shows what each action does to each host resource, for WireGuard. OpenV
 |---|---|---|---|---|---|---|
 | **VPN endpoint** | resolved, then pinned | · | · | · | · | · |
 | **Recovery journal** `/run/mastervpn/wireguard` | written: owner, session | · | + link index | · | · | cleared, the last step |
-| **nftables guard** (a table per session) | checked: no clash | installed: drops tunnel destinations | + rule accepting the tunnel link | · | re-checked every 5 s | blocking, then released |
+| **nftables guard** (two tables per session) | checked: no clash | installed: drops tunnel destinations | + rule accepting the tunnel link, + drops for its address elsewhere | · | re-checked every 5 s | blocking, then released |
 | **Tunnel link** `mvpn` + 11 hex | name checked: not in use | — | created: `wg`, address, up | handshake? ≤ 45 s, every 250 ms | counters every 1 s, full check every 5 s | deleted by kernel index |
 | **Link DNS** (systemd-resolved) | checked: resolved is up | — | servers set on the link | · | re-checked every 5 s | cleared |
 | **Routes + rules** (own table + mark) | checked: table free | — | table + rules (netlink) | · | re-checked every 5 s | rules removed, table verified empty |

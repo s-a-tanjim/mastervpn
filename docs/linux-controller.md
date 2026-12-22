@@ -92,12 +92,14 @@ Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `inva
 
 ## Traffic guard
 
-One nftables `inet` table per session (`wireguard/firewall.rs`):
+One guard per session (`wireguard/firewall.rs`): an nftables `inet` table and an `arp` table of the same name, always made, checked, replaced and removed together. A system without either family refuses Connect before any tunnel exists. In the `inet` table, unless noted:
 
 - Postrouting chain, priority 300: allows loopback, marked packets to the exact endpoint address/port/protocol, ICMPv6 133/135/136 with hop limit 255, and (after setup) the tunnel's kernel index. Drops protected prefixes (interval sets) and off-tunnel TCP/UDP 53, 853, 5353, 5355.
 - Output chain `local_dns`, priority 300: rejects the host's own off-tunnel DNS so resolvers fail over at once.
+- Prerouting chain `tunnel_address`, priority -300, before connection tracking, while the tunnel is admitted: drops packets to each of the tunnel's addresses (at most 64) unless they arrive on the tunnel's kernel index or on `lo`. Only the tunnel delivers to the tunnel's address: a container, a bridge or another VPN cannot reach a service on it either. A web sign-in window has the same rule for its own link's address.
+- `arp` table, input chain `tunnel_address_arp`: drops ARP for the tunnel's IPv4 addresses under the same conditions, since Linux answers ARP for any of its addresses on every interface. IPv6 needs none: a neighbour solicitation is answered only for the receiving interface's own addresses.
 - `count_sent`/`count_received` count traffic outside the tunnel (`statistics.direct`).
-- Flowtables are refused. Each change is one `nft` JSON transaction (5 s, 2 MiB, 4096 objects). Verification reads only the session's table and compares rules exactly; a tampered table is replaced by the blocking guard.
+- Flowtables are refused. Each change is one `nft` JSON transaction (5 s, 2 MiB, 4096 objects). Verification reads only the session's tables and compares rules exactly; a tampered or missing one is replaced by the blocking guard.
 
 ## Other VPN software
 

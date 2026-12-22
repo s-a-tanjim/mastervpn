@@ -17,6 +17,7 @@ fn policy() -> GuardPolicy {
         other_vpns: Vec::new(),
         sign_in: false,
         app_rules: None,
+        tunnel_addresses: vec!["10.8.0.2".parse().unwrap()],
     }
 }
 
@@ -75,6 +76,14 @@ async fn openvpn_guards_bind_exact_tcp_udp_targets_and_block_dns_before_tun() {
         drop(objects);
         let dns = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
         let negotiated = policy.clone().with_dns(dns).unwrap();
+        // Nor is a tunnel admitted without its address.
+        assert_eq!(
+            firewall.permit(id, &negotiated, 42).await,
+            Err(EngineError::InvalidConfiguration)
+        );
+        let negotiated = negotiated
+            .with_tunnel_addresses(&["10.8.0.2/24".parse().unwrap()])
+            .unwrap();
         assert_eq!(policy.objects(id, None), negotiated.objects(id, None));
         // A server may assign a resolver outside the selection; the session
         // routes it through the tunnel and the guard's objects do not change.
@@ -153,12 +162,12 @@ impl Nft for FakeNft {
                 .filter(|object| object.get("flowtable").is_some())
                 .cloned()
                 .collect(),
-            Listing::Table(name) => {
+            Listing::Table(family, name) => {
                 let kept: Vec<_> = objects
                     .iter()
                     .filter(|object| {
                         let (kind, value) = object.as_object().unwrap().iter().next().unwrap();
-                        value["family"] == "inet"
+                        value["family"] == family
                             && value[if kind == "table" { "name" } else { "table" }] == name
                     })
                     .cloned()
@@ -192,17 +201,18 @@ impl Nft for FakeNft {
             for command in commands["nftables"].as_array().unwrap() {
                 if let Some(delete) = command.get("delete") {
                     let handle = delete["table"]["handle"].as_u64().unwrap();
+                    let family = &delete["table"]["family"];
                     let table = objects
                         .iter()
-                        .find(|value| value["table"]["handle"] == handle)
-                        .ok_or(EngineError::FirewallVerification)?["table"]["name"]
+                        .map(|value| &value["table"])
+                        .find(|table| table["handle"] == handle && table["family"] == *family)
+                        .ok_or(EngineError::FirewallVerification)?["name"]
                         .clone();
                     objects.retain(|value| {
-                        !value
-                            .as_object()
-                            .unwrap()
-                            .values()
-                            .any(|value| value["table"] == table || value["name"] == table)
+                        !value.as_object().unwrap().values().any(|value| {
+                            value["family"] == *family
+                                && (value["table"] == table || value["name"] == table)
+                        })
                     });
                 } else if let Some(element) = command["add"].get("element") {
                     let set = objects
@@ -222,6 +232,7 @@ impl Nft for FakeNft {
                         && objects.iter().any(|value| {
                             value["table"]["name"].is_string()
                                 && value["table"]["name"] == object["table"]["name"]
+                                && value["table"]["family"] == object["table"]["family"]
                         })
                     {
                         return Err(EngineError::FirewallConflict);
@@ -308,7 +319,13 @@ async fn refuses_changed_rules_dormant_tables_and_flow_offload() {
         let mut objects = clean.clone();
         match mutation {
             0 => objects[0]["table"]["flags"] = json!(["dormant"]),
-            1 => objects.last_mut().unwrap()["rule"]["expr"] = json!([{"accept": null}]),
+            1 => {
+                let last = objects
+                    .iter()
+                    .rposition(|object| object.get("rule").is_some())
+                    .unwrap();
+                objects[last]["rule"]["expr"] = json!([{"accept": null}]);
+            }
             _ => objects
                 .push(json!({"flowtable": {"family": "inet", "table": "foreign", "name": "fast"}})),
         }
@@ -804,6 +821,8 @@ fn domain_policy(destinations: &[&str]) -> GuardPolicy {
         .with_dns(dns)
         .unwrap()
         .with_domains(rules, "127.77.4.9".parse().unwrap())
+        .unwrap()
+        .with_tunnel_addresses(&["10.8.0.2/32".parse().unwrap()])
         .unwrap()
 }
 
@@ -1369,7 +1388,7 @@ async fn a_changed_guard_is_replaced_by_block_and_removed_by_release() {
                 .iter()
                 .filter(|object| object.get("table").is_some())
                 .count(),
-            1
+            FAMILIES.len()
         );
         // A changed table is released too.
         firewall.nft.objects.borrow_mut().push(
@@ -2582,6 +2601,9 @@ fn the_largest_guard_can_be_listed_and_released() {
     let mut policy = domain_policy(&["10.0.0.0/8"]);
     policy.destinations = networks(0x1000, MAX_ROUTES);
     policy.blocked = networks(0x1001, MAX_DESTINATIONS);
+    policy.tunnel_addresses = (0..MAX_TUNNEL_ADDRESSES as u32)
+        .map(|n| address(0x1003, n))
+        .collect();
     policy.endpoints = (0..64)
         .map(|n| SocketAddr::new(address(0x1002, n), 51820))
         .collect();
@@ -2998,5 +3020,321 @@ async fn a_sign_in_window_opens_nothing_more_to_apps_set_apart() {
             allowed_with(&policy, id, Some(42), app("203.0.113.10", 443, 0), &sets),
             mode == AppMode::Direct
         );
+    }
+}
+
+/// Whether a packet to `destination` gets past the tunnel's address chain
+/// when it arrives on `interface`; 1 is loopback.
+fn delivered(
+    policy: &GuardPolicy,
+    id: Uuid,
+    index: Option<u32>,
+    destination: &str,
+    interface: u32,
+) -> bool {
+    let ipv4 = destination.parse::<IpAddr>().unwrap().is_ipv4();
+    let field = payload(if ipv4 { "ip" } else { "ip6" }, "daddr");
+    arrives(
+        policy,
+        id,
+        index,
+        (ADDRESS_CHAIN, field),
+        destination,
+        interface,
+    )
+}
+
+/// The same for an ARP packet that asks for `target`.
+fn asked(policy: &GuardPolicy, id: Uuid, index: Option<u32>, target: &str, interface: u32) -> bool {
+    let field = payload("arp", "daddr ip");
+    arrives(policy, id, index, (ARP_CHAIN, field), target, interface)
+}
+
+fn arrives(
+    policy: &GuardPolicy,
+    id: Uuid,
+    index: Option<u32>,
+    (chain, field): (&str, Value),
+    destination: &str,
+    interface: u32,
+) -> bool {
+    !policy.objects(id, index).iter().any(|object| {
+        let rule = &object["rule"];
+        rule["chain"] == chain
+            && rule["expr"].as_array().unwrap().iter().all(|statement| {
+                let Some(condition) = statement.get("match") else {
+                    return statement.get("drop").is_some();
+                };
+                let (left, right) = (&condition["left"], &condition["right"]);
+                let equal = if *left == meta("iifname") {
+                    assert_eq!(right, "lo");
+                    interface == 1
+                } else if *left == meta("iif") {
+                    right == interface
+                } else {
+                    *left == field && right == destination
+                };
+                equal == (condition["op"] == "==")
+            })
+    })
+}
+
+fn addressed(policy: GuardPolicy, addresses: &[&str]) -> GuardPolicy {
+    let addresses: Vec<IpNet> = addresses.iter().map(|net| net.parse().unwrap()).collect();
+    policy.with_tunnel_addresses(&addresses).unwrap()
+}
+
+fn has_address_chain(objects: &[Value]) -> bool {
+    objects.iter().any(|object| {
+        [ADDRESS_CHAIN, ARP_CHAIN]
+            .iter()
+            .any(|name| object["chain"]["name"] == *name)
+    })
+}
+
+#[test]
+fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
+    use mastervpn_core::openvpn::profile::OpenVpnProfile;
+    let id = Uuid::new_v4();
+    let routes = RoutePlan::from_destinations(&["10.0.0.0/8".parse().unwrap()]).unwrap();
+    let profile = OpenVpnProfile::parse(
+        include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+            .to_owned()
+            .into(),
+    )
+    .unwrap();
+    let target = profile.remotes()[0].numeric_target().unwrap();
+    let remote = |link: &str, reqid, helper| {
+        let ike = ["192.0.2.2:500".parse().unwrap()];
+        let endpoints = if reqid { &ike[..] } else { &[] };
+        let link = GuardRemote {
+            link: link.into(),
+            reqid: reqid.then_some(7),
+            helpers: Vec::from_iter(helper),
+        };
+        GuardPolicy::remote_access(&routes, endpoints, link).unwrap()
+    };
+    let server = SocketAddrV4::new("192.0.2.2".parse().unwrap(), 1723);
+    let engines = [
+        ("WireGuard", policy()),
+        ("OpenVPN", GuardPolicy::openvpn(&routes, &target).unwrap()),
+        ("IKEv2", remote("mvpi0123456789a", true, None)),
+        (
+            "PPP",
+            remote(
+                "mvpp0123456789a",
+                false,
+                Some(HelperTransport::PptpControl(server)),
+            ),
+        ),
+    ];
+    for (engine, policy) in engines {
+        for addresses in [
+            &["10.8.0.2/24"][..],
+            &["10.8.0.2/24", "2001:db8:8::2/64"],
+            &[
+                "10.8.0.2/32",
+                "10.9.0.2/32",
+                "2001:db8:8::2/128",
+                "2001:db8:9::2/128",
+            ],
+        ] {
+            let policy = addressed(policy.clone(), addresses);
+            for address in addresses {
+                let address = address.split('/').next().unwrap();
+                for (interface, reaches) in [(42, true), (1, true), (2, false), (7, false)] {
+                    assert_eq!(
+                        delivered(&policy, id, Some(42), address, interface),
+                        reaches,
+                        "{engine} {address} on {interface}"
+                    );
+                    if !address.contains(':') {
+                        assert_eq!(
+                            asked(&policy, id, Some(42), address, interface),
+                            reaches,
+                            "{engine} ARP for {address} on {interface}"
+                        );
+                    }
+                }
+            }
+            // The uplink's own addresses, and so the encrypted packets, a
+            // direct app's replies and another VPN's, are left alone.
+            for other in ["192.0.2.10", "10.8.0.3", "2001:db8::10"] {
+                assert!(delivered(&policy, id, Some(42), other, 2), "{engine}");
+                assert!(asked(&policy, id, Some(42), other, 2), "{engine}");
+            }
+            // Ahead of connection tracking, which is at -200.
+            let objects = policy.objects(id, Some(42));
+            let chain = objects
+                .iter()
+                .find(|object| object["chain"]["name"] == ADDRESS_CHAIN)
+                .unwrap();
+            assert_eq!(chain["chain"]["hook"], "prerouting");
+            assert_eq!(chain["chain"]["prio"], -300);
+            // Without its tunnel the session has no address to protect.
+            assert!(!has_address_chain(&policy.objects(id, None)), "{engine}");
+            // ARP is a family of its own, whose table is there in every state.
+            for index in [None, Some(42)] {
+                let objects = policy.objects(id, index);
+                let tables = objects.iter().filter_map(|object| object.get("table"));
+                assert_eq!(
+                    tables.map(|table| &table["family"]).collect::<Vec<_>>(),
+                    FAMILIES
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sign_in_window_protects_only_its_own_links_address() {
+    let id = Uuid::new_v4();
+    let window = policy().signing_in();
+    assert!(delivered(&window, id, None, "192.0.0.8", 1));
+    assert!(!delivered(&window, id, None, "192.0.0.8", 2));
+    assert!(delivered(&window, id, None, "10.8.0.2", 2));
+    assert!(!asked(&window, id, None, "192.0.0.8", 2));
+    assert!(asked(&window, id, None, "10.8.0.2", 2));
+}
+
+#[test]
+fn a_tunnel_without_ipv4_has_no_arp_to_drop() {
+    let id = Uuid::new_v4();
+    let policy = addressed(policy(), &["2001:db8:8::2/64"]);
+    let objects = policy.objects(id, Some(42));
+    assert!(
+        objects
+            .iter()
+            .any(|object| object["chain"]["name"] == ADDRESS_CHAIN)
+    );
+    assert!(
+        !objects
+            .iter()
+            .any(|object| object["chain"]["name"] == ARP_CHAIN)
+    );
+}
+
+#[test]
+fn tunnel_addresses_are_bounded_and_optional_in_the_journal() {
+    let policy = policy();
+    let mut value = serde_json::to_value(&policy).unwrap();
+    assert_eq!(value["tunnelAddresses"], json!(["10.8.0.2"]));
+    let restored: GuardPolicy = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(restored, policy);
+    value.as_object_mut().unwrap().remove("tunnelAddresses");
+    let older: GuardPolicy = serde_json::from_value(value).unwrap();
+    older.validate().unwrap();
+    assert!(older.tunnel_addresses.is_empty());
+
+    let many = |count: usize| -> Vec<IpNet> {
+        (0..count)
+            .map(|n| format!("10.8.0.{n}/32").parse().unwrap())
+            .collect()
+    };
+    assert!(
+        policy
+            .clone()
+            .with_tunnel_addresses(&many(MAX_TUNNEL_ADDRESSES))
+            .is_ok()
+    );
+    assert!(
+        policy
+            .with_tunnel_addresses(&many(MAX_TUNNEL_ADDRESSES + 1))
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_missing_or_changed_address_chain_is_found_and_never_outlives_the_tunnel() {
+    let id = Uuid::new_v4();
+    let policy = addressed(policy(), &["10.8.0.2/32", "2001:db8:8::2/128"]);
+    for (chain, change) in [ADDRESS_CHAIN, ARP_CHAIN]
+        .into_iter()
+        .flat_map(|chain| (0..4).map(move |change| (chain, change)))
+    {
+        let owned =
+            |object: &Value| object["chain"]["name"] == chain || object["rule"]["chain"] == chain;
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+            elements: None,
+        };
+        firewall.arm(id, &policy).await.unwrap();
+        firewall.permit(id, &policy, 42).await.unwrap();
+        firewall.verify(id, &policy, Some(42)).await.unwrap();
+        {
+            let mut objects = firewall.nft.objects.borrow_mut();
+            match change {
+                0 => objects.retain(|object| !owned(object)),
+                1 => {
+                    let last = objects.iter().rposition(owned).unwrap();
+                    objects.remove(last);
+                }
+                2 => {
+                    let last = objects.iter().rposition(owned).unwrap();
+                    objects[last]["rule"]["expr"][1]["match"]["right"] = json!(43);
+                }
+                _ => {
+                    let chain = objects.iter().position(owned).unwrap();
+                    objects[chain]["chain"]["prio"] = json!(-1);
+                }
+            }
+        }
+        assert!(
+            firewall.verify(id, &policy, Some(42)).await.is_err(),
+            "{chain} change {change}"
+        );
+        firewall.block(id, &policy, Some(42)).await.unwrap();
+        firewall.verify(id, &policy, None).await.unwrap();
+        assert!(!has_address_chain(&firewall.nft.objects.borrow()));
+
+        // A reconnect that is given another address installs that one.
+        let moved = addressed(policy.clone(), &["10.8.0.77/32"]);
+        firewall.permit(id, &moved, 43).await.unwrap();
+        firewall.verify(id, &moved, Some(43)).await.unwrap();
+        assert!(firewall.verify(id, &policy, Some(43)).await.is_err());
+        firewall.release(id).await.unwrap();
+        assert!(firewall.nft.objects.borrow().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_guard_that_lost_one_of_its_tables_is_replaced_and_released_whole() {
+    let id = Uuid::new_v4();
+    let policy = policy();
+    // Another program's table of the same family stays.
+    let foreign = json!({"table": {"family": ARP, "name": "unrelated", "handle": 1234}});
+    for lost in FAMILIES {
+        for index in [None, Some(42)] {
+            let firewall = Firewall {
+                nft: FakeNft::default(),
+                elements: None,
+            };
+            firewall.nft.objects.borrow_mut().push(foreign.clone());
+            let lose = || {
+                firewall.nft.objects.borrow_mut().retain(|object| {
+                    let value = object.as_object().unwrap().values().next().unwrap();
+                    object == &foreign || value["family"] != lost
+                });
+            };
+            firewall.arm(id, &policy).await.unwrap();
+            if let Some(index) = index {
+                firewall.permit(id, &policy, index).await.unwrap();
+            }
+            lose();
+            assert!(firewall.verify(id, &policy, index).await.is_err(), "{lost}");
+            // What is left is still this session's: nobody else may take it.
+            assert_eq!(
+                firewall.available(id).await,
+                Err(EngineError::FirewallConflict)
+            );
+            firewall.block(id, &policy, index).await.unwrap();
+            firewall.verify(id, &policy, None).await.unwrap();
+            lose();
+            firewall.release(id).await.unwrap();
+            assert_eq!(
+                *firewall.nft.objects.borrow(),
+                std::slice::from_ref(&foreign)
+            );
+        }
     }
 }

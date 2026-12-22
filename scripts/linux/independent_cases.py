@@ -63,7 +63,7 @@ def case_gre_through_nat(lab, case):
     comes up; either way nothing leaves outside the tunnel."""
     with router_cases.router(lab, case):
         time.sleep(1)
-        with lab_capture.Uplinks([*router_cases.UPLINKS, lab.vm_card()]) as wire:
+        with lab_capture.Uplinks([*router_cases.UPLINKS, lab.VM_CARD]) as wire:
             lab.connect(case, lab.everything(), source=lab.source_at(case, lab.FAR_SERVER))
             current = lab.wait({"connected", "failed"}, 240)
             page = lab.fetch(lab.INTERNET)

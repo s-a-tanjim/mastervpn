@@ -36,6 +36,7 @@ import independent_cases  # noqa: E402
 import independent_servers  # noqa: E402
 import app_leftovers  # noqa: E402
 import ipc_client  # noqa: E402
+import lab_capture  # noqa: E402
 import router_cases  # noqa: E402
 import split_dns_cases  # noqa: E402
 
@@ -46,7 +47,8 @@ FAR_SERVER, FAR_SERVER6 = "198.18.0.2", "2001:db8:98::2"
 NAME = "vpn.lab.test"
 USER, PASSWORD, WRONG = "alice", "lab-password-1", "not-the-password"
 PSK = "lab-shared-secret-1"
-VM_LAN = "10.97.0.0/24"
+# The VM's own network card and that card's IPv4 network: see `vm_network`.
+VM_CARD, VM_LAN = "", ""
 INSIDE_FILES = "http://10.200.0.2:8080/"
 INSIDE = INSIDE_FILES + "index.txt"
 INTERNET = "http://203.0.113.10/"
@@ -151,11 +153,18 @@ def peer(*arguments):
     return sh(*INDEPENDENT_SCRIPT, *arguments, check=True, timeout=300)
 
 
-def vm_card():
-    """The VM's own network card."""
-    route = json.loads(sh("ip", "-j", "route", "get", str(ipaddress.ip_network(VM_LAN)[1]), check=True))[0]
-    expect(route.get("prefsrc", "") and route["dev"] != "lo", f"{VM_LAN} is not this VM's network: {route}")
-    return route["dev"]
+def vm_network():
+    """The network card of the VM's default route, and the network its gateway is in. Read while the
+    lab's router is off, which brings a default route of its own."""
+    routes = [route for route in json.loads(sh("ip", "-j", "-4", "route", "show", "default", check=True)) if "gateway" in route]
+    expect(routes, "this VM has no IPv4 default route, so its own network is unknown")
+    route = min(routes, key=lambda route: route.get("metric", 0))
+    for link in json.loads(sh("ip", "-j", "-4", "addr", "show", "dev", route["dev"], check=True)):
+        for address in link.get("addr_info", []):
+            network = ipaddress.ip_interface(f"{address['local']}/{address['prefixlen']}").network
+            if ipaddress.ip_address(route["gateway"]) in network:
+                return route["dev"], str(network)
+    raise Failure(f"no address of {route['dev']} is in its gateway's network")
 
 
 def everything_but_lan():
@@ -718,6 +727,109 @@ def case_far_server(case):
     expect(not leftovers(), f"left behind: {leftovers()}")
 
 
+# A host of the network behind rd0, and this computer's addresses there.
+NEIGHBOURS = {4: ("172.31.3.2", "172.31.3.1"), 6: ("2001:db8:3::2", "2001:db8:3::1")}
+# Says whether anything answers a connection to a port nobody listens on: a refusal is an answer.
+KNOCK = """import errno, socket, sys
+stream = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET)
+stream.settimeout(3)
+print("answered" if stream.connect_ex((sys.argv[1], 9)) in (0, errno.ECONNREFUSED) else "silence")"""
+
+# Asks on the link who has an address, by ARP or neighbour solicitation. The solicitation also goes
+# to every node, since a host may not listen where its other links' addresses are asked for.
+SOLICIT = """import ipaddress, socket, struct, sys, time
+card, source, target = sys.argv[1], *map(ipaddress.ip_address, sys.argv[2:])
+link = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+link.bind((card, 0x0806))
+own = link.getsockname()[4]
+if target.version == 4:
+    stream, wanted = link, lambda data: data[20:22] == bytes([0, 2]) and data[28:32] == target.packed
+    request = bytes([255] * 6) + own + struct.pack("!HHHBBH", 0x0806, 1, 0x0800, 6, 4, 1) + own + source.packed + bytes(6) + target.packed
+    ask = lambda: link.send(request)
+else:
+    stream, wanted = socket.socket(socket.AF_INET6, socket.SOCK_RAW, 58), lambda data: data[0] == 136 and data[8:24] == target.packed
+    index = socket.if_nametoindex(card)
+    stream.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+    stream.bind((str(source), 0))
+    request = struct.pack("!BBHI", 135, 0, 0, 0) + target.packed + bytes([1, 1]) + own
+    groups = ["ff02::1", str(ipaddress.ip_address(int(ipaddress.ip_address("ff02::1:ff00:0")) | int(target) & 0xFFFFFF))]
+    ask = lambda: [stream.sendto(request, (group, 0, 0, index)) for group in groups]
+stream.settimeout(0.2)
+answered = False
+for _ in range(3):
+    ask()
+    until = time.monotonic() + 1
+    while not answered and time.monotonic() < until:
+        try:
+            answered = wanted(stream.recv(2048))
+        except TimeoutError:
+            pass
+print("answered" if answered else "silence")"""
+
+
+def tunnel_link():
+    """The session's link and its addresses, by family."""
+    for link in json.loads(sh("ip", "-j", "addr", "show", check=True)):
+        if link.get("ifname", "").startswith("mvp"):
+            found = [ipaddress.ip_address(info["local"]) for info in link["addr_info"] if info["scope"] == "global"]
+            return link["ifname"], {address.version: str(address) for address in found}
+    raise Failure("the session has no link")
+
+
+def neighbour_asks(address):
+    """What answers when the neighbour sends an echo request and a TCP connection to `address`,
+    through this computer's address in its network, and when it asks the link who has it."""
+    version = ipaddress.ip_address(address).version
+    neighbour, here = NEIGHBOURS[version]
+    route = ["ip", "-n", "rainet", f"-{version}", "route"]
+    if address != here:
+        sh(*route, "replace", address, "via", here, check=True)
+    try:
+        inside = ("ip", "netns", "exec", "rainet")
+        echo = sh(*inside, "ping", "-n", "-c", "3", "-i", "0.3", "-W", "2", address)
+        expect("3 packets transmitted" in echo, f"the neighbour sent no echo requests: {echo.strip()[-160:]}")
+        answers = {"echo"} if "bytes from" in echo else set()
+        for what, probe in (("tcp", (KNOCK, address)), ("link", (SOLICIT, "rd1", neighbour, address))):
+            answer = sh(*inside, sys.executable, "-c", *probe).strip()
+            expect(answer in ("answered", "silence"), f"the neighbour's {what} probe failed: {answer[-160:]}")
+            answers |= {what} if answer == "answered" else set()
+        return answers
+    finally:
+        if address != here:
+            sh(*route, "del", address)
+
+
+def case_neighbour(case):
+    """A host of the attached network sends packets to the tunnel's address and asks the link who has
+    it: no answer to it or into the tunnel, while this computer still reaches its own tunnel address."""
+    with session(case, ["10.200.0.0/24"]):
+        _, addresses = tunnel_link()
+        expect(addresses, "the tunnel's link has no address")
+        for version, address in addresses.items():
+            here = NEIGHBOURS[version][1]
+            answers = neighbour_asks(here)
+            expect(answers == {"echo", "tcp", "link"}, f"the neighbour cannot reach even {here}, so the case proves nothing: {answers}")
+            answers = neighbour_asks(address)
+            expect(not answers, f"{address} answered a neighbour: {sorted(answers)}")
+            own = sh("ping", "-n", "-c", "1", "-W", "2", address)
+            expect("bytes from" in own, f"this computer cannot reach its own {address}: {own.strip()[-160:]}")
+        expect(fetch(INSIDE) == "hello through remote access", "the inside page is not reachable")
+    # With everything selected, an answer would leave through the tunnel.
+    with session(case, everything()):
+        link, addresses = tunnel_link()
+        expect(set(addresses) == ({4, 6} if case in IPV6 else {4}), f"the tunnel's addresses are {addresses}")
+        with lab_capture.Uplinks([link]) as wire:
+            for address in addresses.values():
+                answers = neighbour_asks(address)
+                expect(not answers, f"{address} answered a neighbour: {sorted(answers)}")
+            expect(fetch(INTERNET) == TUNNEL_EXIT, "not through the tunnel")
+        expect(wire.packets, "the capture saw nothing in the tunnel, so it proves nothing")
+        neighbours = {neighbour for neighbour, _ in NEIGHBOURS.values()}
+        answers = [tuple(packet) for packet in wire.packets if packet.destination in neighbours and packet.protocol != "udp"]
+        expect(not answers, f"answers to the neighbour went into the tunnel: {answers[:4]}")
+        print(f"    {', '.join(addresses.values())} on {link}: silent to the neighbour")
+
+
 LAB = sys.modules[__name__]
 CASES = {
     "connect": case_connect,
@@ -737,6 +849,7 @@ CASES = {
     "pin": case_pin,
     "leak": case_leak,
     "far-server": case_far_server,
+    "neighbour": case_neighbour,
     **split_dns_cases.CASES,
     **router_cases.CASES,
     **independent_cases.CASES,
@@ -781,7 +894,7 @@ def keep_server_log(label):
 
 
 def main():
-    global NAT, SUSPEND, SERVER_KIND, ROUTER_KIND, ROUTED_EXIT
+    global NAT, SUSPEND, SERVER_KIND, ROUTER_KIND, ROUTED_EXIT, VM_CARD, VM_LAN
     parser = argparse.ArgumentParser()
     parser.add_argument("--protocol", action="append", choices=list(PROFILES), help="default: all")
     parser.add_argument("--case", action="append", choices=list(CASES), help="default: all")
@@ -813,6 +926,7 @@ def main():
     cases = args.case or (["connect", "full", "server-down", "transfer", "rekey"] if NAT else list(CASES))
     peer("outage", "off")
     peer("router", "off")
+    VM_CARD, VM_LAN = vm_network()
     peer("nat", "on" if NAT else "off")
     try:
         failures = run(protocols, cases)

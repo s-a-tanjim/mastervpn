@@ -44,7 +44,7 @@ def full_tunnel(lab, case, server=None):
     program only ever sees the tunnel's exits. Yields the traffic it makes."""
     server = server or lab.FAR_SERVER
     with lab.session(case, lab.everything(), source=lab.source_at(case, server)):
-        with lab_capture.Uplinks([*UPLINKS, lab.vm_card()]) as wire, lab.Traffic() as traffic:
+        with lab_capture.Uplinks([*UPLINKS, lab.VM_CARD]) as wire, lab.Traffic() as traffic:
             yield traffic
         lab.expect(traffic.exits, "the program never reached a page, so it proves nothing")
         stray = traffic.exits - {lab.TUNNEL_EXIT, lab.TUNNEL_EXIT6}
@@ -299,7 +299,7 @@ def case_resume_lockdown(lab, case):
                 lab.peer("uplink", "a", "dual")
                 watch.works(may_fail=True)
                 lab.expect(lab.controller()["lockdown"]["enforced"], "lockdown is not enforced after the resume")
-            with lab_capture.Uplinks([*UPLINKS, lab.vm_card()]) as wire:
+            with lab_capture.Uplinks([*UPLINKS, lab.VM_CARD]) as wire:
                 for page in (lab.INTERNET, lab.INTERNET6):
                     lab.expect(lab.fetch(page, 3).startswith("ERR"), f"{page} is reachable without a session")
                 lab.expect(lab.controller()["lockdown"]["enforced"], "lockdown ended with the session")

@@ -10,6 +10,10 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+/// The address that lets systemd-resolved use the window's link: IPv4's dummy
+/// address (RFC 7600), which nothing routes.
+pub(in crate::wireguard) const LINK_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 0, 0, 8);
+
 const PAGES: [(&str, bool); 2] = [("sign_in4", true), ("sign_in6", false)];
 const LOOKUPS: [(&str, bool); 2] = [("sign_in_dns4", true), ("sign_in_dns6", false)];
 
@@ -150,7 +154,7 @@ impl<N: Nft> Firewall<N> {
             self.snapshot(id, true)
                 .await?
                 .verify(id, policy, None, self.elements.as_ref())?;
-        self.install(id, &policy.signing_in(), None, Some(ordinary), true)
+        self.install(id, &policy.signing_in(), None, &ordinary, true)
             .await?;
         let lookups =
             add_commands(id, LOOKUPS, &passes.lookups, remaining).ok_or(EngineError::Timeout)?;
@@ -194,8 +198,8 @@ impl<N: Nft> Firewall<N> {
         }
     }
 
-    /// Ends a window a stopped controller left: its table becomes the
-    /// journaled guard again. Any other table is left for recovery.
+    /// Ends a window a stopped controller left: its guard becomes the
+    /// journaled one again. Any other guard is left for recovery.
     pub async fn end_left_sign_in(
         &self,
         id: Uuid,

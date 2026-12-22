@@ -198,8 +198,18 @@ async fn a_call_comes_up_over_tls_carries_packets_and_ends() {
 
         client.stop().await.unwrap();
         assert_eq!(client.poll(), Err(FailureCode::ControllerStopped));
-        // The thread held the device's last descriptor.
-        assert!(tunnel.send(PACKET).is_err());
+        // The thread held this process's last descriptor of the device. A
+        // program another test is starting has a copy until it runs, so fill
+        // the queue: that send waits until the last copy is closed.
+        tunnel
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let closed = loop {
+            if let Err(error) = tunnel.send(PACKET) {
+                break error;
+            }
+        };
+        assert!(!retry(&closed), "the device is still open");
         assert!(server.join().unwrap());
     }
 }

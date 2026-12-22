@@ -38,6 +38,18 @@ class Strays(unittest.TestCase):
                          ["udp 172.31.1.3:53", "tcp 203.0.113.10:853"])
 
 
+class Neighbour(unittest.TestCase):
+    def test_an_interface_that_takes_others_packets_is_named(self):
+        listing = "Ethernet 2|IPv4|Disabled|Enabled\r\nmvpn|IPv4|Disabled|Disabled\r\n"
+        self.assertEqual(smoke.weak_receivers(listing), [])
+        self.assertEqual(smoke.weak_receivers(listing + "Ethernet 2|IPv6|Enabled|Disabled\r\n"), ["Ethernet 2 IPv6"])
+        with self.assertRaises(smoke.Failure):
+            smoke.weak_receivers("Get-NetIPInterface : No matching objects found")
+
+    def test_the_servers_script_is_valid(self):
+        compile(smoke.KNOCK, "knock", "exec")
+
+
 def wfp_filter(provider, *flags):
     return (f"<item><filterKey>{{0}}</filterKey><flags>{''.join(f'<item>{flag}</item>' for flag in flags)}</flags>"
             f"<providerKey>{{{provider}}}</providerKey><filterCondition><item><fieldKey>X</fieldKey></item></filterCondition></item>")
