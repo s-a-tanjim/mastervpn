@@ -1,4 +1,4 @@
-//! IKEv2, L2TP and PPTP connect requests, checked the same way on every
+//! IKEv2, L2TP, PPTP and SSTP connect requests, checked the same way on every
 //! platform before a platform engine sees them.
 use crate::{names::state::LookupPolicy, other_vpns::OtherVpns};
 use mastervpn_core::{
@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RequestError {
-    #[error("The profile is not a valid IKEv2, L2TP or PPTP profile.")]
+    #[error("The profile is not a valid IKEv2, L2TP, PPTP or SSTP profile.")]
     Profile,
     #[error("{0}")]
     Unsupported(&'static str),
@@ -273,6 +273,16 @@ mod tests {
     fn platform_limits_are_enforced() {
         for platform in [Platform::Linux, Platform::Windows, Platform::MacOs] {
             assert!(Request::parse(input(document("PPTP", "192.0.2.1")), &[], platform).is_ok());
+        }
+        // Refused here too, whatever the desktop let through.
+        for (platform, runs) in [
+            (Platform::Windows, true),
+            (Platform::Linux, false),
+            (Platform::MacOs, false),
+        ] {
+            let sstp = Request::parse(input(document("SSTP", "192.0.2.1")), &[], platform);
+            assert_eq!(sstp.is_ok(), runs, "{platform:?}");
+            assert!(runs || matches!(sstp, Err(RequestError::Unsupported(_))));
         }
         let mut psk = document("IKEv2", "192.0.2.1");
         psk["ikev2"] = json!({ "auth": "psk", "psk": "secret" });

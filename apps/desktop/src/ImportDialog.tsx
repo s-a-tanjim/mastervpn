@@ -72,7 +72,7 @@ export function ImportDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
-  // Typing an IKEv2, L2TP or PPTP server instead of choosing a file.
+  // Typing an IKEv2, L2TP, PPTP or SSTP server instead of choosing a file.
   const [manual, setManual] = useState(false);
 
   useEffect(() => {
@@ -522,7 +522,7 @@ export function ImportDialog({
                 }}
                 disabled={busy || !isDesktop()}
               >
-                Add IKEv2, L2TP or PPTP
+                Add IKEv2, L2TP, PPTP or SSTP
               </Button>
             </div>
           </div>

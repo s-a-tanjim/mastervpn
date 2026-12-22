@@ -6,6 +6,7 @@ import type {
   ProfileSummary,
 } from "./bindings/models";
 import catalog from "./domain-groups.json";
+import { carriesIpv6 } from "./profile";
 
 /**
  * A routing map is a small longest-prefix routing table drawn as a graph:
@@ -1240,8 +1241,7 @@ function addedResolverIssues(
   const carriesFamily = (family: Family) =>
     summary.protocol === "WireGuard"
       ? families.size === 0 || families.has(family)
-      : family === 4 ||
-        (summary.protocol !== "L2TP" && summary.protocol !== "PPTP");
+      : family === 4 || carriesIpv6(summary.protocol);
   const within = (networks: Prefix[], host: Prefix) =>
     networks.some((network) => contains(network, host));
   const seen = new Map<string, MapResolver>();

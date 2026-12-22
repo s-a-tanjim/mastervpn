@@ -409,6 +409,7 @@ const MODES = {
   IKEv2: ["full", "ipv4", "split"],
   L2TP: ["ipv4", "split"],
   PPTP: ["ipv4", "split"],
+  SSTP: ["ipv4", "split"],
 } as const;
 
 /** What the profile last connected with, for its first automatic choice. */

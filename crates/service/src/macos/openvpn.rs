@@ -1037,7 +1037,7 @@ pub(super) enum Owner {
 
 pub(super) fn owner_of(protocol: &Protocol, openvpn_available: bool) -> Owner {
     match protocol {
-        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => Owner::Remote,
+        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP | Protocol::SSTP => Owner::Remote,
         Protocol::OpenVPN if openvpn_available => Owner::OpenVpn,
         Protocol::OpenVPN | Protocol::WireGuard => Owner::WireGuard,
     }
@@ -1129,7 +1129,12 @@ mod tests {
         assert_eq!(owner_of(&Protocol::OpenVPN, true), Owner::OpenVpn);
         assert_eq!(owner_of(&Protocol::OpenVPN, false), Owner::WireGuard);
         assert_eq!(owner_of(&Protocol::WireGuard, true), Owner::WireGuard);
-        for protocol in [Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP] {
+        for protocol in [
+            Protocol::IKEv2,
+            Protocol::L2TP,
+            Protocol::PPTP,
+            Protocol::SSTP,
+        ] {
             assert_eq!(owner_of(&protocol, true), Owner::Remote);
             assert_eq!(owner_of(&protocol, false), Owner::Remote);
         }

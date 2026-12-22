@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify IKEv2, L2TP, PPTP, WireGuard and OpenVPN on Windows against the lab server of
+"""Qualify IKEv2, L2TP, PPTP, SSTP, WireGuard and OpenVPN on Windows against the lab server of
 scripts/linux/remote-access-peer.sh (RA_MODE=vm), which runs in its own VM.
 
 Run as LocalSystem (for example from a scheduled task) in the disposable Windows VM:
@@ -10,7 +10,7 @@ Run as LocalSystem (for example from a scheduled task) in the disposable Windows
 The lab directory holds ca.pem, client.pem, client.key, wg-client.conf and
 openvpn-client.ovpn copied from the server's /var/tmp/ra-peer; --ssh is the command prefix that runs a shell command on the
 server (the harness appends the command) and --peer how the server runs
-remote-access-peer.sh. Windows trusts IKEv2 servers by its own
+remote-access-peer.sh. Windows trusts IKEv2 and SSTP servers by its own
 root store only, so the harness imports ca.pem into LocalMachine\\Root for the run
 (and removes it at the end). The lab VM routes its "internet" through the server:
 a default route on the lab NIC that wins over the management NIC's.
@@ -22,6 +22,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import struct
 import subprocess
 import sys
@@ -54,7 +55,10 @@ LAB_GATEWAY, LAB_GATEWAY6 = "172.31.1.3", "2001:db8:97::1"
 FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
 DIRECT_EXIT = "exit=172.31.1.1"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
-                 "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205."}
+                 "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205.", "sstp": "exit=10.206."}
+# SSTP servers a client must refuse (sstp-peer.py): a certificate for another name, a relay with its
+# own valid certificate, and a certificate whose revocation nobody can check.
+SSTP_OTHER_NAME, SSTP_RELAY, SSTP_REVOCATION = 4431, 4432, 4433
 CONNECT_TIMEOUT = 150
 LAB = Path(".")
 SSH = []
@@ -88,6 +92,11 @@ def ikev2(auth, **fields):
     return profile("IKEv2", server=NAME, ikev2=body)
 
 
+def sstp(port=443):
+    # As for IKEv2: the certificate must carry the name that is dialled.
+    return profile("SSTP", server=NAME, sstp={"port": port})
+
+
 PROFILES = {
     "ikev2-eap": lambda: (ikev2("eapMschapv2"), USER, PASSWORD),
     "ikev2-cert": lambda: (ikev2("certificate", localId="client@lab.test", clientCertificate=pem("client.pem"),
@@ -95,11 +104,17 @@ PROFILES = {
     "ikev2-psk": lambda: (ikev2("psk", localId="psk@lab.test", psk=PSK, caCertificates=[]), "", ""),
     "l2tp": lambda: (profile("L2TP", l2tp={"psk": PSK}), USER, PASSWORD),
     "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
+    "sstp": lambda: (sstp(), USER, PASSWORD),
     # A wg-quick file from the lab server (wg-client.conf next to the certificates).
     "wireguard": lambda: ((LAB / "wg-client.conf").read_text(), "", ""),
     "openvpn": lambda: ((LAB / "openvpn-client.ovpn").read_text(), USER, PASSWORD),
     "openvpn-crv1": lambda: ((LAB / "openvpn-client.ovpn").read_text(), CHALLENGE_USER, PASSWORD),
 }
+
+
+def by_name(case):
+    """Whether the profile names its server, which Windows then checks the certificate against."""
+    return case.startswith("ikev2") or case == "sstp"
 
 
 def run_status(*command, timeout=30):
@@ -120,7 +135,7 @@ def powershell(script, timeout=60):
 
 
 def trust(state):
-    """Add or remove the lab CA in the machine's trusted roots, the only trust Windows' IKEv2 client uses."""
+    """Add or remove the lab CA in the machine's trusted roots, the only trust Windows' IKEv2 and SSTP clients use."""
     if state == "on":
         return powershell(f"Import-Certificate -FilePath '{LAB / 'ca.pem'}' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null")
     return powershell("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Subject -like '*lab*' -or $_.Subject -like '*Lab*' } "
@@ -138,7 +153,7 @@ def exact(stream, size):
 
 
 def request(command):
-    body = json.dumps({"protocolVersion": 31, "requestId": 19, "command": command}).encode()
+    body = json.dumps({"protocolVersion": 32, "requestId": 19, "command": command}).encode()
     with open(PIPE, "r+b", buffering=0) as pipe:
         pipe.write(struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(pipe, 4))[0]
@@ -177,7 +192,7 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, s
                                           "username": user if username is None else username,
                                           "password": secret if password is None else password}})["connection"]
     return request({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
-                    "configuration": {"source": source_json, "allowBootstrapDns": case.startswith("ikev2"), "allowLegacyCrypto": True,
+                    "configuration": {"source": source_json, "allowBootstrapDns": by_name(case), "allowLegacyCrypto": True,
                                       "allowLan": allow_lan, "destinations": destinations, "domains": domains, "dns": dns,
                                       "username": user if username is None else username,
                                       "password": secret if password is None else password}})["connection"]
@@ -325,8 +340,8 @@ def name_capture(state, direct=()):
         name = queried(line)
         mac = re.match(r"\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}) > ", line)
         in_tunnel = not (mac and mac.group(1).upper() in physical)
-        # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.205).
-        in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-5]\.", source))
+        # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.206).
+        in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-6]\.", source))
         if in_tunnel and destination == RESOLVER and port == "53":
             tunnel.append(name)
         elif in_tunnel and destination in ("224.0.0.252", "224.0.0.251") and port in ("5355", "5353"):
@@ -633,6 +648,56 @@ def case_untrusted_ca(case):
         trust("on")
 
 
+def case_other_name(case):
+    """A trusted certificate for another server's name is rejected."""
+    refused_with(case, "certificateRejected", source=sstp(SSTP_OTHER_NAME))
+
+
+def case_revocation(case):
+    """A certificate whose revocation list cannot be fetched is rejected: the guard blocks the
+    fetch, and nothing turns the check off."""
+    refused_with(case, "certificateRejected", source=sstp(SSTP_REVOCATION))
+
+
+def case_relay(case):
+    """An attacker in the path with a valid certificate for the server's name: the crypto binding
+    makes the real server refuse the relayed call, so no tunnel comes up."""
+    log = "/var/tmp/ra-peer/sstp.log"
+    refused = f"grep -c 'crypto binding refused: another certificate' {log} || true"
+    before = int(server(refused).strip())
+    connect(case, ["10.200.0.0/24"], source=sstp(SSTP_RELAY))
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        page = fetch(INSIDE, 3)
+        expect(page.startswith("ERR"), f"the inside page came through the relay: {page}")
+        time.sleep(1)
+    current = status()
+    print(f"    behind the relay: phase={current['phase']} failure={current['failure']}")
+    expect(int(server(refused).strip()) > before, "the server never saw a binding to the relay's certificate")
+    disconnect()
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def reaches(address, port):
+    try:
+        with socket.create_connection((address, port), timeout=5):
+            return True
+    except OSError:
+        return False
+
+
+def case_permit(case):
+    """The guard lets only Windows' SSTP service reach the server: this program cannot."""
+    expect(reaches(SERVER, 443), "the server is not reachable before the session")
+    connected(case, everything_but_lan(), allow_lan=True)
+    expect(not reaches(SERVER, 443), "another program reached the server's port outside the tunnel")
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
+    time.sleep(2)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
 def case_unsupported(case):
     """Windows' client cannot sign in this way: the profile is refused up front, and nothing is started."""
     try:
@@ -786,13 +851,13 @@ def case_transfer(case):
 
 
 def far_source(case, address):
-    """The case's profile with its server at `address`. IKEv2 dials by name: see point_name."""
+    """The case's profile with its server at `address`. IKEv2 and SSTP dial by name: see point_name."""
     source = PROFILES[case]()[0]
     if case == "wireguard":
         return source.replace(f"Endpoint = {SERVER}:", f"Endpoint = {f'[{address}]' if ':' in address else address}:")
     if case.startswith("openvpn"):
         return source.replace(f"remote {SERVER} ", f"remote {address} ")
-    if case.startswith("ikev2"):
+    if by_name(case):
         return source
     return json.dumps({**json.loads(source), "server": address})
 
@@ -826,7 +891,7 @@ def soak(case, seconds=30):
 def far_session(case, address, destinations, check=None):
     """A full tunnel to the server at `address`, which those routes cover: the carrier must keep to
     the physical route, or it loops into the tunnel and the session stalls."""
-    if case.startswith("ikev2"):
+    if by_name(case):
         point_name(address)
     try:
         connected(case, destinations, allow_lan=True, source=far_source(case, address))
@@ -837,7 +902,7 @@ def far_session(case, address, destinations, check=None):
         final = disconnect()
         expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
     finally:
-        if case.startswith("ikev2"):
+        if by_name(case):
             # The session pins the name in the hosts file until it ends.
             if phase() not in ("disconnected", None):
                 disconnect()
@@ -899,6 +964,10 @@ CASES = {
     "full": case_full,
     "wrong-secret": case_wrong_secret,
     "untrusted-ca": case_untrusted_ca,
+    "other-name": case_other_name,
+    "revocation": case_revocation,
+    "relay": case_relay,
+    "permit": case_permit,
     "unsupported": case_unsupported,
     "server-down": case_server_down,
     "disconnect-while-connecting": case_disconnect_while_connecting,
@@ -917,13 +986,17 @@ CASES = {
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
-    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "openvpn"},
+    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp", "openvpn"},
     "challenge": {"openvpn-crv1"},
-    "untrusted-ca": {"ikev2-eap"},
+    "untrusted-ca": {"ikev2-eap", "sstp"},
+    "other-name": {"sstp"},
+    "revocation": {"sstp"},
+    "relay": {"sstp"},
+    "permit": {"sstp"},
     "unsupported": {"ikev2-cert", "ikev2-psk"},
     "far-server-v6": {"wireguard", "openvpn"},
 }
-SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "wireguard", "openvpn"}
+SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "sstp", "wireguard", "openvpn"}
 
 
 def applies(protocol, case):

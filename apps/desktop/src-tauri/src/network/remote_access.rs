@@ -1,4 +1,4 @@
-//! IKEv2, L2TP and PPTP: connection options and Connect.
+//! IKEv2, L2TP, PPTP and SSTP: connection options and Connect.
 use super::*;
 use crate::store::SavedLogin;
 use mastervpn_core::{
@@ -35,11 +35,11 @@ async fn load(
             return Err("This profile changed. Reopen the connection options and review the latest revision.".into());
         }
         if !record.summary.protocol.is_remote_access() {
-            return Err("Select an IKEv2, L2TP or PPTP profile for these connection options.".into());
+            return Err("Select an IKEv2, L2TP, PPTP or SSTP profile for these connection options.".into());
         }
         let loaded = state.profiles.load(&record.id)?;
         let ImportedProfile::RemoteAccess(profile) = loaded.profile else {
-            return Err("Select an IKEv2, L2TP or PPTP profile.".into());
+            return Err("Select an IKEv2, L2TP, PPTP or SSTP profile.".into());
         };
         profile
             .validate_at(std::time::SystemTime::now())
@@ -358,6 +358,32 @@ mod tests {
                     .unwrap_err()
                     .contains("cannot run L2TP")
             );
+        });
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn an_sstp_profile_is_kept_but_not_connected_where_nothing_runs_it() {
+        let app = app();
+        tauri::async_runtime::block_on(async {
+            let record = save(&app, document("SSTP", "192.0.2.1")).await;
+            let state = app.state::<SharedState>().inner().clone();
+            // Even a controller that claims the protocol gets no request.
+            let client = Recording {
+                protocols: vec![Protocol::SSTP],
+                sent: Mutex::new(vec![]),
+            };
+            let options = options_using(state.clone(), record.id.clone(), record.revision, &client)
+                .await
+                .unwrap();
+            let reason = options.unavailable.expect("a reason");
+            assert_eq!(
+                connect_using(state, record.id, input(record.revision), &client)
+                    .await
+                    .unwrap_err(),
+                reason
+            );
+            assert!(client.sent.lock().unwrap().is_empty());
         });
     }
 

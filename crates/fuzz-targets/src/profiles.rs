@@ -237,7 +237,7 @@ fn check_proxy(profile: &ImportedProfile) {
     }
 }
 
-/// Input: a MasterVPN IKEv2, L2TP or PPTP document, or a `.sswan` file.
+/// Input: a MasterVPN IKEv2, L2TP, PPTP or SSTP document, or a `.sswan` file.
 pub fn remote_access_profile(data: &[u8]) -> bool {
     let Ok(source) = std::str::from_utf8(data) else {
         return false;

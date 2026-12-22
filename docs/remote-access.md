@@ -1,18 +1,19 @@
-# IKEv2, L2TP and PPTP
+# IKEv2, L2TP, PPTP and SSTP
 
-One engine per platform runs the three protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)); macOS has never reached a server, and its open questions are listed under it.
+One engine per platform runs these protocols under the same controller, guard, routing and DNS handling as WireGuard and OpenVPN ([ARCHITECTURE.md](ARCHITECTURE.md)). Linux and Windows are qualified against a lab server ([below](#qualification)), except SSTP, which has not run yet; macOS has never reached a server, and its open questions are listed under it.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | IKEv2 | private strongSwan `charon-systemd` | RAS | bundled strongSwan charon |
 | L2TP/IPsec | strongSwan + `xl2tpd` + `pppd` | RAS | System Configuration |
 | PPTP | `pppd` + `pptp` | RAS | `crates/pptp` on a utun |
+| SSTP | [no](#linux) | RAS | no |
 
 Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/src/remote_access_{windows,macos}.rs`.
 
 ## Qualification
 
-`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec and PPTP servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, with WireGuard, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`. Run only in disposable VMs.
+`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec and PPTP servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, with WireGuard, OpenVPN and SSTP (`sstp-peer.py`), for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`. Run only in disposable VMs.
 
 - Linux: `scripts/linux/remote-access-smoke.py`, as root.
 - Windows: `scripts/windows/remote-access-smoke.py`, as LocalSystem (it imports the lab CA into the machine's roots and a hosts line for the server name, and reaches the server VM over SSH).
@@ -21,6 +22,9 @@ Cases per protocol, each ending with a check that nothing of the session remains
 
 - `connect`, `full`: split and full tunnel. The inside page arrives through the tunnel, the internet page shows the expected exit, and a capture shows name lookups only at the tunnel's resolver (Linux: port 53 and 853 on the underlay links; Windows: 53, 853, 5353 and 5355 on every adapter, and at the server).
 - `wrong-secret`, `wrong-psk`, `untrusted-ca`: `authenticationRejected` or `certificateRejected`.
+- `other-name`, `revocation` (SSTP): a trusted certificate for another name, and one whose revocation list cannot be fetched, are `certificateRejected`.
+- `relay` (SSTP): a relay with its own valid certificate for the server's name gets no tunnel, because the server refuses the crypto binding.
+- `permit` (SSTP): another program cannot reach the server's port during a full tunnel.
 - `server-down`: full tunnel, then the server stops answering while the direct path stays open. Nothing leaves outside the tunnel, protection stays on, traffic returns.
 - `disconnect-while-connecting`.
 - `controller-crash` (Windows `service-crash`): full tunnel, then the controller is killed. Nothing leaves outside the tunnel while it is down or recovering; Disconnect cleans up.
@@ -30,11 +34,11 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `--nat` repeats connect, full, server-down, transfer and rekey for the IPsec protocols and requires ESP in UDP 4500.
 - `far-server` (Windows; `far-server-v6` for WireGuard and OpenVPN): full tunnel to the servers on an address behind the lab gateway (198.18.0.2, 2001:db8:98::2), which the tunnel's own routes cover, so the carriers pass only through the guard's server permit. In VM mode each server answers on that address too.
 
-Both platforms pass them all, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not covered: a real NAT router, other server software, the installer and the desktop app (the harnesses drive the controller).
+Both platforms pass them all, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). The SSTP cases have not been run. Not covered: a real NAT router, other server software, the installer and the desktop app (the harnesses drive the controller).
 
 ## Profiles
 
-A JSON document, written by **Add IKEv2, L2TP or PPTP** in the import dialog; strongSwan `.sswan` files of type `ikev2-eap` are also read.
+A JSON document, written by **Add IKEv2, L2TP, PPTP or SSTP** in the import dialog; strongSwan `.sswan` files of type `ikev2-eap` are also read.
 
 ```json
 { "format": "mastervpn-remote-access", "version": 1,
@@ -45,9 +49,10 @@ A JSON document, written by **Add IKEv2, L2TP or PPTP** in the import dialog; st
              "ikeProposals": [], "espProposals": [] } }
 ```
 
-- `protocol` is `IKEv2`, `L2TP` (adds `"l2tp": { "psk": "…" }`) or `PPTP`. Usernames and passwords are entered at Connect, never stored here.
+- `protocol` is `IKEv2`, `L2TP` (adds `"l2tp": { "psk": "…" }`), `PPTP` or `SSTP` (may add `"sstp": { "port": 443 }`). Usernames and passwords are entered at Connect, never stored here.
 - IKEv2 authenticates the server by certificate (with EAP-MSCHAPv2 or a client certificate), or both sides by pre-shared key. `remoteId` defaults to the server name; `%any`, wildcards, address networks and ranges, and typed or hexadecimal forms that can hide one (`{1}:`, `fqdn:#…`) are refused. With `caCertificates`, only those authorities vouch; without, the system's.
-- L2TP and PPTP need an IPv4 server and carry IPv4 only; selected IPv6 is blocked. PPP uses MS-CHAPv2 only. PPTP requires 128-bit MPPE, is tagged **Insecure**, and needs the legacy-crypto consent.
+- L2TP, PPTP and SSTP need an IPv4 server and carry IPv4 only; selected IPv6 is blocked. PPP uses MS-CHAPv2 only. PPTP requires 128-bit MPPE, is tagged **Insecure**, and needs the legacy-crypto consent.
+- SSTP proves the server by a certificate for its name, or address when it has no name, against the system's trusted roots. A profile cannot name its own authority, pin a certificate, set a proxy or turn a check off; a document that tries is refused.
 - `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST, MD5, null and any algorithm the app does not list are always refused. It covers only proposals MasterVPN writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
 
 `RemoteAccessProfile::unsupported_on` (`crates/core/src/remote_access/mod.rs`) decides what each platform runs; the desktop tags the rest **Unavailable** and the controller refuses them.
@@ -64,6 +69,8 @@ A protocol is offered when its helpers are installed and root-owned, checked aga
 
 The package only suggests them. For a protocol whose packages are missing, the app shows a command that installs them, then stops and disables the `strongswan` and `xl2tpd` services, which those packages start and MasterVPN does not use (and clears the `failed` state xl2tpd leaves when stopped). A helper that is installed but fails the ownership check is named by its path.
 
+SSTP is not offered. Its client, `sstpc`, checks the certificate's chain but not the server's name before version 1.0.22, so any trusted certificate would pass for any server; Ubuntu 24.04 and 26.04 ship older versions.
+
 Session files live in `/run/mastervpn/remote-access/s<session>`; `/usr/lib/mastervpn/remote-hook` reports addresses and DNS.
 
 - **IKEv2.** xfrm interface `mvpi…` with ID *M*; a private charon with its own VICI socket and ports, no routes, virtual IPs or `resolve` plugin, socket mark *M*. Credentials load over VICI only.
@@ -78,21 +85,23 @@ Open: AppArmor under `NoNewPrivileges=yes`; PPTP conntrack helper not loaded.
 
 ## Windows
 
-RAS runs all three, so they are always offered. Code: `windows/remote.rs`, `windows/ras.rs`.
+RAS runs all four, so they are always offered. Code: `windows/remote.rs`, `windows/ras.rs`.
 
 - Each attempt writes `%ProgramData%\MasterVPN\ras\session.pbk` with one entry and dials it with `RasDialW`: one protocol, maximum encryption, never the remote default gateway, no stored credentials.
 - IKEv2 dials the server identity, which must be the profile's server name (the certificate's) and needs the lookup approval; the name is pinned in the hosts file (`# MasterVPN session`) for the session. L2TP and PPTP dial the IPv4 address.
-- Not available: IKEv2 certificate or PSK sign-in, own CAs (the server certificate must chain to a root in Windows' machine store), chosen proposals, legacy crypto, local ID. Windows' IKEv2 offers only 3DES or AES-256 with SHA-1 or SHA-2 and MODP-1024, so the server must accept those.
+- SSTP dials the server as written, with its port unless that is 443. A name is looked up once with approval and pinned in the hosts file as for IKEv2, so Windows connects to the pinned address and checks the certificate against the name. Before the tunnel is up the network sees that name in the TLS handshake; the MS-CHAPv2 sign-in is inside TLS, and its keys sign the certificate Windows saw (crypto binding), which lets the server refuse a relayed call.
+- Windows also requires SSTP certificates to pass a revocation check, and MasterVPN never sets `NoCertRevocationCheck`. The guard blocks DNS and, in a full tunnel, the fetch of a revocation list, so a certificate that needs one Windows has not cached fails as `certificateRejected` (`0x80092013` in the log).
+- Not available: IKEv2 certificate or PSK sign-in, own CAs for IKEv2 or SSTP (the server certificate must chain to a root in Windows' machine store), chosen proposals, legacy crypto, local ID. Windows' IKEv2 offers only 3DES or AES-256 with SHA-1 or SHA-2 and MODP-1024, so the server must accept those.
 - Connect arms the [WFP guard](windows.md#traffic-guard-wfp), dials, polls for up to 45 s, finds the PPP interface, sets DNS (none fails as `dnsMissing`), routes the selection with the server carved out, then permits it. RAS errors map to failure codes in `remote_access_windows.rs`.
 - A RAS connection outlives the service; at start one from the phonebook is recovered.
 
 RAS answers `ERROR_INVALID_HANDLE` for a moment after an asynchronous dial starts, so that answer counts as a failure only after 3 s. A failed EAP-MSCHAPv2 login ends as RAS error 645, reported as `authenticationRejected` for IKEv2 only. When a server vanishes, Windows can remove the connection's routes before RAS reports the drop: a check that finds them missing watches the connection for 6 s and reports `transport` (retried) if it drops, `policyVerificationFailed` if it stays. Windows notices a dead L2TP or PPTP peer slowly: a short outage can pass with the session still `connected`, with protection on and no leak.
 
-Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows' algorithms cannot be reached.
+Open: Defender reports on hosts-file changes; IKEv2 servers that refuse Windows' algorithms cannot be reached. SSTP: no connection made yet; which certificates pass the revocation check; Windows chooses the TLS version; whether its socket belongs to `svchost.exe`, which the guard's permit names; a system-wide proxy, which the guard blocks.
 
 ## macOS
 
-L2TP and PPTP are offered on every Mac; IKEv2 only with the bundled charon installed. Code: `macos/remote.rs`, `macos/remote/`.
+L2TP and PPTP are offered on every Mac; IKEv2 only with the bundled charon installed; SSTP never, since macOS has no client for it. Code: `macos/remote.rs`, `macos/remote/`.
 
 - **IKEv2.** Package component `com.mastervpn.strongswan` (strongSwan 5.9.14 with `kernel-libipsec`, `kernel-pfroute`, `vici`, `eap-mschapv2`, static OpenSSL 3.0.15) at `/Library/PrivilegedHelperTools/mastervpn-charon`. Utun MTU from the profile or 1400. kernel-libipsec routes the traffic selectors itself, so the CHILD_SA proposes only the selection; the server is routed via the physical default route first.
 - **L2TP.** A System Configuration service `MasterVPN L2TP`, MS-CHAPv2, `OverridePrimary = 0`. Secrets go only into `SCNetworkConnectionStart` options; without `linger`, it stops if the controller dies.

@@ -2,8 +2,9 @@ import type { RemoteAccessSettings } from "./bindings/models";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { FormField } from "@/components/app/form-field";
+import { cn } from "@/lib/utils";
 
-/** Plain IKEv2, L2TP and PPTP settings; secrets and sign-in stay as added. */
+/** Plain IKEv2, L2TP, PPTP and SSTP settings; secrets and sign-in stay as added. */
 export function RemoteAccessFields({
   settings,
   dns,
@@ -20,7 +21,14 @@ export function RemoteAccessFields({
 }) {
   return (
     <div className="grid gap-4">
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div
+        className={cn(
+          "grid gap-4",
+          settings.port === null
+            ? "sm:grid-cols-2"
+            : "sm:grid-cols-[minmax(0,1fr)_6rem_8rem]",
+        )}
+      >
         <FormField label="Server">
           {(id) => (
             <Input
@@ -37,6 +45,24 @@ export function RemoteAccessFields({
             />
           )}
         </FormField>
+        {settings.port !== null && (
+          <FormField label="Port">
+            {(id) => (
+              <Input
+                id={id}
+                type="number"
+                min={1}
+                max={65535}
+                value={settings.port || ""}
+                required
+                disabled={busy}
+                onChange={(event) =>
+                  onChange({ ...settings, port: Number(event.target.value) })
+                }
+              />
+            )}
+          </FormField>
+        )}
         <FormField label="MTU">
           {(id) => (
             <Input

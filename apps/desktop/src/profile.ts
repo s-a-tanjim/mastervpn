@@ -80,9 +80,16 @@ export function nameFromFile(filename: string): string {
 export const isProfileFile = (name: string) =>
   /\.(conf|ovpn|sswan)$/i.test(name);
 
-/** IKEv2, L2TP and PPTP: one engine, one connect dialog. */
+/** IKEv2, L2TP, PPTP and SSTP: one engine, one connect dialog. */
 export const isRemoteAccess = (protocol: Protocol) =>
-  protocol === "IKEv2" || protocol === "L2TP" || protocol === "PPTP";
+  protocol === "IKEv2" ||
+  protocol === "L2TP" ||
+  protocol === "PPTP" ||
+  protocol === "SSTP";
+
+/** Whether the protocol can carry IPv6. */
+export const carriesIpv6 = (protocol: Protocol) =>
+  protocol !== "L2TP" && protocol !== "PPTP" && protocol !== "SSTP";
 
 /** Whether the server assigns the tunnel's DNS servers (all but WireGuard). */
 export const serverAssignsDns = (protocol: Protocol) =>

@@ -9,6 +9,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 | WireGuard | Works (kernel WireGuard) | Works (WireGuardNT) | CI only (gotatun on utun) |
 | OpenVPN | Works (OpenVPN 3 Core) | Works (OpenVPN 3 Core over Wintun) | CI only (OpenVPN 3 Core on utun) |
 | IKEv2, L2TP, PPTP | Works ([details](remote-access.md)) | Works | IKEv2 and PPTP CI only; L2TP in development |
+| SSTP | No ([why](remote-access.md#linux)) | In development; lab cases not yet run | No |
 | Traffic guard | nftables | WFP | pf anchor |
 | Domain rules, split DNS | Yes | Yes | CI only |
 | Beside another VPN | [See below](#other-vpn-software) | Not yet run | Not yet run |
@@ -24,7 +25,7 @@ What runs where today. The [README protocol table](../README.md#protocols) is th
 
 | Feature | Behaviour |
 | --- | --- |
-| Import | WireGuard `.conf` ([subset](#wireguard-subset)), OpenVPN `.ovpn` ([accepted options](openvpn-import.md)), strongSwan `.sswan` and IKEv2/L2TP/PPTP profiles ([details](remote-access.md)). |
+| Import | WireGuard `.conf` ([subset](#wireguard-subset)), OpenVPN `.ovpn` ([accepted options](openvpn-import.md)), strongSwan `.sswan` and IKEv2/L2TP/PPTP/SSTP profiles ([details](remote-access.md)). |
 | Profile editing | Rename and edit settings. Keys, certificates, authentication and peer count need a new import ([profile settings](profile-settings.md)). |
 | Storage | Secrets in the system keychain, or in memory for the session only. Metadata in SQLite. |
 | Hostname servers | Looked up through the system resolver only after the user approves it on Connect, or once for the auto-connect profile. One address per server is pinned for the session; no re-resolution while connected. |

@@ -194,20 +194,29 @@ async function desktopFixture(
               case "diagnostics_report":
                 supportCalls.push({ command, args });
                 return '{\n  "schemaVersion": 1,\n  "controllerAccess": "notRunning"\n}';
-              case "runtime_status":
+              case "runtime_status": {
+                // A running controller that has no SSTP engine.
+                const noSstp = Boolean(Reflect.get(window, "__NO_SSTP__"));
                 return {
                   platform: "linux",
                   version: "0.1.0",
                   controllerAvailable: false,
                   supportedProtocols: [],
-                  unavailableProtocols: [],
+                  unavailableProtocols: noSstp
+                    ? [
+                        {
+                          protocol: "SSTP",
+                          reason: { kind: "notOnThisSystem" },
+                        },
+                      ]
+                    : [],
                   supportedFeatures: [
                     "nameRules",
                     "splitDns",
                     "blockAppDns",
                     "dnsServers",
                   ],
-                  controllerReachable: false,
+                  controllerReachable: noSstp,
                   connection: null,
                   checks: [
                     {
@@ -227,6 +236,7 @@ async function desktopFixture(
                   message:
                     "VPN connections are not available in this development build. You can securely prepare your profiles.",
                 };
+              }
               case "list_profiles":
                 // Keep failing until the test allows it: StrictMode repeats the
                 // mount effect, so failing only the first call is not enough.
@@ -1031,6 +1041,57 @@ test("legacy encryption needs explicit per-profile consent before review", async
   await expect(
     page.getByRole("heading", { name: "Review your connection" }),
   ).toHaveCount(0);
+});
+
+test("an SSTP server is added with its port where nothing runs it", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.addInitScript(() =>
+    Object.defineProperty(window, "__NO_SSTP__", { value: true }),
+  );
+  await page.goto("/");
+  await openImport(page);
+  await page
+    .getByRole("button", { name: "Add IKEv2, L2TP, PPTP or SSTP" })
+    .click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Port", { exact: true })).toHaveCount(0);
+  await dialog.getByLabel("Type", { exact: true }).selectOption("SSTP");
+  await expect(
+    dialog.getByText("Not on this system", { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.getByText("Legacy algorithms")).toHaveCount(0);
+  await expect(dialog.getByLabel("CA certificate")).toHaveCount(0);
+  await dialog.getByLabel("Server", { exact: true }).fill("vpn.example.com");
+  await expect(dialog.getByLabel("Port", { exact: true })).toHaveValue("443");
+  await dialog.getByLabel("Port", { exact: true }).fill("8443");
+  await page.screenshot({ path: "test-results/sstp.png" });
+  await dialog.getByRole("button", { name: "Continue" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Review your connection" }),
+  ).toBeVisible();
+  const documents = await page.evaluate(() =>
+    (
+      Reflect.get(window, "__IMPORT_CALLS__") as Array<{
+        command: string;
+        args: Record<string, unknown>;
+      }>
+    )
+      .filter((call) => call.command === "preview_import")
+      .map((call) => JSON.parse(String(call.args.content))),
+  );
+  expect(documents).toEqual([
+    {
+      format: "mastervpn-remote-access",
+      version: 1,
+      protocol: "SSTP",
+      server: "vpn.example.com",
+      dnsServers: [],
+      legacyCrypto: false,
+      sstp: { port: 8443 },
+    },
+  ]);
 });
 
 test("invalid import reports the backend error without creating a profile", async ({

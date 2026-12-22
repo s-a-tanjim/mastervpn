@@ -123,6 +123,12 @@ describe("protocols the controller cannot run", () => {
   it("names the reason once, as a tag or one line", () => {
     expect(unavailableTag(missing)).toBe("Not installed");
     expect(unavailableTag({ kind: "notInBuild" })).toBe("Not in this build");
+    expect(unavailableTag({ kind: "notOnThisSystem" })).toBe(
+      "Not on this system",
+    );
+    expect(unavailableText("SSTP", { kind: "notOnThisSystem" })).toBe(
+      "SSTP does not run on this system.",
+    );
     expect(unavailableTag(undefined)).toBe("Unavailable");
     expect(unavailableText("IKEv2", { kind: "notInBuild" })).toBe(
       "IKEv2 is not in this build.",

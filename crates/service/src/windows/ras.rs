@@ -1,4 +1,4 @@
-//! Remote Access Service calls for the IKEv2, L2TP and PPTP engine
+//! Remote Access Service calls for the IKEv2, L2TP, PPTP and SSTP engine
 //! ([`super::remote`]), and the hosts-file pin.
 //!
 //! The service keeps one private phonebook, `%ProgramData%\MasterVPN\ras\
@@ -6,7 +6,7 @@
 //! every attempt and deleted at cleanup, with the entry's pre-shared key.
 //! Connections are found again after a restart by that phonebook's path
 //! (`RasEnumConnectionsW`), never by entry name alone.
-use crate::remote_access_windows::{self as plan, AdapterView, EntryPlan, flags};
+use crate::remote_access_windows::{self as plan, AdapterView, EntryPlan, flags, hresult};
 use std::{
     ffi::c_void,
     fs, io, mem,
@@ -17,7 +17,7 @@ use std::{
     time::Instant,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_INVALID_HANDLE, NO_ERROR},
+    Foundation::{self, ERROR_BUFFER_OVERFLOW, ERROR_INVALID_HANDLE, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
             GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_PPP,
@@ -37,7 +37,7 @@ use windows_sys::Win32::{
             RASET_Vpn, RASFP_Ppp, RASIDS_Disabled, RASNP_Ip, RASNP_Ipv6, RasDeleteEntryW, RasDialW,
             RasEnumConnectionsW, RasEnumDevicesW, RasGetConnectStatusW, RasGetConnectionStatistics,
             RasGetProjectionInfoEx, RasHangUpW, RasSetCredentialsW, RasSetEntryPropertiesW,
-            VS_Ikev2Only, VS_L2tpOnly, VS_PptpOnly,
+            VS_Ikev2Only, VS_L2tpOnly, VS_PptpOnly, VS_SstpOnly,
         },
     },
     Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6},
@@ -62,12 +62,38 @@ const _: () = {
     assert!(flags::RASEO2_DISABLE_MOBILITY == RASEO2_DisableMobility);
     assert!(flags::VS_PPTP_ONLY == VS_PptpOnly);
     assert!(flags::VS_L2TP_ONLY == VS_L2tpOnly);
+    assert!(flags::VS_SSTP_ONLY == VS_SstpOnly);
     assert!(flags::VS_IKEV2_ONLY == VS_Ikev2Only);
     assert!(flags::ET_REQUIRE_MAX == ET_RequireMax);
     assert!(flags::RASNP_IP == RASNP_Ip);
     assert!(flags::RASNP_IPV6 == RASNP_Ipv6);
     assert!(flags::RASCS_RETRY_AUTHENTICATION == RASCS_RetryAuthentication);
     assert!(flags::RASCS_PASSWORD_EXPIRED == RASCS_PasswordExpired);
+};
+
+// And its copies of winerror.h.
+const _: () = {
+    assert!(hresult::CERT_E_UNTRUSTEDROOT == Foundation::CERT_E_UNTRUSTEDROOT as u32);
+    assert!(hresult::CERT_E_CN_NO_MATCH == Foundation::CERT_E_CN_NO_MATCH as u32);
+    assert!(hresult::CERT_E_EXPIRED == Foundation::CERT_E_EXPIRED as u32);
+    assert!(hresult::CERT_E_CHAINING == Foundation::CERT_E_CHAINING as u32);
+    assert!(hresult::CERT_E_WRONG_USAGE == Foundation::CERT_E_WRONG_USAGE as u32);
+    assert!(hresult::CERT_E_REVOKED == Foundation::CERT_E_REVOKED as u32);
+    assert!(hresult::CRYPT_E_REVOKED == Foundation::CRYPT_E_REVOKED as u32);
+    assert!(hresult::CRYPT_E_NO_REVOCATION_CHECK == Foundation::CRYPT_E_NO_REVOCATION_CHECK as u32);
+    assert!(hresult::CRYPT_E_REVOCATION_OFFLINE == Foundation::CRYPT_E_REVOCATION_OFFLINE as u32);
+    assert!(hresult::SEC_E_UNTRUSTED_ROOT == Foundation::SEC_E_UNTRUSTED_ROOT as u32);
+    assert!(hresult::SEC_E_WRONG_PRINCIPAL == Foundation::SEC_E_WRONG_PRINCIPAL as u32);
+    assert!(hresult::SEC_E_CERT_EXPIRED == Foundation::SEC_E_CERT_EXPIRED as u32);
+    assert!(hresult::WININET_E_DECODING_FAILED == Foundation::WININET_E_DECODING_FAILED as u32);
+    assert!(hresult::WININET_E_NAME_NOT_RESOLVED == Foundation::WININET_E_NAME_NOT_RESOLVED as u32);
+    assert!(hresult::WININET_E_TIMEOUT == Foundation::WININET_E_TIMEOUT as u32);
+    assert!(hresult::WININET_E_CANNOT_CONNECT == Foundation::WININET_E_CANNOT_CONNECT as u32);
+    assert!(
+        hresult::WININET_E_CONNECTION_ABORTED == Foundation::WININET_E_CONNECTION_ABORTED as u32
+    );
+    assert!(hresult::WININET_E_CONNECTION_RESET == Foundation::WININET_E_CONNECTION_RESET as u32);
+    assert!(hresult::CONNECTION_REFUSED == 0x8007_0000 | Foundation::ERROR_CONNECTION_REFUSED);
 };
 
 /// `ERROR_CANNOT_OPEN_PHONEBOOK`, `ERROR_CANNOT_FIND_PHONEBOOK_ENTRY`.
@@ -586,12 +612,17 @@ pub fn adapters() -> io::Result<Vec<Adapter>> {
     Err(io::Error::other("the adapter list did not fit"))
 }
 
-/// `%SystemRoot%\System32\drivers\etc\hosts`.
-pub(super) fn hosts_path() -> PathBuf {
+/// `%SystemRoot%\System32`.
+pub(super) fn system_directory() -> PathBuf {
     std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\drivers\etc\hosts")
+        .join("System32")
+}
+
+/// `%SystemRoot%\System32\drivers\etc\hosts`.
+pub(super) fn hosts_path() -> PathBuf {
+    system_directory().join(r"drivers\etc\hosts")
 }
 
 /// Replaces the hosts file through a file beside it, so a crash never

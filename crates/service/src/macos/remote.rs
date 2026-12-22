@@ -75,7 +75,7 @@ const POLL: Duration = Duration::from_millis(250);
 
 /// The protocols this Mac can run: IKEv2 only when the bundled charon and
 /// its hook are installed; L2TP (System Configuration) and PPTP (built in)
-/// always.
+/// always; SSTP, which has no client here, never.
 pub(super) fn availability() -> crate::Availability {
     use mastervpn_core::model::{UnavailableProtocol, UnavailableReason};
     let mut result = crate::Availability::default();
@@ -93,6 +93,10 @@ pub(super) fn availability() -> crate::Availability {
     }
     result.available.push(Protocol::L2TP);
     result.available.push(Protocol::PPTP);
+    result.unavailable.push(UnavailableProtocol {
+        protocol: Protocol::SSTP,
+        reason: UnavailableReason::NotOnThisSystem,
+    });
     result
 }
 
@@ -434,6 +438,8 @@ impl MacRemote {
                 .map_err(failed)?;
                 self.engine = Some(Engine::Pptp(client, false));
             }
+            // Refused before this: no engine here runs it ([`availability`]).
+            RemoteProtocol::Sstp => return Err(FailureCode::UnsupportedConfiguration),
         }
         Ok(Event::TunnelStarted)
     }

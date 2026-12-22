@@ -20,12 +20,14 @@ import type { UnavailableProtocol } from "./bindings/models";
 import { installPlan, unavailableRemedy, unavailableTag } from "./connection";
 import { MissingPackages } from "@/components/app/install-command";
 
-export type RemoteProtocol = "IKEv2" | "L2TP" | "PPTP";
+export type RemoteProtocol = "IKEv2" | "L2TP" | "PPTP" | "SSTP";
 export type Ikev2Auth = "eapMschapv2" | "certificate" | "psk";
 
 export type RemoteAccessDraft = {
   protocol: RemoteProtocol;
   server: string;
+  /** SSTP only. */
+  port: string;
   auth: Ikev2Auth;
   remoteId: string;
   psk: string;
@@ -39,6 +41,7 @@ export type RemoteAccessDraft = {
 export const emptyDraft = (): RemoteAccessDraft => ({
   protocol: "IKEv2",
   server: "",
+  port: "443",
   auth: "eapMschapv2",
   remoteId: "",
   psk: "",
@@ -48,6 +51,10 @@ export const emptyDraft = (): RemoteAccessDraft => ({
   clientCertificate: null,
   clientKey: null,
 });
+
+/** PPTP and SSTP have no algorithm to choose. */
+const usesIpsec = (protocol: RemoteProtocol) =>
+  protocol === "IKEv2" || protocol === "L2TP";
 
 /**
  * The profile document the backend checks (`mastervpn-remote-access`). Only
@@ -60,7 +67,7 @@ export function remoteAccessDocument(draft: RemoteAccessDraft): string {
     protocol: draft.protocol,
     server: draft.server.trim(),
     dnsServers: settingsList(draft.dnsServers),
-    legacyCrypto: draft.protocol !== "PPTP" && draft.legacyCrypto,
+    legacyCrypto: usesIpsec(draft.protocol) && draft.legacyCrypto,
   };
   if (draft.protocol === "IKEv2") {
     const ikev2: Record<string, unknown> = { auth: draft.auth };
@@ -74,6 +81,8 @@ export function remoteAccessDocument(draft: RemoteAccessDraft): string {
     document.ikev2 = ikev2;
   } else if (draft.protocol === "L2TP") {
     document.l2tp = { psk: draft.psk };
+  } else if (draft.protocol === "SSTP") {
+    document.sstp = { port: Number(draft.port) };
   }
   return JSON.stringify(document);
 }
@@ -169,6 +178,7 @@ export function RemoteAccessForm({
               <NativeSelectOption value="IKEv2">IKEv2/IPsec</NativeSelectOption>
               <NativeSelectOption value="L2TP">L2TP/IPsec</NativeSelectOption>
               <NativeSelectOption value="PPTP">PPTP</NativeSelectOption>
+              <NativeSelectOption value="SSTP">SSTP</NativeSelectOption>
             </NativeSelect>
           )}
         </FormField>
@@ -303,21 +313,39 @@ export function RemoteAccessForm({
           )}
         </FormField>
       )}
-      <FormField label="DNS servers" description="Optional. Commas or lines.">
-        {(id) => (
-          <Input
-            id={id}
-            className="font-mono text-[13px]"
-            value={draft.dnsServers}
-            onChange={(event) => set({ dnsServers: event.target.value })}
-            placeholder="Assigned by the server"
-            spellCheck={false}
-            maxLength={512}
-            disabled={busy}
-          />
+      <div className="flex gap-4">
+        {draft.protocol === "SSTP" && (
+          <FormField label="Port" className="w-24 shrink-0">
+            {(id) => (
+              <Input
+                id={id}
+                type="number"
+                min={1}
+                max={65535}
+                value={draft.port}
+                required
+                disabled={busy}
+                onChange={(event) => set({ port: event.target.value })}
+              />
+            )}
+          </FormField>
         )}
-      </FormField>
-      {draft.protocol !== "PPTP" && (
+        <FormField label="DNS servers" description="Optional. Commas or lines.">
+          {(id) => (
+            <Input
+              id={id}
+              className="font-mono text-[13px]"
+              value={draft.dnsServers}
+              onChange={(event) => set({ dnsServers: event.target.value })}
+              placeholder="Assigned by the server"
+              spellCheck={false}
+              maxLength={512}
+              disabled={busy}
+            />
+          )}
+        </FormField>
+      </div>
+      {usesIpsec(draft.protocol) && (
         <CheckboxCard
           checked={draft.legacyCrypto}
           onCheckedChange={(legacyCrypto) => set({ legacyCrypto })}

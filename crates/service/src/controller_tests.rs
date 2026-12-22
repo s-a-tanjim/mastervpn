@@ -714,6 +714,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
         Protocol::IKEv2,
         Protocol::L2TP,
         Protocol::PPTP,
+        Protocol::SSTP,
     ];
     let protocols = Availability {
         available: all.to_vec(),

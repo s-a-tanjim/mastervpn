@@ -1,10 +1,11 @@
-//! Decisions of the Windows IKEv2, L2TP and PPTP engine
+//! Decisions of the Windows IKEv2, L2TP, PPTP and SSTP engine
 //! (`windows/remote.rs`) that need no Windows call: the phonebook entry, the
 //! name Windows dials, the guard's server permits, DNS and routes once
 //! connected, the hosts-file pin and the meaning of RAS error codes.
 //!
 //! Compiled on every platform so its tests run on Linux. `windows/ras.rs`
-//! checks the constants below against `windows-sys` at compile time.
+//! and `windows/remote.rs` check the constants below against `windows-sys` at
+//! compile time.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use ipnet::IpNet;
@@ -44,6 +45,7 @@ pub mod flags {
     pub const RASEO2_DISABLE_MOBILITY: u32 = 0x20_0000;
     pub const VS_PPTP_ONLY: u32 = 1;
     pub const VS_L2TP_ONLY: u32 = 3;
+    pub const VS_SSTP_ONLY: u32 = 5;
     pub const VS_IKEV2_ONLY: u32 = 7;
     pub const ET_REQUIRE_MAX: u32 = 2;
     pub const RASNP_IP: u32 = 0x4;
@@ -51,6 +53,31 @@ pub mod flags {
     /// `RASCS_RetryAuthentication` and `RASCS_PasswordExpired`.
     pub const RASCS_RETRY_AUTHENTICATION: i32 = 0x1001;
     pub const RASCS_PASSWORD_EXPIRED: i32 = 0x1003;
+}
+
+/// The `HRESULT`s SSTP's dial ends with where the other protocols have RAS
+/// error codes: its TLS and HTTP come from Windows' web client.
+pub mod hresult {
+    pub const CERT_E_UNTRUSTEDROOT: u32 = 0x800B_0109;
+    pub const CERT_E_CN_NO_MATCH: u32 = 0x800B_010F;
+    pub const CERT_E_EXPIRED: u32 = 0x800B_0101;
+    pub const CERT_E_CHAINING: u32 = 0x800B_010A;
+    pub const CERT_E_WRONG_USAGE: u32 = 0x800B_0110;
+    pub const CERT_E_REVOKED: u32 = 0x800B_010C;
+    pub const CRYPT_E_REVOKED: u32 = 0x8009_2010;
+    pub const CRYPT_E_NO_REVOCATION_CHECK: u32 = 0x8009_2012;
+    pub const CRYPT_E_REVOCATION_OFFLINE: u32 = 0x8009_2013;
+    pub const SEC_E_UNTRUSTED_ROOT: u32 = 0x8009_0325;
+    pub const SEC_E_WRONG_PRINCIPAL: u32 = 0x8009_0322;
+    pub const SEC_E_CERT_EXPIRED: u32 = 0x8009_0328;
+    pub const WININET_E_DECODING_FAILED: u32 = 0x8007_2F8F;
+    pub const WININET_E_NAME_NOT_RESOLVED: u32 = 0x8007_2EE7;
+    pub const WININET_E_TIMEOUT: u32 = 0x8007_2EE2;
+    pub const WININET_E_CANNOT_CONNECT: u32 = 0x8007_2EFD;
+    pub const WININET_E_CONNECTION_ABORTED: u32 = 0x8007_2EFE;
+    pub const WININET_E_CONNECTION_RESET: u32 = 0x8007_2EFF;
+    /// `HRESULT_FROM_WIN32(ERROR_CONNECTION_REFUSED)`.
+    pub const CONNECTION_REFUSED: u32 = 0x8007_04C9;
 }
 
 /// The protocol-specific fields of the phonebook entry (`RASENTRYW`).
@@ -110,6 +137,14 @@ pub fn entry_plan(protocol: RemoteProtocol, phone: &str) -> EntryPlan {
             RASNP_IP,
             "(PPTP)",
         ),
+        RemoteProtocol::Sstp => (
+            RASEO_REQUIRE_MSCHAP2,
+            common,
+            VS_SSTP_ONLY,
+            0,
+            RASNP_IP,
+            "(SSTP)",
+        ),
     };
     EntryPlan {
         phone: phone.to_owned(),
@@ -149,14 +184,18 @@ pub struct DialTarget {
 /// it dials, so IKEv2 dials the server's identity: the profile's server ID,
 /// else the server as written. A name is pinned to the looked-up address in
 /// the hosts file for the session, so it must be the profile's own server
-/// name. L2TP and PPTP dial the IPv4 address.
+/// name. SSTP's certificate is checked the same way, so it dials the server
+/// as written, with its port. L2TP and PPTP dial the IPv4 address.
 pub fn dial_target(
     profile: &RemoteAccessProfile,
     server: IpAddr,
 ) -> Result<DialTarget, &'static str> {
     if profile.protocol() != RemoteProtocol::Ikev2 {
         if !server.is_ipv4() {
-            return Err("L2TP and PPTP servers need an IPv4 address.");
+            return Err("L2TP, PPTP and SSTP servers need an IPv4 address.");
+        }
+        if profile.protocol() == RemoteProtocol::Sstp {
+            return sstp_target(profile, server);
         }
         return Ok(DialTarget {
             phone: server.to_string(),
@@ -192,6 +231,19 @@ pub fn dial_target(
     })
 }
 
+fn sstp_target(profile: &RemoteAccessProfile, server: IpAddr) -> Result<DialTarget, &'static str> {
+    let phone = profile.host_and_port();
+    if phone.len() > MAX_PHONE {
+        return Err("Windows dials an SSTP server name of at most 128 characters.");
+    }
+    let hosts_pin = match profile.server() {
+        Server::Name(name) => Some((server, name.clone())),
+        Server::Address(address) if *address == server => None,
+        Server::Address(_) => return Err("The server's address changed."),
+    };
+    Ok(DialTarget { phone, hosts_pin })
+}
+
 fn dns_name(name: &str) -> bool {
     name.len() <= MAX_PHONE
         && name.contains('.')
@@ -219,34 +271,36 @@ pub enum Carrier {
 /// protocol otherwise. Windows sends an IKEv2 tunnel's packets to the server
 /// as IP in IP (4 for an IPv4 packet, 41 for IPv6) before IPsec protects
 /// them, and the guard sees that first. L2TP adds its UDP 1701, which IPsec
-/// protects in transport mode; PPTP is TCP 1723 and GRE. The Windows sockets
-/// that carry them belong to system services and drivers, so the permits name
-/// no program.
-/// IPsec's Encapsulating Security Payload.
-const ESP: u8 = 50;
-/// An IPv4 packet inside IP.
-const IPV4_IN_IP: u8 = 4;
-/// An IPv6 packet inside IP.
-const IPV6_IN_IP: u8 = 41;
-
-pub fn server_transports(protocol: RemoteProtocol) -> &'static [Carrier] {
-    match protocol {
-        RemoteProtocol::Ikev2 => &[
+/// protects in transport mode; PPTP is TCP 1723 and GRE; SSTP is one TCP
+/// connection.
+pub fn server_transports(profile: &RemoteAccessProfile) -> Vec<Carrier> {
+    match profile.protocol() {
+        RemoteProtocol::Ikev2 => vec![
             Carrier::Udp(500),
             Carrier::Udp(4500),
             Carrier::Ip(ESP),
             Carrier::Ip(IPV4_IN_IP),
             Carrier::Ip(IPV6_IN_IP),
         ],
-        RemoteProtocol::L2tp => &[
+        RemoteProtocol::L2tp => vec![
             Carrier::Udp(500),
             Carrier::Udp(4500),
             Carrier::Ip(ESP),
             Carrier::Udp(1701),
         ],
-        RemoteProtocol::Pptp => &[Carrier::Tcp(1723), Carrier::Ip(47)],
+        RemoteProtocol::Pptp => vec![Carrier::Tcp(1723), Carrier::Ip(GRE)],
+        RemoteProtocol::Sstp => profile.sstp_port().map(Carrier::Tcp).into_iter().collect(),
     }
 }
+
+/// IPsec's Encapsulating Security Payload.
+const ESP: u8 = 50;
+/// An IPv4 packet inside IP.
+const IPV4_IN_IP: u8 = 4;
+/// An IPv6 packet inside IP.
+const IPV6_IN_IP: u8 = 41;
+/// PPTP's data channel.
+const GRE: u8 = 47;
 
 /// The link's DNS servers: the requested ones ([`crate::remote_access::Request::requested_dns`])
 /// when there are any, else those the server assigned, keeping only families the tunnel carries. `None` when
@@ -355,6 +409,7 @@ impl Total {
 /// What a RAS error code means for the connection. Only `transport` and
 /// `peerUnreachable` are retried.
 pub fn failure(code: u32, protocol: Option<RemoteProtocol>) -> FailureCode {
+    use hresult::*;
     match code {
         // How IKEv2's EAP-MSCHAPv2 ends when the server fails the login
         // (seen on Windows 11). For L2TP and PPTP it stays RAS's own
@@ -364,6 +419,26 @@ pub fn failure(code: u32, protocol: Option<RemoteProtocol>) -> FailureCode {
         691 | 789 => FailureCode::AuthenticationRejected,
         // IKE credentials refused, or no certificate IKE accepts.
         13801 | 13806 => FailureCode::CertificateRejected,
+        // SSTP: the certificate has no trusted root, another name, a date out
+        // of range, or a revocation state that is bad or cannot be read.
+        CERT_E_UNTRUSTEDROOT
+        | CERT_E_CN_NO_MATCH
+        | CERT_E_EXPIRED
+        | CERT_E_CHAINING
+        | CERT_E_WRONG_USAGE
+        | CERT_E_REVOKED
+        | CRYPT_E_REVOKED
+        | CRYPT_E_NO_REVOCATION_CHECK
+        | CRYPT_E_REVOCATION_OFFLINE
+        | SEC_E_UNTRUSTED_ROOT
+        | SEC_E_WRONG_PRINCIPAL
+        | SEC_E_CERT_EXPIRED
+        | WININET_E_DECODING_FAILED => FailureCode::CertificateRejected,
+        WININET_E_TIMEOUT | WININET_E_CANNOT_CONNECT | CONNECTION_REFUSED => {
+            FailureCode::PeerUnreachable
+        }
+        WININET_E_CONNECTION_ABORTED | WININET_E_CONNECTION_RESET => FailureCode::Transport,
+        WININET_E_NAME_NOT_RESOLVED => FailureCode::EndpointResolutionFailed,
         // No answer from the server, or negotiation timed out.
         809 | 718 | 792 => FailureCode::PeerUnreachable,
         // The connection closed.
@@ -373,6 +448,15 @@ pub fn failure(code: u32, protocol: Option<RemoteProtocol>) -> FailureCode {
         // The server could not be found under the name or address dialled.
         800 | 868 => FailureCode::EndpointResolutionFailed,
         _ => FailureCode::EngineFailed,
+    }
+}
+
+/// A RAS error as Windows documents it: a decimal code, or an `HRESULT`.
+pub fn code_text(code: u32) -> String {
+    if code & 0x8000_0000 == 0 {
+        code.to_string()
+    } else {
+        format!("0x{code:08X}")
     }
 }
 
@@ -473,6 +557,7 @@ mod tests {
             RemoteProtocol::Ikev2,
             RemoteProtocol::L2tp,
             RemoteProtocol::Pptp,
+            RemoteProtocol::Sstp,
         ] {
             let plan = entry_plan(protocol, "192.0.2.1");
             assert_eq!(plan.phone, "192.0.2.1");
@@ -506,6 +591,14 @@ mod tests {
         assert_eq!(pptp.options2 & RASEO2_USE_PRE_SHARED_KEY, 0);
         assert_eq!(pptp.eap_type, 0);
         assert_eq!(pptp.protocols, RASNP_IP);
+        let sstp = entry_plan(RemoteProtocol::Sstp, "vpn.example.com:8443");
+        assert_eq!(sstp.phone, "vpn.example.com:8443");
+        // SSTP alone: never a strategy that may fall back to another protocol.
+        assert_eq!(sstp.strategy, VS_SSTP_ONLY);
+        assert_ne!(sstp.options & RASEO_REQUIRE_MSCHAP2, 0);
+        assert_eq!(sstp.options2 & RASEO2_USE_PRE_SHARED_KEY, 0);
+        assert_eq!(sstp.eap_type, 0);
+        assert_eq!(sstp.protocols, RASNP_IP);
     }
 
     #[test]
@@ -520,6 +613,7 @@ mod tests {
         assert_eq!(device_for(&plan(RemoteProtocol::Ikev2), &devices), Some(1));
         assert_eq!(device_for(&plan(RemoteProtocol::L2tp), &devices), Some(2));
         assert_eq!(device_for(&plan(RemoteProtocol::Pptp), &devices), None);
+        assert_eq!(device_for(&plan(RemoteProtocol::Sstp), &devices), Some(0));
         let twice = [devices[1].clone(), devices[1].clone()];
         assert_eq!(device_for(&plan(RemoteProtocol::Ikev2), &twice), None);
     }
@@ -592,10 +686,51 @@ mod tests {
         }
     }
 
+    fn sstp(server: &str, port: u16) -> RemoteAccessProfile {
+        let document = json!({
+            "format": "mastervpn-remote-access",
+            "version": 1,
+            "protocol": "SSTP",
+            "server": server,
+            "sstp": { "port": port },
+        });
+        RemoteAccessProfile::parse(Zeroizing::new(document.to_string())).unwrap()
+    }
+
+    #[test]
+    fn sstp_dials_the_name_its_certificate_must_carry() {
+        let server = address("203.0.113.7");
+        for (port, phone) in [(443, "vpn.example.com"), (8443, "vpn.example.com:8443")] {
+            let target = dial_target(&sstp("vpn.example.com", port), server).unwrap();
+            assert_eq!(target.phone, phone);
+            // The pin names the host alone: ports have no place in it.
+            assert_eq!(
+                target.hosts_pin,
+                Some((server, "vpn.example.com".to_owned()))
+            );
+        }
+        let numeric = dial_target(&sstp("203.0.113.7", 8443), server).unwrap();
+        assert_eq!(numeric.phone, "203.0.113.7:8443");
+        assert_eq!(numeric.hosts_pin, None);
+        assert!(dial_target(&sstp("203.0.113.8", 443), server).is_err());
+        assert!(dial_target(&sstp("vpn.example.com", 443), address("2001:db8::9")).is_err());
+        // 125 characters fit alone, not with a port.
+        let long = format!("{}example.com", "a.".repeat(57));
+        assert_eq!(long.len(), 125);
+        assert!(dial_target(&sstp(&long, 443), server).is_ok());
+        assert!(dial_target(&sstp(&long, 8443), server).is_err());
+        assert!(
+            sstp(&long, 8443)
+                .unsupported_on(Platform::Windows)
+                .is_some()
+        );
+    }
+
     #[test]
     fn the_guard_admits_each_protocols_transports() {
+        let of = |protocol| server_transports(&profile(protocol, "192.0.2.1", None));
         assert_eq!(
-            server_transports(RemoteProtocol::Ikev2),
+            of("IKEv2"),
             // The tunnel's packets reach the guard as IP in IP, to the server only.
             &[
                 Carrier::Udp(500),
@@ -608,11 +743,13 @@ mod tests {
         // Without NAT, ESP is its own IP protocol: a server off the local
         // network gets no traffic without it.
         for carrier in [Carrier::Ip(50), Carrier::Udp(1701)] {
-            assert!(server_transports(RemoteProtocol::L2tp).contains(&carrier));
+            assert!(of("L2TP").contains(&carrier));
         }
+        assert_eq!(of("PPTP"), &[Carrier::Tcp(1723), Carrier::Ip(47)]);
+        assert_eq!(of("SSTP"), &[Carrier::Tcp(443)]);
         assert_eq!(
-            server_transports(RemoteProtocol::Pptp),
-            &[Carrier::Tcp(1723), Carrier::Ip(47)]
+            server_transports(&sstp("192.0.2.1", 8443)),
+            &[Carrier::Tcp(8443)]
         );
     }
 
@@ -741,10 +878,27 @@ mod tests {
             (13868, FailureCode::UnsupportedConfiguration),
             (800, FailureCode::EndpointResolutionFailed),
             (868, FailureCode::EndpointResolutionFailed),
+            (0x800B_0109, FailureCode::CertificateRejected),
+            (0x800B_010F, FailureCode::CertificateRejected),
+            (0x800B_0101, FailureCode::CertificateRejected),
+            // A revocation state that cannot be read counts as bad.
+            (0x8009_2013, FailureCode::CertificateRejected),
+            (0x8009_2010, FailureCode::CertificateRejected),
+            (0x8007_2EE2, FailureCode::PeerUnreachable),
+            (0x8007_2EFD, FailureCode::PeerUnreachable),
+            (0x8007_04C9, FailureCode::PeerUnreachable),
+            (0x8007_2EFE, FailureCode::Transport),
+            (0x8007_2EE7, FailureCode::EndpointResolutionFailed),
+            (0x8000_4005, FailureCode::EngineFailed),
             (623, FailureCode::EngineFailed),
             (0, FailureCode::EngineFailed),
         ] {
-            for protocol in [None, Some(RemoteProtocol::L2tp), Some(RemoteProtocol::Pptp)] {
+            for protocol in [
+                None,
+                Some(RemoteProtocol::L2tp),
+                Some(RemoteProtocol::Pptp),
+                Some(RemoteProtocol::Sstp),
+            ] {
                 assert_eq!(failure(code, protocol), expected, "{code}");
             }
         }
@@ -753,13 +907,20 @@ mod tests {
             failure(645, Some(RemoteProtocol::Ikev2)),
             FailureCode::AuthenticationRejected
         );
-        for protocol in [None, Some(RemoteProtocol::L2tp), Some(RemoteProtocol::Pptp)] {
+        for protocol in [
+            None,
+            Some(RemoteProtocol::L2tp),
+            Some(RemoteProtocol::Pptp),
+            Some(RemoteProtocol::Sstp),
+        ] {
             assert_eq!(failure(645, protocol), FailureCode::EngineFailed);
         }
         assert_eq!(
             failure(691, Some(RemoteProtocol::Ikev2)),
             FailureCode::AuthenticationRejected
         );
+        assert_eq!(code_text(691), "691");
+        assert_eq!(code_text(0x800B_010F), "0x800B010F");
         // RAS not knowing a new dial's handle is tolerated only briefly, and
         // never after the dial reported an error.
         assert!(registering(Duration::from_millis(50), None));

@@ -1,6 +1,6 @@
 # Windows controller
 
-The Windows service runs the shared `Controller` with the same protocol and protection rules as the [Linux controller](linux-controller.md) ([ARCHITECTURE.md](ARCHITECTURE.md)). Code: `crates/service/src/windows/`. WireGuard and the three RAS protocols are qualified in a Windows 11 VM; see [What must be proven](#what-must-be-proven).
+The Windows service runs the shared `Controller` with the same protocol and protection rules as the [Linux controller](linux-controller.md) ([ARCHITECTURE.md](ARCHITECTURE.md)). Code: `crates/service/src/windows/`. WireGuard, IKEv2, L2TP and PPTP are qualified in a Windows 11 VM; see [What must be proven](#what-must-be-proven).
 
 | Concern | Windows |
 | --- | --- |
@@ -8,7 +8,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Transport | `\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control`, length-prefixed JSON |
 | WireGuard | WireGuardNT (`wireguard.dll`) |
 | OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
-| IKEv2, L2TP, PPTP | RAS; see [IKEv2, L2TP and PPTP](remote-access.md#windows) |
+| IKEv2, L2TP, PPTP, SSTP | RAS; see [remote access](remote-access.md#windows) |
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
@@ -16,7 +16,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Latency | The Linux probe (`crates/service/src/latency.rs`): a `. NS` query to the session's DNS server every 5 s from a socket bound to the tunnel's interface (`IP_UNICAST_IF`) |
 | Sleep and wake | A resume (`SERVICE_CONTROL_POWEREVENT`) runs every session's full check and the standing guard's check at once |
 
-Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
+Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN and the RAS protocols; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
 
 ## Authorization
 
@@ -34,7 +34,7 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 14 | block | anything else on the tunnel to that server |
 | 14 | permit | loopback |
 | 13 | permit | tunnel interface |
-| 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; OpenVPN server, `mastervpn-service.exe` only |
+| 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
 | 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `mastervpn-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
 | 12 | block | outbound port 53, 853, 5353, 5355; learned tunnel-ruled addresses |
@@ -152,4 +152,4 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
 9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.
-10. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants; see [IKEv2, L2TP and PPTP](remote-access.md#windows).
+10. RAS beyond the lab server: other server software, a real NAT router, certificate-chain and DNS variants, and SSTP altogether; see [remote access](remote-access.md#windows).

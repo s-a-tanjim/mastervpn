@@ -735,6 +735,7 @@ describe("choices", () => {
     expect(offered("WireGuard")).toEqual(["profile"]);
     expect(offered("IKEv2", true)).toEqual(["map", "full", "ipv4"]);
     expect(offered("PPTP")).toEqual(["ipv4"]);
+    expect(offered("SSTP")).toEqual(["ipv4"]);
   });
 
   it("names why a profile cannot connect on its own", () => {

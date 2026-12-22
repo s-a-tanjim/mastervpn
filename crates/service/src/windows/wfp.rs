@@ -21,7 +21,7 @@
 //! | 14 | block | tunnel LUID, such a resolver: anything but DNS is the other VPN's | all four |
 //! | 14 | permit | loopback flag | all four |
 //! | 13 | permit | local interface = tunnel LUID | all four |
-//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program | connect (+ recv for UDP and IP protocols) of its family |
+//! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program; for SSTP its one TCP port, `svchost.exe` only | connect (+ recv for UDP and IP protocols) of its family |
 //! | 13 | permit | name sets, split DNS: this computer's own DNS servers, port 53, UDP or TCP, the service only | all four |
 //! | 13 | permit | a reachable VPN's LUID, its DNS servers, port 53, UDP or TCP, the service only | all four |
 //! | 13 | permit | Tailscale's LUID and networks, port 53, UDP or TCP, `tailscaled.exe` as LocalSystem | connect v4/v6 |

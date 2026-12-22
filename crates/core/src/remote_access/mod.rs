@@ -1,4 +1,4 @@
-//! IKEv2/IPsec, L2TP/IPsec and PPTP profiles ("remote access").
+//! IKEv2/IPsec, L2TP/IPsec, PPTP and SSTP profiles ("remote access").
 //!
 //! A profile is one JSON document (`format: mastervpn-remote-access`). The
 //! desktop's manual form and the `.sswan` importer both produce it, so every
@@ -32,6 +32,10 @@ const MAX_PROPOSALS: usize = 16;
 const MAX_DNS_SERVERS: usize = 8;
 const MAX_IDENTITY_BYTES: usize = 255;
 const MAX_PSK_BYTES: usize = 255;
+/// The longest name or address, with its port, that Windows dials.
+const MAX_WINDOWS_PHONE: usize = 128;
+/// HTTPS, which carries SSTP.
+pub const SSTP_PORT: u16 = 443;
 
 /// IKE proposals offered for IKEv2 when the profile names none.
 pub const IKEV2_PROPOSALS: &[&str] = &[
@@ -83,6 +87,8 @@ pub enum RemoteProtocol {
     L2tp,
     #[serde(rename = "PPTP")]
     Pptp,
+    #[serde(rename = "SSTP")]
+    Sstp,
 }
 
 impl RemoteProtocol {
@@ -91,6 +97,7 @@ impl RemoteProtocol {
             Self::Ikev2 => Protocol::IKEv2,
             Self::L2tp => Protocol::L2TP,
             Self::Pptp => Protocol::PPTP,
+            Self::Sstp => Protocol::SSTP,
         }
     }
     pub fn from_model(protocol: &Protocol) -> Option<Self> {
@@ -98,6 +105,7 @@ impl RemoteProtocol {
             Protocol::IKEv2 => Some(Self::Ikev2),
             Protocol::L2TP => Some(Self::L2tp),
             Protocol::PPTP => Some(Self::Pptp),
+            Protocol::SSTP => Some(Self::Sstp),
             Protocol::WireGuard | Protocol::OpenVPN => None,
         }
     }
@@ -106,9 +114,10 @@ impl RemoteProtocol {
             Self::Ikev2 => "IKEv2",
             Self::L2tp => "L2TP",
             Self::Pptp => "PPTP",
+            Self::Sstp => "SSTP",
         }
     }
-    /// L2TP and PPTP carry IPv4 only (pppd runs with `noipv6`).
+    /// The PPP protocols carry IPv4 only (pppd runs with `noipv6`).
     pub fn carries_ipv6(self) -> bool {
         self == Self::Ikev2
     }
@@ -153,6 +162,14 @@ pub struct L2tpDocument {
     pub psk: Zeroizing<String>,
 }
 
+/// SSTP proves its server by the certificate for the server's name or
+/// address, against the system's trusted roots.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SstpDocument {
+    pub port: u16,
+}
+
 /// The stored profile. Holds secrets: never derive Debug or log it.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -171,6 +188,9 @@ pub struct Document {
     pub ikev2: Option<Ikev2Document>,
     #[serde(default)]
     pub l2tp: Option<L2tpDocument>,
+    /// Absent uses [`SSTP_PORT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sstp: Option<SstpDocument>,
 }
 
 /// The server as written: a name, or an address.
@@ -253,7 +273,7 @@ impl RemoteAccessProfile {
         }
         let text = source.trim_start_matches('\u{feff}');
         let document: Document = serde_json::from_str(text)
-            .map_err(|_| error("This is not a MasterVPN IKEv2, L2TP or PPTP profile."))?;
+            .map_err(|_| error("This is not a MasterVPN IKEv2, L2TP, PPTP or SSTP profile."))?;
         Self::from_document(document, allow_legacy)
     }
 
@@ -261,7 +281,7 @@ impl RemoteAccessProfile {
     pub fn from_document(document: Document, allow_legacy: bool) -> Result<Self, ImportError> {
         if document.format != FORMAT {
             return Err(error(
-                "This is not a MasterVPN IKEv2, L2TP or PPTP profile.",
+                "This is not a MasterVPN IKEv2, L2TP, PPTP or SSTP profile.",
             ));
         }
         if document.version != VERSION {
@@ -299,6 +319,9 @@ impl RemoteAccessProfile {
             && !(576..=1500).contains(&mtu)
         {
             return Err(error("The MTU must be between 576 and 1500."));
+        }
+        if document.sstp.is_some() && protocol != RemoteProtocol::Sstp {
+            return Err(error("Only SSTP profiles have a server port."));
         }
         let mut legacy = Vec::new();
         let mut ca_der = Vec::new();
@@ -396,6 +419,17 @@ impl RemoteAccessProfile {
                 // MS-CHAPv2 and MPPE (RC4) only: always legacy.
                 legacy.push("mppe");
             }
+            RemoteProtocol::Sstp => {
+                if document.ikev2.is_some() || document.l2tp.is_some() {
+                    return Err(error("An SSTP profile has no IPsec settings."));
+                }
+                if document.legacy_crypto {
+                    return Err(error("SSTP has no algorithm choice."));
+                }
+                if document.sstp.as_ref().is_some_and(|sstp| sstp.port == 0) {
+                    return Err(error("The port must be between 1 and 65535."));
+                }
+            }
         }
         if document.legacy_crypto {
             for name in ["modp1024", "3des"] {
@@ -413,7 +447,7 @@ impl RemoteAccessProfile {
         let summary = ProfileSummary {
             protocol: protocol.model(),
             addresses: vec![],
-            endpoints: vec![server.host()],
+            endpoints: vec![host_and_port(&server, document.sstp.as_ref())],
             dns_servers: dns_servers.iter().map(ToString::to_string).collect(),
             routes: vec![],
             peer_count: 1,
@@ -457,6 +491,10 @@ impl RemoteAccessProfile {
     pub fn server(&self) -> &Server {
         &self.server
     }
+    /// The server as written, with an SSTP port other than [`SSTP_PORT`].
+    pub fn host_and_port(&self) -> String {
+        host_and_port(&self.server, self.document.sstp.as_ref())
+    }
     pub fn dns_servers(&self) -> &[IpAddr] {
         &self.dns_servers
     }
@@ -471,6 +509,15 @@ impl RemoteAccessProfile {
     }
     pub fn l2tp_psk(&self) -> Option<&str> {
         self.document.l2tp.as_ref().map(|l2tp| l2tp.psk.as_str())
+    }
+    /// The TCP port of an SSTP server; `None` for the other protocols.
+    pub fn sstp_port(&self) -> Option<u16> {
+        (self.protocol() == RemoteProtocol::Sstp).then(|| {
+            self.document
+                .sstp
+                .as_ref()
+                .map_or(SSTP_PORT, |sstp| sstp.port)
+        })
     }
     /// DER certificates the server's certificate must chain to. Empty means
     /// the system's trusted roots.
@@ -496,7 +543,7 @@ impl RemoteAccessProfile {
             RemoteProtocol::Ikev2 => self
                 .ikev2()
                 .is_some_and(|ikev2| ikev2.auth == Ikev2Auth::EapMschapv2),
-            RemoteProtocol::L2tp | RemoteProtocol::Pptp => true,
+            RemoteProtocol::L2tp | RemoteProtocol::Pptp | RemoteProtocol::Sstp => true,
         }
     }
 
@@ -520,7 +567,7 @@ impl RemoteAccessProfile {
                 )
             }
             RemoteProtocol::L2tp => (owned(L2TP_PROPOSALS), owned(L2TP_ESP_PROPOSALS)),
-            RemoteProtocol::Pptp => (vec![], vec![]),
+            RemoteProtocol::Pptp | RemoteProtocol::Sstp => (vec![], vec![]),
         };
         if self.document.legacy_crypto {
             ike.extend(owned(LEGACY_PROPOSALS));
@@ -558,6 +605,15 @@ impl RemoteAccessProfile {
                     None
                 }
             }
+            (Platform::Windows, RemoteProtocol::Sstp) => (self.host_and_port().len()
+                > MAX_WINDOWS_PHONE)
+                .then_some("Windows dials an SSTP server name of at most 128 characters."),
+            // Its client, sstpc, accepts any trusted certificate, whatever
+            // server name it carries.
+            (Platform::Linux, RemoteProtocol::Sstp) => {
+                Some("SSTP does not run on Linux: its client does not check the server's name.")
+            }
+            (Platform::MacOs, RemoteProtocol::Sstp) => Some("SSTP does not run on macOS."),
             _ => None,
         }
     }
@@ -569,6 +625,7 @@ impl RemoteAccessProfile {
             dns_servers: self.document.dns_servers.clone(),
             mtu: self.document.mtu,
             remote_id: self.ikev2().and_then(|ikev2| ikev2.remote_id.clone()),
+            port: self.sstp_port(),
         }
     }
 
@@ -597,7 +654,21 @@ impl RemoteAccessProfile {
             (None, Some(_)) => return Err(error("Only IKEv2 profiles have a server identity.")),
             (None, None) => {}
         }
+        match (self.document.protocol, settings.port) {
+            (RemoteProtocol::Sstp, Some(port)) => document.sstp = Some(SstpDocument { port }),
+            (RemoteProtocol::Sstp, None) => return Err(error("Enter the server's port.")),
+            (_, Some(_)) => return Err(error("Only SSTP profiles have a server port.")),
+            (_, None) => {}
+        }
         Self::from_document(document, !self.legacy.is_empty())
+    }
+}
+
+fn host_and_port(server: &Server, sstp: Option<&SstpDocument>) -> String {
+    match sstp {
+        // SSTP servers have no IPv6 address, which would need brackets.
+        Some(sstp) if sstp.port != SSTP_PORT => format!("{}:{}", server.host(), sstp.port),
+        _ => server.host(),
     }
 }
 
@@ -751,7 +822,7 @@ fn windows_identity(identity: &str, server: &Server) -> bool {
     }
     let name = identity.trim_end_matches('.');
     matches!(server, Server::Name(server) if server.eq_ignore_ascii_case(name))
-        && name.len() <= 128
+        && name.len() <= MAX_WINDOWS_PHONE
         && name.contains('.')
         && name.split('.').all(|label| {
             !label.is_empty()
@@ -775,7 +846,7 @@ pub fn credential_ok(value: &str) -> bool {
             .any(|c| c.is_control() || c == '"' || c == '\\')
 }
 
-/// The IPv4 server address for L2TP and PPTP after any lookup.
+/// The IPv4 server address for the PPP protocols after any lookup.
 pub fn ipv4_server(address: IpAddr) -> Option<Ipv4Addr> {
     match address {
         IpAddr::V4(v4) => Some(v4),

@@ -11,7 +11,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 31;
+pub const PROTOCOL_VERSION: u16 = 32;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -77,7 +77,7 @@ pub enum Command {
         profile_revision: u32,
         configuration: OpenVpnInput,
     },
-    /// IKEv2, L2TP or PPTP; the protocol is the profile's.
+    /// IKEv2, L2TP, PPTP or SSTP; the protocol is the profile's.
     ConnectRemoteAccess {
         profile_id: String,
         profile_revision: u32,

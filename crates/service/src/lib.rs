@@ -85,7 +85,7 @@ type OpenVpnConfiguration = openvpn::Configuration;
 type OpenVpnConfiguration = windows::OpenVpnConfiguration;
 #[cfg(target_os = "macos")]
 type OpenVpnConfiguration = macos::OpenVpnConfiguration;
-/// IKEv2, L2TP and PPTP share one executor per platform.
+/// IKEv2, L2TP, PPTP and SSTP share one executor per platform.
 #[cfg(networked)]
 type RemoteAccessConfiguration = remote_access::Request;
 
@@ -130,7 +130,7 @@ pub struct Controller {
 struct Networks {
     wireguard: Option<executor::Handle<WireGuardConfiguration>>,
     openvpn: Option<executor::Handle<OpenVpnConfiguration>>,
-    /// IKEv2, L2TP and PPTP, with the protocols this host can run.
+    /// IKEv2, L2TP, PPTP and SSTP, with the protocols this host can run.
     remote: Option<executor::Handle<RemoteAccessConfiguration>>,
     remote_protocols: RemoteProtocols,
     /// Protocols whose bundled engine did not load, so they have no executor.
@@ -181,7 +181,7 @@ impl RemoteProtocols {
     }
 }
 
-/// One executor; the remote-access one serves three protocols.
+/// One executor; the remote-access one serves several protocols.
 #[cfg(networked)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Engine {

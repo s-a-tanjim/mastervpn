@@ -102,7 +102,8 @@ export function Diagnostics({
                   detail={protocolDetail(reason)}
                   state={
                     reason.kind === "missingPackages" ||
-                    reason.kind === "notInBuild"
+                    reason.kind === "notInBuild" ||
+                    reason.kind === "notOnThisSystem"
                       ? "missing"
                       : "denied"
                   }
@@ -165,6 +166,8 @@ function protocolDetail(reason: UnavailableReason) {
       return `${reason.path} must be owned by root and not writable by others.`;
     case "engineNotLoaded":
       return "Engine did not load. Reinstall MasterVPN.";
+    case "notOnThisSystem":
+      return "Not on this system.";
     default:
       return "Not in this build.";
   }

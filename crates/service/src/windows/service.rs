@@ -77,7 +77,7 @@ enum Owner {
 /// Applies the retained-filter policy at start. Returns the recovered
 /// session's manager and the engine that owned it.
 fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<dyn Error>> {
-    // An IKEv2, L2TP or PPTP connection lives in Windows' connection manager
+    // An IKEv2, L2TP, PPTP or SSTP connection lives in Windows' connection manager
     // and outlives this service, as the filters do.
     let dialled = remote::dialled();
     let retained = wfp::retained()? || dialled;
@@ -87,7 +87,7 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
             if let Err(error) = remote::remove_leftovers() {
                 crate::log_warn!(
                     "service",
-                    "Removing an earlier IKEv2, L2TP or PPTP phonebook or hosts entry failed: {error}"
+                    "Removing an earlier IKEv2, L2TP, PPTP or SSTP phonebook or hosts entry failed: {error}"
                 );
             }
             // Direct routes learned before a crash, when no guard remains.
@@ -112,7 +112,7 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
     let owner = match record.protocol() {
         _ if dialled => Owner::Remote,
         Protocol::OpenVPN => Owner::OpenVpn,
-        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP => Owner::Remote,
+        Protocol::IKEv2 | Protocol::L2TP | Protocol::PPTP | Protocol::SSTP => Owner::Remote,
         Protocol::WireGuard => Owner::WireGuard,
     };
     Ok(Some((owner, record.manager(SHARED_OWNER)?)))
@@ -282,13 +282,13 @@ fn run_service() -> Result<(), Box<dyn Error>> {
                 ),
                 None => None,
             };
-            // RAS is part of Windows: IKEv2, L2TP and PPTP are always offered.
+            // RAS is part of Windows: its protocols are always offered.
             let (remote_handle, remote_executor) = Executor::with_manager(
                 SHARED_OWNER,
                 WindowsRemote::new(Some(Journal::in_directory(&directory))),
                 remote_manager,
             )
-            .map_err(|_| "The IKEv2, L2TP and PPTP executor could not start.")?;
+            .map_err(|_| "The IKEv2, L2TP, PPTP and SSTP executor could not start.")?;
             // Shared access, like the packaged Linux `serve-network`.
             let mut controller = Controller::shared(pipe::authorize);
             controller.networks.wireguard = Some(handle);
@@ -299,7 +299,12 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             });
             controller.networks.remote = Some(remote_handle);
             controller.networks.remote_protocols = crate::RemoteProtocols::Fixed(crate::Availability {
-                available: vec![Protocol::IKEv2, Protocol::L2TP, Protocol::PPTP],
+                available: vec![
+                    Protocol::IKEv2,
+                    Protocol::L2TP,
+                    Protocol::PPTP,
+                    Protocol::SSTP,
+                ],
                 unavailable: Vec::new(),
             });
             controller.networks.unavailable = unavailable;

@@ -15,6 +15,7 @@ A rich desktop VPN client with custom routing support.
 | IKEv2/IPsec | Works          | Works          | CI only        |
 | L2TP/IPsec  | Works          | Works          | In development |
 | PPTP        | Works          | Works          | CI only        |
+| SSTP        | No             | In development | No             |
 
 - **Works:** connects and passes leak tests in Linux and Windows VMs. MFA prompts, sleep/wake and servers beyond the test servers are not yet qualified.
 - **CI only:** passes a smoke test against a local peer on a hosted Mac.
@@ -50,7 +51,7 @@ The package installs the desktop app and the MasterVPN service, which owns route
 
 ## Use it
 
-1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add IKEv2, L2TP or PPTP**. Keys and passwords go to the system keychain.
+1. **Add a connection.** Import a WireGuard `.conf`, an OpenVPN `.ovpn` ([supported options](docs/openvpn-import.md)) or a strongSwan `.sswan`, or choose **Add IKEv2, L2TP, PPTP or SSTP**. Keys and passwords go to the system keychain.
 2. **Connect** with your saved routing map, all traffic (IPv4 and IPv6, or IPv4 only), or selected destinations.
 3. **Route** (optional). On **Routing**, send hostnames, networks or [service groups](docs/routing-groups.md) through the tunnel, a specific profile or direct ([routing map](docs/routing-map.md)).
 

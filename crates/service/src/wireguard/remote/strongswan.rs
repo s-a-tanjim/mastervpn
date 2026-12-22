@@ -183,7 +183,8 @@ pub(super) fn connection(
                 .section("remote-1", remote)
                 .section("children", children)
         }
-        RemoteProtocol::L2tp | RemoteProtocol::Pptp => {
+        // The others have no IPsec; `credentials` refuses them.
+        RemoteProtocol::L2tp | RemoteProtocol::Pptp | RemoteProtocol::Sstp => {
             let children = Message::new().section(
                 CONNECTION,
                 child(
@@ -270,7 +271,9 @@ fn credentials(
                 .ok_or(EngineError::InvalidConfiguration)?;
             requests.push(("load-shared", shared("IKE", psk, None)));
         }
-        RemoteProtocol::Pptp => return Err(EngineError::InvalidConfiguration),
+        RemoteProtocol::Pptp | RemoteProtocol::Sstp => {
+            return Err(EngineError::InvalidConfiguration);
+        }
     }
     Ok(requests)
 }

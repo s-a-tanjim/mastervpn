@@ -264,7 +264,7 @@ function EmptyState({ onImport }: { onImport: () => void }) {
         </EmptyTitle>
         <EmptyDescription>
           Import a WireGuard, OpenVPN or strongSwan profile, or add an IKEv2,
-          L2TP or PPTP server.
+          L2TP, PPTP or SSTP server.
         </EmptyDescription>
       </EmptyHeader>
       <EmptyContent>

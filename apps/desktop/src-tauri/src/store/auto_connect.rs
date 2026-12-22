@@ -142,7 +142,7 @@ fn traffic_from(text: &str) -> Option<AutoConnectTraffic> {
         .find(|traffic| traffic_text(*traffic) == text)
 }
 
-/// L2TP and PPTP carry no IPv6; only WireGuard names its own destinations.
+/// L2TP, PPTP and SSTP carry no IPv6; only WireGuard names its own destinations.
 fn offered(protocol: &Protocol, traffic: AutoConnectTraffic) -> bool {
     match traffic {
         AutoConnectTraffic::Map | AutoConnectTraffic::Selected => true,

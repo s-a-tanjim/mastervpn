@@ -11,7 +11,7 @@ MasterVPN is in early development and has had no independent security review. Do
 | Edits of this computer's network | [host network](host-network.md) (HST) |
 | DNS, split DNS, domain rules | [overview](ARCHITECTURE.md#7-dns-and-domain-rules), [rules and limits](linux-controller.md#domain-rules) |
 | Connection states, retry, sign-in prompts | [states](ARCHITECTURE.md#5-connection-states), [health checks](linux-controller.md#health-checks) |
-| What a profile may contain | [WireGuard](compatibility.md#wireguard-subset), [OpenVPN](openvpn-import.md#accepted-configuration), [IKEv2, L2TP, PPTP](remote-access.md#profiles) |
+| What a profile may contain | [WireGuard](compatibility.md#wireguard-subset), [OpenVPN](openvpn-import.md#accepted-configuration), [IKEv2, L2TP, PPTP, SSTP](remote-access.md#profiles) |
 | Profile storage and edits | [profile settings](profile-settings.md) |
 | OpenVPN engine and server pushes | [OpenVPN engine](linux-controller.md#openvpn-engine) |
 | Diagnostics report | [diagnostics](diagnostics.md#privacy) |

@@ -28,8 +28,8 @@
 //!
 //! OpenVPN runs the OpenVPN 3 Core adapter (`mastervpn_openvpn.dll`) over a
 //! Wintun adapter with the same guard, routes and DNS modules ([`openvpn`]).
-//! IKEv2, L2TP and PPTP dial through Windows' own Remote Access Service with
-//! a private phonebook, and the same guard, routes and DNS ([`remote`]).
+//! IKEv2, L2TP, PPTP and SSTP dial through Windows' own Remote Access Service
+//! with a private phonebook, and the same guard, routes and DNS ([`remote`]).
 //!
 //! Name rules, split DNS and Block app DNS run the shared forwarder
 //! ([`names`]). Not built: OpenVPN web authentication. Records go to
@@ -68,7 +68,7 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
     net::interface_addresses(&[tunnel::ADAPTER_GUID, openvpn::ADAPTER_GUID])
 }
 
-/// "Restore networking": hangs up MasterVPN's IKEv2, L2TP or PPTP
+/// "Restore networking": hangs up MasterVPN's IKEv2, L2TP, PPTP or SSTP
 /// connection, removes its phonebook and hosts pin, every MasterVPN filter and
 /// name rule, the journal and the lockdown setting. For administrators and the
 /// uninstaller, with the service stopped; touches nothing else.

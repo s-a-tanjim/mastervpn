@@ -238,6 +238,8 @@ export function unavailableTag(reason: UnavailableReason | undefined): string {
       return "Not in this build";
     case "engineNotLoaded":
       return "Engine not loaded";
+    case "notOnThisSystem":
+      return "Not on this system";
     case "untrustedHelper":
       return "Unsafe permissions";
     default:
@@ -259,6 +261,8 @@ export function unavailableText(
       return `${protocol} is not in this build.`;
     case "engineNotLoaded":
       return `The ${protocol} engine did not load. Reinstall MasterVPN.`;
+    case "notOnThisSystem":
+      return `${protocol} does not run on this system.`;
   }
 }
 
@@ -267,7 +271,7 @@ const untrustedText = (path: string) =>
 
 /**
  * What to do, beside a tag that already names the state: nothing for missing
- * packages (their command is shown) or a build without the protocol.
+ * packages (their command is shown) or a build or system without the protocol.
  */
 export function unavailableRemedy(
   reason: UnavailableReason | undefined,

@@ -663,6 +663,16 @@ mod availability {
     }
 
     #[test]
+    fn sstp_is_never_offered_whatever_is_installed() {
+        let result = super::super::availability();
+        assert!(!result.available.contains(&Protocol::SSTP));
+        assert!(result.unavailable.contains(&UnavailableProtocol {
+            protocol: Protocol::SSTP,
+            reason: UnavailableReason::NotOnThisSystem,
+        }));
+    }
+
+    #[test]
     fn charon_without_the_eap_plugins_still_runs_l2tp() {
         let result = run(&["charon-systemd", "ppp", "xl2tpd"], &[]);
         assert_eq!(result.available, [Protocol::L2TP]);

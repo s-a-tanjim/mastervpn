@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local IKEv2, L2TP/IPsec and PPTP servers for qualifying the remote-access engine.
+# Local IKEv2, L2TP/IPsec, PPTP and (VM mode) SSTP servers for qualifying the remote-access engine.
 # Run as root in a disposable VM (mvpn-lab); it never touches the VM's own routes
 # except 172.31.1.0/24 and 203.0.113.0/24, and uses only documentation ranges.
 #
@@ -56,6 +56,25 @@ kill_tree() {
   local child
   for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
   kill "$1" 2>/dev/null || true
+}
+
+# SSTP for the Windows qualification: sstp-peer.py on TCP 443, and on 4431 to 4433 the servers a
+# client must refuse. Clients get addresses in 10.206.0.0/24. The certificates of the refused ones
+# come from the same CA, so only what each is for can be the reason.
+sstp_server() {
+  local name san extra
+  for name in other-name relay revocation; do
+    san=$server_name extra=''
+    [[ $name != other-name ]] || san=other.lab.test
+    [[ $name != revocation ]] || extra='crlDistributionPoints=URI:http://crl.lab.test/lab.crl'
+    openssl req -newkey rsa:3072 -nodes -keyout "$dir/$name.key" -out "$dir/$name.csr" -subj "/CN=$san" 2>/dev/null
+    printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n%s\n' \
+      "$san" "$extra" > "$dir/$name.ext"
+    openssl x509 -req -in "$dir/$name.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" -CAcreateserial \
+      -out "$dir/$name.pem" -days 30 -extfile "$dir/$name.ext" 2>/dev/null
+    chmod 600 "$dir/$name.key"
+  done
+  (python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
 }
 
 up() {
@@ -338,6 +357,7 @@ CONF
   cp -a /etc/ppp/chap-secrets "$dir/chap-secrets.orig" 2>/dev/null || true
   cp "$dir/chap-secrets" /etc/ppp/chap-secrets
   (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd.pid" > "$dir/pptpd.log" 2>&1 < /dev/null &)
+  [[ $mode == ns ]] || sstp_server
   sleep 1
   in_srv ss -lntup | sed 's/^/  server: /'
   # A WireGuard server for the Windows qualification (VM mode, wireguard-tools installed): the
@@ -418,7 +438,7 @@ OVPN
 }
 
 # The VPN servers stop answering: every packet of a VPN carrier (IKE, ESP, L2TP,
-# PPTP and its GRE, OpenVPN, WireGuard) is dropped in both directions. Everything else
+# PPTP and its GRE, SSTP, OpenVPN, WireGuard) is dropped in both directions. Everything else
 # still flows, so traffic that leaves a client outside its tunnel reaches the
 # "internet" page and shows there as a direct exit.
 outage() {
@@ -430,13 +450,13 @@ table inet raoutage {
     type filter hook input priority -300;
     meta l4proto { esp, gre } drop
     udp dport { 500, 4500, 1701, 1194, 51820 } drop
-    tcp dport 1723 drop
+    tcp dport { 443, 1723 } drop
   }
   chain out {
     type filter hook output priority -300;
     meta l4proto { esp, gre } drop
     udp sport { 500, 4500, 1701, 1194, 51820 } drop
-    tcp sport 1723 drop
+    tcp sport { 443, 1723 } drop
   }
 }
 NFT
@@ -485,7 +505,7 @@ down() {
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
   outage off 2>/dev/null || true
   in_srv nft delete table ip ranat 2>/dev/null || true
-  for name in inside dns echo charon; do
+  for name in inside dns echo charon sstp; do
     [[ -f $dir/$name.pid ]] && kill_tree "$(cat "$dir/$name.pid")"
   done
   if [[ $mode != ns ]]; then

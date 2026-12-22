@@ -123,5 +123,6 @@ pub fn from_sswan(text: &str) -> Result<Document, ImportError> {
             esp_proposals: list(sswan.esp_proposal),
         }),
         l2tp: None,
+        sstp: None,
     })
 }

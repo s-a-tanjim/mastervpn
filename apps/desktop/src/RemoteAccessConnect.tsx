@@ -38,7 +38,7 @@ import { protocolTags } from "./profile";
 
 type Mode = "full" | "ipv4" | "split" | "map";
 
-/** The destinations a mode sends. L2TP and PPTP carry IPv4 only. */
+/** The destinations a mode sends. Only IKEv2 carries IPv6. */
 export function remoteDestinations(
   mode: Mode,
   ipv6: boolean,

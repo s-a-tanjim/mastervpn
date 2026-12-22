@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { NO_DNS_ROUTES, type ConnectRouting } from "./routing-plan";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RemoteAccessConnect, remoteDestinations } from "./RemoteAccessConnect";
+import { RemoteAccessFields } from "./RemoteAccessFields";
 import { emptyDraft, remoteAccessDocument } from "./RemoteAccessForm";
 import { isProfileFile, nameFromFile, protocolTags } from "./profile";
 import type {
@@ -122,8 +123,58 @@ describe("remote-access documents", () => {
   });
 });
 
+describe("SSTP documents", () => {
+  const document = (port: string) =>
+    JSON.parse(
+      remoteAccessDocument({
+        ...emptyDraft(),
+        protocol: "SSTP",
+        server: "vpn.example.com",
+        port,
+        psk: "ignored",
+        caCertificate: "ignored",
+        legacyCrypto: true,
+      }),
+    );
+
+  it("carries the port and nothing about certificates", () => {
+    expect(emptyDraft().port).toBe("443");
+    expect(document("8443")).toEqual({
+      format: "mastervpn-remote-access",
+      version: 1,
+      protocol: "SSTP",
+      server: "vpn.example.com",
+      dnsServers: [],
+      legacyCrypto: false,
+      sstp: { port: 8443 },
+    });
+  });
+
+  it("edits the port of an SSTP profile only", () => {
+    const fields = (protocol: Protocol, port: number | null) =>
+      renderToStaticMarkup(
+        <RemoteAccessFields
+          settings={{
+            remoteProtocol: protocol,
+            server: "vpn.example.com",
+            dnsServers: [],
+            mtu: null,
+            remoteId: null,
+            port,
+          }}
+          dns=""
+          busy={false}
+          onChange={() => {}}
+          onDns={() => {}}
+        />,
+      );
+    expect(fields("SSTP", 8443)).toContain('value="8443"');
+    expect(fields("L2TP", null)).not.toContain("Port");
+  });
+});
+
 describe("remote-access connect", () => {
-  it("routes IPv4 only for L2TP and PPTP", () => {
+  it("routes IPv4 only for all but IKEv2", () => {
     expect(remoteDestinations("full", false, null, "")).toEqual(["0.0.0.0/0"]);
     expect(remoteDestinations("full", true, null, "")).toEqual([
       "0.0.0.0/0",
@@ -148,6 +199,11 @@ describe("remote-access connect", () => {
     expect(pptp).toContain("Insecure");
     expect(pptp).not.toContain("Legacy crypto");
     expect(pptp).not.toContain("Allow system DNS lookup");
+    const sstp = render(options("SSTP"));
+    expect(sstp).toContain("All traffic (IPv6 blocked)");
+    expect(sstp).toContain("Allow system DNS lookup");
+    expect(sstp).toContain("Username");
+    expect(sstp).not.toContain("Insecure");
   });
 
   it("shows why a profile cannot run here and disables Connect", () => {

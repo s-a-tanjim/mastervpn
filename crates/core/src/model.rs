@@ -45,12 +45,13 @@ pub enum Protocol {
     IKEv2,
     L2TP,
     PPTP,
+    SSTP,
 }
 
 impl Protocol {
-    /// IKEv2, L2TP and PPTP share one engine and one connect command.
+    /// IKEv2, L2TP, PPTP and SSTP share one engine and one connect command.
     pub fn is_remote_access(&self) -> bool {
-        matches!(self, Self::IKEv2 | Self::L2TP | Self::PPTP)
+        matches!(self, Self::IKEv2 | Self::L2TP | Self::PPTP | Self::SSTP)
     }
 }
 
@@ -293,7 +294,7 @@ pub enum MssfixMode {
     Fixed,
 }
 
-/// IKEv2, L2TP and PPTP settings that can change without a new profile.
+/// IKEv2, L2TP, PPTP and SSTP settings that can change without a new profile.
 /// Secrets and the sign-in method stay as imported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -306,6 +307,9 @@ pub struct RemoteAccessSettings {
     pub mtu: Option<u16>,
     /// IKEv2: the identity the server must prove; absent uses the server name.
     pub remote_id: Option<String>,
+    /// SSTP: the server's TCP port. Absent for the others, whose ports are
+    /// fixed.
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -576,7 +580,7 @@ pub struct RemoteAccessConnectionOptions {
     pub unavailable: Option<String>,
 }
 
-/// Transient credential entry for IKEv2, L2TP and PPTP. Never log, serialize
+/// Transient credential entry for IKEv2, L2TP, PPTP and SSTP. Never log, serialize
 /// back to the UI, or persist.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1037,6 +1041,8 @@ pub enum UnavailableReason {
     NotInBuild,
     /// Windows and macOS: the bundled engine is installed but did not load.
     EngineNotLoaded,
+    /// No build for this operating system runs it.
+    NotOnThisSystem,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

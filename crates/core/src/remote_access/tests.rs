@@ -46,6 +46,7 @@ fn each_protocol_parses_with_a_server_assigned_summary() {
         ("IKEv2", Protocol::IKEv2, true),
         ("L2TP", Protocol::L2TP, true),
         ("PPTP", Protocol::PPTP, true),
+        ("SSTP", Protocol::SSTP, true),
     ] {
         let profile = parse_consented(&document(protocol)).unwrap();
         assert_eq!(profile.summary().protocol, model);
@@ -104,7 +105,7 @@ fn checks_server_names_addresses_and_families() {
         parse(&v6).unwrap().server(),
         &Server::Address("2001:db8::1".parse().unwrap())
     );
-    for protocol in ["L2TP", "PPTP"] {
+    for protocol in ["L2TP", "PPTP", "SSTP"] {
         let mut value = document(protocol);
         value["server"] = json!("2001:db8::1");
         assert!(message(&value).contains("IPv4"));
@@ -389,6 +390,89 @@ fn pptp_always_needs_consent() {
             .summary()
             .legacy_crypto
     );
+}
+
+#[test]
+fn sstp_has_a_port_and_no_way_around_the_certificate() {
+    let mut value = document("SSTP");
+    let profile = parse(&value).unwrap();
+    assert_eq!(profile.sstp_port(), Some(SSTP_PORT));
+    assert!(profile.legacy_algorithms().is_empty());
+    assert!(profile.proposals().0.is_empty());
+    value["sstp"] = json!({ "port": 443 });
+    assert_eq!(
+        parse(&value).unwrap().summary().endpoints,
+        ["vpn.example.com"]
+    );
+    value["sstp"] = json!({ "port": 8443 });
+    let profile = parse(&value).unwrap();
+    assert_eq!(profile.sstp_port(), Some(8443));
+    assert_eq!(profile.summary().endpoints, ["vpn.example.com:8443"]);
+    // Certificate checks have no setting, so a document that asks for one is
+    // refused rather than read without it.
+    for sstp in [
+        json!({}),
+        json!({ "port": 0 }),
+        json!({ "port": 65536 }),
+        json!({ "port": 443, "ignoreCertificate": true }),
+        json!({ "port": 443, "caCertificates": [CA] }),
+        json!({ "port": 443, "proxy": "proxy.example.com:3128" }),
+    ] {
+        value["sstp"] = sstp.clone();
+        assert!(parse(&value).is_err(), "{sstp}");
+    }
+    let mut legacy = document("SSTP");
+    legacy["legacyCrypto"] = json!(true);
+    assert!(RemoteAccessProfile::parse_with(Zeroizing::new(legacy.to_string()), true).is_err());
+    let mut ipsec = document("SSTP");
+    ipsec["l2tp"] = json!({ "psk": "x" });
+    assert!(message(&ipsec).contains("IPsec"));
+    for protocol in ["IKEv2", "L2TP", "PPTP"] {
+        let mut other = document(protocol);
+        other["sstp"] = json!({ "port": 443 });
+        assert!(message(&other).contains("port"), "{protocol}");
+        assert!(
+            parse_consented(&document(protocol))
+                .unwrap()
+                .sstp_port()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn sstp_runs_on_windows_alone() {
+    let mut value = document("SSTP");
+    let sstp = parse(&value).unwrap();
+    assert!(sstp.unsupported_on(Platform::Windows).is_none());
+    assert!(sstp.unsupported_on(Platform::Linux).is_some());
+    assert!(sstp.unsupported_on(Platform::MacOs).is_some());
+    value["server"] = json!(format!("{}example.com", "a.".repeat(60)));
+    assert!(
+        parse(&value)
+            .unwrap()
+            .unsupported_on(Platform::Windows)
+            .is_some()
+    );
+}
+
+#[test]
+fn an_edit_changes_the_sstp_port() {
+    let profile = parse(&document("SSTP")).unwrap();
+    let mut settings = profile.settings();
+    assert_eq!(settings.port, Some(443));
+    settings.port = Some(8443);
+    let edited = profile.with_settings(&settings).unwrap();
+    assert_eq!(edited.sstp_port(), Some(8443));
+    for port in [Some(0), None] {
+        settings.port = port;
+        assert!(profile.with_settings(&settings).is_err());
+    }
+    let l2tp = parse(&document("L2TP")).unwrap();
+    let mut settings = l2tp.settings();
+    assert_eq!(settings.port, None);
+    settings.port = Some(1701);
+    assert!(l2tp.with_settings(&settings).is_err());
 }
 
 #[test]

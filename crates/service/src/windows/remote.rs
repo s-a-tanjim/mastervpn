@@ -1,4 +1,4 @@
-//! IKEv2, L2TP and PPTP through Windows' own client, the Remote Access
+//! IKEv2, L2TP, PPTP and SSTP through Windows' own client, the Remote Access
 //! Service.
 //!
 //! [`WindowsRemote`] implements the executor's `Platform` trait like
@@ -16,11 +16,12 @@
 //!    what Windows dials; journal the session, with any hosts pin.
 //! 2. `ArmProtection`: the WFP guard, with permits for the server's
 //!    transports (UDP 500 and 4500, L2TP's UDP 1701, PPTP's TCP 1723 and
-//!    GRE). Those sockets belong to Windows services and drivers, so the
-//!    permits name no program.
+//!    GRE, SSTP's one TCP port). Those sockets belong to Windows services and
+//!    drivers, so the permits name no program, except SSTP's: its service
+//!    runs in `svchost.exe`.
 //! 3. `StartTunnel`: hang up and delete anything left from an earlier
-//!    attempt, pin an IKEv2 server name in the hosts file, write the private
-//!    phonebook (and L2TP's pre-shared key), and start `RasDialW`.
+//!    attempt, pin an IKEv2 or SSTP server name in the hosts file, write the
+//!    private phonebook (and L2TP's pre-shared key), and start `RasDialW`.
 //! 4. `VerifyPolicy`: poll the dial. Once connected, read the negotiated
 //!    addresses, find the connection's interface, choose DNS (the profile's
 //!    servers, else the server's; none reachable fails as `dnsMissing`),
@@ -77,8 +78,13 @@ pub type RemoteAccessConfiguration = crate::remote_access::Request;
 const HANG_UP_WAIT: Duration = Duration::from_secs(5);
 
 /// The guard for one session: as for OpenVPN, with the server's transports
-/// for `protocol` permitted for any program.
-fn policy(config: &RemoteAccessConfiguration, server: IpAddr, others: Others) -> Policy {
+/// permitted for `application`, or for any program without one.
+fn policy(
+    config: &RemoteAccessConfiguration,
+    server: IpAddr,
+    application: Option<&[u8]>,
+    others: Others,
+) -> Policy {
     Policy {
         scope: if config.routes.is_full_tunnel() {
             Scope::Full
@@ -93,10 +99,10 @@ fn policy(config: &RemoteAccessConfiguration, server: IpAddr, others: Others) ->
                     .collect(),
             )
         },
-        endpoints: plan::server_transports(config.protocol())
-            .iter()
+        endpoints: plan::server_transports(&config.profile)
+            .into_iter()
             .map(|carrier| {
-                let (port, transport) = match *carrier {
+                let (port, transport) = match carrier {
                     Carrier::Udp(port) => (port, Transport::Udp),
                     Carrier::Tcp(port) => (port, Transport::Tcp),
                     Carrier::Ip(protocol) => (0, Transport::Ip(protocol)),
@@ -104,13 +110,23 @@ fn policy(config: &RemoteAccessConfiguration, server: IpAddr, others: Others) ->
                 Endpoint {
                     address: SocketAddr::new(server, port),
                     transport,
-                    application: None,
+                    application: application.map(<[u8]>::to_vec),
                 }
             })
             .collect(),
         local: config.local.clone(),
         others,
     }
+}
+
+/// The program whose sockets reach the server, where Windows names one:
+/// SSTP's service runs in `svchost.exe`. The other protocols' sockets belong
+/// to drivers as well.
+fn application(protocol: RemoteProtocol) -> std::io::Result<Option<Vec<u8>>> {
+    if protocol != RemoteProtocol::Sstp {
+        return Ok(None);
+    }
+    wfp::application_id(&ras::system_directory().join("svchost.exe")).map(Some)
 }
 
 /// The connected interface and what was routed over it. Field order is drop order: the forwarder, which
@@ -174,7 +190,7 @@ impl WindowsRemote {
     }
 
     /// The server's address: the profile's, or one approved lookup while
-    /// nothing is installed. L2TP and PPTP take only IPv4 answers.
+    /// nothing is installed. Only IKEv2 takes IPv6 answers.
     async fn server(
         &self,
         config: &RemoteAccessConfiguration,
@@ -247,8 +263,17 @@ impl WindowsRemote {
     fn arm(&mut self, config: &RemoteAccessConfiguration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
             let server = self.server.ok_or(FailureCode::CleanupIncomplete)?;
+            let application = application(config.protocol()).map_err(|error| {
+                crate::log_error!("engine", "Naming the SSTP service failed: {error}");
+                FailureCode::EngineFailed
+            })?;
             super::lockdown::arm_session(
-                &policy(config, server, other_vpns::guarded(&config.other_vpns)?),
+                &policy(
+                    config,
+                    server,
+                    application.as_deref(),
+                    other_vpns::guarded(&config.other_vpns)?,
+                ),
                 self.persistence,
                 &mut self.guard,
             )
@@ -300,7 +325,11 @@ impl WindowsRemote {
         }
         let dial = ras::Dial::start(&self.phonebook, &config.username, &config.password).map_err(
             |code| {
-                crate::log_error!("engine", "RAS refused to dial: error {code}.");
+                crate::log_error!(
+                    "engine",
+                    "RAS refused to dial: error {}.",
+                    plan::code_text(code)
+                );
                 plan::failure(code, Some(protocol))
             },
         )?;
@@ -322,7 +351,7 @@ impl WindowsRemote {
     fn progress(&self) -> Result<bool, FailureCode> {
         let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
         let failed = |code: u32| {
-            crate::log_error!("engine", "RAS reported error {code}.");
+            crate::log_error!("engine", "RAS reported error {}.", plan::code_text(code));
             plan::failure(code, self.protocol)
         };
         let status = match dial.status() {
@@ -796,7 +825,8 @@ mod tests {
         let input = RemoteAccessInput {
             source: Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: false,
-            allow_legacy_crypto: false,
+            // PPTP is always legacy: the stored record carries the consent.
+            allow_legacy_crypto: protocol == "PPTP",
             allow_lan: false,
             other_vpns: Vec::new(),
             destinations: destinations.iter().map(|d| (*d).to_owned()).collect(),
@@ -814,6 +844,7 @@ mod tests {
         let pptp = policy(
             &config("PPTP", &["0.0.0.0/0", "::/0"]),
             server,
+            None,
             Others::default(),
         );
         assert_eq!(pptp.scope, Scope::Full);
@@ -835,16 +866,37 @@ mod tests {
         let l2tp = policy(
             &config("L2TP", &["10.8.0.0/24", "2001:db8::/32"]),
             server,
+            None,
             Others::default(),
         );
         assert!(matches!(l2tp.scope, Scope::Protected(ref protected)
             if protected.contains(&"2001:db8::/32".parse().unwrap())));
-        assert_eq!(l2tp.endpoints.len(), 3);
-        assert!(
-            l2tp.endpoints
-                .iter()
-                .all(|endpoint| endpoint.transport == Transport::Udp
-                    && endpoint.application.is_none())
+        assert_eq!(l2tp.endpoints.len(), 4);
+        assert!(l2tp.endpoints.iter().all(|endpoint| {
+            endpoint.application.is_none()
+                && matches!(endpoint.transport, Transport::Udp | Transport::Ip(50))
+        }));
+    }
+
+    #[test]
+    fn the_sstp_permit_names_the_service_host() {
+        let server: IpAddr = "192.0.2.1".parse().unwrap();
+        let svchost = application(RemoteProtocol::Sstp).unwrap();
+        assert!(svchost.is_some());
+        assert_eq!(application(RemoteProtocol::L2tp).unwrap(), None);
+        let sstp = policy(
+            &config("SSTP", &["0.0.0.0/0"]),
+            server,
+            svchost.as_deref(),
+            Others::default(),
+        );
+        assert_eq!(
+            sstp.endpoints,
+            vec![Endpoint {
+                address: "192.0.2.1:443".parse().unwrap(),
+                transport: Transport::Tcp,
+                application: svchost,
+            }]
         );
     }
 }

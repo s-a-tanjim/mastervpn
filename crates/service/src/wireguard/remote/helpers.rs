@@ -314,6 +314,7 @@ impl Any {
             RemoteProtocol::Ikev2 => Self::Ikev2(Box::new(strongswan::Ikev2::new(config)?)),
             RemoteProtocol::L2tp => Self::L2tp(Box::new(ppp::L2tp::new(config)?)),
             RemoteProtocol::Pptp => Self::Pptp(Box::new(ppp::Pptp::new(config)?)),
+            RemoteProtocol::Sstp => return Err(EngineError::InvalidConfiguration),
         })
     }
 }

@@ -64,7 +64,7 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (30). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":31,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":32,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
 - Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
 - The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)).
@@ -78,7 +78,7 @@ Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `inva
 
 ## Engines
 
-`serve-network` runs a WireGuard executor, an OpenVPN executor (with `openvpn-native`) and a remote-access executor for IKEv2, L2TP and PPTP ([remote-access.md](remote-access.md)). Only one engine may own networking; the others return `busy`.
+`serve-network` runs a WireGuard executor, an OpenVPN executor (with `openvpn-native`) and a remote-access executor for IKEv2, L2TP and PPTP ([remote-access.md](remote-access.md)); SSTP is reported as unavailable. Only one engine may own networking; the others return `busy`.
 
 ## Routing
 

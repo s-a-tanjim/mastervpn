@@ -81,7 +81,7 @@ pub(super) trait LinkBackend: Backend {
 pub(super) fn link_name(protocol: RemoteProtocol, id: Uuid) -> String {
     let prefix = match protocol {
         RemoteProtocol::Ikev2 => "mvpi",
-        RemoteProtocol::L2tp | RemoteProtocol::Pptp => "mvpp",
+        RemoteProtocol::L2tp | RemoteProtocol::Pptp | RemoteProtocol::Sstp => "mvpp",
     };
     format!("{prefix}{}", &id.simple().to_string()[..11])
 }
@@ -118,6 +118,8 @@ pub(super) fn guard_policy(
                 ],
             )
         }
+        // Refused before this: no engine here runs it ([`availability`]).
+        RemoteProtocol::Sstp => return Err(EngineError::InvalidConfiguration),
     };
     let policy = GuardPolicy::remote_access(
         routes,
@@ -1042,7 +1044,7 @@ fn root_owned(candidates: &[&str]) -> bool {
     })
 }
 
-/// What each remote-access protocol needs, in the order the UI lists them.
+/// What each protocol with an engine here needs, in the order the UI lists them.
 const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 3] = [
     (
         mastervpn_core::model::Protocol::IKEv2,
@@ -1056,13 +1058,21 @@ const NEEDS: [(mastervpn_core::model::Protocol, &[&Need]); 3] = [
 ];
 
 /// The protocols whose helpers are installed, and why each of the others is
-/// not. Cheap enough to run for every status.
+/// not. Cheap enough to run for every status. SSTP is never offered: the
+/// distributions' sstpc accepts any trusted certificate, whatever server name
+/// it carries.
 pub(crate) fn availability() -> crate::Availability {
-    assess(
+    use mastervpn_core::model::{Protocol, UnavailableProtocol, UnavailableReason};
+    let mut result = assess(
         &NEEDS,
         |need| (need.found)(),
         |path| std::path::Path::new(path).exists(),
-    )
+    );
+    result.unavailable.push(UnavailableProtocol {
+        protocol: Protocol::SSTP,
+        reason: UnavailableReason::NotOnThisSystem,
+    });
+    result
 }
 
 /// A helper that is present but refused is reported by its path, since a

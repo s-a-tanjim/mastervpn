@@ -119,6 +119,7 @@ pub(crate) fn transport(
                 ..Default::default()
             }
         }
+        RemoteProtocol::Sstp => return Err(FailureCode::UnsupportedConfiguration),
     })
 }
 

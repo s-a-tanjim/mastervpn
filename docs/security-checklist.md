@@ -85,7 +85,8 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 | IKEv2 | certificate matching the server name or `remoteId`, or a mutual pre-shared key | `%any`, wildcard, network or range IDs, or a form that can hide one; EAP without a server certificate |
 | L2TP/IPsec | IPsec pre-shared key or certificate | L2TP outside the SA; PAP, CHAP, MS-CHAPv1 |
 | PPTP | nothing beyond MS-CHAPv2, so consent and the **Insecure** tag, always | MPPE below 128-bit or off |
-| TLS-based, not built (SSTP, OpenConnect family, SoftEther, Trojan, VLESS) | TLS certificate for the server name against system or profile authorities, or a pinned key | any "skip verification" switch; running programs or scripts the server sends |
+| SSTP (Windows only) | TLS certificate for the server's name, or address when it has none, against the system's roots, with a revocation check; MS-CHAPv2 inside, its keys binding the certificate | offering it with a client that does not check the name (`sstpc` before 1.0.22); `NoCertRevocationCheck`; a fallback to another protocol; PAP, CHAP, MS-CHAPv1; a profile setting for any of these |
+| TLS-based, not built (OpenConnect family, SoftEther, Trojan, VLESS) | TLS certificate for the server name against system or profile authorities, or a pinned key | any "skip verification" switch; running programs or scripts the server sends |
 | Shared-secret proxies, not built (Shadowsocks) | AEAD key | non-AEAD ciphers; a listener beyond loopback |
 | IKEv1/XAuth, not built | certificate, hybrid, or group key | aggressive mode with a pre-shared key, unless consented as legacy |
 | Mesh, not built (Tailscale-style, Nebula) | node keys or CA-signed host certificates; the coordinator by TLS | routes, exit nodes or DNS from the coordinator beyond the user's selection |
@@ -198,7 +199,7 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 - **WIN-1** The service path is quoted, and the install directory and `%ProgramData%\MasterVPN` are writable by SYSTEM and Administrators only.
 - **WIN-2** The pipe's DACL gives users no create-instance right, remote clients are rejected, and impersonation is always reverted (abort if that fails). The client opens the pipe at identification level only.
 - **WIN-3** WFP filters sit in the app's own provider and sublayer at all four ALE layers, for both families, and persist across a service crash.
-- **WIN-4** A RAS entry never takes the remote default gateway, never skips the server-name check, requires maximum encryption and stores no Windows credentials. The hosts pin names only the profile's own server and is removed by its marker.
+- **WIN-4** A RAS entry never takes the remote default gateway, never skips the server-name check, names one protocol with no fallback, requires maximum encryption and stores no Windows credentials. IKEv2 and SSTP dial the name the certificate must carry. SSTP's permit is one TCP port at the pinned address, for `svchost.exe` only. The hosts pin names only the profile's own server and is removed by its marker.
 - **WIN-5** Another VPN is an adapter with an installed device (administrators only) that is a virtual tunnel (interface type 53) or an OpenVPN TAP or DCO adapter. A PPP or RAS connection, or a tunnel without a device, may be any user's: it is always blocked, and naming it refuses Connect. Filters match the LUID. Tailscale is its adapter's fixed GUID; its outer packets pass only for the full path of the `Tailscale` service's `tailscaled.exe` under Program Files, running as LocalSystem, never for a program name.
 - **WIN-6** Our name resolution rules have fixed keys, exist only while a session does and are removed by Disconnect, recovery and restore.
 
