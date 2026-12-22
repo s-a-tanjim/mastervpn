@@ -14,6 +14,9 @@ import {
 /** What the controller last said, and when it was heard. */
 type Heard = { state: HostEditState; at: number };
 
+/** A failure, shown beside the buttons that caused it. */
+type EditError = { at: "head" | "foot"; text: string };
+
 const left = (seconds: number, at: number, now: number) =>
   Math.max(0, seconds - Math.floor((now - at) / 1000));
 
@@ -25,7 +28,7 @@ export function useHostEdit(enabled: boolean) {
   const [heard, setHeard] = useState<Heard | null>(null);
   const [now, setNow] = useState(() => performance.now());
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<EditError | null>(null);
   const [drafts, setDrafts] = useState<Record<string, ConnectionDraft>>({});
   const [review, setReview] = useState<HostEditPreview | null>(null);
   const [refused, setRefused] = useState<ProblemPlace[]>([]);
@@ -74,16 +77,17 @@ export function useHostEdit(enabled: boolean) {
 
   /** Runs one command at a time; its answer replaces the state. */
   const run = async <T>(
+    at: EditError["at"],
     command: () => Promise<T>,
     done: (answer: T) => void,
   ) => {
     commands.current += 1;
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       done(await command());
     } catch (failure) {
-      setError(errorMessage(failure));
+      setError({ at, text: errorMessage(failure) });
       // It may have changed something all the same.
       void refresh();
     } finally {
@@ -127,10 +131,11 @@ export function useHostEdit(enabled: boolean) {
       setRefused([]);
       setDrafts((current) => ({ ...current, [id]: draft }));
     },
-    unlock: () => run(backend.unlockHostNetwork, hear),
-    lock: () => run(backend.lockHostNetwork, () => hear(null)),
+    unlock: () => run("head", backend.unlockHostNetwork, hear),
+    lock: () => run("head", backend.lockHostNetwork, () => hear(null)),
     preview: () =>
       run(
+        "foot",
         () =>
           backend.previewHostNetwork(
             [...changes.values()].map(({ change }) => change!),
@@ -148,6 +153,7 @@ export function useHostEdit(enabled: boolean) {
     back: () => setReview(null),
     apply: (review: string) =>
       run(
+        "foot",
         async () => {
           // A review applies once, whatever comes of it.
           setReview(null);
@@ -158,10 +164,11 @@ export function useHostEdit(enabled: boolean) {
           hear(state);
         },
       ),
-    keep: (id: string) => run(() => backend.keepHostNetwork(id), hear),
-    revert: (id: string) => run(() => backend.revertHostNetwork(id), hear),
+    keep: (id: string) => run("foot", () => backend.keepHostNetwork(id), hear),
+    revert: (id: string) =>
+      run("foot", () => backend.revertHostNetwork(id), hear),
     restore: () =>
-      run(backend.restoreHostNetwork, (state) => {
+      run("head", backend.restoreHostNetwork, (state) => {
         if (state) setDrafts({});
         hear(state);
       }),

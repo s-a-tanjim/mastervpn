@@ -108,7 +108,10 @@ pub struct PendingHostEdit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum HostEditField {
+    /// A static route, or its destination.
     Route,
+    RouteGateway,
+    RouteMetric,
     NeverDefault,
     Metric,
     DnsServers,
@@ -230,7 +233,7 @@ pub fn validate(
                     refuse(HostEditField::Route, Some(index), HostEditReason::Duplicate);
                 }
                 Ok(route) => checked.routes.push(route),
-                Err(reason) => refuse(HostEditField::Route, Some(index), reason),
+                Err((field, reason)) => refuse(field, Some(index), reason),
             }
         }
     }
@@ -307,31 +310,33 @@ fn static_route(
     route: &HostStaticRoute,
     ipv6: bool,
     addresses: &[IpNet],
-) -> Result<HostStaticRoute, HostEditReason> {
+) -> Result<HostStaticRoute, (HostEditField, HostEditReason)> {
+    let destination = |reason| (HostEditField::Route, reason);
     let network: IpNet = Some(&route.destination)
         .filter(|text| text.len() <= MAX_TEXT)
         .and_then(|text| text.parse().ok())
-        .ok_or(HostEditReason::Invalid)?;
+        .ok_or(destination(HostEditReason::Invalid))?;
     if network.addr().is_ipv6() != ipv6 || network != network.trunc() {
-        return Err(HostEditReason::Invalid);
+        return Err(destination(HostEditReason::Invalid));
     }
     // An eighth of the Internet and more belongs to the default route, which
     // has settings of its own.
     let broadest = if ipv6 { 7 } else { 4 };
     if network.prefix_len() < broadest {
-        return Err(HostEditReason::DefaultRoute);
+        return Err(destination(HostEditReason::DefaultRoute));
     }
     if reserved(network) {
-        return Err(HostEditReason::Reserved);
+        return Err(destination(HostEditReason::Reserved));
     }
     if route.metric.is_some_and(|metric| !valid_metric(metric)) {
-        return Err(HostEditReason::Invalid);
+        return Err((HostEditField::RouteMetric, HostEditReason::Invalid));
     }
     let gateway = route
         .gateway
         .as_deref()
         .map(|text| gateway(text, ipv6, addresses))
-        .transpose()?;
+        .transpose()
+        .map_err(|reason| (HostEditField::RouteGateway, reason))?;
     Ok(HostStaticRoute {
         destination: network.to_string(),
         gateway: gateway.map(|gateway| gateway.to_string()),
@@ -599,7 +604,11 @@ mod tests {
                 routes: vec![route(destination, Some(gateway))],
                 ..Default::default()
             };
-            assert_eq!(refusal(edit, ipv6).2, reason, "{gateway}");
+            assert_eq!(
+                refusal(edit, ipv6),
+                (HostEditField::RouteGateway, Some(0), reason),
+                "{gateway}"
+            );
         }
         for (gateway, ipv6) in [
             ("192.0.2.1", false),
@@ -656,7 +665,7 @@ mod tests {
             assert_eq!(refusal(edit, false).0, HostEditField::Metric);
             let mut routed = many(1);
             routed.routes[0].metric = Some(metric);
-            assert_eq!(refusal(routed, false).0, HostEditField::Route);
+            assert_eq!(refusal(routed, false).0, HostEditField::RouteMetric);
         }
         let servers = |count: usize| HostIpEdit {
             dns_servers: (1..=count).map(|n| format!("203.0.113.{n}")).collect(),

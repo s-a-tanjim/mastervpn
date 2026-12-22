@@ -681,6 +681,8 @@ export type HostEditState = {
 
 export type HostEditField =
   | "route"
+  | "routeGateway"
+  | "routeMetric"
   | "neverDefault"
   | "metric"
   | "dnsServers"

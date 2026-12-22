@@ -55,7 +55,7 @@ pub enum ClientError {
     InvalidHostChange,
     #[error("Keep or revert the last network change first.")]
     HostChangePending,
-    #[error("The network change failed. The log says why.")]
+    #[error("The network change failed.")]
     HostChangeFailed,
 }
 

@@ -10,7 +10,6 @@ import {
   type HostRouting,
   type RouteChange,
 } from "../host-routes";
-import { withoutEdited } from "../host-edit";
 import { reachableVpns, type OtherVpn } from "../other-vpns";
 import {
   FALLBACK,
@@ -21,7 +20,12 @@ import type { HostEditing } from "../use-host-edit";
 import { FormError } from "@/components/app/form-field";
 import { cn } from "@/lib/utils";
 import { Comparison } from "./Comparison";
-import { ConnectionRows, HostEditControls, HostEditFooter } from "./HostEdit";
+import {
+  ConnectionEditor,
+  HostEditControls,
+  HostEditFooter,
+  showsEditor,
+} from "./HostEdit";
 
 /** Rows shown before the rest fold behind a count. */
 const SHOWN_ROWS = 6;
@@ -127,7 +131,8 @@ export function routesToShow(routing: HostRouting): HostEntries | null {
 /**
  * This computer's own routes, which the Direct exit opens into: the default
  * route and each network that leaves another way. One line each. Unlocked,
- * its connections' settings follow in the same table.
+ * its connections' settings follow; a review or a change that waits takes the
+ * place of both.
  */
 export function HostRoutes({
   id,
@@ -145,9 +150,13 @@ export function HostRoutes({
   connected?: boolean;
 }) {
   const state = connected ? null : (editing?.state ?? null);
-  const connections = state?.connections ?? [];
-  const { defaults, others } = withoutEdited(entries, connections);
-  const { shown, toggle } = useFold(others);
+  const { shown, toggle } = useFold(entries.others);
+  // One from the buttons below is shown there, while they are.
+  const error =
+    editing?.error && (editing.error.at === "head" || !state)
+      ? editing.error
+      : null;
+  const listed = !editing || !state || showsEditor(editing);
   return (
     <section id={id} className="routing-host" aria-label="This computer">
       <h3>
@@ -160,23 +169,27 @@ export function HostRoutes({
           <HostEditControls editing={editing} connected={connected} />
         )}
       </h3>
-      {editing?.error && <FormError>{editing.error}</FormError>}
-      <table>
-        <tbody>
-          {[...defaults, ...shown].map((entry, index) => (
-            <HostRow key={`${entry.destination}:${index}`} entry={entry} />
-          ))}
-        </tbody>
-        {editing &&
-          connections.map((connection) => (
-            <ConnectionRows
-              key={connection.id}
-              connection={connection}
-              editing={editing}
-            />
-          ))}
-      </table>
-      {toggle}
+      {error && <FormError>{error.text}</FormError>}
+      {listed && (
+        <>
+          <table>
+            <tbody>
+              {[...entries.defaults, ...shown].map((entry, index) => (
+                <HostRow key={`${entry.destination}:${index}`} entry={entry} />
+              ))}
+            </tbody>
+          </table>
+          {toggle}
+          {editing &&
+            state?.connections.map((connection) => (
+              <ConnectionEditor
+                key={connection.id}
+                connection={connection}
+                editing={editing}
+              />
+            ))}
+        </>
+      )}
       {editing && state && <HostEditFooter editing={editing} />}
     </section>
   );

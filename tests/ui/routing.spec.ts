@@ -1899,11 +1899,12 @@ test("a route is added, reviewed, applied and kept", async ({ page }) => {
   await review.click();
   const changes = computer.getByRole("region", { name: "Now and after Apply" });
   await expect(changes.locator("tbody tr")).toHaveText([
-    /^10\.9\.0\.0\/16\s*Wired\s*None\s*eth0 · 192\.168\.7\.1$/,
+    /^10\.9\.0\.0\/16\s*IPv4\s*Wired\s*None\s*eth0 · 192\.168\.7\.1$/,
   ]);
-  await expect(computer.getByLabel("Metric of Wired")).toBeDisabled();
+  await expect(computer.getByRole("textbox")).toHaveCount(0);
   await computer.getByRole("button", { name: "Apply" }).click();
-  await expect(computer.getByText(/^Reverts in (30|29) s$/)).toBeVisible();
+  const waits = computer.getByRole("status");
+  await expect(waits.getByText(/^Reverts in (30|29) s$/)).toBeVisible();
   await computer.getByRole("button", { name: "Keep changes" }).click();
   await expect(computer.getByText(/Reverts in/)).toHaveCount(0);
 
@@ -1955,7 +1956,7 @@ test("a refused route says why, and an applied one can be reverted", async ({
       {
         connection: "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c01",
         ipv6: false,
-        field: "route",
+        field: "routeGateway",
         index: 0,
         reason: "notOnLink",
       },
@@ -1965,6 +1966,7 @@ test("a refused route says why, and an applied one can be reverted", async ({
   await gateway.fill("198.51.100.1");
   await computer.getByRole("button", { name: "Review" }).click();
   await expect(computer.getByText("Gateway not on this network")).toBeVisible();
+  await expect(gateway).toHaveAttribute("aria-invalid", "true");
   await expect(computer.getByRole("button", { name: "Apply" })).toHaveCount(0);
 
   await page.evaluate(() => (window.__HOST_EDIT__.problems = []));
@@ -2010,7 +2012,9 @@ test("editing locks by itself, and the original is restored after a confirm", as
   await computer
     .getByRole("button", { name: "Restore original settings" })
     .click();
-  await expect(computer.getByText(/^Reverts in/)).toBeVisible();
+  await expect(
+    computer.getByRole("status").getByText(/^Reverts in/),
+  ).toBeVisible();
   await computer.getByRole("button", { name: "Keep changes" }).click();
 
   await computer.getByRole("button", { name: "Lock", exact: true }).click();
@@ -2043,4 +2047,55 @@ test("without the feature this computer has no lock", async ({ page }) => {
   const computer = await openComputer(page);
   await expect(computer.getByRole("row")).toHaveCount(3);
   await expect(computer.getByRole("button")).toHaveCount(0);
+});
+
+test("nothing in the editor, its review or the countdown is cut off", async ({
+  page,
+}) => {
+  await hostEditFixture(page);
+  const computer = await openComputer(page);
+  await computer.getByRole("button", { name: "Unlock" }).click();
+  await page.evaluate(() => {
+    window.__HOST_EDIT__.problems = (
+      ["route", "routeGateway", "routeMetric", "dnsServers"] as const
+    ).map((field) => ({
+      connection: "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c01",
+      ipv6: false,
+      field,
+      index: 0,
+      reason: "notOnLink",
+    }));
+  });
+  await computer.getByLabel("Metric of Wired").fill("50");
+  await computer.getByRole("button", { name: "Review" }).click();
+  await expect(computer.getByText("Gateway not on this network")).toHaveCount(
+    4,
+  );
+  const fits = async () => {
+    for (const width of [1180, 900, 780, 760]) {
+      await page.setViewportSize({ width, height: 620 });
+      const cut = await computer.evaluate((section) => {
+        const edge = section.getBoundingClientRect().right;
+        return [section, ...section.querySelectorAll<HTMLElement>("*")]
+          .filter(
+            (item) =>
+              item.getBoundingClientRect().right > edge + 1 ||
+              (item.clientWidth > 1 &&
+                item.tagName !== "INPUT" &&
+                item.scrollWidth > item.clientWidth + 1),
+          )
+          .map((item) => `${item.tagName} ${item.textContent}`);
+      });
+      expect(cut, `at ${width}`).toEqual([]);
+    }
+  };
+  await fits();
+  await page.evaluate(() => (window.__HOST_EDIT__.problems = []));
+  await computer.getByLabel("Metric of Wired").fill("51");
+  await computer.getByRole("button", { name: "Review" }).click();
+  await expect(computer.getByRole("button", { name: "Apply" })).toBeVisible();
+  await fits();
+  await computer.getByRole("button", { name: "Apply" }).click();
+  await expect(computer.getByRole("status")).toBeVisible();
+  await fits();
 });

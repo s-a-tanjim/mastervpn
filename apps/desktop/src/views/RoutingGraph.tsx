@@ -80,6 +80,7 @@ import {
   Resolvers,
   type VpnResolver,
 } from "./DnsLens";
+import { withoutEdited } from "../host-edit";
 import { useHostEdit } from "../use-host-edit";
 import { DirectFacts, LiveFacts, ProfileFacts } from "./ExitFacts";
 import {
@@ -204,12 +205,13 @@ export function RoutingGraph({
   const [hostOpen, toggleHost] = useHostRoutesOpen();
   const editable = features.includes("hostNetwork");
   const hostEditing = useHostEdit(editable);
-  const hostRoutes = useMemo(
-    () =>
-      hostRouting &&
-      (editable ? hostEntries(hostRouting) : routesToShow(hostRouting)),
-    [hostRouting, editable],
-  );
+  const inSession = connected !== undefined || session !== undefined;
+  const edited = inSession ? undefined : hostEditing.state?.connections;
+  const hostRoutes = useMemo(() => {
+    if (!hostRouting || !editable)
+      return hostRouting && routesToShow(hostRouting);
+    return withoutEdited(hostEntries(hostRouting), edited ?? []);
+  }, [hostRouting, editable, edited]);
 
   const measure = useCallback(() => {
     const element = board.current;
@@ -1217,7 +1219,7 @@ export function RoutingGraph({
           entries={hostRoutes}
           incomplete={hostRouting!.host.incomplete}
           editing={editable ? hostEditing : undefined}
-          connected={connected !== undefined || session !== undefined}
+          connected={inSession}
         />
       )}
       {/* Not a list: the board's destinations are the only list items here. */}

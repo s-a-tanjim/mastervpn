@@ -144,7 +144,7 @@ export function changeOf(
     wanted[family]!.routes.push({
       destination,
       gateway: route.gateway.trim() || null,
-      metric: readMetric(route.metric, "route", route.key),
+      metric: readMetric(route.metric, "routeMetric", route.key),
     });
   }
 
@@ -190,21 +190,21 @@ export function changeOf(
   };
 }
 
+const ROUTE_FIELDS: HostEditField[] = ["route", "routeGateway", "routeMetric"];
+
 /** The controller's problems at the drafts they came from. */
 export function placeProblems(
   problems: HostEditProblem[],
   changes: Map<string, DraftChange>,
 ): ProblemPlace[] {
-  return problems.map(({ connection, ipv6, field, index, reason }) => ({
-    connection,
-    field,
-    route:
-      field === "route" && index !== null
-        ? (changes.get(connection)?.routes[ipv6 ? "ipv6" : "ipv4"][index] ??
-          null)
-        : null,
-    reason,
-  }));
+  return problems.map(({ connection, ipv6, field, index, reason }) => {
+    if (!field || !ROUTE_FIELDS.includes(field))
+      return { connection, field, route: null, reason };
+    const sent = changes.get(connection)?.routes[ipv6 ? "ipv6" : "ipv4"];
+    const route = index === null ? null : (sent?.[index] ?? null);
+    // Without its route, a problem is the whole list's.
+    return { connection, field: route ? field : "route", route, reason };
+  });
 }
 
 /** The read-only rows beside the editor: without the routes it lists. */
@@ -243,13 +243,25 @@ export const REASONS: Record<HostEditReason, string> = {
   notEditable: "Not editable",
 };
 
-export const FIELDS: Record<Exclude<HostEditField, "route">, string> = {
+export const FIELDS: Record<HostEditField, string> = {
+  route: "Destination",
+  routeGateway: "Gateway",
+  routeMetric: "Metric",
   neverDefault: "Never default",
   metric: "Metric",
   dnsServers: "DNS servers",
   ignoreAutoDns: "Only these DNS servers",
   searchDomains: "Search domains",
 };
+
+/**
+ * Whether NetworkManager would drop a gateway that was configured by hand if
+ * the connection were never used for the default route.
+ */
+export const fixedGateway = (connection: HostConnection) =>
+  parts(connection).some(
+    ({ settings }) => settings.fixedGateway && !settings.values.neverDefault,
+  );
 
 /** `4:59` */
 export const clock = (seconds: number) =>

@@ -799,11 +799,11 @@ button.routing-node-face {
   padding: 12px 26px;
   border-top: 1px solid var(--line);
   background: var(--surface);
-  overflow-x: auto;
 }
 
 .routing-host h3 {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   color: var(--ink-muted);
@@ -811,67 +811,173 @@ button.routing-node-face {
   font-weight: 640;
 }
 
+.routing-host > table {
+  justify-self: start;
+  max-width: 100%;
+}
+
 .routing-host > table td {
-  width: 1%;
   padding: 3px 28px 3px 0;
   color: var(--ink-secondary);
   font-size: 12.5px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .routing-host > table td:last-child {
-  width: 100%;
   padding-right: 0;
 }
 
-.routing-host .routing-tag + .routing-tag {
+.routing-host > table .routing-tag + .routing-tag {
   margin-left: 6px;
 }
 
-.routing-host-controls {
-  display: inline-flex;
+.routing-host-controls,
+.routing-host-line,
+.routing-host-line label,
+.routing-host-bar {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+
+.routing-host-controls {
+  justify-content: flex-end;
   margin-left: auto;
 }
 
-.routing-host-connection > tr:first-child > td {
-  padding-top: 9px;
-  color: var(--ink);
+.routing-host-connection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  max-width: 720px;
+  padding-top: 8px;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+}
+
+.routing-host-line {
+  column-gap: 14px;
+}
+
+.routing-host-line > strong {
+  overflow-wrap: anywhere;
+}
+
+.routing-host-label {
+  width: 96px;
 }
 
 .routing-host-connection [data-slot="input"] {
-  width: 100%;
-  min-width: 150px;
   height: 26px;
   padding: 2px 7px;
   font-size: 12.5px;
 }
 
-.routing-host-connection .routing-host-metric {
-  min-width: 0;
+/* Still legible while a request runs. */
+.routing-host-connection [data-slot="input"]:disabled {
+  opacity: 0.8;
+}
+
+.routing-host-line > [data-slot="input"] {
+  flex: 1 1 200px;
+  width: auto;
+  max-width: 360px;
+}
+
+.routing-host-line .routing-host-metric {
   width: 84px;
 }
 
-.routing-host-fields,
-.routing-host-fields label,
-.routing-host-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.routing-host-routes {
+  width: 100%;
+  table-layout: fixed;
 }
 
-.routing-host-fields {
-  column-gap: 14px;
+.routing-host-routes th {
+  padding: 0 8px 0 0;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: left;
 }
 
-.routing-host-fields > [data-slot="input"] {
-  max-width: 340px;
+.routing-host-routes th:nth-child(3) {
+  width: 92px;
 }
 
-.routing-host-bar {
-  color: var(--ink-secondary);
-  font-size: 12.5px;
+.routing-host-routes th:nth-child(4) {
+  width: 60px;
+}
+
+.routing-host-routes td {
+  padding: 3px 8px 3px 0;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+
+.routing-host-routes td > .routing-tag {
+  display: inline-block;
+  margin-top: 3px;
+  white-space: normal;
+}
+
+/* Its columns are as wide as what they hold. */
+.routing-host-review {
+  container-type: inline-size;
+}
+
+.routing-host-review > div {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.routing-host-review td {
+  overflow-wrap: anywhere;
+}
+
+.routing-host-review td:first-child {
+  white-space: nowrap;
+}
+
+.routing-host-review small {
+  display: block;
+  color: var(--ink-muted);
+  font-size: 12px;
+  white-space: normal;
+}
+
+.routing-host-path {
+  display: block;
+}
+
+/* Too narrow for three columns: what a line is about goes above it. */
+@container (max-width: 760px) {
+  .routing-host-review > div {
+    width: 100%;
+  }
+  .routing-host-review table,
+  .routing-host-review thead,
+  .routing-host-review tbody {
+    display: block;
+  }
+  .routing-host-review tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .routing-host-review th:first-child {
+    display: none;
+  }
+  .routing-host-review td:first-child {
+    grid-column: 1 / -1;
+    padding-bottom: 0;
+    white-space: normal;
+  }
+  .routing-host-review small {
+    display: inline;
+    margin-left: 8px;
+  }
 }
 
 .routing-misfit .routing-issue:first-child {

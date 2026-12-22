@@ -1,7 +1,12 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { HostConnection, HostEditState } from "./bindings/models";
-import { draftOf } from "./host-edit";
+import type {
+  HostConnection,
+  HostEditField,
+  HostEditReason,
+  HostEditState,
+} from "./bindings/models";
+import { changeOf, draftOf, FIELDS, placeProblems, REASONS } from "./host-edit";
 import { buttonTag } from "./test-markup";
 import type { HostEditing } from "./use-host-edit";
 import { HostEditReview } from "./views/HostEdit";
@@ -40,7 +45,7 @@ const editing = (rest: Partial<HostEditing> = {}): HostEditing => ({
   seconds: 299,
   pending: null,
   busy: false,
-  error: "",
+  error: null,
   review: null,
   problems: [],
   edited: false,
@@ -90,16 +95,133 @@ describe("editing this computer", () => {
     expect(buttonTag(html, "Review")).toContain("disabled=");
   });
 
-  it("holds everything but Keep and Revert while a change waits", () => {
+  it("shows only Keep and Revert while a change waits", () => {
     const html = render(editing({ pending: { id: "x", seconds: 12 } }));
-    expect(html).toContain("Reverts in 12 s");
+    // Beside "Editing unlocked", and beside the buttons.
+    expect(html.match(/Reverts in 12 s/g)).toHaveLength(2);
     expect(buttonTag(html, "Keep changes")).not.toContain("disabled=");
-    expect(buttonTag(html, "Restore original")).toContain("disabled=");
-    for (const [input] of html.matchAll(/<input[^>]*>/g))
-      expect(input).toContain("disabled=");
+    expect(html).not.toMatch(/<(input|table)|Restore original/);
     const over = render(editing({ pending: { id: "x", seconds: 0 } }));
     expect(over).toContain("Reverting");
     expect(buttonTag(over, "Keep changes")).toContain("disabled=");
+  });
+
+  it("shows only the review while there is one", () => {
+    const html = render(
+      editing({ review: { review: "x", rows: [], problems: [] } }),
+    );
+    expect(html).toContain("Now and after Apply");
+    expect(html).not.toMatch(/<input|Restore original/);
+  });
+
+  it("shows every problem the controller can name", () => {
+    const connection: HostConnection = {
+      ...office,
+      ipv4: {
+        ...office.ipv4!,
+        values: {
+          ...office.ipv4!.values,
+          routes: [{ destination: "10.9.0.0/16", gateway: null, metric: null }],
+        },
+      },
+    };
+    const change = changeOf(connection, draftOf(connection));
+    for (const field of [null, ...Object.keys(FIELDS)])
+      for (const index of [null, 0, 7])
+        for (const reason of Object.keys(REASONS) as HostEditReason[]) {
+          const html = render(
+            editing({
+              state: { ...unlocked, connections: [connection] },
+              draft: () => draftOf(connection),
+              problems: placeProblems(
+                [
+                  {
+                    connection: "office",
+                    ipv6: false,
+                    field: field as HostEditField | null,
+                    index,
+                    reason,
+                  },
+                ],
+                new Map([["office", change]]),
+              ),
+            }),
+          );
+          expect(html, `${field} ${index} ${reason}`).toContain(
+            `data-tone="danger">${REASONS[reason]}<`,
+          );
+        }
+  });
+
+  it("marks the field of a route that a problem names", () => {
+    const connection: HostConnection = {
+      ...office,
+      ipv4: {
+        ...office.ipv4!,
+        values: {
+          ...office.ipv4!.values,
+          routes: [{ destination: "10.9.0.0/16", gateway: null, metric: null }],
+        },
+      },
+    };
+    for (const [field, label] of [
+      ["route", "Destination in"],
+      ["routeGateway", "Gateway for"],
+      ["routeMetric", "Metric for"],
+    ] as const) {
+      const html = render(
+        editing({
+          state: { ...unlocked, connections: [connection] },
+          draft: () => draftOf(connection),
+          problems: [
+            { connection: "office", field, route: "ipv4:0", reason: "invalid" },
+          ],
+        }),
+      );
+      const invalid = [
+        ...html.matchAll(/<input[^>]*aria-invalid="true"[^>]*>/g),
+      ];
+      expect(invalid).toHaveLength(1);
+      expect(invalid[0][0]).toContain(`aria-label="${label}`);
+    }
+  });
+
+  it("says that a gateway is fixed, and that IPv4 and IPv6 differ", () => {
+    const fixed = {
+      ...office,
+      ipv4: { ...office.ipv4!, fixedGateway: true },
+    };
+    const never = (html: string) =>
+      html.match(/<button[^>]*aria-label="Never use[^>]*>/)![0];
+    const html = render(
+      editing({ state: { ...unlocked, connections: [fixed] } }),
+    );
+    expect(html).toContain("Fixed gateway");
+    expect(never(html)).toContain("disabled=");
+    const mixed = render(
+      editing({ draft: () => ({ ...draftOf(office), neverDefault: null }) }),
+    );
+    expect(never(mixed)).toContain('aria-checked="mixed"');
+    expect(mixed).toMatch(/Never default<span[^>]*>Mixed</);
+  });
+
+  it("shows a failure beside the buttons that caused it", () => {
+    const at = (at: "head" | "foot") =>
+      render(editing({ error: { at, text: "It failed." } }));
+    const place = (html: string) => [
+      html.indexOf("It failed."),
+      html.indexOf(">Review<"),
+    ];
+    const [head, before] = place(at("head"));
+    expect(head).toBeLessThan(before);
+    const [foot, after] = place(at("foot"));
+    expect(foot).toBeGreaterThan(after);
+    // Locked by now, the buttons are gone; the failure is not.
+    const locked = editing({
+      state: null,
+      error: { at: "foot", text: "It failed." },
+    });
+    expect(render(locked).match(/It failed\./g)).toHaveLength(1);
   });
 
   it("reviews what is now and after, line by line", () => {
@@ -133,7 +255,7 @@ describe("editing this computer", () => {
     );
     expect(rows).toEqual([
       ["Setting", "Now", "After"],
-      ["10.9.0.0/16", "Office", "None", "eth0 · 192.0.2.1"],
+      ["10.9.0.0/16", "IPv4", "Office", "None", "eth0 · 192.0.2.1"],
       ["Metric", "IPv6", "Office", "50", "Automatic"],
     ]);
   });
