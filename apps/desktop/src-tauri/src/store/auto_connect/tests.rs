@@ -1,9 +1,12 @@
 use super::*;
 use crate::{
-    network_identity::{Identity, address_for_tests},
+    network_identity::{Identity, Medium, Uplink, address_for_tests},
     store::tests::{Vault, wireguard},
 };
-use mastervpn_core::import::{ImportedProfile, parse_import};
+use mastervpn_core::{
+    import::{ImportedProfile, parse_import},
+    other_vpn::OtherVpnProgram,
+};
 
 const NAME: &str = "vpn.example.com";
 const NUMERIC: &str = "192.0.2.10";
@@ -174,41 +177,79 @@ fn openvpn_covers_the_server_an_automatic_connection_uses() {
     assert_eq!(server_names(&summary), ["one.example.com"]);
 }
 
-fn network(id: &str, last: Option<u8>) -> Identity {
-    Identity {
-        id: id.into(),
+fn uplink(medium: Medium, id: &str, last: Option<u8>) -> Uplink {
+    Uplink {
+        medium,
+        id: Some(id.into()),
         name: "Home".into(),
         gateway: last.map(address_for_tests),
     }
 }
 
+fn wired(id: &str, last: Option<u8>) -> Identity {
+    Identity {
+        uplinks: vec![uplink(Medium::Wired, id, last)],
+    }
+}
+
 #[test]
-fn a_network_is_trusted_only_by_its_identifier_and_gateway_together() {
+fn a_network_is_trusted_only_by_kind_identifier_and_gateway_together() {
     let mut store = store();
-    let home = network("nm:home", Some(1));
+    let home = wired("nm:home", Some(1));
     assert!(!store.is_trusted(&home).unwrap());
-    assert!(store.trust_network(&network("nm:home", None)).is_err());
+    assert!(store.trust_network(&wired("nm:home", None)).is_err());
     store.trust_network(&home).unwrap();
     assert!(store.is_trusted(&home).unwrap());
+    let wifi = |medium| Identity {
+        uplinks: vec![uplink(medium, "nm:home", Some(1))],
+    };
+    let mut nameless = wired("", Some(1));
+    nameless.uplinks[0].id = None;
     for other in [
-        network("nm:home", Some(2)),
-        network("nm:cafe", Some(1)),
-        network("gateway", Some(1)),
-        network("nm:home", None),
+        wired("nm:home", Some(2)),
+        wired("nm:cafe", Some(1)),
+        wired("nm:home", None),
+        nameless,
+        wifi(Medium::SecuredWifi),
+        wifi(Medium::UnsecuredWifi),
+        wifi(Medium::Unknown),
+        Identity { uplinks: vec![] },
     ] {
         assert!(!store.is_trusted(&other).unwrap(), "{other:?}");
     }
     // Two saved networks do not combine into a third.
-    store.trust_network(&network("nm:cafe", Some(2))).unwrap();
-    assert!(!store.is_trusted(&network("nm:cafe", Some(1))).unwrap());
+    store.trust_network(&wired("nm:cafe", Some(2))).unwrap();
+    assert!(!store.is_trusted(&wired("nm:cafe", Some(1))).unwrap());
+    // Wi-Fi that lost its security stays out even when it was saved before.
+    store.trust_network(&wifi(Medium::SecuredWifi)).unwrap();
+    assert!(store.is_trusted(&wifi(Medium::SecuredWifi)).unwrap());
+    assert!(!store.is_trusted(&wifi(Medium::UnsecuredWifi)).unwrap());
+}
+
+#[test]
+fn every_uplink_has_to_be_trusted_and_is_saved_with_the_others_or_not_at_all() {
+    let mut store = store();
+    let dock = wired("nm:dock", Some(1));
+    store.trust_network(&dock).unwrap();
+    let mut both = dock.clone();
+    both.uplinks
+        .push(uplink(Medium::UnsecuredWifi, "nm:cafe", Some(2)));
+    assert!(!store.is_trusted(&both).unwrap());
+    assert!(store.trust_network(&both).is_err());
+    assert_eq!(store.trusted_networks().unwrap().len(), 1);
+    both.uplinks[1].medium = Medium::SecuredWifi;
+    assert!(!store.is_trusted(&both).unwrap());
+    store.trust_network(&both).unwrap();
+    assert!(store.is_trusted(&both).unwrap());
+    assert_eq!(store.trusted_networks().unwrap().len(), 2);
 }
 
 #[test]
 fn trusted_networks_are_listed_once_and_removed_by_id() {
     let mut store = store();
-    let mut home = network("nm:home", Some(1));
+    let mut home = wired("nm:home", Some(1));
     store.trust_network(&home).unwrap();
-    home.name = "Home 5G".into();
+    home.uplinks[0].name = "Home 5G".into();
     store.trust_network(&home).unwrap();
     let saved = store.trusted_networks().unwrap();
     assert_eq!(saved.len(), 1);
@@ -218,11 +259,47 @@ fn trusted_networks_are_listed_once_and_removed_by_id() {
     assert!(!store.is_trusted(&home).unwrap());
     for index in 0..MAX_TRUSTED_NETWORKS {
         store
-            .trust_network(&network(&format!("nm:{index}"), Some(1)))
+            .trust_network(&wired(&format!("nm:{index}"), Some(1)))
             .unwrap();
     }
     assert!(store.trust_network(&home).is_err());
-    assert!(store.trust_network(&network("nm:0", Some(1))).is_ok());
+    assert_eq!(
+        store.trusted_networks().unwrap().len(),
+        MAX_TRUSTED_NETWORKS
+    );
+    assert!(store.trust_network(&wired("nm:0", Some(1))).is_ok());
+}
+
+#[test]
+fn a_vpn_is_new_until_the_window_showed_it_and_keeps_its_choice() {
+    let mut store = store();
+    let id = save(&mut store, NUMERIC);
+    store.set_auto_connect(Some(&choice(&id))).unwrap();
+    let vpn = |interface: &str, reachable| KnownVpn {
+        program: OtherVpnProgram::Unknown,
+        interface: interface.into(),
+        reachable,
+    };
+    let known = |store: &ProfileStore<Vault>| store.auto_connect().unwrap().unwrap().known_vpns;
+    assert!(known(&store).is_empty());
+    assert_eq!(
+        store.note_vpns(vec![vpn("wg0", true)]).unwrap(),
+        [vpn("wg0", true)]
+    );
+    store.set_vpn(&vpn("wg0", false)).unwrap();
+    assert!(store.note_vpns(vec![vpn("wg0", true)]).unwrap().is_empty());
+    assert_eq!(known(&store), [vpn("wg0", false)]);
+    // The same interface under another program is another VPN.
+    let other = KnownVpn {
+        program: OtherVpnProgram::Tailscale,
+        ..vpn("wg0", true)
+    };
+    assert_eq!(store.note_vpns(vec![other.clone()]).unwrap(), [other]);
+    assert!(store.set_vpn(&vpn("mvpn0", true)).is_err());
+    for index in 0..MAX_KNOWN_VPNS {
+        store.set_vpn(&vpn(&format!("tun{index}"), true)).unwrap();
+    }
+    assert_eq!(known(&store).len() as u32, MAX_KNOWN_VPNS);
 }
 
 #[test]

@@ -3,6 +3,7 @@ import type {
   AutoConnectCandidate,
   AutoConnectInput,
   AutoConnectSettings,
+  KnownVpn,
   NetworkState,
   TrayAction,
 } from "../../apps/desktop/src/bindings/models";
@@ -26,6 +27,11 @@ declare global {
       candidates: AutoConnectCandidate[];
       network: NetworkState;
       surfaced: number;
+      /** The window is hidden to the tray. */
+      hidden: boolean;
+      /** The notifications auto-connect asked for. */
+      notices: string[];
+      knownVpns: KnownVpn[];
       /** What the desktop sends after a status change and every 30 s. */
       wake: () => void;
       confirmed: number;
@@ -56,11 +62,14 @@ export async function quitFixture(page: Page) {
       network: {
         generation: 1,
         name: "Cafe",
-        recognised: true,
+        trustBlock: null,
         trusted: false,
         trustedNetworks: [],
       } as NetworkState,
       surfaced: 0,
+      hidden: false,
+      notices: [] as string[],
+      knownVpns: [] as KnownVpn[],
       wake: () => {
         for (const [id, event] of listeners)
           if (event === "desktop-changed")
@@ -101,7 +110,10 @@ export async function quitFixture(page: Page) {
           "trust_current_network",
           "forget_network",
           "surface_window",
-          "notify_auto_connect_failed",
+          "notify_auto_connect",
+          "window_hidden",
+          "note_other_vpns",
+          "set_other_vpn",
         ].includes(command),
       request: () => {
         pending ??= crypto.randomUUID();
@@ -173,6 +185,7 @@ export async function quitFixture(page: Page) {
             serverNames: state.serverNames,
             lookupApproved: same ? state.autoConnect!.lookupApproved : false,
             stayOffTrusted: state.autoConnect?.stayOffTrusted ?? false,
+            knownVpns: [],
             block: null,
           };
         }
@@ -213,7 +226,34 @@ export async function quitFixture(page: Page) {
           )
         )
           return structuredClone(state.network);
-        if (command === "notify_auto_connect_failed") return;
+        if (command === "notify_auto_connect") {
+          state.notices.push(String(args.notice));
+          return;
+        }
+        if (command === "window_hidden") return state.hidden;
+        if (command === "note_other_vpns") {
+          const vpns = args.vpns as KnownVpn[];
+          const added = vpns.filter(
+            (vpn) =>
+              !state.knownVpns.some(
+                (known) =>
+                  known.program === vpn.program &&
+                  known.interface === vpn.interface,
+              ),
+          );
+          state.knownVpns.push(...structuredClone(added));
+          return structuredClone(added);
+        }
+        if (command === "set_other_vpn") {
+          const vpn = args.vpn as KnownVpn;
+          state.knownVpns = [
+            ...state.knownVpns.filter(
+              (known) => known.interface !== vpn.interface,
+            ),
+            structuredClone(vpn),
+          ];
+          return;
+        }
         if (command === "surface_window") {
           state.surfaced++;
           return;

@@ -4,8 +4,19 @@ use gio::{glib::Variant, prelude::*};
 
 const TIMEOUT_MILLIS: i32 = 500;
 
+/// The well-known socket. `gio::bus_get_sync` would follow
+/// `DBUS_SYSTEM_BUS_ADDRESS`.
+const BUS: &str = "unix:path=/run/dbus/system_bus_socket";
+
 pub(crate) fn connect() -> Option<gio::DBusConnection> {
-    gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok()
+    gio::DBusConnection::for_address_sync(
+        BUS,
+        gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+            | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+        None,
+        gio::Cancellable::NONE,
+    )
+    .ok()
 }
 
 pub(crate) fn property(
@@ -86,5 +97,54 @@ pub(crate) mod network_manager {
     ) -> Option<Variant> {
         let interface = format!("{SERVICE}.Connection.Active");
         property(bus, SERVICE, connection, &interface, name)
+    }
+
+    /// `key-mgmt` of an active Wi-Fi connection: what this computer insists
+    /// on, whatever the access point offers. `Some(None)`: no security.
+    pub(crate) fn wifi_key_management(
+        bus: &gio::DBusConnection,
+        connection: &str,
+    ) -> Option<Option<String>> {
+        let settings = connection_property(bus, connection, "Connection")?;
+        let settings = call(
+            bus,
+            SERVICE,
+            settings.str()?,
+            &format!("{SERVICE}.Settings.Connection"),
+            "GetSettings",
+            &().to_variant(),
+        )?
+        .child_value(0);
+        entry(&settings, "802-11-wireless")?;
+        Some(
+            entry(&settings, "802-11-wireless-security")
+                .and_then(|security| entry(&security, "key-mgmt")?.as_variant())
+                .and_then(|value| value.str().map(str::to_owned)),
+        )
+    }
+
+    /// The value under `key` in a dictionary with text keys.
+    fn entry(dictionary: &Variant, key: &str) -> Option<Variant> {
+        dictionary
+            .iter()
+            .find(|entry| entry.child_value(0).str() == Some(key))
+            .map(|entry| entry.child_value(1))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::HashMap;
+
+        #[test]
+        fn finds_nested_settings_and_misses_absent_ones() {
+            let security = HashMap::from([("key-mgmt", "sae".to_variant())]);
+            let settings = HashMap::from([("802-11-wireless-security", security)]).to_variant();
+            let found = entry(&settings, "802-11-wireless-security").unwrap();
+            let method = entry(&found, "key-mgmt").unwrap().as_variant().unwrap();
+            assert_eq!(method.str(), Some("sae"));
+            assert!(entry(&settings, "802-11-wireless").is_none());
+            assert!(entry(&found, "psk").is_none());
+        }
     }
 }

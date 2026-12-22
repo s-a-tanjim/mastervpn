@@ -127,7 +127,7 @@ fn route(row: &MIB_IPFORWARD_ROW2, adapter: Option<&Adapter>) -> Option<HostRout
     })
 }
 
-fn ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
+pub(crate) fn ip(address: &SOCKADDR_INET) -> Option<IpAddr> {
     // SAFETY: the family says which member of the union is valid.
     unsafe {
         match address.si_family {

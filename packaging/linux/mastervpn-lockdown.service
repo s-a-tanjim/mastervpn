@@ -16,6 +16,8 @@ RemainAfterExit=yes
 User=root
 ExecStart=/usr/lib/mastervpn/mastervpn-service lockdown restore
 UMask=0077
+# No core dumps: 1 also stops those handed to a program, which 0 does not.
+LimitCORE=1
 NoNewPrivileges=yes
 # NET_ADMIN: the nftables table that blocks traffic.
 CapabilityBoundingSet=CAP_NET_ADMIN

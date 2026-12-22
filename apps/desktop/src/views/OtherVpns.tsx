@@ -1,5 +1,6 @@
-import { useId } from "react";
+import { useEffect, useId, useState } from "react";
 import { Network } from "lucide-react";
+import { backend } from "../bridge";
 import type { OtherVpn } from "../other-vpns";
 import { Switch } from "@/components/ui/switch";
 import { Chips } from "@/components/app/chips";
@@ -65,6 +66,29 @@ export function OtherVpnRow({
   );
 }
 
+/**
+ * Records that the user has seen this VPN and its switch; true when that is
+ * new. Until then an automatic connection blocks it.
+ */
+function useFirstShown(vpn: OtherVpn, offered: boolean): boolean {
+  const [isNew, setIsNew] = useState(false);
+  const { program, interface: name, wanted } = vpn;
+  useEffect(() => {
+    if (!offered) return;
+    const note = async () => {
+      if (await backend.windowHidden()) return;
+      const seen = { program, interface: name, reachable: wanted };
+      const added = await backend.noteOtherVpns([seen]);
+      if (added.length > 0) setIsNew(true);
+    };
+    const shown = () => void note().catch(() => {});
+    shown();
+    window.addEventListener("focus", shown);
+    return () => window.removeEventListener("focus", shown);
+  }, [offered, program, name, wanted]);
+  return isNew;
+}
+
 /** Another program's VPN as an exit: read-only but for one switch. */
 export function OtherVpnExit({
   vpn,
@@ -82,6 +106,7 @@ export function OtherVpnExit({
   onReachable?: (reachable: boolean) => void;
 }) {
   const id = useId();
+  const isNew = useFirstShown(vpn, onReachable !== undefined);
   // A session keeps what it pinned when it connected.
   const stale = connected && (vpn.changed || vpn.wanted !== vpn.reachable);
   return (
@@ -116,8 +141,9 @@ export function OtherVpnExit({
           <Switch id={id} checked={vpn.wanted} onCheckedChange={onReachable} />
         </div>
       )}
-      {(!vpn.reachable || vpn.changed || stale) && (
+      {(isNew || !vpn.reachable || vpn.changed || stale) && (
         <p className="routing-exit-line routing-tagged">
+          {isNew && <span className="routing-tag">New</span>}
           {!vpn.reachable && (
             <span className="routing-tag">{BLOCKED_WHILE_CONNECTED}</span>
           )}

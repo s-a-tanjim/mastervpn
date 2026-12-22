@@ -3,6 +3,7 @@ use std::error::Error;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    mastervpn_ipc::crash::disable_dumps();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

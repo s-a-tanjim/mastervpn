@@ -79,6 +79,20 @@ fn route(
     })
 }
 
+/// The route whether or not only sockets bound to its interface use it, and
+/// whether that is so.
+pub(crate) fn unscoped_route(
+    message: &Message,
+    interface: impl Fn(u16) -> Option<String>,
+) -> Option<(HostRoute, bool)> {
+    let plain = Message {
+        flags: message.flags & !RTF_IFSCOPE,
+        ..*message
+    };
+    let scoped = message.flags & RTF_IFSCOPE != 0;
+    Some((route(&plain, interface, |_, _| false)?, scoped))
+}
+
 fn address(bytes: &[u8]) -> Option<IpAddr> {
     match *bytes.get(1)? {
         AF_INET => <[u8; 4]>::try_from(bytes.get(4..8)?).ok().map(IpAddr::from),

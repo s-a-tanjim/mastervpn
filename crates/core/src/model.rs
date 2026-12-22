@@ -544,6 +544,8 @@ pub struct AutoConnectSettings {
     /// The standing approval covers exactly `server_names`.
     pub lookup_approved: bool,
     pub stay_off_trusted: bool,
+    /// Other VPNs the user has seen; any other stays blocked.
+    pub known_vpns: Vec<KnownVpn>,
     /// Why the profile cannot connect automatically at the moment.
     pub block: Option<AutoConnectBlock>,
 }
@@ -578,6 +580,44 @@ pub struct TrustedNetwork {
     pub name: String,
 }
 
+/// Why nothing tells a network from an imitation of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum TrustBlock {
+    /// The router's hardware address is not known.
+    RouterUnknown,
+    /// The address is one that redundant routers share by standard.
+    SharedRouterAddress,
+    /// Open, or without a password anyone would have to know: OWE, WEP.
+    UnsecuredWifi,
+    /// The system does not tell which Wi-Fi network it is or how it is secured.
+    UnreadableWifi,
+    /// Neither Ethernet nor Wi-Fi.
+    UnknownLink,
+}
+
+/// What the desktop notifies a user of whose window is out of sight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoConnectNotice {
+    /// The connection failed for good, and traffic is blocked.
+    FailedBlocking,
+    Failed,
+    /// Something keeps auto-connect from trying at all.
+    Stuck,
+    /// Joining a trusted network ended the session.
+    Trusted,
+}
+
+/// Other VPN software and whether an automatic connection leaves it reachable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KnownVpn {
+    pub program: crate::other_vpn::OtherVpnProgram,
+    pub interface: String,
+    pub reachable: bool,
+}
+
 /// The network this computer is on, as far as automatic connections need it.
 /// Identifiers and hardware addresses stay in the desktop's backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -587,8 +627,8 @@ pub struct NetworkState {
     pub generation: u32,
     /// Absent without a network, or when none could be recognised.
     pub name: Option<String>,
-    /// The router's hardware address is known, so the network can be trusted.
-    pub recognised: bool,
+    /// Why this network cannot be trusted; absent when it can.
+    pub trust_block: Option<TrustBlock>,
     pub trusted: bool,
     pub trusted_networks: Vec<TrustedNetwork>,
 }

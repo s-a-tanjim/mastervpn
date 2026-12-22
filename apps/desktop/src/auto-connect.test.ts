@@ -19,10 +19,13 @@ import {
   failureNotice,
   firstChoice,
   freshMemory,
+  isStuck,
   observeNetwork,
   observeStatus,
   RETRY_DELAYS,
   STABLE_MILLIS,
+  STUCK_MILLIS,
+  stuckNotice,
   trafficOptions,
   type Facts,
   type Memory,
@@ -39,12 +42,13 @@ const settings: AutoConnectSettings = {
   serverNames: [],
   lookupApproved: false,
   stayOffTrusted: true,
+  knownVpns: [],
   block: null,
 };
 const network = (patch: Partial<NetworkState> = {}): NetworkState => ({
   generation: 1,
   name: "Cafe",
-  recognised: true,
+  trustBlock: null,
   trusted: false,
   trustedNetworks: [],
   ...patch,
@@ -353,7 +357,7 @@ describe("failure notice", () => {
   it("comes once per failed session", () => {
     const failed = session("failed", { protection: "blocking" });
     const first = about(memory(auto), "guarded", failed);
-    expect(first.notice).toEqual({ blocking: true });
+    expect(first.notice).toEqual("failedBlocking");
     expect(about(first.memory, "guarded", failed).notice).toBeNull();
     // The same session, now out of attempts because lockdown came on.
     const spentToo = { ...first.memory, failures: spent };
@@ -366,7 +370,7 @@ describe("failure notice", () => {
   it("comes once per give-up, with or without a session", () => {
     const failed = session("failed");
     const first = about(memory({ failures: spent }), "gaveUp", failed);
-    expect(first.notice).toEqual({ blocking: false });
+    expect(first.notice).toEqual("failed");
     expect(about(first.memory, "gaveUp", failed).notice).toBeNull();
     expect(about(first.memory, "gaveUp", status()).notice).toBeNull();
     // Another network renewed the attempts, and they were used up again.
@@ -378,18 +382,118 @@ describe("failure notice", () => {
 
   it("says blocked only when the controller reports it", () => {
     const blocking = (current: RuntimeStatus) =>
-      about(memory({ failures: spent }), "gaveUp", current).notice?.blocking;
-    expect(blocking(status({}, true))).toBe(true);
-    expect(blocking(session("failed", { protection: "degraded" }))).toBe(false);
+      about(memory({ failures: spent }), "gaveUp", current).notice;
+    expect(blocking(status({}, true))).toBe("failedBlocking");
+    expect(blocking(session("failed", { protection: "degraded" }))).toBe(
+      "failed",
+    );
     const paused = status({}, true);
     paused.lockdown!.pausedSeconds = 60;
-    expect(blocking(paused)).toBe(false);
+    expect(blocking(paused)).toBe("failed");
   });
 
   it("stays quiet while auto-connect still acts, and for leftovers without a session", () => {
     expect(about(memory(auto), "waiting", session("failed")).notice).toBeNull();
     const leftover = status({ cleanupRequired: true });
     expect(about(memory(), "guarded", leftover).notice).toBeNull();
+  });
+});
+
+describe("stuck notice", () => {
+  const stuck = (patch: Partial<Facts>) => {
+    const facts: Facts = {
+      settings,
+      problem: null,
+      network: network(),
+      status: status(),
+      memory: memory(),
+      busy: false,
+      now: NOW,
+      ...patch,
+    };
+    return isStuck(facts, decide(facts));
+  };
+  const problem = { problem: "Password not saved" };
+  const trusted = network({ trusted: true });
+
+  it.each<[string, Partial<Facts>, boolean]>([
+    ["a problem of the profile", problem, true],
+    ["the controller is not running", { status: unreachable }, true],
+    ["no status at all", { status: null }, true],
+    ["a dialog or operation in the way", { busy: true }, true],
+    [
+      "cleanup left behind",
+      { status: status({ cleanupRequired: true }) },
+      true,
+    ],
+    [
+      "a failed session that has a problem by now",
+      {
+        ...problem,
+        status: session("failed", { history: never }),
+        memory: memory(auto),
+      },
+      true,
+    ],
+    [
+      "always-on ignores the trusted network",
+      { ...problem, network: trusted, status: status({}, true) },
+      true,
+    ],
+    ["about to connect", {}, false],
+    ["auto-connect off", { ...problem, settings: null }, false],
+    ["a trusted network", { ...problem, network: trusted }, false],
+    [
+      "a trusted network without the controller",
+      { status: unreachable, network: trusted },
+      false,
+    ],
+    [
+      "the user disconnected",
+      { ...problem, memory: memory({ stopped: true }) },
+      false,
+    ],
+    [
+      "a give-up has its own notice",
+      { ...problem, memory: memory({ failures: RETRY_DELAYS.length + 1 }) },
+      false,
+    ],
+    ["no network", { ...problem, memory: memory({ online: false }) }, false],
+    [
+      "a session of the user",
+      { status: session("connected"), memory: memory(manual) },
+      false,
+    ],
+    [
+      "an automatic session",
+      { status: session("connected"), memory: memory(auto) },
+      false,
+    ],
+  ])("%s", (_, patch, expected) => {
+    expect(stuck(patch)).toBe(expected);
+  });
+
+  it("comes once per stretch and network, after a while", () => {
+    let current = memory({ generation: 1, online: true });
+    const at = (millis: number, isStuck = true) => {
+      const next = stuckNotice(current, isStuck, NOW + millis);
+      current = next.memory;
+      return next.notice;
+    };
+    expect(at(0)).toBeNull();
+    expect(at(STUCK_MILLIS - 1)).toBeNull();
+    expect(at(STUCK_MILLIS)).toBe("stuck");
+    expect(at(10 * STUCK_MILLIS)).toBeNull();
+    // Cleared, and back.
+    expect(at(11 * STUCK_MILLIS, false)).toBeNull();
+    expect(at(12 * STUCK_MILLIS)).toBeNull();
+    expect(at(13 * STUCK_MILLIS)).toBe("stuck");
+    // Another network; reading the same one again changes nothing.
+    current = observeNetwork(current, network());
+    expect(at(20 * STUCK_MILLIS)).toBeNull();
+    current = observeNetwork(current, network({ generation: 2 }));
+    expect(at(21 * STUCK_MILLIS)).toBeNull();
+    expect(at(22 * STUCK_MILLIS)).toBe("stuck");
   });
 });
 
@@ -532,7 +636,7 @@ describe("a session that failed while blocking", () => {
       retry,
       retry,
       retry,
-      { reason: "gaveUp", notice: { blocking: true } },
+      { reason: "gaveUp", notice: "failedBlocking" },
     ]);
   });
 
@@ -550,7 +654,7 @@ describe("a session that failed while blocking", () => {
         ),
         NOW,
       );
-    const guarded = { reason: "guarded", notice: { blocking: true } };
+    const guarded = { reason: "guarded", notice: "failedBlocking" };
     expect(up(360_000)).toMatchObject(guarded);
     expect(up(360_000).memory.failures).toBe(1);
     expect(up(10_000)).toMatchObject(guarded);

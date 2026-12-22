@@ -14,7 +14,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
 | State, log | `%ProgramData%\MasterVPN`: `session.json`, `service.log` (rotated at 4 MiB) |
 
-Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address. Not built: Event Log, sleep/wake handling beyond the periodic check, latency statistics.
+Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted. Not built: Event Log, sleep/wake handling beyond the periodic check, latency statistics.
 
 ## Authorization
 

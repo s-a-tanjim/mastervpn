@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   AutoConnectCandidate,
   AutoConnectInput,
+  AutoConnectNotice,
   AutoConnectSettings,
   NetworkState,
   ImportPreview,
@@ -23,6 +24,7 @@ import type {
   DirectNetwork,
   DirectStatistics,
   HostNetwork,
+  KnownVpn,
   LogBatch,
 } from "./bindings/models";
 
@@ -92,10 +94,16 @@ export const backend = {
   forgetNetwork: (id: number): Promise<NetworkState> =>
     isDesktop() ? invoke("forget_network", { id }) : desktopOnly(),
   /** One system notification, unless the window is in front. */
-  notifyAutoConnectFailed: (blocking: boolean): Promise<void> =>
-    isDesktop()
-      ? invoke("notify_auto_connect_failed", { blocking })
-      : desktopOnly(),
+  notifyAutoConnect: (notice: AutoConnectNotice): Promise<void> =>
+    isDesktop() ? invoke("notify_auto_connect", { notice }) : desktopOnly(),
+  windowHidden: (): Promise<boolean> =>
+    isDesktop() ? invoke("window_hidden") : Promise.resolve(false),
+  /** Records VPNs the window shows; returns those it had never shown. */
+  noteOtherVpns: (vpns: KnownVpn[]): Promise<KnownVpn[]> =>
+    isDesktop() ? invoke("note_other_vpns", { vpns }) : Promise.resolve([]),
+  /** Whether automatic connections leave this VPN reachable. */
+  setOtherVpn: (vpn: KnownVpn): Promise<void> =>
+    isDesktop() ? invoke("set_other_vpn", { vpn }) : Promise.resolve(),
   /** Brings the window up, even one hidden to the tray. */
   surfaceWindow: (): Promise<void> =>
     isDesktop() ? invoke("surface_window") : desktopOnly(),

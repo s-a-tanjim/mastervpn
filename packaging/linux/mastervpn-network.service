@@ -19,6 +19,8 @@ RuntimeDirectoryPreserve=yes
 StateDirectory=mastervpn
 StateDirectoryMode=0700
 UMask=0077
+# No core dumps: 1 also stops those handed to a program, which 0 does not.
+LimitCORE=1
 # A crashed controller leaves its blocking guard in place. Restart it so the
 # user can still Disconnect, which releases protection after verified cleanup.
 Restart=on-failure

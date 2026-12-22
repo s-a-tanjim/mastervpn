@@ -694,6 +694,7 @@ async function markOffice(page: Page, patch = {}) {
         serverNames: [],
         lookupApproved: false,
         stayOffTrusted: false,
+        knownVpns: [],
         block: null,
         ...(patch as object),
       };
@@ -828,6 +829,9 @@ test("a trusted network ends an automatic session and leaves a manual one", asyn
     "connect_profile",
     "disconnect_session",
   ]);
+  expect(await page.evaluate(() => window.__QUIT__.notices)).toEqual([
+    "trusted",
+  ]);
 
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await page
@@ -838,6 +842,33 @@ test("a trusted network ends an automatic session and leaves a manual one", asyn
   await wake(page);
   await expect(state).toContainText("Connected");
   expect(await commands(page)).toHaveLength(3);
+});
+
+test("a dialog left open holds auto-connect back only while the window shows", async ({
+  page,
+}) => {
+  await networkFixture(page);
+  await markOffice(page, { stayOffTrusted: true });
+  // Trusted at first, so nothing connects at the start.
+  await page.addInitScript(() => {
+    window.__QUIT__.network.trusted = true;
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog).toBeVisible();
+  await page.evaluate(() => {
+    window.__QUIT__.network.trusted = false;
+  });
+  await wake(page);
+  expect(await commands(page)).toEqual([]);
+  await page.evaluate(() => {
+    window.__QUIT__.hidden = true;
+  });
+  await wake(page);
+  await expect(page.getByLabel("Connection status")).toContainText("Connected");
+  await expect(dialog).toHaveCount(0);
+  expect(await commands(page)).toEqual(["connect_profile"]);
 });
 
 test("a one-time code brings the window up with the Connect dialog once", async ({

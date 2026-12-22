@@ -48,6 +48,7 @@ import {
   storeReachable,
   vpnConflict,
   wantedVpns,
+  wantedUnattended,
 } from "./other-vpns";
 import { directMonitor } from "./direct-statistics";
 import type {
@@ -343,12 +344,16 @@ export function App() {
     connectRouting(routingMap, profile, supportedFeatures(current));
 
   const host: AutoConnectHost = {
-    busy: () =>
+    busy: (hidden) =>
       openingConnection.current ||
       busy ||
       controller.getSnapshot().pending ||
       Boolean(quitToken) ||
-      document.querySelector("dialog[open]") !== null,
+      document.querySelector(
+        // One left open when the window was closed to the tray waits for the
+        // user, unless it is at work.
+        hidden ? 'dialog[open][aria-busy="true"]' : "dialog[open]",
+      ) !== null,
     problem: (settings, profile, current) =>
       autoConnectProblem(
         settings,
@@ -388,12 +393,11 @@ export function App() {
         requiresPassword,
         routingFor(profile, status),
         dnsFor(profile, supportedFeatures(status)),
-        wantedVpns(
-          otherVpns(
-            await backend.hostNetwork().catch(() => null),
-            blockedVpns,
-            supportedFeatures(status).includes("otherVpns"),
-          ),
+        wantedUnattended(
+          await backend.hostNetwork().catch(() => null),
+          blockedVpns,
+          settings.knownVpns,
+          supportedFeatures(status).includes("otherVpns"),
         ),
       );
       const applied = {
@@ -924,9 +928,13 @@ export function App() {
                 }
                 host={hostNetwork}
                 others={others}
-                onReachable={(vpn, reachable) =>
-                  setBlockedVpns(storeReachable(vpn, reachable))
-                }
+                onReachable={(vpn, reachable) => {
+                  setBlockedVpns(storeReachable(vpn, reachable, others));
+                  const { program, interface: name } = vpn;
+                  void backend
+                    .setOtherVpn({ program, interface: name, reachable })
+                    .catch((err) => setError(errorMessage(err)));
+                }}
                 onEditProfile={(id) => {
                   const profile = profiles.find((p) => p.id === id);
                   if (profile) void openSettings(profile);

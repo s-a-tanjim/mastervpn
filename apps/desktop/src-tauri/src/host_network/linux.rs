@@ -8,7 +8,7 @@ use mastervpn_core::{
         HostMark, HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin,
         HostRule, HostRuleAction, HostVpn,
     },
-    other_vpn::{self, Link, LinkRoute, PolicyRule, RuleSet},
+    other_vpn::{self, Link, LinkRoute, MAX_PREFIXES, PolicyRule, RuleSet},
 };
 use rtnetlink::{
     packet_core::{
@@ -48,20 +48,13 @@ pub(super) fn read() -> Option<HostNetwork> {
     let mut host = HostNetwork::default();
     let mut answered = false;
     for family in [AddressFamily::Inet, AddressFamily::Inet6] {
-        let mut request = RouteMessage::default();
-        request.header.address_family = family;
-        let Some((messages, whole)) = dump(&socket, RouteNetlinkMessage::GetRoute(request)) else {
+        let Some((routes, whole)) = family_routes(&socket, family, &mut interfaces) else {
             host.incomplete = true;
             continue;
         };
         answered = true;
         host.incomplete |= !whole;
-        for message in &messages {
-            if let RouteNetlinkMessage::NewRoute(message) = message {
-                host.routes
-                    .extend(routes(message, &mut |index| interfaces.name(index)));
-            }
-        }
+        host.routes.extend(routes);
         let mut request = RuleMessage::default();
         request.header.family = family;
         // Without its rules a table's routes cannot be told apart from
@@ -85,8 +78,9 @@ pub(super) fn read() -> Option<HostNetwork> {
         RouteNetlinkMessage::GetLink(LinkMessage::default()),
     ) {
         let links: Vec<_> = messages.iter().filter_map(link).collect();
-        host.vpns = vpns(&links, &host.routes, &host.rules);
-        host.incomplete |= !whole;
+        let (vpns, all) = vpns(&links, &host.routes, &host.rules);
+        host.vpns = vpns;
+        host.incomplete |= !whole || !all;
     } else {
         host.incomplete = true;
     }
@@ -101,6 +95,40 @@ pub(super) fn read() -> Option<HostNetwork> {
         host.resolvers = resolv_conf(&text).unwrap_or_default();
     }
     Some(host)
+}
+
+fn family_routes(
+    socket: &Socket,
+    family: AddressFamily,
+    interfaces: &mut Interfaces,
+) -> Option<(Vec<HostRoute>, bool)> {
+    let mut request = RouteMessage::default();
+    request.header.address_family = family;
+    let (messages, whole) = dump(socket, RouteNetlinkMessage::GetRoute(request))?;
+    let found = messages
+        .iter()
+        .filter_map(|message| match message {
+            RouteNetlinkMessage::NewRoute(message) => Some(message),
+            _ => None,
+        })
+        .flat_map(|message| routes(message, &mut |index| interfaces.name(index)))
+        .collect();
+    Some((found, whole))
+}
+
+/// Every route of both families; `None` unless all of them could be read.
+pub(crate) fn all_routes() -> Option<Vec<HostRoute>> {
+    let socket = open()?;
+    let mut interfaces = Interfaces::default();
+    let mut found = Vec::new();
+    for family in [AddressFamily::Inet, AddressFamily::Inet6] {
+        let (routes, whole) = family_routes(&socket, family, &mut interfaces)?;
+        if !whole {
+            return None;
+        }
+        found.extend(routes);
+    }
+    Some(found)
 }
 
 /// As the controller's `link_view` (crates/service/src/wireguard/routing.rs).
@@ -131,7 +159,8 @@ fn link(message: &RouteNetlinkMessage) -> Option<Link> {
     Some(found)
 }
 
-fn vpns(links: &[Link], routes: &[HostRoute], rules: &[HostRule]) -> Vec<HostVpn> {
+/// The other VPNs, and whether that is all of them with all their networks.
+fn vpns(links: &[Link], routes: &[HostRoute], rules: &[HostRule]) -> (Vec<HostVpn>, bool) {
     let routes: Vec<_> = routes
         .iter()
         .filter(|route| route.kind == HostRouteKind::Unicast)
@@ -166,16 +195,27 @@ fn vpns(links: &[Link], routes: &[HostRoute], rules: &[HostRule]) -> Vec<HostVpn
         })
         .collect();
     let tailscale = other_vpn::holds_all(&rules, RuleSet::Tailscale);
-    other_vpn::detect(links, &routes, tailscale)
+    let found = other_vpn::detect(links, &routes, tailscale);
+    let whole = found.len() <= MAX_VPNS
+        && found
+            .iter()
+            .all(|vpn| vpn.destinations.len() <= MAX_PREFIXES);
+    let vpns = found
         .into_iter()
         .take(MAX_VPNS)
         .map(|vpn| HostVpn {
             interface: vpn.interface,
             program: vpn.program,
-            destinations: vpn.destinations.iter().map(ToString::to_string).collect(),
+            destinations: vpn
+                .destinations
+                .iter()
+                .take(MAX_PREFIXES)
+                .map(ToString::to_string)
+                .collect(),
             everything: vpn.everything,
         })
-        .collect()
+        .collect();
+    (vpns, whole)
 }
 
 #[derive(Default)]

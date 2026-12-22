@@ -1040,7 +1040,14 @@ test("another VPN is a read-only exit with one remembered switch", async ({
     .filter({ hasText: tailnet });
   await expect(row).toHaveText(/tailscale0.*Tailscale$/);
 
+  // Seen now, so an automatic connection may leave it reachable.
+  await expect(exit.getByText("New", { exact: true })).toBeVisible();
+  const known = () => page.evaluate(() => window.__QUIT__.knownVpns);
+  const tailscale = { program: "tailscale", interface: "tailscale0" };
+  expect(await known()).toEqual([{ ...tailscale, reachable: true }]);
+
   await reachable.click();
+  expect(await known()).toEqual([{ ...tailscale, reachable: false }]);
   await expect(exit).toContainText("Blocked while connected");
   await expect(row).toHaveText(/tailscale0.*Blocked$/);
   await expect(first.first().locator(".routing-via")).toHaveText("Blocked");

@@ -449,7 +449,7 @@ impl<V: CredentialStore> ProfileStore<V> {
         let version: u32 = db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(database_error)?;
-        if matches!(version, 1..=3) {
+        if matches!(version, 1..=4) {
             let backup =
                 directory.join(format!("profiles-v{version}-backup-{}.db", Uuid::new_v4()));
             let mut options = OpenOptions::new();
@@ -495,14 +495,21 @@ impl<V: CredentialStore> ProfileStore<V> {
                 }
                 tx.execute_batch("ALTER TABLE profiles_v2 RENAME TO profiles;").map_err(database_error)?;
                 auto_connect::create_tables(&tx)?;
+                auto_connect::create_later_tables(&tx)?;
                 tx.commit().map_err(database_error)?;
             }
             2 | 3 => {
                 let tx = db.transaction().map_err(database_error)?;
                 auto_connect::create_tables(&tx)?;
+                auto_connect::create_later_tables(&tx)?;
                 tx.commit().map_err(database_error)?;
             }
-            4 => {},
+            4 => {
+                let tx = db.transaction().map_err(database_error)?;
+                auto_connect::create_later_tables(&tx)?;
+                tx.commit().map_err(database_error)?;
+            }
+            5 => {},
             _ => return Err("This profile database belongs to a newer version of MasterVPN. Update the app to open it.".into()),
         }
         Ok(Self {

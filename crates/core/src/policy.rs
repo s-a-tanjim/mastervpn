@@ -580,6 +580,15 @@ impl RoutePlan {
         Self::carries_ipv4_internet(prefixes) || Self::carries_ipv6_internet(prefixes)
     }
 
+    /// As `carries_internet`, for destinations as a routing table lists them.
+    pub fn table_carries_internet<'a>(destinations: impl IntoIterator<Item = &'a str>) -> bool {
+        let prefixes: Vec<IpNet> = destinations
+            .into_iter()
+            .filter_map(|text| text.parse().ok())
+            .collect();
+        Self::carries_internet(&IpNet::aggregate(&prefixes))
+    }
+
     fn mode(&self) -> crate::model::RoutingMode {
         use crate::model::RoutingMode;
         let default = |ipv4: bool| {

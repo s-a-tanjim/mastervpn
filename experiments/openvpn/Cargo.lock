@@ -1167,6 +1167,7 @@ dependencies = [
 name = "mastervpn-ipc"
 version = "0.2.1"
 dependencies = [
+ "libc",
  "mastervpn-core",
  "serde",
  "serde_json",

@@ -8,13 +8,16 @@ use crate::{
 use mastervpn_core::{
     import::ImportedProfile,
     model::{
-        AutoConnectBlock, AutoConnectCandidate, AutoConnectInput, AutoConnectSettings,
+        AutoConnectBlock, AutoConnectCandidate, AutoConnectInput, AutoConnectSettings, KnownVpn,
         NetworkState, ProfileRecord, StorageMode,
     },
     remote_access::Platform,
 };
 use std::sync::Arc;
 use tauri::State;
+
+/// As many as the host reader reports (host_network.rs).
+const MAX_SHOWN_VPNS: usize = 32;
 
 pub(super) type SharedTracker = Arc<Tracker>;
 
@@ -155,6 +158,35 @@ pub(super) async fn forget_network(
         profiles.forget_network(id)
     })
     .await
+}
+
+/// Records other VPNs the window shows; returns those new to the user.
+#[tauri::command]
+pub(super) async fn note_other_vpns(
+    vpns: Vec<KnownVpn>,
+    state: State<'_, SharedState>,
+) -> Result<Vec<KnownVpn>, String> {
+    if vpns.len() > MAX_SHOWN_VPNS {
+        return Err("Too many VPNs.".into());
+    }
+    access(state.inner().clone(), move |s| s.profiles.note_vpns(vpns)).await
+}
+
+/// Whether automatic connections leave another VPN reachable.
+#[tauri::command]
+pub(super) async fn set_other_vpn(
+    vpn: KnownVpn,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    access(state.inner().clone(), move |s| s.profiles.set_vpn(&vpn)).await
+}
+
+/// Whether the window is hidden to the tray.
+#[tauri::command]
+pub(super) fn window_hidden(app: tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.get_webview_window("main")
+        .is_some_and(|window| !window.is_visible().unwrap_or(true))
 }
 
 /// Reads the network, outside the profile lock, then applies `change`.

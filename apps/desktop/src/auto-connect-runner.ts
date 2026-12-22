@@ -1,5 +1,6 @@
 import type {
   AutoConnectInput,
+  AutoConnectNotice,
   AutoConnectSettings,
   NetworkState,
   ProfileRecord,
@@ -10,8 +11,11 @@ import {
   decide,
   failureNotice,
   freshMemory,
+  isStuck,
   observeNetwork,
   observeStatus,
+  staysOff,
+  stuckNotice,
   type Memory,
 } from "./auto-connect";
 import { backend, isDesktop } from "./bridge";
@@ -21,7 +25,8 @@ import { onDesktopChange } from "./desktop-changes";
 
 /** The part of the app that connections go through. */
 export type AutoConnectHost = {
-  busy: () => boolean;
+  /** `hidden`: nobody works in a dialog left open in the window. */
+  busy: (hidden: boolean) => boolean;
   problem: (
     settings: AutoConnectSettings,
     profile: ProfileRecord | undefined,
@@ -72,6 +77,8 @@ export class AutoConnectRunner {
   private running = false;
   private again = false;
   private asked: string | null = null;
+  /** The session a trusted network is ending. */
+  private endingOnTrusted: string | null = null;
 
   constructor(private readonly controller: ControllerState) {
     controller.onUserDisconnect = () => this.stop();
@@ -126,8 +133,19 @@ export class AutoConnectRunner {
         this.again = false;
         await this.run();
       } while (this.again);
-    } catch {
+    } catch (error) {
       // Unreadable settings or profiles: the next wake-up tries again.
+      await this.controller.refresh();
+      await this.readNetwork();
+      const { settings, network } = this.state;
+      const { status } = this.controller.getSnapshot();
+      const { stopped, online } = this.memory;
+      const stuck =
+        !stopped &&
+        online !== false &&
+        !status?.connection?.session &&
+        !(settings && staysOff(settings, network, status));
+      if (this.noteStuck(stuck)) this.host?.failed(error);
     } finally {
       this.running = false;
     }
@@ -137,9 +155,13 @@ export class AutoConnectRunner {
     const host = this.host;
     if (!host) return;
     if (!this.loaded) await this.reload();
-    if (!this.state.settings) return;
+    if (!this.state.settings) {
+      this.noteStuck(false);
+      return;
+    }
     await this.controller.refresh();
     this.observe();
+    this.noteTrusted();
     const generation = this.memory.generation;
     await this.readNetwork();
     // The password may have been saved since; reading it again asks nothing.
@@ -153,28 +175,56 @@ export class AutoConnectRunner {
     const profile = (await backend.profiles()).find(
       (record) => record.id === settings.profileId,
     );
+    const hidden = await backend.windowHidden().catch(() => false);
     const { status } = this.controller.getSnapshot();
-    const decision = decide({
+    const facts = {
       settings,
       problem: host.problem(settings, profile, status),
       network: this.state.network,
       status,
       memory: this.memory,
-      busy: host.busy(),
+      busy: host.busy(hidden),
       now: Date.now(),
-    });
+    };
+    const decision = decide(facts);
     const { memory, notice } = failureNotice(this.memory, decision, status);
     this.memory = memory;
-    if (notice)
-      void backend.notifyAutoConnectFailed(notice.blocking).catch(() => {});
+    if (notice) this.notify(notice);
+    this.noteStuck(isStuck(facts, decision));
     const { action } = decision;
     if (action === "disconnect") {
       const id = status!.connection!.session!.id;
       this.memory = { ...this.memory, ending: id };
       await this.controller.endAutomatic(id);
+      if (decision.reason === "trusted") this.endingOnTrusted = id;
       this.again = true;
     } else if (action === "connect") await this.connect(host, profile!);
-    this.askIfNeeded(host);
+    this.askIfNeeded(host, hidden);
+  }
+
+  /** Tells that a trusted network ended the session, once it is gone. */
+  private noteTrusted() {
+    const connection = this.controller.getSnapshot().status?.connection;
+    if (
+      !this.endingOnTrusted ||
+      !connection ||
+      connection.session?.id === this.endingOnTrusted
+    )
+      return;
+    this.endingOnTrusted = null;
+    this.notify("trusted");
+  }
+
+  private notify(notice: AutoConnectNotice) {
+    void backend.notifyAutoConnect(notice).catch(() => {});
+  }
+
+  /** Returns whether the user was notified now. */
+  private noteStuck(stuck: boolean): boolean {
+    const { memory, notice } = stuckNotice(this.memory, stuck, Date.now());
+    this.memory = memory;
+    if (notice) this.notify(notice);
+    return notice !== null;
   }
 
   private async connect(host: AutoConnectHost, profile: ProfileRecord) {
@@ -212,7 +262,7 @@ export class AutoConnectRunner {
     }
   }
 
-  private askIfNeeded(host: AutoConnectHost) {
+  private askIfNeeded(host: AutoConnectHost, hidden: boolean) {
     const { status } = this.controller.getSnapshot();
     const waiting = authenticationSession(status);
     if (
@@ -220,7 +270,7 @@ export class AutoConnectRunner {
       this.asked === waiting ||
       !this.memory.session?.auto ||
       this.memory.session.id !== waiting ||
-      host.busy()
+      host.busy(hidden)
     )
       return;
     this.asked = waiting;

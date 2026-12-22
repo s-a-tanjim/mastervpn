@@ -46,7 +46,7 @@ Look in `apps/desktop/src-tauri/src` (`store.rs`, `network.rs`), `crates/core/sr
 - **SEC-3** A helper gets its secrets over stdin or a private socket. Where a file is unavoidable it is owner-only, in the session directory, and deleted once used, at cleanup and by crash recovery.
 - **SEC-4** Sign-ins are remembered only when the user opts in. One-time codes and challenge responses are never stored or sent twice.
 - **SEC-5** No tool that prints secrets is run (`wg showconf`, `wg show dump`), and raw engine or helper output is never forwarded.
-- **SEC-6** A crash cannot write secrets to disk: core dumps are off for the service, its engines and helpers, and the desktop app, and nothing uploads a crash report.
+- **SEC-6** The service and the desktop app turn core dumps off first thing in `main`, and their child processes inherit it: `RLIMIT_CORE` 1 on Linux, which also stops dumps piped to a crash handler, and 0 on macOS, with the same limit in the units and the plist. On Windows both turn the fault dialog off, keep the heap out of reports and exclude themselves from Windows Error Reporting. MasterVPN uploads no crash report.
 
 ## 4. Profiles and other untrusted input
 
@@ -150,11 +150,11 @@ Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `
 - **APP-1** Capabilities grant named commands to the bundled main window only: no shell, filesystem, HTTP or opener access. The CSP allows no remote origin, inline script or `eval`, and release builds have no devtools.
 - **APP-2** The WebView loads no remote content. Profile and server text is rendered as text, never as HTML.
 - **APP-3** No telemetry, crash upload, update ping or public-IP lookup leaves the computer.
-- **APP-4** Tray actions, second-instance arguments, file associations and links cannot connect, disconnect or save without the in-window review. `--hidden` only hides the window. An automatic connection uses only the profile, traffic, local-network and lookup choices saved in Settings.
+- **APP-4** Tray actions, second-instance arguments, file associations and links cannot connect, disconnect or save without the in-window review. `--hidden` only hides the window. An automatic connection uses only saved choices: the profile, traffic, local network and lookup from Settings, the routing map, the DNS settings, and the other VPNs the window has shown and the user left reachable. Any other VPN stays blocked, and a damaged list of blocked VPNs blocks all, on Connect too.
 - **APP-5** An unreachable controller shows as unknown, never as disconnected or protected.
 - **APP-6** The standing lookup approval is kept by the backend in `profiles.db`, for one profile and the exact server names shown when it was given. It is dropped when auto-connect is turned off, another profile is marked, or the profile is deleted or saved with other names, and compared with the current names on every read.
-- **APP-7** A network is trusted only when its system identifier and its gateway's hardware address both match one saved entry; anything unknown is untrusted. The backend stores and matches them and shows the window names only. Lockdown overrides trusted networks.
-- **APP-8** Auto-connect never ends a session the user started, stops after a user's disconnect until the next app start or another network, makes a bounded number of attempts, and does not drop the guard of a session that had connected while lockdown is off.
+- **APP-7** This computer is on a trusted network only when every physical link with a default route, or routes to most of the Internet, in either family matches a saved entry in kind (wired or Wi-Fi), system identifier and gateway hardware address; anything unknown is untrusted. Links of MasterVPN and recognised VPNs do not count, nor do tunnels on macOS. Wi-Fi needs a system identifier and WPA security with a password or certificate: from NetworkManager on Linux, from the Network List Manager and the WLAN service on Windows, never on macOS. A wired network may lack an identifier, but its gateway address must not be one redundant routers share. The backend stores and matches entries and shows the window names only. Lockdown overrides trusted networks.
+- **APP-8** Auto-connect never ends a session the user started, stops after a user's disconnect until the next app start or another network, makes a bounded number of attempts, and does not drop the guard of a session that had connected while lockdown is off. The user is notified once when it gives up, when it cannot act for about 30 s, and when a trusted network ends a session.
 - **APP-9** The reader of this computer's routes, rules and DNS servers runs as the user, changes and sends nothing, and bounds every count and text. Interface and domain names lose control and bidirectional characters, and damaged kernel or registry data is skipped. Only the main window receives the result, as text; it enters no log, diagnostics report or stored file.
 
 ## 12. Logs and diagnostics
@@ -181,7 +181,7 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 **Linux**
 
 - **LNX-1** The polkit action allows only the active local session without a prompt; inactive and remote sessions need administrator authentication.
-- **LNX-2** D-Bus calls use the fixed system-bus socket with no environment override, and verify the peer's UID, unique name and network namespace.
+- **LNX-2** D-Bus calls of the service and the desktop app use the fixed system-bus socket with no environment override. The service also verifies the peer's UID, unique name and network namespace.
 
 **Windows**
 

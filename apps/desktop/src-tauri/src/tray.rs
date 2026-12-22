@@ -2,7 +2,9 @@
 mod model;
 mod notice;
 
-use mastervpn_core::model::{CheckState, ReadinessCheck, RuntimeStatus, TrayAction};
+use mastervpn_core::model::{
+    AutoConnectNotice, CheckState, ReadinessCheck, RuntimeStatus, TrayAction,
+};
 use model::{Layout, Model};
 use std::{
     sync::{
@@ -236,12 +238,11 @@ fn notify(app: &tauri::AppHandle, (title, body): notice::Text) {
     }
 }
 
-/// Auto-connect gave up on a connection; the window calls this once for it.
-/// Takes no text from the window. Async, so D-Bus does not hold the main
-/// thread.
+/// The window calls this once for each thing auto-connect has to tell. Takes
+/// no text from the window. Async, so D-Bus does not hold the main thread.
 #[tauri::command]
-pub(super) async fn notify_auto_connect_failed(app: tauri::AppHandle, blocking: bool) {
-    notify(&app, notice::auto_connect_failed(blocking));
+pub(super) async fn notify_auto_connect(app: tauri::AppHandle, notice: AutoConnectNotice) {
+    notify(&app, notice::auto_connect(notice));
 }
 
 pub(super) fn readiness(app: &tauri::AppHandle) -> ReadinessCheck {

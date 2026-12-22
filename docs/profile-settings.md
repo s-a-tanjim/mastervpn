@@ -22,7 +22,7 @@ Connect sends the saved revision to the controller, which keeps that configurati
 
 | Item | Where |
 | --- | --- |
-| Name, summary, revision, credential reference | SQLite `profiles.db` (schema 3) in the app data directory |
+| Name, summary, revision, credential reference | SQLite `profiles.db` (schema 5) in the app data directory |
 | Raw configuration and secrets | System keychain, under a credential slot, as `mvpn1:` and Base64 on one line |
 | Owned keychain slots | `credential_slots` table |
 | Session-only profiles | Memory; gone when the app exits |
@@ -44,6 +44,6 @@ Delete removes the metadata first, then cleans up. If the keychain is locked, th
 
 ## Migration and recovery
 
-Before migrating a schema 1 or 2 database, the app writes and syncs `profiles-v1-backup-<uuid>.db` or `profiles-v2-backup-<uuid>.db` beside it. If the backup fails, migration does not start. Newer schemas are refused. Backups hold names and addresses but no keys or configurations, and are never deleted automatically.
+Before migrating an older schema, the app writes and syncs `profiles-v<schema>-backup-<uuid>.db` beside the database. If the backup fails, migration does not start. Newer schemas are refused. Trusted networks saved by schema 4 are dropped, because it did not store the kind of link. Backups hold names and addresses but no keys or configurations, and are never deleted automatically.
 
 To roll back a failed migration: close every instance, keep copies of the current files, and restore the backup as `profiles.db` in a directory without SQLite sidecar files. Do this only if no profile was changed after the backup; otherwise keep the current database and use cleanup or reimport. Do not lower the schema version or delete the slot table.

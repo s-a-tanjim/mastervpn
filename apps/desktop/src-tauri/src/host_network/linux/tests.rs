@@ -552,7 +552,8 @@ fn other_vpns_are_found_by_kind_and_rules() {
             }
         })
         .collect();
-    let found = vpns(&links, &routes, &rules);
+    let (found, whole) = vpns(&links, &routes, &rules);
+    assert!(whole);
     assert_eq!(
         found
             .iter()
@@ -563,5 +564,16 @@ fn other_vpns_are_found_by_kind_and_rules() {
     assert!(found[0].everything);
     assert_eq!(found[0].destinations, ["100.64.0.0/10"]);
     // Without its rules Tailscale's table is not in use.
-    assert_eq!(vpns(&links, &routes, &[]).len(), 1);
+    assert_eq!(vpns(&links, &routes, &[]).0.len(), 1);
+
+    // Every other network, so none of them join.
+    let many: Vec<_> = (0..=MAX_PREFIXES)
+        .map(|index| {
+            let net = format!("10.{}.{}.0/24", index / 128, index % 128 * 2);
+            route(254, "wg0", &net)
+        })
+        .collect();
+    let (found, whole) = vpns(&links, &many, &[]);
+    assert_eq!(found[0].destinations.len(), MAX_PREFIXES);
+    assert!(!whole);
 }

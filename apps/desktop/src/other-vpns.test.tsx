@@ -1,12 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { HostNetwork, HostResolver, HostVpn } from "./bindings/models";
+import type {
+  HostNetwork,
+  HostResolver,
+  HostVpn,
+  KnownVpn,
+} from "./bindings/models";
 import {
   loadBlockedVpns,
   otherVpns,
   storeReachable,
   vpnConflict,
+  wantedUnattended,
   wantedVpns,
+  type BlockedVpns,
 } from "./other-vpns";
 import { failureLabel } from "./connection";
 import { OtherVpnExit } from "./views/OtherVpns";
@@ -67,14 +74,51 @@ describe("other VPNs", () => {
       name: "Other VPN (wg0)",
       managedBy: "Managed by another program",
     });
-    storeReachable(tailscale, false);
+    storeReachable(tailscale, false, network.vpns);
     expect(loadBlockedVpns()).toEqual(["tailscale"]);
     // By program, whatever its interface is called next time.
     const renamed = host([vpn("tailscale1", "tailscale"), vpn("wg0")]);
     expect(wantedVpns(otherVpns(renamed, loadBlockedVpns(), true))).toEqual([
       "wg0",
     ]);
-    expect(storeReachable(tailscale, true)).toEqual([]);
+    expect(storeReachable(tailscale, true, network.vpns)).toEqual([]);
+  });
+
+  it("are all blocked by a damaged list, until each is allowed again", () => {
+    const network = host([vpn("tailscale0", "tailscale"), vpn("wg0")]);
+    for (const damaged of ["{", '"wg0"', "null", "[1]", '["wg0", null]']) {
+      localStorage.setItem("mastervpn.blockedVpns", damaged);
+      expect(loadBlockedVpns()).toBeNull();
+      expect(wantedVpns(otherVpns(network, null, true))).toEqual([]);
+    }
+    expect(storeReachable(network.vpns[1], true, network.vpns)).toEqual([
+      "tailscale",
+    ]);
+    expect(loadBlockedVpns()).toEqual(["tailscale"]);
+  });
+
+  it("stay blocked for an automatic connection until seen and left reachable", () => {
+    const network = host([
+      vpn("tailscale0", "tailscale"),
+      vpn("wg0"),
+      vpn("wg1"),
+      vpn("new0"),
+    ]);
+    const known: KnownVpn[] = [
+      { program: "tailscale", interface: "tailscale0", reachable: true },
+      { program: "unknown", interface: "wg0", reachable: false },
+      { program: "unknown", interface: "wg1", reachable: true },
+      // Seen as another program's.
+      { program: "twingate", interface: "new0", reachable: true },
+    ];
+    const wanted = (blocked: BlockedVpns, seen = known, supported = true) =>
+      wantedUnattended(network, blocked, seen, supported);
+    expect(wanted([])).toEqual(["tailscale0", "wg1"]);
+    expect(wanted(["tailscale"])).toEqual(["wg1"]);
+    expect(wanted(null)).toEqual([]);
+    expect(wanted([], [])).toEqual([]);
+    expect(wanted([], known, false)).toEqual([]);
+    expect(wantedUnattended(null, [], known, true)).toEqual([]);
   });
 
   it("are asked for only as far as the controller takes them", () => {

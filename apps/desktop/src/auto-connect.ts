@@ -1,6 +1,7 @@
 import type {
   AutoConnectBlock,
   AutoConnectInput,
+  AutoConnectNotice,
   AutoConnectSettings,
   AutoConnectTraffic,
   ConnectionHistory,
@@ -10,6 +11,7 @@ import type {
   ProfileRecord,
   Protocol,
   RuntimeStatus,
+  TrustBlock,
 } from "./bindings/models";
 import type { ConnectInput } from "./bridge";
 import { standingGuard, unavailableReason, unavailableTag } from "./connection";
@@ -22,6 +24,8 @@ import { loadTrafficChoice } from "./traffic-choice";
 export const RETRY_DELAYS = [30_000, 120_000, 300_000];
 /** A session that was connected this long in all starts the attempts over when it fails. */
 export const STABLE_MILLIS = 300_000;
+/** Not being able to act for this long is told; a wake-up comes every 30 s. */
+export const STUCK_MILLIS = 25_000;
 
 /** What earlier wake-ups left. Kept until the app quits. */
 export type Memory = {
@@ -44,6 +48,9 @@ export type Memory = {
   /** The failed session, and the give-up, the user was notified of. */
   notifiedSession: string | null;
   notifiedGiveUp: boolean;
+  /** Since when auto-connect cannot act, and whether the user was notified. */
+  stuckSince: number | null;
+  notifiedStuck: boolean;
 };
 
 export const freshMemory = (adopted: string | null = null): Memory => ({
@@ -60,6 +67,8 @@ export const freshMemory = (adopted: string | null = null): Memory => ({
   online: null,
   notifiedSession: null,
   notifiedGiveUp: false,
+  stuckSince: null,
+  notifiedStuck: false,
 });
 
 /**
@@ -147,6 +156,8 @@ export function observeNetwork(
     stopped: memory.stopped && !moved,
     failures: again ? 0 : memory.failures,
     retryAt: again ? 0 : memory.retryAt,
+    stuckSince: moved ? null : memory.stuckSince,
+    notifiedStuck: moved ? false : memory.notifiedStuck,
   };
 }
 
@@ -182,6 +193,17 @@ export type Decision = {
     | "ready";
 };
 
+/** Whether this is a trusted network that keeps the VPN off. */
+export const staysOff = (
+  settings: AutoConnectSettings,
+  network: NetworkState | null,
+  status: RuntimeStatus | null,
+) =>
+  settings.stayOffTrusted &&
+  network?.trusted === true &&
+  // Always-on wins over trusted networks.
+  status?.lockdown?.enabled !== true;
+
 /** The whole rule: what auto-connect does about these facts. */
 export function decide(facts: Facts): Decision {
   const decision = rule(facts);
@@ -203,9 +225,7 @@ function rule(facts: Facts): Decision {
     return nothing("unreachable");
   if (!connection) return nothing("unreachable");
   const lockdown = status.lockdown?.enabled === true;
-  // Always-on wins over trusted networks.
-  const trusted =
-    settings.stayOffTrusted && !lockdown && network?.trusted === true;
+  const trusted = staysOff(settings, network, status);
   const limit = (): Decision | null => {
     if (memory.stopped) return nothing("stopped");
     if (memory.failures > RETRY_DELAYS.length) return nothing("gaveUp");
@@ -242,14 +262,14 @@ function rule(facts: Facts): Decision {
 
 /**
  * Whether to notify the user that nothing more happens without them, once
- * for a failed session and once for a give-up. `blocking` only when the
+ * for a failed session and once for a give-up. "failedBlocking" only when the
  * controller reports it.
  */
 export function failureNotice(
   memory: Memory,
   { reason }: Decision,
   status: RuntimeStatus | null,
-): { memory: Memory; notice: { blocking: boolean } | null } {
+): { memory: Memory; notice: AutoConnectNotice | null } {
   const next: Memory = {
     ...memory,
     notifiedGiveUp:
@@ -268,11 +288,62 @@ export function failureNotice(
   next.notifiedGiveUp ||= reason === "gaveUp";
   return {
     memory: next,
-    notice: {
-      blocking:
-        connection?.protection === "blocking" ||
-        standingGuard(status)?.state === "blocking",
+    notice:
+      connection?.protection === "blocking" ||
+      standingGuard(status)?.state === "blocking"
+        ? "failedBlocking"
+        : "failed",
+  };
+}
+
+/**
+ * Whether something keeps auto-connect from acting that only the user can
+ * clear. What the user chose (a trusted network, a disconnect, a session of
+ * their own), what has a notice already and a computer without a network do
+ * not count.
+ */
+export function isStuck(
+  { settings, network, status, memory }: Facts,
+  { reason }: Decision,
+): boolean {
+  if (
+    !settings ||
+    memory.stopped ||
+    memory.failures > RETRY_DELAYS.length ||
+    memory.online === false ||
+    memory.session?.auto === false ||
+    staysOff(settings, network, status)
+  )
+    return false;
+  return (
+    reason === "busy" ||
+    reason === "problem" ||
+    reason === "unreachable" ||
+    // What an earlier session left behind.
+    (reason === "guarded" && !status?.connection?.session)
+  );
+}
+
+/** Whether to notify now: once each time it has been stuck for a while. */
+export function stuckNotice(
+  memory: Memory,
+  stuck: boolean,
+  now: number,
+): { memory: Memory; notice: AutoConnectNotice | null } {
+  if (!stuck)
+    return {
+      memory: { ...memory, stuckSince: null, notifiedStuck: false },
+      notice: null,
+    };
+  const stuckSince = memory.stuckSince ?? now;
+  const due = !memory.notifiedStuck && now - stuckSince >= STUCK_MILLIS;
+  return {
+    memory: {
+      ...memory,
+      stuckSince,
+      notifiedStuck: memory.notifiedStuck || due,
     },
+    notice: due ? "stuck" : null,
   };
 }
 
@@ -299,6 +370,15 @@ export function candidateTag(
     ? unavailableTag(unavailableReason(status, protocol))
     : null;
 }
+
+/** Why the current network cannot be trusted, as a tag. */
+export const trustBlockTag: Record<TrustBlock, string> = {
+  routerUnknown: "Router not recognised",
+  sharedRouterAddress: "Shared router address",
+  unsecuredWifi: "Unsecured Wi-Fi",
+  unreadableWifi: "Not available on Wi-Fi",
+  unknownLink: "Not Ethernet or Wi-Fi",
+};
 
 /** Why the marked profile cannot connect on its own, as a tag. */
 export function autoConnectProblem(

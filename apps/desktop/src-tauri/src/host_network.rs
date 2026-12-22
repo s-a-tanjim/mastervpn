@@ -19,8 +19,18 @@ use macos as platform;
 #[path = "host_network/windows.rs"]
 mod platform;
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) use macos::unscoped_route;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::all_routes;
 #[cfg(windows)]
-pub(crate) use platform::forward_table;
+pub(crate) use platform::{forward_table, ip};
+
+/// Whether an adapter belongs to MasterVPN or VPN software it recognises.
+#[cfg(windows)]
+pub(crate) fn is_vpn(name: &str, description: &str) -> bool {
+    owner::windows::interface(name, description).is_some()
+}
 
 const MAX_ROUTES: usize = 2048;
 const MAX_RULES: usize = 256;

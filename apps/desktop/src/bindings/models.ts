@@ -361,6 +361,10 @@ export type AutoConnectSettings = {
   lookupApproved: boolean;
   stayOffTrusted: boolean;
   /**
+   * Other VPNs the user has seen; any other stays blocked.
+   */
+  knownVpns: Array<KnownVpn>;
+  /**
    * Why the profile cannot connect automatically at the moment.
    */
   block: AutoConnectBlock | null;
@@ -383,6 +387,22 @@ export type AutoConnectCandidate = {
 
 export type TrustedNetwork = { id: number; name: string };
 
+export type TrustBlock =
+  | "routerUnknown"
+  | "sharedRouterAddress"
+  | "unsecuredWifi"
+  | "unreadableWifi"
+  | "unknownLink";
+
+export type AutoConnectNotice =
+  "failedBlocking" | "failed" | "stuck" | "trusted";
+
+export type KnownVpn = {
+  program: OtherVpnProgram;
+  interface: string;
+  reachable: boolean;
+};
+
 export type NetworkState = {
   /**
    * Moves when this computer joins a different network than the last one.
@@ -393,9 +413,9 @@ export type NetworkState = {
    */
   name: string | null;
   /**
-   * The router's hardware address is known, so the network can be trusted.
+   * Why this network cannot be trusted; absent when it can.
    */
-  recognised: boolean;
+  trustBlock: TrustBlock | null;
   trusted: boolean;
   trustedNetworks: Array<TrustedNetwork>;
 };

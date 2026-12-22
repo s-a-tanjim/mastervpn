@@ -444,6 +444,31 @@ fn refuses_newer_database_versions_and_invalid_names() {
 }
 
 #[test]
+fn migrating_v4_keeps_auto_connect_and_drops_networks_trusted_without_their_kind() {
+    let directory = Directory::new();
+    let vault = Vault::default();
+    let mut store = ProfileStore::open(&directory.0, vault.clone()).unwrap();
+    let id = store.save("Office", &fixture(), true).unwrap().id;
+    store
+        .db
+        .execute_batch(&format!(
+            "INSERT INTO auto_connect VALUES (1, '{id}', 'profile', '[]', 1, NULL, 1);
+             DROP TABLE known_vpns; DROP TABLE trusted_networks;
+             CREATE TABLE trusted_networks (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, network_id TEXT NOT NULL, gateway_mac TEXT NOT NULL, UNIQUE(network_id, gateway_mac));
+             INSERT INTO trusted_networks (name, network_id, gateway_mac) VALUES
+                ('eth0', 'gateway', '02:00:5e:00:53:01'), ('Home', 'nm:home', '02:00:5e:00:53:01');
+             PRAGMA user_version = 4;"
+        ))
+        .unwrap();
+    drop(store);
+    let store = ProfileStore::open(&directory.0, vault).unwrap();
+    let settings = store.auto_connect().unwrap().unwrap();
+    assert_eq!(settings.profile_id, id);
+    assert!(settings.stay_off_trusted && settings.known_vpns.is_empty());
+    assert!(store.trusted_networks().unwrap().is_empty());
+}
+
+#[test]
 fn migrates_v2_metadata_with_a_backup_before_accepting_multiple_protocols() {
     let directory = Directory::new();
     let vault = Vault::default();
@@ -452,7 +477,7 @@ fn migrates_v2_metadata_with_a_backup_before_accepting_multiple_protocols() {
     store
         .db
         .execute_batch(
-            "DROP TABLE auto_connect; DROP TABLE trusted_networks; PRAGMA user_version = 2;",
+            "DROP TABLE auto_connect; DROP TABLE trusted_networks; DROP TABLE known_vpns; PRAGMA user_version = 2;",
         )
         .unwrap();
     drop(store);
@@ -462,7 +487,7 @@ fn migrates_v2_metadata_with_a_backup_before_accepting_multiple_protocols() {
             .db
             .pragma_query_value::<u32, _>(None, "user_version", |row| row.get(0))
             .unwrap(),
-        4
+        5
     );
     assert_eq!(store.load(&record.id).unwrap().record.revision, 1);
     let backups: Vec<_> = std::fs::read_dir(&directory.0)

@@ -1,96 +1,76 @@
 //! The kernel's routing and ARP tables, through `sysctl`. The Wi-Fi name
-//! needs the Location permission, which MasterVPN does not ask for, so a
-//! network is known by its gateway's hardware address alone.
+//! needs the Location permission, which MasterVPN does not ask for, so only
+//! wired networks have an identity: their gateway's hardware address.
 //! UNVERIFIED on a real Mac.
-use super::HardwareAddress;
+use super::{HardwareAddress, Route, internet_links};
 #[cfg(target_os = "macos")]
-use super::Uplink;
-use crate::routing_socket::{self, AF_INET, AF_LINK, Message, RTF_GATEWAY, RTF_IFSCOPE};
+use super::{Link, Medium};
 #[cfg(target_os = "macos")]
 use crate::routing_socket::{dump, interface_name};
+use crate::{
+    host_network::unscoped_route,
+    routing_socket::{self, AF_INET, AF_LINK},
+};
+use mastervpn_core::model::HostRouteKind;
 use std::net::Ipv4Addr;
 
 const RTF_LLINFO: i32 = 0x400;
 
-/// One IPv4 route: where it leads and what it goes through.
-#[derive(Debug, PartialEq, Eq)]
-struct Route {
-    interface: u16,
-    scoped: bool,
-    destination: Ipv4Addr,
-    via: Via,
+/// The routes of physical interfaces. While a VPN holds the default route the
+/// physical one is left only to sockets bound to its interface; such routes
+/// count when there is no other. Tunnels are left out: macOS names every one
+/// `utun`, so ours, a recognised and an unknown one look the same.
+fn internet_routes(
+    dump: &[u8],
+    physical: impl Fn(u16) -> Option<String>,
+) -> Vec<(String, Option<Ipv4Addr>)> {
+    let messages = routing_socket::messages(dump);
+    let through = |wanted: bool| {
+        let routes: Vec<_> = messages
+            .iter()
+            .filter_map(|message| unscoped_route(message, &physical))
+            .filter(|(route, scoped)| *scoped == wanted && route.kind == HostRouteKind::Unicast)
+            .filter_map(|(route, _)| {
+                Some(Route {
+                    link: route.interface?,
+                    destination: route.destination,
+                    gateway: route.gateway.and_then(|gateway| gateway.parse().ok()),
+                    metric: route.metric,
+                })
+            })
+            .collect();
+        internet_links(&routes)
+    };
+    let shared = through(false);
+    if shared.is_empty() {
+        through(true)
+    } else {
+        shared
+    }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Via {
-    Gateway(Ipv4Addr),
-    Hardware(HardwareAddress),
-}
-
-fn routes(dump: &[u8]) -> Vec<Route> {
+/// The IPv4 neighbours: interface, address and hardware address.
+fn neighbours(dump: &[u8]) -> Vec<(u16, Ipv4Addr, HardwareAddress)> {
     routing_socket::messages(dump)
         .iter()
-        .filter_map(route)
-        .collect()
-}
-
-fn route(message: &Message) -> Option<Route> {
-    let gateway = message.gateway;
-    let via = match gateway[1] {
-        AF_INET => Via::Gateway(ipv4(gateway)?),
-        AF_LINK => {
+        .filter_map(|message| {
             // sockaddr_dl: name length at 5, address length at 6, data at 8.
-            let start = 8 + usize::from(*gateway.get(5)?);
-            let length = usize::from(*gateway.get(6)?);
-            let bytes = gateway.get(start..start + length)?;
-            Via::Hardware(HardwareAddress::new(bytes.try_into().ok()?)?)
-        }
-        _ => return None,
-    };
-    Some(Route {
-        interface: message.interface,
-        scoped: message.flags & RTF_IFSCOPE != 0,
-        destination: ipv4(message.destination)?,
-        via,
-    })
+            let link = message.gateway;
+            let start = 8 + usize::from(*link.get(5)?);
+            let bytes = link.get(start..start + usize::from(*link.get(6)?))?;
+            let hardware = HardwareAddress::new(bytes.try_into().ok()?)?;
+            (link[1] == AF_LINK).then_some((
+                message.interface,
+                ipv4(message.destination)?,
+                hardware,
+            ))
+        })
+        .collect()
 }
 
 fn ipv4(address: &[u8]) -> Option<Ipv4Addr> {
     let octets: [u8; 4] = address.get(4..8)?.try_into().ok()?;
     (address[1] == AF_INET).then(|| octets.into())
-}
-
-/// The default route of a physical interface; the unscoped one first.
-fn default_route(
-    routes: &[Route],
-    physical: impl Fn(u16) -> Option<String>,
-) -> Option<(String, Ipv4Addr)> {
-    let mut candidates: Vec<_> = routes
-        .iter()
-        .filter(|route| route.destination.is_unspecified())
-        .filter_map(|route| match route.via {
-            Via::Gateway(gateway) => Some((route.scoped, physical(route.interface)?, gateway)),
-            Via::Hardware(_) => None,
-        })
-        .collect();
-    candidates.sort_by_key(|(scoped, ..)| *scoped);
-    candidates
-        .into_iter()
-        .next()
-        .map(|(_, interface, gateway)| (interface, gateway))
-}
-
-fn neighbour(
-    routes: &[Route],
-    gateway: Ipv4Addr,
-    on: impl Fn(u16) -> bool,
-) -> Option<HardwareAddress> {
-    routes.iter().find_map(|route| match route.via {
-        Via::Hardware(address) if route.destination == gateway && on(route.interface) => {
-            Some(address)
-        }
-        _ => None,
-    })
 }
 
 /// Tunnels and loopback never identify a network.
@@ -100,40 +80,56 @@ fn is_physical(interface: &str) -> bool {
         .any(|virtual_name| interface.starts_with(virtual_name))
 }
 
-/// The IPv4 routes that carry one of `flags`.
 #[cfg(target_os = "macos")]
-fn flagged(flags: i32) -> Option<Vec<u8>> {
-    dump(libc::AF_INET, libc::NET_RT_FLAGS, flags)
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn uplink() -> Option<Uplink> {
-    let (interface, gateway) = default_route(&routes(&flagged(RTF_GATEWAY)?), |index| {
+pub(super) fn links() -> Option<Vec<Link>> {
+    let table = dump(0, libc::NET_RT_DUMP, 0)?;
+    let links = internet_routes(&table, |index| {
         interface_name(index).filter(|name| is_physical(name))
-    })?;
-    Some(Uplink {
-        interface,
-        gateway: Some(gateway),
-    })
+    });
+    Some(
+        links
+            .into_iter()
+            .map(|(interface, gateway)| Link { interface, gateway })
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn hardware_address(uplink: &Uplink, gateway: Ipv4Addr) -> Option<HardwareAddress> {
-    neighbour(&routes(&flagged(RTF_LLINFO)?), gateway, |index| {
-        interface_name(index).as_deref() == Some(uplink.interface.as_str())
-    })
+pub(super) fn hardware_address(link: &Link, gateway: Ipv4Addr) -> Option<HardwareAddress> {
+    neighbours(&dump(libc::AF_INET, libc::NET_RT_FLAGS, RTF_LLINFO)?)
+        .into_iter()
+        .find(|(index, address, _)| {
+            *address == gateway
+                && interface_name(*index).as_deref() == Some(link.interface.as_str())
+        })
+        .map(|(_, _, hardware)| hardware)
 }
 
+/// Neither the network nor its security is readable for Wi-Fi.
 #[cfg(target_os = "macos")]
-pub(super) fn network(_: &Uplink) -> Option<(String, String)> {
-    None
+pub(super) fn describe(link: &Link) -> (Medium, Option<(String, String)>) {
+    use system_configuration::network_configuration::{SCNetworkInterfaceType, get_interfaces};
+    let kind = get_interfaces()
+        .iter()
+        .find(|interface| {
+            interface
+                .bsd_name()
+                .is_some_and(|name| name == link.interface.as_str())
+        })
+        .and_then(|interface| interface.interface_type());
+    let medium = match kind {
+        Some(SCNetworkInterfaceType::Ethernet) => Medium::Wired,
+        Some(SCNetworkInterfaceType::IEEE80211) => Medium::UnreadableWifi,
+        _ => Medium::Unknown,
+    };
+    (medium, None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::routing_socket::{
-        HEADER,
+        HEADER, RTF_GATEWAY, RTF_IFSCOPE,
         fixture::{inet, link, message},
     };
 
@@ -144,58 +140,71 @@ mod tests {
         is_physical(name).then(|| name.into())
     }
 
+    const UP: i32 = 0x1;
+
     #[test]
-    fn finds_the_physical_default_route_and_its_routers_hardware_address() {
-        let any = inet([0; 4]);
-        let table = routes(
-            &[
-                message(3, RTF_GATEWAY, &[any.clone(), inet([10, 8, 0, 1])]),
-                message(
-                    4,
-                    RTF_GATEWAY | RTF_IFSCOPE,
-                    &[any.clone(), inet([198, 51, 100, 1])],
-                ),
-                message(2, RTF_GATEWAY, &[any, inet([192, 0, 2, 1]), vec![0; 4]]),
-            ]
-            .concat(),
+    fn finds_every_physical_link_to_the_internet() {
+        let any = || inet([0; 4]);
+        let mask = |first: u8| vec![5, 0, 0, 0, first];
+        let tunnel = message(3, UP | RTF_GATEWAY, &[any(), inet([10, 8, 0, 1])]);
+        let home = message(2, UP | RTF_GATEWAY, &[any(), inet([192, 0, 2, 1])]);
+        let bound = message(
+            4,
+            UP | RTF_GATEWAY | RTF_IFSCOPE,
+            &[any(), inet([198, 51, 100, 1])],
         );
-        assert_eq!(table.len(), 3);
+        let en0 = ("en0".into(), Some(Ipv4Addr::new(192, 0, 2, 1)));
+        let en1 = ("en1".into(), Some(Ipv4Addr::new(198, 51, 100, 1)));
+        let found = |parts: &[&Vec<u8>]| {
+            let table: Vec<u8> = parts.iter().flat_map(|part| part.iter().copied()).collect();
+            internet_routes(&table, physical)
+        };
+        assert_eq!(found(&[&tunnel, &bound, &home]), std::slice::from_ref(&en0));
+        // A VPN took the default route.
+        assert_eq!(found(&[&tunnel, &bound]), std::slice::from_ref(&en1));
+        let half = |first: u8| {
+            message(
+                4,
+                UP | RTF_GATEWAY,
+                &[inet([first, 0, 0, 0]), inet([198, 51, 100, 1]), mask(0x80)],
+            )
+        };
+        assert_eq!(found(&[&home, &half(0), &half(128)]), [en0, en1]);
+    }
+
+    #[test]
+    fn finds_neighbours_with_a_hardware_address() {
+        let table = [
+            message(2, RTF_LLINFO, &[inet([192, 0, 2, 9]), link("", &[])]),
+            message(4, RTF_LLINFO, &[inet([192, 0, 2, 1]), link("en1", &[2; 6])]),
+            message(2, RTF_LLINFO, &[inet([192, 0, 2, 1]), link("en0", &ROUTER)]),
+        ]
+        .concat();
+        let gateway = Ipv4Addr::new(192, 0, 2, 1);
         assert_eq!(
-            default_route(&table, physical),
-            Some(("en0".into(), Ipv4Addr::new(192, 0, 2, 1)))
-        );
-        let neighbours = routes(
-            &[
-                message(2, RTF_LLINFO, &[inet([192, 0, 2, 9]), link("", &[])]),
-                message(4, RTF_LLINFO, &[inet([192, 0, 2, 1]), link("en1", &[2; 6])]),
-                message(2, RTF_LLINFO, &[inet([192, 0, 2, 1]), link("en0", &ROUTER)]),
+            neighbours(&table),
+            [
+                (4, gateway, HardwareAddress::new([2; 6]).unwrap()),
+                (2, gateway, HardwareAddress::new(ROUTER).unwrap()),
             ]
-            .concat(),
-        );
-        let found = neighbour(&neighbours, Ipv4Addr::new(192, 0, 2, 1), |index| index == 2);
-        assert_eq!(found, HardwareAddress::new(ROUTER));
-        assert_eq!(
-            neighbour(&neighbours, Ipv4Addr::new(192, 0, 2, 9), |_| true),
-            None
         );
     }
 
     #[test]
     fn damaged_messages_are_skipped_without_reading_past_them() {
-        let good = message(2, RTF_GATEWAY, &[inet([0; 4]), inet([192, 0, 2, 1])]);
-        assert_eq!(routes(&good).len(), 1);
+        let good = message(2, RTF_LLINFO, &[inet([192, 0, 2, 1]), link("en0", &ROUTER)]);
+        assert_eq!(neighbours(&good).len(), 1);
         for cut in 0..good.len() {
-            assert!(routes(&good[..cut]).is_empty(), "{cut}");
+            assert!(neighbours(&good[..cut]).is_empty(), "{cut}");
         }
         // Lengths inside the message that point past its end.
-        for at in [HEADER, HEADER + 16] {
+        for at in [HEADER, HEADER + 16, HEADER + 16 + 6] {
             let mut bad = good.clone();
-            bad[at] = 255;
-            assert!(routes(&bad).is_empty());
+            bad[at] = 250;
+            assert!(neighbours(&bad).is_empty());
+            assert_eq!(neighbours(&[bad, good.clone()].concat()).len(), 1);
         }
-        let mut bad = message(2, RTF_LLINFO, &[inet([192, 0, 2, 1]), link("en0", &ROUTER)]);
-        bad[HEADER + 16 + 6] = 250;
-        assert!(routes(&[bad, good].concat()).len() == 1);
-        assert!(routes(&[0; 200]).is_empty());
+        assert!(neighbours(&[0; 200]).is_empty());
+        assert!(internet_routes(&[0; 200], physical).is_empty());
     }
 }

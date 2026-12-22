@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { AutoConnectSettings, LockdownStatus } from "./bindings/models";
+import { trustBlockTag } from "./auto-connect";
+import type {
+  AutoConnectSettings,
+  LockdownStatus,
+  TrustBlock,
+} from "./bindings/models";
 import type { AutoConnectView } from "./views/AutoConnect";
 import { Settings } from "./views/Settings";
 
@@ -12,6 +17,7 @@ const marked: AutoConnectSettings = {
   serverNames: ["vpn.example.com"],
   lookupApproved: true,
   stayOffTrusted: false,
+  knownVpns: [],
   block: null,
 };
 const noop = () => {};
@@ -26,7 +32,7 @@ const view = (patch: Partial<AutoConnectView> = {}): AutoConnectView => ({
   network: {
     generation: 1,
     name: "Cafe",
-    recognised: true,
+    trustBlock: null,
     trusted: false,
     trustedNetworks: [{ id: 4, name: "Home" }],
   },
@@ -117,11 +123,12 @@ describe("auto-connect settings", () => {
     expect(
       render(view({ settings, network: { ...network, trusted: true } })),
     ).not.toContain("Trust this network");
-    const unknown = render(
-      view({ settings, network: { ...network, recognised: false } }),
-    );
-    expect(unknown).toContain("Router not recognised");
-    expect(unknown).toMatch(/disabled=""[^>]*>Trust this network/);
+    for (const [trustBlock, tag] of Object.entries(trustBlockTag)) {
+      const blocked = { ...network, trustBlock: trustBlock as TrustBlock };
+      const html = render(view({ settings, network: blocked }));
+      expect(html).toContain(tag);
+      expect(html).toMatch(/disabled=""[^>]*>Trust this network/);
+    }
   });
 
   it("does not offer trusted networks while lockdown is on", () => {

@@ -35,6 +35,7 @@ Stated only here:
 - **Permits without a program condition** (GRD-3). On Windows the permits for WireGuard endpoints, for IKEv2, L2TP and PPTP servers and for DHCP name no program; on macOS the passes for the endpoint, the server and DHCP name no user. Any local program can reach those addresses and ports outside the tunnel ([Windows](windows.md#traffic-guard-wfp), [macOS](macos.md#guard)).
 - **No client code check** (IPC-3, MAC-1). Windows has no signing certificate, so the service decides by console session, user and integrity level. macOS checks the caller's code only when the build sets a requirement.
 - **Shared OpenVPN CAs** (CRY-1). Without `verify-x509-name`, any server certificate the profile's CA issued is accepted, so another server of that CA can stand in for the chosen one.
+- **Imitated trusted networks** (APP-7). Someone who can connect this computer to a wired network whose gateway has the hardware address of a trusted one, or who knows a trusted Wi-Fi network's password and copies that address, keeps automatic connections off and ends a running one.
 - **Resource limits** (IPC-5, DNS-3). One user can hold 8 of the 16 connection slots, each for up to a second, and delay other users' requests. A local flood of 16 TCP connections to the DNS forwarder delays TCP queries by up to 3 s each. Once the 4096 learned addresses hold no direct-ruled one to evict, a query that would learn a new tunnel-ruled address fails until the session ends.
 
 ## Not yet qualified

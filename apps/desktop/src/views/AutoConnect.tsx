@@ -13,6 +13,7 @@ import type {
   AutoConnectTraffic,
   NetworkState,
 } from "../bindings/models";
+import { trustBlockTag } from "../auto-connect";
 
 export type AutoConnectView = {
   settings: AutoConnectSettings | null;
@@ -162,8 +163,8 @@ function TrustedNetworks({
           </div>
           {shown && (
             <p id={`${id}-hint`} className="text-xs text-muted-foreground">
-              A network that also copies the router's hardware address passes as
-              trusted.
+              A wired network is recognised by its router's hardware address,
+              which can be copied.
             </p>
           )}
         </div>
@@ -202,14 +203,16 @@ function TrustedNetworks({
             <div className="flex items-center justify-between gap-4 pl-8 text-sm">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="truncate">{network.name}</span>
-                {!network.recognised && (
-                  <Badge variant="secondary">Router not recognised</Badge>
+                {network.trustBlock && (
+                  <Badge variant="secondary">
+                    {trustBlockTag[network.trustBlock]}
+                  </Badge>
                 )}
               </div>
               <Button
                 variant="outline"
                 size="sm"
-                disabled={pending || !network.recognised}
+                disabled={pending || network.trustBlock !== null}
                 onClick={view.onTrustNetwork}
               >
                 Trust this network

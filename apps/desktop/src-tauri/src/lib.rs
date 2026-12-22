@@ -583,7 +583,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             tray::take_tray_action,
-            tray::notify_auto_connect_failed,
+            tray::notify_auto_connect,
             background::close_to_tray,
             background::set_close_to_tray,
             background::open_at_login,
@@ -597,6 +597,9 @@ pub fn run() {
             auto_connect::trust_current_network,
             auto_connect::forget_network,
             auto_connect::surface_window,
+            auto_connect::window_hidden,
+            auto_connect::note_other_vpns,
+            auto_connect::set_other_vpn,
             quit::request_desktop_quit,
             quit::pending_desktop_quit,
             quit::cancel_desktop_quit,

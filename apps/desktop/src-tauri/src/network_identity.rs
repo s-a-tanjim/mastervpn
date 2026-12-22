@@ -1,9 +1,17 @@
 //! Which network this computer is on, for "stay off on trusted networks":
-//! what the operating system calls it and the hardware address of its
-//! default gateway. Read from local state; at most one empty datagram goes to
-//! the gateway, to make this computer look its hardware address up.
-use mastervpn_core::model::{NetworkState, TrustedNetwork};
-use std::{net::Ipv4Addr, sync::Mutex, time::Duration};
+//! every physical link that carries Internet traffic, with its kind, what the
+//! operating system calls its network and its gateway's hardware address.
+//! Read from local state; at most one empty datagram goes to each gateway, to
+//! make this computer look its hardware address up.
+use mastervpn_core::{
+    model::{NetworkState, TrustBlock, TrustedNetwork},
+    policy::RoutePlan,
+};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Mutex,
+    time::Duration,
+};
 
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -18,10 +26,6 @@ use macos as platform;
 #[path = "network_identity/windows.rs"]
 mod platform;
 
-/// Stands in where the operating system names no network. The gateway's
-/// hardware address alone then identifies it, and never matches a network
-/// that was saved with a name of its own.
-const GATEWAY_ONLY: &str = "gateway";
 const MAX_NAME: usize = 60;
 /// How often, and how far apart, a missing hardware address is read again.
 const NEIGHBOUR_READS: u32 = 5;
@@ -34,6 +38,20 @@ impl HardwareAddress {
     /// Refuses the all-zero and group addresses, which name no router.
     fn new(bytes: [u8; 6]) -> Option<Self> {
         (bytes != [0; 6] && bytes[0] & 1 == 0).then_some(Self(bytes))
+    }
+
+    /// An address that standards hand to any pair of redundant routers: VRRP
+    /// (RFC 9568; CARP uses it too), HSRP versions 1 and 2 and for IPv6, and
+    /// GLBP. Unrelated networks have the same one.
+    fn shared(self) -> bool {
+        matches!(
+            self.0,
+            [0x00, 0x00, 0x5e, 0x00, 0x01 | 0x02, _]
+                | [0x00, 0x00, 0x0c, 0x07, 0xac, _]
+                | [0x00, 0x00, 0x0c, 0x9f, 0xf0..=0xff, _]
+                | [0x00, 0x05, 0x73, 0xa0, 0x00..=0x0f, _]
+                | [0x00, 0x07, 0xb4, 0x00..=0x03, _, _]
+        )
     }
 
     /// `02:00:5e:00:53:01`, as Linux and macOS write it.
@@ -56,39 +74,161 @@ impl std::fmt::Display for HardwareAddress {
     }
 }
 
+/// What a link is, and for Wi-Fi whether joining it takes a secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) enum Medium {
+    Wired,
+    SecuredWifi,
+    UnsecuredWifi,
+    UnreadableWifi,
+    Unknown,
+}
+
+/// One physical link that carries Internet traffic, and the network behind it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Identity {
-    /// The operating system's identifier, or [`GATEWAY_ONLY`].
-    pub(crate) id: String,
+pub(crate) struct Uplink {
+    pub(crate) medium: Medium,
+    /// The operating system's identifier of the network, if it has one.
+    pub(crate) id: Option<String>,
     pub(crate) name: String,
     pub(crate) gateway: Option<HardwareAddress>,
 }
 
-/// The default route outside any VPN.
-struct Uplink {
+/// What a trusted network is stored and matched as.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TrustKey {
+    pub(crate) kind: &'static str,
+    /// Empty for a wired network the system has no identifier for.
+    pub(crate) id: String,
+    pub(crate) gateway: String,
+}
+
+impl Uplink {
+    /// A gateway's hardware address is public to everyone near it, so a
+    /// Wi-Fi network also has to be one that others cannot set up. A wired
+    /// one has nothing else.
+    pub(crate) fn trust_key(&self) -> Result<TrustKey, TrustBlock> {
+        let (kind, id) = match (self.medium, &self.id) {
+            (Medium::Wired, id) => ("wired", id.clone().unwrap_or_default()),
+            (Medium::SecuredWifi, Some(id)) => ("wifi", id.clone()),
+            (Medium::SecuredWifi, None) | (Medium::UnreadableWifi, _) => {
+                return Err(TrustBlock::UnreadableWifi);
+            }
+            (Medium::UnsecuredWifi, _) => return Err(TrustBlock::UnsecuredWifi),
+            (Medium::Unknown, _) => return Err(TrustBlock::UnknownLink),
+        };
+        let gateway = self.gateway.ok_or(TrustBlock::RouterUnknown)?;
+        if self.medium == Medium::Wired && gateway.shared() {
+            return Err(TrustBlock::SharedRouterAddress);
+        }
+        Ok(TrustKey {
+            kind,
+            id,
+            gateway: gateway.to_string(),
+        })
+    }
+
+    fn is_wifi(&self) -> bool {
+        !matches!(self.medium, Medium::Wired | Medium::Unknown)
+    }
+}
+
+/// The networks this computer reaches the Internet through at the moment,
+/// the preferred one first; never empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub(crate) uplinks: Vec<Uplink>,
+}
+
+impl Identity {
+    /// A key for each uplink: one that cannot be trusted rules out all.
+    pub(crate) fn trust_keys(&self) -> Result<Vec<TrustKey>, TrustBlock> {
+        self.uplinks.iter().map(Uplink::trust_key).collect()
+    }
+
+    fn name(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for uplink in &self.uplinks {
+            if !names.contains(&uplink.name.as_str()) {
+                names.push(&uplink.name);
+            }
+        }
+        names.join(" + ")
+    }
+}
+
+/// A route outside any recognised VPN. `link` is how the platform names its
+/// interface.
+struct Route<L> {
+    link: L,
+    destination: String,
+    gateway: Option<IpAddr>,
+    metric: u32,
+}
+
+/// The links that have a default route or routes to most of the Internet, in
+/// either family, the preferred one first, and their IPv4 gateways.
+fn internet_links<L: Clone + PartialEq>(routes: &[Route<L>]) -> Vec<(L, Option<Ipv4Addr>)> {
+    let mut found: Vec<(L, Option<_>)> = Vec::new();
+    for route in routes {
+        if found.iter().any(|(link, _)| *link == route.link) {
+            continue;
+        }
+        let own = || routes.iter().filter(|other| other.link == route.link);
+        if !RoutePlan::table_carries_internet(own().map(|route| route.destination.as_str())) {
+            continue;
+        }
+        let best = own()
+            .filter_map(|route| {
+                let (IpAddr::V4(gateway), Some((_, length))) =
+                    (route.gateway?, route.destination.split_once('/'))
+                else {
+                    return None;
+                };
+                Some((length.parse::<u8>().ok()?, route.metric, gateway))
+            })
+            .min();
+        found.push((route.link.clone(), best));
+    }
+    found.sort_by_key(|(_, best)| {
+        best.map_or((true, 0, 0), |(length, metric, _)| (false, length, metric))
+    });
+    found
+        .into_iter()
+        .map(|(link, best)| (link, best.map(|(_, _, gateway)| gateway)))
+        .collect()
+}
+
+/// A link as the platform reads it.
+struct Link {
     interface: String,
     gateway: Option<Ipv4Addr>,
     #[cfg(windows)]
     adapter: platform::Adapter,
 }
 
-/// The network behind the default route; `None` without one.
+/// `None` without a link to the Internet, or when the routes cannot be read.
 fn read() -> Option<Identity> {
-    let uplink = platform::uplink()?;
-    let gateway = uplink.gateway.and_then(|address| {
-        platform::hardware_address(&uplink, address).or_else(|| resolve(&uplink, address))
+    let uplinks: Vec<_> = platform::links()?.iter().map(uplink).collect();
+    (!uplinks.is_empty()).then_some(Identity { uplinks })
+}
+
+fn uplink(link: &Link) -> Uplink {
+    let (medium, network) = platform::describe(link);
+    let gateway = link.gateway.and_then(|address| {
+        platform::hardware_address(link, address).or_else(|| resolve(link, address))
     });
-    let (id, name) = platform::network(&uplink).unwrap_or_else(|| {
-        (
-            GATEWAY_ONLY.into(),
-            unnamed(&uplink.interface, uplink.gateway),
-        )
-    });
-    Some(Identity {
+    let (id, name) = match network {
+        Some((id, name)) => (Some(id), name),
+        None => (None, unnamed(&link.interface, link.gateway)),
+    };
+    Uplink {
+        medium,
         id,
         name: crate::text::printable(&name, MAX_NAME),
         gateway,
-    })
+    }
 }
 
 fn unnamed(interface: &str, gateway: Option<Ipv4Addr>) -> String {
@@ -100,12 +240,12 @@ fn unnamed(interface: &str, gateway: Option<Ipv4Addr>) -> String {
 
 /// Right after joining a network its gateway may not be in the neighbour
 /// table yet. An empty datagram to its discard port puts it there.
-fn resolve(uplink: &Uplink, gateway: Ipv4Addr) -> Option<HardwareAddress> {
+fn resolve(link: &Link, gateway: Ipv4Addr) -> Option<HardwareAddress> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     let _ = socket.send_to(&[], (gateway, 9));
     (0..NEIGHBOUR_READS).find_map(|_| {
         std::thread::sleep(NEIGHBOUR_WAIT);
-        platform::hardware_address(uplink, gateway)
+        platform::hardware_address(link, gateway)
     })
 }
 
@@ -115,21 +255,22 @@ fn resolve(uplink: &Uplink, gateway: Ipv4Addr) -> Option<HardwareAddress> {
 #[derive(Default)]
 pub(crate) struct Tracker(Mutex<Tracked>);
 
+/// The preferred network decides; others only matter for trust.
 #[derive(Default)]
 struct Tracked {
-    last: Option<Identity>,
+    last: Option<Uplink>,
     generation: u32,
 }
 
 impl Tracked {
-    fn observe(&mut self, current: Option<&Identity>) -> u32 {
+    fn observe(&mut self, current: Option<&Uplink>) -> u32 {
         let Some(current) = current else {
             return self.generation;
         };
         match &mut self.last {
             Some(last) if same(last, current) => {
                 let known = current.gateway.or(last.gateway);
-                *last = Identity {
+                *last = Uplink {
                     gateway: known,
                     ..current.clone()
                 };
@@ -145,23 +286,28 @@ impl Tracked {
 
 /// Whether two readings can be one network; an unknown part never tells two
 /// apart. For trust, `ProfileStore::is_trusted` is stricter.
-fn same(a: &Identity, b: &Identity) -> bool {
+fn same(a: &Uplink, b: &Uplink) -> bool {
     let routers = match (a.gateway, b.gateway) {
         (Some(a), Some(b)) => a == b,
         _ => true,
     };
-    let named = a.id != GATEWAY_ONLY && b.id != GATEWAY_ONLY;
-    routers && (!named || a.id == b.id)
+    let names = match (&a.id, &b.id) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    routers && names && a.is_wifi() == b.is_wifi()
 }
 
 impl Tracker {
-    /// The current network and its generation. Blocks for up to a second.
+    /// The current network and its generation. Blocks for up to a second per link.
     pub(crate) fn read(&self) -> (Option<Identity>, u32) {
         let identity = read();
         let generation = self
             .0
             .lock()
-            .map(|mut tracked| tracked.observe(identity.as_ref()))
+            .map(|mut tracked| {
+                tracked.observe(identity.as_ref().map(|identity| &identity.uplinks[0]))
+            })
             .unwrap_or_default();
         (identity, generation)
     }
@@ -175,8 +321,8 @@ pub(crate) fn state(
 ) -> NetworkState {
     NetworkState {
         generation,
-        name: identity.map(|identity| identity.name.clone()),
-        recognised: identity.is_some_and(|identity| identity.gateway.is_some()),
+        name: identity.map(Identity::name),
+        trust_block: identity.and_then(|identity| identity.trust_keys().err()),
         trusted,
         trusted_networks,
     }
@@ -191,12 +337,16 @@ pub(crate) fn address_for_tests(last: u8) -> HardwareAddress {
 mod tests {
     use super::*;
 
-    fn network(id: &str, gateway: Option<&str>) -> Identity {
-        Identity {
-            id: id.into(),
+    fn uplink(medium: Medium, id: Option<&str>, gateway: Option<&str>) -> Uplink {
+        Uplink {
+            medium,
+            id: id.map(str::to_owned),
             name: "Home".into(),
             gateway: gateway.map(|text| HardwareAddress::parse(text).unwrap()),
         }
+    }
+    fn wired(id: &str, gateway: Option<&str>) -> Uplink {
+        uplink(Medium::Wired, Some(id), gateway)
     }
     const ROUTER: Option<&str> = Some("02:00:5e:00:53:01");
     const OTHER: Option<&str> = Some("02:00:5e:00:53:02");
@@ -220,21 +370,165 @@ mod tests {
     }
 
     #[test]
+    fn a_network_needs_more_than_what_a_bystander_can_copy() {
+        use Medium::*;
+        let block = |medium, id, gateway| uplink(medium, id, gateway).trust_key().err();
+        assert_eq!(block(Wired, None, ROUTER), None);
+        assert_eq!(block(Wired, Some("nm:a"), ROUTER), None);
+        assert_eq!(block(SecuredWifi, Some("nm:a"), ROUTER), None);
+        for (medium, id, gateway, expected) in [
+            (Wired, Some("nm:a"), None, TrustBlock::RouterUnknown),
+            (SecuredWifi, Some("nm:a"), None, TrustBlock::RouterUnknown),
+            (SecuredWifi, None, ROUTER, TrustBlock::UnreadableWifi),
+            (
+                UnreadableWifi,
+                Some("nm:a"),
+                ROUTER,
+                TrustBlock::UnreadableWifi,
+            ),
+            (
+                UnsecuredWifi,
+                Some("nm:a"),
+                ROUTER,
+                TrustBlock::UnsecuredWifi,
+            ),
+            (Unknown, Some("nm:a"), ROUTER, TrustBlock::UnknownLink),
+        ] {
+            assert_eq!(block(medium, id, gateway), Some(expected), "{medium:?}");
+        }
+        // The same identifier and router never make a cable of a Wi-Fi network.
+        assert_ne!(
+            uplink(SecuredWifi, Some("nm:a"), ROUTER).trust_key(),
+            wired("nm:a", ROUTER).trust_key()
+        );
+    }
+
+    #[test]
+    fn a_shared_router_address_needs_a_secured_wifi_network() {
+        for address in [
+            "00:00:5e:00:01:0a",
+            "00:00:5e:00:02:0a",
+            "00:00:0c:07:ac:01",
+            "00:00:0c:9f:f0:01",
+            "00:05:73:a0:00:01",
+            "00:07:b4:00:01:02",
+        ] {
+            assert_eq!(
+                wired("nm:a", Some(address)).trust_key(),
+                Err(TrustBlock::SharedRouterAddress),
+                "{address}"
+            );
+            let wifi = uplink(Medium::SecuredWifi, Some("nm:a"), Some(address));
+            assert!(wifi.trust_key().is_ok());
+        }
+        for address in [
+            "00:00:5e:00:53:01",
+            "00:00:0c:9f:e0:01",
+            "00:07:b4:04:01:02",
+        ] {
+            assert!(
+                wired("nm:a", Some(address)).trust_key().is_ok(),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_uplink_that_cannot_be_trusted_rules_out_the_network() {
+        let dock = wired("nm:dock", ROUTER);
+        let mut cafe = uplink(Medium::UnsecuredWifi, Some("nm:cafe"), OTHER);
+        cafe.name = "Cafe".into();
+        let both = Identity {
+            uplinks: vec![dock.clone(), cafe],
+        };
+        assert_eq!(both.trust_keys(), Err(TrustBlock::UnsecuredWifi));
+        assert_eq!(both.name(), "Home + Cafe");
+        let twice = Identity {
+            uplinks: vec![dock.clone(), dock],
+        };
+        assert_eq!(twice.name(), "Home");
+    }
+
+    fn route(
+        link: &'static str,
+        destination: &str,
+        gateway: &str,
+        metric: u32,
+    ) -> Route<&'static str> {
+        Route {
+            link,
+            destination: destination.into(),
+            gateway: gateway.parse().ok(),
+            metric,
+        }
+    }
+
+    #[test]
+    fn every_link_that_takes_internet_traffic_counts() {
+        let dock = route("eth0", "0.0.0.0/0", "192.0.2.1", 100);
+        let found = |more: Vec<Route<&'static str>>| {
+            let routes: Vec<_> = more
+                .into_iter()
+                .chain([
+                    route("eth0", "0.0.0.0/0", "192.0.2.1", 100),
+                    route("eth0", "192.0.2.0/24", "", 100),
+                ])
+                .collect();
+            internet_links(&routes)
+        };
+        let home = ("eth0", Some(Ipv4Addr::new(192, 0, 2, 1)));
+        assert_eq!(internet_links(&[dock]), [home]);
+        assert_eq!(found(vec![]), [home]);
+        // On its own network only.
+        assert_eq!(
+            found(vec![route("wlan0", "198.51.100.0/24", "", 600)]),
+            [home]
+        );
+        let cafe = ("wlan0", Some(Ipv4Addr::new(198, 51, 100, 1)));
+        for second in [
+            vec![route("wlan0", "0.0.0.0/0", "198.51.100.1", 600)],
+            // DHCP option 121: preferred over the dock's default route.
+            vec![
+                route("wlan0", "0.0.0.0/1", "198.51.100.1", 600),
+                route("wlan0", "128.0.0.0/1", "198.51.100.1", 600),
+            ],
+        ] {
+            assert_eq!(found(second), [home, cafe]);
+        }
+        // A router advertisement beside a trusted IPv4 network.
+        assert_eq!(
+            found(vec![route("wlan0", "::/0", "fe80::1", 600)]),
+            [home, ("wlan0", None)]
+        );
+        // The preferred link comes first, without a gateway last.
+        assert_eq!(
+            found(vec![route("wlan0", "0.0.0.0/0", "198.51.100.1", 50)]),
+            [cafe, home]
+        );
+        assert!(internet_links::<&str>(&[]).is_empty());
+    }
+
+    #[test]
     fn only_a_different_network_moves_the_generation() {
         let mut tracked = Tracked::default();
-        assert_eq!(tracked.observe(None), 0);
-        assert_eq!(tracked.observe(Some(&network("nm:a", None))), 1);
+        let mut seen = |uplink: &Uplink| tracked.observe(Some(uplink));
+        assert_eq!(seen(&wired("nm:a", None)), 1);
         // The hardware address arriving, or being unread once, is no move.
-        assert_eq!(tracked.observe(Some(&network("nm:a", ROUTER))), 1);
-        assert_eq!(tracked.observe(Some(&network("nm:a", None))), 1);
-        // Neither is losing the network, or the service that names it.
-        assert_eq!(tracked.observe(None), 1);
-        assert_eq!(tracked.observe(Some(&network(GATEWAY_ONLY, ROUTER))), 1);
-        assert_eq!(tracked.observe(Some(&network("nm:a", ROUTER))), 1);
+        assert_eq!(seen(&wired("nm:a", ROUTER)), 1);
+        assert_eq!(seen(&wired("nm:a", None)), 1);
+        // Neither is losing the service that names it.
+        assert_eq!(seen(&uplink(Medium::Wired, None, ROUTER)), 1);
+        assert_eq!(seen(&wired("nm:a", ROUTER)), 1);
         // The same name behind another router, then another name.
-        assert_eq!(tracked.observe(Some(&network("nm:a", OTHER))), 2);
-        assert_eq!(tracked.observe(Some(&network("nm:b", OTHER))), 3);
-        assert_eq!(tracked.observe(Some(&network("nm:a", ROUTER))), 4);
+        assert_eq!(seen(&wired("nm:a", OTHER)), 2);
+        assert_eq!(seen(&wired("nm:b", OTHER)), 3);
+        assert_eq!(seen(&wired("nm:a", ROUTER)), 4);
+        // A Wi-Fi network that copies the router, and security unread once.
+        assert_eq!(seen(&uplink(Medium::SecuredWifi, None, ROUTER)), 5);
+        assert_eq!(seen(&uplink(Medium::UnreadableWifi, None, ROUTER)), 5);
+        // Nor is losing the network a move.
+        assert_eq!(tracked.observe(None), 5);
+        assert_eq!(Tracked::default().observe(None), 0);
     }
 
     #[test]
@@ -246,10 +540,18 @@ mod tests {
 
     #[test]
     fn the_window_gets_no_identifier_or_hardware_address() {
-        let identity = network("nm:4d0f9d0e-0000-4000-8000-000000000001", ROUTER);
-        let text = serde_json::to_string(&state(Some(&identity), 1, false, vec![])).unwrap();
-        assert!(text.contains("Home") && text.contains("\"recognised\":true"));
+        let identity = |gateway| Identity {
+            uplinks: vec![wired("nm:4d0f9d0e-0000-4000-8000-000000000001", gateway)],
+        };
+        let known = state(Some(&identity(ROUTER)), 1, false, vec![]);
+        assert_eq!(known.trust_block, None);
+        let text = serde_json::to_string(&known).unwrap();
+        assert!(text.contains("Home"));
         assert!(!text.contains("4d0f9d0e") && !text.contains("5e:00"));
-        assert!(!state(Some(&network("nm:a", None)), 1, false, vec![]).recognised);
+        assert_eq!(
+            state(Some(&identity(None)), 1, false, vec![]).trust_block,
+            Some(TrustBlock::RouterUnknown)
+        );
+        assert_eq!(state(None, 1, false, vec![]).name, None);
     }
 }

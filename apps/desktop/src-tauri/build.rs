@@ -2,7 +2,7 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "take_tray_action",
-            "notify_auto_connect_failed",
+            "notify_auto_connect",
             "close_to_tray",
             "set_close_to_tray",
             "open_at_login",
@@ -16,6 +16,9 @@ fn main() {
             "trust_current_network",
             "forget_network",
             "surface_window",
+            "window_hidden",
+            "note_other_vpns",
+            "set_other_vpn",
             "request_desktop_quit",
             "pending_desktop_quit",
             "cancel_desktop_quit",

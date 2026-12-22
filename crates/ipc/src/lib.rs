@@ -1,4 +1,5 @@
 pub mod client;
+pub mod crash;
 pub mod frame;
 
 use mastervpn_core::connection::model::ConnectionSnapshot;

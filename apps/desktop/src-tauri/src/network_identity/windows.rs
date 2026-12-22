@@ -1,8 +1,9 @@
-//! The Network List Manager's network ID and the IP Helper neighbour table.
+//! Routes, adapters and neighbours from the IP Helper, the Network List
+//! Manager's network ID, and Wi-Fi security from the WLAN service.
 //! UNVERIFIED on Windows.
-use super::{HardwareAddress, Uplink};
-use crate::host_network::forward_table;
-use std::net::Ipv4Addr;
+use super::{HardwareAddress, Link, Medium, Route, internet_links};
+use crate::host_network::{forward_table, ip, is_vpn};
+use std::{collections::HashMap, net::Ipv4Addr, ptr};
 use windows::Win32::{
     Networking::NetworkListManager::{INetworkListManager, NetworkListManager},
     System::Com::{
@@ -10,80 +11,134 @@ use windows::Win32::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::NO_ERROR,
+    Foundation::{ERROR_SUCCESS, HANDLE, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
-            GetIfEntry2, GetIpInterfaceEntry, GetIpNetEntry2, MIB_IF_ROW2, MIB_IPINTERFACE_ROW,
-            MIB_IPNET_ROW2,
+            GetIfEntry2, GetIpInterfaceEntry, GetIpNetEntry2, MIB_IF_ROW2, MIB_IPFORWARD_ROW2,
+            MIB_IPINTERFACE_ROW, MIB_IPNET_ROW2,
         },
-        Ndis::{IfOperStatusUp, NET_LUID_LH},
+        Ndis::{
+            IfOperStatusUp, NET_LUID_LH, NdisPhysicalMediumNative802_11,
+            NdisPhysicalMediumWirelessLan,
+        },
+        WiFi::{
+            DOT11_AUTH_ALGO_RSNA, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA,
+            DOT11_AUTH_ALGO_WPA_PSK, DOT11_AUTH_ALGO_WPA3_ENT, DOT11_AUTH_ALGO_WPA3_ENT_192,
+            DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_NONE, DOT11_CIPHER_ALGO_WEP,
+            DOT11_CIPHER_ALGO_WEP40, DOT11_CIPHER_ALGO_WEP104, WLAN_CONNECTION_ATTRIBUTES,
+            WlanCloseHandle, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
+            wlan_intf_opcode_current_connection,
+        },
     },
-    Networking::WinSock::{AF_INET, NlnsIncomplete, NlnsUnreachable, SOCKADDR_INET},
+    Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, NlnsIncomplete, NlnsUnreachable},
 };
 
-/// Ethernet, Wi-Fi and mobile broadband. Tunnels (Wintun, WireGuardNT) and
-/// RAS links have other types and never identify a network.
-const PHYSICAL: [u32; 4] = [6, 71, 243, 244];
+/// IANA interface types: Ethernet and Wi-Fi.
+const ETHERNET: u32 = 6;
+const WIFI: u32 = 71;
+/// `HardwareInterface`, the first bit of `InterfaceAndOperStatusFlags`. A
+/// virtual switch or bridge lacks it, whatever adapter it hides.
+const HARDWARE: u8 = 1;
 
 pub(super) struct Adapter {
     luid: NET_LUID_LH,
-    guid: u128,
+    guid: windows_sys::core::GUID,
+    kind: u32,
 }
 
-pub(super) fn uplink() -> Option<Uplink> {
-    forward_table(AF_INET)?
-        .into_iter()
-        .filter(|route| route.DestinationPrefix.PrefixLength == 0)
-        .filter_map(|route| {
-            let mut link = MIB_IF_ROW2 {
-                InterfaceLuid: route.InterfaceLuid,
-                ..Default::default()
-            };
-            let mut address = MIB_IPINTERFACE_ROW {
-                Family: AF_INET,
-                InterfaceLuid: route.InterfaceLuid,
-                ..Default::default()
-            };
-            // SAFETY: both rows are valid, writable and name an interface.
-            let read = unsafe {
-                GetIfEntry2(&mut link) == NO_ERROR && GetIpInterfaceEntry(&mut address) == NO_ERROR
-            };
-            if !read || !PHYSICAL.contains(&link.Type) || link.OperStatus != IfOperStatusUp {
-                return None;
-            }
-            let gateway = ipv4(&route.NextHop).filter(|gateway| !gateway.is_unspecified());
-            let name = String::from_utf16_lossy(&link.Alias);
-            let guid = link.InterfaceGuid;
-            Some((
-                u64::from(route.Metric) + u64::from(address.Metric),
-                Uplink {
-                    interface: name.trim_end_matches('\0').into(),
-                    gateway,
-                    adapter: Adapter {
-                        luid: route.InterfaceLuid,
-                        guid: windows::core::GUID::from_values(
-                            guid.data1, guid.data2, guid.data3, guid.data4,
-                        )
-                        .to_u128(),
-                    },
-                },
-            ))
-        })
-        .min_by_key(|(metric, _)| *metric)
-        .map(|(_, uplink)| uplink)
-}
-
-fn ipv4(address: &SOCKADDR_INET) -> Option<Ipv4Addr> {
-    // SAFETY: the family says which member of the union is valid.
-    unsafe {
-        (address.si_family == AF_INET)
-            .then(|| Ipv4Addr::from(address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes()))
+/// Links that are up and belong to no recognised VPN. A tunnel or RAS link of
+/// other software stays in, as one that cannot be trusted.
+pub(super) fn links() -> Option<Vec<Link>> {
+    let mut adapters: HashMap<u64, Option<(String, Adapter)>> = HashMap::new();
+    let mut routes = Vec::new();
+    for row in forward_table(AF_UNSPEC)? {
+        // SAFETY: reading the integer view of a plain-data union.
+        let luid = unsafe { row.InterfaceLuid.Value };
+        let known = adapters.entry(luid).or_insert_with(|| adapter(&row));
+        let Some(destination) = ip(&row.DestinationPrefix.Prefix) else {
+            continue;
+        };
+        if known.is_none() || row.Loopback {
+            continue;
+        }
+        let mut interface = MIB_IPINTERFACE_ROW {
+            Family: if destination.is_ipv4() {
+                AF_INET
+            } else {
+                AF_INET6
+            },
+            InterfaceLuid: row.InterfaceLuid,
+            ..Default::default()
+        };
+        // SAFETY: the row is valid, writable and names an interface.
+        let read = unsafe { GetIpInterfaceEntry(&mut interface) } == NO_ERROR;
+        routes.push(Route {
+            link: luid,
+            destination: format!("{destination}/{}", row.DestinationPrefix.PrefixLength),
+            gateway: ip(&row.NextHop).filter(|gateway| !gateway.is_unspecified()),
+            metric: row
+                .Metric
+                .saturating_add(if read { interface.Metric } else { 0 }),
+        });
     }
+    let links = internet_links(&routes);
+    Some(
+        links
+            .into_iter()
+            .filter_map(|(luid, gateway)| {
+                let (interface, adapter) = adapters.remove(&luid)??;
+                Some(Link {
+                    interface,
+                    gateway,
+                    adapter,
+                })
+            })
+            .collect(),
+    )
 }
 
-pub(super) fn hardware_address(uplink: &Uplink, gateway: Ipv4Addr) -> Option<HardwareAddress> {
+/// The adapter of a route; `None` when it is down or a recognised VPN's.
+fn adapter(route: &MIB_IPFORWARD_ROW2) -> Option<(String, Adapter)> {
+    let mut row = MIB_IF_ROW2 {
+        InterfaceLuid: route.InterfaceLuid,
+        ..Default::default()
+    };
+    // SAFETY: the row is valid, writable and names an interface.
+    let read = unsafe { GetIfEntry2(&mut row) } == NO_ERROR;
+    let text = |units: &[u16]| {
+        let end = units.iter().position(|unit| *unit == 0);
+        String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
+    };
+    let (name, description) = (text(&row.Alias), text(&row.Description));
+    if read && (row.OperStatus != IfOperStatusUp || is_vpn(&name, &description)) {
+        return None;
+    }
+    let hardware = row.InterfaceAndOperStatusFlags._bitfield & HARDWARE != 0;
+    let kind = if !read || !hardware {
+        0
+    } else if [
+        NdisPhysicalMediumNative802_11,
+        NdisPhysicalMediumWirelessLan,
+    ]
+    .contains(&row.PhysicalMediumType)
+    {
+        WIFI
+    } else {
+        row.Type
+    };
+    Some((
+        name,
+        Adapter {
+            luid: route.InterfaceLuid,
+            guid: row.InterfaceGuid,
+            kind,
+        },
+    ))
+}
+
+pub(super) fn hardware_address(link: &Link, gateway: Ipv4Addr) -> Option<HardwareAddress> {
     let mut row = MIB_IPNET_ROW2 {
-        InterfaceLuid: uplink.adapter.luid,
+        InterfaceLuid: link.adapter.luid,
         ..Default::default()
     };
     // Assigning plain-data union members; the family matches the address.
@@ -119,10 +174,89 @@ impl Drop for Com {
     }
 }
 
+pub(super) fn describe(link: &Link) -> (Medium, Option<(String, String)>) {
+    let medium = match link.adapter.kind {
+        ETHERNET => Medium::Wired,
+        WIFI => wifi_security(&link.adapter.guid),
+        _ => Medium::Unknown,
+    };
+    (medium, network(link))
+}
+
+struct Wlan(HANDLE);
+
+impl Drop for Wlan {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from WlanOpenHandle and is closed once.
+        unsafe { WlanCloseHandle(self.0, ptr::null()) };
+    }
+}
+
+/// How the current Wi-Fi connection is secured. Windows 11 refuses to tell
+/// without the location permission; the network then cannot be trusted.
+fn wifi_security(interface: &windows_sys::core::GUID) -> Medium {
+    let (mut version, mut handle) = (0, ptr::null_mut());
+    // SAFETY: client version 2; both outputs are writable.
+    if unsafe { WlanOpenHandle(2, ptr::null(), &mut version, &mut handle) } != ERROR_SUCCESS {
+        return Medium::UnreadableWifi;
+    }
+    let wlan = Wlan(handle);
+    let (mut size, mut data) = (0u32, ptr::null_mut());
+    // SAFETY: an open handle; `data` receives an allocation freed below.
+    let read = unsafe {
+        WlanQueryInterface(
+            wlan.0,
+            interface,
+            wlan_intf_opcode_current_connection,
+            ptr::null(),
+            &mut size,
+            &mut data,
+            ptr::null_mut(),
+        )
+    };
+    if read != ERROR_SUCCESS || data.is_null() {
+        return Medium::UnreadableWifi;
+    }
+    let security = (size as usize >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()).then(|| {
+        // SAFETY: the allocation holds the structure this query returns.
+        unsafe { (*data.cast::<WLAN_CONNECTION_ATTRIBUTES>()).wlanSecurityAttributes }
+    });
+    // SAFETY: allocated by WlanQueryInterface; nothing refers to it any more.
+    unsafe { WlanFreeMemory(data) };
+    let Some(security) = security else {
+        return Medium::UnreadableWifi;
+    };
+    let secret = matches!(
+        security.dot11AuthAlgorithm,
+        DOT11_AUTH_ALGO_WPA
+            | DOT11_AUTH_ALGO_WPA_PSK
+            | DOT11_AUTH_ALGO_RSNA
+            | DOT11_AUTH_ALGO_RSNA_PSK
+            | DOT11_AUTH_ALGO_WPA3_ENT_192
+            | DOT11_AUTH_ALGO_WPA3_SAE
+            | DOT11_AUTH_ALGO_WPA3_ENT
+    );
+    let weak = matches!(
+        security.dot11CipherAlgorithm,
+        DOT11_CIPHER_ALGO_NONE
+            | DOT11_CIPHER_ALGO_WEP
+            | DOT11_CIPHER_ALGO_WEP40
+            | DOT11_CIPHER_ALGO_WEP104
+    );
+    if security.bSecurityEnabled != 0 && secret && !weak {
+        Medium::SecuredWifi
+    } else {
+        Medium::UnsecuredWifi
+    }
+}
+
 /// The identifier and name of the network the adapter is connected to.
-pub(super) fn network(uplink: &Uplink) -> Option<(String, String)> {
+fn network(link: &Link) -> Option<(String, String)> {
     // Declared first, so it outlives every interface below.
     let _com = Com::start()?;
+    let guid = link.adapter.guid;
+    let guid =
+        windows::core::GUID::from_values(guid.data1, guid.data2, guid.data3, guid.data4).to_u128();
     // SAFETY: COM is initialized on this thread; the interfaces are used and
     // released on it.
     unsafe {
@@ -135,7 +269,7 @@ pub(super) fn network(uplink: &Uplink) -> Option<(String, String)> {
             let [Some(connection)] = next else {
                 return None;
             };
-            if connection.GetAdapterId().ok()?.to_u128() != uplink.adapter.guid {
+            if connection.GetAdapterId().ok()?.to_u128() != guid {
                 continue;
             }
             let network = connection.GetNetwork().ok()?;

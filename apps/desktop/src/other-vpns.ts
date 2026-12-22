@@ -3,6 +3,7 @@ import {
   type FailureCode,
   type HostNetwork,
   type HostVpn,
+  type KnownVpn,
   type OtherVpnProgram,
   type SessionOtherVpn,
 } from "./bindings/models";
@@ -19,20 +20,40 @@ const PROGRAMS: Record<OtherVpnProgram, string | null> = {
 const keyOf = ({ program, interface: name }: HostVpn) =>
   program === "unknown" ? `interface:${name}` : program;
 
-export function loadBlockedVpns(): string[] {
+/** The keys of blocked VPNs; null blocks all, as when the list is damaged. */
+export type BlockedVpns = readonly string[] | null;
+
+export function loadBlockedVpns(): BlockedVpns {
+  let text: string | null;
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(KEY) ?? "[]");
-    return Array.isArray(value)
-      ? value.filter((key): key is string => typeof key === "string")
-      : [];
+    text = localStorage.getItem(KEY);
   } catch {
+    // Without storage no choice was ever kept.
     return [];
+  }
+  try {
+    const value: unknown = JSON.parse(text ?? "[]");
+    return Array.isArray(value) &&
+      value.every((key): key is string => typeof key === "string")
+      ? value
+      : null;
+  } catch {
+    return null;
   }
 }
 
-/** Remembers one VPN's choice; returns every blocked one. */
-export function storeReachable(vpn: HostVpn, reachable: boolean): string[] {
-  const others = loadBlockedVpns().filter((key) => key !== keyOf(vpn));
+/**
+ * Remembers one VPN's choice; returns every blocked one. After a damaged
+ * list, `all` the VPNs on this computer start out blocked.
+ */
+export function storeReachable(
+  vpn: HostVpn,
+  reachable: boolean,
+  all: readonly HostVpn[],
+): string[] {
+  const others = (loadBlockedVpns() ?? all.map(keyOf)).filter(
+    (key) => key !== keyOf(vpn),
+  );
   const blocked = reachable ? others : [...others, keyOf(vpn)];
   try {
     localStorage.setItem(KEY, JSON.stringify(blocked));
@@ -64,13 +85,14 @@ export const otherExit = (name: string) => `other:${name}`;
  */
 export function otherVpns(
   host: HostNetwork | null,
-  blocked: readonly string[],
+  blocked: BlockedVpns,
   supported: boolean,
   session?: readonly SessionOtherVpn[],
 ): OtherVpn[] {
   let room = supported ? MAX_OTHER_VPNS : 0;
   return (host?.vpns ?? []).map((vpn) => {
-    const wanted = !blocked.includes(keyOf(vpn)) && room > 0;
+    const wanted =
+      blocked !== null && !blocked.includes(keyOf(vpn)) && room > 0;
     if (wanted) room -= 1;
     const live = session?.find((other) => other.interface === vpn.interface);
     const program = PROGRAMS[vpn.program];
@@ -90,6 +112,25 @@ export function otherVpns(
 /** The interfaces a connection asks to keep reachable. */
 export const wantedVpns = (vpns: readonly OtherVpn[]) =>
   vpns.filter((vpn) => vpn.wanted).map((vpn) => vpn.interface);
+
+const sameVpn = (a: KnownVpn, b: HostVpn) =>
+  a.program === b.program && a.interface === b.interface;
+
+/**
+ * The interfaces an automatic connection keeps reachable: only VPNs the user
+ * has seen and left so, since nobody is there to see a new one.
+ */
+export function wantedUnattended(
+  host: HostNetwork | null,
+  blocked: BlockedVpns,
+  known: readonly KnownVpn[],
+  supported: boolean,
+): string[] {
+  const vpns = (host?.vpns ?? []).filter((vpn) =>
+    known.some((other) => other.reachable && sameVpn(other, vpn)),
+  );
+  return wantedVpns(otherVpns(host && { ...host, vpns }, blocked, supported));
+}
 
 /** The interfaces a session, running or next, keeps reachable. */
 export const reachableVpns = (vpns: readonly OtherVpn[]) =>

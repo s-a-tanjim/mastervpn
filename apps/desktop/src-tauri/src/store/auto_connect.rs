@@ -4,19 +4,47 @@ use super::{CredentialStore, ProfileStore, database_error};
 use crate::network_identity::Identity;
 use mastervpn_core::{
     model::{
-        AutoConnectInput, AutoConnectSettings, AutoConnectTraffic, ProfileSummary, Protocol,
-        TrustedNetwork,
+        AutoConnectInput, AutoConnectSettings, AutoConnectTraffic, KnownVpn, ProfileSummary,
+        Protocol, TrustedNetwork,
     },
+    other_vpn::valid_interface,
     policy::MAX_DESTINATIONS,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeSet, net::IpAddr};
 
-const MAX_TRUSTED_NETWORKS: u32 = 64;
+const MAX_TRUSTED_NETWORKS: usize = 64;
+const MAX_KNOWN_VPNS: u32 = 256;
 const NONE_CHOSEN: &str = "Choose a profile to connect automatically first.";
 const DAMAGED: &str =
     "The stored auto-connect settings are damaged. Choose the profile again in Settings.";
 
+/// The tables of schema 5. Nothing replaced here has to survive: version 4
+/// stored trusted networks without the kind of link, so none of them provably
+/// meets today's rule.
+pub(super) fn create_later_tables(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "DROP TABLE trusted_networks;
+        CREATE TABLE trusted_networks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('wired', 'wifi')),
+            network_id TEXT NOT NULL,
+            gateway_mac TEXT NOT NULL,
+            UNIQUE(kind, network_id, gateway_mac)
+        );
+        CREATE TABLE known_vpns (
+            program TEXT NOT NULL,
+            interface TEXT NOT NULL,
+            reachable INTEGER NOT NULL,
+            PRIMARY KEY(program, interface)
+        );
+        PRAGMA user_version = 5;",
+    )
+    .map_err(database_error)
+}
+
+/// The tables of schema 4.
 /// `slot` keeps it to one profile; deleting that profile clears the row.
 /// `approved_names` is the JSON list the standing approval covers.
 pub(super) fn create_tables(db: &Connection) -> Result<(), String> {
@@ -149,6 +177,7 @@ impl<V: CredentialStore> ProfileStore<V> {
             destinations: serde_json::from_str(&destinations).map_err(|_| DAMAGED)?,
             allow_lan,
             stay_off_trusted,
+            known_vpns: self.known_vpns()?,
             block: None,
         }))
     }
@@ -235,25 +264,27 @@ impl<V: CredentialStore> ProfileStore<V> {
             .map_err(database_error)
     }
 
+    /// Trusts every network this computer is on, or none.
     pub fn trust_network(&mut self, network: &Identity) -> Result<(), String> {
-        let gateway = network
-            .gateway
-            .ok_or("This network's router could not be recognised, so it cannot be trusted.")?;
-        let count: u32 = self
-            .db
-            .query_row("SELECT COUNT(*) FROM trusted_networks", [], |r| r.get(0))
-            .map_err(database_error)?;
-        if count >= MAX_TRUSTED_NETWORKS && !self.is_trusted(network)? {
-            return Err("Remove a trusted network before adding another.".into());
-        }
-        self.db
-            .execute(
-                "INSERT INTO trusted_networks (name, network_id, gateway_mac) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(network_id, gateway_mac) DO UPDATE SET name = excluded.name",
-                params![network.name, network.id, gateway.to_string()],
+        let keys = network.trust_keys().map_err(
+            |_| "This network cannot be told from an imitation, so it cannot be trusted.",
+        )?;
+        let tx = self.db.transaction().map_err(database_error)?;
+        for (key, uplink) in keys.iter().zip(&network.uplinks) {
+            tx.execute(
+                "INSERT INTO trusted_networks (name, kind, network_id, gateway_mac) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(kind, network_id, gateway_mac) DO UPDATE SET name = excluded.name",
+                params![uplink.name, key.kind, key.id, key.gateway],
             )
             .map_err(database_error)?;
-        Ok(())
+        }
+        let count: usize = tx
+            .query_row("SELECT COUNT(*) FROM trusted_networks", [], |r| r.get(0))
+            .map_err(database_error)?;
+        if count > MAX_TRUSTED_NETWORKS {
+            return Err("Remove a trusted network before adding another.".into());
+        }
+        tx.commit().map_err(database_error)
     }
 
     pub fn forget_network(&mut self, id: u32) -> Result<(), String> {
@@ -263,19 +294,90 @@ impl<V: CredentialStore> ProfileStore<V> {
         Ok(())
     }
 
-    /// Both the identifier and the gateway's hardware address must match the
-    /// same saved network; one that is unknown matches nothing.
+    /// Kind, identifier and gateway of every uplink must match one saved
+    /// network; one that is unknown matches nothing.
     pub fn is_trusted(&self, network: &Identity) -> Result<bool, String> {
-        let Some(gateway) = network.gateway else {
+        let Ok(keys) = network.trust_keys() else {
             return Ok(false);
         };
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM trusted_networks WHERE network_id = ?1 AND gateway_mac = ?2)",
-                params![network.id, gateway.to_string()],
-                |r| r.get(0),
-            )
-            .map_err(database_error)
+        for key in &keys {
+            let saved: bool = self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM trusted_networks WHERE kind = ?1 AND network_id = ?2 AND gateway_mac = ?3)",
+                    params![key.kind, key.id, key.gateway],
+                    |r| r.get(0),
+                )
+                .map_err(database_error)?;
+            if !saved {
+                return Ok(false);
+            }
+        }
+        Ok(!keys.is_empty())
+    }
+
+    fn known_vpns(&self) -> Result<Vec<KnownVpn>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT program, interface, reachable FROM known_vpns")
+            .map_err(database_error)?;
+        let rows = statement
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(database_error)?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (program, interface, reachable) = row.map_err(database_error)?;
+            // One that does not read is one the user has not seen.
+            if let Ok(program) = serde_json::from_str(&program) {
+                found.push(KnownVpn {
+                    program,
+                    interface,
+                    reachable,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Records VPNs the window shows and returns those it had never shown.
+    /// An earlier choice stays.
+    pub fn note_vpns(&mut self, vpns: Vec<KnownVpn>) -> Result<Vec<KnownVpn>, String> {
+        let known = self.known_vpns()?;
+        let new: Vec<_> = vpns
+            .into_iter()
+            .filter(|vpn| {
+                !known
+                    .iter()
+                    .any(|old| old.program == vpn.program && old.interface == vpn.interface)
+            })
+            .collect();
+        for vpn in &new {
+            self.set_vpn(vpn)?;
+        }
+        Ok(new)
+    }
+
+    /// The user's choice for one VPN.
+    pub fn set_vpn(&mut self, vpn: &KnownVpn) -> Result<(), String> {
+        if !valid_interface(&vpn.interface) {
+            return Err("This VPN's interface name is not supported.".into());
+        }
+        let program =
+            serde_json::to_string(&vpn.program).map_err(|_| "Could not encode the VPN.")?;
+        let tx = self.db.transaction().map_err(database_error)?;
+        tx.execute(
+            "INSERT INTO known_vpns VALUES (?1, ?2, ?3)
+             ON CONFLICT(program, interface) DO UPDATE SET reachable = excluded.reachable",
+            params![program, vpn.interface, vpn.reachable],
+        )
+        .map_err(database_error)?;
+        // Interface names can change with every start; a forgotten one is blocked.
+        tx.execute(
+            "DELETE FROM known_vpns WHERE rowid NOT IN (SELECT rowid FROM known_vpns ORDER BY rowid DESC LIMIT ?1)",
+            [MAX_KNOWN_VPNS],
+        )
+        .map_err(database_error)?;
+        tx.commit().map_err(database_error)
     }
 }
 

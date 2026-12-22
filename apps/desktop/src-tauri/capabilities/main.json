@@ -5,7 +5,7 @@
   "windows": ["main"],
   "permissions": [
     "allow-take-tray-action",
-    "allow-notify-auto-connect-failed",
+    "allow-notify-auto-connect",
     "allow-close-to-tray",
     "allow-set-close-to-tray",
     "allow-open-at-login",
@@ -19,6 +19,9 @@
     "allow-trust-current-network",
     "allow-forget-network",
     "allow-surface-window",
+    "allow-window-hidden",
+    "allow-note-other-vpns",
+    "allow-set-other-vpn",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "allow-request-desktop-quit",
