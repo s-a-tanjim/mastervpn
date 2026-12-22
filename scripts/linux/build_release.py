@@ -125,6 +125,7 @@ def merge(controller_deb, desktop_deb, output, epoch):
         (root / 'DEBIAN/md5sums').write_text('\n'.join(sorted(sums, key=lambda line: line.split(None, 1)[1])) + '\n')
         depends = [item.strip() for field in (controller_fields, desktop_fields)
                    for item in field.get('Depends', '').split(',') if item.strip()]
+        others = [name for name in controller_fields['Conflicts'].split(', ') if name != PACKAGE]
         description = controller_fields['Description'].split('\n', 1)[1]
         control = [
             ('Package', PACKAGE),
@@ -138,9 +139,9 @@ def merge(controller_deb, desktop_deb, output, epoch):
             ('Depends', ', '.join(dict.fromkeys(depends))),
             # The IKEv2, L2TP and PPTP helpers: named in the app, never pulled in.
             *([('Suggests', controller_fields['Suggests'])] if 'Suggests' in controller_fields else []),
-            # The earlier two-package layout: apt removes those before installing this.
-            ('Conflicts', f"{controller_fields['Package']}, {desktop_fields['Package']}, {controller_fields['Conflicts']}"),
-            ('Replaces', controller_fields['Replaces']),
+            # The controller-only package, and the earlier separate desktop package.
+            ('Conflicts', ', '.join([controller_fields['Package'], desktop_fields['Package'], *others])),
+            ('Replaces', ', '.join([controller_fields['Package'], *others])),
             ('Description', 'MasterVPN desktop app and connection controller\n'
                             ' The MasterVPN app for WireGuard, OpenVPN, IKEv2, L2TP and PPTP\n'
                             ' profiles, with the controller it uses to change networking.\n .\n' + description),

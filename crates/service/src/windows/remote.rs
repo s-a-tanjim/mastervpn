@@ -41,6 +41,7 @@ use super::{
 };
 use crate::{
     executor::Depth,
+    latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
     other_vpns::Yield,
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
@@ -112,8 +113,7 @@ fn policy(config: &RemoteAccessConfiguration, server: IpAddr, others: Others) ->
     }
 }
 
-/// The connected interface and what was routed over it.
-/// The connected interface. Field order is drop order: the forwarder, which
+/// The connected interface and what was routed over it. Field order is drop order: the forwarder, which
 /// relays through the link, stops first.
 struct Link {
     forwarder: Option<Forwarder<WinHost>>,
@@ -121,6 +121,8 @@ struct Link {
     priming: Option<JoinHandle<()>>,
     luid: NET_LUID_LH,
     routes: Vec<IpNet>,
+    /// Measures latency to the tunnel's DNS servers.
+    latency: Option<Probe>,
 }
 
 impl Drop for Link {
@@ -456,6 +458,7 @@ impl WindowsRemote {
             .map_err(|_| FailureCode::ProtectionLost)?;
         let priming = self.domains.clone().map(names::prime);
         self.link = Some(Link {
+            latency: Probe::start(adapter.index, &servers),
             forwarder,
             priming,
             luid,
@@ -536,7 +539,11 @@ impl WindowsRemote {
             received_bytes: self.received.advance(received),
             sent_bytes: self.sent.advance(sent),
             handshake: None,
-            latency: None,
+            latency: self
+                .link
+                .as_ref()
+                .and_then(|link| link.latency.as_ref())
+                .and_then(Probe::latest),
             direct: None,
         })
     }

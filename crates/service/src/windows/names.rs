@@ -292,7 +292,7 @@ impl Host for WinHost {
 
 /// Binds a socket's outgoing traffic to one interface. IPv4 takes the index
 /// in network byte order, IPv6 in host order.
-pub(super) fn bind_to_index(socket: RawSock, index: u32, ipv6: bool) -> io::Result<()> {
+pub(crate) fn bind_to_index(socket: RawSock, index: u32, ipv6: bool) -> io::Result<()> {
     let (level, option, value) = if ipv6 {
         (IPPROTO_IPV6, IPV6_UNICAST_IF, index)
     } else {

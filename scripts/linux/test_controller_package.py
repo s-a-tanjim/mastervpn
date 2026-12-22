@@ -73,7 +73,8 @@ class NetworkArchive(unittest.TestCase):
             self.assertEqual(link.linkname, 'remote-hook')
         control = self.control['control'][1].decode()
         self.assertIn('Package: mastervpn-controller\n', control)
-        self.assertIn('Conflicts: mastervpn-controller-dev\n', control)
+        for relation in ('Conflicts', 'Replaces'):
+            self.assertIn(f'{relation}: mastervpn, mastervpn-controller-dev\n', control)
         self.assertIn('Suggests: charon-systemd, ', control)
         self.assertIn('xl2tpd, ppp, pptp-linux\n', control)
         self.assertNotIn('Recommends:', control)
@@ -248,6 +249,8 @@ class Maintenance(unittest.TestCase):
         self.env = {**os.environ, 'PATH': str(self.commands) + ':' + os.environ['PATH'],
                     'TEST_LOG': str(self.log), 'TEST_STATE': 'inactive', 'TEST_RESULT': '0'}
         self.source = (package.ROOT / 'packaging/linux/maintenance.sh').read_text()
+        # Never this computer's own package database.
+        self.owned_by('')
 
     def shell(self, source, *args):
         return subprocess.run(['sh', '-eu', '-c', self.source + '\n' + source, 'policy', *map(str, args)],
@@ -385,6 +388,93 @@ class Maintenance(unittest.TestCase):
             self.assertTrue(path.is_symlink())
             path.unlink()
 
+    def owned_by(self, answer):
+        """What dpkg-query says about the controller's path; empty for no owner."""
+        query = self.commands / 'dpkg-query'
+        query.write_text('#!/bin/sh\n[ -n "%s" ] || exit 1\nprintf "%%s: %%s\\n" "%s" "$2"\n' % (answer, answer))
+        query.chmod(0o755)
+
+    def test_a_package_switch_passes_files_and_masks_the_packages_left(self):
+        check = 'require_no_manual_install "$1"'
+        binary = self.root / 'usr/lib/mastervpn/mastervpn-service'
+        binary.parent.mkdir(parents=True)
+        binary.write_text('controller')
+        for owner, accepted in (('mastervpn', True), ('mastervpn-controller', True),
+                                ('mastervpn-controller-dev', True), ('', False), ('another-package', False),
+                                ('mastervpn-controller, another-package', False)):
+            with self.subTest(owner=owner):
+                self.owned_by(owner)
+                self.assertEqual(self.shell(check, self.root).returncode == 0, accepted)
+        binary.unlink()
+        # The mask deb-systemd-helper records, never an administrator's or a real unit.
+        unit = self.root / 'etc/systemd/system/mastervpn.service'
+        unit.parent.mkdir(parents=True)
+        unit.symlink_to('/dev/null')
+        self.assertNotEqual(self.shell(check, self.root).returncode, 0)
+        record = self.root / 'var/lib/systemd/deb-systemd-helper-masked/mastervpn.service'
+        record.parent.mkdir(parents=True)
+        record.write_text('')
+        self.assertEqual(self.shell(check, self.root).returncode, 0)
+        unit.unlink()
+        unit.symlink_to('/opt/mastervpn.service')
+        self.assertNotEqual(self.shell(check, self.root).returncode, 0)
+        unit.unlink()
+        unit.write_text('[Service]')
+        self.assertNotEqual(self.shell(check, self.root).returncode, 0)
+
+    def test_only_a_replacement_by_a_networking_package_keeps_lockdown_untouched(self):
+        for arguments, expected in ((('remove', 'in-favour', 'mastervpn', '1'), True),
+                                    (('remove', 'in-favour', 'mastervpn-controller', '1'), True),
+                                    (('remove', 'in-favour', 'mastervpn-controller-dev', '1'), False),
+                                    (('remove', 'in-favour', 'another-package', '1'), False),
+                                    (('remove',), False), (('upgrade', '1'), False)):
+            with self.subTest(arguments=arguments):
+                result = self.shell('replaced_by_other_package "$@"', *arguments)
+                self.assertEqual(result.returncode == 0, expected)
+
+    def test_apt_hands_lockdown_to_the_next_package_within_one_run_only(self):
+        state = self.root / 'state'
+        state.mkdir(mode=0o700)
+        setting = state / 'lockdown.json'
+        # The controller is not installed here: a stand-in records the call.
+        source = self.source.replace('/usr/lib/mastervpn/mastervpn-service lockdown restore', 'systemctl restore')
+        self.assertNotEqual(source, self.source)
+        script = self.directory / 'script'
+        script.write_text(source + '\n"$1" "$2"\n')
+        def run(*steps):
+            # One dpkg stand-in per step, all started by one apt stand-in.
+            commands = '\n'.join(f'sh -c \'sh -eu "$1" {step} "$2"; exit $?\' dpkg "$1" "$2"' for step in steps)
+            result = subprocess.run(['sh', '-euc', commands + '\n:', 'apt', str(script), str(state)],
+                                    capture_output=True, text=True, timeout=15, env=self.env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, '')
+        forget = lambda: setting.unlink(missing_ok=True)
+        setting.write_text('{"allowLan":true}')
+        setting.chmod(0o600)
+        run('hand_over_lockdown')
+        self.assertEqual((state / 'switch').stat().st_mode & 0o7777, 0o700)
+        forget()
+        # Another run: an ordinary removal followed by a later installation.
+        run('take_over_lockdown')
+        self.assertFalse(setting.exists())
+        self.assertFalse((state / 'switch').exists())
+        self.assertFalse(self.log.exists())
+        # The same run, with the removal's `lockdown off` between the two.
+        setting.write_text('{"allowLan":true}')
+        setting.chmod(0o600)
+        script.write_text(source + f'\n"$1" "$2"\n[ "$1" != hand_over_lockdown ] || rm -f "{setting}"\n')
+        run('hand_over_lockdown', 'take_over_lockdown')
+        self.assertEqual(setting.read_text(), '{"allowLan":true}')
+        self.assertEqual(setting.stat().st_mode & 0o7777, 0o600)
+        self.assertFalse((state / 'switch').exists())
+        self.assertEqual(self.log.read_text(), 'systemctl restore\n')
+        # Lockdown off: nothing to hand over.
+        forget()
+        self.log.unlink()
+        run('hand_over_lockdown', 'take_over_lockdown')
+        self.assertEqual(list(state.iterdir()), [])
+        self.assertFalse(self.log.exists())
+
     def test_lifecycle_dispatch_cannot_bypass_guard_on_upgrade_fallback(self):
         # Test script dispatch separately; real filesystem/manager checks above
         # exercise the same functions with harmless private paths.
@@ -393,6 +483,7 @@ begin_maintenance() { printf 'guard %s\n' "$*" >> "$TEST_LOG"; return "$TEST_RES
 finish_maintenance() { printf 'finish %s\n' "$*" >> "$TEST_LOG"; }
 require_no_manual_install() { printf 'manual %s\n' "$*" >> "$TEST_LOG"; }
 require_upgrade_coordination() { :; }
+packaged_controller() { return 1; }
 reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
 '''
         for name, modes in {'preinst': ('install', 'upgrade'),
@@ -431,7 +522,9 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
         rm.chmod(0o755)
         functions = ("reload_manager() { printf 'reload\\n' >> \"$TEST_LOG\"; }\n"
                      "finish_maintenance() { printf 'finish %s\\n' \"$*\" >> \"$TEST_LOG\"; }\n")
+        functions += 'packaged_controller() { return "$TEST_RESULT"; }\n'
         source = functions + (package.ROOT / 'packaging/linux/network-postrm').read_text()
+        self.env['TEST_RESULT'] = '1'
         cases = {'remove': ['deb-systemd-helper mask mastervpn.service',
                             'deb-systemd-helper mask mastervpn-lockdown.service', 'reload', 'finish /run'],
                  'purge': ['deb-systemd-helper purge mastervpn.service',
@@ -445,6 +538,15 @@ reload_manager() { printf 'reload\n' >> "$TEST_LOG"; }
                 result = self.shell(source, mode)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.log.read_text().splitlines(), expected)
+        # Another MasterVPN package installed the controller since: its units,
+        # lockdown setting and maintenance marker stay.
+        self.env['TEST_RESULT'] = '0'
+        for name in ('postrm', 'network-postrm'):
+            for mode in cases:
+                self.log.write_text('')
+                result = self.shell(functions + (package.ROOT / 'packaging/linux' / name).read_text(), mode)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.log.read_text(), '')
         # The controller's state directory is the one purge removes.
         self.assertIn('pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";',
                       (package.ROOT / 'crates/service/src/lockdown.rs').read_text())

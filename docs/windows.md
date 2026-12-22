@@ -12,9 +12,11 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Routes, DNS | IP Helper routes on the tunnel LUID (metric 0); `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
-| State, log | `%ProgramData%\MasterVPN`: `session.json`, `service.log` (rotated at 4 MiB) |
+| State, log | `%ProgramData%\MasterVPN`: `session.json`, `service.log` (rotated at 4 MiB); a copy in the [Event Log](#event-log) |
+| Latency | The Linux probe (`crates/service/src/latency.rs`): a `. NS` query to the session's DNS server every 5 s from a socket bound to the tunnel's interface (`IP_UNICAST_IF`) |
+| Sleep and wake | A resume (`SERVICE_CONTROL_POWEREVENT`) runs every session's full check and the standing guard's check at once |
 
-Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted. Not built: Event Log, sleep/wake handling beyond the periodic check, latency statistics.
+Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN, IKEv2, L2TP and PPTP; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
 
 ## Authorization
 
@@ -96,13 +98,34 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Uninstall** runs `mastervpn-service.exe windows-restore-networking`; failure rolls it back. Administrators can run it any time.
 - **Data directory** (SYSTEM and Administrators only) is opened without following reparse points. A planted or foreign-owned object is renamed `MasterVPN.untrusted-<uuid>`; after three, the service refuses to start.
 
+## Event Log
+
+The records of `service.log`, except debug ones, also go to the **Application** log under the source `MasterVPN`, one event each: the message is `<part>: <text>`, the level Information, Warning or Error.
+
+| Event ID | Part of the service |
+| --- | --- |
+| 100 | `service`: start, stop, resume from sleep |
+| 200 | `session`: connection state changes |
+| 300 | `engine`, `tunnel` |
+| 400 | `lockdown` |
+| 500 | `request`: commands over the pipe |
+| 900 | anything else |
+
+- Every signed-in user can read the Application log, and write to it under any source. So IP addresses are replaced with `<address>`, and `service.log`, for administrators only, is the record to trust.
+- The MSI registers the source and removes it on uninstall. The service never registers it: without it, as in a run from a build directory, only `service.log` is written.
+- A slow or stopped Event Log service costs events, never time: a thread with a queue of 256 records writes them.
+
+```powershell
+Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'MasterVPN' } -MaxEvents 50
+```
+
 ## OpenVPN
 
 The Linux Core adapter (`experiments/openvpn`), built with MSVC and static OpenSSL, without Core's own Windows TUN. The service binds Core's socket with `IP_UNICAST_IF` to the interface `GetBestRoute2` picks for the server, checks the pushed settings against the selection, creates the Wintun adapter, sets addresses, routes and DNS, permits it, and lends the session to Core. Connected follows a check of guard, routes and binding. A CRV1 challenge is answered as on Linux: the asking handle is joined with its challenge kept, the adapter is removed under the guard, and the answer goes to a fresh handle; failures after a challenge end the session. A reconnect inside the engine ends the attempt; the executor retries.
 
 ## Packaging
 
-- `packaging/windows/service-fragment.wxs` adds the service (auto start, restart on failure, depends on BFE and NSI), the three DLLs, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI. Component GUIDs are fixed; never change them.
+- `packaging/windows/service-fragment.wxs` adds the service (auto start, restart on failure, depends on BFE and NSI), the three DLLs, the Event Log source, the uninstall restore step and the upgrade refusal to Tauri's WiX v3 MSI. Component GUIDs are fixed; never change them.
 - `packaging/windows/build-installer.ps1` fetches WireGuardNT 1.1 and Wintun 0.14.1 by SHA-256 and checks their signatures, builds the OpenVPN DLL (`build-openvpn.ps1`, pinned vcpkg, `x64-windows-static`), rejects VC++ runtime imports, and writes `target\release-artifacts\mastervpn-<version>-windows-x64.msi`. It signs only with `MASTERVPN_SIGN_CERT_SHA1` and `MASTERVPN_TIMESTAMP_URL`; otherwise the MSI ships unsigned.
 - DLLs load only from beside the service (`dll.rs`); other libraries only from System32.
 - `scripts/install.ps1` installs the latest release MSI after checking `SHA256SUMS`.
@@ -125,7 +148,7 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 3. Names: learned routes across network changes.
 4. DNS: OS DoH. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
 5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
-6. Service lifecycle, sleep/wake, data-directory planting.
+6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting.
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
 9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.

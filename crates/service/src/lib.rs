@@ -11,8 +11,14 @@ mod bootstrap;
 mod changes;
 #[cfg(networked)]
 mod clock;
+/// What a record becomes in the Windows Event Log, tested on every host.
+#[cfg(any(windows, test))]
+mod event_log;
 #[cfg(networked)]
 mod executor;
+/// Tunnel latency, on the platforms that report it.
+#[cfg(any(target_os = "linux", windows))]
+mod latency;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(networked)]

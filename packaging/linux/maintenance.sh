@@ -178,9 +178,33 @@ finish_maintenance() {
     # Keep startup.lock forever within this boot: unlinking it would split ownership.
 }
 
+packaged_controller() {
+    # The controller at its installed path belongs to a MasterVPN package. While
+    # one package replaces another, dpkg runs scripts of the package being
+    # installed before it deletes the other's files, and the other way round.
+    present "$1/usr/lib/mastervpn/mastervpn-service" || return 1
+    owner=$(dpkg-query --search /usr/lib/mastervpn/mastervpn-service 2>/dev/null) || return 1
+    case ${owner%%: *} in
+        mastervpn|mastervpn-controller|mastervpn-controller-dev) ;;
+        *) return 1 ;;
+    esac
+}
+
+removal_mask() {
+    # The mask a removed package leaves until its purge. deb-systemd-helper
+    # records its own masks, so an administrator's is told apart and kept.
+    [ -L "$1/etc/systemd/system/mastervpn.service" ] &&
+        [ "$(readlink "$1/etc/systemd/system/mastervpn.service")" = /dev/null ] &&
+        [ -f "$1/var/lib/systemd/deb-systemd-helper-masked/mastervpn.service" ]
+}
+
 require_no_manual_install() {
     for name in usr/lib/mastervpn/mastervpn-service etc/systemd/system/mastervpn.service etc/systemd/system/mastervpn.service.d; do
         if present "$1/$name"; then
+            case $name in
+                */mastervpn-service) ! packaged_controller "$1" || continue ;;
+                */mastervpn.service) ! removal_mask "$1" || continue ;;
+            esac
             printf '%s\n' 'An unmanaged MasterVPN installation exists. Migrate it explicitly before installing this package.' >&2
             return 1
         fi
@@ -201,6 +225,43 @@ require_upgrade_coordination() {
             *) printf '%s\n' 'The old controller lacks startup coordination. Stop and runtime-mask mastervpn.service before upgrading; unmask it explicitly after successful configuration.' >&2; return 1 ;;
         esac
     fi
+}
+
+replaced_by_other_package() {
+    # prerm's arguments: dpkg itself replaces this package with the other one
+    # that carries lockdown.
+    [ "$1" = remove ] && [ "${2:-}" = in-favour ] || return 1
+    case ${3:-} in mastervpn|mastervpn-controller) ;; *) return 1 ;; esac
+}
+
+package_run() {
+    # Names the program that started dpkg, by process, start time and boot. apt
+    # starts dpkg several times in one run.
+    runner=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$PPID/status") || return 1
+    started=$(sed 's/.*) //' "/proc/$runner/stat" | cut -d ' ' -f 20) || return 1
+    [ -n "$started" ] || return 1
+    printf '%s %s %s\n' "$(cat /proc/sys/kernel/random/boot_id)" "$runner" "$started"
+}
+
+hand_over_lockdown() {
+    # apt removes the old package completely before it unpacks the new one, and
+    # tells neither. Keep a copy of the lockdown setting that only a package
+    # configured in the same run takes over; after any other removal it is void.
+    rm -rf -- "$1/switch"
+    present "$1/lockdown.json" || return 0
+    (umask 077; mkdir -- "$1/switch"; package_run > "$1/switch/run") &&
+        cp -pP -- "$1/lockdown.json" "$1/switch/lockdown.json"
+}
+
+take_over_lockdown() {
+    present "$1/switch" || return 0
+    if ! present "$1/lockdown.json" && present "$1/switch/lockdown.json" &&
+        run=$(package_run) && [ "$run" = "$(cat "$1/switch/run")" ]; then
+        mv -- "$1/switch/lockdown.json" "$1/lockdown.json"
+        /usr/lib/mastervpn/mastervpn-service lockdown restore ||
+            printf '%s\n' 'Blocking traffic without VPN could not start yet; mastervpn.service tries again.' >&2
+    fi
+    rm -rf -- "$1/switch"
 }
 
 reload_manager() {

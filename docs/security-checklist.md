@@ -110,6 +110,8 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 - **GRD-16** On macOS the standing anchor sorts after the session's under `com.apple/`, so the session's `quick` rules always decide first. Its passes keep no state, except root's lookups, so a pause or a split session leaves no state that outlives it. It holds its own pf reference, taken again by each daemon run so a token from before a reboot never stands in for it.
 - **GRD-17** Another VPN passes the session's guard only if the user left it reachable, the request names its interface and the controller itself recognises it as another program's tunnel; an unrecognised name refuses Connect. It passes only on that interface and to the networks pinned at Connect; everything else through any other VPN found at Connect is dropped, in split mode too; one started later gets no pass. A Tailscale whose routes add up to an eighth of either family's Internet refuses Connect as an exit node does, and no other VPN with that much, or with more than 1024 networks, can be reachable. Only Tailscale's outer packets pass outside the tunnel, never to DNS ports, and not on macOS. What refuses Connect (an exit node, on macOS any VPN that carries the Internet, or software that answers every name) also ends a running session, guard kept. Other changes while connected are reported and widen nothing, and the standing guard has no exception. What "found" and the passes match: LNX-3, WIN-5, MAC-3.
 
+- **GRD-18** A switch between the Linux packages keeps lockdown on. When dpkg replaces the package itself, the standing guard holds throughout. apt removes the old package first, so removal turns lockdown off (GRD-14), and only a package configured in the same run of apt puts the setting and guard back; no later installation does.
+
 ## 8. DNS
 
 Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service/src/wireguard/dns.rs`, `crates/core/src/domain.rs`, and each platform's `net.rs` or `dynamic_store.rs`.
@@ -142,6 +144,8 @@ Look in `crates/core/src/connection`, and in `crates/service/src`: `executor.rs`
 - **LIF-4** One session at a time, bound to its owner and profile revision. Stale callbacks are dropped, and a failed cleanup stops retries.
 - **LIF-5** Retries are bounded with back-off and never resend credentials after a rejected sign-in. Prompt deadlines count suspended time.
 - **LIF-6** Install and upgrade are refused while a session or retained guard exists. Uninstall restores networking first, removes only MasterVPN's objects, and deletes nothing if the restore fails.
+- **LIF-7** A resume from sleep runs the full check (guard, routes, DNS, tunnel) at once on Windows and macOS, and within the periodic check's 5 s on Linux. It changes nothing itself: a failed check takes the usual path, with the guard kept.
+- **LIF-8** The two Linux packages that carry the controller replace each other only while no session is journaled. A package takes over only files dpkg knows as another MasterVPN package's and the unit mask such a package left; a hand-made unit, override or binary, or an administrator's mask, is refused. Removing or purging the replaced package touches nothing of the one in use.
 
 ## 11. Desktop app
 
@@ -160,8 +164,9 @@ Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `
 ## 12. Logs and diagnostics
 
 - **LOG-1** Logs and the diagnostics report are built from an allow-list: no secret, raw profile, request body or server prompt.
-- **LOG-2** Service logs are readable by root or Administrators only, rotated, and written with control characters in untrusted text neutralised.
+- **LOG-2** Service log files are readable by root or Administrators only, rotated, and written with control characters in untrusted text neutralised.
 - **LOG-3** Lab and debug entry points (`serve-lab`, `*-lab`, `--allow-uid`, test transports) are unreachable over IPC, and no package, unit or installer starts them.
+- **LOG-4** The Windows Event Log, which any signed-in user can read, gets the same records without IP addresses, each as one insertion string of a lone `%1` message with nothing left in it to expand. Only the installer registers the source, under a key that administrators and SYSTEM alone can write; writing events never delays the service.
 
 ## 13. Build and release
 

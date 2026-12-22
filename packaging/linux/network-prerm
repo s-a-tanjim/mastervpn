@@ -4,8 +4,11 @@ case "${1:-}" in
         stop_idle_service /run
         begin_maintenance /run
         # Removal must not leave traffic blocked with nothing to unblock it.
-        # Upgrades keep lockdown, and its guard holds while they run.
-        if [ "$1" = remove ]; then
+        # Upgrades and a switch to the other package by dpkg keep lockdown, and
+        # its guard holds while they run.
+        if [ "$1" = remove ] && ! replaced_by_other_package "$@"; then
+            hand_over_lockdown /var/lib/mastervpn ||
+                printf '%s\n' 'The setting for blocking traffic without VPN could not be kept for a package switch.' >&2
             /usr/lib/mastervpn/mastervpn-service lockdown off --offline || {
                 printf '%s
 ' 'Could not turn off blocking traffic without VPN. Run: mastervpn-service lockdown off' >&2

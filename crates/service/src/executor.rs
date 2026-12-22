@@ -22,7 +22,7 @@ pub(crate) enum Depth {
 }
 
 /// A full policy check runs at least this often while connected, and at once
-/// after any kernel, resolver or firewall change notice.
+/// after any kernel, resolver or firewall change notice or a resume from sleep.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(5);
 /// Guard reads while a retry or an authentication answer is pending.
 const GUARD_CHECK: Duration = Duration::from_secs(1);
@@ -201,6 +201,9 @@ pub(crate) struct Executor<P: Platform> {
     changes: Option<watch::Receiver<()>>,
     resolver_changes: Option<watch::Receiver<()>>,
     firewall_changes: Option<watch::Receiver<()>>,
+    /// Resumes from sleep, where the system reports them (Windows). macOS
+    /// notices them among `changes`.
+    resumes: Option<watch::Receiver<()>>,
 }
 
 struct State<C> {
@@ -391,6 +394,7 @@ impl<P: Platform> Executor<P> {
                 changes: None,
                 resolver_changes: None,
                 firewall_changes: None,
+                resumes: None,
             },
         ))
     }
@@ -412,14 +416,16 @@ impl<P: Platform> Executor<P> {
         self.run().await
     }
 
-    /// Interface, address and route changes request an immediate full check;
-    /// the heartbeat covers everything else (including filter edits).
+    /// Interface, address and route changes and a resume from sleep request an
+    /// immediate full check; the heartbeat covers everything else (including
+    /// filter edits).
     #[cfg(windows)]
     pub async fn run_with_network_changes(mut self) -> ConnectionSnapshot {
         let monitor = crate::windows::changes::Monitor::start().ok();
         self.changes = monitor
             .as_ref()
             .map(crate::windows::changes::Monitor::changes);
+        self.resumes = Some(crate::windows::changes::resumes());
         self.run().await
     }
 
@@ -444,6 +450,7 @@ impl<P: Platform> Executor<P> {
             mut changes,
             mut resolver_changes,
             mut firewall_changes,
+            mut resumes,
         } = self;
         let mut next: Option<Effect> = None;
         let mut closing = false;
@@ -452,9 +459,9 @@ impl<P: Platform> Executor<P> {
         let mut observation = tokio::time::interval(Duration::from_secs(1));
         observation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let (attempt, action, notified) = if let Some(effect) = next.take() {
+            let (attempt, action, reason) = if let Some(effect) = next.take() {
                 state.attempt = Some(effect.attempt);
-                (effect.attempt, Some(effect.action), false)
+                (effect.attempt, Some(effect.action), Reason::Timer)
             } else {
                 if closing {
                     return state.snapshot();
@@ -470,24 +477,30 @@ impl<P: Platform> Executor<P> {
                         continue;
                     }
                     _ = observation.tick(), if inspect => {
-                        (state.attempt.unwrap(), None, false)
+                        (state.attempt.unwrap(), None, Reason::Timer)
                     }
                     _ = crate::changes::changed(&mut changes), if inspect => {
-                        (state.attempt.unwrap(), None, true)
+                        (state.attempt.unwrap(), None, Reason::Change)
                     }
                     _ = crate::changes::changed(&mut resolver_changes), if inspect => {
-                        (state.attempt.unwrap(), None, true)
+                        (state.attempt.unwrap(), None, Reason::Change)
                     }
                     _ = crate::changes::changed(&mut firewall_changes), if inspect => {
-                        (state.attempt.unwrap(), None, true)
+                        (state.attempt.unwrap(), None, Reason::Change)
+                    }
+                    _ = crate::changes::changed(&mut resumes) => {
+                        // With nothing to check, the resume is over.
+                        if !inspect { continue; }
+                        (state.attempt.unwrap(), None, Reason::Resume)
                     }
                 }
             };
-            let depth = if notified || checked.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
-                Depth::Full
-            } else {
-                Depth::Counters
-            };
+            let depth =
+                if reason != Reason::Timer || checked.is_none_or(|at| at.elapsed() >= HEARTBEAT) {
+                    Depth::Full
+                } else {
+                    Depth::Counters
+                };
             let config = state.config.clone();
             let snapshot = state.snapshot();
             let connected = snapshot.phase == ConnectionPhase::Connected;
@@ -547,6 +560,9 @@ impl<P: Platform> Executor<P> {
             if depth == Depth::Full || action.is_some() {
                 checked = Some(tokio::time::Instant::now());
             }
+            if reason == Reason::Resume && passed(event.as_ref()) {
+                crate::log_info!("session", "The full check after sleep passed.");
+            }
             let finished_cleanup = cleaning && replacement.is_none();
             next = if let Some(answer) = replacement
                 .as_ref()
@@ -565,6 +581,23 @@ impl<P: Platform> Executor<P> {
             }
         }
     }
+}
+
+/// Why the executor looks at an idle session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    Timer,
+    Change,
+    Resume,
+}
+
+/// Whether an idle check found nothing wrong. Without a connection there is
+/// only a guard to check, and an intact one is no event.
+fn passed(event: Option<&Event>) -> bool {
+    matches!(
+        event,
+        None | Some(Event::Observed(_) | Event::StatisticsUnavailable)
+    )
 }
 
 /// What an idle check needs to know about the session.

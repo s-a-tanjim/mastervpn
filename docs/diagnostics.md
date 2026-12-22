@@ -22,7 +22,7 @@ The WebView can only request the report text (`diagnostics_report`) and cannot c
 
 ## Controller log
 
-The controller keeps the last 2000 log records in memory; the desktop reads them from a cursor. Records never hold keys, passwords, challenge responses or profile text, but may hold addresses, so reading the log needs the same authorization as connecting. The log is not part of the report. On disk: `journalctl -u mastervpn` (Linux), `/Library/Logs/MasterVPN/service.log` (macOS).
+The controller keeps the last 2000 log records in memory; the desktop reads them from a cursor. Records never hold keys, passwords, challenge responses or profile text, but may hold addresses, so reading the log needs the same authorization as connecting. The log is not part of the report. On disk: `journalctl -u mastervpn` (Linux), `/Library/Logs/MasterVPN/service.log` (macOS), `%ProgramData%\MasterVPN\service.log` and, without IP addresses, the [Event Log](windows.md#event-log) (Windows).
 
 ## Controller maintenance on Linux
 

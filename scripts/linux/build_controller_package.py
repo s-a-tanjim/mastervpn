@@ -22,6 +22,8 @@ PACKAGE = 'mastervpn-controller-dev'
 REVISION = 'dev4'
 NETWORK_PACKAGE = 'mastervpn-controller'
 NETWORK_REVISION = 'net2'
+# The packages that install the same controller; dpkg replaces one with another.
+REPLACED = f'mastervpn, {PACKAGE}'
 NETWORK_DEPENDS = 'wireguard-tools, nftables, systemd-resolved, dbus, polkitd, iproute2'
 # IKEv2 needs charon; L2TP charon, xl2tpd and pppd; PPTP pppd and pptp. The
 # controller offers each protocol whose helpers are installed and names the
@@ -156,7 +158,7 @@ def build(binary, output, epoch, openvpn_library=None):
         size = sum(path.stat().st_size for path in root.rglob('*') if path.is_file() and not path.is_symlink() and metadata not in path.parents)
         if network:
             depends += ', ' + NETWORK_DEPENDS
-            relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {PACKAGE}\nReplaces: {PACKAGE}\n'
+            relations = f'Suggests: {NETWORK_SUGGESTS}\nConflicts: {REPLACED}\nReplaces: {REPLACED}\n'
             description = '''MasterVPN connection controller
  Runs the WireGuard, OpenVPN, IKEv2, L2TP and PPTP connection controller as a system
  service, enabled and started on installation. Users signed in at this

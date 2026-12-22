@@ -37,6 +37,7 @@ use super::{
 };
 use crate::{
     executor::Depth,
+    latency::Probe,
     liveness::{Counters, Liveness},
     names::{forwarder::Forwarder, state::DomainState},
     other_vpns::Yield,
@@ -140,6 +141,8 @@ pub struct WindowsTunnel {
     /// Handshake details from the last full check, shown between full checks.
     handshake: Option<HandshakeSample>,
     liveness: Liveness,
+    /// Measures latency to the profile's DNS servers while the adapter is up.
+    latency: Option<Probe>,
     /// The DNS forwarder, with name rules, split DNS or blocking app DNS.
     forwarder: Option<Forwarder<WinHost>>,
     /// Flushing the system's cache and looking up ruled names at connect.
@@ -160,6 +163,7 @@ impl WindowsTunnel {
             journal,
             handshake: None,
             liveness: Liveness::default(),
+            latency: None,
             forwarder: None,
             priming: None,
             directory: super::store::directory_path(),
@@ -246,6 +250,7 @@ impl WindowsTunnel {
         let library = self.library.clone().ok_or(FailureCode::EngineFailed)?;
         // A retained adapter from a failed attempt is replaced, never reused.
         self.stop_names();
+        self.latency = None;
         self.adapter = None;
         self.liveness = Liveness::default();
         self.handshake = None;
@@ -306,6 +311,9 @@ impl WindowsTunnel {
             .permit_tunnel(luid, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         self.adapter = Some(adapter);
+        self.latency = net::index_of(luid)
+            .ok()
+            .and_then(|index| Probe::start(index, &config.dns));
         if let Some(state) = &config.domains {
             self.priming = Some(names::prime(state.clone()));
         }
@@ -403,7 +411,7 @@ impl WindowsTunnel {
                 peer_count: config.wireguard.peers().len() as u32,
                 latest_unix_seconds: peers.iter().filter_map(|p| p.last_handshake).max(),
             }),
-            latency: None,
+            latency: self.latency.as_ref().and_then(Probe::latest),
             direct: None,
         })
     }
@@ -411,6 +419,7 @@ impl WindowsTunnel {
     /// Remove owned tunnel resources; keep the guard unless told to release.
     fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
         self.stop_names();
+        self.latency = None;
         // Closing the adapter removes its addresses, routes and DNS settings.
         self.adapter = None;
         // Learned direct routes are on the physical interface.

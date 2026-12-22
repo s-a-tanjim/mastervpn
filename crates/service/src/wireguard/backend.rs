@@ -45,7 +45,7 @@ pub(super) struct LinuxBackend {
     other_links: Vec<u32>,
     forwarder: Option<crate::names::forwarder::Forwarder<super::names_host::Kernel>>,
     priming: Option<JoinHandle<()>>,
-    latency: Option<super::latency::Probe>,
+    latency: Option<crate::latency::Probe>,
 }
 
 impl Drop for LinuxBackend {
@@ -612,7 +612,7 @@ impl Backend for LinuxBackend {
     fn start_latency(&mut self, policy: &GuardPolicy, index: u32) {
         self.latency = policy
             .dns()
-            .and_then(|dns| super::latency::Probe::start(index, dns.servers()));
+            .and_then(|dns| crate::latency::Probe::start(index, dns.servers()));
     }
     fn stop_latency(&mut self) {
         self.latency = None;

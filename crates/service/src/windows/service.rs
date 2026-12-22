@@ -13,6 +13,9 @@
 //! recovery actions when it stops with an error, not only when it crashes, so
 //! a failed pipe or startup restarts it like a crash does.
 //!
+//! A resume from sleep makes every session and the standing guard run their
+//! full check at once, as a network change does; the periodic checks remain.
+//!
 //! Stop and pre-shutdown stop accepting requests, end in-flight ones, and let
 //! the executor cancel and reconcile its work. They do not release traffic
 //! protection: as on Linux, only an explicit Disconnect or "Restore
@@ -35,8 +38,8 @@ use tokio::sync::watch;
 use windows_service::{
     define_windows_service,
     service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
-        ServiceStatus, ServiceType,
+        PowerEventParam, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode,
+        ServiceState, ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
@@ -55,8 +58,9 @@ pub fn run_dispatcher() -> windows_service::Result<()> {
 }
 
 fn service_main(_arguments: Vec<OsString>) {
-    // A service has no console, so records go to `service.log` once the data
-    // directory is ready (see `run_service`) and to the log buffer always.
+    // A service has no console, so records go to the Event Log, to
+    // `service.log` once the data directory is ready (see `run_service`) and
+    // to the log buffer always.
     if let Err(error) = run_service() {
         crate::log_error!("service", "The service stopped with an error: {error}");
     }
@@ -151,7 +155,20 @@ fn restart_on_error() -> windows_service::Result<()> {
     service.set_failure_actions_on_non_crash_failures(true)
 }
 
+/// Windows sends `ResumeAutomatic` on every wake, then `ResumeSuspend` once a
+/// user is there; both ask for a check, as the network may only be back by the
+/// second.
+fn resumed(event: &PowerEventParam) -> bool {
+    matches!(
+        event,
+        PowerEventParam::ResumeAutomatic
+            | PowerEventParam::ResumeSuspend
+            | PowerEventParam::ResumeCritical
+    )
+}
+
 fn run_service() -> Result<(), Box<dyn Error>> {
+    super::event_log::start();
     // Both are logged once the log file is open.
     let library_search = restrict_library_search();
     let recovery = restart_on_error();
@@ -159,6 +176,17 @@ fn run_service() -> Result<(), Box<dyn Error>> {
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Preshutdown => {
             let _ = stop.send(true);
+            ServiceControlHandlerResult::NoError
+        }
+        ServiceControl::PowerEvent(event) => {
+            if resumed(&event) {
+                crate::log_info!(
+                    "service",
+                    "The computer resumed from sleep; checking traffic protection."
+                );
+                super::changes::notify_resume();
+                super::lockdown::check_now();
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -279,7 +307,9 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
             report(
                 &status,
                 ServiceState::Running,
-                ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
+                ServiceControlAccept::STOP
+                    | ServiceControlAccept::PRESHUTDOWN
+                    | ServiceControlAccept::POWER_EVENT,
                 0,
             )?;
             // The tunnel's native handles are not Send, so both run on this
@@ -311,6 +341,7 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     if let Err(error) = &result {
         crate::log_error!("service", "Startup or serving failed: {error}");
     }
+    super::event_log::finish();
 
     // ERROR_SERVICE_SPECIFIC_ERROR would need a ServiceSpecific code; a plain
     // generic failure (ERROR_GEN_FAILURE, 31) is enough for the SCM's
@@ -323,4 +354,27 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
         exit,
     )?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_resume_asks_for_a_check() {
+        for event in [
+            PowerEventParam::ResumeAutomatic,
+            PowerEventParam::ResumeSuspend,
+            PowerEventParam::ResumeCritical,
+        ] {
+            assert!(resumed(&event));
+        }
+        for event in [
+            PowerEventParam::Suspend,
+            PowerEventParam::PowerStatusChange,
+            PowerEventParam::BatteryLow,
+        ] {
+            assert!(!resumed(&event));
+        }
+    }
 }

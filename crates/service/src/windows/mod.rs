@@ -32,12 +32,14 @@
 //! a private phonebook, and the same guard, routes and DNS ([`remote`]).
 //!
 //! Name rules, split DNS and Block app DNS run the shared forwarder
-//! ([`names`]). Not built: OpenVPN web authentication, and Event Log reporting (the service writes
-//! `service.log` in its data directory instead). See `docs/windows.md`.
+//! ([`names`]). Not built: OpenVPN web authentication. Records go to
+//! `service.log` in the data directory and to the Event Log ([`event_log`]).
+//! See `docs/windows.md`.
 
 pub mod authorization;
 pub(crate) mod changes;
 mod dll;
+pub(crate) mod event_log;
 mod identity;
 pub(crate) mod lockdown;
 mod name_rules;
@@ -57,6 +59,7 @@ mod wfp;
 mod wintun;
 mod wireguard_nt;
 
+pub(crate) use names::bind_to_index;
 pub use openvpn::OpenVpnConfiguration;
 pub use tunnel::Configuration;
 

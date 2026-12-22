@@ -48,6 +48,7 @@ use super::{
 };
 use crate::{
     executor::Depth,
+    latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
     other_vpns::Yield,
 };
@@ -155,6 +156,8 @@ struct Tunnel {
     adapter: wintun::Adapter,
     generation: u64,
     routes: Vec<IpNet>,
+    /// Measures latency to the tunnel's DNS servers.
+    latency: Option<Probe>,
 }
 
 impl Drop for Tunnel {
@@ -563,7 +566,21 @@ impl WindowsOpenVpn {
             adapter,
             generation: plan.generation(),
             routes: destinations,
+            latency: net::index_of(luid)
+                .ok()
+                .and_then(|index| Probe::start(index, plan.dns().servers())),
         })
+    }
+
+    /// The engine's counters with the tunnel's latency.
+    fn sample(&self, observation: &EngineObservation) -> Option<CounterSample> {
+        let mut sample = observation.statistics()?;
+        sample.latency = self
+            .tunnel
+            .as_ref()
+            .and_then(|tunnel| tunnel.latency.as_ref())
+            .and_then(Probe::latest);
+        Some(sample)
     }
 
     /// Routes on the adapter, the guard and the transport's interface.
@@ -906,7 +923,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
         if depth == Depth::Full {
             self.verify_host(config).await?;
         }
-        Ok(observation.statistics())
+        Ok(self.sample(&observation))
     }
 
     async fn observe(
@@ -930,7 +947,7 @@ impl crate::executor::Platform for WindowsOpenVpn {
             if depth == Depth::Full {
                 self.verify_host(config).await?;
             }
-            Ok(match observation.statistics() {
+            Ok(match self.sample(&observation) {
                 Some(sample) => Event::Observed(sample),
                 None => Event::StatisticsUnavailable,
             })

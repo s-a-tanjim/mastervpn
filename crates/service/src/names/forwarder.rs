@@ -73,12 +73,12 @@ pub(crate) type RawSock = std::os::fd::RawFd;
 pub(crate) type RawSock = std::os::windows::io::RawSocket;
 
 #[cfg(unix)]
-fn raw(socket: &impl std::os::fd::AsRawFd) -> RawSock {
+pub(crate) fn raw(socket: &impl std::os::fd::AsRawFd) -> RawSock {
     socket.as_raw_fd()
 }
 
 #[cfg(windows)]
-fn raw(socket: &impl std::os::windows::io::AsRawSocket) -> RawSock {
+pub(crate) fn raw(socket: &impl std::os::windows::io::AsRawSocket) -> RawSock {
     socket.as_raw_socket()
 }
 

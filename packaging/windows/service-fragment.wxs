@@ -74,6 +74,17 @@
       <Component Id="WintunDll" Guid="E47C0D25-61B9-4A3F-8E72-1F5B9C3A60D4" Win64="yes">
         <File Id="WintunDllFile" Source="$(sys.SOURCEFILEDIR)..\..\target\windows-stage\wintun.dll" KeyPath="yes" />
       </Component>
+      <!-- The service's source in the Application event log, removed with the
+           product. The key inherits the hive's access list: only
+           administrators and LocalSystem write to it. EventCreate.exe is part
+           of Windows; its messages are a lone %1, so event text is never read
+           as a format (see crates/service/src/windows/event_log.rs). -->
+      <Component Id="MasterVPNEventSource" Guid="E04523D2-3532-4F50-810E-D3DC70FA4D73" Win64="yes">
+        <util:EventSource Log="Application" Name="MasterVPN"
+                          EventMessageFile="%SystemRoot%\System32\EventCreate.exe"
+                          SupportsInformationals="yes" SupportsWarnings="yes" SupportsErrors="yes"
+                          KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <!-- Same fragment as the component group: WiX links a fragment only when

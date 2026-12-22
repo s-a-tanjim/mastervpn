@@ -4,12 +4,15 @@
 //! The session's lookups already take this path, so the guard permits it and
 //! the probe reaches no one new. Any reply to the query counts, a refusal
 //! included: the time is measured, not the answer.
-use crate::names::{bind_to_index, forwarder::unspecified};
+#[cfg(target_os = "linux")]
+use crate::names::bind_to_index;
+use crate::names::forwarder::{raw, unspecified};
+#[cfg(windows)]
+use crate::windows::bind_to_index;
 use mastervpn_core::connection::LatencySample;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
-    os::fd::AsRawFd,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -20,7 +23,7 @@ const INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Probes for as long as it lives; dropping it stops the task.
-pub(super) struct Probe {
+pub(crate) struct Probe {
     latest: Arc<Mutex<Option<LatencySample>>>,
     task: JoinHandle<()>,
 }
@@ -77,7 +80,7 @@ async fn measure(index: u32, targets: &[SocketAddr]) -> Option<Duration> {
 
 async fn exchange(index: u32, target: SocketAddr) -> io::Result<Duration> {
     let socket = UdpSocket::bind(SocketAddr::new(unspecified(target.ip()), 0)).await?;
-    bind_to_index(socket.as_raw_fd(), index, target.is_ipv6())?;
+    bind_to_index(raw(&socket), index, target.is_ipv6())?;
     socket.connect(target).await?;
     let random = uuid::Uuid::new_v4();
     let id = [random.as_bytes()[0], random.as_bytes()[1]];
@@ -108,7 +111,8 @@ fn is_reply(message: &[u8], id: [u8; 2]) -> bool {
     message.len() >= 12 && message[..2] == id && message[2] & 0x80 != 0
 }
 
-#[cfg(test)]
+/// On Linux only: they bind to its loopback interface.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

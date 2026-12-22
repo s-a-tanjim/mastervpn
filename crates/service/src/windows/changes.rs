@@ -1,9 +1,9 @@
-//! Interface, address and route change notices.
+//! Interface, address and route change notices, and resumes from sleep.
 //!
 //! Best-effort wake-ups only, like the Linux netlink monitor: the executor's
 //! heartbeat and full policy checks stay authoritative. Callbacks run on a
 //! system thread, so they do nothing but nudge a watch channel.
-use std::{ffi::c_void, io, ptr};
+use std::{ffi::c_void, io, ptr, sync::LazyLock};
 use tokio::sync::watch;
 use windows_sys::Win32::{
     Foundation::{HANDLE, NO_ERROR},
@@ -14,6 +14,18 @@ use windows_sys::Win32::{
     },
     Networking::WinSock::AF_UNSPEC,
 };
+
+/// Resumes from sleep, told by the service control handler.
+static RESUMES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+
+pub(super) fn notify_resume() {
+    RESUMES.send_replace(());
+}
+
+/// Wakes once or more after each resume from now on.
+pub(crate) fn resumes() -> watch::Receiver<()> {
+    RESUMES.subscribe()
+}
 
 pub struct Monitor {
     changes: watch::Receiver<()>,

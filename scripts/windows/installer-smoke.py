@@ -76,6 +76,23 @@ def session_flag():
         return False
 
 
+def event_source():
+    """The message file of the service's Event Log source; None when it is not registered."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Services\EventLog\Application\MasterVPN") as key:
+            return winreg.QueryValueEx(key, "EventMessageFile")[0]
+    except OSError:
+        return None
+
+
+def started_event():
+    """The text of the newest event in which the service says it started."""
+    return smoke.powershell("Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='MasterVPN'; Id=100} "
+                            "-ErrorAction SilentlyContinue | Where-Object Message -like '*Starting version*' | "
+                            "Select-Object -First 1 -ExpandProperty Message").strip()
+
+
 def msiexec(action, target, label):
     """Runs Windows Installer silently; returns its exit code and verbose log."""
     LOGS.mkdir(parents=True, exist_ok=True)
@@ -146,6 +163,7 @@ def removed():
     expect(not products(), f"still installed: {products()}")
     expect(service() is None, f"the service remains: {service()}")
     expect(not session_flag(), "SessionActive remains")
+    expect(event_source() is None, "the Event Log source remains")
     left = smoke.leftovers()
     adapter = smoke.powershell("Get-NetAdapter -IncludeHidden -Name 'MasterVPN' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
     if adapter:
@@ -229,6 +247,10 @@ def main():
         expect(code != before, "the upgrade kept the old product code")
         status = answering()
         expect(status is not None, "the upgraded service speaks an older protocol")
+        source = event_source()
+        expect(source and source.lower().endswith(r"\eventcreate.exe"), f"Event Log source: {source}")
+        event = started_event()
+        expect(event.startswith("service: Starting version"), f"no start event in the Event Log: {event!r}")
         protocols = status.get("supportedProtocols", [])
         expect(len(protocols) == 5, f"offered protocols: {protocols}")
 

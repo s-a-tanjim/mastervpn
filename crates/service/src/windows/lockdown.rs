@@ -34,7 +34,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// WFP calls are short and synchronous, so a plain mutex; it is never held
 /// across an await.
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
-/// Wakes the maintenance task when a pause starts or ends early.
+/// Wakes the maintenance task when a pause starts or ends early, and on resume
+/// from sleep.
 static WAKE: Notify = Notify::const_new();
 
 #[derive(Default)]
@@ -148,6 +149,11 @@ pub(super) fn start(directory: PathBuf) {
     }
     drop(state);
     tokio::spawn(maintain());
+}
+
+/// Checks the standing guard now rather than at the next interval.
+pub(super) fn check_now() {
+    WAKE.notify_one();
 }
 
 /// Ends pauses on time, re-reads local networks and DNS servers, and puts

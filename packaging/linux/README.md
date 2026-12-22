@@ -10,8 +10,8 @@ connection, the app is not replaced either.
 `scripts/linux/build_release.py` builds it and an APT repository;
 `scripts/linux/build_controller_package.py` builds the controller alone
 (`mastervpn-controller`), for a headless machine that needs no GUI libraries.
-`mastervpn` conflicts with that package and with the earlier separate desktop
-package (`master-vpn`), so apt replaces them. A read-only
+The two replace each other: installing one removes the other. `mastervpn` also
+replaces the earlier separate desktop package (`master-vpn`). A read-only
 **`mastervpn-controller-dev`** package for development is described at the end.
 
 To install a local build directly:
@@ -131,6 +131,20 @@ refused and the controller is started again.
 Upgrades keep "Block traffic without VPN" on, and its guard holds while they run. Removal turns it off
 (`mastervpn-service lockdown off --offline`) and fails, leaving the package in
 place, if that does not work. Purge also deletes `/var/lib/mastervpn`.
+
+**Switching between `mastervpn` and `mastervpn-controller`.** Install the other
+package with `apt install` or `dpkg -i`; like an upgrade it is refused while a
+connection owns networking, and an administrator's `systemctl disable`
+survives. "Block traffic without VPN" stays on. With `dpkg -i` its guard holds
+throughout. apt removes the old package completely before it unpacks the new
+one, so traffic is not blocked for those seconds; the new package puts the
+setting and guard back when it is configured in the same apt run. Purging the
+old package afterwards leaves the installed one alone.
+
+A first installation refuses files no MasterVPN package owns: a binary at
+`/usr/lib/mastervpn/mastervpn-service`, `/etc/systemd/system/mastervpn.service`
+(an administrator's mask too) or its `.d` directory. Remove them first.
+
 `mastervpn-lockdown.service` is enabled on installation and puts the saved
 guard back at boot before any network is up.
 

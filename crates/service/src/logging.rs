@@ -1,7 +1,8 @@
 //! The controller's log. Every record goes into a bounded buffer that
 //! authorized users read over IPC (`Command::Logs`), and either to stderr,
 //! which systemd sends to the journal with the record's priority, or, once
-//! [`log_to_file`] has opened one, to a rotated log file instead.
+//! [`log_to_file`] has opened one, to a rotated log file instead. The Windows
+//! service also copies them to the Event Log (`windows::event_log`).
 //!
 //! Never log secrets: keys, passwords, challenge responses, profile text or
 //! the OpenVPN engine's display text.
@@ -131,6 +132,8 @@ pub fn record(level: LogLevel, source: &'static str, message: &str) {
             message,
         } = pushed
         {
+            #[cfg(windows)]
+            crate::windows::event_log::report(level, source, &message);
             if let Ok(mut slot) = file_sink().lock()
                 && let Some(sink) = slot.as_mut()
             {
