@@ -257,14 +257,14 @@ jobs:
             python3 -m unittest test_controller_package test_build_release
       - name: Inventory the pinned OpenVPN experiment inputs
         run: python3 scripts/dependency_inventory.py openvpn target/dependency-inventories/openvpn.cdx.json
-      - name: Fuzz native profile and push parsing without starting connections
-        timeout-minutes: 10
+      - name: Fuzz native profile, push and proxy reply parsing without starting connections
+        timeout-minutes: 15
         run: |
           cmake -S experiments/openvpn -B target/openvpn-fuzz \
             -DOPENVPN3_SOURCE_DIR="$PWD/target/openvpn/_deps/openvpn3-src" \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=OFF -DMVP_OVPN_FUZZ=ON
-          cmake --build target/openvpn-fuzz --target openvpn_profile_fuzz openvpn_push_fuzz --parallel 1
+          cmake --build target/openvpn-fuzz --target openvpn_profile_fuzz openvpn_push_fuzz openvpn_proxy_fuzz --parallel 1
           mkdir -p target/openvpn-fuzz/artifacts
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
             timeout 90s target/openvpn-fuzz/openvpn_profile_fuzz \
@@ -277,6 +277,12 @@ jobs:
               -seed=1 -max_total_time=30 -timeout=10 -rss_limit_mb=2048 -max_len=65536 \
               -print_final_stats=1 -artifact_prefix=target/openvpn-fuzz/artifacts/ \
               target/openvpn-fuzz/push-corpus experiments/openvpn/fuzz-push-corpus
+          mkdir -p target/openvpn-fuzz/proxy-corpus
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            timeout 90s target/openvpn-fuzz/openvpn_proxy_fuzz \
+              -seed=1 -max_total_time=30 -timeout=10 -rss_limit_mb=2048 -max_len=70000 \
+              -print_final_stats=1 -artifact_prefix=target/openvpn-fuzz/artifacts/ \
+              target/openvpn-fuzz/proxy-corpus experiments/openvpn/fuzz-proxy-corpus
       - name: Validate live-server fixtures without networking
         run: python3 scripts/linux/test_openvpn_session.py target/openvpn/libmastervpn_openvpn.so
       - name: Qualify real socket approval and TUN devices in private namespaces

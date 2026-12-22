@@ -1,4 +1,4 @@
-// Replays the push filter's corpus and simple mutations of it, without Clang.
+// Replays a fuzz target's corpus and simple mutations of it, without Clang.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,13 +25,13 @@ int main(int argc, char **argv) {
         run(seed);
         for (size_t i = 0; i < seed.size(); ++i) {
             run(seed.substr(0, i));
-            for (const char replacement : {'\0', ',', ' ', '"', '\\', '\n', static_cast<char>(seed[i] ^ 0x80)}) {
+            for (const char replacement : {'\0', ',', ' ', '"', '\\', '\r', '\n', '9', static_cast<char>(seed[i] ^ 0x80)}) {
                 auto changed = seed;
                 changed[i] = replacement;
                 run(changed);
             }
         }
     }
-    std::printf("Push filter mutation smoke: %zu cases.\n", cases);
+    std::printf("Corpus mutation smoke: %zu cases.\n", cases);
     return cases ? 0 : 1;
 }

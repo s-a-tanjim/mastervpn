@@ -9,8 +9,8 @@ use mastervpn_core::{
     },
     model::DnsChoice,
     other_vpn::{
-        Link, LinkRoute, MAX_PREFIXES, OtherVpnProgram, TAILSCALE_TABLE, detect, registry_name,
-        takes_internet, valid_interface,
+        Detected, Link, LinkRoute, MAX_INTERFACE, MAX_PREFIXES, OtherVpnProgram, TAILSCALE_TABLE,
+        detect, macos, registry_name, takes_internet, valid_interface, windows,
     },
     policy::{RoutePlan, RouteSelection, is_local_address},
 };
@@ -154,8 +154,11 @@ fn route(input: &mut Input) -> Option<LinkRoute> {
     })
 }
 
-/// Input: the interfaces and routes other programs set up: whether
-/// Tailscale's rules are complete, the links, then routes to the end.
+/// Input: what other programs set up, as each system lists it. In bytes:
+/// whether Tailscale's rules are complete, the links, then routes to the end.
+/// The same input is also a `netstat` listing and a file of `/etc/resolver`
+/// on macOS, and an NRPT rule's servers on the first line with its names below
+/// on Windows.
 pub fn other_vpns(data: &[u8]) -> bool {
     let mut input = Input::new(data);
     let tailscale = input.u8() & 1 == 1;
@@ -196,13 +199,109 @@ pub fn other_vpns(data: &[u8]) -> bool {
         } else {
             assert!(!vpn.everything && !RoutePlan::carries_internet(&vpn.destinations));
         }
-        // What a session may pin.
-        if !vpn.everything && !vpn.too_wide {
-            assert!((1..=MAX_PREFIXES).contains(&vpn.destinations.len()));
-            assert!(!takes_internet(&vpn.destinations));
-        }
+        assert_pinnable(vpn);
     }
-    !found.is_empty()
+    let text = String::from_utf8_lossy(data);
+    let on_macos = macos_vpns(&links, &routes, &text);
+    let on_windows = windows_vpns(&links, &routes, &text, tailscale);
+    !found.is_empty() || on_macos || on_windows
+}
+
+/// What a session may leave reachable is few networks and not the Internet.
+fn assert_pinnable(vpn: &Detected) {
+    if !vpn.everything && !vpn.too_wide {
+        assert!((1..=MAX_PREFIXES).contains(&vpn.destinations.len()));
+        assert!(!takes_internet(&vpn.destinations));
+    }
+}
+
+fn macos_vpns(links: &[Link], routes: &[LinkRoute], text: &str) -> bool {
+    let mut found = macos::detect(links, routes);
+    // This Mac dials its line to the Internet as ppp0.
+    let uplinks = macos::Uplinks::of(&[macos::Service {
+        links: vec!["ppp0".into()],
+        kind: Some("PPP".into()),
+        subtype: Some("PPPoE".into()),
+    }]);
+    for ipv4 in [true, false] {
+        let listed = macos::listed_routes(text, ipv4, &uplinks).unwrap_or_default();
+        assert!(
+            listed
+                .iter()
+                .all(|(name, _)| name != "ppp0" && uplinks.is_tunnel(name))
+        );
+        let links: Vec<Link> = (1..)
+            .zip(&listed)
+            .map(|(index, (name, _))| Link {
+                index,
+                name: name.clone(),
+                tunnel: true,
+            })
+            .collect();
+        let routes: Vec<LinkRoute> = (1..)
+            .zip(&listed)
+            .map(|(index, (_, network))| macos::route(index, *network))
+            .collect();
+        found.extend(macos::detect(&links, &routes));
+    }
+    for vpn in &found {
+        assert!(macos::is_tunnel(&vpn.interface));
+        assert_eq!(vpn.destinations, IpNet::aggregate(&vpn.destinations));
+        assert_pinnable(vpn);
+    }
+    let resolver = macos::resolver_file("example.com", text);
+    if let Some(resolver) = &resolver {
+        assert!(!resolver.servers.is_empty() && resolver.domains.len() == 1);
+    }
+    !found.is_empty() || resolver.is_some()
+}
+
+/// The links as adapters: every kind of tunnel, with or without a driver.
+fn windows_vpns(links: &[Link], routes: &[LinkRoute], text: &str, tailscale: bool) -> bool {
+    let (servers, names) = text.split_once('\n').unwrap_or((text, ""));
+    let rule = windows::NameRule::parse(&names.replace('\n', "\0"), servers);
+    if let Some(rule) = &rule {
+        assert!(!rule.servers.is_empty() && rule.names.iter().all(|name| !name.is_empty()));
+    }
+    let adapters: Vec<windows::Adapter> = links
+        .iter()
+        .map(|link| windows::Adapter {
+            index: link.index,
+            name: link.name.clone(),
+            guid: if tailscale {
+                "{37217669-42DA-4657-A55B-0D995D328250}".into()
+            } else {
+                String::new()
+            },
+            // IF_TYPE_PROP_VIRTUAL, or IF_TYPE_PPP.
+            kind: if link.tunnel { 53 } else { 23 },
+            driver: (link.index % 2 == 0).then(|| "wintun".into()),
+            addresses: routes
+                .first()
+                .map(|route| route.destination.addr())
+                .into_iter()
+                .collect(),
+            dns: rule.iter().flat_map(|rule| rule.servers.clone()).collect(),
+            suffix: link.name.clone(),
+        })
+        .collect();
+    let routes: Vec<(u32, IpNet)> = routes
+        .iter()
+        .map(|route| (route.index, route.destination))
+        .collect();
+    let found = windows::find(&adapters, &routes, rule.as_slice());
+    for other in &found {
+        let name = &other.vpn.interface;
+        assert!((1..=MAX_INTERFACE).contains(&name.len()) && !name.contains(char::is_control));
+        assert!(!name.to_ascii_lowercase().starts_with("mastervpn"));
+        // Anyone may dial a connection, so none is taken for Tailscale's.
+        assert!(!other.dialled || other.vpn.program != OtherVpnProgram::Tailscale);
+        for domain in &other.domains {
+            assert!(!domain.is_empty() && domain.trim_matches('.') == domain);
+        }
+        assert_pinnable(&other.vpn);
+    }
+    !found.is_empty() || rule.is_some()
 }
 
 /// Input: a session's app rules as JSON, as its journal keeps them. Accepted

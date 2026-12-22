@@ -325,9 +325,18 @@ static void check_control_policy(const char *fixture) {
         CHECK(partial == before + 2);
         mastervpn::ControlPolicyTest::deliver(*session, message);
         CHECK(session->fatal() == openvpn::Error::CLIENT_HALT && notify.terminated == 1);
-        CHECK(session->fatal_reason() == "MasterVPN rejected server push: " + reason);
+        CHECK(std::exchange(mastervpn::refused_push, {}) == reason);
         CHECK(mastervpn::ControlPolicyTest::accumulated(*session) == partial);
         CHECK(builder.read_offer().state == MVP_TUN_EMPTY);
+    }
+    // A server's own halt is never taken for a refusal of this host's.
+    {
+        openvpn_io::io_context halt_context;
+        PushTestNotify halt_notify;
+        openvpn::ClientProto::Session::Ptr halted = new openvpn::ClientProto::Session(halt_context, *session_config, &halt_notify);
+        mastervpn::ControlPolicyTest::deliver(*halted, "HALT,MasterVPN rejected server push: unsupported PUSH_UPDATE");
+        CHECK(halted->fatal() == openvpn::Error::CLIENT_HALT && halt_notify.terminated == 1);
+        CHECK(mastervpn::refused_push.empty());
     }
     // As the adapter writes it for a profile with its own silence limit: the
     // server's is dropped and the profile's stands.

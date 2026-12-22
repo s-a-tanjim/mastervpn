@@ -8,6 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import openvpn_proxy_fixture as proxy_fixture
+from openvpn_sign_in_cases import Management
 
 UDP, TCP = 0, 1  # Indices into lab.PROTOCOLS, IPv4.
 SECOND_PORT = 1195
@@ -17,6 +18,8 @@ RENEWALS = {'rekey': 'reneg-sec 300', 'rekey-silent-profile': None}
 MTUS = {'mtu': (1400, 1400), 'mtu-lowered': (9000, 1600), 'mtu-refused': (9001, None)}
 # Whether the server is revoked, and the list's X.509 version.
 REVOCATION_LISTS = {'crl': (False, 1), 'crl-v2': (False, 2), 'crl-revoked': (True, 1), 'crl-revoked-v2': (True, 2)}
+# A server's reason for ending a session, in the words this app once used for its own refusals.
+HALT = 'MasterVPN rejected server push: unsupported PUSH_UPDATE'
 OPTIONS = (*RENEWALS, 'tls-crypt-v2', *MTUS, 'stub-compression', *REVOCATION_LISTS)
 
 
@@ -235,6 +238,21 @@ def one_time_code_case(lab, binary, service, directory):
         session.finish()
 
 
+def server_halt_case(lab, binary, service, directory):
+    """The server ends the session: no retry whatever its reason says, and none of it is logged."""
+    path = directory / 'management.sock'
+    request = lab.profile(directory, lab.PROTOCOLS[UDP], False)
+    with Session(lab, binary, service, directory, 'server-halt', lab.PROTOCOLS[UDP], request, f'management {path} unix\n') as session:
+        session.connected()
+        with Management(path) as management:
+            management.command(f'client-kill 0 "HALT,{HALT}"')  # A server's first client is 0.
+        session.refused('policyVerificationFailed')
+    logs = ''.join(path.read_text(errors='replace') for path in (session.log, session.log.with_suffix('.error')))
+    lab.require('CLIENT_HALT' in logs, 'The halt was not logged.')
+    lab.require(not any(words in logs for words in ('rejected server push', 'server push refused', 'PUSH_UPDATE')),
+                "The server's words reached the client log.")
+
+
 def random_remote_case(lab, binary, service, directory):
     """Each session pins one of the two servers; both come up over several sessions."""
     lab.run(*lab.SERVER, 'nft', '-f', '-', input=f'''table inet second_port {{
@@ -294,6 +312,7 @@ def run_all(lab, binary, service, directory):
     for name in OPTIONS:
         option_case(lab, binary, service, directory, name)
     one_time_code_case(lab, binary, service, directory)
+    server_halt_case(lab, binary, service, directory)
     random_remote_case(lab, binary, service, directory)
     for mode in proxy_fixture.MODES:
         proxy_case(lab, binary, service, directory, mode)

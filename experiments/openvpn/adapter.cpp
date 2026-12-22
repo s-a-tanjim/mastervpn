@@ -14,6 +14,7 @@ namespace openvpn::ClientAPI { struct LogReceiver; }
 // Follow the upstream embedding example: one translation unit keeps logging
 // macros and conditional class definitions consistent throughout Core.
 #include <client/ovpncli.cpp>
+#include "core_overlays.hpp"
 #include <openvpn/common/options.hpp>
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
@@ -33,6 +34,7 @@ namespace openvpn::ClientAPI { struct LogReceiver; }
 #include "remote_selection.hpp"
 #include "transport_gate.hpp"
 #include "failure.hpp"
+#include "push_policy.hpp"
 #if defined(OPENVPN_EXTERNAL_TUN_FACTORY)
 #include "wintun_client.hpp"
 #endif
@@ -219,15 +221,6 @@ struct mvp_ovpn : NegotiatingClient {
         }
         snapshot.connected = 0;
     }
-    // Core's event and error names are fixed labels. A push this host refused
-    // carries the filter's option names (push_policy.hpp); other halt text is
-    // the server's and is left out.
-    static std::string event_label(const api::Event &event) {
-        static const std::string refused = "MasterVPN rejected server push: ";
-        if (event.name == "CLIENT_HALT" && event.info.compare(0, refused.size(), refused) == 0)
-            return event.name + " (server push refused: " + event.info.substr(refused.size()) + ")";
-        return event.name;
-    }
     void finish_status(const api::Status &status) {
         std::lock_guard<std::mutex> lock(mutex);
         if (status.error) {
@@ -296,10 +289,13 @@ struct mvp_ovpn : NegotiatingClient {
         if (event.name == "WAIT_PROXY") waiting_for_proxy = true;
         else if (event.name == "WAIT") waiting_for_proxy = false;
         const bool signing_in = auth.state() == MVP_AUTH_WAITING;
+        std::string refused;
+        if (event.name == "CLIENT_HALT") refused.swap(mastervpn::refused_push);
         const auto cause = signing_in && event.name == "CONNECTION_TIMEOUT" ? MVP_FAILURE_SIGN_IN_TIMEOUT
-            : mastervpn::failure_event(event.name, event.info, waiting_for_proxy);
+            : mastervpn::failure_event(event.name, event.info, refused, waiting_for_proxy);
         if (cause) failed_event = event.name;
-        const auto label = event_label(event);
+        // Core's event names are fixed labels. Its texts can be the server's.
+        const auto label = refused.empty() ? event.name : event.name + " (server push refused: " + refused + ")";
         fail_locked(cause, label);
         if (event.name == "AUTH_FAILED") {
             kind = MVP_EVENT_AUTH_FAILED;

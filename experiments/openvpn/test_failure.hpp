@@ -79,22 +79,29 @@ static void check_failure_projection() {
         status.status = label; client.finish_status(status);
         CHECK(read(client).failure == expected);
     }
-    // A push this host refused names the refused option; a server's own halt
-    // text is left out, and unexpected characters end the label.
-    for (const auto &[info, expected] : {
-        std::pair{"MasterVPN rejected server push: dhcp-option DOMAIN", "CLIENT_HALT (server push refused: dhcp-option DOMAIN)"},
-        std::pair{"MasterVPN rejected server push: up/tmp\nsecret", "CLIENT_HALT (server push refused: up"},
-        std::pair{"synthetic-sensitive server halt text", "CLIENT_HALT"}}) {
+    // A push this host refused names the refused option, and unexpected
+    // characters end the label. A server's own halt is only that, whatever it
+    // says: its words are neither shown nor a reason to reconnect.
+    for (const auto &[refused, info, label, expected] : {
+        std::tuple{"dhcp-option DOMAIN", "", "CLIENT_HALT (server push refused: dhcp-option DOMAIN)", MVP_FAILURE_POLICY},
+        std::tuple{"up/tmp\nsecret", "", "CLIENT_HALT (server push refused: up", MVP_FAILURE_POLICY},
+        std::tuple{"unsupported PUSH_UPDATE", "", "CLIENT_HALT (server push refused: unsupported PUSH_UPDATE)", MVP_FAILURE_SETTINGS_CHANGED},
+        std::tuple{"", "synthetic-sensitive server halt text", "CLIENT_HALT", MVP_FAILURE_POLICY},
+        std::tuple{"", "unsupported PUSH_UPDATE", "CLIENT_HALT", MVP_FAILURE_POLICY},
+        std::tuple{"", "MasterVPN rejected server push: dhcp-option DOMAIN", "CLIENT_HALT", MVP_FAILURE_POLICY},
+        std::tuple{"", "MasterVPN rejected server push: unsupported PUSH_UPDATE", "CLIENT_HALT", MVP_FAILURE_POLICY}}) {
         mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
+        mastervpn::refused_push = refused;
         api::Event event; event.name = "CLIENT_HALT"; event.error = event.fatal = true; event.info = info;
         client.event(event);
-        CHECK(read(client).failure == MVP_FAILURE_POLICY && reason(client) == expected);
+        // Core's closing status repeats the event's name and must not blur the cause.
+        api::Status closing; closing.error = true; closing.status = event.name; closing.message = info;
+        client.finish_status(closing);
+        CHECK(read(client).failure == static_cast<uint32_t>(expected) && reason(client) == label);
+        CHECK(mastervpn::refused_push.empty());
     }
-    // Causes told apart by this build's own fixed texts. Core's closing status
-    // repeats the event's name and must not blur them.
+    // Causes told apart by this build's own fixed texts.
     for (const auto &[name, info, expected] : {
-        std::tuple{"CLIENT_HALT", "MasterVPN rejected server push: unsupported PUSH_UPDATE", MVP_FAILURE_SETTINGS_CHANGED},
-        std::tuple{"CLIENT_HALT", "MasterVPN rejected server push: unsupported PUSH_UPDATE ", MVP_FAILURE_POLICY},
         std::tuple{"PROXY_ERROR", "MasterVPN proxy unreachable", MVP_FAILURE_PROXY_UNREACHABLE},
         std::tuple{"PROXY_ERROR", "MasterVPN proxy could not reach the server", MVP_FAILURE_PEER_UNREACHABLE},
         std::tuple{"PROXY_ERROR", "HTTP proxy status code: 403", MVP_FAILURE_PROXY_REFUSED}}) {

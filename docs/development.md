@@ -126,7 +126,7 @@ bash scripts/fuzz.sh all 600
 
 A failing input is minimised into `fuzz/regressions/<target>/`; commit it with the fix and a unit test. Seeds are small and synthetic. A new target needs an entry in `TARGETS`, in `tests/replay.rs` and in `fuzz/Cargo.toml`, a wrapper in `fuzz/fuzz_targets` and a corpus with an accepted and a refused seed. When `PROTOCOL_VERSION` changes, change it in the seeds of `ipc_request` and `ipc_reply` too.
 
-OpenVPN Core's own profile parser and the filter for pushed options are C++: `openvpn_profile_fuzz` and `openvpn_push_fuzz` in `experiments/openvpn` ([Linux controller](linux-controller.md#openvpn-engine)).
+OpenVPN Core's own profile parser, the filter for pushed options and Core's reader of HTTP proxy replies are C++: `openvpn_profile_fuzz`, `openvpn_push_fuzz` and `openvpn_proxy_fuzz` in `experiments/openvpn` ([Linux controller](linux-controller.md#openvpn-engine)).
 
 ### README demo
 

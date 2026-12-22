@@ -239,11 +239,12 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 `experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 15 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
 
 - **Pin**: [3.11.8](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, archive SHA-256 `522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef`.
-- **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) hash-checks six headers and writes patched copies to the build directory. A changed hash stops the build; rebuild with `--clean-first` after adding one.
+- **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) patches seven headers. A changed upstream hash stops the build. The patched copies are build outputs, written again when that file or an upstream header changes, and each carries that file's hash as a marker: [`core_overlays.hpp`](../experiments/openvpn/core_overlays.hpp) stops the compiler on a copy that is stale, unpatched or missing. A new overlay goes into `overlay_headers` and `core_overlays.hpp`.
   - `cliproto.hpp`: runs the push allowlist on decrypted control text. Core's pull filters match prefixes and rewrite `PUSH_UPDATE` first, so they cannot do this.
   - `clicreds.hpp`: a challenge response serves one TLS authentication; later ones need a server auth token.
   - `httpcli.hpp`: acts on a proxy's refusal once its header is complete, never offers NTLM, and replaces the proxy's words with fixed texts.
-  - `proto.hpp`: switches to a ready key when the server starts the next renewal. Core alone would send with the old one for 60 s, which a server that renews more often has dropped.
+  - `proto.hpp`: when the server starts the next renewal, a key that is negotiated but still waiting takes over at once. Core alone keeps sending with the old one for 60 s, which a server that renews more often has dropped. The retired key, which Core also keeps, never returns.
+  - `reply.hpp`: refuses an HTTP version or status code above 999, whose digits upstream sums until an `int` overflows. Found by fuzzing.
   - `hwaddr.hpp`: returns no hardware address, so `push-peer-info` cannot send one.
   - `unicode.hpp`: fixes a heap over-read in `utf8_length()` on truncated UTF-8, found by fuzzing.
 - **Boundary**: no C++ objects, exceptions or free text cross it. Sockets and the TUN descriptor are approved by the host only after it verifies the guard, routes and DNS; the TUN is raw-IP, single-queue, non-persistent.
@@ -289,7 +290,7 @@ cmake --build target/openvpn --parallel 2
 ctest --test-dir target/openvpn --output-on-failure
 ```
 
-Sanitizers: a separate build with `-DMVP_OVPN_RUST_TEST=OFF` and `-fsanitize=address,undefined`. Fuzzing: `-DMVP_OVPN_FUZZ=ON` with Clang builds `openvpn_profile_fuzz` (Core's profile parser) and `openvpn_push_fuzz` (`push_policy.hpp`, seeds in `fuzz-push-corpus`); CTest runs mutations of their seeds with any compiler. Linking the controller: [package guide](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone).
+Sanitizers: a separate build with `-DMVP_OVPN_RUST_TEST=OFF` and `-fsanitize=address,undefined`. Fuzzing: `-DMVP_OVPN_FUZZ=ON` with Clang builds `openvpn_profile_fuzz` (Core's profile parser), `openvpn_push_fuzz` (`push_policy.hpp`, seeds in `fuzz-push-corpus`) and `openvpn_proxy_fuzz` (Core's reader of HTTP proxy replies, `fuzz-proxy-corpus`); CTest runs mutations of their seeds with any compiler. Linking the controller: [package guide](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone).
 
 License: Core is MPL-2.0 or AGPL-3.0 with an OpenSSL exception ([LICENSE.md](https://github.com/OpenVPN/openvpn3/blob/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef/LICENSE.md)); keep its notices.
 

@@ -67,7 +67,7 @@ Blocks: `<ca>`, `<cert>`, `<key>`, `<extra-certs>`, `<crl-verify>`, `<tls-auth>`
 | `<cert>` | Up to 16 PEM certificates. The first is an end-entity certificate allowed for TLS client authentication; the rest are CAs allowed for client authentication. |
 | `<key>` | One unencrypted PKCS#8, PKCS#1 or SEC1 key: RSA 2048–8192, ECDSA P-256/P-384/P-521 or Ed25519. Its public key must match the first `<cert>` exactly. |
 | `<extra-certs>` | CA certificates, stored at the end of `<cert>`, whose limits apply. |
-| `<crl-verify>` | Current X.509 revocation lists, version 1 or 2. A revoked server certificate fails with `certificateRejected`. |
+| `<crl-verify>` | Current X.509 revocation lists, version 1 or 2: one for every CA in the server's chain, root and intermediates, signed by that CA. A revoked certificate, or a list that is missing, wrongly signed or out of date, fails with `certificateRejected`, also at a key renewal. |
 | `<tls-auth>`, `<tls-crypt>` | OpenVPN Static key V1, exactly 512 hex characters. |
 | `<tls-crypt-v2>` | One OpenVPN tls-crypt-v2 client key. |
 

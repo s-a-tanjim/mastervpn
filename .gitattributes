@@ -3,3 +3,4 @@
 fuzz/corpus/** binary
 fuzz/regressions/** binary
 experiments/openvpn/fuzz-push-corpus/** binary
+experiments/openvpn/fuzz-proxy-corpus/** binary

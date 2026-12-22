@@ -9,6 +9,12 @@
 namespace mastervpn {
 struct ControlPolicyTest;
 
+// PushPolicy::refused() of the session that just ended on this thread, set
+// where cliproto.hpp ends it (core_overlay.cmake) and taken by the adapter with
+// the CLIENT_HALT event that follows. The event's own text cannot tell: a
+// server's HALT arrives as the same event with whatever text the server chose.
+inline thread_local std::string refused_push;
+
 // Owned by one Core protocol session and used only on its reactor thread.
 // This is a syntax/capability gate. Rust still authorizes the effective TUN plan.
 class PushPolicy {
@@ -27,7 +33,7 @@ public:
                 if (reply(message)) return true;
             } else {
                 const auto type = message.substr(0, message.find(','));
-                // failure.hpp compares the PUSH_UPDATE form of this text.
+                // failure.hpp compares the PUSH_UPDATE form of this reason.
                 why = word(type) ? "unsupported " + type : "unsupported push message";
             }
         } catch (...) {

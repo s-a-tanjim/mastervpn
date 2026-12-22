@@ -30,15 +30,18 @@ inline uint32_t failure_label(std::string_view name) noexcept {
     return MVP_FAILURE_NONE;
 }
 
-// Fixed texts this build puts into Core (core_overlay.cmake), compared whole.
-// Proxy and server text never matches one; the worst a server could do by
-// sending the first is to be reconnected to, which the host bounds.
-inline constexpr std::string_view settings_changed = "MasterVPN rejected server push: unsupported PUSH_UPDATE";
+// The filter's own reason (push_policy.hpp) for a server that changes settings.
+inline constexpr std::string_view settings_changed = "unsupported PUSH_UPDATE";
+// Fixed texts this build puts into Core's proxy transport (core_overlay.cmake),
+// compared whole. The proxy's own words never match one, and a VPN server's
+// never come with PROXY_ERROR.
 inline constexpr std::string_view proxy_unreachable = "MasterVPN proxy unreachable";
 inline constexpr std::string_view proxy_no_route = "MasterVPN proxy could not reach the server";
 
-inline uint32_t failure_event(std::string_view name, std::string_view info, bool waiting_for_proxy) noexcept {
-    if (name == "CLIENT_HALT" && info == settings_changed) return MVP_FAILURE_SETTINGS_CHANGED;
+// `refused_push` is what this host refused; empty when the server ended the session.
+inline uint32_t failure_event(std::string_view name, std::string_view info, std::string_view refused_push,
+    bool waiting_for_proxy) noexcept {
+    if (name == "CLIENT_HALT" && refused_push == settings_changed) return MVP_FAILURE_SETTINGS_CHANGED;
     if (name == "PROXY_ERROR" && info == proxy_unreachable) return MVP_FAILURE_PROXY_UNREACHABLE;
     if (name == "PROXY_ERROR" && info == proxy_no_route) return MVP_FAILURE_PEER_UNREACHABLE;
     if (name == "CONNECTION_TIMEOUT" && waiting_for_proxy) return MVP_FAILURE_PROXY_UNREACHABLE;

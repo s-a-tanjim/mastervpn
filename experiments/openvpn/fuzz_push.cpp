@@ -7,6 +7,7 @@
 #include <string>
 #include <openvpn/log/logsimple.hpp>
 #include <openvpn/common/size.hpp>
+#include "core_overlays.hpp"
 #include "push_policy.hpp"
 
 namespace {

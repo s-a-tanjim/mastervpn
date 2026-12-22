@@ -2,14 +2,13 @@
 // ordinary proxies on a loopback socket. Needs no privileges: the adapter's
 // socket approval is tested elsewhere, and its pin refuses loopback.
 #include "adapter.cpp"
+#include "proxy_client_fixture.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <arpa/inet.h>
 #include <poll.h>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "Proxy check failed at line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (false)
-
-namespace http = openvpn::HTTPProxyTransport;
 
 // Answers each connection with the next reply and keeps what it was sent. It
 // holds every connection open, so a client that waits for its end would hang.
@@ -63,29 +62,6 @@ public:
     ~FakeProxy() { finish(); }
 };
 
-struct Parent : openvpn::TransportClientParent {
-    openvpn_io::io_context &context;
-    std::string received, failure;
-    openvpn::Error::Type code = openvpn::Error::SUCCESS;
-    bool connected = false;
-    explicit Parent(openvpn_io::io_context &context) : context(context) {}
-    void done() { context.stop(); }
-    void transport_recv(openvpn::BufferAllocated &buffer) override {
-        received.append(reinterpret_cast<const char *>(buffer.c_data()), buffer.size());
-        done();
-    }
-    void transport_needs_send() override {}
-    void transport_error(const openvpn::Error::Type error, const std::string &text) override { code = error; failure = "transport: " + text; done(); }
-    void proxy_error(const openvpn::Error::Type error, const std::string &text) override { code = error; failure = text; done(); }
-    bool transport_is_openvpn_protocol() override { return true; }
-    void transport_pre_resolve() override {}
-    void transport_wait_proxy() override {}
-    void transport_wait() override {}
-    void transport_connecting() override { connected = true; }
-    bool is_keepalive_enabled() const override { return false; }
-    void disable_keepalive(unsigned int &, unsigned int &) override {}
-};
-
 struct Outcome {
     bool connected;
     uint32_t failure;
@@ -100,27 +76,14 @@ static Outcome attempt(std::vector<std::string> replies, uint32_t sign_in, bool 
     if (!listening) port = "1"; // Nothing listens there.
     openvpn_io::io_context context;
     Parent parent(context);
-    http::Options::Ptr options(new http::Options());
-    options->set_proxy_server("127.0.0.1", port);
-    options->auth_method = sign_in == MVP_PROXY_NONE ? http::None : sign_in == MVP_PROXY_DIGEST ? http::Digest : http::Any;
-    options->allow_cleartext_auth = sign_in == MVP_PROXY_BASIC;
-    if (sign_in) { options->username = "proxy-user"; options->password = "proxy-secret"; }
-    auto config = http::ClientConfig::new_obj();
-    config->remote_list.reset(new openvpn::RemoteList("vpn.example.com", "443", openvpn::Protocol(openvpn::Protocol::TCPv4), "port"));
-    config->remote_list->set_enable_cache(false);
-    config->frame = openvpn::frame_init(true, 1500, 1500, true);
-    config->stats = new openvpn::SessionStats();
-    config->digest_factory.reset(new openvpn::CryptoDigestFactory<openvpn::SSLLib::CryptoAPI>());
-    config->rng.reset(new openvpn::SSLLib::RandomAPI());
-    config->http_proxy_options = options;
-    auto client = static_cast<openvpn::TransportClientFactory &>(*config).new_transport_client_obj(context, &parent);
+    auto client = proxy_client(context, parent, port, sign_in);
     client->transport_start();
     context.run_for(std::chrono::seconds(5));
     CHECK(parent.connected || !parent.failure.empty()); // Never left waiting for the proxy to hang up.
     client->stop();
     proxy.finish();
     const auto cause = parent.connected ? 0
-        : mastervpn::failure_event(openvpn::Error::name(parent.code), parent.failure, false);
+        : mastervpn::failure_event(openvpn::Error::name(parent.code), parent.failure, {}, false);
     return {parent.connected, cause, parent.failure, parent.received, proxy.requests};
 }
 
@@ -171,7 +134,8 @@ int main() {
     }
     // Redirects are not followed, and no answer is waited for past its header.
     for (const auto &reply : {status("302 Found", "Location: http://203.0.113.9:80/\r\n"), status("403 Forbidden"),
-            status("400 Bad"), status("500 Secret-Sentinel"), std::string("SSH-2.0-sentinel\r\n\r\n"),
+            status("400 Bad"), status("500 Secret-Sentinel"), status("4294967496 OK"), // 200 in 32 bits.
+            std::string("SSH-2.0-sentinel\r\n\r\n"),
             status("200 OK").substr(0, 9) + std::string(70000, 'x'), status("403 No", "X: " + std::string(70000, 'x') + "\r\n")}) {
         result = attempt({reply}, MVP_PROXY_BASIC);
         CHECK(!result.connected && result.failure == MVP_FAILURE_PROXY_REFUSED && result.requests.size() == 1);

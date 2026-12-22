@@ -182,8 +182,10 @@ impl Native {
         Self::create(config.profile(), &config.pin()?)
     }
     /// Why the engine failed: a Core error label such as `AUTH_FAILED`, or
-    /// `CLIENT_HALT (server push refused: <option>)`. The adapter admits only
-    /// printable ASCII labels and option names, never engine or server text.
+    /// `CLIENT_HALT (server push refused: <option>)`, where the option's name is
+    /// the server's: at most two short words of letters, digits, `-`, `_` and
+    /// `!`. The adapter passes on no other engine or server text; what a server
+    /// says when it ends the session is dropped.
     pub fn failure_reason(&self) -> Result<String, EngineError> {
         let mut text = [0u8; FAILURE_REASON_SIZE];
         checked(unsafe { mvp_ovpn_failure_reason(self.ptr()?, text.as_mut_ptr(), text.len()) })?;
