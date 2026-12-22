@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NO_DNS_ROUTES } from "./routing-plan";
+import { NO_DNS_ROUTES, type ConnectRouting } from "./routing-plan";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RemoteAccessConnect, remoteDestinations } from "./RemoteAccessConnect";
 import { emptyDraft, remoteAccessDocument } from "./RemoteAccessForm";
@@ -38,10 +38,15 @@ const options = (
   ...extra,
 });
 
-const render = (value: RemoteAccessConnectionOptions, unavailable = "") =>
+const render = (
+  value: RemoteAccessConnectionOptions,
+  unavailable = "",
+  routing: ConnectRouting | null = null,
+) =>
   renderToStaticMarkup(
     <RemoteAccessConnect
       options={value}
+      routing={routing}
       dns={{ split: false, blockAppDns: false, servers: [], ...NO_DNS_ROUTES }}
       otherVpns={[]}
       unavailable={unavailable}
@@ -49,6 +54,20 @@ const render = (value: RemoteAccessConnectionOptions, unavailable = "") =>
       onConnect={async () => null}
     />,
   );
+
+it("does not start a map that the controller would not follow", () => {
+  const connect =
+    /<button[^>]*disabled=""[^>]*>(?:(?!<button).)*Connect<\/button>/s;
+  const html = render(options("IKEv2"), "", {
+    destinations: null,
+    domains: null,
+    unsupported: "dnsRoutes",
+  });
+  expect(html).toContain('value="map" selected=""');
+  expect(html).toContain("DNS routes unsupported");
+  expect(html).toMatch(connect);
+  expect(render(options("IKEv2"))).not.toMatch(connect);
+});
 
 describe("remote-access documents", () => {
   it("writes only the fields a protocol and sign-in use", () => {

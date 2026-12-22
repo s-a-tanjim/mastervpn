@@ -63,13 +63,15 @@ export function OpenVpnConnect({
   const selected = options.remotes[remote];
   const needsDns = selected?.requiresBootstrapDns ?? false;
   const mapped = routing?.destinations ?? null;
+  const onMap = mapped !== null || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
   const [last] = useState(() =>
     loadTrafficChoice(options.profile.id, ["full", "ipv4", "split"] as const),
   );
   const [mode, setMode] = useState<"full" | "ipv4" | "split" | "map">(
-    mapped ? "map" : (last?.mode ?? "full"),
+    onMap ? "map" : (last?.mode ?? "full"),
   );
+  const unsent = mode === "map" && !mapped;
   const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
@@ -94,8 +96,8 @@ export function OpenVpnConnect({
   }, []);
 
   async function submit() {
-    if (working.current || unavailable || !selected || (needsDns && !allowDns))
-      return;
+    if (working.current || unavailable || unsent) return;
+    if (!selected || (needsDns && !allowDns)) return;
     working.current = true;
     setBusy(true);
     setError("");
@@ -228,7 +230,7 @@ export function OpenVpnConnect({
               disabled={busy}
               onChange={(event) =>
                 setMode(
-                  event.target.value === "map" && mapped
+                  event.target.value === "map" && onMap
                     ? "map"
                     : event.target.value === "split"
                       ? "split"
@@ -238,7 +240,7 @@ export function OpenVpnConnect({
                 )
               }
             >
-              {mapped && (
+              {onMap && (
                 <NativeSelectOption value="map">
                   Saved routing map
                 </NativeSelectOption>
@@ -417,6 +419,7 @@ export function OpenVpnConnect({
             disabled={
               busy ||
               Boolean(unavailable) ||
+              unsent ||
               !selected ||
               (needsDns && !allowDns)
             }

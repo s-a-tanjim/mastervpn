@@ -41,6 +41,27 @@ const options: OpenVpnConnectionOptions = {
 };
 
 describe("OpenVPN connection review", () => {
+  it("does not start a map that the controller would not follow", () => {
+    const html = renderToStaticMarkup(
+      <OpenVpnConnect
+        options={options}
+        routing={{
+          destinations: null,
+          domains: null,
+          unsupported: "dnsRoutes",
+        }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
+        otherVpns={[]}
+        unavailable=""
+        onClose={() => {}}
+        onConnect={async () => null}
+      />,
+    );
+    expect(html).toContain('value="map" selected=""');
+    expect(html).toContain("DNS routes unsupported");
+    expect(buttonTag(html, "Connect")).toContain('disabled=""');
+  });
+
   it("labels and escapes the profile prompt, obeys echo, and explains single-attempt cleanup", () => {
     for (const echo of [true, false]) {
       const html = renderToStaticMarkup(

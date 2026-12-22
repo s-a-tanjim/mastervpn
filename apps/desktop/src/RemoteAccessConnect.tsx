@@ -75,6 +75,7 @@ export function RemoteAccessConnect({
   // Ticked to begin with: a server named by hostname cannot connect without it.
   const [allowDns, setAllowDns] = useState(true);
   const mapped = routing?.destinations ?? null;
+  const onMap = mapped !== null || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
   const [last] = useState(() =>
     loadTrafficChoice(
@@ -85,8 +86,9 @@ export function RemoteAccessConnect({
     ),
   );
   const [mode, setMode] = useState<Mode>(
-    mapped ? "map" : (last?.mode ?? (ipv6 ? "full" : "ipv4")),
+    onMap ? "map" : (last?.mode ?? (ipv6 ? "full" : "ipv4")),
   );
+  const unsent = mode === "map" && !mapped;
   const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [allowLan, setAllowLan] = useState(() =>
     loadAllowLan(options.profile.id),
@@ -110,7 +112,7 @@ export function RemoteAccessConnect({
   }, []);
 
   async function submit() {
-    if (working.current || blocked || (needsDns && !allowDns)) return;
+    if (working.current || blocked || unsent || (needsDns && !allowDns)) return;
     working.current = true;
     setBusy(true);
     setError("");
@@ -198,7 +200,7 @@ export function RemoteAccessConnect({
               disabled={busy}
               onChange={(event) =>
                 setMode(
-                  event.target.value === "map" && mapped
+                  event.target.value === "map" && onMap
                     ? "map"
                     : event.target.value === "split"
                       ? "split"
@@ -208,7 +210,7 @@ export function RemoteAccessConnect({
                 )
               }
             >
-              {mapped && (
+              {onMap && (
                 <NativeSelectOption value="map">
                   Saved routing map
                 </NativeSelectOption>
@@ -334,7 +336,9 @@ export function RemoteAccessConnect({
             Cancel
           </Button>
           <Button
-            disabled={busy || Boolean(blocked) || (needsDns && !allowDns)}
+            disabled={
+              busy || Boolean(blocked) || unsent || (needsDns && !allowDns)
+            }
           >
             {busy ? <Spinner /> : <Power />}
             {busy ? "Sending request…" : "Connect"}

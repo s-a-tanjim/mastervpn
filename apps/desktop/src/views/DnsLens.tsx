@@ -1,10 +1,19 @@
 import { useId, useState, type ReactNode } from "react";
-import { Ban, Globe, Plus, Server, Shield, ShieldCheck } from "lucide-react";
+import {
+  Ban,
+  Globe,
+  Pencil,
+  Plus,
+  Server,
+  Shield,
+  ShieldCheck,
+} from "lucide-react";
 import type {
   AddedResolverActivity,
   ControllerFeature,
   HostNetwork,
   ProfileRecord,
+  ResolverActivity,
   SessionDns,
 } from "../bindings/models";
 import {
@@ -43,10 +52,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Textarea } from "@/components/ui/textarea";
-import { ResolverLookups, resolverName } from "@/components/app/resolvers";
+import { resolverName } from "@/components/app/resolvers";
 import { OWNERS } from "./HostRouting";
 import { BLOCKED_WHILE_CONNECTED } from "./OtherVpns";
 import { Issues } from "./RoutingIssues";
+import { CHOICE_CLASS } from "./RoutingNodes";
 
 /** `a, b, c +2`. */
 const listed = (values: string[]) =>
@@ -75,6 +85,7 @@ export function Resolvers({
   session,
   lit,
   over,
+  wired,
   issuesFor,
   onFix,
 }: {
@@ -92,11 +103,18 @@ export function Resolvers({
   lit: ResolverId | null;
   /** The one a dragged wire is over. */
   over: ResolverId | null;
+  /** Those a wire ends at. */
+  wired: ReadonlySet<ResolverId>;
   issuesFor: (target: string) => MapIssue[];
   onFix: (issue: MapIssue) => void;
 }) {
   const { network, others } = hostResolvers(host);
-  const card = (id: ResolverId) => ({ id, lit: lit === id, over: over === id });
+  const card = (id: ResolverId): CardState => ({
+    id,
+    lit: lit === id,
+    over: over === id,
+    wired: wired.has(id),
+  });
   const routes = features.includes("dnsRoutes");
   const added = map.resolvers ?? [];
   const [adding, setAdding] = useState<MapResolver | null>(null);
@@ -105,50 +123,33 @@ export function Resolvers({
     <div className="routing-column routing-column-exits">
       <p className="routing-column-title">Looked up by</p>
       {vpns.map(({ id, name, detail, profile }) => {
-        const Icon = id === TUNNEL ? ShieldCheck : Shield;
-        const issues = issuesFor(id);
         const current = profile !== undefined && profile.id === connected?.id;
         return (
-          <ResolverCard
-            key={id}
+          <VpnResolverCard
+            key={`${id}:${profile?.id}`}
             {...card(id)}
-            icon={<Icon size={16} />}
             name={name}
-            detail={detail}
-            marked={issues.some((issue) => issue.blocking)}
-          >
-            {profile && (
-              <dl className="routing-facts">
-                <DnsFact
-                  key={profile.id}
-                  profile={profile}
-                  live={current ? session?.dns : undefined}
-                  reconnecting={current && !!session?.reconnecting}
-                  servers={replaces ? (dns.servers[profile.id] ?? []) : []}
-                  onServers={
-                    replaces
-                      ? (servers) =>
-                          onDns(withServers(dns, profile.id, servers))
-                      : undefined
-                  }
-                />
-              </dl>
-            )}
-            <Issues issues={issues} onFix={onFix} />
-          </ResolverCard>
+            kind={detail}
+            profile={profile}
+            live={current ? session?.dns : undefined}
+            reconnecting={current && !!session?.reconnecting}
+            servers={replaces && profile ? (dns.servers[profile.id] ?? []) : []}
+            onServers={
+              replaces && profile
+                ? (servers) => onDns(withServers(dns, profile.id, servers))
+                : undefined
+            }
+            issues={issuesFor(id)}
+            onFix={onFix}
+          />
         );
       })}
       {features.includes("splitDns") && (
-        <ResolverCard
+        <NetworkResolverCard
           {...card(NETWORK_DNS)}
-          icon={<Globe size={16} />}
-          name={NETWORK_DNS_NAME}
-        >
-          <NetworkDnsFacts
-            servers={network}
-            live={connected ? session?.dns : undefined}
-          />
-        </ResolverCard>
+          servers={network}
+          live={connected ? session?.dns : undefined}
+        />
       )}
       {added.map((resolver) => (
         <AddedResolverCard
@@ -193,9 +194,7 @@ export function Resolvers({
           {...card(BLOCKED)}
           icon={<Ban size={16} />}
           name={BLOCKED_NAME}
-          detail={
-            session?.dns?.blocked ? `${session.dns.blocked} refused` : undefined
-          }
+          counts={session?.dns && `${session.dns.blocked} refused`}
         />
       )}
       {others.map((resolver, index) => (
@@ -213,29 +212,63 @@ export function Resolvers({
 export const NETWORK_DNS_NAME = "This network's DNS";
 export const BLOCKED_NAME = "Blocked";
 
-function ResolverCard({
-  id,
-  lit = false,
-  over = false,
-  direct = false,
-  marked = false,
-  icon,
-  name,
-  detail,
-  children,
-}: {
+/** How the board shows a card, whatever it holds. */
+type CardState = {
   /** Absent for a resolver no destination can use. */
   id?: ResolverId;
   lit?: boolean;
   /** A dragged wire would plug in here. */
   over?: boolean;
+  /** A wire ends here. */
+  wired?: boolean;
+};
+
+/** `40 answered, 2 failed`. */
+const counted = ({ answered, failed }: { answered: number; failed: number }) =>
+  `${answered} answered${failed > 0 ? `, ${failed} failed` : ""}`;
+
+/** One count for a card's servers; the tooltip has each server's own. */
+const lookupsOf = (resolvers: ResolverActivity[]) => ({
+  counts: counted({
+    answered: resolvers.reduce((sum, { answered }) => sum + answered, 0),
+    failed: resolvers.reduce((sum, { failed }) => sum + failed, 0),
+  }),
+  countsTitle: resolvers
+    .map((resolver) => `${resolverName(resolver)}: ${counted(resolver)}`)
+    .join("\n"),
+});
+
+/** One block for every resolver: name and kind, servers, counts. */
+function ResolverCard({
+  id,
+  lit = false,
+  over = false,
+  wired = false,
+  direct = false,
+  marked = false,
+  icon,
+  name,
+  kind,
+  servers = [],
+  note,
+  counts,
+  countsTitle,
+  action,
+  children,
+}: CardState & {
   /** An added one that is asked around the tunnel. */
   direct?: boolean;
   /** It holds a problem that blocks the map. */
   marked?: boolean;
   icon: ReactNode;
   name: string;
-  detail?: string;
+  kind?: string;
+  servers?: string[];
+  /** In place of the servers. */
+  note?: string;
+  counts?: string;
+  countsTitle?: string;
+  action?: ReactNode;
   children?: ReactNode;
 }) {
   return (
@@ -251,17 +284,57 @@ function ResolverCard({
         <span
           className="routing-port routing-port-in"
           data-port={`exit:${id}`}
+          data-wired={wired ? "" : undefined}
         />
       )}
-      <div className="routing-node-face">
+      <div className="routing-resolver">
         {icon}
-        <span className="routing-node-text">
-          <strong>{name}</strong>
-          {detail && <small>{detail}</small>}
-        </span>
+        <div className="routing-resolver-text">
+          <p className="routing-resolver-name">
+            <strong title={name}>{name}</strong>
+            {kind && <small title={kind}>{kind}</small>}
+            {action}
+          </p>
+          {servers.length > 0 ? (
+            <p
+              className="routing-resolver-servers network-value"
+              title={servers.join("\n")}
+            >
+              {servers.join(", ")}
+            </p>
+          ) : (
+            note && <p className="routing-resolver-servers">{note}</p>
+          )}
+          {counts && (
+            <p className="routing-resolver-counts" title={countsTitle}>
+              {counts}
+            </p>
+          )}
+        </div>
       </div>
       {children}
     </div>
+  );
+}
+
+function EditButton({
+  label,
+  onClick,
+}: {
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <Button
+      variant="ghost"
+      size="icon-xs"
+      className="-my-0.5 -mr-1.5 ml-auto shrink-0 self-center"
+      aria-label={label}
+      title={label}
+      onClick={onClick}
+    >
+      <Pencil />
+    </Button>
   );
 }
 
@@ -285,20 +358,15 @@ function OtherResolverCard({
       lit={lit}
       icon={<Globe size={16} />}
       name={`${owner === "unknown" ? (resolver.interface ?? "Other") : OWNERS[owner]} DNS`}
-      detail="Read-only"
+      kind="Read-only"
+      servers={servers}
     >
-      <dl className="routing-facts">
-        {servers.length > 0 && (
-          <div>
-            <dt>Servers</dt>
-            <dd className="network-value">{listed(servers)}</dd>
-          </div>
-        )}
-        <div title={names.slice(0, 40).join(", ")}>
-          <dt>Names</dt>
-          <dd>{listed(names)}</dd>
-        </div>
-      </dl>
+      <p
+        className="routing-resolver-names"
+        title={names.slice(0, 40).join("\n")}
+      >
+        {listed(names)}
+      </p>
       {vpn && !vpn.reachable && (
         <p className="routing-exit-line routing-tagged">
           <span className="routing-tag">{BLOCKED_WHILE_CONNECTED}</span>
@@ -307,9 +375,6 @@ function OtherResolverCard({
     </ResolverCard>
   );
 }
-
-/** Shown for lookups that leave outside the tunnel to an added resolver. */
-const SEEN_BY = "Visible to operator and network";
 
 /** A resolver the user added, edited in place. */
 function AddedResolverCard({
@@ -320,10 +385,7 @@ function AddedResolverCard({
   onSave,
   onRemove,
   ...card
-}: {
-  id: ResolverId;
-  lit: boolean;
-  over: boolean;
+}: CardState & {
   resolver: MapResolver;
   /** Its lookups this session. */
   live?: AddedResolverActivity;
@@ -342,9 +404,20 @@ function AddedResolverCard({
       marked={issues.some((issue) => issue.blocking)}
       icon={<Server size={16} />}
       name={resolver.name.trim() || "Unnamed resolver"}
-      detail={direct ? "Direct" : "Through the tunnel"}
+      kind={direct ? "Direct" : "Tunnel"}
+      servers={resolver.servers}
+      counts={live && counted(live)}
+      action={
+        onSave &&
+        !editing && (
+          <EditButton
+            label={`Edit ${resolver.name}`}
+            onClick={() => setEditing(true)}
+          />
+        )
+      }
     >
-      {editing && onSave ? (
+      {editing && onSave && (
         <ResolverForm
           resolver={resolver}
           onSave={(next) => {
@@ -354,35 +427,6 @@ function AddedResolverCard({
           onCancel={() => setEditing(false)}
           onRemove={onRemove}
         />
-      ) : (
-        <dl className="routing-facts">
-          <div className="routing-dns">
-            <dt>Servers</dt>
-            <dd className="network-value">{listed(resolver.servers)}</dd>
-            {live && (
-              <dd>
-                {live.answered} answered
-                {live.failed > 0 && `, ${live.failed} failed`}
-              </dd>
-            )}
-            {onSave && (
-              <dd>
-                <button
-                  className="routing-fact-action"
-                  aria-label={`Edit ${resolver.name}`}
-                  onClick={() => setEditing(true)}
-                >
-                  Edit
-                </button>
-              </dd>
-            )}
-          </div>
-        </dl>
-      )}
-      {direct && !editing && (
-        <p className="routing-exit-line routing-tagged">
-          <span className="routing-tag">{SEEN_BY}</span>
-        </p>
       )}
       <Issues issues={issues} onFix={onFix} />
     </ResolverCard>
@@ -462,11 +506,7 @@ function ResolverForm({
         }}
       >
         {(["tunnel", "direct"] as const).map((exit) => (
-          <ToggleGroupItem
-            key={exit}
-            value={exit}
-            className="min-w-0 shrink flex-auto px-2 data-[state=on]:bg-info-soft data-[state=on]:text-info-foreground"
-          >
+          <ToggleGroupItem key={exit} value={exit} className={CHOICE_CLASS}>
             {exit === "tunnel" ? "Tunnel" : "Direct"}
           </ToggleGroupItem>
         ))}
@@ -495,35 +535,26 @@ function ResolverForm({
 }
 
 /** This computer's own DNS servers. */
-function NetworkDnsFacts({
+function NetworkResolverCard({
   servers,
   live,
-}: {
+  ...card
+}: CardState & {
   servers: NetworkServer[];
   /** The session's DNS, while connected. */
   live?: SessionDns;
 }) {
-  if (!live?.split && servers.length === 0) return null;
+  const active = live?.split ? live.direct : null;
   return (
-    <dl className="routing-facts">
-      {live?.split ? (
-        <div>
-          <dt>Servers</dt>
-          <dd>
-            {live.direct.length > 0 ? (
-              <ResolverLookups resolvers={live.direct} />
-            ) : (
-              "None found, so lookups use the tunnel"
-            )}
-          </dd>
-        </div>
-      ) : (
-        <div>
-          <dt>Servers</dt>
-          <dd className="network-value">{listed(servers.map(resolverName))}</dd>
-        </div>
-      )}
-    </dl>
+    <ResolverCard
+      {...card}
+      icon={<Globe size={16} />}
+      name={NETWORK_DNS_NAME}
+      servers={(active ?? servers).map(resolverName)}
+      // Without one the controller uses the tunnel, as the wires show.
+      note={active ? "None found" : undefined}
+      {...(active?.length ? lookupsOf(active) : {})}
+    />
   );
 }
 
@@ -532,29 +563,40 @@ function NetworkDnsFacts({
  * else a WireGuard profile's own, or the replacements set here for what a
  * server assigns, which are edited in place.
  */
-function DnsFact({
+function VpnResolverCard({
+  name,
+  kind,
   profile,
   live,
   reconnecting,
   servers,
   onServers,
-}: {
-  profile: ProfileRecord;
+  issues,
+  onFix,
+  ...card
+}: CardState & {
+  name: string;
+  kind: string;
+  /** Absent when no VPN takes the exit. */
+  profile?: ProfileRecord;
   /** This profile's session DNS, while it is connected. */
   live?: SessionDns;
   reconnecting: boolean;
-  /** OpenVPN only: servers that replace the assigned ones. */
+  /** Servers that replace the assigned ones. */
   servers: string[];
   /** Absent when the controller does not take replacements. */
   onServers?: (servers: string[]) => void;
+  issues: MapIssue[];
+  onFix: (issue: MapIssue) => void;
 }) {
   const id = useId();
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
-  const openvpn = serverAssignsDns(profile.summary.protocol);
-  const values = openvpn ? servers : profile.summary.dnsServers;
-  const editable = openvpn && onServers !== undefined;
+  const assigned = profile && serverAssignsDns(profile.summary.protocol);
+  const values = assigned ? servers : (profile?.summary.dnsServers ?? []);
+  const editable = assigned && onServers !== undefined;
+  const Icon = card.id === TUNNEL ? ShieldCheck : Shield;
   const save = () => {
     const read = readServers(text);
     if (read.error !== null) return setError(read.error);
@@ -562,38 +604,36 @@ function DnsFact({
     setEditing(false);
   };
   return (
-    <div className="routing-dns">
-      <dt>Servers</dt>
-      {live?.tunnel.length ? (
-        <dd>
-          <ResolverLookups resolvers={live.tunnel} />
-        </dd>
-      ) : (
-        <dd className={values.length > 0 ? "network-value" : undefined}>
-          {values.length > 0
-            ? listed(values)
-            : openvpn
-              ? "Assigned by the server"
-              : "None"}
-        </dd>
-      )}
-      {reconnecting && <dd>Tunnel lookups fail until it reconnects.</dd>}
-      {editable && !editing && (
-        <dd>
-          <button
-            className="routing-fact-action"
+    <ResolverCard
+      {...card}
+      icon={<Icon size={16} />}
+      name={name}
+      kind={kind}
+      marked={issues.some((issue) => issue.blocking)}
+      servers={live?.tunnel.length ? live.tunnel.map(resolverName) : values}
+      note={profile && (assigned ? "Assigned by the server" : "None")}
+      {...(live?.tunnel.length ? lookupsOf(live.tunnel) : {})}
+      action={
+        editable &&
+        !editing && (
+          <EditButton
+            label={servers.length > 0 ? "Change servers" : "Use other servers"}
             onClick={() => {
               setText(servers.join("\n"));
               setError("");
               setEditing(true);
             }}
-          >
-            {servers.length > 0 ? "Change servers" : "Use other servers"}
-          </button>
-        </dd>
+          />
+        )
+      }
+    >
+      {reconnecting && (
+        <p className="routing-exit-line">
+          Tunnel lookups fail until it reconnects.
+        </p>
       )}
       {editable && editing && (
-        <dd className="grid gap-2 pt-1">
+        <div className="grid gap-2 border-t px-4 pt-3 pb-3">
           <Textarea
             id={id}
             aria-label={`DNS servers for ${profile.name}`}
@@ -611,7 +651,7 @@ function DnsFact({
             }}
           />
           {error && (
-            <p id={`${id}-error`} className="text-destructive">
+            <p id={`${id}-error`} className="text-xs text-destructive">
               {error}
             </p>
           )}
@@ -635,8 +675,9 @@ function DnsFact({
               </Button>
             )}
           </div>
-        </dd>
+        </div>
       )}
-    </div>
+      <Issues issues={issues} onFix={onFix} />
+    </ResolverCard>
   );
 }

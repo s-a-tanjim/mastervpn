@@ -28,6 +28,10 @@ import { FormField } from "@/components/app/form-field";
 import { RuleEntries } from "./RoutingEntries";
 import { Issues } from "./RoutingIssues";
 
+/** One of the choices in a card's segmented control. */
+export const CHOICE_CLASS =
+  "min-w-0 shrink flex-auto px-2 data-[state=on]:bg-input";
+
 export const APP_DNS_TITLE = "Block app DNS";
 
 /**
@@ -60,16 +64,24 @@ const lookAttributes = ({ path, dimmed, lit }: RowLook) => ({
   "data-lit": lit ? "" : undefined,
 });
 
+/** Where a row's wire goes. */
+const Via = ({ children }: { children: string | null }) =>
+  children && (
+    <span className="routing-via" title={children}>
+      {children}
+    </span>
+  );
+
 function RowTags({ tags }: { tags: string[] }) {
   if (tags.length === 0) return null;
   return (
-    <p className="routing-row-tags">
+    <span className="routing-row-tags">
       {tags.map((tag) => (
         <span key={tag} className="routing-tag">
           {tag}
         </span>
       ))}
-    </p>
+    </span>
   );
 }
 
@@ -155,7 +167,7 @@ function ExitChoice({
             key={label}
             value={exit ?? "none"}
             aria-label={name}
-            className="min-w-0 shrink flex-auto px-2 data-[state=on]:bg-info-soft data-[state=on]:text-info-foreground"
+            className={CHOICE_CLASS}
           >
             {label}
           </ToggleGroupItem>
@@ -267,9 +279,9 @@ export function RuleNode({
             {shown.length > 2 && ` +${shown.length - 2}`}
           </small>
         </span>
-        {look.via && <span className="routing-via">{look.via}</span>}
+        <Via>{look.via}</Via>
+        <RowTags tags={look.tags} />
       </button>
-      <RowTags tags={look.tags} />
       {open && (
         <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
           <FormField label="Name">
@@ -357,6 +369,7 @@ export function RuleNode({
         className="routing-port routing-port-out"
         data-port={`out:${rule.id}`}
         data-held={held ? "" : undefined}
+        data-fixed={port ? undefined : ""}
         aria-hidden="true"
         {...port}
       />
@@ -403,9 +416,9 @@ export function AutomaticNode({
             {row.names.length > 2 && ` +${row.names.length - 2}`}
           </small>
         </span>
-        {look.via && <span className="routing-via">{look.via}</span>}
+        <Via>{look.via}</Via>
+        <RowTags tags={look.tags} />
       </button>
-      <RowTags tags={look.tags} />
       {open && (
         <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
           <Chips kind="name" values={row.names} />
@@ -476,11 +489,11 @@ export function FallbackNode({
       >
         <span className="routing-node-text">
           <strong>Everything else</strong>
-          <small>Any destination not listed here</small>
+          <small>Any other destination</small>
         </span>
-        {look.via && <span className="routing-via">{look.via}</span>}
+        <Via>{look.via}</Via>
+        <RowTags tags={look.tags} />
       </button>
-      <RowTags tags={look.tags} />
       {open && (
         <div className="routing-editor grid gap-3 border-t px-4 pt-3 pb-4">
           <ExitChoice
@@ -498,6 +511,7 @@ export function FallbackNode({
         className="routing-port routing-port-out"
         data-port={`out:${FALLBACK}`}
         data-held={held ? "" : undefined}
+        data-fixed={port ? undefined : ""}
         aria-hidden="true"
         {...port}
       />

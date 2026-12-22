@@ -71,7 +71,7 @@ export function LensBar({
             className={cn(
               "h-7 px-2.5 text-muted-foreground hover:bg-transparent",
               lens === choice &&
-                "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input/30",
+                "bg-background text-foreground shadow-sm hover:bg-background dark:bg-input dark:hover:bg-input",
             )}
           >
             {label}

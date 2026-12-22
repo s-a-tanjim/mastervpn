@@ -20,7 +20,11 @@ export function RoutingMapReview({
   if (!routing) return null;
   const destinations = routing.destinations;
   if (routing.unsupported)
-    return <Badge variant="outline">{UNSUPPORTED[routing.unsupported]}</Badge>;
+    return (
+      active && (
+        <Badge variant="outline">{UNSUPPORTED[routing.unsupported]}</Badge>
+      )
+    );
   if (!destinations)
     return (
       <FormWarning>

@@ -765,6 +765,8 @@ type Piece = { prefix: Prefix; source: string; origin: Prefix };
 export function compileRouting(
   plan: RoutingPlan,
   summary: ProfileSummary,
+  /** DNS servers that replace the ones the VPN assigns. */
+  replacements: string[] = [],
 ): CompiledRouting {
   const issues: RoutingIssue[] = [];
   const entries = new Map<string, Entry>();
@@ -1062,7 +1064,15 @@ export function compileRouting(
         fix: { kind: "followTraffic", target, label: "Follow traffic" },
       });
   const fixed = [...entries.values()].map(({ prefix }) => prefix);
-  issues.push(...addedResolverIssues(resolvers, summary, fixed, destinations));
+  issues.push(
+    ...addedResolverIssues(
+      resolvers,
+      summary,
+      wireguard ? summary.dnsServers : replacements,
+      fixed,
+      destinations,
+    ),
+  );
   const sorted = (prefixes: Prefix[]) => [...prefixes].sort(byAddress);
   return {
     destinations: destinations.map(formatPrefix),
@@ -1214,15 +1224,15 @@ function resolverIssues(
 function addedResolverIssues(
   resolvers: MapResolver[],
   summary: ProfileSummary,
+  /** The VPN's own DNS servers, as far as they are known. */
+  dnsServers: string[],
   fixed: Prefix[],
   destinations: Prefix[],
 ): RoutingIssue[] {
   const issues: RoutingIssue[] = [];
   const parsed = (values: string[]) =>
     values.flatMap((value) => parsePrefix(value.trim()) ?? []);
-  const own = parsed(
-    summary.protocol === "WireGuard" ? summary.dnsServers : [],
-  ).map(key);
+  const own = parsed(dnsServers).map(key);
   const authorized = parsed(summary.routes);
   const families = new Set(
     parsed(summary.addresses).map((address) => address.family),
@@ -1545,7 +1555,12 @@ const fits = (compiled: CompiledRouting) =>
  * fit; Tunnel must fit at least one of the profiles that take it, and the
  * others connect with their own routing.
  */
-export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
+export function checkMap(
+  map: RoutingMap,
+  profiles: ProfileRecord[],
+  /** Replacement DNS servers by profile id. */
+  replacements: Record<string, string[]> = {},
+): MapCheck {
   const uses: Record<string, ProfileUse> = {};
   for (const profile of profiles) {
     const projected = projectMap(map, profile.id);
@@ -1553,7 +1568,11 @@ export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
       ? {
           kind: "map",
           ...projected,
-          compiled: compileRouting(projected.plan, profile.summary),
+          compiled: compileRouting(
+            projected.plan,
+            profile.summary,
+            replacements[profile.id],
+          ),
         }
       : { kind: "own" };
   }
@@ -1855,6 +1874,19 @@ export function domainSentence(
 export const hasNames = (domains: DomainRulesInput | null) =>
   Boolean(domains && (domains.tunnel.length > 0 || domains.direct.length > 0));
 
+/** What a map needs and the controller does not build, if anything. */
+export function unsupportedFeature(
+  compiled: CompiledRouting,
+  features: readonly ControllerFeature[],
+): keyof typeof UNSUPPORTED | null {
+  if (!features.includes("nameRules") && hasNames(compiled.domains))
+    return "nameRules";
+  return !features.includes("dnsRoutes") &&
+    needsDnsRoutes(sentLookups(compiled, features.includes("splitDns")))
+    ? "dnsRoutes"
+    : null;
+}
+
 /**
  * What the map sends for `profile`, or null when it is not on the map. A map
  * with names is not offered when the controller lacks name rules, nor one
@@ -1870,11 +1902,9 @@ export function connectRouting(
   if (!projected) return null;
   const compiled = compileRouting(projected.plan, profile.summary);
   if (!compiled.valid) return { destinations: null, domains: null };
-  if (!features.includes("nameRules") && hasNames(compiled.domains))
-    return { destinations: null, domains: null, unsupported: "nameRules" };
+  const unsupported = unsupportedFeature(compiled, features);
+  if (unsupported) return { destinations: null, domains: null, unsupported };
   const lookups = sentLookups(compiled, features.includes("splitDns"));
-  if (!features.includes("dnsRoutes") && needsDnsRoutes(lookups))
-    return { destinations: null, domains: null, unsupported: "dnsRoutes" };
   return {
     destinations: compiled.destinations,
     domains: compiled.domains,

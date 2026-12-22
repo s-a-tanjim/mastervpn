@@ -1392,7 +1392,7 @@ test.describe("the DNS lens", () => {
     await expect(resolver("tunnel")).toContainText("12 answered, 1 failed");
     await expect(resolver("network")).toContainText("3 answered");
     await expect(rule("From this network").locator(".routing-tag")).toHaveText(
-      "Lookup visible to this network",
+      "Lookup outside tunnel",
     );
   });
 
@@ -1440,15 +1440,13 @@ test.describe("the DNS lens", () => {
     await map.getByRole("button", { name: "Cancel" }).click();
 
     const home = await addResolver(map, "Home", "192.0.2.53", "Direct");
-    await expect(home.locator(".routing-tag")).toHaveText(
-      "Visible to operator and network",
-    );
+    await expect(home).toContainText("Direct");
     await expect(map.getByText("Unsaved changes")).toBeVisible();
 
     await dropOn(page, rule("Mail"), home);
     await expect(wire("Mail")).toHaveText("Home");
     await expect(rule("Mail").locator(".routing-tag")).toHaveText(
-      "Lookup visible to this network and Home",
+      "Lookup outside tunnel",
     );
     await dropOn(page, rule("Media"), resolver("blocked"));
     await expect(wire("Media")).toHaveText("Blocked");
@@ -1594,16 +1592,55 @@ test.describe("the DNS lens", () => {
     await expect(map.getByRole("button", { name: "Add resolver" })).toHaveCount(
       0,
     );
-    await expect(rule("Media").locator(".routing-tag")).toHaveText(
+    // Said once; the wire shows what this controller would do.
+    await expect(page.getByText("DNS routes unsupported")).toHaveCount(1);
+    await expect(map.locator(".routing-state")).toContainText(
       "DNS routes unsupported",
     );
+    await expect(rule("Media").locator(".routing-via")).toHaveText(
+      "Network DNS",
+    );
+    await expect(map.locator(".routing-wire[data-follows]")).toHaveCount(2);
     await expect(map.getByText("Drag a dot")).toHaveCount(0);
     await page.getByRole("button", { name: "Overview", exact: true }).click();
     await page.getByRole("button", { name: "Connect", exact: true }).click();
-    await expect(
-      page
-        .getByRole("dialog", { name: "Connect Office" })
-        .getByText("DNS routes unsupported"),
-    ).toBeVisible();
+    // Such a map is not started; connecting without it is a choice.
+    const dialog = page.getByRole("dialog", { name: "Connect Office" });
+    const connect = dialog.getByRole("button", { name: "Connect" });
+    await expect(dialog.getByText("DNS routes unsupported")).toBeVisible();
+    await expect(dialog.getByLabel("Traffic to protect")).toHaveValue("map");
+    await expect(connect).toBeDisabled();
+    await dialog.getByLabel("Traffic to protect").selectOption("profile");
+    await expect(connect).toBeEnabled();
+  });
+
+  test("shows every resolver at once, and scrolls to one that answers below", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const { map, dns, ask, resolver } = await open(page);
+    await page.evaluate(() => {
+      window.__HOST_NETWORK__!.resolvers.length = 1;
+    });
+    await dns.click();
+    for (const n of [1, 2, 3])
+      await addResolver(map, `Resolver ${n}`, `192.0.2.5${n}`, "Direct");
+    const visible = async (card: Locator, height: number) => {
+      const box = (await card.boundingBox())!;
+      return box.y >= 0 && box.y + box.height <= height;
+    };
+    await page.mouse.wheel(0, -2000);
+    await expect
+      .poll(async () => {
+        const box = (await map
+          .getByRole("heading", { name: "Routing map" })
+          .boundingBox())!;
+        return box.y > 0 && (await visible(resolver("blocked"), 800));
+      })
+      .toBe(true);
+
+    await page.setViewportSize({ width: 1280, height: 500 });
+    await ask.fill("dns.google");
+    await expect(resolver("blocked")).toBeInViewport({ ratio: 1 });
   });
 });

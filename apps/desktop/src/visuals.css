@@ -173,8 +173,14 @@ dialog.modal[open] {
   animation: none;
 }
 
+/* In the DNS lens dashes say something else, see below. */
+.routing-board[data-lens="dns"] .routing-wire[data-path="blocked"] {
+  stroke-width: 1.5;
+  stroke-dasharray: none;
+}
+
 /* Not wired to a resolver itself: the lookup goes where the traffic does. */
-.routing-wire[data-follows],
+.routing-board[data-lens="dns"] .routing-wire[data-follows],
 .routing-wire-core[data-follows] {
   stroke-dasharray: 9 8;
   stroke-linecap: butt;
@@ -242,10 +248,95 @@ dialog.modal[open] {
   gap: 0;
 }
 
-.routing-column-exits .routing-exit + .routing-exit,
-.routing-column-exits .routing-exit + .routing-add-button,
-.routing-column-exits .routing-add-button + .routing-exit {
+.routing-column-exits .routing-exit + .routing-exit {
   margin-top: 22px;
+}
+
+/* Resolvers are one block each, so that they fit beside the destinations. */
+.routing-board[data-lens="dns"] .routing-column-exits > * + * {
+  margin-top: 10px;
+}
+
+.routing-board[data-lens="dns"]
+  .routing-column-exits
+  > .routing-column-title
+  + * {
+  margin-top: 0;
+}
+
+.routing-board[data-lens="dns"] .routing-exit {
+  scroll-margin-block: 16px;
+}
+
+.routing-resolver {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 52px;
+  padding: 8px 16px 7px;
+}
+
+.routing-resolver > svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--ink-muted);
+}
+
+.routing-exit[data-path="vpn"] .routing-resolver > svg {
+  color: var(--brand);
+}
+
+.routing-resolver-text {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  font-size: 12px;
+  line-height: 17px;
+}
+
+.routing-resolver-name {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  line-height: 20px;
+}
+
+.routing-resolver-name > :not(button),
+.routing-resolver-servers,
+.routing-resolver-names {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.routing-resolver-name strong {
+  font-size: 13.5px;
+  font-weight: 640;
+}
+
+/* Long enough for "Tunnel" beside any name. */
+.routing-resolver-name small {
+  min-width: 38px;
+  color: var(--ink-muted);
+  font-size: 12px;
+}
+
+.routing-resolver-servers {
+  color: var(--ink-secondary);
+}
+
+.routing-resolver-counts {
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.routing-resolver-names {
+  padding: 0 16px 8px 42px;
+  color: var(--ink-muted);
+  font-size: 12px;
 }
 
 .routing-column-exits .routing-more {
@@ -299,6 +390,17 @@ button.routing-node-face:hover {
   background: var(--hover-surface);
 }
 
+/* The tags are part of the header, on a line of their own. */
+button.routing-node-face {
+  flex-wrap: wrap;
+  align-content: center;
+  row-gap: 5px;
+}
+
+.routing-rule[data-open] .routing-node-face {
+  border-radius: 9px 9px 0 0;
+}
+
 .routing-node-face > svg {
   flex-shrink: 0;
   color: var(--ink-muted);
@@ -349,6 +451,13 @@ button.routing-node-face:hover {
   white-space: nowrap;
 }
 
+/* A resolver or profile has a name of any length; the row's own comes first. */
+.routing-via {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .routing-tag {
   flex-shrink: 1;
   min-width: 0;
@@ -380,9 +489,14 @@ button.routing-node-face:hover {
 
 .routing-row-tags {
   display: flex;
+  flex-basis: 100%;
   flex-wrap: wrap;
   gap: 4px;
-  padding: 0 16px 9px;
+}
+
+.routing-row-tags .routing-tag {
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .routing-rule[data-open] {
@@ -402,7 +516,7 @@ button.routing-node-face:hover {
 
 .routing-rule.routing-automatic .routing-port-out,
 .routing-rule.routing-automatic .routing-port-out:hover,
-.routing-board[data-lens="dns"] .routing-rule .routing-port-out {
+.routing-rule .routing-port-out[data-fixed] {
   cursor: default;
   transform: none;
 }
@@ -469,6 +583,30 @@ button.routing-node-face:hover {
 
 .routing-rule[data-path="direct"] .routing-port-out,
 .routing-exit[data-path="direct"] .routing-port-in {
+  border-color: var(--ink-muted);
+}
+
+/* A resolver nothing is wired to keeps an empty port. */
+.routing-board[data-lens="dns"] .routing-port-in:not([data-wired]) {
+  border-color: var(--line-strong);
+  background: var(--surface);
+}
+
+.routing-board[data-lens="dns"] .routing-port-in[data-wired] {
+  background: var(--ink-muted);
+  border-color: var(--ink-muted);
+}
+
+.routing-board[data-lens="dns"]
+  .routing-exit[data-path="vpn"]
+  .routing-port-in[data-wired] {
+  border-color: var(--brand);
+  background: var(--brand);
+}
+
+.routing-board[data-lens="dns"]
+  .routing-rule[data-path="blocked"]
+  .routing-port-out {
   border-color: var(--ink-muted);
 }
 
@@ -699,25 +837,6 @@ button.routing-node-face:hover {
   color: var(--ink-secondary);
   font-size: 12px;
   overflow-wrap: anywhere;
-}
-
-.routing-dns dd + dd {
-  margin-top: 4px;
-}
-
-.routing-fact-action {
-  padding: 2px 8px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ink-secondary);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.routing-fact-action:hover {
-  background: var(--hover-surface);
-  color: var(--ink);
 }
 
 /* Groups: chips on a destination, and built-ins in the groups sheet. */
@@ -1099,6 +1218,13 @@ button.routing-node-face:hover {
 }
 
 @media (max-width: 1040px) {
+  .routing-resolver {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+  .routing-resolver-names {
+    padding-inline: 36px 12px;
+  }
   .routing-board {
     min-width: 560px;
     padding: 16px 20px 24px;

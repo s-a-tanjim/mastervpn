@@ -51,16 +51,12 @@ import {
   MAX_RULES,
   NETWORK_DNS,
   TUNNEL,
-  UNSUPPORTED,
   applyFix,
   groupLabel,
-  hasNames,
   moveRule,
-  needsDnsRoutes,
   newRule,
   resolverTarget,
   ruleHolds,
-  sentLookups,
   withLookup,
   type ExitId,
   type MapCheck,
@@ -69,6 +65,7 @@ import {
   type ResolverRef,
   type RoutingMap,
 } from "../routing-plan";
+import { layWires, trace, type Point, type Run } from "../wires";
 import { readQuestion, whereItGoes, type Leaves } from "../where-it-goes";
 import { Button } from "@/components/ui/button";
 import {
@@ -100,7 +97,6 @@ import {
   type RowLook,
 } from "./RoutingNodes";
 
-type Point = { x: number; y: number };
 type Geometry = { width: number; height: number; ports: Record<string, Point> };
 type Drag = { id: string; point: Point; over: ExitId | null; moved: boolean };
 /** Added and left as it was: still the generated name, nothing entered or attached. */
@@ -123,7 +119,7 @@ export type LiveSession = SessionLookups & {
 
 const TUNNEL_DETAIL = "Whichever VPN is connected";
 const CROSSES = {
-  network: "Lookup visible to this network",
+  network: "Lookup outside tunnel",
   tunnel: "Lookup through the tunnel",
 };
 
@@ -146,16 +142,6 @@ function leavesStep(leaves: Leaves[], tunnel: string, other = ""): Step {
 }
 
 const round = (value: number) => Math.round(value * 2) / 2;
-
-/** A circuit trace: out along the row, down a shared lane, into the target. */
-function trace(from: Point, to: Point, lane: number): string {
-  const rise = to.y - from.y;
-  if (Math.abs(rise) < 1 || lane <= from.x || lane >= to.x)
-    return `M${from.x} ${from.y}L${to.x} ${to.y}`;
-  const cut = Math.min(9, Math.abs(rise) / 2, lane - from.x, to.x - lane);
-  const turn = Math.sign(rise) * cut;
-  return `M${from.x} ${from.y}H${lane - cut}L${lane} ${from.y + turn}V${to.y - turn}L${lane + cut} ${to.y}H${to.x}`;
-}
 
 /**
  * The map as wires, through one of two lenses: destinations to the exits
@@ -378,7 +364,9 @@ export function RoutingGraph({
         ? BLOCKED_NAME
         : (map.resolvers?.find(({ id }) => id === resolver)?.name ??
           `${labelOf(resolver)} DNS`);
-  const routes = features.includes("dnsRoutes");
+  /** Shorter than the card's name, which would squeeze a row's own. */
+  const shortLabel = (resolver: ResolverId) =>
+    resolver === NETWORK_DNS ? "Network DNS" : resolverLabel(resolver);
 
   const allowLan = current?.localNetworksExcluded ?? loadAllowLan(subject.id);
   // The rows of "When you connect", so that both say the same.
@@ -408,7 +396,9 @@ export function RoutingGraph({
   const answer =
     asked && asked.kind !== "unreadable" && compiled
       ? whereItGoes(asked, {
-          compiled,
+          compiled: lookups.routes
+            ? compiled
+            : { ...compiled, looked: new Map(), fallbackResolver: undefined },
           directDns: lookups.direct === NETWORK_DNS ? "network" : "tunnel",
           networkDns:
             lookups.rows[NETWORK_NAMES]?.resolver === NETWORK_DNS
@@ -429,6 +419,14 @@ export function RoutingGraph({
       : answer?.resolver === "other"
         ? (answer.other?.id ?? null)
         : (answer?.resolver ?? null);
+  // The resolver that answers may be further down than the question's row.
+  const shownResolver = lens === "dns" ? answeredBy : null;
+  useEffect(() => {
+    if (shownResolver)
+      board.current
+        ?.querySelector(".routing-exit[data-lit]")
+        ?.scrollIntoView({ block: "nearest" });
+  }, [shownResolver]);
   /** Whether the answer ends at this card of the lens in use. */
   const endsAt = (target: string) =>
     lens === "dns"
@@ -482,13 +480,6 @@ export function RoutingGraph({
         value: pathText(answer.now),
       });
     const tags = profiles.length > 1 ? [subject.name] : [];
-    if (!features.includes("nameRules") && hasNames(compiled.domains))
-      tags.push(UNSUPPORTED.nameRules);
-    if (
-      !routes &&
-      needsDnsRoutes(sentLookups(compiled, features.includes("splitDns")))
-    )
-      tags.push(UNSUPPORTED.dnsRoutes);
     return { steps, tags };
   })();
 
@@ -505,25 +496,13 @@ export function RoutingGraph({
       };
     const row = lookups.rows[id];
     const tags = [
-      ...(row.unsupported ? [UNSUPPORTED[row.unsupported]] : []),
-      ...(row.reverse
-        ? [`Reverse lookups: ${resolverLabel(row.reverse)}`]
-        : []),
-      ...(row.crosses
-        ? [
-            row.crosses === "network" && row.resolver !== NETWORK_DNS
-              ? `${CROSSES.network} and ${resolverLabel(row.resolver!)}`
-              : CROSSES[row.crosses],
-          ]
-        : []),
+      ...(row.reverse ? [`Reverse lookups: ${shortLabel(row.reverse)}`] : []),
+      ...(row.crosses ? [CROSSES[row.crosses]] : []),
     ];
     return {
       path: resolverPath(row.resolver, map.resolvers),
-      // Shorter than the card's name, which would squeeze the row's own.
       via: row.resolver
-        ? row.resolver === NETWORK_DNS
-          ? "Network DNS"
-          : resolverLabel(row.resolver)
+        ? shortLabel(row.resolver)
         : row.dimmed
           ? null
           : "Not connected",
@@ -545,7 +524,7 @@ export function RoutingGraph({
     {
       id: TUNNEL,
       name: resolverLabel(TUNNEL),
-      detail: takesTunnel ? subject.name : TUNNEL_DETAIL,
+      detail: takesTunnel ? subject.name : "Connected VPN",
       profile: takesTunnel ? subject : undefined,
     },
     ...ownWires.map((profile) => ({
@@ -635,11 +614,14 @@ export function RoutingGraph({
     DIRECT,
   ];
   const added = (map.resolvers ?? []).map(({ id }) => id);
-  /** Whether the DNS lens can wire this row: names of the map only. */
+  /** Whether the row's lookups follow its traffic or a wire of their own. */
   const looksUp = (id: string) => {
     const rule = map.rules.find((item) => item.id === id);
-    return routes && (id === FALLBACK || (rule && ruleHolds(map, rule).names));
+    return (
+      id === FALLBACK || (rule !== undefined && ruleHolds(map, rule).names)
+    );
   };
+  const rewires = features.includes("dnsRoutes");
   /**
    * The card a row's wire to TUNNEL ends at: its own VPN's, else that of the
    * VPN the lens follows.
@@ -649,7 +631,7 @@ export function RoutingGraph({
     return exit === null || exit === DIRECT || exit === TUNNEL ? vpn : exit;
   };
   const lookup = (id: string): LookupChoice | undefined =>
-    lens === "dns" && looksUp(id)
+    lens === "dns" && rewires && looksUp(id)
       ? {
           value:
             (id === FALLBACK
@@ -741,7 +723,7 @@ export function RoutingGraph({
     },
   });
   const port = (id: string) =>
-    lens === "traffic" || looksUp(id) ? drags(id) : undefined;
+    lens === "traffic" || (rewires && looksUp(id)) ? drags(id) : undefined;
   const exitNode = (exit: ExitId) => ({
     "data-exit": exit,
     "data-path": pathOf(exit),
@@ -754,23 +736,6 @@ export function RoutingGraph({
 
   const ports = geometry?.ports ?? {};
   const source = ports.source;
-  // Each exit has its own lane. Lanes for higher exits run nearer the exits,
-  // so a wire leaving a high row turns away before it could overlap the final
-  // stretch into an exit above its own.
-  const spacing = 0.3 / (order.length - 1);
-  const lanes = order.map((_, index) => 0.66 - spacing * index);
-  const lane = (from: Point, to: Point, exit: ExitId) => {
-    let share = lanes[order.indexOf(exit)];
-    // A row level with another exit's port would run along that exit's final
-    // stretch, so it turns off just before that exit's lane instead.
-    const level = order.findIndex(
-      (other) =>
-        other !== exit &&
-        Math.abs((ports[`exit:${other}`]?.y ?? -99) - from.y) < 8,
-    );
-    if (level >= 0 && lanes[level] < share) share = lanes[level] - spacing / 2;
-    return from.x + (to.x - from.x) * share;
-  };
   const nodes = [
     ...(lens === "traffic" ? others.map(({ id }) => id) : []),
     ...map.rules.map((rule) => rule.id),
@@ -778,7 +743,13 @@ export function RoutingGraph({
     ...(lens === "dns" && lookups.rows[APP_DNS_ROW] ? [APP_DNS_ROW] : []),
     FALLBACK,
   ];
-  const wires = nodes.flatMap((id) => {
+  /** The resolvers a wire ends at. */
+  const answering = new Set(
+    Object.entries(lookups.rows).flatMap(([id, { resolver }]) =>
+      resolver && id !== drag?.id ? [resolver] : [],
+    ),
+  );
+  const planned = nodes.flatMap((id) => {
     const other = others.find((vpn) => vpn.id === id);
     const taken = other && otherWire(other);
     const exit = taken
@@ -788,11 +759,14 @@ export function RoutingGraph({
         : live(exitOf(id));
     const from = ports[`out:${id}`];
     const to = exit && ports[`exit:${exit}`];
-    return !exit || !from || !to || drag?.id === id
+    return !exit || !from || !to
       ? []
       : [
           {
             key: `${id}:${exit}`,
+            id,
+            from,
+            to,
             exit,
             path: taken
               ? taken.path
@@ -803,10 +777,21 @@ export function RoutingGraph({
             follows: lens === "dns" && looksUp(id) && !lookups.rows[id].set,
             conflict: id === FALLBACK && conflict !== null,
             lit: answer?.row === id && endsAt(exit),
-            d: trace(from, to, lane(from, to, exit)),
           },
         ];
   });
+  const paths = layWires(
+    planned.map(({ id, exit, from, to }): Run => ({
+      id,
+      target: exit,
+      from,
+      to,
+    })),
+  );
+  // A wire being dragged keeps its lane, so the others stay where they are.
+  const wires = planned
+    .filter(({ id }) => id !== drag?.id)
+    .map((wire) => ({ ...wire, d: paths.get(wire.id) }));
 
   return (
     <div className="routing-canvas">
@@ -1052,6 +1037,7 @@ export function RoutingGraph({
                 map={map}
                 onMap={onChange}
                 over={drag?.over ?? null}
+                wired={answering}
                 features={features}
                 connected={connected}
                 session={session}
@@ -1220,11 +1206,10 @@ export function RoutingGraph({
         {lens === "traffic" ? (
           <p>Drag a dot to an exit to wire it.</p>
         ) : (
-          routes && (
-            <p>
-              Drag a dot to a resolver to wire it. Dashed wires follow traffic.
-            </p>
-          )
+          <p>
+            {rewires && "Drag a dot to a resolver to wire it. "}Dashed wires
+            follow traffic.
+          </p>
         )}
         <p className="routing-order">
           When destinations overlap

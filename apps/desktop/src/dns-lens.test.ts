@@ -181,13 +181,9 @@ describe("who answers each destination's names", () => {
     expect(project(map, { features: [] })[APP_DNS_ROW]).toBeUndefined();
   });
 
-  it("marks names the controller cannot rule", () => {
+  it("sets back names the controller cannot rule", () => {
     const rows = project(map, { features: ["splitDns"] });
-    expect(rows.work).toMatchObject({
-      unsupported: "nameRules",
-      resolver: null,
-    });
-    expect(rows.office.unsupported).toBeNull();
+    expect(rows.work).toMatchObject({ dimmed: true, resolver: null });
   });
 
   const wired: RoutingMap = {
@@ -239,13 +235,15 @@ describe("who answers each destination's names", () => {
     expect(live[NETWORK_NAMES].resolver).toBe(NETWORK_DNS);
   });
 
-  it("marks resolver wires the controller cannot use, or that lead nowhere", () => {
+  it("follows the traffic where the controller cannot use a resolver wire", () => {
     const rows = project(wired, { features: ["nameRules", "splitDns"] });
-    expect(rows.work).toMatchObject({
-      resolver: "home",
-      unsupported: "dnsRoutes",
-    });
-    expect(rows[FALLBACK].unsupported).toBe("dnsRoutes");
+    const plain = project(map, { features: ["nameRules", "splitDns"] });
+    expect(rows.work).toEqual(plain.work);
+    expect(rows.media).toEqual(plain.media);
+    expect(rows[FALLBACK]).toEqual(plain[FALLBACK]);
+  });
+
+  it("wires a row whose resolver is gone to nobody", () => {
     const gone = { ...wired };
     delete gone.resolvers;
     expect(project(gone).work).toMatchObject({ resolver: null, set: true });

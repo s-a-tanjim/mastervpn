@@ -23,12 +23,10 @@ import {
   checkMap,
   connectRouting,
   defaultMap,
-  hasNames,
   lookedUpThroughTunnel,
-  needsDnsRoutes,
   sameMap,
   sameRouting,
-  sentLookups,
+  unsupportedFeature,
   type CompiledRouting,
   type ConnectRouting,
   type MapCheck,
@@ -130,7 +128,13 @@ export function Routing({
     return tunnelDns ? lookedUpThroughTunnel(own) : own;
   }, [saved, profiles, tunnelDns]);
   const map = draft ?? base;
-  const check = useMemo(() => checkMap(map, profiles), [map, profiles]);
+  const replacements = features.includes("dnsServers")
+    ? dns.servers
+    : undefined;
+  const check = useMemo(
+    () => checkMap(map, profiles, replacements),
+    [map, profiles, replacements],
+  );
   const hostRouting = useMemo(() => host && new HostRouting(host), [host]);
   const connected = profiles.find((profile) => profile.id === connectedId);
   const offered = useMemo(
@@ -163,6 +167,13 @@ export function Routing({
     );
 
   const dirty = !sameMap(map, base);
+  const unsupported = Object.values(check.uses)
+    .map((use) =>
+      use.kind === "map" && use.compiled.valid
+        ? unsupportedFeature(use.compiled, features)
+        : null,
+    )
+    .find((feature) => feature !== null);
   const issues = shownIssues(check.issues, profiles);
   const problems = issues.filter((issue) => issue.blocking).length;
   const groupMarked = groupProblem(check.issues);
@@ -217,6 +228,9 @@ export function Routing({
             <Badge variant="outline" className="text-muted-foreground">
               No saved map
             </Badge>
+          )}
+          {unsupported && (
+            <Badge variant="outline">{UNSUPPORTED[unsupported]}</Badge>
           )}
         </p>
         {/* Short labels beside the title; each keeps its full accessible name. */}
@@ -402,14 +416,6 @@ function Outcome({
   const conflict = vpnConflict(hostRouting?.host ?? null);
   const result = !conflict && !marked && compiled?.valid ? compiled : null;
   const nameRules = features.includes("nameRules");
-  const unsupported = !result
-    ? null
-    : !nameRules && hasNames(result.domains)
-      ? UNSUPPORTED.nameRules
-      : !features.includes("dnsRoutes") &&
-          needsDnsRoutes(sentLookups(result, features.includes("splitDns")))
-        ? UNSUPPORTED.dnsRoutes
-        : null;
   const general = check.issues.filter((issue) => issue.target === "plan");
   // The breakdown says what a fitting map sends; a sentence only says why
   // there is none.
@@ -450,11 +456,6 @@ function Outcome({
           </CardAction>
         )}
         {note && <CardDescription>{note}</CardDescription>}
-        {unsupported && (
-          <Badge variant="outline" className="justify-self-start">
-            {unsupported}
-          </Badge>
-        )}
       </CardHeader>
       <CardContent className="grid gap-4">
         {conflict && <FormError>{failureLabel(conflict)}</FormError>}

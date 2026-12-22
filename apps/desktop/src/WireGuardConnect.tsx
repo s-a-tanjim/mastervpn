@@ -58,13 +58,15 @@ export function WireGuardConnect({
     loadAllowLan(options.profile.id),
   );
   const mapped = routing?.destinations ?? null;
+  const onMap = mapped !== null || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
   const [last] = useState(() =>
     loadTrafficChoice(options.profile.id, ["profile", "selected"] as const),
   );
   const [mode, setMode] = useState<"profile" | "selected" | "map">(
-    mapped ? "map" : (last?.mode ?? "profile"),
+    onMap ? "map" : (last?.mode ?? "profile"),
   );
+  const unsent = mode === "map" && !mapped;
   const [destinations, setDestinations] = useState(last?.destinations ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -95,6 +97,7 @@ export function WireGuardConnect({
             (options.requiresBootstrapDns && !allowed) ||
             busy ||
             working.current ||
+            unsent ||
             unavailable
           )
             return;
@@ -149,7 +152,7 @@ export function WireGuardConnect({
               disabled={busy || !!unavailable}
               onChange={(event) =>
                 setMode(
-                  event.target.value === "map" && mapped
+                  event.target.value === "map" && onMap
                     ? "map"
                     : event.target.value === "selected"
                       ? "selected"
@@ -157,7 +160,7 @@ export function WireGuardConnect({
                 )
               }
             >
-              {mapped && (
+              {onMap && (
                 <NativeSelectOption value="map">
                   Saved routing map
                 </NativeSelectOption>
@@ -232,6 +235,7 @@ export function WireGuardConnect({
             disabled={
               (options.requiresBootstrapDns && !allowed) ||
               busy ||
+              unsent ||
               !!unavailable
             }
           >

@@ -53,8 +53,8 @@ On Linux, a VPN another program runs is an exit of its own, named after the prog
 - Names wired to **Blocked** do not exist. If a wired resolver fails, the lookup fails; no other one is asked.
 - Automatic names and other software's names cannot be wired. A name on the map comes before other software's.
 - **Block app DNS** is a row that applies to every connection. It is not part of the saved map, and is hidden when the controller does not report `blockAppDns`.
-- **Lookup visible to this network** tags a row whose traffic uses the tunnel but whose names this network answers. **Lookup through the tunnel** tags the opposite. A resolver asked directly is tagged **Visible to operator and network**.
-- Without `dnsRoutes` from the controller the lens is read-only, and set wires are tagged **DNS routes unsupported**.
+- **Lookup outside tunnel** tags a row whose traffic uses the tunnel but whose names are looked up outside it. **Lookup through the tunnel** tags the opposite.
+- Without `dnsRoutes` from the controller the lens is read-only and draws every wire as following its traffic, which is what that controller does. A map with set wires is tagged **DNS routes unsupported** once, beside its saved state.
 - A destination of networks only is dimmed; its tag says who answers reverse lookups for its addresses.
 
 ## Where does this go?
@@ -68,14 +68,14 @@ It answers for the connected VPN if that is on the map, else for the selected on
 `checkMap` compiles the map for every profile. A map can be saved when:
 
 - no destination has a blocking problem (unreadable entry, the same entry typed on two exits or wired to two resolvers, a removed resolver, a limit exceeded);
-- each resolver in use can be asked: through the tunnel, its servers lie in what the profile's tunnel carries; directly, they are neither the profile's DNS servers nor in a network wired to the tunnel;
+- each resolver in use can be asked: through the tunnel, its servers lie in what the profile's tunnel carries; directly, they are neither the profile's DNS servers (or the ones that replace them) nor in a network wired to the tunnel;
 - every profile with its own wires fits the map;
 - if any profile follows Tunnel, at least one of them fits;
 - at least one profile is on the map.
 
 A profile fits when it has a tunnel address for each routed family, the networks lie inside its `AllowedIPs` (WireGuard), and for WireGuard its DNS servers are usable. A Tunnel follower that does not fit, while another does, just connects with its own routing.
 
-On Connect, a map that names hostnames is not offered when the controller does not report `nameRules`; the review shows "Name rules unsupported". The same goes for set resolvers without `dnsRoutes` ("DNS routes unsupported"), except a map that only sends every lookup through the tunnel. A map of networks only is still offered.
+On Connect, a map that names hostnames cannot be started when the controller does not report `nameRules`: the review shows "Name rules unsupported" and Connect is disabled until other traffic is chosen. The same goes for set resolvers without `dnsRoutes` ("DNS routes unsupported"), except a map that only sends every lookup through the tunnel. A map of networks only is still offered.
 
 ## Limits
 

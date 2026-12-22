@@ -1670,6 +1670,25 @@ describe("resolver wires", () => {
     expect(problems(withLookup(inside, FALLBACK, null))).toEqual([]);
   });
 
+  it("refuses a direct resolver that replaces the VPN's own DNS", () => {
+    const openvpn = record({
+      protocol: "OpenVPN",
+      addresses: [],
+      routes: [],
+      dnsServers: [],
+    });
+    const replaced = (servers: string[]) =>
+      checkMap(map, [openvpn], { p: servers }).issues.filter(
+        (issue) => issue.blocking,
+      );
+    expect(replaced(["192.0.2.54"])).toEqual([]);
+    const [issue] = replaced(["192.0.2.54", "192.0.2.53"]);
+    expect(issue).toMatchObject({
+      target: "resolver:home",
+      message: "192.0.2.53 is this profile's own DNS server.",
+    });
+  });
+
   it("refuses one server asked both ways", () => {
     const [issue] = problems({
       ...map,
