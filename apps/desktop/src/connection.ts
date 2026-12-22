@@ -91,6 +91,7 @@ export const ALL_FEATURES: ControllerFeature[] = [
   "blockAppDns",
   "dnsServers",
   "otherVpns",
+  "dnsRoutes",
 ];
 
 /**

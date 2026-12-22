@@ -7,7 +7,7 @@
 use super::{
     Backend, EngineError,
     backend::LinuxBackend,
-    domains::{DomainState, LookupPolicy},
+    domains::DomainState,
     firewall::{GuardPolicy, GuardRemote, HelperTransport},
     journal::{ChildRecord, Journal, RemoteRecord, SessionOwner},
     routing,
@@ -131,7 +131,7 @@ pub(super) fn guard_policy(
     match domains {
         Some(state) => policy
             .with_domains(state.rules().clone(), super::domains::forwarder_address())?
-            .with_split_dns(state.lookup().split),
+            .with_split_dns(state.lookup().asks_direct()),
         None => Ok(policy),
     }
 }
@@ -139,11 +139,7 @@ pub(super) fn guard_policy(
 /// The session's name rules, when it has any.
 fn domain_state(config: &Configuration) -> Option<Arc<DomainState>> {
     let rules = config.domains.clone()?;
-    let lookup = LookupPolicy {
-        split: config.dns.split,
-        block_app_dns: config.dns.block_app_dns,
-    };
-    let state = DomainState::with_lookup(rules, config.routes.clone(), None, lookup);
+    let state = DomainState::with_lookup(rules, config.routes.clone(), None, config.lookup.clone());
     state.set_other_vpns(config.other_vpns.clone());
     Some(state)
 }

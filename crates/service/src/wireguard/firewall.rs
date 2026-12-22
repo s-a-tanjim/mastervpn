@@ -140,11 +140,16 @@ pub(super) struct GuardDomains {
     /// The forwarder's address on the tunnel: the system resolver's only
     /// server for the tunnel link while domain rules are active.
     listen: IpAddr,
-    /// Split DNS: the forwarder's own marked sockets may reach this
-    /// computer's DNS servers, which the guard keeps in the `direct_dns`
-    /// sets. Absent in older journals, whose guards lack the sets.
+    /// The forwarder's own sockets may reach DNS servers outside the tunnel
+    /// (this computer's under split DNS, and resolvers the user added),
+    /// which the guard keeps in the `direct_dns` sets. Absent in older
+    /// journals, whose guards lack the sets.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     split: bool,
+    /// Those passes also require a socket of root's. Absent in older
+    /// journals, whose rules match the mark alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    root_only: bool,
 }
 
 impl GuardDomains {
@@ -164,7 +169,7 @@ impl GuardDomains {
 
 /// Addresses learned from DNS answers, as the guard's named sets hold them.
 /// `tunnel` also holds addresses blocked because the tunnel cannot carry them.
-/// `resolvers` are this computer's own DNS servers under split DNS.
+/// `resolvers` are the DNS servers the forwarder asks around the tunnel.
 pub(crate) type DomainElements = crate::names::state::GuardSets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +315,7 @@ impl GuardPolicy {
             rules,
             listen,
             split: false,
+            root_only: true,
         });
         self.validate()?;
         Ok(self)
@@ -322,7 +328,7 @@ impl GuardPolicy {
         Ok(self)
     }
 
-    /// Split DNS: let the forwarder reach this computer's DNS servers.
+    /// Let the forwarder reach DNS servers outside the tunnel.
     pub fn with_split_dns(mut self, split: bool) -> Result<Self, EngineError> {
         match &mut self.domains {
             Some(domains) => domains.split = split,
@@ -821,10 +827,24 @@ impl GuardPolicy {
         }
     }
 
-    /// Split DNS: the forwarder's sockets carry the session's routing mark,
-    /// which only a process with CAP_NET_ADMIN can set, and are bound to the
-    /// server's interface. They alone may reach this computer's own DNS
-    /// servers, on port 53, ahead of the DNS drops.
+    /// What tells the forwarder's own sockets apart: the session's routing
+    /// mark, and root's ownership, because a mark alone proves nothing
+    /// (CAP_NET_RAW is enough to set one).
+    fn forwarder_socket(&self, id: Uuid) -> Vec<Value> {
+        let mut matches = vec![equal(meta("mark"), json!(routing::table_id(id).get()))];
+        if self
+            .domains
+            .as_ref()
+            .is_some_and(|domains| domains.root_only)
+        {
+            matches.push(equal(meta("skuid"), json!(0)));
+        }
+        matches
+    }
+
+    /// The forwarder's sockets, each bound to the interface that leads to its
+    /// server, alone may reach the DNS servers it asks around the tunnel, on
+    /// port 53, ahead of the DNS drops.
     fn direct_dns_rules(&self, id: Uuid) -> Vec<Vec<Value>> {
         if !self.domains.as_ref().is_some_and(|domains| domains.split) {
             return Vec::new();
@@ -832,8 +852,8 @@ impl GuardPolicy {
         let mut rules = Vec::new();
         for (name, ipv4) in [("direct_dns4", true), ("direct_dns6", false)] {
             for protocol in ["udp", "tcp"] {
-                rules.push(vec![
-                    equal(meta("mark"), json!(routing::table_id(id).get())),
+                let mut rule = self.forwarder_socket(id);
+                rule.extend([
                     equal(
                         payload(if ipv4 { "ip" } else { "ip6" }, "daddr"),
                         json!(format!("@{name}")),
@@ -841,6 +861,7 @@ impl GuardPolicy {
                     equal(payload(protocol, "dport"), json!(53)),
                     json!({"accept": null}),
                 ]);
+                rules.push(rule);
             }
         }
         rules
@@ -946,7 +967,7 @@ impl GuardPolicy {
             };
             for server in vpn.reachable.iter().flat_map(|open| &open.resolvers) {
                 for protocol in ["udp", "tcp"] {
-                    let mut rule = vec![equal(meta("mark"), json!(routing::table_id(id).get()))];
+                    let mut rule = self.forwarder_socket(id);
                     rule.extend(on_link());
                     rule.extend([
                         equal(

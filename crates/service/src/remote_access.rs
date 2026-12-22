@@ -1,9 +1,8 @@
 //! IKEv2, L2TP and PPTP connect requests, checked the same way on every
 //! platform before a platform engine sees them.
-use crate::other_vpns::OtherVpns;
+use crate::{names::state::LookupPolicy, other_vpns::OtherVpns};
 use mastervpn_core::{
     domain::DomainRules,
-    model::DnsChoice,
     policy::{MAX_DESTINATIONS, RoutePlan},
     remote_access::{Platform, RemoteAccessProfile, RemoteProtocol, credential_ok},
 };
@@ -32,7 +31,8 @@ pub struct Request {
     pub routes: RoutePlan,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
     pub dns_servers: Vec<IpAddr>,
-    pub dns: DnsChoice,
+    /// How names are looked up.
+    pub(crate) lookup: LookupPolicy,
     /// Compiled name rules, with this computer's networks wired direct when allowed.
     pub domains: Option<DomainRules>,
     pub local: Vec<ipnet::IpNet>,
@@ -103,6 +103,7 @@ impl Request {
         .and_then(|routes| routes.excluding(&local))
         .map_err(|_| RequestError::Routing)?;
         let dns = input.dns.unwrap_or_default();
+        let lookup = LookupPolicy::from_choice(&dns).map_err(|_| RequestError::Routing)?;
         let mut dns_servers = Vec::new();
         for value in &dns.servers {
             let address: IpAddr = value.trim().parse().map_err(|_| RequestError::Routing)?;
@@ -127,16 +128,23 @@ impl Request {
                     .with_fixed(&local),
             ),
             // The forwarder also sends another VPN's names to its servers.
-            None if dns.split || dns.block_app_dns || !other_vpns.allowed().is_empty() => {
+            None if lookup.needs_forwarder() || !other_vpns.allowed().is_empty() => {
                 Some(DomainRules::none(&local))
             }
             None => None,
         };
+        let fixed = domains.as_ref().map_or(&[][..], DomainRules::fixed);
+        let routes = lookup
+            .routes
+            .route(routes, fixed, &local, &dns_servers, |address| {
+                address.is_ipv4() || profile.protocol().carries_ipv6()
+            })
+            .map_err(|_| RequestError::Routing)?;
         Ok(Self {
             profile,
             routes,
             dns_servers,
-            dns,
+            lookup,
             domains,
             local,
             other_vpns,
@@ -285,7 +293,7 @@ mod tests {
     #[test]
     fn ipv4_only_tunnels_refuse_ipv6_dns_replacements() {
         let mut value = input(document("L2TP", "192.0.2.1"));
-        value.dns = Some(DnsChoice {
+        value.dns = Some(mastervpn_core::model::DnsChoice {
             servers: vec!["2001:db8::53".into()],
             ..Default::default()
         });
@@ -303,5 +311,26 @@ mod tests {
             Request::parse(value, &[], Platform::Linux).err(),
             Some(RequestError::Routing)
         );
+    }
+
+    #[test]
+    fn added_resolvers_are_routed_or_refused_with_the_plan() {
+        use crate::names::state::resolver_choice;
+        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        let parse = |address: &str, exit| {
+            let mut value = input(document("L2TP", "192.0.2.1"));
+            value.destinations = vec!["10.8.0.0/24".into()];
+            value.dns = Some(resolver_choice(address, exit));
+            Request::parse(value, &[], Platform::Linux)
+        };
+        let host: ipnet::IpNet = "192.0.2.53/32".parse().unwrap();
+        let tunnel = parse("192.0.2.53", Tunnel).unwrap();
+        assert!(tunnel.routes.destinations().contains(&host) && tunnel.domains.is_some());
+        let direct = parse("192.0.2.53", Direct).unwrap();
+        assert!(!direct.routes.destinations().contains(&host));
+        assert!(direct.lookup.asks_direct());
+        // L2TP carries no IPv6; around the tunnel that does not matter.
+        assert!(parse("2001:db8::53", Tunnel).is_err());
+        assert!(parse("2001:db8::53", Direct).is_ok());
     }
 }

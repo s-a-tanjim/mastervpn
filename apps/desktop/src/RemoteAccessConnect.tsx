@@ -121,7 +121,11 @@ export function RemoteAccessConnect({
       otherVpns,
       destinations: remoteDestinations(mode, ipv6, mapped, destinations),
       domains: mode === "map" && mapped ? (routing?.domains ?? null) : null,
-      dns: { ...dns, servers: [...dns.servers] },
+      dns: {
+        ...dns,
+        ...(mode === "map" && mapped ? routing?.lookups : null),
+        servers: [...dns.servers],
+      },
       username: username.current?.value ?? "",
       password: password.current?.value ?? "",
       rememberCredentials: options.requiresPassword && canRemember && remember,

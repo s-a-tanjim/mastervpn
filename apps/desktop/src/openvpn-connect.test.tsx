@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import { buttonTag, roleTags } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { OpenVpnConnect } from "./OpenVpnConnect";
@@ -52,7 +53,12 @@ describe("OpenVPN connection review", () => {
               echo,
             },
           }}
-          dns={{ split: true, blockAppDns: true, servers: [] }}
+          dns={{
+            split: true,
+            blockAppDns: true,
+            servers: [],
+            ...NO_DNS_ROUTES,
+          }}
           otherVpns={[]}
           unavailable=""
           onClose={() => {}}
@@ -72,7 +78,7 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={options}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
         unavailable=""
         onClose={() => {}}
@@ -110,7 +116,7 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, remotes: options.remotes.slice(1) }}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
         unavailable=""
         onClose={() => {}}
@@ -127,7 +133,7 @@ describe("OpenVPN connection review", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...options, requiresPassword: false }}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
         unavailable="Controller unavailable"
         onClose={() => {}}
@@ -153,7 +159,7 @@ describe("OpenVPN remembered credentials", () => {
     const session = renderToStaticMarkup(
       <OpenVpnConnect
         options={options}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
         unavailable=""
         onClose={() => {}}
@@ -164,7 +170,7 @@ describe("OpenVPN remembered credentials", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={kept}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
         unavailable=""
         onClose={() => {}}
@@ -182,7 +188,7 @@ describe("OpenVPN remembered credentials", () => {
     const html = renderToStaticMarkup(
       <OpenVpnConnect
         options={{ ...kept, savedUsername: "synthetic-user" }}
-        dns={{ split: true, blockAppDns: true, servers: [] }}
+        dns={{ split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES }}
         otherVpns={[]}
         unavailable=""
         onClose={() => {}}
@@ -210,7 +216,12 @@ describe("OpenVPN legacy encryption reminder", () => {
               summary: { ...options.profile.summary, legacyCrypto },
             },
           }}
-          dns={{ split: true, blockAppDns: true, servers: [] }}
+          dns={{
+            split: true,
+            blockAppDns: true,
+            servers: [],
+            ...NO_DNS_ROUTES,
+          }}
           otherVpns={[]}
           unavailable=""
           onClose={() => {}}

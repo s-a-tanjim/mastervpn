@@ -86,7 +86,7 @@ impl Configuration {
             local: self.local.clone(),
             block_dns: !self.dns.is_empty(),
             names: self.domains.as_ref().map(|state| Names {
-                split: state.lookup().split,
+                split: state.lookup().asks_direct(),
             }),
         }
     }

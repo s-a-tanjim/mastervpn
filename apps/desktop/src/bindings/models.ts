@@ -8,7 +8,8 @@ export type ControllerFeature =
   | "blockAppDns"
   | "dnsServers"
   | "lockdown"
-  | "otherVpns";
+  | "otherVpns"
+  | "dnsRoutes";
 
 export type LockdownStatus = {
   enabled: boolean;
@@ -134,6 +135,32 @@ export type DomainRulesInput = {
   fixed: Array<string>;
 };
 
+export type DomainExit = "tunnel" | "direct";
+
+export type DnsResolver = {
+  id: string;
+  /**
+   * IP addresses.
+   */
+  addresses: Array<string>;
+  /**
+   * Asked through the tunnel, or around it.
+   */
+  exit: DomainExit;
+};
+
+export type DnsAssignment = {
+  /**
+   * A `DnsResolver` id, or "tunnel" (the VPN's servers), "network" (this
+   * computer's own; needs `split`) or "blocked" (no such name).
+   */
+  resolver: string;
+  /**
+   * Patterns as in `DomainRulesInput`.
+   */
+  patterns: Array<string>;
+};
+
 export type DnsChoice = {
   /**
    * Names whose traffic goes direct are looked up through this computer's
@@ -149,6 +176,19 @@ export type DnsChoice = {
    * OpenVPN only: DNS servers that replace the ones the server assigns.
    */
   servers: Array<string>;
+  /**
+   * DNS servers the routing map adds.
+   */
+  resolvers: Array<DnsResolver>;
+  /**
+   * Names whose lookups do not follow their traffic, once per resolver.
+   */
+  assignments: Array<DnsAssignment>;
+  /**
+   * Who answers every other name, as `DnsAssignment::resolver`; absent,
+   * its traffic decides.
+   */
+  fallback: string | null;
 };
 
 export type WireGuardConnectInput = {
@@ -667,6 +707,15 @@ export type ResolverActivity = {
   failed: number;
 };
 
+export type AddedResolverActivity = {
+  /**
+   * `DnsResolver::id`.
+   */
+  id: string;
+  answered: number;
+  failed: number;
+};
+
 export type SessionDns = {
   /**
    * The tunnel's DNS servers: the profile's, or those the server assigned.
@@ -690,6 +739,15 @@ export type SessionDns = {
    * This computer's own search domains; their names go direct.
    */
   networkNames: Array<string>;
+  /**
+   * The resolvers the routing map added.
+   */
+  added?: Array<AddedResolverActivity>;
+  /**
+   * Lookups answered "no such name" because the map or `block_app_dns`
+   * blocks them.
+   */
+  blocked: number;
 };
 
 export type SessionOtherVpn = {

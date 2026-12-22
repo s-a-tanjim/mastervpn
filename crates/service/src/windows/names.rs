@@ -24,7 +24,7 @@ use crate::names::{
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
-    domain::{Learned, Placement},
+    domain::{DomainExit, Learned, Placement},
 };
 use std::{
     collections::BTreeSet,
@@ -230,7 +230,17 @@ impl WinHost {
         })
     }
 
-    /// This computer's own DNS servers in the name sets (split DNS).
+    /// Removes the routes of retired tunnel addresses. The name sets keep
+    /// blocking them outside the tunnel.
+    fn remove_retired(&self, addresses: &[IpAddr]) -> io::Result<()> {
+        let tunnel = NET_LUID_LH { Value: self.luid };
+        for address in addresses {
+            net::delete_route(tunnel, IpNet::from(*address))?;
+        }
+        Ok(())
+    }
+
+    /// The DNS servers asked around the tunnel in the name sets.
     fn set_resolvers(&self, resolvers: Vec<IpAddr>) -> io::Result<()> {
         if lock(&self.sets).1.resolvers == resolvers {
             return Ok(());
@@ -259,6 +269,9 @@ impl Apply for WinHost {
     async fn apply(&self, work: &Work) -> bool {
         if !work.expire.is_empty() {
             let _ = self.remove_expired(&work.expire);
+        }
+        if !work.retire.is_empty() {
+            let _ = self.remove_retired(&work.retire);
         }
         work.add.is_empty() || self.install(&work.add).is_ok()
     }
@@ -329,6 +342,7 @@ pub(super) async fn start_forwarder(
         learned
             .protected()
             .map(|address| {
+                // A retired one is protected without a route, like a held one.
                 let placement = if learned.tunnel().contains(address) {
                     Placement::Tunnel
                 } else {
@@ -451,26 +465,41 @@ fn servers_of(adapter: &ras::Adapter) -> (Vec<DirectServer>, Vec<String>) {
     (found, names)
 }
 
-/// Re-reads this computer's own DNS servers under split DNS: new ones are
+/// Re-reads the DNS servers asked around the tunnel, this computer's own
+/// under split DNS and those of resolvers the user added: new ones are
 /// permitted before they are used, gone ones withdrawn after.
 fn refresh_direct(state: &DomainState, host: &WinHost) -> io::Result<()> {
-    if !state.lookup().split {
+    if !state.lookup().asks_direct() {
         return Ok(());
     }
-    let (servers, names) = ordinary(&host.exclude)?;
-    let old = state.direct_servers();
-    if servers != old {
-        let union: Vec<IpAddr> = servers
-            .iter()
-            .chain(&old)
-            .map(|server| server.address)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        host.set_resolvers(union)?;
-        state.set_direct_servers(servers.clone());
-        host.set_resolvers(servers.iter().map(|server| server.address).collect())?;
+    let (servers, names) = if state.lookup().split {
+        ordinary(&host.exclude)?
+    } else {
+        Default::default()
+    };
+    let mut added = Vec::new();
+    for ipv6 in [false, true] {
+        let mut resolvers = state
+            .lookup()
+            .routes
+            .servers(DomainExit::Direct)
+            .filter(|address| address.is_ipv6() == ipv6)
+            .peekable();
+        if resolvers.peek().is_none() {
+            continue;
+        }
+        if let Some((luid, _)) = net::physical_default(ipv6, &host.exclude)? {
+            let index = net::index_of(NET_LUID_LH { Value: luid })?;
+            added.extend(resolvers.map(|address| (address, index)));
+        }
     }
+    let change = state.direct_change(&servers, &added);
+    let mut allowed = state.direct_addresses();
+    allowed.extend(change.add);
+    host.set_resolvers(allowed.into_iter().collect())?;
+    state.set_direct_servers(servers);
+    state.set_added_direct(added);
+    host.set_resolvers(state.direct_addresses().into_iter().collect())?;
     state.set_network_names(names);
     Ok(())
 }
@@ -503,7 +532,7 @@ pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
         {
             return;
         }
-        for name in primed_names(state.rules()) {
+        for name in primed_names(state.rules(), &state.lookup().routes) {
             let _ =
                 tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((name, 0)))
                     .await;

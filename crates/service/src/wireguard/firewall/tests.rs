@@ -1381,7 +1381,7 @@ fn split_dns_lets_only_the_forwarders_marked_sockets_reach_this_computers_resolv
         mark,
         udp_port,
         tcp_port,
-        uid: 1000,
+        uid: 0,
     };
     for chain in [CHAIN, LOCAL_CHAIN] {
         for (udp, tcp) in [(53, 0), (0, 53)] {
@@ -1394,6 +1394,10 @@ fn split_dns_lets_only_the_forwarders_marked_sockets_reach_this_computers_resolv
                     &sets,
                     chain
                 ));
+                // A user program's socket stays blocked even with the mark set.
+                let mut user = query(server, mark, udp, tcp);
+                user.uid = 1000;
+                assert!(!passes(&split, id, Some(42), &user, &sets, chain));
                 // Without the session's mark, or without split DNS, DNS stays blocked.
                 assert!(!passes(
                     &split,
@@ -1478,6 +1482,40 @@ fn split_dns_lets_only_the_forwarders_marked_sockets_reach_this_computers_resolv
     let restored: GuardPolicy =
         serde_json::from_value(serde_json::to_value(&split).unwrap()).unwrap();
     assert_eq!(restored, split);
+
+    // Each pass names the forwarder's socket, a listed server and port 53.
+    let rules: Vec<Value> = split
+        .objects(id, Some(42))
+        .into_iter()
+        .filter(|object| object.to_string().contains("@direct_dns"))
+        .collect();
+    assert_eq!(rules.len(), 8);
+    for (rule, protocol) in rules.iter().zip(["udp", "tcp"].into_iter().cycle()) {
+        let set = rule["rule"]["expr"][2]["match"]["right"].as_str().unwrap();
+        let family = if set == "@direct_dns4" { "ip" } else { "ip6" };
+        assert_eq!(
+            rule["rule"]["expr"],
+            json!([
+                equal(meta("mark"), json!(mark)),
+                equal(meta("skuid"), json!(0)),
+                equal(payload(family, "daddr"), json!(set)),
+                equal(payload(protocol, "dport"), json!(53)),
+                {"accept": null}
+            ])
+        );
+    }
+
+    // An older journal's guard is still recognized: the mark alone.
+    let mut older = serde_json::to_value(&split).unwrap();
+    older["domains"].as_object_mut().unwrap().remove("rootOnly");
+    let older: GuardPolicy = serde_json::from_value(older).unwrap();
+    assert_ne!(older, split);
+    let rules = older.objects(id, Some(42));
+    let pass = rules
+        .iter()
+        .find(|object| object.to_string().contains("@direct_dns4"))
+        .unwrap();
+    assert_eq!(pass["rule"]["expr"].as_array().unwrap().len(), 4);
 }
 
 /// One packet as the counting chains see it.
@@ -2308,6 +2346,7 @@ fn another_vpns_resolver_is_asked_only_by_the_forwarder_on_its_link() {
             assert!(ask(&open, query(lab, 7, mark, 0, udp, tcp)));
             // Any other socket, link, server or port.
             assert!(!ask(&open, query(magic, 5, 0, 1000, udp, tcp)));
+            assert!(!ask(&open, query(magic, 5, mark, 1000, udp, tcp)));
             assert!(!ask(&open, query(lab, 2, mark, 0, udp, tcp)));
             assert!(!ask(&open, query("198.51.100.54", 7, mark, 0, udp, tcp)));
             assert!(!ask(&closed, query(magic, 5, mark, 0, udp, tcp)));

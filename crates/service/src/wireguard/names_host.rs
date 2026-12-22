@@ -31,6 +31,9 @@ impl Apply for Kernel {
         if !work.expire.is_empty() {
             let _ = self.remove_expired(&work.expire).await;
         }
+        if !work.retire.is_empty() {
+            let _ = self.remove_retired(&work.retire).await;
+        }
         work.add.is_empty() || self.install(&work.add).await.is_ok()
     }
 }
@@ -110,6 +113,23 @@ impl Kernel {
             )
             .await
     }
+
+    /// Removes the routes of retired tunnel addresses. The guard keeps
+    /// blocking them, so nothing sent to them leaves outside the tunnel.
+    async fn remove_retired(&self, addresses: &[IpAddr]) -> Result<(), EngineError> {
+        let (_sender, never) = watch::channel(false);
+        LinuxRoutes::new(self.handle.clone(), never)
+            .remove_learned(
+                self.index,
+                self.table,
+                &LearnedRoutes {
+                    tunnel: addresses.to_vec(),
+                    direct: Vec::new(),
+                },
+                false,
+            )
+            .await
+    }
 }
 
 /// The routing mark that takes a socket around the session's tunnel routes
@@ -143,7 +163,7 @@ pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
         if resolver.flush_caches().await.is_err() {
             return;
         }
-        for name in primed_names(state.rules()) {
+        for name in primed_names(state.rules(), &state.lookup().routes) {
             let _ =
                 tokio::time::timeout(Duration::from_secs(3), resolver.resolve_hostname(name)).await;
         }

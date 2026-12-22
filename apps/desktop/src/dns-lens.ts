@@ -6,25 +6,30 @@ import type {
 } from "./bindings/models";
 import type { DnsSettings } from "./dns-settings";
 import {
+  BLOCKED,
   DIRECT,
   FALLBACK,
   MAX_NETWORKS_TEXT,
+  NETWORK_DNS,
+  TUNNEL,
   ruleHolds,
   type CompiledRouting,
   type ExitId,
+  type MapResolver,
+  type ResolverRef,
   type RoutingMap,
 } from "./routing-plan";
 
 /**
  * The routing map seen by who answers each destination's names. The rules
  * are the controller's (docs/ARCHITECTURE.md, section 7): a lookup follows
- * its name's traffic exit, and that exit decides the resolver.
+ * its name's traffic exit, unless the map wires the name to a resolver.
  */
 
-/** This computer's own DNS servers. */
-export const NETWORK_DNS = "network";
-export const BLOCKED = "blocked";
-/** A VPN's exit id (its own DNS), NETWORK_DNS or BLOCKED. */
+/**
+ * A resolver's card: a VPN's exit id (its own DNS), NETWORK_DNS, BLOCKED or
+ * an added resolver's id. On the map a wire to a VPN's card is `TUNNEL`.
+ */
 export type ResolverId = string;
 
 /** The row for the names Block app DNS refuses. */
@@ -98,14 +103,16 @@ export function namesText(names: string[]): string {
 export type LensRow = {
   /** Who answers the row's names; null when it has none or is not wired. */
   resolver: ResolverId | null;
+  /** The map wires it, rather than its traffic. */
+  set: boolean;
   /** The resolver is outside the row's traffic exit. */
   crosses: "network" | "tunnel" | null;
   /** Networks only: who answers the reverse lookups of their addresses. */
   reverse: ResolverId | null;
   /** No name of this row is looked up. */
   dimmed: boolean;
-  /** Its names need name rules, which the controller does not build. */
-  unsupported: boolean;
+  /** What it needs and the controller does not build. */
+  unsupported: "nameRules" | "dnsRoutes" | null;
 };
 
 export type DnsLens = {
@@ -116,10 +123,11 @@ export type DnsLens = {
 
 const NO_LOOKUP: LensRow = {
   resolver: null,
+  set: false,
   crosses: null,
   reverse: null,
   dimmed: false,
-  unsupported: false,
+  unsupported: null,
 };
 
 export function dnsLens({
@@ -144,22 +152,51 @@ export function dnsLens({
   features: readonly ControllerFeature[];
   session?: SessionDns;
 }): DnsLens {
-  const split = features.includes("splitDns") && dns.direct === "network";
+  const split = features.includes("splitDns");
   // The controller asks the tunnel when this computer has no DNS server.
   const serverless = session?.split === true && session.direct.length === 0;
   const direct = split && !serverless ? NETWORK_DNS : vpn;
   const follow = (exit: ExitId) => (exit === DIRECT ? direct : exit);
-  const wired = (traffic: "direct" | "tunnel", resolver: ResolverId) => ({
+  /** The way lookups take to a resolver; none to one that is blocked. */
+  const way = (resolver: ResolverId) =>
+    resolver === BLOCKED
+      ? null
+      : resolver === NETWORK_DNS
+        ? "direct"
+        : (map.resolvers?.find(({ id }) => id === resolver)?.exit ?? "tunnel");
+  const wired = (
+    traffic: "direct" | "tunnel" | null,
+    resolver: ResolverId,
+  ): LensRow => ({
     ...NO_LOOKUP,
     resolver,
     crosses:
-      traffic === "tunnel" && resolver === NETWORK_DNS
-        ? ("network" as const)
-        : traffic === "direct" && resolver !== NETWORK_DNS
-          ? ("tunnel" as const)
+      traffic === "tunnel" && way(resolver) === "direct"
+        ? "network"
+        : traffic === "direct" && way(resolver) === "tunnel"
+          ? "tunnel"
           : null,
   });
   const side = (exit: ExitId) => (exit === DIRECT ? "direct" : "tunnel");
+  /** A row the map wires to a resolver itself. */
+  const chosen = (exit: ExitId | null, resolver: ResolverRef): LensRow => {
+    const card =
+      resolver === TUNNEL
+        ? exit === null || exit === DIRECT || exit === TUNNEL
+          ? vpn
+          : exit
+        : resolver;
+    const known =
+      resolver === TUNNEL ||
+      resolver === NETWORK_DNS ||
+      resolver === BLOCKED ||
+      map.resolvers?.some(({ id }) => id === resolver);
+    return {
+      ...(known ? wired(exit === null ? null : side(exit), card) : NO_LOOKUP),
+      set: true,
+      unsupported: features.includes("dnsRoutes") ? null : "dnsRoutes",
+    };
+  };
 
   const rows: Record<string, LensRow> = {};
   for (const rule of map.rules) {
@@ -172,7 +209,12 @@ export function dnsLens({
         reverse: holds.networks && exit !== null ? follow(exit) : null,
       };
     else if (!features.includes("nameRules"))
-      rows[rule.id] = { ...NO_LOOKUP, dimmed: true, unsupported: true };
+      rows[rule.id] = {
+        ...NO_LOOKUP,
+        dimmed: true,
+        unsupported: "nameRules",
+      };
+    else if (rule.resolver) rows[rule.id] = chosen(exit, rule.resolver);
     else rows[rule.id] = exit ? wired(side(exit), follow(exit)) : NO_LOOKUP;
   }
   for (const row of automatic)
@@ -189,7 +231,8 @@ export function dnsLens({
       resolver: dns.blockAppDns ? BLOCKED : null,
     };
   const rest = live(map.fallback);
-  if (rest === null) rows[FALLBACK] = NO_LOOKUP;
+  if (map.fallbackResolver) rows[FALLBACK] = chosen(rest, map.fallbackResolver);
+  else if (rest === null) rows[FALLBACK] = NO_LOOKUP;
   // A destination may take a whole family from everything else, so the plan
   // decides where it has one.
   else if (compiled && (rest === vpn || rest === DIRECT))
@@ -254,11 +297,15 @@ export function hostResolvers(host: HostNetwork | null): {
 }
 
 /** The exit whose DNS a resolver is, for wires drawn like the exit's. */
-export const resolverPath = (resolver: ResolverId | null) =>
+export const resolverPath = (
+  resolver: ResolverId | null,
+  added: readonly MapResolver[] = [],
+) =>
   resolver === null
     ? "none"
-    : resolver === NETWORK_DNS
-      ? "direct"
-      : resolver === BLOCKED
-        ? "blocked"
+    : resolver === BLOCKED
+      ? "blocked"
+      : resolver === NETWORK_DNS ||
+          added.find(({ id }) => id === resolver)?.exit === "direct"
+        ? "direct"
         : "vpn";

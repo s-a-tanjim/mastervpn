@@ -1,5 +1,5 @@
 {
-  "about": "Which rule and exit a name gets. Asserted by crates/core/src/domain.rs and apps/desktop/src/where-it-goes.test.ts. A row is a rule's name, 'vpn', 'network' or null for everything else.",
+  "about": "Which rule, exit and resolver a name gets. Asserted by crates/core/src/domain.rs and apps/desktop/src/where-it-goes.test.ts. A row is a rule's name, 'vpn', 'network' or null for everything else. A rule without an exit only chooses who answers its names; a resolver of null follows the traffic. A name that is no hostname (`_dmarc.example.com`) has a row for its lookup and no exit, because its answers place nothing.",
   "maps": [
     {
       "rules": [
@@ -43,7 +43,7 @@
         { "name": "www.example.com.", "row": "Work", "exit": "tunnel" },
         { "name": "video.test.", "row": "Media", "exit": "direct" },
         { "name": "com", "row": null, "exit": null },
-        { "name": "_dmarc.example.com", "row": null, "exit": null },
+        { "name": "_dmarc.example.com", "row": "Work", "exit": null },
         { "name": "other.test", "row": null, "exit": null }
       ]
     },
@@ -99,6 +99,85 @@
         { "name": "lan", "row": null, "exit": null },
         { "name": "printer.home.arpa", "row": "Broad", "exit": "tunnel" },
         { "name": "other.test", "row": null, "exit": null }
+      ]
+    },
+    {
+      "rules": [
+        {
+          "name": "Work",
+          "exit": "tunnel",
+          "entries": ["example.com"],
+          "resolver": "home"
+        },
+        {
+          "name": "Media",
+          "exit": "direct",
+          "entries": ["cdn.example.com"]
+        },
+        {
+          "name": "Ads",
+          "exit": null,
+          "entries": ["*.ads.test"],
+          "resolver": "blocked"
+        },
+        {
+          "name": "Office",
+          "exit": "direct",
+          "entries": ["office.test"],
+          "resolver": "tunnel"
+        },
+        {
+          "name": "Printer",
+          "exit": "tunnel",
+          "entries": ["printer.test"],
+          "resolver": "network"
+        }
+      ],
+      "resolvers": ["home", "office"],
+      "fallback": "office",
+      "vpnNames": ["corp.example"],
+      "networkNames": ["lan"],
+      "cases": [
+        {
+          "name": "www.example.com",
+          "row": "Work",
+          "exit": "tunnel",
+          "resolver": "home"
+        },
+        {
+          "name": "_ldap._tcp.example.com",
+          "row": "Work",
+          "exit": null,
+          "resolver": "home"
+        },
+        { "name": "img.cdn.example.com", "row": "Media", "exit": "direct" },
+        {
+          "name": "x.ads.test",
+          "row": "Ads",
+          "exit": null,
+          "resolver": "blocked"
+        },
+        { "name": "ads.test", "row": null, "exit": null, "resolver": "office" },
+        {
+          "name": "office.test",
+          "row": "Office",
+          "exit": "direct",
+          "resolver": "tunnel"
+        },
+        {
+          "name": "printer.test",
+          "row": "Printer",
+          "exit": "tunnel",
+          "resolver": "network"
+        },
+        { "name": "mail.corp.example", "row": "vpn", "exit": "tunnel" },
+        { "name": "nas.lan", "row": "network", "exit": "direct" },
+        {
+          "name": "other.test",
+          "row": null,
+          "exit": null,
+          "resolver": "office"
+        }
       ]
     }
   ],

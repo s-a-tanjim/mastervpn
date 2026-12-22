@@ -73,10 +73,13 @@ async function networkFixture(
         if (typeof value !== "object" || value === null) return false;
         const dns = value as Record<string, unknown>;
         return (
-          Object.keys(dns).sort().join() === "blockAppDns,servers,split" &&
+          Object.keys(dns).sort().join() ===
+            "assignments,blockAppDns,fallback,resolvers,servers,split" &&
           typeof dns.split === "boolean" &&
           typeof dns.blockAppDns === "boolean" &&
           Array.isArray(dns.servers) &&
+          Array.isArray(dns.resolvers) &&
+          Array.isArray(dns.assignments) &&
           (servers || dns.servers.length === 0)
         );
       };
@@ -358,7 +361,14 @@ async function networkFixture(
 }
 
 /** What a connection sends before any DNS setting is changed. */
-const DEFAULT_DNS_CHOICE = { split: true, blockAppDns: true, servers: [] };
+const DEFAULT_DNS_CHOICE = {
+  split: true,
+  blockAppDns: true,
+  servers: [],
+  resolvers: [],
+  assignments: [],
+  fallback: null,
+};
 
 test("WireGuard selected destinations are reviewed, reset on cancel, and shown as the session scope", async ({
   page,

@@ -117,7 +117,7 @@ fn policy(config: &OpenVpnConfiguration, target: TransportTarget) -> Policy {
         // The plan refuses a tunnel without DNS it carries (`DnsRequired`).
         block_dns: true,
         names: config.domains.as_ref().map(|state| Names {
-            split: state.lookup().split,
+            split: state.lookup().asks_direct(),
         }),
     }
 }

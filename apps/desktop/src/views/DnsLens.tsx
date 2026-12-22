@@ -1,14 +1,13 @@
 import { useId, useState, type ReactNode } from "react";
-import { Ban, Globe, Shield, ShieldCheck } from "lucide-react";
+import { Ban, Globe, Plus, Server, Shield, ShieldCheck } from "lucide-react";
 import type {
+  AddedResolverActivity,
   ControllerFeature,
   HostNetwork,
   ProfileRecord,
   SessionDns,
 } from "../bindings/models";
 import {
-  BLOCKED,
-  NETWORK_DNS,
   hostResolvers,
   resolverPath,
   type NetworkServer,
@@ -17,19 +16,32 @@ import {
 } from "../dns-lens";
 import {
   MAX_DNS_SERVERS,
+  readResolverServers,
   readServers,
   withServers,
-  type DirectDns,
   type DnsSettings,
 } from "../dns-settings";
 import { otherExit, type OtherVpn } from "../other-vpns";
 import { serverAssignsDns } from "../profile";
-import { TUNNEL, type MapIssue } from "../routing-plan";
-import { Button } from "@/components/ui/button";
 import {
-  NativeSelect,
-  NativeSelectOption,
-} from "@/components/ui/native-select";
+  BLOCKED,
+  DIRECT,
+  MAX_NAME,
+  MAX_RESOLVERS,
+  MAX_RESOLVER_SERVERS,
+  NETWORK_DNS,
+  TUNNEL,
+  newResolver,
+  resolverTarget,
+  withResolver,
+  withoutResolver,
+  type MapIssue,
+  type MapResolver,
+  type RoutingMap,
+} from "../routing-plan";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Textarea } from "@/components/ui/textarea";
 import { ResolverLookups, resolverName } from "@/components/app/resolvers";
 import { OWNERS } from "./HostRouting";
@@ -56,10 +68,13 @@ export function Resolvers({
   otherVpns,
   dns,
   onDns,
+  map,
+  onMap,
   features,
   connected,
   session,
   lit,
+  over,
   issuesFor,
   onFix,
 }: {
@@ -68,16 +83,23 @@ export function Resolvers({
   otherVpns: OtherVpn[];
   dns: DnsSettings;
   onDns: (dns: DnsSettings) => void;
+  map: RoutingMap;
+  onMap: (map: RoutingMap) => void;
   features: readonly ControllerFeature[];
   connected?: ProfileRecord;
   session?: { dns?: SessionDns; reconnecting: boolean };
   /** The one that answers what was asked. */
   lit: ResolverId | null;
+  /** The one a dragged wire is over. */
+  over: ResolverId | null;
   issuesFor: (target: string) => MapIssue[];
   onFix: (issue: MapIssue) => void;
 }) {
   const { network, others } = hostResolvers(host);
-  const card = (id: ResolverId) => ({ id, lit: lit === id });
+  const card = (id: ResolverId) => ({ id, lit: lit === id, over: over === id });
+  const routes = features.includes("dnsRoutes");
+  const added = map.resolvers ?? [];
+  const [adding, setAdding] = useState<MapResolver | null>(null);
   const replaces = features.includes("dnsServers");
   return (
     <div className="routing-column routing-column-exits">
@@ -125,16 +147,55 @@ export function Resolvers({
           <NetworkDnsFacts
             servers={network}
             live={connected ? session?.dns : undefined}
-            direct={dns.direct}
-            onDirect={(direct) => onDns({ ...dns, direct })}
           />
         </ResolverCard>
       )}
-      {features.includes("blockAppDns") && dns.blockAppDns && (
+      {added.map((resolver) => (
+        <AddedResolverCard
+          key={resolver.id}
+          {...card(resolver.id)}
+          resolver={resolver}
+          live={session?.dns?.added?.find(({ id }) => id === resolver.id)}
+          issues={issuesFor(resolverTarget(resolver.id))}
+          onFix={onFix}
+          onSave={routes ? (next) => onMap(withResolver(map, next)) : undefined}
+          onRemove={() => onMap(withoutResolver(map, resolver.id))}
+        />
+      ))}
+      {routes &&
+        (adding ? (
+          <div className="routing-node routing-exit">
+            <ResolverForm
+              resolver={adding}
+              onSave={(next) => {
+                onMap(withResolver(map, next));
+                setAdding(null);
+              }}
+              onCancel={() => setAdding(null)}
+            />
+          </div>
+        ) : (
+          <button
+            className="routing-add-button"
+            disabled={added.length >= MAX_RESOLVERS}
+            onClick={() =>
+              setAdding(newResolver(`Resolver ${added.length + 1}`))
+            }
+          >
+            <Plus size={15} />
+            <span>
+              <strong>Add resolver</strong>
+            </span>
+          </button>
+        ))}
+      {(routes || (features.includes("blockAppDns") && dns.blockAppDns)) && (
         <ResolverCard
           {...card(BLOCKED)}
           icon={<Ban size={16} />}
           name={BLOCKED_NAME}
+          detail={
+            session?.dns?.blocked ? `${session.dns.blocked} refused` : undefined
+          }
         />
       )}
       {others.map((resolver, index) => (
@@ -155,6 +216,8 @@ export const BLOCKED_NAME = "Blocked";
 function ResolverCard({
   id,
   lit = false,
+  over = false,
+  direct = false,
   marked = false,
   icon,
   name,
@@ -164,6 +227,10 @@ function ResolverCard({
   /** Absent for a resolver no destination can use. */
   id?: ResolverId;
   lit?: boolean;
+  /** A dragged wire would plug in here. */
+  over?: boolean;
+  /** An added one that is asked around the tunnel. */
+  direct?: boolean;
   /** It holds a problem that blocks the map. */
   marked?: boolean;
   icon: ReactNode;
@@ -175,7 +242,8 @@ function ResolverCard({
     <div
       className="routing-node routing-exit"
       data-resolver={id ?? "other"}
-      data-path={resolverPath(id ?? null)}
+      data-path={direct ? "direct" : resolverPath(id ?? null)}
+      data-over={over ? "" : undefined}
       data-lit={lit ? "" : undefined}
       data-issue={marked ? "" : undefined}
     >
@@ -240,20 +308,202 @@ function OtherResolverCard({
   );
 }
 
-/** This computer's own DNS servers, and whether names sent direct use them. */
+/** Shown for lookups that leave outside the tunnel to an added resolver. */
+const SEEN_BY = "Visible to operator and network";
+
+/** A resolver the user added, edited in place. */
+function AddedResolverCard({
+  resolver,
+  live,
+  issues,
+  onFix,
+  onSave,
+  onRemove,
+  ...card
+}: {
+  id: ResolverId;
+  lit: boolean;
+  over: boolean;
+  resolver: MapResolver;
+  /** Its lookups this session. */
+  live?: AddedResolverActivity;
+  issues: MapIssue[];
+  onFix: (issue: MapIssue) => void;
+  /** Absent when the controller does not take added resolvers. */
+  onSave?: (resolver: MapResolver) => void;
+  onRemove: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const direct = resolver.exit === DIRECT;
+  return (
+    <ResolverCard
+      {...card}
+      direct={direct}
+      marked={issues.some((issue) => issue.blocking)}
+      icon={<Server size={16} />}
+      name={resolver.name.trim() || "Unnamed resolver"}
+      detail={direct ? "Direct" : "Through the tunnel"}
+    >
+      {editing && onSave ? (
+        <ResolverForm
+          resolver={resolver}
+          onSave={(next) => {
+            onSave(next);
+            setEditing(false);
+          }}
+          onCancel={() => setEditing(false)}
+          onRemove={onRemove}
+        />
+      ) : (
+        <dl className="routing-facts">
+          <div className="routing-dns">
+            <dt>Servers</dt>
+            <dd className="network-value">{listed(resolver.servers)}</dd>
+            {live && (
+              <dd>
+                {live.answered} answered
+                {live.failed > 0 && `, ${live.failed} failed`}
+              </dd>
+            )}
+            {onSave && (
+              <dd>
+                <button
+                  className="routing-fact-action"
+                  aria-label={`Edit ${resolver.name}`}
+                  onClick={() => setEditing(true)}
+                >
+                  Edit
+                </button>
+              </dd>
+            )}
+          </div>
+        </dl>
+      )}
+      {direct && !editing && (
+        <p className="routing-exit-line routing-tagged">
+          <span className="routing-tag">{SEEN_BY}</span>
+        </p>
+      )}
+      <Issues issues={issues} onFix={onFix} />
+    </ResolverCard>
+  );
+}
+
+function ResolverForm({
+  resolver,
+  onSave,
+  onCancel,
+  onRemove,
+}: {
+  resolver: MapResolver;
+  onSave: (resolver: MapResolver) => void;
+  onCancel: () => void;
+  /** Absent for one that is not on the map yet. */
+  onRemove?: () => void;
+}) {
+  const id = useId();
+  const [name, setName] = useState(resolver.name);
+  const [text, setText] = useState(resolver.servers.join("\n"));
+  const [exit, setExit] = useState(resolver.exit);
+  const [error, setError] = useState("");
+  return (
+    <form
+      className="routing-resolver-form grid gap-2 border-t px-4 pt-3 pb-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const read = readResolverServers(text);
+        if (read.error !== null) return setError(read.error);
+        onSave({
+          ...resolver,
+          name: name.trim() || resolver.name,
+          servers: read.servers,
+          exit,
+        });
+      }}
+    >
+      <Input
+        aria-label="Resolver name"
+        className="h-8"
+        value={name}
+        maxLength={MAX_NAME}
+        onChange={(event) => setName(event.target.value)}
+      />
+      <Textarea
+        id={id}
+        aria-label="Server addresses"
+        className="min-h-0 font-mono text-[13px]"
+        value={text}
+        rows={2}
+        maxLength={MAX_RESOLVER_SERVERS * 48}
+        spellCheck={false}
+        autoFocus={resolver.servers.length === 0}
+        placeholder="192.0.2.53, 2001:db8::53"
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? `${id}-error` : undefined}
+        onChange={(event) => {
+          setText(event.target.value);
+          setError("");
+        }}
+      />
+      {error && (
+        <p id={`${id}-error`} className="text-xs text-destructive">
+          {error}
+        </p>
+      )}
+      <ToggleGroup
+        type="single"
+        variant="outline"
+        size="sm"
+        aria-label="Ask through"
+        className="w-full max-w-full"
+        value={exit}
+        onValueChange={(next) => {
+          if (next) setExit(next === DIRECT ? "direct" : "tunnel");
+        }}
+      >
+        {(["tunnel", "direct"] as const).map((exit) => (
+          <ToggleGroupItem
+            key={exit}
+            value={exit}
+            className="min-w-0 shrink flex-auto px-2 data-[state=on]:bg-info-soft data-[state=on]:text-info-foreground"
+          >
+            {exit === "tunnel" ? "Tunnel" : "Direct"}
+          </ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+      <div className="flex flex-wrap gap-1.5">
+        <Button size="xs" type="submit">
+          {onRemove ? "Done" : "Add"}
+        </Button>
+        <Button size="xs" type="button" variant="ghost" onClick={onCancel}>
+          Cancel
+        </Button>
+        {onRemove && (
+          <Button
+            size="xs"
+            type="button"
+            variant="ghost"
+            className="ml-auto text-destructive hover:bg-destructive-soft hover:text-destructive"
+            onClick={onRemove}
+          >
+            Remove
+          </Button>
+        )}
+      </div>
+    </form>
+  );
+}
+
+/** This computer's own DNS servers. */
 function NetworkDnsFacts({
   servers,
   live,
-  direct,
-  onDirect,
 }: {
   servers: NetworkServer[];
   /** The session's DNS, while connected. */
   live?: SessionDns;
-  direct: DirectDns;
-  onDirect: (direct: DirectDns) => void;
 }) {
-  const id = useId();
+  if (!live?.split && servers.length === 0) return null;
   return (
     <dl className="routing-facts">
       {live?.split ? (
@@ -268,38 +518,11 @@ function NetworkDnsFacts({
           </dd>
         </div>
       ) : (
-        servers.length > 0 && (
-          <div>
-            <dt>Servers</dt>
-            <dd className="network-value">
-              {listed(servers.map(resolverName))}
-            </dd>
-          </div>
-        )
+        <div>
+          <dt>Servers</dt>
+          <dd className="network-value">{listed(servers.map(resolverName))}</dd>
+        </div>
       )}
-      <div>
-        <dt>
-          <label htmlFor={id}>Names sent direct</label>
-        </dt>
-        <dd>
-          <NativeSelect
-            id={id}
-            size="sm"
-            className="h-7 text-xs"
-            value={direct}
-            onChange={(event) =>
-              onDirect(event.target.value === "tunnel" ? "tunnel" : "network")
-            }
-          >
-            <NativeSelectOption value="network">
-              This network
-            </NativeSelectOption>
-            <NativeSelectOption value="tunnel">
-              Through the tunnel
-            </NativeSelectOption>
-          </NativeSelect>
-        </dd>
-      </div>
     </dl>
   );
 }

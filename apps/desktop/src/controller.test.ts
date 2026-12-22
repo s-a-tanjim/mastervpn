@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import type { ConnectionSnapshot, RuntimeStatus } from "./bindings/models";
 import {
   ACTIVE_POLL_MILLIS,
@@ -96,7 +97,12 @@ describe("controller snapshot ownership", () => {
       otherVpns: [],
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
-      dns: { split: true, blockAppDns: true, servers: [] as string[] },
+      dns: {
+        split: true,
+        blockAppDns: true,
+        servers: [] as string[],
+        ...NO_DNS_ROUTES,
+      },
     };
     const command = controller.connect("profile", input);
     input.allowBootstrapDns = false;
@@ -112,7 +118,7 @@ describe("controller snapshot ownership", () => {
       otherVpns: [],
       destinations: ["10.8.0.0/24"],
       domains: { tunnel: ["example.com"], direct: [], fixed: ["10.8.0.0/24"] },
-      dns: { split: true, blockAppDns: true, servers: [] },
+      dns: { split: true, blockAppDns: true, servers: [], ...NO_DNS_ROUTES },
     });
     reply.reject(new Error("Lost acknowledgement"));
     await command;
@@ -158,7 +164,12 @@ describe("controller snapshot ownership", () => {
       otherVpns: [],
       destinations: ["0.0.0.0/0", "::/0"],
       domains: null,
-      dns: { split: true, blockAppDns: false, servers: ["10.8.0.1"] },
+      dns: {
+        split: true,
+        blockAppDns: false,
+        servers: ["10.8.0.1"],
+        ...NO_DNS_ROUTES,
+      },
       username: "synthetic-user",
       password: "synthetic-password",
       response: "synthetic-code",
@@ -184,6 +195,7 @@ describe("controller snapshot ownership", () => {
       split: true,
       blockAppDns: false,
       servers: ["10.8.0.1"],
+      ...NO_DNS_ROUTES,
     });
     expect(sent && "remote" in sent ? sent.response : undefined).toBe("");
     expect(

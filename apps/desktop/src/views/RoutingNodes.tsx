@@ -12,6 +12,7 @@ import {
   type ExitId,
   type MapIssue,
   type MapRule,
+  type ResolverRef,
   type RoutingMap,
 } from "../routing-plan";
 import { Button } from "@/components/ui/button";
@@ -35,6 +36,12 @@ export const APP_DNS_TITLE = "Block app DNS";
  */
 export type Path = "vpn" | "direct" | "other" | "blocked" | "none";
 export type ExitOption = { exit: ExitId; label: string };
+/** Who can answer a row's names, and who does; in the DNS lens only. */
+export type LookupChoice = {
+  value: ResolverRef | null;
+  options: Array<{ resolver: ResolverRef; label: string }>;
+  onChange: (resolver: ResolverRef | null) => void;
+};
 
 /** What the lens in use shows of a row; the rest of the row is the map's. */
 export type RowLook = {
@@ -158,6 +165,30 @@ function ExitChoice({
   );
 }
 
+function LookupSelect({ value, options, onChange }: LookupChoice) {
+  return (
+    <FormField label="Look up with">
+      {(id) => (
+        <NativeSelect
+          id={id}
+          value={value ?? ""}
+          onChange={(event) => onChange(event.target.value || null)}
+        >
+          <NativeSelectOption value="">Follows traffic</NativeSelectOption>
+          {options.map(({ resolver, label }) => (
+            <NativeSelectOption key={resolver} value={resolver}>
+              {label}
+            </NativeSelectOption>
+          ))}
+          {value && !options.some(({ resolver }) => resolver === value) && (
+            <NativeSelectOption value={value}>Removed</NativeSelectOption>
+          )}
+        </NativeSelect>
+      )}
+    </FormField>
+  );
+}
+
 export function RuleNode({
   rule,
   map,
@@ -166,6 +197,7 @@ export function RuleNode({
   exit,
   look,
   options,
+  lookup,
   open,
   held,
   issues,
@@ -175,6 +207,7 @@ export function RuleNode({
   onMap,
   onMove,
   onRemove,
+  onFix,
 }: {
   rule: MapRule;
   /** The whole map, for the groups the rule can attach. */
@@ -185,6 +218,8 @@ export function RuleNode({
   exit: ExitId | null;
   look: RowLook;
   options: ExitOption[] | null;
+  /** Absent where the row's names cannot be wired to a resolver. */
+  lookup?: LookupChoice;
   open: boolean;
   held: boolean;
   issues: MapIssue[];
@@ -194,6 +229,7 @@ export function RuleNode({
   onMap: (map: RoutingMap) => void;
   onMove: (by: -1 | 1) => void;
   onRemove: () => void;
+  onFix: (issue: MapIssue) => void;
 }) {
   const entries = networkList(rule.networks).map(readEntry);
   // Group names lead the summary: they say more than their first entries.
@@ -281,6 +317,7 @@ export function RuleNode({
             optional
             onChange={(next) => onUpdate({ exit: next })}
           />
+          {lookup && <LookupSelect {...lookup} />}
           <div className="flex flex-wrap items-center gap-1">
             <Button
               variant="ghost"
@@ -315,7 +352,7 @@ export function RuleNode({
           </div>
         </div>
       )}
-      <Issues issues={cardIssues} />
+      <Issues issues={cardIssues} onFix={onFix} />
       <span
         className="routing-port routing-port-out"
         data-port={`out:${rule.id}`}
@@ -397,6 +434,7 @@ export function FallbackNode({
   exit,
   look,
   options,
+  lookup,
   open,
   held,
   issues,
@@ -409,6 +447,8 @@ export function FallbackNode({
   exit: ExitId | null;
   look: RowLook;
   options: ExitOption[] | null;
+  /** Absent where the row's names cannot be wired to a resolver. */
+  lookup?: LookupChoice;
   open: boolean;
   held: boolean;
   issues: MapIssue[];
@@ -450,6 +490,7 @@ export function FallbackNode({
             optional={false}
             onChange={(next) => next && onWire(next)}
           />
+          {lookup && <LookupSelect {...lookup} />}
         </div>
       )}
       <Issues issues={issues} onFix={onFix} />

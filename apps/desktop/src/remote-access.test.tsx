@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RemoteAccessConnect, remoteDestinations } from "./RemoteAccessConnect";
 import { emptyDraft, remoteAccessDocument } from "./RemoteAccessForm";
@@ -41,7 +42,7 @@ const render = (value: RemoteAccessConnectionOptions, unavailable = "") =>
   renderToStaticMarkup(
     <RemoteAccessConnect
       options={value}
-      dns={{ split: false, blockAppDns: false, servers: [] }}
+      dns={{ split: false, blockAppDns: false, servers: [], ...NO_DNS_ROUTES }}
       otherVpns={[]}
       unavailable={unavailable}
       onClose={() => {}}

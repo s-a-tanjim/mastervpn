@@ -15,15 +15,16 @@
 //! alone decides there.
 //!
 //! What touches the platform's guard, routes and sockets is a [`Host`].
-use super::state::{Change, DomainState, Ruling};
+use super::state::{Change, Chosen, DomainState, Lookup, Ruling};
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use mastervpn_core::{
     domain::{
         Admission, DomainExit, DomainRules, FIREFOX_CANARY, Learned, MAX_LEARNED,
         MAX_NEW_PER_ANSWER, Placement, expiry_deadline, is_app_dns,
+        lookup::{LookupRoutes, LookupTarget, MAX_RESOLVERS},
         message::{
-            AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL, inspect_answer,
-            parse_query, reply_with, without_records,
+            Answer, AnswerAddress, MAX_MESSAGE, Query, RCODE_NXDOMAIN, RCODE_SERVFAIL,
+            inspect_answer, parse_query, reply_with, without_records,
         },
     },
     policy::is_local_address,
@@ -86,6 +87,25 @@ pub(crate) trait Host: Apply + Send + Sync + 'static {
     /// Readies an upstream socket before it connects: a tunnel server's
     /// socket leaves through the tunnel, a direct one around it.
     fn prepare_upstream(&self, socket: RawSock, upstream: &Upstream) -> io::Result<()>;
+
+    /// One query to one server, and its reply.
+    fn exchange(
+        &self,
+        upstream: Upstream,
+        message: &[u8],
+        tcp: bool,
+    ) -> impl Future<Output = io::Result<Vec<u8>>> + Send
+    where
+        Self: Sized,
+    {
+        async move {
+            if tcp {
+                relay_tcp(self, upstream, message).await
+            } else {
+                relay_udp(self, upstream, message).await
+            }
+        }
+    }
 }
 
 pub(crate) struct Context<H> {
@@ -114,6 +134,8 @@ struct Shared<H> {
     preferred: AtomicUsize,
     /// The same for this computer's own DNS servers (split DNS).
     direct_preferred: AtomicUsize,
+    /// The same for each resolver the user added.
+    added_preferred: [AtomicUsize; MAX_RESOLVERS],
     installs: Installs,
 }
 
@@ -169,6 +191,7 @@ impl<H: Host> Forwarder<H> {
             context,
             preferred: AtomicUsize::new(0),
             direct_preferred: AtomicUsize::new(0),
+            added_preferred: Default::default(),
             installs: Installs::default(),
         });
         let installer = shared.clone();
@@ -283,9 +306,11 @@ async fn answer<H: Host>(shared: &Shared<H>, message: &[u8], tcp: bool) -> Optio
     if name.as_deref() == Some(FIREFOX_CANARY)
         || (state.lookup().block_app_dns && name.as_deref().is_some_and(is_app_dns))
     {
+        state.count_blocked();
         return Some(reply_with(&query, message, RCODE_NXDOMAIN));
     }
-    if let Some((index, servers)) = name
+    let asked = query.lookup_name();
+    if let Some((index, servers)) = asked
         .as_deref()
         .and_then(|name| state.other_vpn_servers(name))
     {
@@ -294,33 +319,45 @@ async fn answer<H: Host>(shared: &Shared<H>, message: &[u8], tcp: bool) -> Optio
         let reply = ask(shared, &upstreams, &AtomicUsize::new(0), None, message, tcp).await;
         return Some(reply.unwrap_or_else(|| reply_with(&query, message, RCODE_SERVFAIL)));
     }
-    let via = state.lookup_exit(name.as_deref()).await;
-    let Some((used, mut reply)) = relay(shared, via, message, tcp).await else {
+    let lookup = state.lookup_for(asked.as_deref()).await;
+    if lookup.target == LookupTarget::Blocked {
+        state.count_blocked();
+        return Some(reply_with(&query, message, RCODE_NXDOMAIN));
+    }
+    let Some((mut answered_by, mut reply)) = relay(shared, lookup, message, tcp).await else {
         return Some(reply_with(&query, message, RCODE_SERVFAIL));
     };
-    // An answer from this computer's DNS servers that leads into the tunnel
-    // is asked again through it, so its addresses suit the tunnel's exit.
-    let crossed = if used == DomainExit::Direct {
+    // An answer from outside the tunnel that leads into it is placed in the
+    // tunnel. Where the traffic chose the resolver it is also asked again
+    // through the tunnel, so its addresses suit that exit; a resolver the map
+    // names stays the only one that learns the name.
+    let crossed = if answered_by == DomainExit::Direct {
         leads_into_tunnel(state, &query, &reply)
     } else {
         None
     };
-    if crossed.is_some() {
-        match relay(shared, DomainExit::Tunnel, message, tcp).await {
-            Some((_, tunneled)) => reply = tunneled,
+    if crossed.is_some() && lookup.chosen == Chosen::Traffic {
+        let tunnel = Lookup {
+            target: LookupTarget::Tunnel,
+            ..lookup
+        };
+        match relay(shared, tunnel, message, tcp).await {
+            Some((exit, tunneled)) => (answered_by, reply) = (exit, tunneled),
             None => return Some(reply_with(&query, message, RCODE_SERVFAIL)),
         }
     }
-    let answered_by = if crossed.is_some() {
-        DomainExit::Tunnel
-    } else {
-        used
-    };
+    if lookup.chosen == Chosen::Wire
+        && answered_by == DomainExit::Tunnel
+        && let Ok(answer) = inspect_answer(&query, &reply)
+        && !state.tie(lookup.target, &answer.aliases)
+    {
+        return Some(reply_with(&query, message, RCODE_SERVFAIL));
+    }
     let ruled = name.as_deref().and_then(|name| state.ruling(name));
-    let Some(ruling) = crossed.or(ruled) else {
-        return Some(reply);
-    };
-    Some(place(shared, &query, message, &reply, ruling, answered_by).await)
+    Some(match crossed.or(ruled) {
+        Some(ruling) => place(shared, &query, message, &reply, ruling, answered_by).await,
+        None => revive(shared, &query, message, reply).await,
+    })
 }
 
 /// The tunnel ruling a direct answer leads into, if any: its CNAME chain
@@ -355,9 +392,9 @@ fn leads_into_tunnel(state: &DomainState, query: &Query, reply: &[u8]) -> Option
     }
 }
 
-/// The exit a ruled answer's CNAME targets keep, given whose DNS servers
-/// answered. This computer's servers may not tie a name to Direct: their
-/// answer could otherwise carve any name out of the tunnel.
+/// The exit a ruled answer's CNAME targets keep, given whether the DNS server
+/// that answered is inside the tunnel. One outside it may not tie a name to
+/// Direct: its answer could otherwise carve any name out of the tunnel.
 fn alias_exit(exit: DomainExit, answered_by: DomainExit) -> Option<DomainExit> {
     match (exit, answered_by) {
         (DomainExit::Tunnel, _) => Some(DomainExit::Tunnel),
@@ -373,6 +410,8 @@ pub(crate) struct Decision {
     pub new: Vec<(IpAddr, Placement)>,
     /// Direct addresses to forget first, to make room for `new`.
     pub evict: Vec<IpAddr>,
+    /// Tunnel addresses that give up their route first, for the same.
+    pub retire: Vec<IpAddr>,
     /// Answer records to remove from the relayed answer.
     pub withheld: BTreeSet<usize>,
     /// Fail the query: a tunnel-ruled address could not be placed.
@@ -441,7 +480,8 @@ pub(crate) fn decide(
     }
     if !full.is_empty() {
         // Make room by forgetting the least recently answered addresses whose
-        // fallback is the tunnel; tunnel-ruled addresses get room first.
+        // fallback is the tunnel; tunnel-ruled addresses get room first, and
+        // may also take that of tunnel-ruled ones whose answers expired.
         full.sort_by_key(|(_, placement)| *placement == Placement::Direct);
         let named: BTreeSet<_> = addresses.iter().map(|found| found.address).collect();
         let mut candidates = learned
@@ -449,16 +489,23 @@ pub(crate) fn decide(
                 named.contains(&address) || busy(address)
             })
             .into_iter();
+        let mut retirable = learned
+            .retirable(full.len(), Instant::now().into_std(), |address| {
+                named.contains(&address) || busy(address)
+            })
+            .into_iter();
         for entry in full {
-            match candidates.next() {
-                Some(old) => {
-                    decision.evict.push(old);
-                    decision.new.push(entry);
-                }
-                // Never let a tunnel-ruled address fall back to direct.
-                None if entry.1 != Placement::Direct => decision.fail = true,
+            if let Some(old) = candidates.next() {
+                decision.evict.push(old);
+                decision.new.push(entry);
+            } else if entry.1 == Placement::Direct {
                 // A direct-ruled address that cannot be learned stays tunneled.
-                None => {}
+            } else if let Some(old) = retirable.next() {
+                decision.retire.push(old);
+                decision.new.push(entry);
+            } else {
+                // Never let a tunnel-ruled address fall back to direct.
+                decision.fail = true;
             }
         }
     }
@@ -490,15 +537,75 @@ async fn place<H: Host>(
     {
         return servfail();
     }
+    finish(
+        shared,
+        query,
+        message,
+        reply,
+        ruling,
+        &answer,
+        &answer.addresses,
+    )
+    .await
+}
+
+/// An answer no rule governs, relayed as it is unless it names an address an
+/// earlier tunnel rule still protects without a route: that one is routed
+/// again, or the name would lead to a blocked address.
+async fn revive<H: Host>(
+    shared: &Shared<H>,
+    query: &Query,
+    message: &[u8],
+    reply: Vec<u8>,
+) -> Vec<u8> {
+    let state = &shared.context.state;
+    if !state.has_retired() {
+        return reply;
+    }
+    let Ok(answer) = inspect_answer(query, &reply) else {
+        return reply;
+    };
+    let retired: Vec<AnswerAddress> = {
+        let learned = state.lock_unsettled().await;
+        answer
+            .addresses
+            .iter()
+            .filter(|found| learned.retired().contains(&found.address))
+            .copied()
+            .collect()
+    };
+    if retired.is_empty() {
+        return reply;
+    }
+    let ruling = DomainExit::Tunnel.into();
+    finish(shared, query, message, &reply, ruling, &answer, &retired).await
+}
+
+/// Places `addresses` of `answer` under `ruling`, then returns what may be
+/// relayed of `reply`.
+async fn finish<H: Host>(
+    shared: &Shared<H>,
+    query: &Query,
+    message: &[u8],
+    reply: &[u8],
+    ruling: Ruling,
+    answer: &Answer,
+    addresses: &[AnswerAddress],
+) -> Vec<u8> {
+    let servfail = || reply_with(query, message, RCODE_SERVFAIL);
+    let state = &shared.context.state;
     let now = Instant::now().into_std();
     let mut upstream = shared.context.upstream.clone();
     upstream.extend(state.direct_servers().iter().map(|server| server.address));
+    // An added direct resolver is placed like any address: its rule protects
+    // everything else at it, and the forwarder's own sockets pass anyway.
+    upstream.extend(state.lookup().routes.servers(DomainExit::Tunnel));
     let Some(admitted) = admit(
         state,
         &shared.installs,
         &upstream,
         ruling,
-        &answer.addresses,
+        addresses,
         |found| expiry_deadline(now, answer.ttl(found.record).unwrap_or(0)),
     )
     .await
@@ -513,7 +620,7 @@ async fn place<H: Host>(
     if admitted.withheld.is_empty() {
         return reply.to_vec();
     }
-    without_records(query, reply, &answer, &admitted.withheld).unwrap_or_else(|_| servfail())
+    without_records(query, reply, answer, &admitted.withheld).unwrap_or_else(|_| servfail())
 }
 
 struct Admitted {
@@ -539,12 +646,15 @@ async fn admit(
     if decision.fail {
         return None;
     }
-    if !decision.new.is_empty() || !decision.evict.is_empty() {
+    if !decision.new.is_empty() {
         // Learned is the intended state: record before installing, so a
         // partial failure shows up in verification instead of being hidden.
         let change = state.begin();
         for address in &decision.evict {
             learned.forget(*address);
+        }
+        for address in &decision.retire {
+            learned.retire(*address);
         }
         for (address, placement) in &decision.new {
             learned.record(*placement, *address);
@@ -554,6 +664,7 @@ async fn admit(
             Work {
                 add: decision.new,
                 expire: decision.evict,
+                retire: decision.retire,
             },
         );
     }
@@ -588,8 +699,8 @@ async fn sweep(state: &Arc<DomainState>, installs: &Installs, now: std::time::In
     installs.schedule(
         change,
         Work {
-            add: Vec::new(),
             expire: expired,
+            ..Default::default()
         },
     );
 }
@@ -601,6 +712,9 @@ pub(crate) struct Work {
     pub add: Vec<(IpAddr, Placement)>,
     /// Direct addresses to forget, before `add`: route first, then guard.
     pub expire: Vec<IpAddr>,
+    /// Tunnel addresses whose route goes, before `add`; the guard keeps
+    /// protecting them (see [`Learned::retire`]).
+    pub retire: Vec<IpAddr>,
 }
 
 /// Applies one batch of [`Work`]: for `add`, the guard first, then routes
@@ -685,13 +799,19 @@ impl Installs {
             in_flight.insert(address, ticket.clone());
             batch.work.expire.push(address);
         }
+        for address in work.retire {
+            in_flight.insert(address, ticket.clone());
+            batch.work.retire.push(address);
+        }
         for (address, placement) in work.add {
-            // Forgotten and named again before its removal ran: it is still
-            // installed as it was, so cancel the removal instead.
-            if placement == Placement::Direct
-                && let Some(position) = batch.work.expire.iter().position(|old| *old == address)
-            {
-                batch.work.expire.swap_remove(position);
+            // Forgotten or retired and named again before its removal ran: it
+            // is still installed as it was, so cancel the removal instead.
+            let removals = match placement {
+                Placement::Direct => &mut batch.work.expire,
+                _ => &mut batch.work.retire,
+            };
+            if let Some(position) = removals.iter().position(|old| *old == address) {
+                removals.swap_remove(position);
                 in_flight.remove(&address);
                 continue;
             }
@@ -762,42 +882,81 @@ pub(crate) struct Upstream {
     /// The interface the socket leaves by: the tunnel's, or for a direct
     /// server the one it was found on.
     pub index: u32,
-    /// This computer's own DNS server (split DNS): the socket must go around
-    /// the tunnel's routes.
+    /// A DNS server outside the tunnel: the socket must go around the
+    /// tunnel's routes.
     pub direct: bool,
 }
 
-/// Sends the query to `via`'s DNS servers, starting with the one that
-/// answered last (see [`hedged`]). Direct queries use the tunnel when this
-/// computer has no DNS server of its own. Returns the exit actually used.
+/// Sends the query to the DNS servers `lookup` names, starting with the one
+/// that answered last (see [`hedged`]). Nobody else is asked when they fail.
+/// Only where the traffic chose this computer's own servers and it has none,
+/// the tunnel's answer instead. Returns the exit the answer came through.
 async fn relay<H: Host>(
     shared: &Shared<H>,
-    via: DomainExit,
+    lookup: Lookup,
     message: &[u8],
     tcp: bool,
 ) -> Option<(DomainExit, Vec<u8>)> {
     let context = &shared.context;
-    let direct = match via {
-        DomainExit::Direct => context.state.direct_servers(),
-        DomainExit::Tunnel => Vec::new(),
+    let state = &context.state;
+    let network = state.direct_servers();
+    let target = match lookup {
+        Lookup {
+            target: LookupTarget::Network,
+            chosen: Chosen::Traffic,
+        } if network.is_empty() => LookupTarget::Tunnel,
+        lookup => lookup.target,
     };
-    let (used, upstreams, preferred) = if direct.is_empty() {
-        let upstreams: Vec<_> = context
-            .upstream
+    let through_tunnel = |servers: &[IpAddr]| -> Vec<Upstream> {
+        servers
             .iter()
             .map(|address| Upstream {
                 target: SocketAddr::new(*address, PORT),
                 index: context.index,
                 direct: false,
             })
-            .collect();
-        (DomainExit::Tunnel, upstreams, &shared.preferred)
-    } else {
-        let upstreams = directly(direct.iter().map(|server| (server.address, server.index)));
-        (DomainExit::Direct, upstreams, &shared.direct_preferred)
+            .collect()
     };
-    let reply = ask(shared, &upstreams, preferred, Some(used), message, tcp).await?;
-    Some((used, reply))
+    let (exit, upstreams, preferred) = match target {
+        LookupTarget::Blocked => return None,
+        LookupTarget::Tunnel => (
+            DomainExit::Tunnel,
+            through_tunnel(&context.upstream),
+            &shared.preferred,
+        ),
+        LookupTarget::Network => (
+            DomainExit::Direct,
+            directly(network.iter().map(|server| (server.address, server.index))),
+            &shared.direct_preferred,
+        ),
+        LookupTarget::Custom(position) => {
+            let resolver = state.lookup().routes.resolvers().get(position)?;
+            let upstreams = match resolver.exit {
+                DomainExit::Tunnel => {
+                    let carriable = state.carriable();
+                    let mut servers = resolver.addresses.clone();
+                    servers.retain(|address| carriable.carries(*address));
+                    through_tunnel(&servers)
+                }
+                // Never around the tunnel at an address that turned out to
+                // be the VPN's own server or another VPN's.
+                DomainExit::Direct => {
+                    directly(state.added_direct().into_iter().filter(|(address, _)| {
+                        resolver.addresses.contains(address)
+                            && !context.upstream.contains(address)
+                            && !state.other_vpn_takes(*address)
+                    }))
+                }
+            };
+            (
+                resolver.exit,
+                upstreams,
+                shared.added_preferred.get(position)?,
+            )
+        }
+    };
+    let reply = ask(shared, &upstreams, preferred, Some(target), message, tcp).await?;
+    Some((exit, reply))
 }
 
 /// Servers reached around the tunnel, each through its own interface.
@@ -812,12 +971,12 @@ fn directly(servers: impl Iterator<Item = (IpAddr, u32)>) -> Vec<Upstream> {
 }
 
 /// The first reply of `upstreams`, asked from the one that answered last.
-/// `counted` is the exit whose status figures the queries belong to.
+/// `counted` is the resolver whose status figures the queries belong to.
 async fn ask<H: Host>(
     shared: &Shared<H>,
     upstreams: &[Upstream],
     preferred: &AtomicUsize,
-    counted: Option<DomainExit>,
+    counted: Option<LookupTarget>,
     message: &[u8],
     tcp: bool,
 ) -> Option<Vec<u8>> {
@@ -830,14 +989,9 @@ async fn ask<H: Host>(
     let (server, reply) = hedged(upstreams.len(), start, |position| {
         let upstream = upstreams[position];
         async move {
-            let host = &context.host;
-            let result = if tcp {
-                relay_tcp(host, upstream, message).await
-            } else {
-                relay_udp(host, upstream, message).await
-            };
-            if let Some(exit) = counted {
-                state.count(exit, upstream.target.ip(), result.is_ok());
+            let result = context.host.exchange(upstream, message, tcp).await;
+            if let Some(target) = counted {
+                state.count(target, upstream.target.ip(), result.is_ok());
             }
             result
         }
@@ -1098,11 +1252,12 @@ fn receive_now(
 /// alphabetical. Each answer is learned, so a map of bundled service lists
 /// must not resolve all of its names at connect; the flush already makes the
 /// rest go through the forwarder on their next lookup. A whole top-level
-/// domain is no host to look up.
-pub(crate) fn primed_names(rules: &DomainRules) -> Vec<&str> {
+/// domain is no host to look up, and a blocked name has no answer.
+pub(crate) fn primed_names<'a>(rules: &'a DomainRules, lookups: &LookupRoutes) -> Vec<&'a str> {
     let mut names: Vec<&str> = rules
         .exact_names()
         .filter(|name| name.contains('.'))
+        .filter(|name| lookups.wired(rules, name) != Some(Some(LookupTarget::Blocked)))
         .collect();
     names.sort_unstable_by(|one, other| one.len().cmp(&other.len()).then(one.cmp(other)));
     names.truncate(MAX_PRIMED);
@@ -1111,7 +1266,7 @@ pub(crate) fn primed_names(rules: &DomainRules) -> Vec<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::state::{DirectServer, LookupPolicy};
+    use super::super::state::{DirectServer, LookupPolicy, guard_sets};
     use super::*;
     use mastervpn_core::domain::{Carriable, DomainRules};
     use mastervpn_core::policy::RoutePlan;
@@ -1162,7 +1317,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            primed_names(&small),
+            primed_names(&small, &LookupRoutes::default()),
             ["b.test", "aa.test", "a.example", "cdn.a.example"]
         );
 
@@ -1181,7 +1336,7 @@ mod tests {
         let expected: Vec<String> = (0..MAX_PRIMED)
             .map(|index| format!("host{index}.example"))
             .collect();
-        assert_eq!(primed_names(&large), expected);
+        assert_eq!(primed_names(&large, &LookupRoutes::default()), expected);
     }
 
     fn found(values: &[(&str, usize)]) -> Vec<AnswerAddress> {
@@ -1640,8 +1795,8 @@ mod tests {
         assert_eq!(
             gate.applied(),
             [Work {
-                add: Vec::new(),
-                expire: vec![old]
+                expire: vec![old],
+                ..Default::default()
             }]
         );
         assert_eq!(state.generation(), generation + 2);
@@ -1806,11 +1961,22 @@ mod tests {
             None,
             LookupPolicy {
                 split,
-                block_app_dns: false,
+                ..Default::default()
             },
         );
         state.set_vpn_names(vec!["corp.example".into()]);
         state
+    }
+
+    /// The exit whose DNS servers a name that follows its traffic uses.
+    async fn followed(state: &DomainState, name: Option<&str>) -> DomainExit {
+        let lookup = state.lookup_for(name).await;
+        assert_eq!(lookup.chosen, Chosen::Traffic);
+        match lookup.target {
+            LookupTarget::Tunnel => DomainExit::Tunnel,
+            LookupTarget::Network => DomainExit::Direct,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -1818,7 +1984,7 @@ mod tests {
         // Without split DNS every lookup uses the tunnel.
         let off = split_state(&["10.8.0.0/24"], false);
         for name in ["video.test", "other.org", "1.1.168.192.in-addr.arpa"] {
-            assert_eq!(off.lookup_exit(Some(name)).await, DomainExit::Tunnel);
+            assert_eq!(followed(&off, Some(name)).await, DomainExit::Tunnel);
         }
         assert!(!off.set_network_names(vec!["lan".into()]));
 
@@ -1833,13 +1999,13 @@ mod tests {
             ("8.10.in-addr.arpa", DomainExit::Tunnel),
             ("1.1.168.192.in-addr.arpa", DomainExit::Direct),
         ] {
-            assert_eq!(split.lookup_exit(Some(name)).await, exit, "{name}");
+            assert_eq!(followed(&split, Some(name)).await, exit, "{name}");
         }
-        assert_eq!(split.lookup_exit(None).await, DomainExit::Direct);
+        assert_eq!(followed(&split, None).await, DomainExit::Direct);
         // A placed tunnel address makes its reverse name use the tunnel too.
         assert!(split.remember(DomainExit::Tunnel.into(), &["cdn.other.org".into()]));
         assert_eq!(
-            split.lookup_exit(Some("cdn.other.org")).await,
+            followed(&split, Some("cdn.other.org")).await,
             DomainExit::Tunnel
         );
 
@@ -1854,7 +2020,7 @@ mod tests {
             ("intranet.corp.example", DomainExit::Tunnel),
             ("api.video.test", DomainExit::Direct),
         ] {
-            assert_eq!(full.lookup_exit(Some(name)).await, exit, "{name}");
+            assert_eq!(followed(&full, Some(name)).await, exit, "{name}");
         }
         // Automatic network names choose a path only; they place nothing.
         assert_eq!(full.ruling("printer.lan").map(|ruling| ruling.exit), None);
@@ -1887,10 +2053,10 @@ mod tests {
             interface: "eth0".into(),
         }]);
         let direct: IpAddr = "192.168.1.1".parse().unwrap();
-        state.count(DomainExit::Direct, direct, true);
-        state.count(DomainExit::Direct, direct, true);
-        state.count(DomainExit::Direct, direct, false);
-        state.count(DomainExit::Tunnel, "10.8.0.1".parse().unwrap(), true);
+        state.count(LookupTarget::Network, direct, true);
+        state.count(LookupTarget::Network, direct, true);
+        state.count(LookupTarget::Network, direct, false);
+        state.count(LookupTarget::Tunnel, "10.8.0.1".parse().unwrap(), true);
         let summary = state.dns_summary();
         assert!(summary.split);
         assert_eq!(summary.tunnel[0].answered, 1);
@@ -2033,7 +2199,7 @@ mod tests {
         );
         // Pushed names still choose the tunnel's DNS servers.
         assert_eq!(
-            state.lookup_exit(Some("wiki.corp.example")).await,
+            followed(&state, Some("wiki.corp.example")).await,
             DomainExit::Tunnel
         );
         let answer = found(&[("192.168.5.5", 0), ("198.51.100.5", 1)]);
@@ -2091,5 +2257,509 @@ mod tests {
             Some(DomainExit::Tunnel.into())
         );
         assert_eq!(crossing("edge.cdn.test"), None);
+    }
+
+    /// Records every server asked, and answers for those that are up.
+    #[derive(Default)]
+    struct Servers {
+        asked: std::sync::Mutex<Vec<Upstream>>,
+        replies: std::sync::Mutex<HashMap<IpAddr, Vec<u8>>>,
+        applied: std::sync::Mutex<Vec<Work>>,
+    }
+
+    impl Servers {
+        /// The servers asked since the last call: (address, around the tunnel).
+        fn asked(&self) -> Vec<(IpAddr, bool)> {
+            self.asked
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|upstream| (upstream.target.ip(), upstream.direct))
+                .collect()
+        }
+    }
+
+    impl Apply for Servers {
+        async fn apply(&self, work: &Work) -> bool {
+            self.applied.lock().unwrap().push(work.clone());
+            true
+        }
+    }
+
+    impl Host for Servers {
+        fn prepare_upstream(&self, _: RawSock, _: &Upstream) -> io::Result<()> {
+            unreachable!("no real sockets")
+        }
+
+        async fn exchange(&self, upstream: Upstream, _: &[u8], _: bool) -> io::Result<Vec<u8>> {
+            self.asked.lock().unwrap().push(upstream);
+            self.replies
+                .lock()
+                .unwrap()
+                .get(&upstream.target.ip())
+                .cloned()
+                .ok_or_else(|| io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    const VPN_DNS: &str = "10.8.0.1";
+    const NETWORK_DNS: &str = "192.0.2.1";
+    const OFFICE_DNS: &str = "10.8.0.53";
+    const HOME_DNS: &str = "192.0.2.53";
+
+    /// Names wired to each kind of resolver, against their traffic: `office`
+    /// is asked through the tunnel, `home` around it. Everything else is
+    /// direct. The installer runs until the test ends.
+    async fn wired(fallback: Option<&str>, destinations: &[&str]) -> Arc<Shared<Servers>> {
+        use mastervpn_core::model::{DnsAssignment, DnsChoice, DnsResolver};
+        let resolver = |id: &str, address: &str, exit| DnsResolver {
+            id: id.into(),
+            addresses: vec![address.into()],
+            exit,
+        };
+        let wire = |resolver: &str, name: &str| DnsAssignment {
+            resolver: resolver.into(),
+            patterns: vec![name.into()],
+        };
+        let lookup = LookupPolicy::from_choice(&DnsChoice {
+            split: true,
+            resolvers: vec![
+                resolver("office", OFFICE_DNS, DomainExit::Tunnel),
+                resolver("home", HOME_DNS, DomainExit::Direct),
+            ],
+            assignments: vec![
+                wire("home", "tunneled.example"),
+                wire("office", "direct.example"),
+                wire("blocked", "blocked.example"),
+                wire("network", "printer.example"),
+            ],
+            fallback: fallback.map(Into::into),
+            ..Default::default()
+        })
+        .unwrap();
+        let strings = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        };
+        let rules = DomainRules::compile(
+            &strings(&["tunneled.example", "blocked.example"]),
+            &strings(&["direct.example", "follows.example"]),
+            &[],
+        )
+        .unwrap();
+        let networks: Vec<_> = destinations
+            .iter()
+            .map(|prefix| prefix.parse().unwrap())
+            .collect();
+        let routes = lookup
+            .routes
+            .route(
+                RoutePlan::from_destinations(&networks).unwrap(),
+                &[],
+                &[],
+                &[],
+                |_| true,
+            )
+            .unwrap();
+        let carriable = Carriable::new(&["10.8.0.2/32".parse().unwrap()], None);
+        let state = DomainState::with_lookup(rules, routes, Some(carriable), lookup);
+        state.set_direct_servers(vec![DirectServer {
+            address: ip(NETWORK_DNS),
+            index: 2,
+            interface: "eth0".into(),
+        }]);
+        state.set_added_direct(vec![(ip(HOME_DNS), 2)]);
+        let shared = Arc::new(Shared {
+            context: Context {
+                state,
+                upstream: vec![ip(VPN_DNS)],
+                listen: ip("127.77.0.1"),
+                index: 9,
+                host: Servers::default(),
+            },
+            preferred: AtomicUsize::new(0),
+            direct_preferred: AtomicUsize::new(0),
+            added_preferred: Default::default(),
+            installs: Installs::default(),
+        });
+        let installer = shared.clone();
+        tokio::spawn(async move { installer.installs.run(&installer.context.host).await });
+        shared
+    }
+
+    /// Asks for `name` while exactly `up` answers with `records`.
+    async fn ask_with(
+        shared: &Shared<Servers>,
+        name: &str,
+        up: &[&str],
+        records: &[(&str, u16, Vec<u8>)],
+    ) -> Vec<u8> {
+        let (query, reply) = exchange(name, records);
+        *shared.context.host.replies.lock().unwrap() = up
+            .iter()
+            .map(|address| (ip(address), reply.clone()))
+            .collect();
+        answer(shared, &query, false).await.unwrap()
+    }
+
+    fn rcode(reply: &[u8]) -> u8 {
+        reply[3] & 0xf
+    }
+
+    #[tokio::test]
+    async fn a_wired_name_is_asked_only_at_its_resolver_and_placed_by_its_traffic() {
+        let everyone = [VPN_DNS, NETWORK_DNS, OFFICE_DNS, HOME_DNS];
+        let shared = wired(None, &["198.51.100.0/24"]).await;
+        let host = &shared.context.host;
+        let a = |name| [(name, 1, vec![203, 0, 113, 5])];
+
+        // Tunnel traffic, asked around the tunnel: still routed into it, and
+        // before the answer is returned.
+        let name = "www.tunneled.example";
+        let reply = ask_with(&shared, name, &everyone, &a(name)).await;
+        assert_eq!(rcode(&reply), 0);
+        assert_eq!(host.asked(), [(ip(HOME_DNS), true)]);
+        assert_eq!(
+            host.applied.lock().unwrap().drain(..).collect::<Vec<_>>(),
+            [Work {
+                add: vec![(ip("203.0.113.5"), Placement::Tunnel)],
+                ..Default::default()
+            }]
+        );
+        // Labels no hostname has still belong to the wired name.
+        let name = "_ldap._tcp.tunneled.example";
+        ask_with(&shared, name, &everyone, &[]).await;
+        assert_eq!(host.asked(), [(ip(HOME_DNS), true)]);
+
+        // Direct traffic, asked through the tunnel.
+        let name = "direct.example";
+        ask_with(&shared, name, &everyone, &a(name)).await;
+        assert_eq!(host.asked(), [(ip(OFFICE_DNS), false)]);
+        // Follows its traffic.
+        let name = "follows.example";
+        ask_with(&shared, name, &everyone, &a(name)).await;
+        assert_eq!(host.asked(), [(ip(NETWORK_DNS), true)]);
+
+        let summary = shared.context.state.dns_summary();
+        let added: Vec<_> = summary
+            .added
+            .iter()
+            .map(|resolver| (resolver.id.as_str(), resolver.answered, resolver.failed))
+            .collect();
+        assert_eq!(added, [("office", 1, 0), ("home", 2, 0)]);
+    }
+
+    #[tokio::test]
+    async fn a_direct_traffic_name_leaves_the_tunnel_whoever_answers_it() {
+        let shared = wired(None, &["0.0.0.0/0"]).await;
+        let name = "direct.example";
+        let records = [
+            (name, 1, vec![203, 0, 113, 5]),
+            // Local: no answer takes it out of the tunnel.
+            (name, 1, vec![192, 168, 7, 7]),
+            // The resolver itself stays in the tunnel.
+            (name, 1, vec![10, 8, 0, 53]),
+        ];
+        ask_with(&shared, name, &[OFFICE_DNS], &records).await;
+        let host = &shared.context.host;
+        assert_eq!(host.asked(), [(ip(OFFICE_DNS), false)]);
+        assert_eq!(
+            host.applied.lock().unwrap()[0].add,
+            [(ip("203.0.113.5"), Placement::Direct)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blocked_name_has_no_answer_and_nobody_is_asked() {
+        let shared = wired(Some("blocked"), &["198.51.100.0/24"]).await;
+        for name in ["blocked.example", "ads.blocked.example", "other.org"] {
+            let reply = ask_with(&shared, name, &[VPN_DNS, NETWORK_DNS], &[]).await;
+            assert_eq!(rcode(&reply), RCODE_NXDOMAIN, "{name}");
+        }
+        assert!(shared.context.host.asked().is_empty());
+        assert_eq!(shared.context.state.dns_summary().blocked, 3);
+        // Priming does not ask for them either.
+        let state = &shared.context.state;
+        assert!(!primed_names(state.rules(), &state.lookup().routes).contains(&"blocked.example"));
+    }
+
+    #[tokio::test]
+    async fn a_failing_resolver_fails_the_lookup_and_nobody_else_is_asked() {
+        let shared = wired(Some("home"), &["198.51.100.0/24"]).await;
+        let others = [VPN_DNS, NETWORK_DNS];
+        for (name, server, direct) in [
+            ("tunneled.example", HOME_DNS, true),
+            ("direct.example", OFFICE_DNS, false),
+            ("other.org", HOME_DNS, true),
+        ] {
+            let reply = ask_with(&shared, name, &others, &[]).await;
+            assert_eq!(rcode(&reply), RCODE_SERVFAIL, "{name}");
+            assert_eq!(
+                shared.context.host.asked(),
+                [(ip(server), direct)],
+                "{name}"
+            );
+        }
+        // Nor does the tunnel stand in for a wired resolver without servers.
+        let state = &shared.context.state;
+        state.set_direct_servers(Vec::new());
+        state.set_added_direct(Vec::new());
+        for name in ["printer.example", "tunneled.example", "other.org"] {
+            let reply = ask_with(&shared, name, &others, &[]).await;
+            assert_eq!(rcode(&reply), RCODE_SERVFAIL, "{name}");
+        }
+        assert!(shared.context.host.asked().is_empty());
+        // A name that only follows its traffic still uses the tunnel then.
+        ask_with(&shared, "follows.example", &others, &[]).await;
+        assert_eq!(shared.context.host.asked(), [(ip(VPN_DNS), false)]);
+    }
+
+    #[tokio::test]
+    async fn a_direct_resolver_that_is_the_vpns_own_server_is_never_asked() {
+        let mut shared = wired(None, &["198.51.100.0/24"]).await;
+        // The server assigned the address the user added as a direct one.
+        loop {
+            match Arc::get_mut(&mut shared) {
+                Some(shared) => break shared.context.upstream = vec![ip(HOME_DNS)],
+                // The installer's task holds the other reference.
+                None => shared = detached(&shared),
+            }
+        }
+        let reply = ask_with(&shared, "tunneled.example", &[HOME_DNS], &[]).await;
+        assert_eq!(rcode(&reply), RCODE_SERVFAIL);
+        assert!(shared.context.host.asked().is_empty());
+    }
+
+    /// The same session without an installer.
+    fn detached(shared: &Shared<Servers>) -> Arc<Shared<Servers>> {
+        Arc::new(Shared {
+            context: Context {
+                state: shared.context.state.clone(),
+                upstream: shared.context.upstream.clone(),
+                listen: shared.context.listen,
+                index: shared.context.index,
+                host: Servers::default(),
+            },
+            preferred: AtomicUsize::new(0),
+            direct_preferred: AtomicUsize::new(0),
+            added_preferred: Default::default(),
+            installs: Installs::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn cname_targets_keep_the_resolver_only_when_it_is_inside_the_tunnel() {
+        let shared = wired(None, &["0.0.0.0/0"]).await;
+        let state = &shared.context.state;
+        let chain = |name: &'static str, target: &'static str| {
+            [
+                (name, 5, wire_name(target)),
+                (target, 1, vec![203, 0, 113, 9]),
+            ]
+        };
+        // The office's resolver answers for its target too, which also keeps
+        // the direct exit: the answer came through the tunnel.
+        ask_with(
+            &shared,
+            "direct.example",
+            &[OFFICE_DNS],
+            &chain("direct.example", "lb.cloud.example"),
+        )
+        .await;
+        assert_eq!(
+            state.lookup_for(Some("lb.cloud.example")).await,
+            Lookup {
+                target: LookupTarget::Custom(0),
+                chosen: Chosen::Wire
+            }
+        );
+        assert_eq!(
+            state.ruling("lb.cloud.example").map(|ruling| ruling.exit),
+            Some(DomainExit::Direct)
+        );
+        // One outside the tunnel claims nothing: neither lookups nor traffic
+        // out of the tunnel.
+        ask_with(
+            &shared,
+            "tunneled.example",
+            &[HOME_DNS],
+            &chain("tunneled.example", "bank.example"),
+        )
+        .await;
+        assert_eq!(
+            state.lookup_for(Some("bank.example")).await.target,
+            LookupTarget::Tunnel
+        );
+        assert_eq!(
+            state.ruling("bank.example").map(|ruling| ruling.exit),
+            Some(DomainExit::Tunnel)
+        );
+        // Names on the map keep their own wires.
+        assert!(state.tie(LookupTarget::Custom(0), &["blocked.example".into()]));
+        assert_eq!(
+            state.lookup_for(Some("blocked.example")).await.target,
+            LookupTarget::Blocked
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_leading_into_the_tunnel_is_placed_there_without_asking_again() {
+        let shared = wired(Some("home"), &["198.51.100.0/24"]).await;
+        let name = "www.other.org";
+        let records = [
+            (name, 5, wire_name("tunneled.example")),
+            ("tunneled.example", 1, vec![203, 0, 113, 5]),
+        ];
+        ask_with(&shared, name, &[HOME_DNS, VPN_DNS], &records).await;
+        let host = &shared.context.host;
+        // The map chose who learns this name.
+        assert_eq!(host.asked(), [(ip(HOME_DNS), true)]);
+        assert_eq!(
+            host.applied.lock().unwrap()[0].add,
+            [(ip("203.0.113.5"), Placement::Tunnel)]
+        );
+    }
+
+    #[tokio::test]
+    async fn everything_elses_wire_leaves_automatic_and_tunneled_reverse_names_alone() {
+        let shared = wired(Some("home"), &["198.51.100.0/24"]).await;
+        let state = &shared.context.state;
+        state.set_vpn_names(vec!["corp.example".into()]);
+        state.set_network_names(vec!["lan".into()]);
+        for (name, target) in [
+            (Some("other.org"), LookupTarget::Custom(1)),
+            (None, LookupTarget::Custom(1)),
+            (Some("7.113.0.203.in-addr.arpa"), LookupTarget::Custom(1)),
+            (Some("7.100.51.198.in-addr.arpa"), LookupTarget::Tunnel),
+            (Some("wiki.corp.example"), LookupTarget::Tunnel),
+            (Some("nas.lan"), LookupTarget::Network),
+        ] {
+            assert_eq!(state.lookup_for(name).await.target, target, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_shared_server_leaves_the_guard_only_with_its_last_user() {
+        let state = split_state(&["10.8.0.0/24"], true);
+        let network = |address: &str| {
+            vec![DirectServer {
+                address: ip(address),
+                index: 2,
+                interface: "eth0".into(),
+            }]
+        };
+        let added = vec![(ip("192.0.2.1"), 2)];
+        assert_eq!(
+            state.direct_change(&network("192.0.2.1"), &added).add,
+            [ip("192.0.2.1")]
+        );
+        state.set_direct_servers(network("192.0.2.1"));
+        state.set_added_direct(added.clone());
+        assert_eq!(
+            state.direct_change(&network("192.0.2.2"), &added),
+            crate::names::state::DirectChange {
+                add: vec![ip("192.0.2.2")],
+                remove: Vec::new()
+            }
+        );
+        assert_eq!(state.direct_change(&[], &[]).remove, [ip("192.0.2.1")]);
+    }
+
+    /// A session full of tunnel addresses whose answers expired at `deadline`.
+    async fn fill(state: &DomainState, deadline: std::time::Instant) {
+        let mut learned = state.lock_unsettled().await;
+        for index in 0..MAX_LEARNED as u32 {
+            let address = IpAddr::V4((0x0b00_0000 + index).into());
+            learned.record(Placement::Tunnel, address);
+            learned.seen(address, deadline + Duration::from_millis(u64::from(index)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_session_retires_expired_tunnel_addresses_and_keeps_them_blocked() {
+        let state = state(&["example.com"], &[], &[], &["10.8.0.0/24"], false);
+        let now = std::time::Instant::now();
+        // Still within their TTL and grace: nothing gives way.
+        fill(&state, now + Duration::from_secs(60)).await;
+        let answer = found(&[("203.0.113.5", 0)]);
+        let refused = {
+            let learned = state.lock_unsettled().await;
+            decide(
+                &state,
+                &learned,
+                DomainExit::Tunnel.into(),
+                &answer,
+                &[],
+                |_| false,
+            )
+        };
+        assert!(refused.fail && refused.retire.is_empty());
+
+        let state = {
+            let fresh = self::state(&["example.com"], &[], &[], &["10.8.0.0/24"], false);
+            fill(&fresh, now - Duration::from_secs(60)).await;
+            fresh
+        };
+        // Expiry alone changes nothing: without its route such an address
+        // would leave directly.
+        let installs = Installs::default();
+        sweep(&state, &installs, now).await;
+        assert!(installs.pending().open.is_none());
+
+        let oldest = ip("11.0.0.0");
+        let ruling: Ruling = DomainExit::Tunnel.into();
+        let admitted = admit(&state, &installs, &[], ruling, &answer, soon)
+            .await
+            .unwrap();
+        assert_eq!(admitted.tickets.len(), 1);
+        assert_eq!(
+            installs.pending().open.as_ref().unwrap().work,
+            Work {
+                add: vec![(ip("203.0.113.5"), Placement::Tunnel)],
+                retire: vec![oldest],
+                ..Default::default()
+            }
+        );
+        {
+            let learned = state.lock_unsettled().await;
+            assert_eq!(learned.len(), MAX_LEARNED);
+            assert!(!learned.tunnel().contains(&oldest));
+            assert!(guard_sets(&learned, &state).tunnel.contains(&oldest));
+        }
+        assert!(state.has_retired());
+
+        // Named again, by any rule, it is routed again; here its removal had
+        // not run yet, so that is cancelled instead.
+        let again = found(&[("11.0.0.0", 0)]);
+        admit(&state, &installs, &[], ruling, &again, soon)
+            .await
+            .unwrap();
+        let learned = state.lock_unsettled().await;
+        assert!(learned.tunnel().contains(&oldest));
+        assert_eq!(
+            installs.pending().open.as_ref().unwrap().work.retire,
+            [ip("11.0.0.1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unruled_answer_naming_a_retired_address_routes_it_again() {
+        let shared = wired(None, &["198.51.100.0/24"]).await;
+        let (retired, other) = ("203.0.113.5", vec![203, 0, 113, 6]);
+        {
+            let mut learned = shared.context.state.lock_unsettled().await;
+            learned.record(Placement::Tunnel, ip(retired));
+            learned.retire(ip(retired));
+            shared.context.state.publish(&learned);
+        }
+        let name = "www.other.org";
+        let records = [(name, 1, vec![203, 0, 113, 5]), (name, 1, other)];
+        let reply = ask_with(&shared, name, &[NETWORK_DNS], &records).await;
+        assert_eq!(rcode(&reply), 0);
+        // Only that one: the rest of the answer follows no rule.
+        assert_eq!(
+            shared.context.host.applied.lock().unwrap()[0].add,
+            [(ip(retired), Placement::Tunnel)]
+        );
+        assert!(!shared.context.state.has_retired());
     }
 }

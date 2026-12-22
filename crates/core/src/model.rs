@@ -52,6 +52,8 @@ pub enum ControllerFeature {
     Lockdown,
     /// Other VPN software kept reachable while connected (`other_vpns`).
     OtherVpns,
+    /// `DnsChoice::resolvers`, `assignments` and `fallback`.
+    DnsRoutes,
 }
 
 impl ControllerFeature {
@@ -62,6 +64,7 @@ impl ControllerFeature {
         Self::DnsServers,
         Self::Lockdown,
         Self::OtherVpns,
+        Self::DnsRoutes,
     ];
     /// The options a connect request can carry.
     pub const CONNECTION: &'static [Self] = &[
@@ -70,6 +73,7 @@ impl ControllerFeature {
         Self::BlockAppDns,
         Self::DnsServers,
         Self::OtherVpns,
+        Self::DnsRoutes,
     ];
 }
 
@@ -254,6 +258,38 @@ pub struct DnsChoice {
     /// OpenVPN only: DNS servers that replace the ones the server assigns.
     #[serde(default)]
     pub servers: Vec<String>,
+    /// DNS servers the routing map adds.
+    #[serde(default)]
+    pub resolvers: Vec<DnsResolver>,
+    /// Names whose lookups do not follow their traffic, once per resolver.
+    #[serde(default)]
+    pub assignments: Vec<DnsAssignment>,
+    /// Who answers every other name, as `DnsAssignment::resolver`; absent,
+    /// its traffic decides.
+    #[serde(default)]
+    pub fallback: Option<String>,
+}
+
+/// Plain DNS servers of the user's own, on port 53.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsResolver {
+    pub id: String,
+    /// IP addresses.
+    pub addresses: Vec<String>,
+    /// Asked through the tunnel, or around it.
+    pub exit: crate::domain::DomainExit,
+}
+
+/// Names one resolver answers, wherever their traffic goes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DnsAssignment {
+    /// A `DnsResolver` id, or "tunnel" (the VPN's servers), "network" (this
+    /// computer's own; needs `split`) or "blocked" (no such name).
+    pub resolver: String,
+    /// Patterns as in `DomainRulesInput`.
+    pub patterns: Vec<String>,
 }
 
 #[derive(Clone, Deserialize, TS)]

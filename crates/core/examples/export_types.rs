@@ -1,4 +1,5 @@
 use mastervpn_core::connection::model::*;
+use mastervpn_core::domain::DomainExit;
 use mastervpn_core::import::ImportMaterial;
 use mastervpn_core::logs::{LogBatch, LogLevel, LogRecord};
 use mastervpn_core::model::*;
@@ -27,6 +28,9 @@ fn main() {
         OpenVpnRemoteChoice::decl(),
         WireGuardConnectionOptions::decl(),
         DomainRulesInput::decl(),
+        DomainExit::decl(),
+        DnsResolver::decl(),
+        DnsAssignment::decl(),
         DnsChoice::decl(),
         WireGuardConnectInput::decl(),
         OpenVpnConnectionOptions::decl(),
@@ -78,6 +82,7 @@ fn main() {
         ConnectionHistory::decl(),
         DomainActivity::decl(),
         ResolverActivity::decl(),
+        AddedResolverActivity::decl(),
         SessionDns::decl(),
         SessionOtherVpn::decl(),
         SessionRouting::decl(),

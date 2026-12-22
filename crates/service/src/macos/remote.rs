@@ -41,11 +41,7 @@ use super::{
 };
 use crate::{
     executor::Depth,
-    names::{
-        darwin::LISTEN,
-        forwarder::Forwarder,
-        state::{DomainState, LookupPolicy},
-    },
+    names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
     remote_access::Request,
     remote_access_macos::{self as plan, Leftovers},
     session_journal::{Journal, Record},
@@ -139,7 +135,7 @@ fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
         // The tunnel always has DNS: without any, the session fails.
         block_dns: true,
         names: config.domains.as_ref().map(|_| Names {
-            split: config.dns.split,
+            split: config.lookup.asks_direct(),
         }),
     })
 }
@@ -311,15 +307,7 @@ impl MacRemote {
             let guard = self.guard.insert(guard);
             // A fresh session: what the tunnel carries is known once it is up.
             self.domains = config.domains.clone().map(|rules| {
-                DomainState::with_lookup(
-                    rules,
-                    config.routes.clone(),
-                    None,
-                    LookupPolicy {
-                        split: config.dns.split,
-                        block_app_dns: config.dns.block_app_dns,
-                    },
-                )
+                DomainState::with_lookup(rules, config.routes.clone(), None, config.lookup.clone())
             });
             if let Some(state) = &self.domains {
                 guard.attach_domains(state.clone()).await.map_err(|error| {

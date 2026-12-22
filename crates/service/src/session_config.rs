@@ -33,6 +33,7 @@ pub(crate) const WINDOWS_FEATURES: &[ControllerFeature] = &[
     ControllerFeature::BlockAppDns,
     ControllerFeature::DnsServers,
     ControllerFeature::Lockdown,
+    ControllerFeature::DnsRoutes,
 ];
 /// The features the macOS controller builds: the same.
 pub(crate) const MACOS_FEATURES: &[ControllerFeature] = WINDOWS_FEATURES;
@@ -72,6 +73,9 @@ pub(crate) fn refuse_unsupported(
         }
         Some(ControllerFeature::OtherVpns) => {
             Err("Keeping other VPNs reachable is not supported by this controller yet.".into())
+        }
+        Some(ControllerFeature::DnsRoutes) => {
+            Err("Wiring names to DNS servers is not supported by this controller yet.".into())
         }
         // Not a connection option: `required_features` never names it.
         Some(ControllerFeature::Lockdown) => Err("Lockdown is not a connection option.".into()),
@@ -145,21 +149,21 @@ impl Session {
             .with_profile_resolvers(&profile.wireguard)?;
         let lookup = dns
             .as_ref()
-            .map(|choice| LookupPolicy {
-                split: choice.split,
-                block_app_dns: choice.block_app_dns,
-            })
+            .map(LookupPolicy::from_choice)
+            .transpose()?
             .unwrap_or_default();
         let dns = resolvers.servers().to_vec();
         // Only patterns need the forwarder; fixed networks alone change nothing.
         let rules = domains
-            .filter(|selection| !selection.tunnel.is_empty() || !selection.direct.is_empty())
+            .filter(|selection| *selection != DomainSelection::default())
             .map(|selection| {
                 DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
                     .map(|rules| rules.with_fixed(local))
             })
             .transpose()?;
-        let domains = if rules.is_some() || lookup.split || lookup.block_app_dns {
+        let names = rules.as_ref().is_some_and(|rules| !rules.is_empty());
+        let mut routes = routes;
+        let domains = if names || lookup.needs_forwarder() {
             if dns.is_empty() {
                 return Err("The profile names no DNS servers to look names up through.".into());
             }
@@ -170,15 +174,14 @@ impl Session {
                 .iter()
                 .flat_map(|peer| peer.allowed_ips().iter().copied())
                 .collect();
-            let state = DomainState::with_lookup(
-                rules.unwrap_or_else(|| DomainRules::none(local)),
-                routes.clone(),
-                Some(Carriable::new(
-                    profile.wireguard.addresses(),
-                    Some(authorized),
-                )),
-                lookup,
-            );
+            let carriable = Carriable::new(profile.wireguard.addresses(), Some(authorized));
+            let rules = rules.unwrap_or_else(|| DomainRules::none(local));
+            routes = lookup
+                .routes
+                .route(routes, rules.fixed(), local, &dns, |address| {
+                    carriable.carries(address)
+                })?;
+            let state = DomainState::with_lookup(rules, routes.clone(), Some(carriable), lookup);
             state.set_profile_names(profile.wireguard.dns_search_domains().to_vec());
             Some(state)
         } else {
@@ -338,6 +341,14 @@ pub(crate) mod tests {
                     ..Default::default()
                 }),
             ),
+            (
+                ControllerFeature::DnsRoutes,
+                None,
+                Some(DnsChoice {
+                    fallback: Some("tunnel".into()),
+                    ..Default::default()
+                }),
+            ),
         ]
     }
 
@@ -413,9 +424,10 @@ pub(crate) mod tests {
             let state = session.domains.as_ref().unwrap();
             assert_eq!(
                 state.lookup(),
-                LookupPolicy {
+                &LookupPolicy {
                     split,
-                    block_app_dns
+                    block_app_dns,
+                    ..Default::default()
                 }
             );
             assert!(state.rules().is_empty());
@@ -469,5 +481,33 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!named.domains.unwrap().rules().is_empty());
+    }
+
+    #[test]
+    fn added_resolvers_are_routed_or_refused_with_the_plan() {
+        use crate::names::state::resolver_choice;
+        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        let parse = |address: &str, exit| {
+            Session::parse_supported(
+                MACOS_FEATURES,
+                source("192.0.2.2"),
+                false,
+                Some(vec!["10.8.0.0/24".into()]),
+                &[],
+                None,
+                Some(resolver_choice(address, exit)),
+            )
+        };
+        let host: IpNet = "192.0.2.53/32".parse().unwrap();
+        let tunnel = parse("192.0.2.53", Tunnel).unwrap();
+        assert!(tunnel.routes.destinations().contains(&host));
+        assert!(!tunnel.domains.unwrap().lookup().asks_direct());
+        let direct = parse("192.0.2.53", Direct).unwrap();
+        assert!(!direct.routes.destinations().contains(&host));
+        assert!(direct.domains.unwrap().lookup().asks_direct());
+        let own = direct.dns[0].to_string();
+        assert!(parse(&own, Direct).is_err());
+        assert!(parse("127.0.0.1", Direct).is_err());
+        assert!(parse("dns.example", Tunnel).is_err());
     }
 }

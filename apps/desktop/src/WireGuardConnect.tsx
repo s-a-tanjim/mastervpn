@@ -113,7 +113,11 @@ export function WireGuardConnect({
                   ? settingsList(destinations)
                   : null,
             domains: mode === "map" ? (routing?.domains ?? null) : null,
-            dns: { ...dns, servers: [] },
+            dns: {
+              ...dns,
+              ...(mode === "map" ? routing?.lookups : null),
+              servers: [],
+            },
           })
             .then((message) => {
               // Kept once a connection is accepted with it, not for a rejected one.

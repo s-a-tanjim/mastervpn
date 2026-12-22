@@ -1,4 +1,5 @@
 //! Validated OS route selection, kept separate from WireGuard peer authorization.
+use crate::domain::lookup::{MAX_RESOLVER_SERVERS, MAX_RESOLVERS};
 use crate::wireguard::WireGuardConfig;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -9,8 +10,9 @@ use thiserror::Error;
 pub const MAX_DESTINATIONS: usize = 256;
 /// Host routes a session may add for the tunnel's resolvers beyond the
 /// selection (see `RoutePlan::with_resolvers`). Kept apart from
-/// `MAX_DESTINATIONS` so a server's assignment never fails a full selection.
-pub const MAX_RESOLVER_ROUTES: usize = 16;
+/// `MAX_DESTINATIONS` so a server's assignment never fails a full selection:
+/// the VPN's own 16, and every resolver a routing map may add.
+pub const MAX_RESOLVER_ROUTES: usize = 16 + MAX_RESOLVERS * MAX_RESOLVER_SERVERS;
 /// Every prefix a session may route through the tunnel.
 pub const MAX_ROUTES: usize = MAX_DESTINATIONS + MAX_RESOLVER_ROUTES;
 

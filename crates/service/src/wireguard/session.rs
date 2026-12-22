@@ -133,11 +133,8 @@ impl Configuration {
             // Replacement servers are an OpenVPN option; WireGuard profiles name their own.
             return Err(EngineError::InvalidConfiguration.into());
         }
-        let lookup = LookupPolicy {
-            split: choice.split,
-            block_app_dns: choice.block_app_dns,
-        };
-        if self.domains.is_none() && !lookup.split && !lookup.block_app_dns {
+        let lookup = LookupPolicy::from_choice(&choice)?;
+        if self.domains.is_none() && !lookup.needs_forwarder() {
             return Ok(self);
         }
         let (rules, carriable) = match &self.domains {
@@ -147,6 +144,13 @@ impl Configuration {
                 Carriable::new(self.wireguard.addresses(), Some(self.authorized())),
             ),
         };
+        self.routes = lookup.routes.route(
+            self.routes,
+            rules.fixed(),
+            &self.local,
+            self.wireguard.dns_servers(),
+            |address| carriable.carries(address),
+        )?;
         let state = DomainState::with_lookup(rules, self.routes.clone(), Some(carriable), lookup);
         state.set_profile_names(self.wireguard.dns_search_domains().to_vec());
         self.domains = Some(state);
@@ -695,7 +699,7 @@ mod tests {
         let choice = |split, block_app_dns| mastervpn_core::model::DnsChoice {
             split,
             block_app_dns,
-            servers: Vec::new(),
+            ..Default::default()
         };
         // Every lookup through the tunnel needs no forwarder.
         assert!(parse().with_dns_choice(None).unwrap().domains.is_none());
@@ -717,5 +721,47 @@ mod tests {
         let mut replaced = choice(true, false);
         replaced.servers = vec!["192.0.2.53".into()];
         assert!(parse().with_dns_choice(Some(replaced)).is_err());
+    }
+
+    #[test]
+    fn added_resolvers_are_routed_or_guarded_and_must_suit_the_tunnel() {
+        use crate::names::state::resolver_choice;
+        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        let parse = |address: &str, exit, fixed: &[&str]| {
+            Configuration::parse_excluding(
+                include_str!("../../../../tests/fixtures/wireguard-test.conf")
+                    .replace("vpn.example.com", "192.0.2.2")
+                    .replace("0.0.0.0/0, ::/0", "0.0.0.0/0")
+                    .into(),
+                false,
+                Some(vec!["10.8.0.0/24".into()]),
+                &[],
+                (!fixed.is_empty()).then(|| DomainSelection {
+                    fixed: fixed.iter().map(|value| value.to_string()).collect(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .with_dns_choice(Some(resolver_choice(address, exit)))
+        };
+        // Through the tunnel: a host route from the start, so the guard
+        // protects it too.
+        let config = parse("192.0.2.53", Tunnel, &[]).unwrap();
+        let host: ipnet::IpNet = "192.0.2.53/32".parse().unwrap();
+        assert!(config.routes.destinations().contains(&host));
+        let state = config.domains.as_ref().unwrap();
+        assert!(!state.lookup().asks_direct());
+        // Around it: no route, and the guard has the forwarder's pass.
+        let config = parse("192.0.2.53", Direct, &[]).unwrap();
+        assert!(!config.routes.destinations().contains(&host));
+        assert!(config.domains.as_ref().unwrap().lookup().asks_direct());
+        // Not carried, in a network wired to the tunnel, or the VPN's own.
+        for (address, exit, fixed) in [
+            ("2001:db8::53", Tunnel, &[][..]),
+            ("10.8.0.53", Direct, &["10.8.0.0/24"][..]),
+            ("10.8.0.1", Direct, &[][..]),
+        ] {
+            assert!(parse(address, exit, fixed).is_err(), "{address}");
+        }
     }
 }

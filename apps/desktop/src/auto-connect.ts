@@ -416,6 +416,7 @@ export function autoConnectInput(
     otherVpns,
     domains: mapped ? (routing?.domains ?? null) : null,
   };
+  const choice = { ...dns, ...(mapped ? routing?.lookups : null) };
   const destinations = {
     map: routing?.destinations ?? [],
     profile: null,
@@ -425,11 +426,11 @@ export function autoConnectInput(
   }[settings.traffic];
   const protocol = profile.summary.protocol;
   if (protocol === "WireGuard")
-    return { ...common, destinations, dns: { ...dns, servers: [] } };
+    return { ...common, destinations, dns: { ...choice, servers: [] } };
   const login = {
     ...common,
     destinations: destinations ?? [],
-    dns: { ...dns, servers: [...dns.servers] },
+    dns: { ...choice, servers: [...dns.servers] },
     // Blank with "remember" on: the backend fills in the saved login.
     username: "",
     password: "",

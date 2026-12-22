@@ -35,6 +35,7 @@ use uuid::Uuid;
 // without retaining the ability to recover records written by that schema.
 const PRIORITY: u32 = SESSION_PRIORITY;
 const METRIC: u32 = 100;
+const MAIN_TABLE: u32 = 254;
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(SESSION_PROTOCOL);
 const MAX_INSPECTED: usize = 8192;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -242,6 +243,31 @@ impl LinuxRoutes {
         Ok(inventory)
     }
 
+    /// The physical link the main table sends each of `addresses` through,
+    /// never one of `excluded`. An address without one is left out.
+    pub async fn physical_links(
+        &self,
+        addresses: &[IpAddr],
+        excluded: &[u32],
+    ) -> Result<Vec<(IpAddr, u32)>, EngineError> {
+        let mut found = Vec::with_capacity(addresses.len());
+        for (_, family) in families() {
+            let wanted: Vec<IpAddr> = addresses
+                .iter()
+                .copied()
+                .filter(|address| address_family(*address) == family)
+                .collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let routes = self.routes(family, true).await?;
+            found.extend(wanted.into_iter().filter_map(|address| {
+                physical_link(&routes, address, excluded).map(|index| (address, index))
+            }));
+        }
+        Ok(found)
+    }
+
     /// The links other VPN software could use.
     pub async fn links(&self) -> Result<Vec<other_vpn::Link>, EngineError> {
         let links = self
@@ -423,9 +449,10 @@ impl LinuxRoutes {
         Ok(inventory)
     }
 
-    /// Removes learned host routes. Callers order this against the guard:
-    /// only direct (`throw`) routes are ever removed mid-session, before
-    /// their guard element, so the address falls back into the tunnel.
+    /// Removes learned host routes. Callers order this against the guard: a
+    /// direct (`throw`) route goes before its guard element, so the address
+    /// falls back into the tunnel; a tunnel route goes alone, so the address
+    /// stays blocked.
     pub async fn remove_learned(
         &self,
         index: u32,
@@ -1149,6 +1176,34 @@ impl Inventory {
         }
         Ok(())
     }
+}
+
+/// The interface of the main table's best route to `address`: the longest
+/// prefix, then the lowest metric.
+fn physical_link(routes: &[RouteMessage], address: IpAddr, excluded: &[u32]) -> Option<u32> {
+    routes
+        .iter()
+        .filter_map(|route| {
+            let link = link_route(route)?;
+            let metric = route
+                .attributes
+                .iter()
+                .find_map(|attribute| match attribute {
+                    RouteAttribute::Priority(value) => Some(*value),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            (link.table == MAIN_TABLE
+                && link.destination.contains(&address)
+                && !excluded.contains(&link.index))
+            .then_some((
+                std::cmp::Reverse(link.destination.prefix_len()),
+                metric,
+                link.index,
+            ))
+        })
+        .min()
+        .map(|(_, _, index)| index)
 }
 
 /// A unicast route through one interface, whoever installed it.

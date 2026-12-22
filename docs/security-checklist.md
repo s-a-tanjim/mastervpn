@@ -18,7 +18,7 @@ Attackers: another local user or unprivileged program; the network path; the VPN
 Look in `crates/ipc`, and in `crates/service/src`: `lib.rs`, `linux.rs`, `linux/polkit.rs`, `unix_socket.rs`, `slots.rs`, `windows/pipe.rs`, `windows/authorization.rs`, `macos/authorization.rs`.
 
 - **IPC-1** The caller's identity comes from the kernel (peer credentials, pipe impersonation token, audit token) before the request body is read, never from the request.
-- **IPC-2** Every command except Status is authorized per request, and any error or timeout refuses. Status carries no profile name, server address, key or credential; its network change counter is a bare number.
+- **IPC-2** Every command except Status is authorized per request, and any error or timeout refuses. Status carries no profile name, server address, key or credential; its network change counter is a bare number, and lookups are counted per resolver, never named.
 - **IPC-3** A decision is bound to the calling process (PID with start time, or token), so a reused PID cannot borrow it. Sandboxed and low-integrity callers are refused.
 - **IPC-4** A user cannot squat or replace the socket or pipe, and the client checks that the server is root or the installed service before it sends a secret.
 - **IPC-5** Frames are length-bounded, deadline-bound and strictly parsed (unknown fields and other protocol versions refused). Connections are capped per user with a reserve for root/LocalSystem, and no caller input ends the listener or the service.
@@ -114,12 +114,16 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 
 Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service/src/wireguard/dns.rs`, `crates/core/src/domain.rs`, and each platform's `net.rs` or `dynamic_store.rs`.
 
-- **DNS-1** While connected, DNS outside the tunnel is blocked on ports 53, 853, 5353 and 5355, TCP and UDP, both families, in every routing mode. Only the service's own marked or bound sockets reach direct resolvers, and tailscaled's root sockets those inside its pinned networks while it is reachable. (macOS passes mDNS to Bonjour's groups when local network access is on.)
+- **DNS-1** While connected, DNS outside the tunnel is blocked on ports 53, 853, 5353 and 5355, TCP and UDP, both families, in every routing mode. Only the service's own sockets reach direct resolvers, this network's or the map's: root's with the session mark on Linux (the mark alone opens nothing), the service's application ID on Windows, root's on macOS. Tailscaled's root sockets reach those inside its pinned networks while it is reachable. (macOS passes mDNS to Bonjour's groups when local network access is on.)
 - **DNS-2** The tunnel's resolvers are always routed through the tunnel. DNS settings go only on the owned interface or entry, and their removal is verified at cleanup.
 - **DNS-3** The forwarder listens on loopback, answers local sources only, parses with fixed bounds, and bounds its tables, TCP connections and waits.
 - **DNS-4** A DNS answer cannot move traffic beyond the user's rules: a CNAME target inherits Direct only from the tunnel's resolvers, Direct never takes a private, CGNAT, link-local or unique-local address out of the tunnel, and server-pushed domains place only such local addresses.
 - **DNS-5** Under lockdown, the service looks up a server name first in this computer's hosts file (Windows and macOS: fixed path, at most 16 MiB, lines over 1 KiB and MasterVPN's own session pin skipped; a name found there is never sent to DNS), then only at this computer's configured resolvers, from its own sockets (marked on Linux, root's on macOS) bound to each resolver's link, with bounded waits and answers. On Windows the guard admits only those resolvers' addresses. On Linux the lookup never uses the hosts file, with or without lockdown.
-- **DNS-6** Names of another VPN's domains go only to that VPN's own servers, on its interface and inside its pinned networks, or fail; no other name is sent there. Software that answers every name refuses Connect.
+- **DNS-6** Names of another VPN's domains go only to that VPN's own servers, on its interface and inside its pinned networks, or fail; no other name is sent there. A name on the user's map follows the map. Software that answers every name refuses Connect.
+- **DNS-7** A resolver the map wires to a name is chosen after the name's exit and never moves its traffic: DNS-4 holds whoever answers, and only a resolver asked through the tunnel ties a CNAME target to Direct.
+- **DNS-8** Added resolvers are at most 8 with 16 unicast literals each, on port 53. One asked through the tunnel lies in the tunnel's routes and has no pass outside it; one asked directly is neither a tunnel server nor in a network wired to the tunnel. The controller refuses the rest itself.
+- **DNS-9** A name wired to a resolver is asked nowhere else: failure is SERVFAIL, and a name wired to Blocked is NXDOMAIN and leaves the computer by no path.
+- **DNS-10** A learned tunnel address is given up only when the session's table is full and its TTL and grace are over. Its route goes, the guard still blocks it outside the tunnel, and an answer that names it routes it again.
 
 ## 9. Routing
 

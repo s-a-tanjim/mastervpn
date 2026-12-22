@@ -206,6 +206,24 @@ pub struct SessionDns {
     pub vpn_names: Vec<String>,
     /// This computer's own search domains; their names go direct.
     pub network_names: Vec<String>,
+    /// The resolvers the routing map added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<AddedResolverActivity>>", optional)]
+    pub added: Vec<AddedResolverActivity>,
+    /// Lookups answered "no such name" because the map or `block_app_dns`
+    /// blocks them.
+    #[serde(default)]
+    pub blocked: u32,
+}
+
+/// What the forwarder asked one added resolver, over all its servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddedResolverActivity {
+    /// `DnsResolver::id`.
+    pub id: String,
+    pub answered: u32,
+    pub failed: u32,
 }
 
 /// One DNS server and what the session's forwarder asked it.

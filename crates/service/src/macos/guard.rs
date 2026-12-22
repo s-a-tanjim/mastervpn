@@ -67,8 +67,9 @@ pub(super) struct Policy {
 }
 
 /// The forwarder's tables: tunnel-ruled addresses are blocked off the tunnel,
-/// direct-ruled ones pass outside it, and with split DNS root (the
-/// controller's forwarder) may ask this computer's own DNS servers.
+/// direct-ruled ones pass outside it, and with `split` root (the controller's
+/// forwarder) may ask the DNS servers outside the tunnel: this computer's own
+/// and those of resolvers the user added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Names {
     pub split: bool,
@@ -175,16 +176,18 @@ pub(super) fn render(policy: &Policy, tunnels: &[String]) -> String {
     }
     // Tables are not declared: pf creates them when a rule names them, and a
     // reload must not empty them. [`Guard`] re-asserts their contents.
-    if policy.names.is_some() {
-        let _ = writeln!(rules, "block drop out quick to <{TUNNEL_TABLE}>");
-    }
-    write_bonjour_rules(&mut rules, &policy.local);
+    // The forwarder's own queries come first: a name rule may protect a DNS
+    // server's address for everything else.
     if policy.names.is_some_and(|names| names.split) {
         let _ = writeln!(
             rules,
             "pass out quick proto {{ udp tcp }} to <{DNS_TABLE}> port 53 user 0"
         );
     }
+    if policy.names.is_some() {
+        let _ = writeln!(rules, "block drop out quick to <{TUNNEL_TABLE}>");
+    }
+    write_bonjour_rules(&mut rules, &policy.local);
     if policy.block_dns {
         let _ = writeln!(
             rules,
@@ -508,7 +511,8 @@ mod tests {
         named.names = Some(Names { split: true });
         let text = render(&named, &["utun4".to_owned()]);
         let at = |needle: &str| text.find(needle).unwrap();
-        assert!(at(tunnel_block) < at(resolvers) && at(resolvers) < at(dns_block));
+        // Before the tunnel block too: a name rule may protect the same address.
+        assert!(at(resolvers) < at(tunnel_block) && at(tunnel_block) < at(dns_block));
 
         // Before the tunnel exists the tables are already in force.
         let text = render(&named, &[]);

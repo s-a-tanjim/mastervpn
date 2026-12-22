@@ -9,7 +9,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 28;
+pub const PROTOCOL_VERSION: u16 = 29;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -274,6 +274,12 @@ pub fn required_features(
         if !choice.servers.is_empty() {
             needed.push(ControllerFeature::DnsServers);
         }
+        if !choice.resolvers.is_empty()
+            || !choice.assignments.is_empty()
+            || choice.fallback.is_some()
+        {
+            needed.push(ControllerFeature::DnsRoutes);
+        }
     }
     needed
 }
@@ -312,6 +318,7 @@ mod tests {
             split,
             block_app_dns,
             servers: servers.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
         };
         assert_eq!(
             required_features(None, Some(&choice(true, false, &[])), &[]),
@@ -325,6 +332,34 @@ mod tests {
             required_features(None, Some(&choice(false, false, &["192.0.2.53"])), &[]),
             [ControllerFeature::DnsServers]
         );
+        let resolver = mastervpn_core::model::DnsResolver {
+            id: "office".into(),
+            addresses: vec!["192.0.2.53".into()],
+            exit: mastervpn_core::domain::DomainExit::Tunnel,
+        };
+        let assignment = mastervpn_core::model::DnsAssignment {
+            resolver: "blocked".into(),
+            patterns: vec!["example.com".into()],
+        };
+        for routes in [
+            DnsChoice {
+                resolvers: vec![resolver],
+                ..Default::default()
+            },
+            DnsChoice {
+                assignments: vec![assignment],
+                ..Default::default()
+            },
+            DnsChoice {
+                fallback: Some("tunnel".into()),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                required_features(None, Some(&routes), &[]),
+                [ControllerFeature::DnsRoutes]
+            );
+        }
         let fixed = DomainSelection {
             fixed: vec!["198.51.100.0/24".into()],
             ..Default::default()

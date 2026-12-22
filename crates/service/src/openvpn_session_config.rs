@@ -138,20 +138,22 @@ impl OpenVpnSession {
         // Reaching here means the platform builds them.
         let choice = input.dns.unwrap_or_default();
         let dns_servers = replacement_dns(&choice.servers)?;
-        let lookup = LookupPolicy {
-            split: choice.split,
-            block_app_dns: choice.block_app_dns,
-        };
+        let lookup = LookupPolicy::from_choice(&choice)?;
         // Only patterns need the forwarder; fixed networks alone change nothing.
         let rules = input
             .domains
-            .filter(|selection| !selection.tunnel.is_empty() || !selection.direct.is_empty())
+            .filter(|selection| *selection != DomainSelection::default())
             .map(|selection| {
                 DomainRules::compile(&selection.tunnel, &selection.direct, &selection.fixed)
                     .map(|rules| rules.with_fixed(&local))
             })
             .transpose()?;
-        let domains = (rules.is_some() || lookup.split || lookup.block_app_dns).then(|| {
+        let names = rules.as_ref().is_some_and(|rules| !rules.is_empty());
+        let fixed = rules.as_ref().map_or(&[][..], DomainRules::fixed);
+        let routes = lookup
+            .routes
+            .route(routes, fixed, &local, &dns_servers, |_| true)?;
+        let domains = (names || lookup.needs_forwarder()).then(|| {
             DomainState::with_lookup(
                 rules.unwrap_or_else(|| DomainRules::none(&local)),
                 routes.clone(),
@@ -393,5 +395,27 @@ mod tests {
             ..Default::default()
         });
         assert!(parse(fixed).unwrap().domains.is_none());
+    }
+
+    #[test]
+    fn added_resolvers_are_routed_or_refused_with_the_plan() {
+        use crate::names::state::resolver_choice;
+        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        let parse = |address: &str, exit, servers: &[&str]| {
+            let mut request = input(fixture());
+            let mut choice = resolver_choice(address, exit);
+            choice.servers = servers.iter().map(|value| value.to_string()).collect();
+            request.destinations = vec!["10.8.0.0/24".into()];
+            request.dns = Some(choice);
+            OpenVpnSession::parse_supported(mastervpn_ipc::ControllerFeature::ALL, request, &[])
+        };
+        let host: IpNet = "192.0.2.53/32".parse().unwrap();
+        let tunnel = parse("192.0.2.53", Tunnel, &[]).unwrap();
+        assert!(tunnel.routes.destinations().contains(&host));
+        let direct = parse("192.0.2.53", Direct, &[]).unwrap();
+        assert!(!direct.routes.destinations().contains(&host));
+        assert!(direct.domains.unwrap().lookup().asks_direct());
+        // Already the VPN's replacement server.
+        assert!(parse("192.0.2.53", Direct, &["192.0.2.53"]).is_err());
     }
 }

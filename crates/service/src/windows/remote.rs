@@ -41,10 +41,7 @@ use super::{
 };
 use crate::{
     executor::Depth,
-    names::{
-        forwarder::Forwarder,
-        state::{DomainState, LookupPolicy},
-    },
+    names::{forwarder::Forwarder, state::DomainState},
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
 };
 use ipnet::IpNet;
@@ -256,15 +253,7 @@ impl WindowsRemote {
             })?;
             // A fresh session: what the link carries is known once it is up.
             self.domains = config.domains.clone().map(|rules| {
-                DomainState::with_lookup(
-                    rules,
-                    config.routes.clone(),
-                    None,
-                    LookupPolicy {
-                        split: config.dns.split,
-                        block_app_dns: config.dns.block_app_dns,
-                    },
-                )
+                DomainState::with_lookup(rules, config.routes.clone(), None, config.lookup.clone())
             });
         }
         Ok(Event::ProtectionArmed)

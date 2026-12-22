@@ -104,10 +104,8 @@ impl Configuration {
         }
         let other_vpns =
             OtherVpns::new(input.other_vpns).ok_or(EngineError::InvalidConfiguration)?;
-        let lookup = LookupPolicy {
-            split: choice.split,
-            block_app_dns: choice.block_app_dns,
-        };
+        let lookup =
+            LookupPolicy::from_choice(&choice).map_err(|_| EngineError::InvalidConfiguration)?;
         // What the tunnel can carry is known once the server assigns
         // addresses. Split DNS runs the forwarder even without domain rules,
         // and so do other VPNs, whose names go to their own servers.
@@ -117,11 +115,16 @@ impl Configuration {
                     .map_err(|_| EngineError::InvalidConfiguration)?
                     .with_fixed(local),
             ),
-            None if lookup.split || lookup.block_app_dns || !other_vpns.allowed().is_empty() => {
+            None if lookup.needs_forwarder() || !other_vpns.allowed().is_empty() => {
                 Some(DomainRules::none(local))
             }
             None => None,
         };
+        let fixed = rules.as_ref().map_or(&[][..], DomainRules::fixed);
+        let routes = lookup
+            .routes
+            .route(routes, fixed, local, &dns_servers, |_| true)
+            .map_err(|_| EngineError::InvalidConfiguration)?;
         let domains = rules.map(|rules| {
             let state = DomainState::with_lookup(rules, routes.clone(), None, lookup);
             state.set_other_vpns(other_vpns.clone());
@@ -153,7 +156,7 @@ impl Configuration {
                     state.rules().clone(),
                     super::super::domains::forwarder_address(),
                 )?
-                .with_split_dns(state.lookup().split),
+                .with_split_dns(state.lookup().asks_direct()),
             None => Ok(policy),
         }
     }
@@ -410,6 +413,7 @@ mod tests {
                     "2001:db8::53".into(),
                     "192.0.2.53".into(),
                 ],
+                ..Default::default()
             });
             split
         };
@@ -439,6 +443,25 @@ mod tests {
             let mut bad = split();
             bad.dns.as_mut().unwrap().servers = servers;
             assert!(Configuration::parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn added_resolvers_are_routed_or_reach_the_guards_pass() {
+        use crate::names::state::resolver_choice;
+        use mastervpn_core::domain::DomainExit::{Direct, Tunnel};
+        let parse = |exit| {
+            let mut value = input();
+            value.destinations = vec!["10.8.0.0/24".into()];
+            value.dns = Some(resolver_choice("192.0.2.53", exit));
+            Configuration::parse(value).unwrap()
+        };
+        let host: ipnet::IpNet = "192.0.2.53/32".parse().unwrap();
+        for (exit, routed) in [(Tunnel, true), (Direct, false)] {
+            let config = parse(exit);
+            assert_eq!(config.routes.destinations().contains(&host), routed);
+            let guard = config.guard_policy(&answer(&config)).unwrap();
+            assert_eq!(guard.domains().unwrap().split(), !routed);
         }
     }
 }

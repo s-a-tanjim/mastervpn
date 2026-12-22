@@ -12,6 +12,7 @@
 //! 3. The map's "everything else" exit.
 //!
 //! So a domain rule only redirects addresses that "everything else" governs.
+pub mod lookup;
 pub mod message;
 
 use crate::policy::{MAX_DESTINATIONS, RoutePlan, is_local_address, usable_unicast};
@@ -22,20 +23,25 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use ts_rs::TS;
 
 /// Patterns across both exits in one map: room for several bundled service
 /// lists (one large service is close to 900 names).
 pub const MAX_PATTERNS: usize = 8192;
 /// Addresses one session may learn from DNS answers, across both exits.
 pub const MAX_LEARNED: usize = 4096;
+/// Tunnel-ruled addresses one session may keep protected after giving up
+/// their routes (see [`Learned::retire`]).
+pub const MAX_RETIRED: usize = 4096;
 /// Names one session may tie to a rule through CNAME answers.
 pub const MAX_ALIASES: usize = 1024;
 /// New addresses one answer may add to the learned sets.
 pub const MAX_NEW_PER_ANSWER: usize = 64;
-/// How long a direct-ruled address is kept after its last answer's TTL ran
-/// out. Generous so that long-lived flows opened from that answer (video,
-/// downloads, websockets) keep their exit; only addresses whose fallback is
-/// the tunnel ever expire (see [`Placement::expires`]).
+/// How long a learned address is kept after its last answer's TTL ran out.
+/// Generous so that long-lived flows opened from that answer (video,
+/// downloads, websockets) keep their exit. Only addresses whose fallback is
+/// the tunnel are ever forgotten (see [`Placement::expires`]); tunnel-ruled
+/// ones only give up their route, and only to make room.
 pub const EXPIRY_GRACE: Duration = Duration::from_secs(15 * 60);
 /// Longest answer TTL honoured when computing an expiry, so a hostile or
 /// careless TTL cannot pin an address for the whole session.
@@ -47,7 +53,7 @@ const MAX_PATTERN_TEXT: usize = 260;
 /// resolve, which keeps its lookups on the rules' resolver.
 pub const FIREFOX_CANARY: &str = "use-application-dns.net";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub enum DomainExit {
     Tunnel,
@@ -261,13 +267,15 @@ impl<'de> Deserialize<'de> for DomainRules {
 
 impl DomainRules {
     /// Compiles the request strings. Duplicates collapse; a name wired to
-    /// both exits, in any wildcard combination, is a conflict.
+    /// both exits, in any wildcard combination, is a conflict. Fixed networks
+    /// alone are valid: names may be wired to resolvers only.
     pub fn compile(
         tunnel: &[String],
         direct: &[String],
         fixed: &[String],
     ) -> Result<Self, DomainError> {
-        if tunnel.is_empty() && direct.is_empty() || tunnel.len() + direct.len() > MAX_PATTERNS {
+        let names = tunnel.len() + direct.len();
+        if names == 0 && fixed.is_empty() || names > MAX_PATTERNS {
             return Err(DomainError::PatternLimit);
         }
         if fixed.len() > MAX_DESTINATIONS {
@@ -536,7 +544,8 @@ impl Placement {
     ///   tunnel: at worst a direct flow moves into the tunnel. Safe.
     /// - `Tunnel` is learned only for an address the plan does *not* route
     ///   into the tunnel, so without its host route it would leave directly.
-    ///   Never expires.
+    ///   Never forgotten: it can only be retired, which keeps the guard's
+    ///   element (see [`Learned::retire`]).
     /// - `Held` is protected precisely because its fallback is direct (or
     ///   unreachable); dropping the guard element could leak. Never expires.
     pub fn expires(self) -> bool {
@@ -549,17 +558,23 @@ pub fn expiry_deadline(now: Instant, ttl: u32) -> Instant {
     now + Duration::from_secs(u64::from(ttl)).min(MAX_HONOURED_TTL) + EXPIRY_GRACE
 }
 
-/// Addresses learned this session. Tunnel and held addresses stay until the
-/// session ends; direct ones, whose fallback is the tunnel, expire
-/// [`EXPIRY_GRACE`] after their last answer's TTL (see [`Placement::expires`]).
+/// Addresses learned this session. Direct ones, whose fallback is the tunnel,
+/// expire [`EXPIRY_GRACE`] after their last answer's TTL (see
+/// [`Placement::expires`]). Tunnel and held ones stay protected until the
+/// session ends; an expired tunnel one gives up its route when the session
+/// is full (see [`Learned::retire`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Learned {
     tunnel: BTreeSet<IpAddr>,
     /// Refused tunnel addresses: protected (blocked) with no route.
     held: BTreeSet<IpAddr>,
     direct: BTreeSet<IpAddr>,
-    /// When each direct address may be forgotten. A direct address without
-    /// an entry has not been seen in an answer yet and is evicted first.
+    /// Tunnel-ruled addresses without a route: protected, so blocked, until
+    /// an answer names them again.
+    retired: BTreeSet<IpAddr>,
+    /// When each direct address may be forgotten, and each tunnel one
+    /// retired. A direct address without an entry has not been seen in an
+    /// answer yet and is evicted first.
     expiry: BTreeMap<IpAddr, Instant>,
     refused: u64,
 }
@@ -602,9 +617,10 @@ impl Learned {
         }
     }
 
-    /// The placement an address already has, if learned.
+    /// The placement an address already has, if learned. A retired one goes
+    /// back into the tunnel, whatever rule named it: it may still be in use.
     pub fn placement_of(&self, address: IpAddr) -> Option<Placement> {
-        if self.tunnel.contains(&address) {
+        if self.tunnel.contains(&address) || self.retired.contains(&address) {
             Some(Placement::Tunnel)
         } else if self.held.contains(&address) {
             Some(Placement::Held)
@@ -618,6 +634,7 @@ impl Learned {
     pub fn record(&mut self, placement: Placement, address: IpAddr) {
         match placement {
             Placement::Tunnel => {
+                self.retired.remove(&address);
                 self.tunnel.insert(address);
             }
             Placement::Held => {
@@ -631,9 +648,9 @@ impl Learned {
     }
 
     /// An answer named `address` again: keep it until at least `deadline`.
-    /// Only addresses whose placement expires carry a deadline.
+    /// Only addresses with a route carry a deadline.
     pub fn seen(&mut self, address: IpAddr, deadline: Instant) {
-        if self.direct.contains(&address) {
+        if self.direct.contains(&address) || self.tunnel.contains(&address) {
             let entry = self.expiry.entry(address).or_insert(deadline);
             *entry = (*entry).max(deadline);
         }
@@ -671,12 +688,48 @@ impl Learned {
         candidates.into_iter().map(|(_, address)| address).collect()
     }
 
+    /// Up to `count` tunnel addresses whose deadline passed, least recently
+    /// answered first, as far as the retired ones leave room. `skip`
+    /// excludes addresses.
+    pub fn retirable(
+        &self,
+        count: usize,
+        now: Instant,
+        skip: impl Fn(IpAddr) -> bool,
+    ) -> Vec<IpAddr> {
+        let mut candidates: Vec<_> = self
+            .tunnel
+            .iter()
+            .filter_map(|address| Some((*self.expiry.get(address)?, *address)))
+            .filter(|(deadline, address)| *deadline <= now && !skip(*address))
+            .collect();
+        candidates.sort_unstable();
+        candidates.truncate(count.min(MAX_RETIRED - self.retired.len()));
+        candidates.into_iter().map(|(_, address)| address).collect()
+    }
+
+    /// Takes a tunnel address out of the routed ones to make room. Its
+    /// fallback is direct, so it is never forgotten: the guard keeps
+    /// blocking it, and a connection still using it stops rather than leaves
+    /// the tunnel. The next answer that names it routes it again.
+    pub fn retire(&mut self, address: IpAddr) {
+        if self.tunnel.remove(&address) {
+            self.expiry.remove(&address);
+            self.retired.insert(address);
+        }
+    }
+
+    pub fn retired(&self) -> &BTreeSet<IpAddr> {
+        &self.retired
+    }
+
     /// Forgets a learned address, returning the placement it had.
     pub fn forget(&mut self, address: IpAddr) -> Option<Placement> {
         let placement = self.placement_of(address)?;
         self.tunnel.remove(&address);
         self.held.remove(&address);
         self.direct.remove(&address);
+        self.retired.remove(&address);
         self.expiry.remove(&address);
         Some(placement)
     }
@@ -702,9 +755,9 @@ impl Learned {
         self.refused
     }
 
-    /// Addresses the guard treats as protected: routed or held.
+    /// Addresses the guard treats as protected: routed, held or retired.
     pub fn protected(&self) -> impl Iterator<Item = &IpAddr> {
-        self.tunnel.iter().chain(&self.held)
+        self.tunnel.iter().chain(&self.held).chain(&self.retired)
     }
 }
 
@@ -1349,6 +1402,120 @@ mod tests {
         assert!(!is_app_dns("notcloudflare-dns.com"));
     }
 
+    /// The resolver wires of one of the fixture's maps.
+    fn lookups(map: &serde_json::Value) -> lookup::LookupRoutes {
+        use crate::model::{DnsAssignment, DnsChoice, DnsResolver};
+        let resolvers = map["resolvers"].as_array().into_iter().flatten();
+        lookup::LookupRoutes::compile(&DnsChoice {
+            split: true,
+            resolvers: resolvers
+                .map(|id| DnsResolver {
+                    id: id.as_str().unwrap().into(),
+                    addresses: vec!["192.0.2.53".into()],
+                    exit: DomainExit::Direct,
+                })
+                .collect(),
+            assignments: map["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|rule| {
+                    Some(DnsAssignment {
+                        resolver: rule["resolver"].as_str()?.into(),
+                        patterns: serde_json::from_value(rule["entries"].clone()).unwrap(),
+                    })
+                })
+                .collect(),
+            fallback: map["fallback"].as_str().map(Into::into),
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    /// The id of the resolver a typed name is wired to; `None` follows its
+    /// traffic.
+    fn resolver_of<'a>(
+        lookups: &'a lookup::LookupRoutes,
+        rules: &DomainRules,
+        automatic: &AutomaticNames,
+        typed: &str,
+    ) -> Option<&'a str> {
+        use lookup::LookupTarget;
+        let name = idna::domain_to_ascii(typed).unwrap();
+        let name = name.trim_end_matches('.');
+        let target = match lookups.wired(rules, name) {
+            Some(target) => target,
+            None if automatic.exit_for(name).is_some() => None,
+            None => lookups.fallback(),
+        };
+        target.map(|target| match target {
+            LookupTarget::Tunnel => lookup::TUNNEL_ID,
+            LookupTarget::Network => lookup::NETWORK_ID,
+            LookupTarget::Blocked => lookup::BLOCKED_ID,
+            LookupTarget::Custom(position) => &lookups.resolvers()[position].id,
+        })
+    }
+
+    #[test]
+    fn a_retired_tunnel_address_stays_protected_until_an_answer_routes_it_again() {
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let (old, older, fresh, unseen, held, direct) = (
+            ip("203.0.113.1"),
+            ip("203.0.113.2"),
+            ip("203.0.113.3"),
+            ip("203.0.113.4"),
+            ip("2001:db8::1"),
+            ip("198.51.100.1"),
+        );
+        let now = Instant::now();
+        let later = |seconds| now + Duration::from_secs(seconds);
+        let mut learned = Learned::default();
+        for address in [old, older, fresh, unseen] {
+            learned.record(Placement::Tunnel, address);
+        }
+        learned.record(Placement::Held, held);
+        learned.record(Placement::Direct, direct);
+        for (address, deadline) in [(old, 20), (older, 10), (fresh, 90), (held, 5), (direct, 5)] {
+            learned.seen(address, later(deadline));
+        }
+        // Expiry never forgets one: its fallback is direct.
+        assert_eq!(learned.expired(later(60), |_| false), [direct]);
+        // Least recently answered first; only tunnel addresses past their time.
+        assert_eq!(learned.retirable(9, later(60), |_| false), [older, old]);
+        assert_eq!(learned.retirable(1, later(60), |_| false), [older]);
+        assert_eq!(learned.retirable(9, later(60), |a| a == older), [old]);
+
+        let count = learned.len();
+        learned.retire(old);
+        learned.retire(held);
+        learned.retire(direct);
+        assert_eq!(learned.len(), count - 1);
+        assert!(!learned.tunnel().contains(&old));
+        assert!(learned.protected().any(|address| *address == old));
+        assert!(learned.held().contains(&held) && learned.direct().contains(&direct));
+        // Whatever rule names it next, it goes back into the tunnel.
+        assert_eq!(learned.placement_of(old), Some(Placement::Tunnel));
+        assert_eq!(learned.admit(Placement::Tunnel, old), Admission::New);
+        learned.record(Placement::Tunnel, old);
+        assert!(learned.tunnel().contains(&old) && learned.retired().is_empty());
+        assert_eq!(learned.len(), count);
+    }
+
+    #[test]
+    fn retired_addresses_are_bounded() {
+        let now = Instant::now();
+        let mut learned = Learned::default();
+        for index in 0..=MAX_RETIRED as u32 {
+            let address = IpAddr::V4((0x0b00_0000 + index).into());
+            learned.record(Placement::Tunnel, address);
+            learned.seen(address, now);
+            if index < MAX_RETIRED as u32 {
+                learned.retire(address);
+            }
+        }
+        assert!(learned.retirable(1, now, |_| false).is_empty());
+    }
+
     /// The desktop says where a name goes with its own copy of this order, so
     /// both sides assert the same cases (`where-it-goes.test.ts`).
     #[test]
@@ -1378,6 +1545,7 @@ mod tests {
             .unwrap();
             let automatic =
                 AutomaticNames::new(&list(&map["vpnNames"]), &list(&map["networkNames"]));
+            let lookups = lookups(map);
             for case in map["cases"].as_array().unwrap() {
                 let typed = case["name"].as_str().unwrap();
                 // An application asks for a name in its ASCII form.
@@ -1388,9 +1556,16 @@ mod tests {
                 let ruled = name.and_then(|name| rules.exit_for(name));
                 let found = ruled.or_else(|| name.and_then(|name| automatic.exit_for(name)));
                 assert_eq!(found, exit(&case["exit"]), "{typed}");
+                assert_eq!(
+                    resolver_of(&lookups, &rules, &automatic, typed),
+                    case["resolver"].as_str(),
+                    "{typed}"
+                );
                 match case["row"].as_str() {
                     None => assert_eq!(found, None, "{typed}"),
                     Some("vpn" | "network") => assert_eq!(ruled, None, "{typed}"),
+                    // Without an exit the row only chooses a resolver.
+                    Some(_) if case["exit"].is_null() => {}
                     Some(row) => {
                         // The longest pattern that matches is this rule's.
                         let longest = rules

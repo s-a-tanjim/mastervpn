@@ -173,6 +173,14 @@ dialog.modal[open] {
   animation: none;
 }
 
+/* Not wired to a resolver itself: the lookup goes where the traffic does. */
+.routing-wire[data-follows],
+.routing-wire-core[data-follows] {
+  stroke-dasharray: 9 8;
+  stroke-linecap: butt;
+  animation: none;
+}
+
 .routing-wire[data-conflict] {
   stroke: var(--danger);
 }
@@ -234,7 +242,9 @@ dialog.modal[open] {
   gap: 0;
 }
 
-.routing-column-exits .routing-exit + .routing-exit {
+.routing-column-exits .routing-exit + .routing-exit,
+.routing-column-exits .routing-exit + .routing-add-button,
+.routing-column-exits .routing-add-button + .routing-exit {
   margin-top: 22px;
 }
 

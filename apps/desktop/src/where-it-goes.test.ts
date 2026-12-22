@@ -69,17 +69,27 @@ describe("the controller's order, from the shared fixture", () => {
   it("matches every name like crates/core/src/domain.rs", () => {
     for (const map of fixture.maps) {
       const given = facts(
-        plan(
-          map.rules.map(({ name, exit, entries }) => [
-            name,
-            exit as Exit,
-            entries.join("\n"),
-          ]),
-        ),
+        {
+          fallback: "tunnel",
+          rules: map.rules.map((rule) => ({
+            id: rule.name,
+            name: rule.name,
+            networks: rule.entries.join("\n"),
+            exit: rule.exit as Exit | null,
+            ...("resolver" in rule ? { resolver: rule.resolver } : {}),
+          })),
+          resolvers: (map.resolvers ?? []).map((id) => ({
+            id,
+            name: id,
+            servers: ["192.0.2.53"],
+            exit: "direct",
+          })),
+          fallbackResolver: map.fallback,
+        },
         { vpnNames: map.vpnNames, networkNames: map.networkNames },
       );
       expect(given.compiled.valid).toBe(true);
-      for (const { name, row, exit } of map.cases) {
+      for (const { name, row, exit, ...rest } of map.cases) {
         const found = ask(name, given);
         expect(found.row, name).toBe(
           { vpn: VPN_NAMES, network: NETWORK_NAMES }[row ?? ""] ??
@@ -88,7 +98,11 @@ describe("the controller's order, from the shared fixture", () => {
         );
         // Everything else goes through this map's tunnel.
         expect(found.resolver, name).toBe(
-          exit === "direct" ? "network" : "tunnel",
+          "resolver" in rest
+            ? rest.resolver
+            : exit === "direct"
+              ? "network"
+              : "tunnel",
         );
       }
     }
@@ -161,6 +175,55 @@ describe("where a name goes", () => {
     expect(
       ask("other.test", facts(work, { directDns: "tunnel" })),
     ).toMatchObject({ resolver: "tunnel", leaves: [{ to: "direct" }] });
+  });
+
+  it("says who answers a wired name, and still where its traffic goes", () => {
+    const wired: RoutingPlan = {
+      ...work,
+      rules: [
+        { ...work.rules[0], resolver: "home" },
+        {
+          id: "Ads",
+          name: "Ads",
+          networks: "ads.test",
+          exit: null,
+          resolver: "blocked",
+        },
+      ],
+      resolvers: [
+        {
+          id: "home",
+          name: "Home",
+          servers: ["198.51.100.53"],
+          exit: "direct",
+        },
+      ],
+      fallbackResolver: "home",
+    };
+    const given = facts(wired);
+    expect(ask("example.com", given)).toMatchObject({
+      row: "Work",
+      resolver: "home",
+      leaves: [{ to: "tunnel" }],
+    });
+    expect(ask("x.ads.test", given)).toMatchObject({
+      row: "Ads",
+      resolver: "blocked",
+      leaves: [],
+    });
+    expect(ask("other.test", given)).toMatchObject({
+      row: FALLBACK,
+      resolver: "home",
+      leaves: [{ to: "direct" }],
+    });
+    // The controller asks everything else's resolver for reverse names too,
+    // except those of the tunnel's addresses.
+    expect(ask("7.2.0.192.in-addr.arpa", given).resolver).toBe("home");
+    const all = facts({ ...wired, fallbackResolver: "blocked" });
+    expect(ask("other.test", all)).toMatchObject({
+      resolver: "blocked",
+      leaves: [],
+    });
   });
 
   it("names the group that holds the entry, and a typed one first", () => {
@@ -341,7 +404,10 @@ describe("reading a question", () => {
       ["bücher.example", "xn--bcher-kva.example"],
       ["_dmarc.example.com", null],
     ])
-      expect(readQuestion(text!), text!).toEqual({ kind: "name", name });
+      expect(readQuestion(text!), text!).toMatchObject({
+        kind: "name",
+        name,
+      });
     for (const text of [
       "192.0.2.7",
       "https://192.0.2.7/x",

@@ -132,6 +132,11 @@ ip -n mvpn-client -6 route add 2001:db8:200::9/128 via 2001:db8:0::2 dev lan0
 ip -n mvpn-client -6 route add fdc0:200::2/128 via 2001:db8:0::2 dev lan0
 ip -n mvpn-client route add 203.0.113.10/32 via 192.0.2.2 dev lan0
 ip -n mvpn-client -6 route add 2001:db8:200::10/128 via 2001:db8:0::2 dev lan0
+# Resolvers a routing map adds: one on the uplink, one behind the tunnel that
+# the uplink reaches too, so a lookup leaving the wrong way would be answered.
+ip -n mvpn-server address add 192.0.2.53/32 dev lan0
+ip -n mvpn-server address add 203.0.113.53/32 dev lo
+ip -n mvpn-client route add 203.0.113.53/32 via 192.0.2.2 dev lan0
 ip netns exec mvpn-client nft add table inet unrelated_mastervpn_test
 # Later than the guard (priority 300): DNS that escapes onto the underlay is counted here.
 ip netns exec mvpn-client nft -f - <<'NFT_OBSERVER'
@@ -220,7 +225,8 @@ if [[ -n $tests_binary ]]; then
   timeout 30s ip netns exec mvpn-client "$tests_binary" --ignored --exact \
     wireguard::dns::changes::tests::private_resolver_dns_change_reaches_monitor
 fi
-ip netns exec mvpn-server python3 "$dns_fixture" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" > "$workdir/dns.log" 2>&1 &
+ip netns exec mvpn-server python3 "$dns_fixture" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" \
+  --also 192.0.2.53 --also 203.0.113.53 > "$workdir/dns.log" 2>&1 &
 dns_pid=$!
 for _ in {1..100}; do
   [[ -f $workdir/dns.ready ]] && break

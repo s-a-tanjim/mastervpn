@@ -769,3 +769,43 @@ fn a_sessions_mark_is_never_one_of_tailscales() {
         assert!(!carries_tailscale_mark(table_id(session_id()).get()));
     }
 }
+
+#[test]
+fn an_added_resolvers_link_is_the_main_tables_best_route_and_never_a_vpns() {
+    let route = |destination: &str, table: u8, index: u32, metric: Option<u32>| {
+        let destination: IpNet = destination.parse().unwrap();
+        let mut route = RouteMessage::default();
+        route.header.address_family = address_family(destination.addr());
+        route.header.destination_prefix_length = destination.prefix_len();
+        route.header.table = table;
+        route.header.kind = RouteType::Unicast;
+        if destination.prefix_len() > 0 {
+            route
+                .attributes
+                .push(RouteAttribute::Destination(match destination.addr() {
+                    IpAddr::V4(address) => RouteAddress::Inet(address),
+                    IpAddr::V6(address) => RouteAddress::Inet6(address),
+                }));
+        }
+        route.attributes.push(RouteAttribute::Oif(index));
+        route
+            .attributes
+            .extend(metric.map(RouteAttribute::Priority));
+        route
+    };
+    let routes = [
+        route("0.0.0.0/0", 254, 3, Some(600)),
+        route("0.0.0.0/0", 254, 2, Some(100)),
+        route("198.51.100.0/24", 254, 4, None),
+        // Another VPN's network, and this session's own table.
+        route("203.0.113.0/24", 254, 7, None),
+        route("192.0.2.0/24", 77, 42, None),
+        route("2001:db8::/32", 254, 5, None),
+    ];
+    let link = |address: &str| physical_link(&routes, address.parse().unwrap(), &[42, 7]);
+    assert_eq!(link("192.0.2.53"), Some(2));
+    assert_eq!(link("198.51.100.53"), Some(4));
+    assert_eq!(link("203.0.113.53"), Some(2));
+    assert_eq!(link("2001:db8::53"), Some(5));
+    assert_eq!(link("2001:db9::53"), None);
+}

@@ -16,7 +16,18 @@ const copyDomains = (domains: DomainRulesInput | null) =>
     fixed: [...domains.fixed],
   };
 const copyDns = (dns: DnsChoice | null) =>
-  dns && { ...dns, servers: [...dns.servers] };
+  dns && {
+    ...dns,
+    servers: [...dns.servers],
+    resolvers: dns.resolvers.map((resolver) => ({
+      ...resolver,
+      addresses: [...resolver.addresses],
+    })),
+    assignments: dns.assignments.map((assignment) => ({
+      ...assignment,
+      patterns: [...assignment.patterns],
+    })),
+  };
 /** Drop application references to secrets; strings cannot be reliably wiped. */
 const wipe = (input: {
   username: string;

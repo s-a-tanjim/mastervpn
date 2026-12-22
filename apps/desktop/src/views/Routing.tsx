@@ -19,12 +19,16 @@ import type { DnsSettings } from "../dns-settings";
 import { failureLabel } from "../connection";
 import { vpnConflict, type OtherVpn } from "../other-vpns";
 import {
+  UNSUPPORTED,
   checkMap,
   connectRouting,
   defaultMap,
   hasNames,
+  lookedUpThroughTunnel,
+  needsDnsRoutes,
   sameMap,
   sameRouting,
+  sentLookups,
   type CompiledRouting,
   type ConnectRouting,
   type MapCheck,
@@ -75,6 +79,7 @@ export function Routing({
   onImport,
   onDraft,
   onSave,
+  tunnelDns = false,
   dns,
   onDns,
   features,
@@ -88,6 +93,8 @@ export function Routing({
   selected?: ProfileRecord;
   /** The one map every profile shares, if one is saved. */
   saved?: RoutingMap;
+  /** Without a saved map, everything else is wired to the VPN's DNS. */
+  tunnelDns?: boolean;
   /** Unsaved edits, kept while moving between pages. */
   draft?: RoutingMap;
   /** The profile with a session right now, if any. */
@@ -99,7 +106,7 @@ export function Routing({
   onDraft: (map: RoutingMap | null) => void;
   /** Null removes the saved map so connections use each profile's own routing. */
   onSave: (map: RoutingMap | null) => void;
-  /** DNS choices; they apply at once, without saving the map. */
+  /** DNS choices beside the map; they apply at once, without saving it. */
   dns: DnsSettings;
   onDns: (dns: DnsSettings) => void;
   /** What the controller builds; controls for the rest are hidden. */
@@ -117,16 +124,18 @@ export function Routing({
   const [groupsOpen, setGroupsOpen] = useState(false);
   // checkMap compiles the map once per profile, so it runs only when its
   // inputs change, not on every render.
-  const base = useMemo(() => saved ?? defaultMap(profiles), [saved, profiles]);
+  const base = useMemo(() => {
+    if (saved) return saved;
+    const own = defaultMap(profiles);
+    return tunnelDns ? lookedUpThroughTunnel(own) : own;
+  }, [saved, profiles, tunnelDns]);
   const map = draft ?? base;
   const check = useMemo(() => checkMap(map, profiles), [map, profiles]);
   const hostRouting = useMemo(() => host && new HostRouting(host), [host]);
   const connected = profiles.find((profile) => profile.id === connectedId);
   const offered = useMemo(
     () =>
-      saved && connected
-        ? connectRouting(saved, connected, features.includes("nameRules"))
-        : null,
+      saved && connected ? connectRouting(saved, connected, features) : null,
     [saved, connected, features],
   );
   if (!selected)
@@ -302,7 +311,7 @@ export function Routing({
         profiles={profiles}
         selected={selected}
         blockAppDns={dns.blockAppDns && features.includes("blockAppDns")}
-        nameRules={features.includes("nameRules")}
+        features={features}
         check={check}
         hostRouting={hostRouting}
         others={others}
@@ -361,7 +370,7 @@ function Outcome({
   profiles,
   selected,
   blockAppDns,
-  nameRules,
+  features,
   check,
   hostRouting,
   others,
@@ -373,8 +382,7 @@ function Outcome({
   profiles: ProfileRecord[];
   selected: ProfileRecord;
   blockAppDns: boolean;
-  /** Whether the controller builds name rules. */
-  nameRules: boolean;
+  features: readonly ControllerFeature[];
   check: MapCheck;
   hostRouting: HostRouting | null;
   others: OtherVpn[];
@@ -393,7 +401,15 @@ function Outcome({
   // While Connect is refused there is no session to describe.
   const conflict = vpnConflict(hostRouting?.host ?? null);
   const result = !conflict && !marked && compiled?.valid ? compiled : null;
-  const unsupported = !nameRules && !!result && hasNames(result.domains);
+  const nameRules = features.includes("nameRules");
+  const unsupported = !result
+    ? null
+    : !nameRules && hasNames(result.domains)
+      ? UNSUPPORTED.nameRules
+      : !features.includes("dnsRoutes") &&
+          needsDnsRoutes(sentLookups(result, features.includes("splitDns")))
+        ? UNSUPPORTED.dnsRoutes
+        : null;
   const general = check.issues.filter((issue) => issue.target === "plan");
   // The breakdown says what a fitting map sends; a sentence only says why
   // there is none.
@@ -436,7 +452,7 @@ function Outcome({
         {note && <CardDescription>{note}</CardDescription>}
         {unsupported && (
           <Badge variant="outline" className="justify-self-start">
-            Name rules unsupported
+            {unsupported}
           </Badge>
         )}
       </CardHeader>

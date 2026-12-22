@@ -295,18 +295,21 @@ The controller runs a small DNS forwarder on a loopback address in `127.77.0.0/1
 flowchart LR
   app["Application"] --> resolved["systemd-resolved"]
   resolved --> fwd["Forwarder<br/><small>127.77.x.y:53</small>"]
-  fwd --> pick{"Which exit?"}
+  fwd --> pick{"Which exit?<br/>Which resolver?"}
   pick -- "Tunnel" --> vpn["VPN's resolvers<br/><small>through the tunnel</small>"]
   pick -- "Direct" --> isp["This network's resolvers<br/><small>marked socket, bound to its link</small>"]
-  vpn & isp --> place["Place answer's addresses:<br/>host routes + guard sets"]
+  pick -- "Wired" --> own["The map's resolver<br/><small>through the tunnel or direct</small>"]
+  pick -- "Blocked" --> none["NXDOMAIN"]
+  vpn & isp & own --> place["Place answer's addresses:<br/>host routes + guard sets"]
   place --> resolved
 ```
 
 - **Choosing the exit.** The first match wins: the user's domain rules, then automatic names (the VPN's search domains go to the tunnel, this network's go direct), then names tied to an exit through a CNAME earlier in the session, then reverse lookups by the route plan for their address, then the map's "everything else" exit (`domain.rs`). A CNAME target is tied to Direct only by an answer from the tunnel's resolvers.
+- **Choosing the resolver.** The exit's own, unless the map wires the name to another (`domain/lookup.rs`): the VPN's, this network's, one the user added, or none (NXDOMAIN). "Everything else" can be wired too, for names nothing above decides. The exit still places the answer's addresses. A wired name is asked at its resolver only: if that fails the reply is SERVFAIL.
 - **What an answer may place.** Domains an OpenVPN server pushes place only local addresses (private, CGNAT, link-local, unique-local) into the tunnel, and so do their CNAME targets; public answers follow the selection. A Direct rule never takes a local address out of the tunnel. One answer adds at most 64 new addresses.
-- **Answers that cross exits.** A Direct answer whose CNAME chain reaches a tunnel name, or whose address falls inside a network wired to the tunnel, is asked again through the tunnel.
+- **Answers that cross exits.** A Direct answer whose CNAME chain reaches a tunnel name, or whose address falls inside a network wired to the tunnel, is asked again through the tunnel. With a wired resolver nobody else is asked: the answer it gave is placed in the tunnel.
 - **Placing before answering.** When a name matches a rule, the forwarder installs the answer's addresses as host routes and guard set elements *before* it returns the answer, so the application's first packet already takes the intended exit.
-- **Resolvers.** The tunnel's resolvers are always routed through the tunnel, whether or not the map selects them. This network's resolvers are read per link from systemd-resolved; the guard's `direct_dns` set accepts only the forwarder's marked queries to them, and applications cannot set that mark without `CAP_NET_ADMIN`.
+- **Resolvers.** The tunnel's resolvers are always routed through the tunnel, whether or not the map selects them. This network's resolvers are read per link from systemd-resolved; the guard's `direct_dns` sets hold them and the map's direct resolvers, and accept only port 53 from root's sockets with the session mark. The map's tunnel resolvers get host routes into the tunnel and no pass outside it.
 - **Block app DNS.** The forwarder answers NXDOMAIN for well-known DNS-over-HTTPS hostnames (as it does for Firefox's canary), so browsers fall back to system DNS.
 
 Design and limits: [routing map](routing-map.md), [routing groups](routing-groups.md), [security](security.md), [compatibility](compatibility.md).

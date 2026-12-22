@@ -37,6 +37,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Listener:** the lo0 alias `127.77.77.53:53`, published as the tunnel's only DNS server. Queries are answered only from a loopback source.
 - **Learned addresses:** pf tables `<mvpn_tunnel>` (blocked off the tunnel) and `<mvpn_direct>` (passed outside it) first, then host routes: into the utun for tunnel-ruled addresses, through the physical default gateway for direct-ruled ones. Direct routes are recorded in `learned-routes` and removed after a crash. The tables are refilled after every anchor load and compared on each full check, with a `netstat -rn` route check.
 - **This Mac's resolvers (split DNS):** the primary service's DNS entry in SCDynamicStore, re-read on each full check. Queries to them leave by the physical interface (`IP_BOUND_IF`); the guard passes them to `<mvpn_dns>` port 53 for root only (`user 0`).
+- **The map's resolvers:** direct ones join `<mvpn_dns>` and are asked on the physical default route's interface, so one behind a second interface does not answer; the pass comes before the block of `<mvpn_tunnel>`, which may hold the same address. Tunnel ones get a host route into the utun.
 - **At connect:** `dscacheutil -flushcache`, `killall -HUP mDNSResponder`, then a lookup of each exact ruled name.
 - **Per engine:** WireGuard knows what the tunnel carries from its peers; OpenVPN and PPTP from the assigned addresses; IKEv2 from its selectors. L2TP routes into its ppp link.
 

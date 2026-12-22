@@ -3,8 +3,6 @@ import type { HostResolver, SessionDns } from "./bindings/models";
 import { ALL_FEATURES } from "./connection";
 import {
   APP_DNS_ROW,
-  BLOCKED,
-  NETWORK_DNS,
   NETWORK_NAMES,
   VPN_NAMES,
   automaticRows,
@@ -13,8 +11,10 @@ import {
 } from "./dns-lens";
 import { DEFAULT_DNS } from "./dns-settings";
 import {
+  BLOCKED,
   DIRECT,
   FALLBACK,
+  NETWORK_DNS,
   TUNNEL,
   compileRouting,
   projectMap,
@@ -59,6 +59,7 @@ const session = (changes: Partial<SessionDns> = {}): SessionDns => ({
   split: true,
   vpnNames: ["corp.example"],
   networkNames: ["home.arpa"],
+  blocked: 0,
   ...changes,
 });
 const project = (
@@ -108,7 +109,6 @@ describe("who answers each destination's names", () => {
   it("tags direct traffic whose names the tunnel answers", () => {
     const through = { resolver: TUNNEL, crosses: "tunnel" };
     for (const rows of [
-      project(map, { dns: { ...DEFAULT_DNS, direct: "tunnel" } }),
       project(map, { features: ["nameRules"] }),
       // Connected, and this computer has no DNS server of its own.
       project(map, { session: session({ direct: [] }) }),
@@ -183,8 +183,72 @@ describe("who answers each destination's names", () => {
 
   it("marks names the controller cannot rule", () => {
     const rows = project(map, { features: ["splitDns"] });
-    expect(rows.work).toMatchObject({ unsupported: true, resolver: null });
-    expect(rows.office.unsupported).toBe(false);
+    expect(rows.work).toMatchObject({
+      unsupported: "nameRules",
+      resolver: null,
+    });
+    expect(rows.office.unsupported).toBeNull();
+  });
+
+  const wired: RoutingMap = {
+    ...map,
+    rules: map.rules.map((item) => ({
+      ...item,
+      ...{
+        work: { resolver: "home" },
+        media: { resolver: TUNNEL },
+        idle: { resolver: BLOCKED },
+        office: { resolver: "home" },
+      }[item.id],
+    })),
+    resolvers: [
+      { id: "home", name: "Home", servers: ["192.0.2.53"], exit: "direct" },
+      { id: "corp", name: "Corp", servers: ["10.8.0.53"], exit: "tunnel" },
+    ],
+    fallbackResolver: "corp",
+  };
+
+  it("shows the map's own wires, and tags the ones that cross", () => {
+    const rows = project(wired);
+    expect(rows.work).toMatchObject({
+      resolver: "home",
+      set: true,
+      crosses: "network",
+    });
+    expect(rows.media).toMatchObject({
+      resolver: TUNNEL,
+      set: true,
+      crosses: "tunnel",
+    });
+    expect(rows.idle).toMatchObject({
+      resolver: BLOCKED,
+      set: true,
+      crosses: null,
+    });
+    // Only networks: there is no name to wire.
+    expect(rows.office).toMatchObject({ dimmed: true, set: false });
+    expect(rows[FALLBACK]).toMatchObject({
+      resolver: "corp",
+      set: true,
+      crosses: "tunnel",
+    });
+    expect(project().work.set).toBe(false);
+    // The session's own names keep their resolvers.
+    const live = project(wired, { session: session() });
+    expect(live[VPN_NAMES].resolver).toBe(TUNNEL);
+    expect(live[NETWORK_NAMES].resolver).toBe(NETWORK_DNS);
+  });
+
+  it("marks resolver wires the controller cannot use, or that lead nowhere", () => {
+    const rows = project(wired, { features: ["nameRules", "splitDns"] });
+    expect(rows.work).toMatchObject({
+      resolver: "home",
+      unsupported: "dnsRoutes",
+    });
+    expect(rows[FALLBACK].unsupported).toBe("dnsRoutes");
+    const gone = { ...wired };
+    delete gone.resolvers;
+    expect(project(gone).work).toMatchObject({ resolver: null, set: true });
   });
 });
 

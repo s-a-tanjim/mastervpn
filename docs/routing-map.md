@@ -46,32 +46,36 @@ On Linux, a VPN another program runs is an exit of its own, named after the prog
 
 ## DNS lens
 
-**Traffic | DNS** above the graph switches what the wires show; the choice is kept in `localStorage` (`mastervpn.routingLens`). The DNS lens keeps the destinations and puts resolvers on the right (`dns-lens.ts`). Its wires cannot be dragged: a name's resolver follows its traffic exit.
+**Traffic | DNS** above the graph switches what the wires show; the choice is kept in `localStorage` (`mastervpn.routingLens`). The DNS lens keeps the destinations and puts resolvers on the right (`dns-lens.ts`). A dashed wire follows the traffic: names in the tunnel are asked at the VPN's DNS, the others at this network's. A solid one was set by dragging its dot to a resolver, or with **Look up with** in the row's editor; dropped elsewhere, it follows the traffic again. The wires are saved with the map (`MapRule.resolver`, `RoutingMap.fallbackResolver`) and never change where traffic goes.
 
 - **Resolvers:** the DNS of each VPN exit in use, this network's DNS (what the controller would use for names sent direct), **Blocked**, and other software's resolvers with the names they take, read-only. While connected, each server shows its lookups.
-- **Names sent direct** on this network's card picks who answers names wired to Direct: this network, or the tunnel.
+- **Add resolver** adds DNS servers of your own (`RoutingMap.resolvers`), asked through the tunnel or directly: IP addresses, port 53. Removing one lets its names follow their traffic.
+- Names wired to **Blocked** do not exist. If a wired resolver fails, the lookup fails; no other one is asked.
+- Automatic names and other software's names cannot be wired. A name on the map comes before other software's.
 - **Block app DNS** is a row that applies to every connection. It is not part of the saved map, and is hidden when the controller does not report `blockAppDns`.
-- **Lookup visible to this network** tags a row whose traffic uses the tunnel but whose names this network answers. **Lookup through the tunnel** tags the opposite.
+- **Lookup visible to this network** tags a row whose traffic uses the tunnel but whose names this network answers. **Lookup through the tunnel** tags the opposite. A resolver asked directly is tagged **Visible to operator and network**.
+- Without `dnsRoutes` from the controller the lens is read-only, and set wires are tagged **DNS routes unsupported**.
 - A destination of networks only is dimmed; its tag says who answers reverse lookups for its addresses.
 
 ## Where does this go?
 
 The field above the graph takes a hostname, an address or a URL, lights its row, wire and exit or resolver in the lens in use, and prints the matching row, the resolver and the exit (`where-it-goes.ts`). For an address it adds what the computer does without the VPN. Nothing is looked up.
 
-It answers for the connected VPN if that is on the map, else for the selected one. The order is the controller's: Block app DNS, the map's longest name, other VPNs' names, names the session added, then Everything else. `tests/fixtures/domain-routing.json` holds cases that this code and `crates/core/src/domain.rs` must both pass. A name that reaches a ruled name through a CNAME can differ in a session.
+It answers for the connected VPN if that is on the map, else for the selected one. The order is the controller's: Block app DNS, the map's longest name (its resolver, and separately its exit), other VPNs' names, names the session added, then Everything else. `tests/fixtures/domain-routing.json` holds cases that this code and `crates/core/src/domain.rs` must both pass. A name that reaches a ruled name through a CNAME can differ in a session.
 
 ## Saving and connecting
 
 `checkMap` compiles the map for every profile. A map can be saved when:
 
-- no destination has a blocking problem (unreadable entry, the same entry typed on two exits, a limit exceeded);
+- no destination has a blocking problem (unreadable entry, the same entry typed on two exits or wired to two resolvers, a removed resolver, a limit exceeded);
+- each resolver in use can be asked: through the tunnel, its servers lie in what the profile's tunnel carries; directly, they are neither the profile's DNS servers nor in a network wired to the tunnel;
 - every profile with its own wires fits the map;
 - if any profile follows Tunnel, at least one of them fits;
 - at least one profile is on the map.
 
 A profile fits when it has a tunnel address for each routed family, the networks lie inside its `AllowedIPs` (WireGuard), and for WireGuard its DNS servers are usable. A Tunnel follower that does not fit, while another does, just connects with its own routing.
 
-On Connect, a map that names hostnames is not offered when the controller does not report `nameRules`; the review shows "Name rules unsupported". A map of networks only is still offered.
+On Connect, a map that names hostnames is not offered when the controller does not report `nameRules`; the review shows "Name rules unsupported". The same goes for set resolvers without `dnsRoutes` ("DNS routes unsupported"), except a map that only sends every lookup through the tunnel. A map of networks only is still offered.
 
 ## Limits
 
@@ -81,13 +85,16 @@ On Connect, a map that names hostnames is not offered when the controller does n
 | Destination or group name (`MAX_NAME`) | 40 characters |
 | Text in one destination (`MAX_NETWORKS_TEXT`) | 4096 characters |
 | Networks after compiling (`MAX_DESTINATIONS`) | 256 |
-| Hostname patterns across both exits (`MAX_PATTERNS`) | 8192 |
+| Hostname patterns across both exits, and across resolvers (`MAX_PATTERNS`) | 8192 |
+| Added resolvers (`MAX_RESOLVERS`) | 8 |
+| Servers per added resolver (`MAX_RESOLVER_SERVERS`) | 16 |
 
 ## Storage
 
 - The map is saved in `localStorage` under `mastervpn-routing-map`. It holds no secrets. Unreadable data is ignored, never repaired.
 - With nothing saved, the page shows a default map that reproduces each profile's own routing.
 - An older per-profile record (`mastervpn-routing`) is migrated once and removed on the next save. Several old plans become one map whose rules keep their profiles; their Direct rules then apply to every profile.
+- The older setting for names sent direct (`direct` in `mastervpn-routing-dns`) becomes wires to the VPN's DNS on the saved map, once. With no saved map it shows on the default one until a map is saved or removed.
 - A map applies when a connection starts. The app records what each session was sent (`mastervpn-routing-applied`). If the saved map now offers something different, the page says the profile is connected without this map.
 
 Tests: `apps/desktop/src/routing-plan.test.ts`, `host-routes.test.ts`, `host-routing.test.tsx`, `other-vpns.test.tsx`, `routing.test.tsx`, `dns-lens.test.ts`, `where-it-goes.test.ts`, `tests/ui/routing.spec.ts`.

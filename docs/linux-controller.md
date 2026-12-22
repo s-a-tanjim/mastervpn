@@ -62,9 +62,9 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (28). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":28,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":29,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
-- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
+- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
 - The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)).
 - `setLockdown {enabled, allowLan}` and `pauseLockdown {seconds}` (≤300; 0 ends a pause) are authorized like Connect and reply with the snapshot.
 - Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
@@ -145,6 +145,8 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 | Remembered CNAME targets | 1024 |
 | Names pre-resolved at connect | 256 |
 | Direct-rule expiry | TTL + 15 min |
+| Tunnel-rule expiry, when the session's addresses are full | TTL + 15 min |
+| Expired tunnel addresses the guard keeps blocking | 4096 |
 
 - The forwarder listens on `127.77.x.y:53` and accepts only loopback sources from `lo` or the tunnel device. Upstream: 2 s per server, next one after 400 ms.
 - Tunnel rules: host routes plus `domain_tunnel4/6`; an address the tunnel cannot carry is removed from the answer. Direct rules: `throw` routes plus `domain_direct4/6`, still subject to the DNS-port drops.
@@ -156,8 +158,9 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 `dns.split` (desktop default **This network**) or `dns.blockAppDns` starts the forwarder without rules.
 
-- Order: user rules, other VPNs' domains (their own servers or no one), VPN-assigned names (tunnel), this computer's search domains (direct), CNAME targets, reverse names by route plan, "everything else".
-- Own servers come from resolved's `DNSEx` for every other link except other VPNs' (port 53, no loopback). Direct queries use sockets bound to that link with the session mark; `direct_dns4/6` admit only marked queries.
+- Order: user rules (exit and resolver), other VPNs' domains (their own servers or no one), VPN-assigned names (tunnel), this computer's search domains (direct), CNAME targets, reverse names by route plan, "everything else".
+- Own servers come from resolved's `DNSEx` for every other link except other VPNs' (port 53, no loopback). Direct queries use sockets bound to that link with the session mark; `direct_dns4/6` admit only marked queries from root's sockets.
+- The map's resolvers (`dns.resolvers`, `dns.assignments`, `dns.fallback`; `crates/core/src/domain/lookup.rs`): direct ones join `direct_dns4/6` and are asked on the link of the main table's best route, never another VPN's; tunnel ones get a host route. One that another VPN's networks hold is not asked.
 - Block app DNS refuses the 16 hosts in `APP_DNS_HOSTS`.
 - OpenVPN may swap the server's DNS for up to 16 of the user's (`dns.servers`); none usable is `dnsMissing`.
 

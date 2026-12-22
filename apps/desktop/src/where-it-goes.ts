@@ -7,6 +7,7 @@ import {
 } from "./host-routes";
 import type { OtherVpn } from "./other-vpns";
 import {
+  BLOCKED,
   FALLBACK,
   contains,
   matchName,
@@ -17,12 +18,18 @@ import {
   type CompiledRouting,
   type Exit,
   type Prefix,
+  type ResolverRef,
 } from "./routing-plan";
 
 export type Question =
   | { kind: "address"; address: Prefix }
   /** `name` is null for a DNS name that no rule can match. */
-  | { kind: "name"; name: string | null }
+  | {
+      kind: "name";
+      name: string | null;
+      /** The name as it is asked for, which only chooses who answers. */
+      asked: string;
+    }
   | { kind: "unreadable" };
 
 /** Reads a hostname, an address, or a URL holding either; null when empty. */
@@ -43,7 +50,11 @@ export function readQuestion(text: string): Question | null {
   if (bracketed || /^[\d.]*$/.test(host)) return { kind: "unreadable" };
   const name = queryName(host);
   return name !== null || /^[\w-]+(\.[\w-]+)*\.?$/.test(host)
-    ? { kind: "name", name }
+    ? {
+        kind: "name",
+        name,
+        asked: name ?? host.replace(/\.$/, "").toLowerCase(),
+      }
     : { kind: "unreadable" };
 }
 
@@ -59,8 +70,8 @@ export type WhereItGoes = {
   row: string;
   /** The group that holds the entry, when it was not typed. */
   group?: string;
-  /** Whose DNS answers; null for an address, which is not looked up. */
-  resolver: "tunnel" | "network" | "blocked" | "other" | null;
+  /** Who answers, or "other" for `other`'s DNS; null for an address, which is not looked up. */
+  resolver: ResolverRef | "other" | null;
   /** The other VPN that takes the address or the name. */
   other?: OtherVpn;
   /** Empty when nothing leaves. */
@@ -185,54 +196,74 @@ export function whereItGoes(
     group?: string,
   ): WhereItGoes => ({ row, group, resolver, leaves, now: null });
 
-  const { name } = question;
-  if (name !== null) {
-    if (facts.blockAppDns && (name === FIREFOX_CANARY || isAppDns(name)))
-      return answer(APP_DNS_ROW, "blocked", []);
-    const ruled = matchName(compiled.patterns, name)?.value;
-    if (ruled)
-      return answer(
-        ruled.rule,
-        ruled.exit === "tunnel" ? "tunnel" : directDns,
-        families(ruled.exit, ruled.exit, compiled),
-        ruled.group,
-      );
-    const longest = (names: string[]) =>
-      matchName(new Map(names.map((text) => [text, true])), name)?.name
-        .length ?? 0;
-    const { vpn: other } =
-      facts.others
-        .map(({ vpn, names }) => ({ vpn, length: longest(names) }))
-        .filter(({ length }) => length > 0)
-        .sort((a, b) => b.length - a.length)[0] ?? {};
-    if (other)
-      return {
-        ...answer(other.id, other.reachable ? "other" : "blocked", []),
-        other,
-      };
-    const vpn = longest(facts.vpnNames);
-    const network = longest(facts.networkNames);
-    if (network > vpn)
-      return answer(
-        NETWORK_NAMES,
-        facts.networkDns,
-        facts.allowLan ? localTo("direct") : rest,
-      );
-    if (vpn > 0)
-      return answer(
-        VPN_NAMES,
-        "tunnel",
-        facts.vpnNamesPushed ? localTo("tunnel") : [{ to: "tunnel" }],
-      );
-    const reverse = reverseNetwork(name);
-    if (reverse) {
-      const tunneled = compiled.destinations.some((text) => {
-        const route = parsePrefix(text)!;
-        return contains(route, reverse) || contains(reverse, route);
-      });
-      const { rule, group } = session.entry(reverse);
-      return answer(rule, tunneled ? "tunnel" : directDns, [], group);
-    }
+  // Only a hostname's answers are placed; any other name chooses a resolver.
+  const { name, asked } = question;
+  if (
+    name !== null &&
+    facts.blockAppDns &&
+    (name === FIREFOX_CANARY || isAppDns(name))
+  )
+    return answer(APP_DNS_ROW, BLOCKED, []);
+  // As LookupRoutes::wired in crates/core/src/domain/lookup.rs: a longer name
+  // that follows its traffic comes before a shorter wired one.
+  const ruled = matchName(compiled.patterns, asked);
+  const wire = matchName(compiled.looked, asked);
+  const looked =
+    wire && wire.name.length >= (ruled?.name.length ?? 0) ? wire.value : null;
+  if (looked?.resolver === BLOCKED)
+    return answer(looked.rule, BLOCKED, [], looked.group);
+  if (ruled) {
+    const { rule, group, exit } = ruled.value;
+    return answer(
+      rule,
+      looked?.resolver ?? (exit === "tunnel" ? "tunnel" : directDns),
+      name === null ? rest : families(exit, exit, compiled),
+      group,
+    );
   }
-  return answer(FALLBACK, compiled.restTunneled ? "tunnel" : directDns, rest);
+  if (looked) return answer(looked.rule, looked.resolver, rest, looked.group);
+  const longest = (names: string[]) =>
+    matchName(new Map(names.map((text) => [text, true])), asked)?.name.length ??
+    0;
+  const { vpn: other } =
+    facts.others
+      .map(({ vpn, names }) => ({ vpn, length: longest(names) }))
+      .filter(({ length }) => length > 0)
+      .sort((a, b) => b.length - a.length)[0] ?? {};
+  if (other)
+    return {
+      ...answer(other.id, other.reachable ? "other" : "blocked", []),
+      other,
+    };
+  const vpn = longest(facts.vpnNames);
+  const network = longest(facts.networkNames);
+  if (network > vpn)
+    return answer(
+      NETWORK_NAMES,
+      facts.networkDns,
+      facts.allowLan ? localTo("direct") : rest,
+    );
+  if (vpn > 0)
+    return answer(
+      VPN_NAMES,
+      "tunnel",
+      facts.vpnNamesPushed ? localTo("tunnel") : [{ to: "tunnel" }],
+    );
+  // Everything else's own wire.
+  const fallback = compiled.fallbackResolver;
+  const reverse = reverseNetwork(asked);
+  if (reverse) {
+    const tunneled = compiled.destinations.some((text) => {
+      const route = parsePrefix(text)!;
+      return contains(route, reverse) || contains(reverse, route);
+    });
+    const { rule, group } = session.entry(reverse);
+    if (tunneled || !fallback)
+      return answer(rule, tunneled ? "tunnel" : directDns, [], group);
+  }
+  return answer(
+    FALLBACK,
+    fallback ?? (compiled.restTunneled ? "tunnel" : directDns),
+    fallback === BLOCKED ? [] : rest,
+  );
 }

@@ -392,7 +392,7 @@ impl<B: Backend> Device<B> {
                 match &self.domains {
                     Some(state) => guard
                         .with_domains(state.rules().clone(), listen)?
-                        .with_split_dns(state.lookup().split),
+                        .with_split_dns(state.lookup().asks_direct()),
                     None => Ok(guard),
                 }
             })

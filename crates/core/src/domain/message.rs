@@ -51,19 +51,31 @@ impl Query {
     pub fn name(&self) -> Option<String> {
         hostname(&self.labels)
     }
+
+    /// The question's name for choosing who answers it: labels no hostname
+    /// has are allowed (`_ldap._tcp.example.com`), as long as the name joined
+    /// from them reads back the same.
+    pub fn lookup_name(&self) -> Option<String> {
+        joined(&self.labels).map(|name| name.to_ascii_lowercase())
+    }
 }
 
 fn hostname(labels: &[Vec<u8>]) -> Option<String> {
+    super::normalize_query_name(&joined(labels)?)
+}
+
+fn joined(labels: &[Vec<u8>]) -> Option<String> {
     // A wire label may hold a dot; joined, it would read as another name.
     if labels.iter().any(|label| label.contains(&b'.')) {
         return None;
     }
-    let text = labels
-        .iter()
-        .map(|label| std::str::from_utf8(label).ok())
-        .collect::<Option<Vec<_>>>()?
-        .join(".");
-    super::normalize_query_name(&text)
+    Some(
+        labels
+            .iter()
+            .map(|label| std::str::from_utf8(label).ok())
+            .collect::<Option<Vec<_>>>()?
+            .join("."),
+    )
 }
 
 pub fn parse_query(message: &[u8]) -> Result<Query, MessageError> {
@@ -611,6 +623,10 @@ mod tests {
         assert_eq!(parse_query(&pointer), Err(MessageError::Malformed));
         let underscore = parse_query(&query("_dmarc.example.com", 16)).unwrap();
         assert_eq!(underscore.name(), None);
+        assert_eq!(
+            underscore.lookup_name().as_deref(),
+            Some("_dmarc.example.com")
+        );
     }
 
     #[test]
@@ -800,6 +816,7 @@ mod tests {
         request.extend_from_slice(b"bank.example");
         request.extend_from_slice(&[0, 0, 1, 0, 1]);
         assert_eq!(parse_query(&request).unwrap().name(), None);
+        assert_eq!(parse_query(&request).unwrap().lookup_name(), None);
         // Nor is such a CNAME target an alias.
         let request = query("www.example.com", TYPE_A);
         let parsed = parse_query(&request).unwrap();

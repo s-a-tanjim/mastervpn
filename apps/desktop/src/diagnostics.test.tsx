@@ -165,6 +165,7 @@ describe("diagnostic presentation", () => {
             split: true,
             vpnNames: [],
             networkNames: [],
+            blocked: 0,
           },
         },
       },

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::other_vpns::{OtherVpn, OtherVpns};
 use futures_util::TryStreamExt;
-use mastervpn_core::{other_vpn::Detected, policy::RoutePlan};
+use mastervpn_core::{domain::DomainExit, other_vpn::Detected, policy::RoutePlan};
 use rtnetlink::{
     Handle, LinkUnspec, LinkWireguard,
     packet_route::{
@@ -132,40 +132,45 @@ impl LinuxBackend {
         let Some(state) = self.domains.clone() else {
             return Ok(());
         };
-        if !state.lookup().split || !policy.domains().is_some_and(|domains| domains.split()) {
+        if !state.lookup().asks_direct() || !policy.domains().is_some_and(|domains| domains.split())
+        {
             return Ok(());
         }
         let mut excluded = self.other_links.clone();
         excluded.push(tunnel);
-        let Ok((servers, names)) = self.resolver().await?.ordinary(&excluded).await else {
-            return Ok(());
+        // An unreadable list keeps the last one.
+        let ordinary = if state.lookup().split {
+            self.resolver().await?.ordinary(&excluded).await.ok()
+        } else {
+            None
         };
-        let old = state.direct_servers();
-        if servers != old {
-            let addresses = |list: &[domains::DirectServer]| {
-                list.iter()
-                    .map(|server| server.address)
-                    .collect::<std::collections::BTreeSet<_>>()
-            };
-            let (now, before) = (addresses(&servers), addresses(&old));
-            let elements = |values: Vec<IpAddr>| super::firewall::DomainElements {
-                resolvers: values,
-                ..Default::default()
-            };
-            let firewall = Firewall::new(self.cancelled.clone());
-            let added: Vec<_> = now.difference(&before).copied().collect();
-            if !added.is_empty() {
-                firewall.add_elements(id, policy, &elements(added)).await?;
-            }
-            state.set_direct_servers(servers);
-            let removed: Vec<_> = before.difference(&now).copied().collect();
-            if !removed.is_empty() {
-                firewall
-                    .remove_elements(id, policy, &elements(removed))
-                    .await?;
-            }
+        let (servers, names) = match ordinary {
+            Some((servers, names)) => (servers, Some(names)),
+            None => (state.direct_servers(), None),
+        };
+        let resolvers: Vec<IpAddr> = state.lookup().routes.servers(DomainExit::Direct).collect();
+        let added = self.routes().physical_links(&resolvers, &excluded).await?;
+        let change = state.direct_change(&servers, &added);
+        let elements = |values: Vec<IpAddr>| super::firewall::DomainElements {
+            resolvers: values,
+            ..Default::default()
+        };
+        let firewall = Firewall::new(self.cancelled.clone());
+        if !change.add.is_empty() {
+            firewall
+                .add_elements(id, policy, &elements(change.add))
+                .await?;
         }
-        state.set_network_names(names);
+        state.set_direct_servers(servers);
+        state.set_added_direct(added);
+        if !change.remove.is_empty() {
+            firewall
+                .remove_elements(id, policy, &elements(change.remove))
+                .await?;
+        }
+        if let Some(names) = names {
+            state.set_network_names(names);
+        }
         Ok(())
     }
 
@@ -188,7 +193,11 @@ impl LinuxBackend {
             resolvers: self
                 .domains
                 .as_ref()
-                .map(|state| state.tunnel_servers())
+                .map(|state| {
+                    let mut servers = state.tunnel_servers();
+                    servers.extend(state.lookup().routes.servers(DomainExit::Tunnel));
+                    servers
+                })
                 .unwrap_or_default(),
         }
     }

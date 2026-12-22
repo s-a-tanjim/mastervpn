@@ -29,7 +29,7 @@ use crate::names::{
 };
 use mastervpn_core::{
     connection::model::FailureCode,
-    domain::{Learned, Placement},
+    domain::{DomainExit, Learned, Placement},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -165,6 +165,15 @@ impl MacHost {
         table(DIRECT_TABLE, TableVerb::Delete, addresses).await
     }
 
+    /// Removes the routes of retired tunnel addresses. The guard's table
+    /// keeps blocking them outside the tunnel.
+    async fn remove_retired(&self, addresses: &[IpAddr]) -> io::Result<()> {
+        for address in addresses {
+            net::delete_endpoint_route(*address).await?;
+        }
+        Ok(())
+    }
+
     /// Learned routes leave where they should: tunnel-ruled ones by the
     /// utun, direct ones by anything else. One `netstat` per family.
     pub(super) async fn routes_match(&self, learned: &Learned) -> io::Result<bool> {
@@ -191,6 +200,9 @@ impl Apply for MacHost {
     async fn apply(&self, work: &Work) -> bool {
         if !work.expire.is_empty() {
             let _ = self.remove_expired(&work.expire).await;
+        }
+        if !work.retire.is_empty() {
+            let _ = self.remove_retired(&work.retire).await;
         }
         work.add.is_empty() || self.install(&work.add).await.is_ok()
     }
@@ -402,27 +414,39 @@ pub(super) fn ordinary() -> io::Result<(Vec<DirectServer>, Vec<String>)> {
     Ok((Vec::new(), Vec::new()))
 }
 
-/// Re-reads this computer's own DNS servers under split DNS: new ones are
+/// Re-reads the DNS servers asked around the tunnel, this computer's own
+/// under split DNS and those of resolvers the user added: new ones are
 /// allowed before they are used, gone ones disallowed after.
 pub(super) async fn refresh_direct(state: &DomainState) -> io::Result<()> {
-    if !state.lookup().split {
+    if !state.lookup().asks_direct() {
         return Ok(());
     }
-    let (servers, names) = ordinary()?;
-    let old = state.direct_servers();
-    if servers != old {
-        let addresses = |list: &[DirectServer]| {
-            list.iter()
-                .map(|server| server.address)
-                .collect::<BTreeSet<_>>()
-        };
-        let (now, before) = (addresses(&servers), addresses(&old));
-        let added: Vec<_> = now.difference(&before).copied().collect();
-        table(DNS_TABLE, TableVerb::Add, &added).await?;
-        state.set_direct_servers(servers);
-        let removed: Vec<_> = before.difference(&now).copied().collect();
-        table(DNS_TABLE, TableVerb::Delete, &removed).await?;
+    let (servers, names) = if state.lookup().split {
+        ordinary()?
+    } else {
+        Default::default()
+    };
+    let mut added = Vec::new();
+    for ipv6 in [false, true] {
+        let resolvers: Vec<IpAddr> = state
+            .lookup()
+            .routes
+            .servers(DomainExit::Direct)
+            .filter(|address| address.is_ipv6() == ipv6)
+            .collect();
+        if resolvers.is_empty() {
+            continue;
+        }
+        if let Some(route) = net::default_route(ipv6).await? {
+            let index = net::interface_index(&route.interface)?.get();
+            added.extend(resolvers.into_iter().map(|address| (address, index)));
+        }
     }
+    let change = state.direct_change(&servers, &added);
+    table(DNS_TABLE, TableVerb::Add, &change.add).await?;
+    state.set_direct_servers(servers);
+    state.set_added_direct(added);
+    table(DNS_TABLE, TableVerb::Delete, &change.remove).await?;
     state.set_network_names(names);
     Ok(())
 }
@@ -446,7 +470,7 @@ pub(super) fn prime(state: Arc<DomainState>) -> JoinHandle<()> {
         if flush_caches().await.is_err() {
             return;
         }
-        for name in primed_names(state.rules()) {
+        for name in primed_names(state.rules(), &state.lookup().routes) {
             let _ =
                 tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((name, 0)))
                     .await;

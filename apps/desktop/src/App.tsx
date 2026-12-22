@@ -53,6 +53,7 @@ import { directMonitor } from "./direct-statistics";
 import type {
   AutoConnectCandidate,
   AutoConnectInput,
+  DnsChoice,
   OpenVpnConnectionOptions,
   RemoteAccessConnectionOptions,
   WireGuardConnectionOptions,
@@ -78,18 +79,21 @@ import { Diagnostics } from "./views/Diagnostics";
 import { Settings, type Theme } from "./views/Settings";
 import { Routing } from "./views/Routing";
 import {
+  TUNNEL,
+  appliedLookups,
   connectRouting,
   loadApplied,
   type ConnectRouting,
   storeApplied,
-  loadMap,
   storeMap,
   withoutProfile,
   type RoutingMap,
 } from "./routing-plan";
 import {
   dnsChoice,
+  forgetTunnelStored,
   loadDns,
+  loadRouting,
   storeDns,
   withServers,
   type DnsSettings,
@@ -163,7 +167,10 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [theme, setTheme] = useState<Theme>(initialTheme);
   const [quitToken, setQuitToken] = useState<string | null>(null);
-  const [routingMap, setRoutingMap] = useState(loadMap);
+  const [stored] = useState(loadRouting);
+  const [routingMap, setRoutingMap] = useState(stored.map);
+  // The old DNS choice, until a map is saved or removed.
+  const [oldTunnelDns, setOldTunnelDns] = useState(stored.tunnelDns);
   const [routingDraft, setRoutingDraft] = useState<RoutingMap | null>(null);
   const [appliedRouting, setAppliedRouting] = useState(loadApplied);
   const [dnsSettings, setDnsSettings] = useState(loadDns);
@@ -188,6 +195,14 @@ export function App() {
   );
   const waitingSession = authenticationSession(status);
   const features = supportedFeatures(status);
+  /** What a connection sends for DNS beside what the map decides. */
+  const dnsFor = (profile: ProfileRecord, current = features) =>
+    dnsChoice(
+      dnsSettings,
+      profile,
+      current,
+      routingMap ? routingMap.fallbackResolver === TUNNEL : oldTunnelDns,
+    );
   const connection = status?.connection;
   const sessionVpns = connection?.session
     ? connection.routing?.otherVpns
@@ -325,11 +340,7 @@ export function App() {
   };
 
   const routingFor = (profile: ProfileRecord, current = status) =>
-    connectRouting(
-      routingMap,
-      profile,
-      supportedFeatures(current).includes("nameRules"),
-    );
+    connectRouting(routingMap, profile, supportedFeatures(current));
 
   const host: AutoConnectHost = {
     busy: () =>
@@ -376,7 +387,7 @@ export function App() {
         profile,
         requiresPassword,
         routingFor(profile, status),
-        dnsChoice(dnsSettings, profile, supportedFeatures(status)),
+        dnsFor(profile, supportedFeatures(status)),
         wantedVpns(
           otherVpns(
             await backend.hostNetwork().catch(() => null),
@@ -388,6 +399,7 @@ export function App() {
       const applied = {
         destinations: input.destinations,
         domains: input.domains,
+        dns: input.dns,
       };
       await controller.connect(id, input);
       const current = controller.getSnapshot();
@@ -532,7 +544,9 @@ export function App() {
   /** The saved map lives beside the theme preference; it holds no profile secrets. */
   function storeRouting(map: RoutingMap | null) {
     setRoutingMap(map);
-    if (!storeMap(map))
+    setOldTunnelDns(false);
+    if (storeMap(map)) forgetTunnelStored();
+    else
       setError(
         "The routing map could not be stored on this device. It applies until you quit MasterVPN.",
       );
@@ -548,11 +562,15 @@ export function App() {
   }
 
   /** Remembers what a new session was started with, for the Routing page. */
-  function noteRouting(session: string, input: ConnectRouting) {
+  function noteRouting(
+    session: string,
+    input: ConnectRouting & { dns: DnsChoice | null },
+  ) {
     const applied = {
       session,
       destinations: input.destinations,
       domains: input.domains,
+      ...appliedLookups(input.dns, features),
     };
     setAppliedRouting(applied);
     storeApplied(applied);
@@ -877,6 +895,7 @@ export function App() {
                 profiles={profiles}
                 selected={selected}
                 saved={routingMap ?? undefined}
+                tunnelDns={oldTunnelDns}
                 draft={routingDraft ?? undefined}
                 connectedId={status?.connection?.session?.profileId}
                 live={
@@ -1078,12 +1097,8 @@ export function App() {
       {wireguard && (
         <WireGuardConnect
           options={wireguard}
-          routing={connectRouting(
-            routingMap,
-            wireguard.profile,
-            features.includes("nameRules"),
-          )}
-          dns={dnsChoice(dnsSettings, wireguard.profile, features)}
+          routing={connectRouting(routingMap, wireguard.profile, features)}
+          dns={dnsFor(wireguard.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
             connectionControl(status, true, false, "WireGuard").reason ||
@@ -1108,12 +1123,8 @@ export function App() {
       {openVpn && (
         <OpenVpnConnect
           options={openVpn}
-          routing={connectRouting(
-            routingMap,
-            openVpn.profile,
-            features.includes("nameRules"),
-          )}
-          dns={dnsChoice(dnsSettings, openVpn.profile, features)}
+          routing={connectRouting(routingMap, openVpn.profile, features)}
+          dns={dnsFor(openVpn.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
             connectionControl(status, true, false, "OpenVPN").reason || conflict
@@ -1141,12 +1152,8 @@ export function App() {
       {remoteAccess && (
         <RemoteAccessConnect
           options={remoteAccess}
-          routing={connectRouting(
-            routingMap,
-            remoteAccess.profile,
-            features.includes("nameRules"),
-          )}
-          dns={dnsChoice(dnsSettings, remoteAccess.profile, features)}
+          routing={connectRouting(routingMap, remoteAccess.profile, features)}
+          dns={dnsFor(remoteAccess.profile)}
           otherVpns={wantedVpns(others)}
           unavailable={
             connectionControl(

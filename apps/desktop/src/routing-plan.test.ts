@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ALL_FEATURES } from "./connection";
 import type { ProfileRecord, ProfileSummary } from "./bindings/models";
 import {
+  BLOCKED,
   DIRECT,
   FALLBACK,
+  NO_DNS_ROUTES,
   MAX_GROUP_TEXT,
   MAX_GROUPS,
   MAX_NAME,
   MAX_RULE_GROUPS,
   MAX_RULES,
   TUNNEL,
+  appliedLookups,
   applyFix,
   builtinGroups,
   checkMap,
@@ -21,6 +25,7 @@ import {
   groupSize,
   loadApplied,
   loadMap,
+  lookedUpThroughTunnel,
   moveRule,
   newGroup,
   normalizeNetwork,
@@ -31,10 +36,14 @@ import {
   storeApplied,
   storeMap,
   withGroup,
+  withLookup,
   withRuleGroups,
   withoutGroup,
   withoutProfile,
+  withoutResolver,
   type MapGroup,
+  type MapResolver,
+  type MapRule,
   type RoutingMap,
   type RoutingPlan,
 } from "./routing-plan";
@@ -366,7 +375,11 @@ describe("saved routing maps on connect", () => {
       rules: [rule("office", "10.8.0.0/24", "tunnel")],
     };
     expect(
-      connectRouting(map, { ...profile, storage: "session", summary }, true),
+      connectRouting(
+        map,
+        { ...profile, storage: "session", summary },
+        ALL_FEATURES,
+      ),
     ).toEqual({ destinations: ["10.8.0.0/24"], domains: null });
     expect(
       connectRouting(
@@ -376,11 +389,15 @@ describe("saved routing maps on connect", () => {
           storage: "session",
           summary: { ...summary, routes: ["192.168.0.0/16"] },
         },
-        true,
+        ALL_FEATURES,
       ),
     ).toEqual({ destinations: null, domains: null });
     expect(
-      connectRouting(null, { ...profile, storage: "session", summary }, true),
+      connectRouting(
+        null,
+        { ...profile, storage: "session", summary },
+        ALL_FEATURES,
+      ),
     ).toBeNull();
     const named = {
       fallback: DIRECT,
@@ -390,7 +407,11 @@ describe("saved routing maps on connect", () => {
       ],
     };
     expect(
-      connectRouting(named, { ...profile, storage: "session", summary }, true),
+      connectRouting(
+        named,
+        { ...profile, storage: "session", summary },
+        ALL_FEATURES,
+      ),
     ).toEqual({
       destinations: ["10.8.0.0/24"],
       domains: {
@@ -402,20 +423,20 @@ describe("saved routing maps on connect", () => {
     // Without name rules a map with names is not offered: sending it without
     // them would move traffic. A map of networks only still is.
     expect(
-      connectRouting(named, { ...profile, storage: "session", summary }, false),
+      connectRouting(named, { ...profile, storage: "session", summary }, [
+        "splitDns",
+      ]),
     ).toEqual({ destinations: null, domains: null, unsupported: "nameRules" });
     const networks = { fallback: DIRECT, rules: [named.rules[0]] };
     expect(
-      connectRouting(
-        networks,
-        { ...profile, storage: "session", summary },
-        false,
-      ),
+      connectRouting(networks, { ...profile, storage: "session", summary }, [
+        "splitDns",
+      ]),
     ).toEqual(
       connectRouting(
         networks,
         { ...profile, storage: "session", summary },
-        true,
+        ALL_FEATURES,
       ),
     );
   });
@@ -428,15 +449,17 @@ describe("saved routing maps on connect", () => {
         rule("home", "192.168.0.0/16", "direct"),
       ],
     };
-    expect(connectRouting(map, record("work", "Work"), true)).toEqual({
+    expect(connectRouting(map, record("work", "Work"), ALL_FEATURES)).toEqual({
       destinations: ["10.8.0.1/32", "10.20.0.0/16"],
       domains: null,
     });
     expect(
-      connectRouting(map, record("japan", "Japan"), true)?.destinations,
+      connectRouting(map, record("japan", "Japan"), ALL_FEATURES)?.destinations,
     ).toHaveLength(17);
     const own = { ...map, fallback: DIRECT };
-    expect(connectRouting(own, record("japan", "Japan"), true)).toBeNull();
+    expect(
+      connectRouting(own, record("japan", "Japan"), ALL_FEATURES),
+    ).toBeNull();
   });
 });
 
@@ -634,7 +657,9 @@ describe("one map for every profile", () => {
     const check = checkMap(map, [work, japan, long]);
     expect(check.uses.japan).toMatchObject({ via: "tunnel" });
     expect(
-      connectRouting(map, work, true)?.destinations?.includes("10.0.0.0/8"),
+      connectRouting(map, work, ALL_FEATURES)?.destinations?.includes(
+        "10.0.0.0/8",
+      ),
     ).toBe(true);
   });
 
@@ -1044,7 +1069,7 @@ describe("domain rules", () => {
       connectRouting(
         { fallback: DIRECT, rules: [rule("sites", "example.com", "tunnel")] },
         record("p", "P"),
-        true,
+        ALL_FEATURES,
       ),
     ).toEqual({
       destinations: [],
@@ -1491,5 +1516,257 @@ describe("routing groups", () => {
         expect(loadMap()).toBeNull();
       }
     });
+  });
+});
+
+describe("resolver wires", () => {
+  const home: MapResolver = {
+    id: "home",
+    name: "Home",
+    servers: ["192.0.2.53"],
+    exit: "direct",
+  };
+  const office: MapResolver = {
+    id: "office",
+    name: "Office",
+    servers: ["10.8.0.53"],
+    exit: "tunnel",
+  };
+  const wire = (
+    id: string,
+    networks: string,
+    exit: string | null,
+    resolver?: string,
+  ): MapRule => ({
+    id,
+    name: id,
+    networks,
+    exit,
+    ...(resolver ? { resolver } : {}),
+  });
+  const record = (changes: Partial<ProfileSummary> = {}): ProfileRecord => ({
+    id: "p",
+    name: "P",
+    revision: 1,
+    storage: "session",
+    summary: { ...summary, ...changes },
+  });
+  const map: RoutingMap = {
+    fallback: DIRECT,
+    rules: [
+      wire("Work", "example.com, *.corp.test, 10.0.0.0/8", TUNNEL, "home"),
+      wire("Ads", "ads.test", null, BLOCKED),
+      wire("Media", "video.test", DIRECT),
+    ],
+    resolvers: [home, office],
+    fallbackResolver: "office",
+  };
+  const problems = (value: RoutingMap, profile = record()) =>
+    checkMap(value, [profile]).issues.filter((issue) => issue.blocking);
+
+  it("sends names per resolver, and only resolvers in use", () => {
+    expect(connectRouting(map, record(), ALL_FEATURES)?.lookups).toEqual({
+      split: true,
+      resolvers: [
+        { id: "home", addresses: ["192.0.2.53"], exit: "direct" },
+        { id: "office", addresses: ["10.8.0.53"], exit: "tunnel" },
+      ],
+      assignments: [
+        { resolver: BLOCKED, patterns: ["ads.test"] },
+        { resolver: "home", patterns: ["*.corp.test", "example.com"] },
+      ],
+      fallback: "office",
+    });
+    const less = withLookup(map, FALLBACK, null);
+    expect(connectRouting(less, record(), ALL_FEATURES)?.lookups).toMatchObject(
+      { resolvers: [{ id: "home" }], fallback: null },
+    );
+    // The networks go along so that the controller can check the resolvers.
+    const named = { ...map, rules: [wire("Lab", "10.0.0.0/8", TUNNEL)] };
+    expect(connectRouting(named, record(), ALL_FEATURES)?.domains).toEqual({
+      tunnel: [],
+      direct: [],
+      fixed: ["10.0.0.0/8"],
+    });
+  });
+
+  it("is not offered without DNS routes, unless it wires nothing", () => {
+    const features = ALL_FEATURES.filter((name) => name !== "dnsRoutes");
+    expect(connectRouting(map, record(), features)).toEqual({
+      destinations: null,
+      domains: null,
+      unsupported: "dnsRoutes",
+    });
+    const plain = {
+      ...map,
+      fallbackResolver: undefined,
+      rules: [wire("Work", "example.com", TUNNEL)],
+    };
+    const offered = connectRouting(plain, record(), features);
+    expect(offered?.unsupported).toBeUndefined();
+    expect(offered).not.toHaveProperty("lookups");
+    // Every lookup through the tunnel is a session without split DNS.
+    expect(
+      connectRouting(lookedUpThroughTunnel(plain), record(), features)?.lookups,
+    ).toEqual({ split: false, ...NO_DNS_ROUTES });
+    // One name on this network's DNS makes it a choice per name.
+    const mixed = {
+      ...lookedUpThroughTunnel(plain),
+      rules: [...plain.rules, wire("Media", "video.test", DIRECT)],
+    };
+    expect(connectRouting(mixed, record(), ALL_FEATURES)?.lookups).toEqual({
+      split: true,
+      resolvers: [],
+      assignments: [],
+      fallback: TUNNEL,
+    });
+  });
+
+  it("refuses resolvers the controller would refuse", () => {
+    expect(problems(map)).toEqual([]);
+    const using = (resolver: Partial<MapResolver>, networks = "") => ({
+      fallback: DIRECT,
+      rules: [
+        wire("Work", "example.com", TUNNEL),
+        ...(networks ? [wire("Net", networks, TUNNEL)] : []),
+      ],
+      resolvers: [{ ...home, ...resolver }],
+      fallbackResolver: "home",
+    });
+    const refused = (value: RoutingMap, profile?: ProfileRecord) => {
+      const [issue, ...more] = problems(value, profile);
+      expect(more).toEqual([]);
+      expect(issue.target).toBe("resolver:home");
+      return issue;
+    };
+    const narrow = record({ routes: ["10.8.0.0/24"] });
+    expect(refused(using({ exit: "tunnel" }), narrow).message).toBe(
+      "192.0.2.53 is outside the networks this profile's peers allow (AllowedIPs).",
+    );
+    expect(
+      refused(
+        using({ exit: "tunnel", servers: ["2001:db8::53"] }),
+        record({ addresses: ["10.8.0.2/32"] }),
+      ).message,
+    ).toBe("2001:db8::53 is IPv6, which this VPN does not carry.");
+    expect(
+      refused(
+        using({ exit: "tunnel", servers: ["2001:db8::53"] }),
+        record({ protocol: "L2TP" }),
+      ).message,
+    ).toContain("does not carry");
+    expect(refused(using({ servers: ["10.8.0.1"] })).message).toBe(
+      "10.8.0.1 is this profile's own DNS server.",
+    );
+    const inside = using({}, "192.0.2.0/24");
+    const issue = refused(inside);
+    expect(issue.message).toBe(
+      "192.0.2.53 is in a network wired to the tunnel.",
+    );
+    expect(problems(applyFix(inside, issue.fix!))).toEqual([]);
+    // Everything else in the tunnel is no contradiction.
+    expect(problems({ ...using({}), fallback: TUNNEL })).toEqual([]);
+    // Unused, it blocks nothing.
+    expect(problems(withLookup(inside, FALLBACK, null))).toEqual([]);
+  });
+
+  it("refuses one server asked both ways", () => {
+    const [issue] = problems({
+      ...map,
+      resolvers: [home, { ...office, servers: ["192.0.2.53"] }],
+    });
+    expect(issue).toMatchObject({
+      target: "resolver:office",
+      message: "192.0.2.53 is also in “Home”, which is asked direct.",
+    });
+  });
+
+  it("refuses a name wired to two resolvers, and a removed resolver", () => {
+    const twice = {
+      ...map,
+      rules: [...map.rules, wire("Again", "*.example.com", TUNNEL, BLOCKED)],
+    };
+    expect(problems(twice)).toMatchObject([
+      {
+        target: "Again",
+        message:
+          "*.example.com is looked up by another DNS server in “Work”. Keep it in one destination.",
+      },
+    ]);
+    const gone = { ...map, resolvers: [office] };
+    const [issue] = problems(gone);
+    expect(issue).toMatchObject({
+      target: "Work",
+      message: "Its DNS server was removed. Wire it to another.",
+    });
+    expect(problems(applyFix(gone, issue.fix!))).toEqual([]);
+    // Removing it on the page lets its names follow their traffic.
+    const removed = withoutResolver(map, "home");
+    expect(removed.rules[0]).not.toHaveProperty("resolver");
+    expect(problems(removed)).toEqual([]);
+  });
+
+  it("does not call a destination without an exit idle when it has a resolver", () => {
+    expect(
+      checkMap(map, [record()]).issues.filter(({ target }) => target === "Ads"),
+    ).toEqual([]);
+  });
+
+  it("saves with the map, and compares whatever the order of its keys", () => {
+    const items = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => items.set(key, value),
+      removeItem: (key: string) => items.delete(key),
+    });
+    storeMap(map);
+    expect(loadMap()).toEqual(map);
+    const there = withLookup(withRuleGroups(map, "Work", ["g"]), "Work", null);
+    const back = withLookup(withRuleGroups(there, "Work", []), "Work", "home");
+    expect(sameMap(back, map)).toBe(true);
+    expect(sameMap(withLookup(map, "Media", TUNNEL), map)).toBe(false);
+    for (const bad of [
+      { ...home, servers: [] },
+      { ...home, servers: ["127.0.0.1"] },
+      { ...home, servers: ["dns.example"] },
+      { ...home, id: TUNNEL },
+      { ...home, exit: "elsewhere" },
+      { ...home, name: "x".repeat(41) },
+    ]) {
+      items.set(
+        "mastervpn-routing-map",
+        JSON.stringify({ ...map, resolvers: [bad] }),
+      );
+      expect(loadMap(), JSON.stringify(bad)).toBeNull();
+    }
+    items.set(
+      "mastervpn-routing-map",
+      JSON.stringify({
+        ...map,
+        resolvers: Array.from({ length: 9 }, (_, n) => ({
+          ...home,
+          id: `r${n}`,
+        })),
+      }),
+    );
+    expect(loadMap()).toBeNull();
+    vi.unstubAllGlobals();
+  });
+
+  it("tells a session with other lookups from the saved map's", () => {
+    const offered = connectRouting(map, record(), ALL_FEATURES)!;
+    const dns = { ...offered.lookups!, blockAppDns: true, servers: [] };
+    const live = { ...offered, ...appliedLookups(dns, ALL_FEATURES) };
+    expect(sameRouting(live, offered)).toBe(true);
+    const other = connectRouting(
+      withLookup(map, FALLBACK, BLOCKED),
+      record(),
+      ALL_FEATURES,
+    )!;
+    expect(sameRouting(live, other)).toBe(false);
+    const plain = { split: true, blockAppDns: true, servers: [] };
+    expect(
+      appliedLookups({ ...plain, ...NO_DNS_ROUTES }, ALL_FEATURES),
+    ).toEqual({});
   });
 });

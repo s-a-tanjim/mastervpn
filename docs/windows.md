@@ -31,7 +31,7 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 15 | permit | tunnel interface |
 | 14 | permit | loopback |
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; OpenVPN server, `mastervpn-service.exe` only |
-| 13 | permit | under split DNS, this computer's DNS servers on port 53, `mastervpn-service.exe` only |
+| 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
 | 12 | block | outbound port 53, 853, 5353, 5355; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
 | 10 | permit | local networks left off the tunnel; learned direct-ruled addresses |
@@ -67,7 +67,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Listener:** `127.77.77.53:53` (all of 127/8 is loopback), set as the tunnel interface's only DNS server.
 - **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
 - **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route that is not MasterVPN's. Direct routes are written to `learned-routes` before they exist and removed on cleanup, at start and by `windows-restore-networking`.
-- **Upstream:** sockets bound with `IP_UNICAST_IF`; under split DNS this computer's servers are read from the adapter holding the physical default route.
+- **Upstream:** sockets bound with `IP_UNICAST_IF`; under split DNS this computer's servers are read from the adapter holding the physical default route. The map's direct resolvers are asked through that adapter too, so one reached only through a second adapter does not answer. Never run with added resolvers.
 - **Cache:** `ipconfig /flushdns` at connect, then the exact ruled names are looked up.
 
 ## Lifetime and recovery

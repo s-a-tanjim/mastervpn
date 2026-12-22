@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NO_DNS_ROUTES } from "./routing-plan";
 import type {
   AutoConnectSettings,
   ConnectionPhase,
@@ -667,7 +668,12 @@ describe("choices", () => {
   });
 
   it("sends what the Connect dialogs send, with the approval as stored", () => {
-    const dns = { split: true, blockAppDns: false, servers: ["10.20.0.53"] };
+    const dns = {
+      split: true,
+      blockAppDns: false,
+      servers: ["10.20.0.53"],
+      ...NO_DNS_ROUTES,
+    };
     const input = (
       protocol: Protocol,
       patch: Partial<AutoConnectSettings>,

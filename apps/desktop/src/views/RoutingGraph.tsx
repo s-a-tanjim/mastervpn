@@ -25,8 +25,6 @@ import type {
 } from "../bindings/models";
 import {
   APP_DNS_ROW,
-  BLOCKED,
-  NETWORK_DNS,
   NETWORK_NAMES,
   automaticRows,
   dnsLens,
@@ -47,19 +45,28 @@ import { loadAllowLan } from "../lan-access";
 import { reachableVpns, vpnConflict, type OtherVpn } from "../other-vpns";
 import { serverAssignsDns } from "../profile";
 import {
+  BLOCKED,
   DIRECT,
   FALLBACK,
   MAX_RULES,
+  NETWORK_DNS,
   TUNNEL,
+  UNSUPPORTED,
   applyFix,
   groupLabel,
   hasNames,
   moveRule,
+  needsDnsRoutes,
   newRule,
+  resolverTarget,
+  ruleHolds,
+  sentLookups,
+  withLookup,
   type ExitId,
   type MapCheck,
   type MapIssue,
   type MapRule,
+  type ResolverRef,
   type RoutingMap,
 } from "../routing-plan";
 import { readQuestion, whereItGoes, type Leaves } from "../where-it-goes";
@@ -87,6 +94,7 @@ import {
   FallbackNode,
   RuleNode,
   type ExitOption,
+  type LookupChoice,
   type Path,
   type PortHandlers,
   type RowLook,
@@ -114,7 +122,6 @@ export type LiveSession = SessionLookups & {
 };
 
 const TUNNEL_DETAIL = "Whichever VPN is connected";
-const UNSUPPORTED = "Name rules unsupported";
 const CROSSES = {
   network: "Lookup visible to this network",
   tunnel: "Lookup through the tunnel",
@@ -192,7 +199,6 @@ export function RoutingGraph({
   onEditProfile?: (id: string) => void;
 }) {
   const board = useRef<HTMLDivElement>(null);
-  const exits = useRef<Record<ExitId, HTMLElement | null>>({});
   const held = useRef<(Drag & { origin: Point }) | null>(null);
   const [geometry, setGeometry] = useState<Geometry | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -370,7 +376,9 @@ export function RoutingGraph({
       ? NETWORK_DNS_NAME
       : resolver === BLOCKED
         ? BLOCKED_NAME
-        : `${labelOf(resolver)} DNS`;
+        : (map.resolvers?.find(({ id }) => id === resolver)?.name ??
+          `${labelOf(resolver)} DNS`);
+  const routes = features.includes("dnsRoutes");
 
   const allowLan = current?.localNetworksExcluded ?? loadAllowLan(subject.id);
   // The rows of "When you connect", so that both say the same.
@@ -415,14 +423,12 @@ export function RoutingGraph({
           others: others.map((vpn) => ({ vpn, names: namesOf(vpn) })),
         })
       : null;
-  const answeredBy = answer?.resolver
-    ? {
-        tunnel: vpn,
-        network: NETWORK_DNS,
-        blocked: BLOCKED,
-        other: answer.other?.id ?? null,
-      }[answer.resolver]
-    : null;
+  const answeredBy =
+    answer?.resolver === TUNNEL
+      ? vpn
+      : answer?.resolver === "other"
+        ? (answer.other?.id ?? null)
+        : (answer?.resolver ?? null);
   /** Whether the answer ends at this card of the lens in use. */
   const endsAt = (target: string) =>
     lens === "dns"
@@ -477,7 +483,12 @@ export function RoutingGraph({
       });
     const tags = profiles.length > 1 ? [subject.name] : [];
     if (!features.includes("nameRules") && hasNames(compiled.domains))
-      tags.push(UNSUPPORTED);
+      tags.push(UNSUPPORTED.nameRules);
+    if (
+      !routes &&
+      needsDnsRoutes(sentLookups(compiled, features.includes("splitDns")))
+    )
+      tags.push(UNSUPPORTED.dnsRoutes);
     return { steps, tags };
   })();
 
@@ -494,14 +505,20 @@ export function RoutingGraph({
       };
     const row = lookups.rows[id];
     const tags = [
-      ...(row.unsupported ? [UNSUPPORTED] : []),
+      ...(row.unsupported ? [UNSUPPORTED[row.unsupported]] : []),
       ...(row.reverse
         ? [`Reverse lookups: ${resolverLabel(row.reverse)}`]
         : []),
-      ...(row.crosses ? [CROSSES[row.crosses]] : []),
+      ...(row.crosses
+        ? [
+            row.crosses === "network" && row.resolver !== NETWORK_DNS
+              ? `${CROSSES.network} and ${resolverLabel(row.resolver!)}`
+              : CROSSES[row.crosses],
+          ]
+        : []),
     ];
     return {
-      path: resolverPath(row.resolver),
+      path: resolverPath(row.resolver, map.resolvers),
       // Shorter than the card's name, which would squeeze the row's own.
       via: row.resolver
         ? row.resolver === NETWORK_DNS
@@ -539,9 +556,27 @@ export function RoutingGraph({
     })),
   ];
 
+  // The controller does not ask another VPN's server for the map's names.
+  const takenServers: MapIssue[] = (map.resolvers ?? []).flatMap(
+    ({ id, servers }) => {
+      const owner = otherNames.find((other) =>
+        other.servers.some((server) => servers.includes(server)),
+      );
+      return owner
+        ? [
+            {
+              target: resolverTarget(id),
+              message: `Another program's DNS server${owner.interface ? ` (${owner.interface})` : ""} has this address.`,
+              blocking: false,
+            },
+          ]
+        : [];
+    },
+  );
   // The DNS lens leaves out notes on traffic, but not what blocks the map.
   const issuesFor = (target: string) =>
     [
+      ...(target.startsWith("resolver:") ? takenServers : []),
       // Connect is refused for as long as other software takes everything.
       ...(conflict
         ? [
@@ -599,10 +634,40 @@ export function RoutingGraph({
     ...shownProfiles.map((profile) => profile.id),
     DIRECT,
   ];
+  const added = (map.resolvers ?? []).map(({ id }) => id);
+  /** Whether the DNS lens can wire this row: names of the map only. */
+  const looksUp = (id: string) => {
+    const rule = map.rules.find((item) => item.id === id);
+    return routes && (id === FALLBACK || (rule && ruleHolds(map, rule).names));
+  };
+  /**
+   * The card a row's wire to TUNNEL ends at: its own VPN's, else that of the
+   * VPN the lens follows.
+   */
+  const tunnelCard = (id: string) => {
+    const exit = live(exitOf(id));
+    return exit === null || exit === DIRECT || exit === TUNNEL ? vpn : exit;
+  };
+  const lookup = (id: string): LookupChoice | undefined =>
+    lens === "dns" && looksUp(id)
+      ? {
+          value:
+            (id === FALLBACK
+              ? map.fallbackResolver
+              : map.rules.find((rule) => rule.id === id)?.resolver) ?? null,
+          options: [TUNNEL, NETWORK_DNS, ...added, BLOCKED].map((resolver) => ({
+            resolver,
+            label: resolverLabel(
+              resolver === TUNNEL ? tunnelCard(id) : resolver,
+            ),
+          })),
+          onChange: (resolver) => onChange(withLookup(map, id, resolver)),
+        }
+      : undefined;
   // The right column from top to bottom, as far as wires can reach it.
   const order =
     lens === "dns"
-      ? [...vpns.map(({ id }) => id), NETWORK_DNS, BLOCKED]
+      ? [...vpns.map(({ id }) => id), NETWORK_DNS, ...added, BLOCKED]
       : [...others.map(({ id }) => id), ...wirable];
 
   const boardPoint = (event: ReactPointerEvent): Point => {
@@ -612,19 +677,36 @@ export function RoutingGraph({
       y: round(event.clientY - origin.top),
     };
   };
-  const exitAt = (event: ReactPointerEvent): ExitId | null => {
-    for (const exit of wirable) {
-      const box = exits.current[exit]?.getBoundingClientRect();
+  /** The card under the pointer that row `id` can be wired to. */
+  const cardAt = (event: ReactPointerEvent, id: string): string | null => {
+    const targets =
+      lens === "dns"
+        ? [tunnelCard(id), NETWORK_DNS, ...added, BLOCKED]
+        : wirable;
+    const cards =
+      board.current?.querySelectorAll<HTMLElement>(".routing-exit") ?? [];
+    for (const card of cards) {
+      const target = card.dataset.exit ?? card.dataset.resolver;
+      const box = card.getBoundingClientRect();
       if (
-        box &&
+        target !== undefined &&
+        targets.includes(target) &&
         event.clientX >= box.left - 12 &&
         event.clientX <= box.right + 12 &&
         event.clientY >= box.top - 12 &&
         event.clientY <= box.bottom + 12
       )
-        return exit;
+        return target;
     }
     return null;
+  };
+  /** Plugs a dragged wire into a card, or null to unplug it. */
+  const plug = (id: string, card: string | null) => {
+    if (lens === "dns") {
+      const resolver: ResolverRef | null =
+        card === tunnelCard(id) ? TUNNEL : card;
+      onChange(withLookup(map, id, resolver));
+    } else if (card !== null || id !== FALLBACK) wire(id, card);
   };
   const drags = (id: string): PortHandlers => ({
     onPointerDown: (event: ReactPointerEvent<HTMLElement>) => {
@@ -641,7 +723,7 @@ export function RoutingGraph({
       const moved =
         current.moved ||
         Math.hypot(point.x - current.origin.x, point.y - current.origin.y) > 5;
-      held.current = { ...current, point, moved, over: exitAt(event) };
+      held.current = { ...current, point, moved, over: cardAt(event, id) };
       if (moved) setDrag(held.current);
     },
     onPointerUp: () => {
@@ -649,18 +731,17 @@ export function RoutingGraph({
       held.current = null;
       setDrag(null);
       if (!current) return;
-      // A dot dropped on an exit plugs in; dropped elsewhere it is unplugged.
+      // A dot dropped on a card plugs in; dropped elsewhere it is unplugged.
       if (!current.moved) setOpen(id);
-      else if (current.over) wire(id, current.over);
-      else if (id !== FALLBACK) wire(id, null);
+      else plug(id, current.over);
     },
     onPointerCancel: () => {
       held.current = null;
       setDrag(null);
     },
   });
-  // Lookups follow the traffic wires, so only those can be dragged.
-  const port = (id: string) => (lens === "traffic" ? drags(id) : undefined);
+  const port = (id: string) =>
+    lens === "traffic" || looksUp(id) ? drags(id) : undefined;
   const exitNode = (exit: ExitId) => ({
     "data-exit": exit,
     "data-path": pathOf(exit),
@@ -669,9 +750,6 @@ export function RoutingGraph({
     "data-issue": issuesFor(exit).some((issue) => issue.blocking)
       ? ""
       : undefined,
-    ref: (element: HTMLElement | null) => {
-      exits.current[exit] = element;
-    },
   });
 
   const ports = geometry?.ports ?? {};
@@ -719,8 +797,10 @@ export function RoutingGraph({
             path: taken
               ? taken.path
               : lens === "dns"
-                ? resolverPath(exit)
+                ? resolverPath(exit, map.resolvers)
                 : pathOf(exit),
+            // Set wires are solid; the others go where the traffic does.
+            follows: lens === "dns" && looksUp(id) && !lookups.rows[id].set,
             conflict: id === FALLBACK && conflict !== null,
             lit: answer?.row === id && endsAt(exit),
             d: trace(from, to, lane(from, to, exit)),
@@ -777,8 +857,9 @@ export function RoutingGraph({
                       data-path={wire.path}
                       data-conflict={wire.conflict ? "" : undefined}
                       data-lit={wire.lit ? "" : undefined}
+                      data-follows={wire.follows ? "" : undefined}
                       d={wire.d}
-                      pathLength={1}
+                      pathLength={wire.follows ? undefined : 1}
                     />
                   ),
               )}
@@ -796,8 +877,11 @@ export function RoutingGraph({
                     wire.conflict && wire.path !== "direct" ? "" : undefined
                   }
                   data-lit={wire.lit ? "" : undefined}
+                  data-follows={wire.follows ? "" : undefined}
                   d={wire.d}
-                  pathLength={wire.path === "blocked" ? undefined : 1}
+                  pathLength={
+                    wire.path === "blocked" || wire.follows ? undefined : 1
+                  }
                 />
               ))}
               {drag && ports[`out:${drag.id}`] && (
@@ -871,6 +955,8 @@ export function RoutingGraph({
                     exit={live(rule.exit)}
                     look={look(rule.id, rule.exit)}
                     options={options}
+                    lookup={lookup(rule.id)}
+                    onFix={fix}
                     open={open === rule.id}
                     held={drag?.id === rule.id}
                     issues={issuesFor(rule.id)}
@@ -944,6 +1030,7 @@ export function RoutingGraph({
                   exit={live(map.fallback)}
                   look={look(FALLBACK, map.fallback)}
                   options={options}
+                  lookup={lookup(FALLBACK)}
                   open={open === FALLBACK}
                   held={drag?.id === FALLBACK}
                   issues={issuesFor(FALLBACK)}
@@ -962,6 +1049,9 @@ export function RoutingGraph({
                 otherVpns={others}
                 dns={dns}
                 onDns={onDns}
+                map={map}
+                onMap={onChange}
+                over={drag?.over ?? null}
                 features={features}
                 connected={connected}
                 session={session}
@@ -1127,7 +1217,15 @@ export function RoutingGraph({
       )}
       {/* Not a list: the board's destinations are the only list items here. */}
       <div className="routing-legend">
-        {lens === "traffic" && <p>Drag a dot to an exit to wire it.</p>}
+        {lens === "traffic" ? (
+          <p>Drag a dot to an exit to wire it.</p>
+        ) : (
+          routes && (
+            <p>
+              Drag a dot to a resolver to wire it. Dashed wires follow traffic.
+            </p>
+          )
+        )}
         <p className="routing-order">
           When destinations overlap
           {(lens === "dns"
