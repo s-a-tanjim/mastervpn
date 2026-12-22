@@ -9,6 +9,7 @@ mod ipc;
 mod openvpn_engine;
 mod pptp;
 mod profiles;
+mod routing;
 mod vici;
 
 pub use dns::{dns_answer, dns_query};
@@ -18,6 +19,7 @@ pub use pptp::{pptp_control, pptp_packet, pptp_session};
 pub use profiles::{
     certificate_der, certificate_pem, openvpn_profile, remote_access_profile, wireguard_profile,
 };
+pub use routing::{claimed_names, connect_map, other_vpns};
 pub use vici::vici_packet;
 
 /// One fuzz target. Its name is that of its binary, its corpus and its
@@ -47,6 +49,8 @@ const DNS: usize = mastervpn_core::domain::message::MAX_MESSAGE + 1;
 targets! {
     certificate_der: MATERIAL,
     certificate_pem: MATERIAL,
+    claimed_names: 8 * 1024,
+    connect_map: 64 * 1024,
     dns_answer: DNS,
     dns_query: DNS,
     ipc_reply: 4 + mastervpn_ipc::frame::MAX_LOG_BYTES + 1,
@@ -54,6 +58,7 @@ targets! {
     openvpn_profile: PROFILE,
     openvpn_records: 1100,
     openvpn_tun_offer: 16 * 1024,
+    other_vpns: 16 * 1024,
     pptp_control: 4096,
     pptp_packet: 2100,
     pptp_session: 8192,

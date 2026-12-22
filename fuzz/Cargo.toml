@@ -30,6 +30,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "claimed_names"
+path = "fuzz_targets/claimed_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connect_map"
+path = "fuzz_targets/connect_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "dns_answer"
 path = "fuzz_targets/dns_answer.rs"
 test = false
@@ -74,6 +88,13 @@ bench = false
 [[bin]]
 name = "openvpn_tun_offer"
 path = "fuzz_targets/openvpn_tun_offer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "other_vpns"
+path = "fuzz_targets/other_vpns.rs"
 test = false
 doc = false
 bench = false

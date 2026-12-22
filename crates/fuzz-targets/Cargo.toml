@@ -11,5 +11,6 @@ mastervpn-core = { path = "../core" }
 mastervpn-ipc = { path = "../ipc" }
 mastervpn-pptp = { path = "../pptp" }
 base64 = "0.22"
+ipnet = "2"
 serde_json.workspace = true
 zeroize.workspace = true

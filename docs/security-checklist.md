@@ -56,7 +56,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **INP-2** Import executes nothing, opens no path named in the file and resolves no name. Hooks, scripts, plugins, management interfaces and nested configurations are refused.
 - **INP-3** Errors do not echo input. Names and prompts shown in the window, tray or logs are length-bounded and free of control and bidirectional characters.
 - **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for; the standing lookup approval (APP-6) covers its server names instead. The desktop shows the DNS-lookup consent ticked; clearing it blocks Connect.
-- **INP-5** Parsers of attacker-reachable bytes cannot panic, loop or allocate without bound. IPC frames, profiles, certificates and keys, DNS messages, pushed options, engine records, VICI packets and PPTP each have a fuzz target whose corpus and regressions the ordinary tests replay ([Fuzzing](development.md#fuzzing)); reports and logs of helpers (pppd, charon, wg) have malformed-input tests. A parser added here gets a target.
+- **INP-5** Parsers of attacker-reachable bytes cannot panic, loop or allocate without bound. IPC frames, the routing map of a connect request, profiles, certificates and keys, DNS messages, domains claimed by a server, a network or another VPN, other VPNs' interfaces and routes, pushed options, engine records, VICI packets and PPTP each have a fuzz target whose corpus and regressions the ordinary tests replay ([Fuzzing](development.md#fuzzing)); reports and logs of helpers (pppd, charon, wg) have malformed-input tests. A parser added here gets a target.
 
 ## 5. Hostile server
 

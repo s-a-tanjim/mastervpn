@@ -2,7 +2,7 @@ use mastervpn_core::authentication::displayable;
 use mastervpn_ipc::{
     PROTOCOL_VERSION, Reply, Request, Response,
     client::read_reply,
-    frame::{self, MAX_LOG_BYTES, MAX_MESSAGE_BYTES, MAX_STATUS_BYTES},
+    frame::{self, MAX_LOG_BYTES, MAX_MESSAGE_BYTES, MAX_REPLY_BYTES, MAX_STATUS_BYTES},
 };
 use serde_json::Value;
 use std::{
@@ -62,6 +62,12 @@ pub fn ipc_request(data: &[u8]) -> bool {
             "/command/configuration",
             "/command/domains",
             "/command/dns",
+            "/command/dns/resolvers/0",
+            "/command/dns/assignments/0",
+            "/command/configuration/domains",
+            "/command/configuration/dns",
+            "/command/configuration/dns/resolvers/0",
+            "/command/configuration/dns/assignments/0",
         ],
     ) {
         assert!(frame::decode::<Request>(&changed).is_err());
@@ -80,7 +86,7 @@ pub fn ipc_request(data: &[u8]) -> bool {
 /// it decodes as some response, whatever its version.
 pub fn ipc_reply(data: &[u8]) -> bool {
     const REQUEST: u64 = 1;
-    for limit in [MAX_STATUS_BYTES, MAX_LOG_BYTES] {
+    for limit in [MAX_REPLY_BYTES, MAX_LOG_BYTES] {
         let response = now(frame::read_bounded::<Response>(&mut &data[..], limit));
         let reply = now(read_reply(&mut &data[..], limit, REQUEST));
         let Ok(response) = response else {

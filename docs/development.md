@@ -106,6 +106,9 @@ Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads u
 | `wireguard_profile`, `openvpn_profile`, `remote_access_profile` | A profile as imported, for OpenVPN with the selected files; the last also takes `.sswan` |
 | `certificate_pem`, `certificate_der` | Certificates and private keys, in every role a profile gives them |
 | `openvpn_tun_offer`, `openvpn_records` | What the engine reports: pushed settings, prompts, state, sockets |
+| `connect_map` | The routing map of a connect request: names, networks, resolvers and what is wired to them |
+| `claimed_names` | Domains that a VPN server, a DHCP server or another VPN claims |
+| `other_vpns` | Interfaces and routes of other VPN software |
 | `dns_query`, `dns_answer` | Messages the DNS forwarder reads |
 | `vici_packet` | charon's replies and events |
 | `pptp_control`, `pptp_packet`, `pptp_session` | Control stream, GRE with PPP and MPPE, and a hostile server from each phase on |

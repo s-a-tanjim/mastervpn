@@ -56,6 +56,8 @@ macro_rules! replays {
 replays! {
     certificate_der,
     certificate_pem,
+    claimed_names,
+    connect_map,
     dns_answer,
     dns_query,
     ipc_reply,
@@ -63,6 +65,7 @@ replays! {
     openvpn_profile,
     openvpn_records,
     openvpn_tun_offer,
+    other_vpns,
     pptp_control,
     pptp_packet,
     pptp_session,
