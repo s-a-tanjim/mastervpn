@@ -23,6 +23,17 @@ def archive(path, flag):
                 for member in source}
 
 
+class Version(unittest.TestCase):
+    def test_a_build_id_makes_a_newer_version_and_a_release_has_none(self):
+        self.assertEqual(package.package_version('1.2.3', 'net2'), '1.2.3~net2')
+        builds = [package.package_version('1.2.3', 'net2', build) for build in ('1795046400.0ab1', '1795046500.fe01')]
+        for older, newer in zip(['1.2.3~net2', *builds], [*builds, '1.2.3']):
+            subprocess.run(['dpkg', '--compare-versions', older, 'lt', newer], check=True)
+        for bad in ('', 'a b', 'x\nEssential: yes', '1-2'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                package.package_version('1.2.3', 'net2', bad)
+
+
 @unittest.skipUnless('MASTERVPN_NETWORK_CONTROLLER_BINARY' in os.environ
                      and 'MASTERVPN_OPENVPN_LIBRARY' in os.environ,
                      'Set MASTERVPN_NETWORK_CONTROLLER_BINARY and MASTERVPN_OPENVPN_LIBRARY.')

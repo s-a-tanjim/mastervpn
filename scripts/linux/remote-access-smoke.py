@@ -908,11 +908,19 @@ APPLIES = {
 }
 
 
+def controllers_name(protocol):
+    """The protocol of a profile here, as the controller calls it."""
+    return {"wireguard": "WireGuard", "openvpn": "OpenVPN", "ikev2": "IKEv2", "l2tp": "L2TP", "pptp": "PPTP",
+            "sstp": "SSTP", "anyconnect": "AnyConnect"}[protocol.partition("-")[0]]
+
+
 def needs(protocol):
-    """Raises Skip without the protocol's server or a controller that offers it."""
+    """Raises Skip without the protocol's server or the programs the controller runs it with."""
     file = {"wireguard": "wg-client.conf", "openvpn": "openvpn-client.ovpn", "openvpn-tcp": "openvpn-tcp-client.ovpn"}.get(protocol)
     if file and not (PEER / file).exists() or protocol in openconnect_cases.ANYCONNECT and not (PEER / "ocserv").exists():
         raise Skip(f"the lab server has no {protocol} (is it installed?)")
+    if lacks := ipc_client.missing(controller(), controllers_name(protocol)):
+        raise Skip(lacks)
 
 
 def keep_server_log(label):

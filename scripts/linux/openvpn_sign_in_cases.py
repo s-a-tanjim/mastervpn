@@ -45,6 +45,8 @@ server.socket = context.wrap_socket(server.socket, server_side=True)
 open(sys.argv[3], "w").close()
 server.serve_forever()
 '''
+# Seconds: the window in the cases that outlast it, and how long the server waits for the user.
+SHORT_WINDOW, SERVER_WAITS = 20, 120
 # Prints the page's text once it loads.
 FETCH = '''import ssl, sys, urllib.request
 context = ssl.create_default_context(); context.check_hostname = False; context.verify_mode = ssl.CERT_NONE
@@ -127,11 +129,17 @@ def seen(lab, name):
     return next(item['counter']['packets'] for item in document['nftables'] if 'counter' in item)
 
 
-def loads(lab, url=URL):
+def loads(lab, url=URL, seconds=10):
     """As the user's browser would, outside root."""
     result = lab.run(*lab.CLIENT, 'setpriv', '--reuid', str(OWNER), '--regid', str(OWNER), '--clear-groups',
-                     'python3', '-c', FETCH, url, check=False, timeout=30)
+                     'timeout', str(seconds), 'python3', '-c', FETCH, url, check=False, timeout=seconds + 5)
     return result.returncode == 0 and result.stdout.strip() == 'provider'
+
+
+def stays_out(lab, url=URL):
+    """The page does not load. systemd-resolved repeats a blocked lookup for over 20 s; the first
+    2 s show as much, since what leaves on the uplink is counted beside this."""
+    return not loads(lab, url, seconds=2)
 
 
 def blocked(lab, kind, address, port):
@@ -258,7 +266,8 @@ class SignIn:
         lab.require(shown['host'] == HOST and 0 < shown['remainingSeconds'] <= timeout and not shown['open']
                     and status['protection'] == 'blocking', f'Unexpected sign-in status: {shown}')
         lab.require('synthetic' not in json.dumps(status), 'Status holds the page address.')
-        lab.require(not leftovers(lab) and not loads(lab), 'The provider was reachable before the user opened it.')
+        lab.require(not leftovers(lab) and stays_out(lab), 'The provider was reachable before the user opened it.')
+        blocked(lab, 'tcp', SITE[0], 443)
         lab.require(seen(lab, 'site') == seen(lab, 'lookup') == 0, 'Something left before the user opened the page.')
         return shown
 
@@ -270,7 +279,7 @@ class SignIn:
         lab.require(loads(lab), 'The provider is unreachable during the sign-in.')
         lab.require(seen(lab, 'site') > 0 and seen(lab, 'lookup') > 0, 'The provider was not reached on the uplink.')
         lookups = seen(lab, 'lookup')
-        lab.require(not loads(lab, f'https://{UNLISTED}/'), 'A site that is not listed loaded.')
+        lab.require(stays_out(lab, f'https://{UNLISTED}/'), 'A site that is not listed loaded.')
         lab.require(seen(lab, 'lookup') == lookups, 'A name that is not listed was looked up.')
         site = seen(lab, 'site')
         blocked(lab, 'tcp', UNLISTED_ADDRESS, 443)
@@ -289,7 +298,7 @@ class SignIn:
         lab = self.lab
         lab.require(not leftovers(lab), f'The window left {leftovers(lab)}.')
         before = seen(lab, 'site'), seen(lab, 'lookup')
-        lab.require(loads(lab) == connected, 'The provider follows neither the tunnel nor the guard.')
+        lab.require(loads(lab) if connected else stays_out(lab), 'The provider follows neither the tunnel nor the guard.')
         blocked(lab, 'tcp', SITE[0], 443)
         lab.require((seen(lab, 'site'), seen(lab, 'lookup')) == before, 'The provider was reached after the window.')
         self.contained()
@@ -345,8 +354,8 @@ class Lockdown(SignIn):
 def success_case(attempt):
     lab = attempt.lab
     client = attempt.connect(['*.idp.example'])
-    attempt.management.hold(client, f'WEB_AUTH::{URL}', 120)
-    lab.require(attempt.waiting(120)['needsApproval'], 'An unlisted host needs no approval.')
+    attempt.management.hold(client, f'WEB_AUTH::{URL}', SERVER_WAITS)
+    lab.require(attempt.waiting(SERVER_WAITS)['needsApproval'], 'An unlisted host needs no approval.')
     for uid in (0, STRANGER):
         lab.require(attempt.press(uid=uid).get('closed'), 'Another user could open the page.')
     lab.require(attempt.press(approve=False).get('response') == {'Err': 'signInNotApproved'}, 'The host was not approved.')
@@ -363,10 +372,14 @@ def success_case(attempt):
 
 def ending_case(attempt, ending):
     lab = attempt.lab
-    timeout = 12 if ending in ('timeout', 'resume') else 120
+    window = SHORT_WINDOW if ending in ('timeout', 'resume') else SERVER_WAITS
     client = attempt.connect([HOST])
-    attempt.management.hold(client, f'WEB_AUTH:external:{URL}', timeout)
-    lab.require(not attempt.waiting(timeout)['needsApproval'], 'A listed host needs approval.')
+    page = f'WEB_AUTH:external:{URL}'
+    attempt.management.hold(client, page, window)
+    lab.require(not attempt.waiting(window)['needsApproval'], 'A listed host needs approval.')
+    if window < SERVER_WAITS:
+        # The client keeps the first time it was told. The server would refuse it at the same moment.
+        attempt.management.hold(client, page, SERVER_WAITS)
     lab.require(attempt.press(approve=False).get('response') == {'Ok': {'url': URL}}, 'A listed host was refused.')
     attempt.open_page()
     if ending == 'timeout':
@@ -375,7 +388,7 @@ def ending_case(attempt, ending):
         # Stopped as a sleeping computer's would be: the kernel ends the passes by itself.
         attempt.client.send_signal(signal.SIGSTOP)
         try:
-            time.sleep(timeout + 1)
+            time.sleep(window + 1)
             before = seen(lab, 'site')
             blocked(lab, 'tcp', SITE[0], 443)
             lab.require(seen(lab, 'site') == before, 'The passes outlived the window.')
@@ -401,8 +414,8 @@ def lockdown_case(attempt):
     attempt.lock(True)
     attempt.closed()
     client = attempt.connect([HOST])
-    attempt.management.hold(client, f'WEB_AUTH::{URL}', 120)
-    attempt.waiting(120)
+    attempt.management.hold(client, f'WEB_AUTH::{URL}', SERVER_WAITS)
+    attempt.waiting(SERVER_WAITS)
     attempt.open_page()
     attempt.management.approve(client)
     lab.wait_for(attempt.client, lambda: attempt.status()['phase'] == 'connected', seconds=50)
@@ -412,8 +425,8 @@ def lockdown_case(attempt):
     # Ended with the window open, the standing guard takes over.
     attempt.recount()
     client = attempt.connect([HOST])
-    attempt.management.hold(client, f'WEB_AUTH::{URL}', 120)
-    attempt.waiting(120)
+    attempt.management.hold(client, f'WEB_AUTH::{URL}', SERVER_WAITS)
+    attempt.waiting(SERVER_WAITS)
     attempt.open_page()
     attempt.disconnect()
     attempt.closed()

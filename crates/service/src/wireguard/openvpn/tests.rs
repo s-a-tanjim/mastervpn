@@ -25,6 +25,9 @@ struct Observed {
     connect_on_tun: bool,
     auth_state: u32,
     sign_in: SignInOffer,
+    /// The computer sleeps past this sign-in's end while its page is read, and
+    /// the server has withdrawn the page by then.
+    sleeps_through: Option<std::sync::Arc<crate::sign_in::SignIn>>,
     fail_on_offer_read: bool,
     fail_on_tun_read: bool,
     auth_joins: usize,
@@ -81,7 +84,12 @@ impl TransportEngine for Engine {
         Ok(offer)
     }
     fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError> {
-        Ok(self.observed.borrow().sign_in.clone())
+        let mut state = self.observed.borrow_mut();
+        if let Some(sign_in) = state.sleeps_through.take() {
+            sign_in.sleep(std::time::Duration::from_secs(3600));
+            state.sign_in = SignInOffer::default();
+        }
+        Ok(state.sign_in.clone())
     }
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError> {
         if self.observed.borrow().challenge_on_offer {

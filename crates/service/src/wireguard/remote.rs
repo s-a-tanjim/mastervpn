@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     executor::{Depth, Executor, Platform},
-    sign_in::{SignIn, Sites},
+    sign_in::{SignIn, Sites, late},
 };
 use mastervpn_core::{
     connection::{
@@ -415,8 +415,11 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
     /// Polls the helpers; once the link is up, configures and permits it.
     /// `Ok(true)` once the link is up and verified.
     async fn negotiate(&mut self) -> Result<bool, EngineError> {
-        let result = self.negotiate_inner().await;
+        let mut result = self.negotiate_inner().await;
         self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
+        if self.sign_in_expired() {
+            result = result.map_err(|error| EngineError::RemoteFailure(late(failure(error))));
+        }
         if result.is_err() {
             self.failed().await?;
         }
@@ -425,6 +428,9 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
 
     async fn negotiate_inner(&mut self) -> Result<bool, EngineError> {
         self.current()?;
+        if self.sign_in_expired() {
+            return Err(EngineError::RemoteFailure(FailureCode::SignInTimedOut));
+        }
         let report = self
             .engine
             .as_mut()

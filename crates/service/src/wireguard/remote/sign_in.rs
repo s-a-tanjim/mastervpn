@@ -16,6 +16,14 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             .is_some_and(|sign_in| sign_in.waiting())
     }
 
+    /// Whether the user has had their time, which counts while the computer
+    /// sleeps. Nothing the server said since is an answer to them.
+    pub(super) fn sign_in_expired(&self) -> bool {
+        self.sign_in
+            .as_ref()
+            .is_some_and(|sign_in| sign_in.expired())
+    }
+
     /// One look at an attempt that is not up yet.
     pub(super) async fn await_sign_in(&mut self) -> Result<(), EngineError> {
         let Some(page) = self.engine.as_mut().and_then(Engine::page) else {
@@ -51,6 +59,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
                 .await?;
             self.routes_checked = Some(tokio::time::Instant::now());
         }
+        // The checks above take time, and nothing opens late.
         if sign_in.expired() {
             return ended(FailureCode::SignInTimedOut);
         }

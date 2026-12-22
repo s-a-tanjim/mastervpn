@@ -195,9 +195,17 @@ impl<C> Handle<C> {
             .await
             .map_err(|_| Error::Unavailable)?;
         // Dropped unanswered when the sign-in ended meanwhile.
-        response
+        let page = response
             .await
-            .map_err(|_| Error::Control(ControlError::StaleChallenge))?
+            .map_err(|_| Error::Control(ControlError::StaleChallenge))??;
+        // Status says that it is open before the caller reads it again.
+        let mut snapshots = self.snapshots.clone();
+        let waits = |snapshot: &ConnectionSnapshot| {
+            let sign_in = snapshot.web_sign_in.as_ref();
+            sign_in.is_some_and(|sign_in| !sign_in.open)
+        };
+        let _ = snapshots.wait_for(|snapshot| !waits(snapshot)).await;
+        Ok(page)
     }
     pub async fn connect(
         &self,
@@ -614,6 +622,7 @@ impl<P: Platform> Executor<P> {
                     // The user signs in while an action runs: tell them, and
                     // how long is left.
                     _ = observation.tick(), if state.sign_in().is_some() && !connected => state.publish(),
+                    _ = window_opened(config.as_deref().and_then(P::sign_in)) => state.publish(),
                     command = commands.recv(), if !closing => {
                         let effect = if let Some(command) = command { state.command(command, P::retry_policy) }
                             else {
@@ -654,6 +663,14 @@ impl<P: Platform> Executor<P> {
                 return state.snapshot();
             }
         }
+    }
+}
+
+/// Pending without a web sign-in.
+async fn window_opened(sign_in: Option<&SignIn>) {
+    match sign_in {
+        Some(sign_in) => sign_in.window_opened().await,
+        None => std::future::pending().await,
     }
 }
 

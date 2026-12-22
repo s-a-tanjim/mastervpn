@@ -67,6 +67,19 @@ def request(uid, command):
     return output
 
 
+def missing(status, protocol):
+    """What this computer lacks for the controller to run `protocol`, or None when it lacks nothing.
+    Any other reason the controller has not to offer it is an error."""
+    if protocol in status["supportedProtocols"]:
+        return None
+    reason = next((entry["reason"] for entry in status["unavailableProtocols"] if entry["protocol"] == protocol), {})
+    if reason.get("kind") == "missingPackages":
+        return f"{protocol} needs {', '.join(reason['packages'])}"
+    if reason.get("kind") == "unsuitableHelper":
+        return f"{protocol} needs a newer {reason['path']}"
+    raise RuntimeError(f"The controller does not offer {protocol}: {reason or 'no reason given'}")
+
+
 def request_connect(uid, command):
     """`request` for a Connect, of which the controller takes one per 500 ms."""
     for _ in range(4):

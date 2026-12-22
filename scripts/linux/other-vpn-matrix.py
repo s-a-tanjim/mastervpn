@@ -548,8 +548,8 @@ def local_network(lab):
     claims = ("~", tunnel["name"].split(".", 1)[1])
     results = {}
 
-    def session(case, full, *arguments):
-        now = connect(lab, full, *arguments)
+    def session(case, full, names, *arguments):
+        now = connect(lab, full, names, *arguments)
         expect(now["phase"] == "connected", f"{case}: Connect gave {now['phase']}, failure {now['failure']}")
 
     def passed(case, found):
@@ -564,14 +564,14 @@ def local_network(lab):
             for routing in ("full", "split"):
                 full = routing == "full"
                 network.advertise()
-                session(routing, full)
+                session(routing, full, [])
                 plain = check_advertised(lab, network, None)
                 passed(f"{routing}: nothing advertised", plain)
                 network.advertise(*claims)
                 time.sleep(6)  # Past the next full check.
                 passed(f"{routing}: advertised during the session", check_advertised(lab, network, plain))
                 disconnect()
-                session(routing, full)
+                session(routing, full, [])
                 passed(f"{routing}: advertised before Connect", check_advertised(lab, network, plain))
                 disconnect()
             # The map decides: its tunnel name stays with the tunnel's server, its direct one never goes there.

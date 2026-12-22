@@ -955,6 +955,9 @@ mod sign_in {
     struct Waiting {
         page: Result<SignInPage, PageRefusal>,
         up: Rc<Cell<bool>>,
+        /// The computer sleeps past this sign-in's end during a poll, which
+        /// then finds that the server refused.
+        sleeps_through: Option<Arc<SignIn>>,
     }
 
     impl Engine for Waiting {
@@ -962,6 +965,12 @@ mod sign_in {
             Ok(Vec::new())
         }
         async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
+            if let Some(sign_in) = &self.sleeps_through {
+                sign_in.sleep(Duration::from_secs(301));
+                return Err(EngineError::RemoteFailure(
+                    FailureCode::AuthenticationRejected,
+                ));
+            }
             Ok(self.up.get().then(anyconnect_report))
         }
         async fn stop(&mut self) {}
@@ -1016,6 +1025,7 @@ mod sign_in {
         let engine = Waiting {
             page,
             up: up.clone(),
+            sleeps_through: None,
         };
         host.start(engine).await.unwrap();
         (host, up)
@@ -1105,17 +1115,41 @@ mod sign_in {
     }
 
     #[tokio::test]
-    async fn an_expired_sign_in_ends_the_attempt() {
-        let directory = Directory::new();
-        let sign_in = sites();
-        let (mut host, _) = waiting(&directory, Ok(page()), Some(sign_in.clone())).await;
-        assert!(!host.negotiate().await.unwrap());
-        sign_in.sleep(Duration::from_secs(301));
-        assert_eq!(
-            host.negotiate().await,
-            Err(EngineError::RemoteFailure(FailureCode::SignInTimedOut))
-        );
-        assert!(!sign_in.waiting());
-        host.reconcile(true).await.unwrap();
+    async fn an_expired_sign_in_ends_the_attempt_whatever_the_server_said() {
+        enum Found {
+            Nothing,
+            Accepted,
+            RefusedMeanwhile,
+            GuardBroken,
+        }
+        for (found, expected) in [
+            (Found::Nothing, FailureCode::SignInTimedOut),
+            (Found::Accepted, FailureCode::SignInTimedOut),
+            (Found::RefusedMeanwhile, FailureCode::SignInTimedOut),
+            (Found::GuardBroken, FailureCode::ProtectionLost),
+        ] {
+            let directory = Directory::new();
+            let sign_in = sites();
+            let (mut host, up) = waiting(&directory, Ok(page()), Some(sign_in.clone())).await;
+            assert!(!host.negotiate().await.unwrap());
+            if !matches!(found, Found::RefusedMeanwhile) {
+                sign_in.sleep(Duration::from_secs(301));
+            }
+            match found {
+                Found::Nothing => {}
+                Found::Accepted => up.set(true),
+                Found::RefusedMeanwhile => {
+                    host.engine.as_mut().unwrap().sleeps_through = Some(sign_in.clone());
+                }
+                Found::GuardBroken => host.backend.fail_at = Some("block_guard"),
+            }
+            assert_eq!(
+                host.negotiate().await.map_err(super::super::failure),
+                Err(expected)
+            );
+            assert!(!sign_in.waiting());
+            host.backend.fail_at = None;
+            host.reconcile(true).await.unwrap();
+        }
     }
 }

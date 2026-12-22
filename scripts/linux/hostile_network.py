@@ -10,6 +10,7 @@ The advertised DNS server answers every name with 192.0.2.66. The same address
 exists behind the tunnel too, so a query to it is seen whichever way it goes.
 """
 import ipaddress
+import json
 from pathlib import Path
 import select
 import shutil
@@ -130,7 +131,25 @@ def advertisement(domains):
     return message
 
 
+def can_send(links):
+    """Whether a link of `ip -j -6 addr` has a link-local address that is past duplicate detection."""
+    return any(address.get("scope") == "link" and not address.get("tentative") for link in links
+               for address in link.get("addr_info", []))
+
+
+def wait_until_ready():
+    """The link has no address to send from before its other end is up."""
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        shown = subprocess.run(["ip", "-j", "-6", "addr", "show", "dev", PEER], capture_output=True, text=True, check=True)
+        if can_send(json.loads(shown.stdout or "[]")):
+            return
+        time.sleep(0.1)
+    sys.exit(f"{PEER} got no link-local address")
+
+
 def advertise(domains):
+    wait_until_ready()
     index = socket.if_nametoindex(PEER)
     with socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6) as stream:
         stream.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)

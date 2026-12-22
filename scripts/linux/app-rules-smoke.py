@@ -125,10 +125,10 @@ def dns_answer(query, address):
     return header + question + record
 
 
-def serve_exit(name):
+def serve_exit(name, dns):
     resource.setrlimit(resource.RLIMIT_NOFILE, (8192, 8192))
     chooser = selectors.DefaultSelector()
-    for port in (53, *PORTS):
+    for port in ((53, *PORTS) if dns else PORTS):
         for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             server = socket.socket(socket.AF_INET6, kind)
             server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
@@ -785,6 +785,10 @@ def peer(action):
     expect(done.returncode == 0, f"{PEER_SCRIPT.name} {action}: {(WORK / 'peer.log').read_text()[-400:]}")
 
 
+# The profiles of remote-access-smoke.py, and what the controller calls their protocols.
+ENGINES = {"ikev2-eap": "IKEv2", "l2tp": "L2TP", "pptp": "PPTP", "openvpn": "OpenVPN"}
+
+
 def engine_requests():
     """{engine: request(mode, full)}"""
     spec = importlib.util.spec_from_file_location("remote_access_smoke", HERE / "remote-access-smoke.py")
@@ -800,7 +804,7 @@ def engine_requests():
                               "destinations": ["0.0.0.0/0"] if full else [PEER_INSIDE], "appRules": mode, **extra}}
 
     found = {name: command("connectRemoteAccess", *remote.PROFILES[name](), {"allowLegacyCrypto": True})
-             for name in ("ikev2-eap", "l2tp", "pptp")}
+             for name in ENGINES if name != "openvpn"}
     client = remote.PEER / "openvpn-client.ovpn"
     if client.exists():
         found["openvpn"] = command("connectOpenVpn", client.read_text(), remote.USER, remote.PASSWORD, {"remote": 0})
@@ -847,7 +851,8 @@ def peer_servers():
     run("ip", "route", "del", *route)
     try:
         peer("up")
-        Exit("internet", "rainet")
+        # That network has a DNS server of its own, on the same port.
+        Exit("internet", "rainet", "--no-dns")
         WIRES.links |= {"uplink": PEER_UPLINK, "other": PEER_CARRIER}
         yield
     finally:
@@ -869,6 +874,9 @@ def case_engines():
         if "openvpn" not in engines:
             row("engines.openvpn", "SKIP", "needs the package openvpn")
         for name, command in engines.items():
+            if lacks := ipc_client.missing(status(), ENGINES[name]):
+                row(f"engines.{name}", "SKIP", lacks)
+                continue
             establish(command("direct", True), "direct")
             if name != "openvpn":
                 helpers_are_confined(f"engines.{name}.helpers")
@@ -1027,10 +1035,10 @@ DESKTOP_TESTS = SERVICE_TESTS = None
 class Exit:
     """An exit's servers, and how much each ended connection carried."""
 
-    def __init__(self, name, space):
+    def __init__(self, name, space, *options):
         self.ended = {}
         self.process = subprocess.Popen(["ip", "netns", "exec", space, sys.executable, "-I",
-                                         str(PROGRAM / "app-rules-smoke.py"), "exit", name], stdout=subprocess.PIPE, text=True)
+                                         str(PROGRAM / "app-rules-smoke.py"), "exit", name, *options], stdout=subprocess.PIPE, text=True)
         EXITS[name] = self
         expect(select.select([self.process.stdout], [], [], 20)[0] and "ready" in self.process.stdout.readline(),
                f"The servers behind the {name} did not start")
@@ -1167,12 +1175,14 @@ def main():
     commands.add_parser("clean")
     # The harness's own processes.
     commands.add_parser("application")
-    commands.add_parser("exit").add_argument("name")
+    serving = commands.add_parser("exit")
+    serving.add_argument("name")
+    serving.add_argument("--no-dns", action="store_true")
     options = parser.parse_args()
     if options.command == "application":
         return serve_application()
     if options.command == "exit":
-        return serve_exit(options.name)
+        return serve_exit(options.name, not options.no_dns)
     if options.command == "list":
         print("\n".join(f"{name:<12} {case.__doc__}" for name, case in CASES.items()))
         return 0

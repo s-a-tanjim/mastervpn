@@ -2,6 +2,7 @@
 //! Nothing opens before the user asks for it: until then, and after it ends,
 //! the guard is the attempt's ordinary one.
 use super::*;
+use crate::sign_in::late;
 use mastervpn_core::openvpn::web_sign_in::{PageRefusal, SignInRequest};
 
 /// A server names the page at once after it says to wait.
@@ -14,6 +15,15 @@ fn ended(code: FailureCode) -> EngineError {
 impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, EngineError>>
     Session<S, B, F>
 {
+    /// Fails once the user has had their time, which counts while the computer
+    /// sleeps. Nothing the server said since is an answer to them.
+    pub(super) fn in_time(&self) -> Result<(), EngineError> {
+        match &self.sign_in {
+            Some(sign_in) if sign_in.expired() => Err(ended(FailureCode::SignInTimedOut)),
+            _ => Ok(()),
+        }
+    }
+
     /// One look at an attempt the server holds.
     pub(super) async fn await_sign_in(&mut self) -> Result<EngineObservation, EngineError> {
         let Some(sign_in) = self.sign_in.clone() else {
@@ -48,9 +58,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 }
             }
         }
-        if sign_in.expired() {
-            return Err(ended(FailureCode::SignInTimedOut));
-        }
+        // The checks above take time, and nothing opens late.
+        self.in_time()?;
         if let Some(request) = sign_in.requested() {
             if !request.open {
                 self.host.current()?;
@@ -86,6 +95,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         result: Result<Event, FailureCode>,
     ) -> Result<Event, FailureCode> {
         let waited = self.signing_in.take().is_some();
+        let in_time = self.in_time().is_ok();
         self.close_sign_in().await.map_err(|error| {
             crate::log_error!(
                 "firewall",
@@ -94,6 +104,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             FailureCode::PolicyVerificationFailed
         })?;
         match result {
+            Err(code) if !in_time => Err(late(code)),
             Err(FailureCode::AuthenticationRejected) if waited => Err(FailureCode::SignInRejected),
             result => result,
         }

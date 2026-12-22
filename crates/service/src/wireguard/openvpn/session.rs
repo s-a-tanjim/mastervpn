@@ -115,6 +115,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     }
 
     async fn progress_inner(&mut self) -> Result<EngineObservation, EngineError> {
+        self.in_time()?;
         let raw = self
             .host
             .engine

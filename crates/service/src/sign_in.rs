@@ -5,7 +5,10 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use crate::{clock::boot_time, executor::Error};
 use mastervpn_core::{
-    connection::{ControlError, model::WebSignInStatus},
+    connection::{
+        ControlError,
+        model::{FailureCode, WebSignInStatus},
+    },
     domain::DomainPattern,
     openvpn::web_sign_in::{MAX_WINDOW, ProviderError, SignInPage, covers, providers},
 };
@@ -13,7 +16,7 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 type Reply = oneshot::Sender<Result<SignInPage, Error>>;
 
@@ -28,6 +31,8 @@ pub(crate) struct SignIn {
     limit: Duration,
     usual: Duration,
     waiting: Mutex<Option<Waiting>>,
+    /// Tells the executor that the window opened, so Status says so at once.
+    window: Notify,
 }
 
 struct Waiting {
@@ -94,6 +99,7 @@ impl SignIn {
             limit,
             usual: attempt.min(limit),
             waiting: Mutex::default(),
+            window: Notify::new(),
         })
     }
 
@@ -188,11 +194,29 @@ impl SignIn {
         })
     }
 
+    /// Returns when a window opened since the last call.
+    pub async fn window_opened(&self) {
+        self.window.notified().await
+    }
+
     pub fn opened(&self, reply: Reply) {
         if let Some(waiting) = self.state().as_mut() {
             waiting.open = true;
+            self.window.notify_one();
             let _ = reply.send(Ok(waiting.page.clone()));
         }
+    }
+}
+
+/// What an attempt that ended with `code` after the sign-in's end failed of.
+/// The user was too late, whatever the server or the engine said since; only a
+/// guard or a cleanup that failed matters more.
+pub(crate) fn late(code: FailureCode) -> FailureCode {
+    match code {
+        FailureCode::PolicyVerificationFailed
+        | FailureCode::ProtectionLost
+        | FailureCode::CleanupIncomplete => code,
+        _ => FailureCode::SignInTimedOut,
     }
 }
 

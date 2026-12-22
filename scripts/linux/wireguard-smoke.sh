@@ -512,11 +512,14 @@ case $(< "$workdir/conflict.error") in
 esac
 [[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Conflicting policy created device intent.'
 ip -n mvpn-client rule del priority 9000 table main
-# Another link's catch-all routing domain is rejected without replacing its DNS.
+# Another VPN's catch-all routing domain is rejected without replacing its DNS.
+# The local network's own is not: the dummy link is of a kind no network card has.
 # More specific search/routing domains are accepted: the guard blocks their
 # off-tunnel queries.
-ip netns exec mvpn-client resolvectl dns lan0 192.0.2.2
-ip netns exec mvpn-client resolvectl domain lan0 '~.'
+ip -n mvpn-client link add othervpn type dummy
+ip -n mvpn-client link set othervpn up
+ip netns exec mvpn-client resolvectl dns othervpn 192.0.2.2
+ip netns exec mvpn-client resolvectl domain othervpn '~.'
 dns_conflict=0
 timeout 15s ip netns exec mvpn-client "$binary" wireguard-lab < "$workdir/client.conf" \
   > "$workdir/conflict.log" 2> "$workdir/conflict.error" || dns_conflict=$?
@@ -525,12 +528,12 @@ case $(< "$workdir/conflict.error") in
   "Another interface's DNS servers answer every name"*) ;;
   *) fail 'Resolver preflight failed for an unexpected reason.' ;;
 esac
-case $(ip netns exec mvpn-client resolvectl dns lan0) in
+case $(ip netns exec mvpn-client resolvectl dns othervpn) in
   *192.0.2.2*) ;;
-  *) fail 'Ordinary-link DNS was changed.' ;;
+  *) fail "The other VPN's DNS was changed." ;;
 esac
 [[ ! -e /run/mastervpn-wireguard-lab/device.json ]] || fail 'Resolver conflict created device intent.'
-ip netns exec mvpn-client resolvectl revert lan0
+ip -n mvpn-client link del othervpn
 timeout 5s ip netns exec mvpn-client ping -4 -c 1 -W 2 203.0.113.9
 timeout 5s ip netns exec mvpn-client ping -6 -c 1 -W 2 2001:db8:200::9
 dns_query 192.0.2.2

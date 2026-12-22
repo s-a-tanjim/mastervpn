@@ -21,6 +21,8 @@ if [[ ${1:-} != --isolated ]]; then
   binary=$(readlink -f -- "${1:-target/openvpn/openvpn_guard_lab}")
   service=$(readlink -f -- "${2:-target/debug/mastervpn-service}")
   [[ -x $binary && -x $service ]] || fail 'Build the OpenVPN lab and ordinary service first.'
+  # A packaged build finds its engine only beside itself.
+  problem=$("$service" --build-info 2>&1 >/dev/null) || fail "$service does not start here: ${problem:-no reason given}. See docs/development.md for the build to pass."
   script=$(readlink -f -- "${BASH_SOURCE[0]}")
   exec unshare --net --mount --propagation private --fork /bin/bash "$script" \
     --isolated "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "$binary" "$service"
@@ -29,7 +31,7 @@ fi
 [[ $(readlink /proc/self/ns/net) != "$2" && $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]] || fail 'Network namespace isolation failed.'
 [[ $(readlink /proc/self/ns/mnt) != "$3" && $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]] || fail 'Mount namespace isolation failed.'
 binary=$4 service=$5
-root=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")/../..")
+scripts=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")")
 mount --make-rprivate /
 mount -t tmpfs -o mode=0755,nosuid,nodev,noexec mastervpn-openvpn-session /run
 workdir=$(mktemp -d /run/mastervpn-openvpn-session.XXXXXX)
@@ -159,7 +161,7 @@ for _ in {1..100}; do
 done
 [[ $resolver_ready == true ]] || fail 'The private resolver did not become ready.'
 
-ip netns exec mvovpn-server python3 "$root/scripts/linux/dns-fixture.py" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" --names "$workdir/dns.names" > "$workdir/dns.log" 2>&1 &
+ip netns exec mvovpn-server python3 "$scripts/dns-fixture.py" serve "$workdir/dns.ready" --counts "$workdir/dns.counts" --names "$workdir/dns.names" > "$workdir/dns.log" 2>&1 &
 dns_pid=$!
 for _ in {1..100}; do
   [[ -f $workdir/dns.ready ]] && break
@@ -167,7 +169,7 @@ for _ in {1..100}; do
   sleep 0.1
 done
 [[ -f $workdir/dns.ready ]] || fail 'The private DNS fixture did not become ready.'
-python3 "$root/scripts/linux/openvpn-session-smoke.py" "$binary" "$service" "$workdir" &
+python3 "$scripts/openvpn-session-smoke.py" "$binary" "$service" "$workdir" &
 runner_pid=$!
 wait "$runner_pid"
 runner_pid=

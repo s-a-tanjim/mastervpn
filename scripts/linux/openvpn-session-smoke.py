@@ -28,7 +28,7 @@ SPLIT = ['10.200.0.0/24', 'fdc0:200::/64', '203.0.113.9/32', '2001:db8:200::9/12
 UNSELECTED = '198.18.0.0'
 PROTOCOLS = [('udp4', 'udp4', UNDERLAY[0]), ('tcp4-client', 'tcp4-server', UNDERLAY[0]),
              ('udp6', 'udp6', UNDERLAY[1]), ('tcp6-client', 'tcp6-server', UNDERLAY[1])]
-ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS = Path(__file__).resolve().parent
 LIBC = ctypes.CDLL(None, use_errno=True)
 LIBC.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
 LIBC.prctl.restype = ctypes.c_int
@@ -114,7 +114,7 @@ def server_config(directory, protocol, full, negative=None, authentication=None,
     if authentication:
         require(authentication in auth_fixture.MODES, 'Invalid authentication fixture.')
         command = ' '.join(quoted(part) for part in (
-            '/usr/bin/python3', ROOT / 'scripts/linux/openvpn_auth_fixture.py', directory / 'authentication', authentication))
+            '/usr/bin/python3', SCRIPTS / 'openvpn_auth_fixture.py', directory / 'authentication', authentication))
         options += ['script-security 2', f'tmp-dir {quoted(directory / "authentication")}',
                     f'auth-user-pass-verify {quoted(command)} via-file']
     return '\n'.join(options) + '\n'
@@ -241,7 +241,7 @@ def ping(address, blocked=False, interface=None):
 
 
 def query(server, *, blocked=False, tcp=False, port=53, record='A', check=True):
-    args = CLIENT + ['python3', str(ROOT / 'scripts/linux/dns-fixture.py'), 'query', server,
+    args = CLIENT + ['python3', str(SCRIPTS / 'dns-fixture.py'), 'query', server,
                      '--port', str(port), '--record', record]
     if blocked:
         args.append('--blocked')

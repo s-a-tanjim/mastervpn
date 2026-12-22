@@ -130,7 +130,7 @@ class Session:
         for address in lab.DNS:
             lab.wait_for(self.server, lambda: lab.run(*lab.CLIENT, 'ping', '-c', '1', '-W', '1', address, check=False, timeout=3).returncode == 0, seconds=10)
         if self.proxy_mode:
-            fixture = lab.ROOT / 'scripts/linux/openvpn_proxy_fixture.py'
+            fixture = lab.SCRIPTS / 'openvpn_proxy_fixture.py'
             self.proxy = lab.start(lab.SERVER + ['python3', str(fixture), self.proxy_mode, lab.UNDERLAY[0], str(self.proxy_state)],
                                    directory / f'{self.label}-proxy.log')
             lab.wait_for(self.proxy, self.proxy_state.exists, seconds=10)

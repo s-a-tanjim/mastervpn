@@ -16,7 +16,13 @@ PROG_QUERY, SOCK_CREATE = 16, 2
 
 
 def listed(*command):
-    return json.loads(subprocess.run(["ip", "-j", *map(str, command)], capture_output=True, text=True).stdout or "[]")
+    done = subprocess.run(["ip", "-j", *map(str, command)], capture_output=True, text=True)
+    # Some versions still print half a list for a table that is not there.
+    if "FIB table does not exist" in done.stderr:
+        return []
+    if done.returncode:
+        raise RuntimeError(f"ip {' '.join(map(str, command))}: {done.stderr.strip()}")
+    return json.loads(done.stdout or "[]")
 
 
 def attached(cgroup):

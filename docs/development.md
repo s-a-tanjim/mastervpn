@@ -150,7 +150,7 @@ sudo bash scripts/linux/openvpn-guard-smoke.sh target/openvpn/openvpn_guard_lab
 sudo bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-service
 ```
 
-`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one, and `sign-in` its web sign-in cases. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
+`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one, and `sign-in` its web sign-in cases. Their lockdown case is skipped unless the service has `openvpn-native`: build it with `MASTERVPN_OPENVPN_LIB_DIR=$PWD/target/openvpn` and without `MASTERVPN_OPENVPN_RPATH`. The packaged build (`target/network`) finds its engine only beside itself, so from there it does not start. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
 
 **Desktop end to end.** Drives a `linux-lab` desktop under Xvfb through `tauri-driver` against the WireGuard harness's peer: import, connect, disconnect, then controller kill and Restore networking. `MASTERVPN_DESKTOP_ARTIFACTS` keeps screenshots and the driver log.
 
@@ -166,6 +166,8 @@ sudo env MASTERVPN_DESKTOP=target/debug/mastervpn-desktop MASTERVPN_TAURI_DRIVER
 ```sh
 sudo bash scripts/linux/openvpn-live-smoke.sh target/openvpn/openvpn_guard_lab profile.ovpn [--allow-legacy-crypto] [--dual-stack]
 ```
+
+**The installed controller.** The harnesses below test the [package](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone). Give each lab build `--build-id $(git log -1 --format=%ct.%h)`, so that it upgrades the one before; without it `apt` needs `--reinstall`.
 
 **Other VPN software.** Runs the installed controller beside a tailnet of the VM's own (headscale, no account) and beside a plain WireGuard interface. `up --firewall nftables` runs the client's Tailscale in its other firewall mode. `dns override` makes the tailnet answer every name, which must refuse Connect; `dns split` undoes it. The output directory must be root's. `--probes` tries to send something outside a full tunnel by way of tailscaled or its mark and prints `LEFT` or `HELD` for each; it needs `dns doh` first. `--local-network` needs `network-manager` installed and joins a network whose router advertises itself for every name, before Connect and during a session; it prints how long each lookup took.
 

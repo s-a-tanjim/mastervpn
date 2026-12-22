@@ -6,11 +6,15 @@ import json
 from pathlib import Path
 import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
+import app_leftovers
+import hostile_network
+import ipc_client
 from lab_capture import Packet
 import openconnect_cases
 import router_cases
@@ -28,6 +32,7 @@ def load(name, file):
 
 smoke = load("smoke", "remote-access-smoke.py")
 sso_peer = load("sso_peer", "anyconnect-sso-peer.py")
+independent_peer = load("independent_peer", "independent-peer.py")
 
 NETWORK = split_dns.NETWORK
 
@@ -74,6 +79,83 @@ class Profiles(unittest.TestCase):
     def test_only_wireguard_takes_its_dns_from_the_profile(self):
         self.assertIn("\nDNS = fdc0:200::2\n", split_dns.with_dns(smoke, "wireguard", "fdc0:200::2"))
         self.assertEqual(split_dns.with_dns(smoke, "openvpn", "fdc0:200::2"), smoke.PROFILES["openvpn"]()[0])
+
+
+class Missing(unittest.TestCase):
+    """What this computer lacks is a SKIP with the reason; anything else the controller refuses is not."""
+
+    STATUS = {"supportedProtocols": ["WireGuard", "IKEv2"], "unavailableProtocols": [
+        {"protocol": "AnyConnect", "reason": {"kind": "missingPackages", "packages": ["openconnect"]}},
+        {"protocol": "SSTP", "reason": {"kind": "unsuitableHelper", "path": "/usr/sbin/pppd"}},
+        {"protocol": "PPTP", "reason": {"kind": "untrustedHelper", "path": "/usr/sbin/pptp"}}]}
+
+    def test_a_program_this_computer_lacks(self):
+        self.assertIsNone(ipc_client.missing(self.STATUS, "IKEv2"))
+        self.assertEqual(ipc_client.missing(self.STATUS, "AnyConnect"), "AnyConnect needs openconnect")
+        self.assertIn("/usr/sbin/pppd", ipc_client.missing(self.STATUS, "SSTP"))
+        for protocol in ("PPTP", "L2TP"):
+            with self.subTest(protocol=protocol), self.assertRaises(RuntimeError):
+                ipc_client.missing(self.STATUS, protocol)
+
+    def test_each_profile_is_a_protocol_of_the_controller(self):
+        names = {smoke.controllers_name(name) for name in smoke.PROFILES}
+        self.assertEqual(names, {"WireGuard", "OpenVPN", "IKEv2", "L2TP", "PPTP", "SSTP", "AnyConnect"})
+
+    def test_a_profile_without_its_server_or_its_program_is_skipped(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(smoke, "PEER", Path(directory)), \
+                mock.patch.object(smoke, "controller", lambda: self.STATUS):
+            for protocol in ("wireguard", "openvpn", "openvpn-tcp", "anyconnect", "anyconnect-dtls", "anyconnect-cert"):
+                with self.subTest(protocol=protocol), self.assertRaisesRegex(smoke.Skip, f"has no {protocol}"):
+                    smoke.needs(protocol)
+            (Path(directory) / "wg-client.conf").touch()
+            (Path(directory) / "ocserv").mkdir()
+            smoke.needs("wireguard")
+            smoke.needs("ikev2-psk")
+            with self.assertRaisesRegex(smoke.Skip, "needs openconnect"):
+                smoke.needs("anyconnect")
+
+    def test_a_skipped_case_is_no_failure_and_does_not_run(self):
+        ran = []
+        with mock.patch.object(smoke, "status", lambda: {"phase": "disconnected"}), \
+                mock.patch.object(smoke, "needs", side_effect=smoke.Skip("no program")), \
+                mock.patch.dict(smoke.CASES, {"connect": ran.append}), mock.patch("builtins.print") as said:
+            self.assertEqual(smoke.run(["ikev2-psk"], ["connect"]), 0)
+        self.assertEqual(ran, [])
+        said.assert_called_with("SKIP ikev2-psk/connect: no program", flush=True)
+
+    def test_the_browser_sign_in_needs_its_library(self):
+        with mock.patch.object(openconnect_cases.importlib.util, "find_spec", lambda _: None), \
+                self.assertRaisesRegex(smoke.Skip, "python3-cryptography"):
+            openconnect_cases.case_browser_sign_in(smoke, "anyconnect")
+
+    def test_servers_that_are_not_ours_need_qemu(self):
+        with mock.patch.object(independent_peer.shutil, "which", lambda program: program != "qemu-system-x86_64" or None), \
+                mock.patch.object(independent_peer, "VM", False), \
+                self.assertRaisesRegex(independent_peer.servers.Unavailable, "qemu-system-x86_64"):
+            independent_peer.up("chr", "openwrt")
+
+
+class Leftovers(unittest.TestCase):
+    def listed(self, *result):
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], *result)):
+            return app_leftovers.listed("-4", "route", "show", "table", 1)
+
+    def test_a_table_that_is_not_there_is_empty_and_no_other_error_is(self):
+        self.assertEqual(self.listed(2, "[", "Error: ipv4: FIB table does not exist.\nDump terminated\n"), [])
+        self.assertEqual(self.listed(0, "", ""), [])
+        self.assertEqual(self.listed(0, '[{"dst": "default"}]', ""), [{"dst": "default"}])
+        with self.assertRaises(RuntimeError):
+            self.listed(1, "", "Cannot open netlink socket")
+
+
+class HostileNetwork(unittest.TestCase):
+    def test_it_sends_once_its_link_local_address_is_its_own(self):
+        global_address = {"local": "2001:db8:77::1", "scope": "global"}
+        link_local = {"local": "fe80::1", "scope": "link"}
+        for addresses, ready in (([], False), ([global_address], False), ([{**link_local, "tentative": True}], False),
+                                 ([global_address, link_local], True)):
+            with self.subTest(addresses=addresses):
+                self.assertEqual(hostile_network.can_send([{}, {"addr_info": addresses}]), ready)
 
 
 class OwnNetwork(unittest.TestCase):
@@ -128,6 +210,20 @@ class Neighbour(unittest.TestCase):
 
 
 class AppRules(unittest.TestCase):
+    def test_the_exit_leaves_the_dns_port_to_the_networks_own_server(self):
+        app_rules = load("app_rules_smoke", "app-rules-smoke.py")
+        for dns in (True, False):
+            bound = []
+            made = mock.MagicMock()
+            made.return_value.bind.side_effect = lambda address: bound.append(address[1])
+            with mock.patch.object(app_rules.socket, "socket", made), mock.patch.object(app_rules.resource, "setrlimit"), \
+                    mock.patch.object(app_rules.selectors, "DefaultSelector") as selector, mock.patch("builtins.print"):
+                selector.return_value.select.side_effect = KeyboardInterrupt
+                with self.assertRaises(KeyboardInterrupt):
+                    app_rules.serve_exit("internet", dns)
+            self.assertEqual(53 in bound, dns)
+            self.assertLessEqual(set(app_rules.PORTS), set(bound))
+
     def test_the_engines_case_loads_this_runner(self):
         spec = importlib.util.spec_from_file_location("app_rules_smoke", Path(__file__).with_name("app-rules-smoke.py"))
         app_rules = importlib.util.module_from_spec(spec)
@@ -135,7 +231,7 @@ class AppRules(unittest.TestCase):
         self.addCleanup(sys.modules.pop, "remote_access_smoke", None)
         with mock.patch.object(Path, "read_text", return_value="pem"):
             requests = app_rules.engine_requests()
-        self.assertLessEqual({"ikev2-eap", "l2tp", "pptp"}, set(requests))
+        self.assertEqual({*requests, "openvpn"}, set(app_rules.ENGINES))
         self.assertEqual(requests["pptp"]("direct", True)["configuration"]["appRules"], "direct")
 
 

@@ -185,6 +185,9 @@ async fn a_page_opens_only_for_its_owner_its_host_and_an_approved_site() {
             ));
             let page = attempt.open(1000, host, true).await.unwrap();
             assert_eq!(page.url(), URL);
+            // Status says so once the caller has the page.
+            let snapshot = attempt.handle.snapshots.borrow().clone();
+            assert!(snapshot.web_sign_in.is_some_and(|status| status.open));
             assert_eq!(attempt.names().unwrap(), ["idp.example", host]);
             // Again: the same page, without another window or approval.
             attempt.open(1000, host, false).await.unwrap();
@@ -289,6 +292,62 @@ async fn every_other_ending_has_its_reason_closes_the_window_and_is_not_repeated
                     let mut engine = attempt.engine.borrow_mut();
                     engine.snapshot.failure = failure;
                     engine.snapshot.phase = 4;
+                }
+                assert_eq!(attempt.failed().await, Some(expected));
+            },
+        )
+        .await;
+    }
+}
+
+/// What the user finds after the computer slept past the end, or just not.
+#[tokio::test(start_paused = true)]
+async fn after_its_end_a_sign_in_timed_out_whatever_the_server_said() {
+    enum Found {
+        PageGone,
+        PageGoneMeanwhile,
+        Failure(u32),
+        Accepted,
+    }
+    for (slept, found, expected) in [
+        (61, Found::PageGone, FailureCode::SignInTimedOut),
+        (0, Found::PageGoneMeanwhile, FailureCode::SignInTimedOut),
+        (61, Found::Failure(2), FailureCode::SignInTimedOut),
+        (61, Found::Failure(13), FailureCode::SignInTimedOut),
+        (61, Found::Accepted, FailureCode::SignInTimedOut),
+        (0, Found::PageGone, FailureCode::SignInUnsupported),
+        (30, Found::Failure(2), FailureCode::SignInRejected),
+        (30, Found::Failure(13), FailureCode::SignInRejected),
+    ] {
+        held(
+            Some(&["*.example.com"]),
+            asks(&format!("WEB_AUTH::{URL}"), 60),
+            async |attempt| {
+                attempt.waiting().await;
+                attempt
+                    .open(1000, "login.example.com", false)
+                    .await
+                    .unwrap();
+                // The server names no other page for longer than we wait for one.
+                tokio::time::advance(Duration::from_secs(11)).await;
+                let sign_in = attempt.sign_in.clone().unwrap();
+                sign_in.sleep(Duration::from_secs(slept));
+                {
+                    let mut engine = attempt.engine.borrow_mut();
+                    match found {
+                        Found::PageGone => engine.sign_in = SignInOffer::default(),
+                        Found::PageGoneMeanwhile => engine.sleeps_through = Some(sign_in),
+                        Found::Failure(code) => {
+                            engine.snapshot.failure = code;
+                            engine.snapshot.phase = 4;
+                        }
+                        Found::Accepted => {
+                            let target = configuration().target().unwrap();
+                            engine.tun_offer = tun_offer(&target);
+                            engine.auth_state = 0;
+                            engine.sign_in = SignInOffer::default();
+                        }
+                    }
                 }
                 assert_eq!(attempt.failed().await, Some(expected));
             },

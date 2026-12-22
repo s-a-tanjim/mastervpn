@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import hmac
 import http.client
+import importlib.util
 import json
 import os
 import socket
@@ -334,6 +335,8 @@ def ask_for_sign_in(lab, case):
 def case_browser_sign_in(lab, case):
     """The page is out of reach until the user opens it, a stray request does not end the wait, a
     token of another attempt does not sign in, and the right one does; then the window is shut."""
+    if not importlib.util.find_spec("cryptography"):
+        raise lab.Skip("the sign-in page needs python3-cryptography")
     # The window asks the network's own servers for the page, so the lab's must be the only one.
     with split_dns_cases.network_dns(lab, split_dns_cases.NETWORK):
         press = ask_for_sign_in(lab, case)

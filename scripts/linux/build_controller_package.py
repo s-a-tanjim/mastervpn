@@ -64,7 +64,13 @@ def runpaths(path):
     return re.findall(r'\((?:RUNPATH|RPATH)\)\s+Library (?:runpath|rpath): \[(.*)\]', dynamic)
 
 
-def build(binary, output, epoch, openvpn_library=None):
+def package_version(version, revision, build_id=None):
+    """`build_id` tells builds of one version apart; a release has none."""
+    require(build_id is None or re.fullmatch(r'[0-9a-z.]+', build_id), 'A build ID has digits, small letters and dots only.')
+    return f'{version}~{revision}' + (f'+{build_id}' if build_id else '')
+
+
+def build(binary, output, epoch, openvpn_library=None, build_id=None):
     network = openvpn_library is not None
     package_name = NETWORK_PACKAGE if network else PACKAGE
     require(0 <= epoch <= 2**32 - 1, 'SOURCE_DATE_EPOCH must be an unsigned 32-bit timestamp.')
@@ -179,7 +185,7 @@ def build(binary, output, epoch, openvpn_library=None):
  Administrator UID configuration and explicit service start are required.
 '''
         write('DEBIAN/control', f'''Package: {package_name}
-Version: {version}~{NETWORK_REVISION if network else REVISION}
+Version: {package_version(version, NETWORK_REVISION if network else REVISION, build_id)}
 Section: net
 Priority: optional
 Architecture: {architecture}
@@ -216,10 +222,12 @@ def main():
     parser.add_argument('output', type=Path, help='new .deb path; existing files are refused')
     parser.add_argument('--openvpn-library', type=Path,
                         help='libmastervpn_openvpn.so; builds the networking controller package')
+    parser.add_argument('--build-id',
+                        help='added to the package version, so that a newer build upgrades an older one of the same version')
     args = parser.parse_args()
     try:
         build(args.binary, args.output.absolute(), int(os.environ.get('SOURCE_DATE_EPOCH', '0')),
-              args.openvpn_library)
+              args.openvpn_library, args.build_id)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f'Controller package build failed: {error}\n')
     print(f'Built {args.output}; nothing was installed or started.')
