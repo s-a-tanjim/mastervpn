@@ -93,6 +93,14 @@ class NetworkArchive(unittest.TestCase):
         self.assertIn('pub const ACTION: &str = "app.mastervpn.network-control";', source)
         self.assertNotIn('etc/mastervpn/controller.env', self.files)
         self.assertNotIn('conffiles', self.control)
+        # Editing this computer's connections always takes an administrator
+        # at the active local session.
+        edit = text[text.index('<action id="app.mastervpn.host-network">'):]
+        for default in ('<allow_any>no<', '<allow_inactive>no<', '<allow_active>auth_admin_keep<'):
+            self.assertIn(default, edit)
+        self.assertIn('const HOST_ACTION: &str = "app.mastervpn.host-network";', source)
+        desktop = (package.ROOT / 'apps/desktop/src-tauri/src/host_edit.rs').read_text()
+        self.assertIn('const ACTION: &str = "app.mastervpn.host-network";', desktop)
 
     def test_maintainer_scripts_start_the_service_and_stop_it_only_when_idle(self):
         for name in package.SCRIPTS:

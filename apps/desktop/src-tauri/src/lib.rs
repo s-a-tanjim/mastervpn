@@ -5,6 +5,7 @@ mod diagnostics;
 mod direct;
 #[cfg(test)]
 mod edit_tests;
+mod host_edit;
 mod host_network;
 #[cfg(test)]
 mod import_tests;
@@ -623,6 +624,14 @@ pub fn run() {
             direct_network,
             direct_statistics,
             host_network::host_network,
+            host_edit::unlock_host_network,
+            host_edit::lock_host_network,
+            host_edit::host_network_state,
+            host_edit::preview_host_network,
+            host_edit::apply_host_network,
+            host_edit::keep_host_network,
+            host_edit::revert_host_network,
+            host_edit::restore_host_network,
             controller_logs,
             connect_profile,
             wireguard_connection_options,

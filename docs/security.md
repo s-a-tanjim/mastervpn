@@ -8,6 +8,7 @@ MasterVPN is in early development and has had no independent security review. Do
 | --- | --- |
 | Who may control the service | [Linux](linux-controller.md#authorization-and-protocol), [Windows](windows.md#authorization), [macOS](macos.md#authorization) |
 | Leak guard, routes, recovery | [Linux](ARCHITECTURE.md#3-what-the-controller-changes-in-order), [Windows](windows.md#traffic-guard-wfp), [macOS](macos.md#guard) |
+| Edits of this computer's network | [host network](host-network.md) (HST) |
 | DNS, split DNS, domain rules | [overview](ARCHITECTURE.md#7-dns-and-domain-rules), [rules and limits](linux-controller.md#domain-rules) |
 | Connection states, retry, sign-in prompts | [states](ARCHITECTURE.md#5-connection-states), [health checks](linux-controller.md#health-checks) |
 | What a profile may contain | [WireGuard](compatibility.md#wireguard-subset), [OpenVPN](openvpn-import.md#accepted-configuration), [IKEv2, L2TP, PPTP](remote-access.md#profiles) |
@@ -39,6 +40,7 @@ Stated only here:
 - **No client code check** (IPC-3, MAC-1). Windows has no signing certificate, so the service decides by console session, user and integrity level. macOS checks the caller's code only when the build sets a requirement.
 - **Shared OpenVPN CAs** (CRY-1). Without `verify-x509-name`, any server certificate the profile's CA issued is accepted, so another server of that CA can stand in for the chosen one.
 - **Imitated trusted networks** (APP-7). Someone who can connect this computer to a wired network whose gateway has the hardware address of a trusted one, or who knows a trusted Wi-Fi network's password and copies that address, keeps automatic connections off and ends a running one.
+- **An unlocked desktop** (HST-2). For up to 5 minutes the app's window can change this computer's routes and DNS without another password, so a compromised WebView could too, and keep the change. Another program of the same user that asks the controller right after the password was typed can take that one unlock; the app is then refused. An administrator can break their own network with a change they keep.
 - **Resource limits** (IPC-5, DNS-3). One user can hold 8 of the 16 connection slots, each for up to a second, and delay other users' requests. A local flood of 16 TCP connections to the DNS forwarder delays TCP queries by up to 3 s each. Once the 4096 learned addresses hold no direct-ruled one to evict, a query that would learn a new tunnel-ruled address fails until the session ends.
 
 ## Not yet qualified

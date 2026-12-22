@@ -19,7 +19,7 @@ pub(super) async fn run_helper(
     run_helper_bounded(program, args, input, cancellation, deadline, MAX_OUTPUT).await
 }
 
-pub(super) async fn run_helper_bounded(
+pub(crate) async fn run_helper_bounded(
     program: &Path,
     args: &[&str],
     input: Option<&[u8]>,

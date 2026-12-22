@@ -3,8 +3,11 @@ import type {
   ConnectionSnapshot,
   DnsChoice,
   DomainRulesInput,
+  HostEditProblem,
+  HostEditState,
   HostNetwork,
   HostRoute,
+  RuntimeStatus,
   SessionDns,
 } from "../../apps/desktop/src/bindings/models";
 import catalog from "../../apps/desktop/src/domain-groups.json";
@@ -24,6 +27,17 @@ declare global {
     __NO_DNS_ROUTES__?: boolean;
     /** What `host_network` answers; null unless a test sets it. */
     __HOST_NETWORK__?: HostNetwork;
+    /** The controller of `hostEditFixture`. */
+    __HOST_EDIT__: {
+      calls: [command: string, args: unknown][];
+      /** The password dialog is dismissed. */
+      dismissed: boolean;
+      keepSeconds: number;
+      problems: HostEditProblem[];
+      /** Null while locked. */
+      state: HostEditState | null;
+      connected: boolean;
+    };
   }
 }
 
@@ -1729,4 +1743,304 @@ test.describe("the DNS lens", () => {
     await ask.fill("dns.google");
     await expect(resolver("blocked")).toBeInViewport({ ratio: 1 });
   });
+});
+
+/** A controller that edits one connection, with the feature reported. */
+async function hostEditFixture(page: Page) {
+  await routingFixture(page);
+  await page.addInitScript((host) => {
+    window.__HOST_NETWORK__ = host;
+    const mock: typeof window.__HOST_EDIT__ = {
+      calls: [],
+      dismissed: false,
+      keepSeconds: 30,
+      problems: [],
+      state: null,
+      connected: false,
+    };
+    window.__HOST_EDIT__ = mock;
+    const values = {
+      routes: [
+        { destination: "10.1.0.0/16", gateway: "192.168.7.1", metric: null },
+      ],
+      neverDefault: false,
+      metric: null,
+      dnsServers: [],
+      ignoreAutoDns: false,
+      searchDomains: [],
+    };
+    const unlocked = (): HostEditState => ({
+      unlockedSeconds: 300,
+      connections: [
+        {
+          id: "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c01",
+          name: "Wired",
+          interface: "eth0",
+          ipv4: { values, fixedRoutes: [], fixedGateway: false },
+          ipv6: null,
+        },
+      ],
+      incomplete: false,
+      pending: null,
+      restorable: false,
+      notRestored: [],
+    });
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (command: string, args?: unknown) => Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const { invoke } = internals;
+    internals.invoke = async (command, args) => {
+      const pending = (seconds: number) => ({ id: "change-1", seconds });
+      if (command === "runtime_status") {
+        const status = (await invoke(command, args)) as RuntimeStatus;
+        status.supportedFeatures.push("hostNetwork");
+        if (mock.connected)
+          status.connection = {
+            ...status.connection!,
+            phase: "connected",
+            protection: "enforced",
+            session: {
+              id: "6e0fb0a8-3f0b-4d6c-9f2e-1b7a5d1c2e3f",
+              profileId: "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17",
+              profileRevision: 1,
+            },
+          };
+        return status;
+      }
+      if (!/_host_network$|^host_network_state$/.test(command))
+        return invoke(command, args);
+      if (command !== "host_network_state") mock.calls.push([command, args]);
+      switch (command) {
+        case "unlock_host_network":
+          if (!mock.dismissed) mock.state = unlocked();
+          break;
+        case "lock_host_network":
+          mock.state = null;
+          break;
+        case "preview_host_network":
+          return {
+            review: mock.problems.length ? null : "review-1",
+            rows: [
+              {
+                connection: "Wired",
+                ipv6: false,
+                field: "route",
+                destination: "10.9.0.0/16",
+                before: null,
+                after: "eth0 · 192.168.7.1",
+              },
+            ],
+            problems: mock.problems,
+          };
+        case "apply_host_network":
+        case "restore_host_network":
+          mock.state!.pending = pending(mock.keepSeconds);
+          break;
+        case "keep_host_network":
+          mock.state!.pending = null;
+          mock.state!.restorable = true;
+          break;
+        case "revert_host_network":
+          mock.state!.pending = null;
+          break;
+      }
+      return structuredClone(mock.state);
+    };
+  }, hostNetwork());
+}
+
+async function openComputer(page: Page) {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await page.getByRole("button", { name: "This computer" }).click();
+  return page.getByRole("region", { name: "This computer" });
+}
+
+const hostCalls = (page: Page) =>
+  page.evaluate(() => window.__HOST_EDIT__.calls.map(([name]) => name));
+
+test("a route is added, reviewed, applied and kept", async ({ page }) => {
+  await hostEditFixture(page);
+  const computer = await openComputer(page);
+  const unlock = computer.getByRole("button", { name: "Unlock" });
+  await expect(computer.getByRole("textbox")).toHaveCount(0);
+
+  // A dismissed password dialog is not an error.
+  await page.evaluate(() => (window.__HOST_EDIT__.dismissed = true));
+  await unlock.click();
+  await expect(unlock).toBeEnabled();
+  await expect(computer.getByRole("alert")).toHaveCount(0);
+  await page.evaluate(() => (window.__HOST_EDIT__.dismissed = false));
+  await unlock.click();
+  await expect(computer.getByText("Editing unlocked")).toBeVisible();
+  await expect(computer.getByRole("timer")).toHaveText(/^(5:00|4:5\d)$/);
+  // Rows of other programs stay as they were, with their owner.
+  await expect(
+    computer.getByRole("row").filter({ hasText: "docker0" }),
+  ).toHaveText(/Docker$/);
+
+  const review = computer.getByRole("button", { name: "Review" });
+  await expect(review).toBeDisabled();
+  await computer.getByRole("button", { name: "Add route to Wired" }).click();
+  await computer.getByLabel("Destination in Wired").last().fill("10.9.0.0/16");
+  await computer.getByLabel("Gateway for 10.9.0.0/16").fill("192.168.7.1");
+  await computer.getByLabel("Metric of Wired").fill("x");
+  await expect(review).toBeDisabled();
+  await computer.getByLabel("Metric of Wired").fill("50");
+  await computer.getByLabel("Never use Wired as default").click();
+  await computer
+    .getByLabel("DNS servers of Wired", { exact: true })
+    .fill("203.0.113.53");
+  await computer.getByLabel("Search domains of Wired").fill("example.com");
+  await review.click();
+  const changes = computer.getByRole("region", { name: "Now and after Apply" });
+  await expect(changes.locator("tbody tr")).toHaveText([
+    /^10\.9\.0\.0\/16\s*Wired\s*None\s*eth0 · 192\.168\.7\.1$/,
+  ]);
+  await expect(computer.getByLabel("Metric of Wired")).toBeDisabled();
+  await computer.getByRole("button", { name: "Apply" }).click();
+  await expect(computer.getByText(/^Reverts in (30|29) s$/)).toBeVisible();
+  await computer.getByRole("button", { name: "Keep changes" }).click();
+  await expect(computer.getByText(/Reverts in/)).toHaveCount(0);
+
+  const calls = await page.evaluate(() => window.__HOST_EDIT__.calls);
+  expect(calls.slice(2)).toEqual([
+    [
+      "preview_host_network",
+      {
+        connections: [
+          {
+            id: "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c01",
+            ipv4: {
+              routes: [
+                {
+                  destination: "10.1.0.0/16",
+                  gateway: "192.168.7.1",
+                  metric: null,
+                },
+                {
+                  destination: "10.9.0.0/16",
+                  gateway: "192.168.7.1",
+                  metric: null,
+                },
+              ],
+              neverDefault: true,
+              metric: 50,
+              dnsServers: ["203.0.113.53"],
+              ignoreAutoDns: false,
+              searchDomains: ["example.com"],
+            },
+            ipv6: null,
+          },
+        ],
+      },
+    ],
+    ["apply_host_network", { review: "review-1" }],
+    ["keep_host_network", { change: "change-1" }],
+  ]);
+});
+
+test("a refused route says why, and an applied one can be reverted", async ({
+  page,
+}) => {
+  await hostEditFixture(page);
+  const computer = await openComputer(page);
+  await computer.getByRole("button", { name: "Unlock" }).click();
+  await page.evaluate(() => {
+    window.__HOST_EDIT__.problems = [
+      {
+        connection: "0b9a6a0e-6f4c-4f0e-9d5e-3f1c2a7b8c01",
+        ipv6: false,
+        field: "route",
+        index: 0,
+        reason: "notOnLink",
+      },
+    ];
+  });
+  const gateway = computer.getByLabel("Gateway for 10.1.0.0/16");
+  await gateway.fill("198.51.100.1");
+  await computer.getByRole("button", { name: "Review" }).click();
+  await expect(computer.getByText("Gateway not on this network")).toBeVisible();
+  await expect(computer.getByRole("button", { name: "Apply" })).toHaveCount(0);
+
+  await page.evaluate(() => (window.__HOST_EDIT__.problems = []));
+  await gateway.fill("192.168.7.2");
+  await expect(computer.getByText("Gateway not on this network")).toHaveCount(
+    0,
+  );
+  await computer.getByRole("button", { name: "Review" }).click();
+  await computer.getByRole("button", { name: "Back" }).click();
+  await computer.getByRole("button", { name: "Review" }).click();
+  await computer.getByRole("button", { name: "Apply" }).click();
+  await computer.getByRole("button", { name: "Revert", exact: true }).click();
+  await expect(computer.getByText(/Reverts in/)).toHaveCount(0);
+  expect((await hostCalls(page)).slice(-2)).toEqual([
+    "apply_host_network",
+    "revert_host_network",
+  ]);
+
+  // Left alone, the controller reverts it; the page only counts.
+  await page.evaluate(() => (window.__HOST_EDIT__.keepSeconds = 2));
+  await gateway.fill("192.168.7.2");
+  await computer.getByRole("button", { name: "Review" }).click();
+  await computer.getByRole("button", { name: "Apply" }).click();
+  await page.evaluate(() => (window.__HOST_EDIT__.state!.pending = null));
+  await expect(computer.getByText(/Revert/)).toHaveCount(0, { timeout: 6000 });
+  expect((await hostCalls(page)).at(-1)).toBe("apply_host_network");
+});
+
+test("editing locks by itself, and the original is restored after a confirm", async ({
+  page,
+}) => {
+  await hostEditFixture(page);
+  const computer = await openComputer(page);
+  await computer.getByRole("button", { name: "Unlock" }).click();
+  await page.evaluate(() => {
+    window.__HOST_EDIT__.state!.restorable = true;
+    window.__QUIT__.wake();
+  });
+  await computer.getByRole("button", { name: "Restore original" }).click();
+  await computer.getByRole("button", { name: "Cancel" }).click();
+  expect(await hostCalls(page)).toEqual(["unlock_host_network"]);
+  await computer.getByRole("button", { name: "Restore original" }).click();
+  await computer
+    .getByRole("button", { name: "Restore original settings" })
+    .click();
+  await expect(computer.getByText(/^Reverts in/)).toBeVisible();
+  await computer.getByRole("button", { name: "Keep changes" }).click();
+
+  await computer.getByRole("button", { name: "Lock", exact: true }).click();
+  await expect(computer.getByRole("button", { name: "Unlock" })).toBeEnabled();
+  await expect(computer.getByRole("textbox")).toHaveCount(0);
+
+  await computer.getByRole("button", { name: "Unlock" }).click();
+  await page.evaluate(() => {
+    window.__HOST_EDIT__.state = null;
+    window.__QUIT__.wake();
+  });
+  await expect(computer.getByRole("button", { name: "Unlock" })).toBeEnabled();
+});
+
+test("this computer is view-only beside a session and without the feature", async ({
+  page,
+}) => {
+  await hostEditFixture(page);
+  await page.addInitScript(() => (window.__HOST_EDIT__.connected = true));
+  const computer = await openComputer(page);
+  await expect(computer.getByText("Disconnect to edit")).toBeVisible();
+  await expect(computer.getByRole("button", { name: "Unlock" })).toBeDisabled();
+});
+
+test("without the feature this computer has no lock", async ({ page }) => {
+  await routingFixture(page);
+  await page.addInitScript((host) => {
+    window.__HOST_NETWORK__ = host;
+  }, hostNetwork());
+  const computer = await openComputer(page);
+  await expect(computer.getByRole("row")).toHaveCount(3);
+  await expect(computer.getByRole("button")).toHaveCount(0);
 });

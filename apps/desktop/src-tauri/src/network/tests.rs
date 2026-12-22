@@ -59,6 +59,7 @@ impl ControllerClient for Fake {
                 panic!("non-WireGuard input reached the WireGuard-only test controller")
             }
             Command::Logs { .. } => panic!("log reads do not go through request"),
+            Command::HostNetwork { .. } => panic!("edits do not go through request"),
             Command::SetLockdown { .. } | Command::PauseLockdown { .. } => {
                 panic!("lockdown is not part of connecting")
             }

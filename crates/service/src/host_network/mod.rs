@@ -1,0 +1,945 @@
+//! Edits of this computer's own connections through NetworkManager
+//! (docs/host-network.md). An administrator unlocks editing for one desktop
+//! process; what was reviewed is applied, and reverts by itself unless it is
+//! kept.
+mod bus;
+mod fields;
+mod gate;
+mod grants;
+mod manager;
+mod store;
+
+use crate::{Peer, linux::polkit::Caller};
+use fields::Fields;
+use gate::{Administrators, Gate};
+use grants::Grants;
+use manager::{Active, HostError, Manager, NetworkManager, Profile};
+use mastervpn_core::host_edit::{
+    HostConnection, HostConnectionChange, HostEditPreview, HostEditProblem, HostEditReason,
+    HostEditState, KEEP_SECONDS, MAX_CONNECTIONS, PendingHostEdit, rows, validate,
+};
+use mastervpn_ipc::{ErrorCode, HostNetworkRequest, Reply};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+use store::{Backup, Journal, Original, Store};
+use tokio::sync::{Notify, watch};
+use uuid::Uuid;
+
+const KEEP: Duration = Duration::from_secs(KEEP_SECONDS as u64);
+/// An unlock that ends sooner could not keep what it applies.
+const APPLY_NEEDS: Duration = Duration::from_secs(KEEP_SECONDS as u64 + 5);
+/// While NetworkManager cannot revert, Connect waits this long for it, and
+/// attempts are made this far apart, then less often.
+const REVERT_PATIENCE: Duration = Duration::from_secs(30);
+const REVERT_RETRY: Duration = Duration::from_secs(3);
+const REVERT_RETRY_LATER: Duration = Duration::from_secs(30);
+/// Within the controller's limit for one request.
+const REVERT_REPLY: Duration = Duration::from_secs(4);
+const STOP_LIMIT: Duration = Duration::from_secs(10);
+/// Leaves room for the envelope in the client's 128 KiB reply limit.
+const MAX_REPLY: usize = 96 * 1024;
+/// How long Status repeats whether NetworkManager runs.
+const PRESENCE: Duration = Duration::from_secs(10);
+const MAX_REPORTED: usize = 16;
+
+/// One connection's part of a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Step {
+    /// The connection's UUID.
+    connection: String,
+    before: Fields,
+    after: Fields,
+}
+
+/// What `Apply` applies: the change that a preview described.
+struct Review {
+    id: String,
+    steps: Vec<Step>,
+    /// Every editable setting of each step's connection, and its interface,
+    /// as the preview showed them.
+    seen: Vec<(Fields, String)>,
+}
+
+/// A change that is being applied or waits to be kept.
+struct Trial {
+    id: String,
+    /// `None` while it is being applied.
+    revert_at: Option<Duration>,
+    /// Until when Connect waits for it, once reverting began.
+    blocks_until: Option<Duration>,
+}
+
+#[derive(Default)]
+struct State {
+    grants: Grants,
+    trial: Option<Trial>,
+    not_restored: Vec<String>,
+    /// When it was last asked, and whether NetworkManager runs.
+    present: Option<(Duration, bool)>,
+}
+
+struct Shared {
+    manager: Box<dyn Manager>,
+    gate: Box<dyn Gate>,
+    store: Store,
+    /// Time since boot, including time spent asleep.
+    clock: Box<dyn Fn() -> Duration + Send + Sync>,
+    /// Whether a session holds networking or its guard, or needs recovery.
+    engaged: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Held while Connect checks and starts a session.
+    connect: Arc<tokio::sync::Mutex<()>>,
+    /// Held while connections or the files are changed.
+    working: tokio::sync::Mutex<()>,
+    state: Mutex<State>,
+    wake: Notify,
+    /// Counts the attempts to revert.
+    attempts: watch::Sender<u64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct HostNetwork(Arc<Shared>);
+
+fn now() -> Duration {
+    // Without a clock every unlock has ended and every change reverts.
+    crate::clock::boot_time().unwrap_or(Duration::MAX)
+}
+
+impl HostNetwork {
+    /// Reverts a change that nobody kept before the last stop, and serves
+    /// edits from then on.
+    pub(crate) fn start(
+        state: &Path,
+        connect: Arc<tokio::sync::Mutex<()>>,
+        engaged: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self::with(Shared {
+            manager: Box::new(NetworkManager),
+            gate: Box::new(Administrators),
+            store: Store::new(state, 0),
+            clock: Box::new(now),
+            engaged: Box::new(engaged),
+            connect,
+            working: tokio::sync::Mutex::default(),
+            state: Mutex::default(),
+            wake: Notify::new(),
+            attempts: watch::Sender::new(0),
+        })
+    }
+
+    fn with(shared: Shared) -> Self {
+        match shared.store.journal() {
+            Ok(None) => {}
+            Ok(Some(journal)) => {
+                crate::log_warn!(
+                    "host-network",
+                    "Change {} was not kept before the controller stopped; reverting it.",
+                    journal.id
+                );
+                shared.state().trial = Some(Trial {
+                    id: journal.id,
+                    revert_at: Some(Duration::ZERO),
+                    blocks_until: None,
+                });
+            }
+            // `start` refuses changes until it is replaced by a restore.
+            Err(error) => crate::log_warn!(
+                "host-network",
+                "The saved change cannot be read: {error}. Run mastervpn-service restore-host-network as root."
+            ),
+        }
+        let shared = Arc::new(shared);
+        tokio::spawn(shared.clone().keep_watch());
+        Self(shared)
+    }
+
+    /// Whether NetworkManager is there to edit connections with.
+    pub(crate) async fn available(&self) -> bool {
+        let now = (self.0.clock)();
+        if let Some((asked, present)) = self.0.state().present
+            && now < asked.saturating_add(PRESENCE)
+        {
+            return present;
+        }
+        let present = self.0.manager.running().await;
+        self.0.state().present = Some((now, present));
+        present
+    }
+
+    /// Whether Connect must wait: networking is being changed, or goes back
+    /// shortly unless the change is kept.
+    pub(crate) fn blocks_connect(&self) -> bool {
+        let now = (self.0.clock)();
+        self.0
+            .state()
+            .trial
+            .as_ref()
+            .is_some_and(|trial| trial.blocks_until.is_none_or(|until| now < until))
+    }
+
+    /// Before the controller exits, so that stopping or removing it leaves
+    /// no unkept change. The journal covers a stop that cannot wait.
+    pub(crate) async fn stop(&self) {
+        if self.0.state().trial.is_some() {
+            let _ = tokio::time::timeout(STOP_LIMIT, self.0.revert()).await;
+        }
+    }
+
+    pub(crate) async fn handle(
+        &self,
+        peer: Peer,
+        request: HostNetworkRequest,
+    ) -> Result<Reply, ErrorCode> {
+        let shared = &self.0;
+        let Some(caller) = Caller::of(peer) else {
+            return Err(ErrorCode::AdministratorRequired);
+        };
+        shared
+            .state()
+            .grants
+            .prune((shared.clock)(), |caller| shared.gate.alive(caller));
+        match request {
+            HostNetworkRequest::Unlock {} => shared.unlock(caller).await?,
+            HostNetworkRequest::Lock {} => {
+                if shared.state().grants.lock(caller) {
+                    crate::log_info!("host-network", "UID {} locked editing.", caller.uid);
+                }
+                return Ok(Reply::HostNetwork(Box::new(locked())));
+            }
+            // An administrator at a root terminal needs no unlock and no trial.
+            HostNetworkRequest::RestoreOriginal {} if caller.uid == 0 => {
+                return detached(shared.clone(), |shared| async move {
+                    let not_restored = shared.restore(false).await?;
+                    Ok(Reply::HostNetwork(Box::new(HostEditState {
+                        not_restored,
+                        ..locked()
+                    })))
+                })
+                .await;
+            }
+            HostNetworkRequest::State {} => {
+                shared.permitted(caller).await?;
+            }
+            HostNetworkRequest::Preview { connections } => {
+                shared.permitted(caller).await?;
+                let preview = shared.preview(caller, connections).await?;
+                return Ok(Reply::HostPreview(Box::new(preview)));
+            }
+            HostNetworkRequest::Apply { review } => {
+                shared.permitted_to_apply(caller).await?;
+                let review = shared
+                    .state()
+                    .grants
+                    .take_review(caller, (shared.clock)(), &review)
+                    .ok_or(ErrorCode::StaleReview)?;
+                detached(shared.clone(), |shared| async move {
+                    shared.apply_review(review).await
+                })
+                .await?;
+            }
+            HostNetworkRequest::Keep { change } => {
+                shared.permitted(caller).await?;
+                shared.keep(&change).await?;
+            }
+            HostNetworkRequest::Revert { change } => {
+                shared.permitted(caller).await?;
+                shared.revert_now(&change).await?;
+            }
+            HostNetworkRequest::RestoreOriginal {} => {
+                shared.permitted_to_apply(caller).await?;
+                detached(shared.clone(), |shared| async move {
+                    shared.restore(true).await
+                })
+                .await?;
+            }
+        }
+        let state = shared.describe(caller).await;
+        Ok(Reply::HostNetwork(Box::new(state)))
+    }
+}
+
+/// What a process without an unlock is told.
+fn locked() -> HostEditState {
+    HostEditState {
+        unlocked_seconds: 0,
+        connections: Vec::new(),
+        incomplete: false,
+        pending: None,
+        restorable: false,
+        not_restored: Vec::new(),
+    }
+}
+
+/// Runs a change to its end even when the request it came with times out.
+async fn detached<T: Send + 'static, F>(
+    shared: Arc<Shared>,
+    work: impl FnOnce(Arc<Shared>) -> F,
+) -> Result<T, ErrorCode>
+where
+    F: Future<Output = Result<T, ErrorCode>> + Send + 'static,
+{
+    tokio::spawn(work(shared))
+        .await
+        .unwrap_or(Err(ErrorCode::HostChangeFailed))
+}
+
+fn seconds(time: Duration) -> u32 {
+    // Rounded up: 0 means over.
+    u32::try_from(time.as_millis().div_ceil(1000)).unwrap_or(u32::MAX)
+}
+
+fn encoded_size(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |encoded| encoded.len())
+}
+
+fn change_error(error: HostError) -> ErrorCode {
+    match error {
+        HostError::Changed | HostError::Gone => ErrorCode::StaleReview,
+        HostError::Unavailable | HostError::Refused | HostError::Storage => {
+            ErrorCode::HostChangeFailed
+        }
+    }
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn unlock(&self, caller: Caller) -> Result<(), ErrorCode> {
+        let permit = self.gate.permit(caller).await;
+        let unlocked = permit.is_some_and(|permit| {
+            self.state()
+                .grants
+                .unlock(caller, permit.temporary, (self.clock)())
+        });
+        if unlocked {
+            crate::log_info!("host-network", "UID {} unlocked editing.", caller.uid);
+            Ok(())
+        } else {
+            crate::log_warn!(
+                "host-network",
+                "Refused to unlock editing for UID {}.",
+                caller.uid
+            );
+            Err(ErrorCode::AdministratorRequired)
+        }
+    }
+
+    /// Every command asks polkit again, so that an administrator who takes
+    /// the authorization back, or a session that is left, ends the unlock.
+    async fn permitted(&self, caller: Caller) -> Result<Duration, ErrorCode> {
+        let now = (self.clock)();
+        if self.state().grants.remaining(caller, now).is_none() {
+            return Err(ErrorCode::Locked);
+        }
+        if self.gate.permit(caller).await.is_none() {
+            self.state().grants.lock(caller);
+            return Err(ErrorCode::Locked);
+        }
+        self.state()
+            .grants
+            .remaining(caller, (self.clock)())
+            .ok_or(ErrorCode::Locked)
+    }
+
+    async fn permitted_to_apply(&self, caller: Caller) -> Result<(), ErrorCode> {
+        if self.permitted(caller).await? < APPLY_NEEDS {
+            return Err(ErrorCode::Locked);
+        }
+        Ok(())
+    }
+
+    async fn editable(&self) -> Result<Vec<Active>, ErrorCode> {
+        let mut active = self.manager.active().await.map_err(|error| {
+            crate::log_warn!("host-network", "Reading the connections failed: {error}.");
+            ErrorCode::HostChangeFailed
+        })?;
+        active.retain(Active::editable);
+        Ok(active)
+    }
+
+    async fn describe(&self, caller: Caller) -> HostEditState {
+        // A change that was just applied is still reported when the
+        // connections cannot be read.
+        let read = self.editable().await;
+        let mut incomplete = read
+            .as_ref()
+            .map_or(true, |active| active.len() > MAX_CONNECTIONS);
+        let active = read.unwrap_or_default();
+        let mut connections = Vec::new();
+        for active in active.iter().take(MAX_CONNECTIONS) {
+            let settings = &active.profile.settings;
+            let Some(id) = settings.id() else {
+                incomplete = true;
+                continue;
+            };
+            connections.push(HostConnection {
+                id,
+                name: settings.name(),
+                interface: active.interface.clone(),
+                ipv4: settings.shown(false),
+                ipv6: settings.shown(true),
+            });
+        }
+        while encoded_size(&connections) > MAX_REPLY {
+            connections.pop();
+            incomplete = true;
+        }
+        let restorable = matches!(self.store.backup(), Ok(Some(_)));
+        let now = (self.clock)();
+        let mut state = self.state();
+        HostEditState {
+            unlocked_seconds: state.grants.remaining(caller, now).map_or(0, seconds),
+            connections,
+            incomplete,
+            pending: state.trial.as_ref().map(|trial| PendingHostEdit {
+                id: trial.id.clone(),
+                seconds: seconds(trial.revert_at.unwrap_or(now).saturating_sub(now)),
+            }),
+            restorable,
+            not_restored: state.not_restored.clone(),
+        }
+    }
+
+    async fn preview(
+        &self,
+        caller: Caller,
+        changes: Vec<HostConnectionChange>,
+    ) -> Result<HostEditPreview, ErrorCode> {
+        if changes.is_empty() || changes.len() > MAX_CONNECTIONS {
+            return Err(ErrorCode::InvalidHostChange);
+        }
+        let active = self.editable().await?;
+        let mut preview = HostEditPreview {
+            review: None,
+            rows: Vec::new(),
+            problems: Vec::new(),
+        };
+        let mut review = Review {
+            id: Uuid::new_v4().to_string(),
+            steps: Vec::new(),
+            seen: Vec::new(),
+        };
+        for change in &changes {
+            let id = Uuid::parse_str(&change.id).map_err(|_| ErrorCode::InvalidHostChange)?;
+            let id = id.to_string();
+            if review.steps.iter().any(|step| step.connection == id) {
+                return Err(ErrorCode::InvalidHostChange);
+            }
+            let found = active
+                .iter()
+                .find(|active| active.profile.settings.id().as_deref() == Some(&id));
+            let Some(found) = found else {
+                preview.problems.push(not_editable(id, false));
+                continue;
+            };
+            let (step, seen) = plan(&id, found, change, &mut preview);
+            if !step.after.is_empty() {
+                review.steps.push(step);
+                review.seen.push(seen);
+            }
+        }
+        if encoded_size(&preview) > MAX_REPLY {
+            return Err(ErrorCode::InvalidHostChange);
+        }
+        let review = (preview.problems.is_empty() && !review.steps.is_empty()).then_some(review);
+        preview.review = review.as_ref().map(|review| review.id.clone());
+        self.state().grants.offer(caller, (self.clock)(), review);
+        Ok(preview)
+    }
+
+    async fn apply_review(&self, review: Review) -> Result<(), ErrorCode> {
+        let working = self.working.lock().await;
+        let active = self.editable().await?;
+        for (step, (fields, interface)) in review.steps.iter().zip(&review.seen) {
+            let unchanged = active.iter().any(|active| {
+                active.profile.settings.id().as_deref() == Some(&step.connection)
+                    && active.profile.settings.fields() == *fields
+                    && active.interface == *interface
+            });
+            if !unchanged {
+                return Err(ErrorCode::StaleReview);
+            }
+        }
+        if let Err(error) = self.store.journal() {
+            crate::log_warn!("host-network", "The saved change cannot be read: {error}.");
+            return Err(ErrorCode::HostChangeFailed);
+        }
+        self.try_out(&working, &review.steps, true).await
+    }
+
+    /// Puts the backed-up settings back wherever they differ. Returns the
+    /// connections it could not restore. `trial` when the change must be
+    /// kept to stay.
+    async fn restore(&self, trial: bool) -> Result<Vec<String>, ErrorCode> {
+        let working = self.working.lock().await;
+        if self.state().trial.is_some() {
+            return Err(ErrorCode::HostChangePending);
+        }
+        let restoration = restoration(self.manager.as_ref(), &self.store)
+            .await
+            .map_err(change_error)?
+            .ok_or(ErrorCode::InvalidHostChange)?;
+        if !restoration.steps.is_empty() {
+            self.try_out(&working, &restoration.steps, trial).await?;
+        } else {
+            self.store
+                .clear_journal()
+                .map_err(|_| ErrorCode::HostChangeFailed)?;
+        }
+        self.state().not_restored = restoration.missing.clone();
+        Ok(restoration.missing)
+    }
+
+    /// Applies `steps` all or none, with the way back on disk first. With
+    /// `trial` they revert unless they are kept.
+    async fn try_out(
+        &self,
+        _working: &tokio::sync::MutexGuard<'_, ()>,
+        steps: &[Step],
+        trial: bool,
+    ) -> Result<(), ErrorCode> {
+        let id = Uuid::new_v4().to_string();
+        {
+            // From here on Connect sees the change, so none starts during it.
+            let _connect = self.connect.lock().await;
+            if (self.engaged)() {
+                return Err(ErrorCode::Busy);
+            }
+            let mut state = self.state();
+            if state.trial.is_some() {
+                return Err(ErrorCode::HostChangePending);
+            }
+            state.not_restored.clear();
+            state.trial = Some(Trial {
+                id: id.clone(),
+                revert_at: None,
+                blocks_until: None,
+            });
+        }
+        let applied = apply_all(self.manager.as_ref(), &self.store, &id, steps).await;
+        let mut state = self.state();
+        match applied {
+            Ok(()) if trial => {
+                let until = (self.clock)().saturating_add(KEEP);
+                if let Some(trial) = &mut state.trial {
+                    trial.revert_at = Some(until);
+                }
+                log_steps("Applied", steps);
+                self.wake.notify_one();
+                Ok(())
+            }
+            Ok(()) => {
+                state.trial = None;
+                self.store
+                    .clear_journal()
+                    .map_err(|_| ErrorCode::HostChangeFailed)?;
+                log_steps("Restored", steps);
+                Ok(())
+            }
+            Err(Failed {
+                error,
+                undone: true,
+            }) => {
+                state.trial = None;
+                crate::log_warn!("host-network", "The change was not applied: {error}.");
+                Err(change_error(error))
+            }
+            Err(Failed { error, .. }) => {
+                // The journal still holds the way back: keep trying it.
+                if let Some(trial) = &mut state.trial {
+                    trial.revert_at = Some(Duration::ZERO);
+                }
+                crate::log_warn!(
+                    "host-network",
+                    "The change failed and could not be undone yet: {error}."
+                );
+                self.wake.notify_one();
+                Err(ErrorCode::HostChangeFailed)
+            }
+        }
+    }
+
+    async fn keep(&self, change: &str) -> Result<(), ErrorCode> {
+        let _working = self.working.lock().await;
+        let now = (self.clock)();
+        let mut state = self.state();
+        let waiting = state.trial.as_ref().is_some_and(|trial| {
+            trial.id == change && trial.revert_at.is_some_and(|revert_at| now < revert_at)
+        });
+        if !waiting {
+            return Err(ErrorCode::StaleReview);
+        }
+        // Kept only once a restart would keep it too.
+        self.store.clear_journal().map_err(|error| {
+            crate::log_warn!("host-network", "The change cannot be kept: {error}.");
+            ErrorCode::HostChangeFailed
+        })?;
+        state.trial = None;
+        crate::log_info!("host-network", "Kept change {change}.");
+        Ok(())
+    }
+
+    async fn revert_now(&self, change: &str) -> Result<(), ErrorCode> {
+        let mut attempts = self.attempts.subscribe();
+        {
+            let mut state = self.state();
+            let Some(trial) = state.trial.as_mut().filter(|trial| trial.id == change) else {
+                return Err(ErrorCode::StaleReview);
+            };
+            if trial.revert_at.is_none() {
+                return Err(ErrorCode::HostChangePending);
+            }
+            trial.revert_at = Some(Duration::ZERO);
+        }
+        self.wake.notify_one();
+        let _ = tokio::time::timeout(REVERT_REPLY, attempts.changed()).await;
+        Ok(())
+    }
+
+    /// Reverts the change that nobody kept, however often that takes.
+    async fn keep_watch(self: Arc<Self>) {
+        loop {
+            let revert_at = self
+                .state()
+                .trial
+                .as_ref()
+                .and_then(|trial| trial.revert_at);
+            let now = (self.clock)();
+            let Some(revert_at) = revert_at else {
+                self.wake.notified().await;
+                continue;
+            };
+            if now < revert_at {
+                // In short steps: timers stand still while the computer sleeps.
+                let wait = (revert_at - now).min(Duration::from_secs(1));
+                let _ = tokio::time::timeout(wait, self.wake.notified()).await;
+                continue;
+            }
+            let reverted = self.revert().await;
+            self.attempts.send_modify(|count| *count += 1);
+            if !reverted {
+                let wait = if self.patient() {
+                    REVERT_RETRY
+                } else {
+                    REVERT_RETRY_LATER
+                };
+                let _ = tokio::time::timeout(wait, self.wake.notified()).await;
+            }
+        }
+    }
+
+    fn patient(&self) -> bool {
+        let now = (self.clock)();
+        self.state()
+            .trial
+            .as_ref()
+            .and_then(|trial| trial.blocks_until)
+            .is_none_or(|until| now < until)
+    }
+
+    /// One attempt to go back to the journaled settings; whether nothing is
+    /// left to revert.
+    async fn revert(&self) -> bool {
+        let _working = self.working.lock().await;
+        let _connect = self.connect.lock().await;
+        let first = {
+            let now = (self.clock)();
+            let mut state = self.state();
+            let Some(trial) = &mut state.trial else {
+                return true;
+            };
+            trial.revert_at = Some(Duration::ZERO);
+            let first = trial.blocks_until.is_none();
+            trial
+                .blocks_until
+                .get_or_insert(now.saturating_add(REVERT_PATIENCE));
+            first
+        };
+        // Once Connect no longer waits, a session's guard and routes come first.
+        if (self.engaged)() {
+            return false;
+        }
+        match go_back(self.manager.as_ref(), &self.store).await {
+            Ok(()) => {
+                self.state().trial = None;
+                true
+            }
+            Err(error) => {
+                if first {
+                    crate::log_warn!(
+                        "host-network",
+                        "The change could not be reverted yet: {error}. Trying again."
+                    );
+                }
+                false
+            }
+        }
+    }
+}
+
+fn not_editable(connection: String, ipv6: bool) -> HostEditProblem {
+    HostEditProblem {
+        connection,
+        ipv6,
+        field: None,
+        index: None,
+        reason: HostEditReason::NotEditable,
+    }
+}
+
+/// Validates one connection's change into its step, and adds what it changes
+/// or why it cannot to `preview`.
+fn plan(
+    id: &str,
+    active: &Active,
+    change: &HostConnectionChange,
+    preview: &mut HostEditPreview,
+) -> (Step, (Fields, String)) {
+    let settings = &active.profile.settings;
+    let name = settings.name();
+    let current = settings.fields();
+    let mut wanted = current.clone();
+    for (ipv6, edit, fields) in [
+        (false, &change.ipv4, &mut wanted.ipv4),
+        (true, &change.ipv6, &mut wanted.ipv6),
+    ] {
+        let Some(edit) = edit else { continue };
+        let (Some(shown), Some(fields)) = (settings.shown(ipv6), fields.as_mut()) else {
+            preview.problems.push(not_editable(id.to_owned(), ipv6));
+            continue;
+        };
+        match validate(edit, &shown, ipv6, &active.addresses) {
+            Ok(edit) => {
+                preview
+                    .rows
+                    .extend(rows(&name, &active.interface, ipv6, &shown.values, &edit));
+                *fields = fields.edited(&edit);
+            }
+            Err(refused) => {
+                preview
+                    .problems
+                    .extend(refused.into_iter().map(|refusal| HostEditProblem {
+                        connection: id.to_owned(),
+                        ipv6,
+                        field: Some(refusal.field),
+                        index: refusal.index,
+                        reason: refusal.reason,
+                    }));
+            }
+        }
+    }
+    let (before, after) = Fields::difference(&current, &wanted);
+    let step = Step {
+        connection: id.to_owned(),
+        before,
+        after,
+    };
+    (step, (current, active.interface.clone()))
+}
+
+/// Writes `target` into a connection and onto its devices, touching neither
+/// when they have it already. `expected` is what its settings must still be.
+async fn write(
+    manager: &dyn Manager,
+    id: &str,
+    expected: Option<&Fields>,
+    target: &Fields,
+) -> Result<(), HostError> {
+    let Profile {
+        mut settings,
+        foreign,
+    } = manager.profile(id).await?;
+    if foreign || !settings.editable() {
+        return Err(HostError::Refused);
+    }
+    let current = settings.fields();
+    if expected.is_some_and(|expected| !expected.holds_in(&current)) {
+        return Err(HostError::Changed);
+    }
+    if !target.holds_in(&current) {
+        settings.set(target).ok_or(HostError::Refused)?;
+        manager.update(id, settings).await?;
+        if !target.holds_in(&manager.profile(id).await?.settings.fields()) {
+            return Err(HostError::Refused);
+        }
+    }
+    manager.reapply(id, target).await
+}
+
+struct Failed {
+    error: HostError,
+    /// Everything is as it was before.
+    undone: bool,
+}
+
+fn storage(error: std::io::Error) -> HostError {
+    crate::log_warn!("host-network", "Saving a change failed: {error}.");
+    HostError::Storage
+}
+
+async fn apply_all(
+    manager: &dyn Manager,
+    store: &Store,
+    id: &str,
+    steps: &[Step],
+) -> Result<(), Failed> {
+    let untouched = |error| Failed {
+        error,
+        undone: true,
+    };
+    back_up(manager, store, steps).await.map_err(untouched)?;
+    let journal = Journal::new(id.to_owned(), steps);
+    // A failed write may still have left the file; nothing it would revert
+    // has changed yet.
+    store.save_journal(&journal).map_err(|error| {
+        let _ = store.clear_journal();
+        untouched(storage(error))
+    })?;
+    for step in steps {
+        if let Err(error) = write(manager, &step.connection, Some(&step.before), &step.after).await
+        {
+            return Err(Failed {
+                error,
+                undone: go_back(manager, store).await.is_ok(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Puts the journaled settings back and removes the journal. A connection
+/// deleted since has nothing to put back.
+async fn go_back(manager: &dyn Manager, store: &Store) -> Result<(), HostError> {
+    let Some(journal) = store.journal().map_err(storage)? else {
+        return Ok(());
+    };
+    let mut result = Ok(());
+    for (connection, before) in &journal.before {
+        match write(manager, connection, None, before).await {
+            Ok(()) => crate::log_info!(
+                "host-network",
+                "Reverted connection {connection}: {}.",
+                before.kinds()
+            ),
+            Err(HostError::Gone) => {}
+            Err(error) => result = Err(error),
+        }
+    }
+    result?;
+    store.clear_journal().map_err(storage)
+}
+
+/// Saves the settings from before the first edit. A later backup only adds
+/// connections that were made since, so an entry is never overwritten.
+async fn back_up(manager: &dyn Manager, store: &Store, steps: &[Step]) -> Result<(), HostError> {
+    let saved = store.backup().map_err(storage)?;
+    let complete = |backup: &Backup| {
+        steps
+            .iter()
+            .all(|step| backup.connections.contains_key(&step.connection))
+    };
+    if saved.as_ref().is_some_and(complete) {
+        return Ok(());
+    }
+    let mut backup = match saved {
+        Some(backup) => backup,
+        None => Backup::new(manager.routing().await),
+    };
+    for profile in manager.profiles().await? {
+        if let Some(id) = profile.settings.id() {
+            backup
+                .connections
+                .entry(id)
+                .or_insert_with(|| Original::of(&profile.settings));
+        }
+    }
+    if !complete(&backup) {
+        return Err(HostError::Changed);
+    }
+    store.save_backup(&backup).map_err(storage)
+}
+
+struct Restoration {
+    steps: Vec<Step>,
+    /// Names of connections that are gone or cannot be edited any more.
+    missing: Vec<String>,
+}
+
+/// `None` when nothing was ever backed up.
+async fn restoration(
+    manager: &dyn Manager,
+    store: &Store,
+) -> Result<Option<Restoration>, HostError> {
+    let Some(backup) = store.backup().map_err(storage)? else {
+        return Ok(None);
+    };
+    let profiles = manager.profiles().await?;
+    let mut restoration = Restoration {
+        steps: Vec::new(),
+        missing: Vec::new(),
+    };
+    for (id, original) in backup.connections {
+        let profile = profiles
+            .iter()
+            .find(|profile| profile.settings.id().as_deref() == Some(&id));
+        let Some(profile) = profile else {
+            if restoration.missing.len() < MAX_REPORTED {
+                restoration.missing.push(original.name);
+            }
+            continue;
+        };
+        let (before, after) = Fields::difference(&profile.settings.fields(), &original.fields);
+        // The types this feature never edits have nothing to restore.
+        if profile.editable() && !after.is_empty() {
+            restoration.steps.push(Step {
+                connection: id,
+                before,
+                after,
+            });
+        }
+    }
+    Ok(Some(restoration))
+}
+
+fn log_steps(done: &str, steps: &[Step]) {
+    for step in steps {
+        crate::log_info!(
+            "host-network",
+            "{done} connection {}: {}.",
+            step.connection,
+            step.after.kinds()
+        );
+    }
+}
+
+/// `mastervpn-service restore-host-network` while no controller runs. The
+/// caller holds the controller's locks and made sure that no session is saved.
+pub(crate) async fn restore_directly(state: &Path) -> Result<Vec<String>, String> {
+    let store = Store::new(state, 0);
+    let manager = NetworkManager;
+    let failed = |error: HostError| format!("The connections were not restored: {error}.");
+    // An unreadable change is replaced by the backup's settings below.
+    if store.journal().is_ok() {
+        go_back(&manager, &store).await.map_err(failed)?;
+    }
+    let restoration = restoration(&manager, &store)
+        .await
+        .map_err(failed)?
+        .ok_or("MasterVPN has not edited this computer's connections.")?;
+    let id = Uuid::new_v4().to_string();
+    apply_all(&manager, &store, &id, &restoration.steps)
+        .await
+        .map_err(|failure| failed(failure.error))?;
+    store
+        .clear_journal()
+        .map_err(|error| failed(storage(error)))?;
+    log_steps("Restored", &restoration.steps);
+    Ok(restoration.missing)
+}
+
+#[cfg(test)]
+mod tests;

@@ -730,6 +730,7 @@ fn the_largest_status_fits_the_clients_reply_limit() {
             connection,
             protocols,
             u32::MAX,
+            true,
         )))),
     };
     let size = mastervpn_ipc::frame::encode(&reply).unwrap().len();

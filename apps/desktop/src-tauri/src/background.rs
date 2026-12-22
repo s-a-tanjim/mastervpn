@@ -127,6 +127,9 @@ pub(super) fn hide_on_close<R: Runtime>(app: &tauri::AppHandle<R>) -> bool {
         return false;
     };
     let hidden = window.hide().is_ok();
+    if hidden {
+        super::host_edit::window_hidden();
+    }
     #[cfg(target_os = "macos")]
     if hidden {
         let _ = app.set_dock_visibility(false);

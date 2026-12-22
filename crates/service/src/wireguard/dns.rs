@@ -353,7 +353,8 @@ fn decode_lookup(
 
 /// The system bus, only if its socket and every parent are root-owned and not
 /// writable by others, the listening peer is root, and it shares our PID
-/// namespace. Shared by resolver control and polkit authorization.
+/// namespace. Shared by resolver control, polkit authorization and edits of
+/// this computer's connections.
 pub(crate) async fn system_bus() -> Result<Connection, EngineError> {
     let metadata = fs::symlink_metadata(BUS).map_err(|_| EngineError::DnsUnavailable)?;
     if !metadata.file_type().is_socket() || metadata.uid() != 0 {
@@ -390,7 +391,7 @@ pub(crate) async fn system_bus() -> Result<Connection, EngineError> {
     .map_err(|_| EngineError::DnsUnavailable)?
 }
 
-fn same_namespace(pid: u32, namespace: &str) -> Result<(), EngineError> {
+pub(crate) fn same_namespace(pid: u32, namespace: &str) -> Result<(), EngineError> {
     let ours = fs::metadata(format!("/proc/self/ns/{namespace}"))
         .map_err(|_| EngineError::DnsUnavailable)?;
     let theirs = fs::metadata(format!("/proc/{pid}/ns/{namespace}"))

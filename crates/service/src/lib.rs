@@ -16,6 +16,8 @@ mod clock;
 mod event_log;
 #[cfg(networked)]
 mod executor;
+#[cfg(target_os = "linux")]
+mod host_network;
 /// Tunnel latency, on the platforms that report it.
 #[cfg(any(target_os = "linux", windows))]
 mod latency;
@@ -33,6 +35,8 @@ mod network_changes;
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
 mod other_vpns;
+#[cfg(unix)]
+mod private_file;
 #[cfg(any(networked, test))]
 pub mod remote_access;
 /// The macOS remote-access engine's pure parts, tested on every Unix host.
@@ -128,7 +132,10 @@ struct Networks {
     /// Absent in tests and on the read-only controller.
     changes: Option<changes::NetworkCounter>,
     // Serializes the idle check of one engine with the other's connect acceptance.
-    connect: tokio::sync::Mutex<()>,
+    connect: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Edits of this computer's own connections, on the system controller.
+    #[cfg(target_os = "linux")]
+    host: Option<host_network::HostNetwork>,
     // Shown while all are idle, so the last outcome (such as a failure) stays visible.
     last: std::sync::Mutex<Option<Engine>>,
 }
@@ -208,6 +215,17 @@ impl Networks {
         wireguard.into_iter().chain(openvpn).chain(remote)
     }
 
+    /// Whether a session holds networking or its guard, readable from outside
+    /// the controller. An executor that stopped keeps its last answer.
+    #[cfg(target_os = "linux")]
+    fn engagement(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let snapshots: Vec<_> = self
+            .snapshots()
+            .map(|(_, snapshots)| snapshots.clone())
+            .collect();
+        move || snapshots.iter().any(|snapshot| engaged(&snapshot.borrow()))
+    }
+
     fn any(&self) -> bool {
         self.wireguard.is_some() || self.openvpn.is_some() || self.remote.is_some()
     }
@@ -260,6 +278,14 @@ impl Networks {
         engine: Engine,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, ErrorCode> {
         let guard = self.connect.lock().await;
+        #[cfg(target_os = "linux")]
+        if self
+            .host
+            .as_ref()
+            .is_some_and(host_network::HostNetwork::blocks_connect)
+        {
+            return Err(ErrorCode::HostChangePending);
+        }
         for (other, snapshots) in self.snapshots() {
             if other != engine && engaged(&snapshots.borrow()) {
                 return Err(ErrorCode::Busy);
@@ -375,6 +401,9 @@ impl Controller {
                 PROTOCOL_VERSION
             );
             Err(ErrorCode::UnsupportedVersion)
+        } else if let Command::HostNetwork { request } = request.command {
+            // Authorized on its own: connecting needs no administrator.
+            self.host_network(peer, request).await
         } else {
             match self.access {
                 Access::User(uid) => self.command(uid, request.command).await,
@@ -408,7 +437,11 @@ impl Controller {
         if let Err(code) = &result
             && !matches!(
                 code,
-                ErrorCode::PermissionDenied | ErrorCode::UnsupportedVersion
+                ErrorCode::PermissionDenied
+                    | ErrorCode::UnsupportedVersion
+                    | ErrorCode::AdministratorRequired
+                    // How the desktop learns that editing is locked.
+                    | ErrorCode::Locked
             )
         {
             log_warn!("request", "The {name} request failed: {code:?}.");
@@ -418,6 +451,37 @@ impl Controller {
             request_id: request.request_id,
             result,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn host_network(
+        &self,
+        peer: Peer,
+        request: mastervpn_ipc::HostNetworkRequest,
+    ) -> Result<Reply, ErrorCode> {
+        match &self.networks.host {
+            Some(host) => host.handle(peer, request).await,
+            None => Err(ErrorCode::NetworkingUnavailable),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn host_network(
+        &self,
+        _peer: Peer,
+        _request: mastervpn_ipc::HostNetworkRequest,
+    ) -> Result<Reply, ErrorCode> {
+        Err(ErrorCode::NetworkingUnavailable)
+    }
+
+    /// Whether this computer's connections can be edited now.
+    #[cfg(networked)]
+    async fn edits_host_network(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(host) = &self.networks.host {
+            return host.available().await;
+        }
+        false
     }
 
     async fn command(&self, peer_uid: u32, command: Command) -> Result<Reply, ErrorCode> {
@@ -638,6 +702,7 @@ impl Controller {
                     pause_lockdown(seconds).await?;
                     networks.current()?
                 }
+                Command::HostNetwork { .. } => return Err(ErrorCode::NetworkingUnavailable),
             };
             return Ok(Reply::Status(Box::new(status(
                 snapshot,
@@ -646,6 +711,7 @@ impl Controller {
                     .changes
                     .as_ref()
                     .map_or(0, changes::NetworkCounter::value),
+                self.edits_host_network().await,
             ))));
         }
         let _ = peer_uid;
@@ -654,6 +720,7 @@ impl Controller {
                 ConnectionSnapshot::default(),
                 Availability::default(),
                 0,
+                false,
             )))),
             _ => Err(ErrorCode::NetworkingUnavailable),
         }
@@ -696,6 +763,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Logs { .. } => "logs",
         Command::SetLockdown { .. } => "set-lockdown",
         Command::PauseLockdown { .. } => "pause-lockdown",
+        Command::HostNetwork { .. } => "host-network",
     }
 }
 
@@ -773,6 +841,7 @@ fn status(
     connection: ConnectionSnapshot,
     protocols: Availability,
     network_changes: u32,
+    edits_host_network: bool,
 ) -> ControllerStatus {
     let lockdown = lockdown_status();
     ControllerStatus {
@@ -780,12 +849,15 @@ fn status(
         tunnel_available: !protocols.available.is_empty(),
         supported_protocols: protocols.available,
         unavailable_protocols: protocols.unavailable,
-        // Lockdown only where this controller enforces it (not in labs).
+        // Lockdown only where this controller enforces it (not in labs), and
+        // edits only while NetworkManager runs.
         supported_features: SUPPORTED_FEATURES
             .iter()
             .copied()
-            .filter(|feature| {
-                *feature != mastervpn_ipc::ControllerFeature::Lockdown || lockdown.is_some()
+            .filter(|feature| match feature {
+                mastervpn_ipc::ControllerFeature::Lockdown => lockdown.is_some(),
+                mastervpn_ipc::ControllerFeature::HostNetwork => edits_host_network,
+                _ => true,
             })
             .collect(),
         checks: host_checks(),

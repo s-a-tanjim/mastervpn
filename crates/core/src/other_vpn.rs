@@ -138,6 +138,19 @@ pub fn named_program(interface: &str) -> Option<OtherVpnProgram> {
     .map(|(_, program)| program)
 }
 
+/// Whether Docker names its interfaces like this.
+pub fn docker_interface(name: &str) -> bool {
+    matches!(name, "docker0" | "docker_gwbridge")
+        || name
+            .strip_prefix("br-")
+            .is_some_and(|id| id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Whether libvirt names its interfaces like this.
+pub fn libvirt_interface(name: &str) -> bool {
+    name.starts_with("virbr")
+}
+
 /// The longest interface name any platform reports, in bytes.
 pub const MAX_INTERFACE: usize = 64;
 

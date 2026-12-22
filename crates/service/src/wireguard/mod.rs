@@ -1,6 +1,6 @@
 //! Linux networking adapters and lifecycle execution, exposed only through
 //! isolated labs until native qualification and production IPC integration.
-mod backend;
+pub(crate) mod backend;
 mod bootstrap;
 mod deployment;
 pub(crate) mod dns;
@@ -12,7 +12,7 @@ mod lab;
 pub mod lockdown;
 mod names_host;
 pub mod openvpn;
-mod process;
+pub(crate) mod process;
 pub(crate) mod remote;
 mod routing;
 mod session;

@@ -1,5 +1,6 @@
 use mastervpn_core::connection::model::*;
 use mastervpn_core::domain::DomainExit;
+use mastervpn_core::host_edit::{self, *};
 use mastervpn_core::import::ImportMaterial;
 use mastervpn_core::logs::{LogBatch, LogLevel, LogRecord};
 use mastervpn_core::model::*;
@@ -70,6 +71,18 @@ fn main() {
         OtherVpnProgram::decl(),
         HostVpn::decl(),
         DirectStatistics::decl(),
+        HostStaticRoute::decl(),
+        HostIpEdit::decl(),
+        HostIpSettings::decl(),
+        HostConnection::decl(),
+        HostConnectionChange::decl(),
+        PendingHostEdit::decl(),
+        HostEditState::decl(),
+        HostEditField::decl(),
+        HostEditRow::decl(),
+        HostEditReason::decl(),
+        HostEditProblem::decl(),
+        HostEditPreview::decl(),
         UnavailableReason::decl(),
         UnavailableProtocol::decl(),
         ReadinessCheck::decl(),
@@ -103,5 +116,10 @@ fn main() {
         other_vpn::SESSION_PRIORITY
     );
     println!("/** How many other VPNs one connection may leave reachable. */");
-    println!("export const MAX_OTHER_VPNS = {};", other_vpn::MAX_ALLOWED);
+    println!(
+        "export const MAX_OTHER_VPNS = {};\n",
+        other_vpn::MAX_ALLOWED
+    );
+    println!("/** The highest metric an edit may set. */");
+    println!("export const MAX_METRIC = {};", host_edit::MAX_METRIC);
 }

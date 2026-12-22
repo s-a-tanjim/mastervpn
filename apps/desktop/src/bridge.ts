@@ -23,6 +23,9 @@ import type {
   AuthenticationResponse,
   DirectNetwork,
   DirectStatistics,
+  HostConnectionChange,
+  HostEditPreview,
+  HostEditState,
   HostNetwork,
   KnownVpn,
   LogBatch,
@@ -132,6 +135,29 @@ export const backend = {
   /** This computer's routes, policy rules and DNS; null when unreadable. */
   hostNetwork: (): Promise<HostNetwork | null> =>
     isDesktop() ? invoke("host_network") : Promise.resolve(null),
+  /** Null while editing this computer's connections is locked. */
+  hostEditState: (): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("host_network_state") : Promise.resolve(null),
+  /** Asks for an administrator's password; null when that is dismissed. */
+  unlockHostNetwork: (): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("unlock_host_network") : desktopOnly(),
+  lockHostNetwork: (): Promise<void> =>
+    isDesktop() ? invoke("lock_host_network") : desktopOnly(),
+  previewHostNetwork: (
+    connections: HostConnectionChange[],
+  ): Promise<HostEditPreview | null> =>
+    isDesktop()
+      ? invoke("preview_host_network", { connections })
+      : desktopOnly(),
+  /** Applies a preview's review, which reverts unless it is kept. */
+  applyHostNetwork: (review: string): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("apply_host_network", { review }) : desktopOnly(),
+  keepHostNetwork: (change: string): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("keep_host_network", { change }) : desktopOnly(),
+  revertHostNetwork: (change: string): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("revert_host_network", { change }) : desktopOnly(),
+  restoreHostNetwork: (): Promise<HostEditState | null> =>
+    isDesktop() ? invoke("restore_host_network") : desktopOnly(),
   /** Live rates and gateway latency of that connection; null when unknown. */
   directStatistics: (): Promise<DirectStatistics | null> =>
     isDesktop() ? invoke("direct_statistics") : Promise.resolve(null),

@@ -1,6 +1,8 @@
-use crate::{Command, ControllerStatus, Reply};
+use crate::{Command, ControllerStatus, HostNetworkRequest, Reply};
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use crate::{ErrorCode, PROTOCOL_VERSION, Response};
+use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -43,6 +45,18 @@ pub enum ClientError {
     RecoveryRequired,
     #[error("Too many connection requests. Wait briefly before retrying.")]
     RateLimited,
+    #[error("Only an administrator at this computer can edit its connections.")]
+    AdministratorRequired,
+    #[error("Editing is locked.")]
+    Locked,
+    #[error("The connection changed. Review again.")]
+    StaleReview,
+    #[error("The network change is invalid.")]
+    InvalidHostChange,
+    #[error("Keep or revert the last network change first.")]
+    HostChangePending,
+    #[error("The network change failed. The log says why.")]
+    HostChangeFailed,
 }
 
 /// Reads the controller's answer to request `request_id`: one frame of at most
@@ -79,6 +93,12 @@ fn validate_response(response: Response, request_id: u64) -> Result<Reply, Clien
         ErrorCode::InvalidAuthenticationResponse => ClientError::InvalidAuthenticationResponse,
         ErrorCode::RecoveryRequired => ClientError::RecoveryRequired,
         ErrorCode::RateLimited => ClientError::RateLimited,
+        ErrorCode::AdministratorRequired => ClientError::AdministratorRequired,
+        ErrorCode::Locked => ClientError::Locked,
+        ErrorCode::StaleReview => ClientError::StaleReview,
+        ErrorCode::InvalidHostChange => ClientError::InvalidHostChange,
+        ErrorCode::HostChangePending => ClientError::HostChangePending,
+        ErrorCode::HostChangeFailed => ClientError::HostChangeFailed,
     })
 }
 
@@ -90,7 +110,7 @@ pub async fn request(command: Command) -> Result<ControllerStatus, ClientError> 
     // Reject an accidental private query through the status/diagnostics interface.
     if matches!(
         command,
-        Command::Authentication { .. } | Command::Logs { .. }
+        Command::Authentication { .. } | Command::Logs { .. } | Command::HostNetwork { .. }
     ) {
         return Err(ClientError::InvalidResponse);
     }
@@ -118,6 +138,24 @@ pub async fn logs(after: Option<u64>) -> Result<mastervpn_core::logs::LogBatch, 
     }
 }
 
+/// Every host-network request but a preview.
+pub async fn host_network(request: HostNetworkRequest) -> Result<HostEditState, ClientError> {
+    match exchange(Command::HostNetwork { request }).await? {
+        Reply::HostNetwork(state) => Ok(*state),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
+pub async fn preview_host_network(
+    connections: Vec<HostConnectionChange>,
+) -> Result<HostEditPreview, ClientError> {
+    let request = HostNetworkRequest::Preview { connections };
+    match exchange(Command::HostNetwork { request }).await? {
+        Reply::HostPreview(preview) => Ok(*preview),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
 fn validate_authentication(
     reply: Reply,
     session_id: &str,
@@ -129,7 +167,18 @@ fn validate_authentication(
                 .map_err(|_| ClientError::InvalidResponse)?;
             Ok(prompt)
         }
-        Reply::Status(_) | Reply::Logs(_) => Err(ClientError::InvalidResponse),
+        _ => Err(ClientError::InvalidResponse),
+    }
+}
+
+/// How long to wait for the reply. NetworkManager answers before a change of
+/// this computer's connections is, so those outlast the controller's own
+/// limit for a request.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn deadline(command: &Command) -> Duration {
+    match command {
+        Command::HostNetwork { .. } => Duration::from_secs(6),
+        _ => Duration::from_secs(if cfg!(windows) { 3 } else { 2 }),
     }
 }
 
@@ -143,7 +192,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
         } else {
             frame::MAX_REPLY_BYTES
         };
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(deadline(&command), async {
             let mut stream =
                 UnixStream::connect(SOCKET_PATH)
                     .await
@@ -196,7 +245,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
 mod windows {
     use super::*;
     use crate::{PIPE_NAME, Request, SERVICE_NAME, frame};
-    use std::{os::windows::io::AsRawHandle, ptr, time::Duration};
+    use std::{os::windows::io::AsRawHandle, ptr};
     use tokio::net::windows::named_pipe::NamedPipeClient;
     use windows_sys::Win32::{
         Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE},
@@ -303,7 +352,7 @@ mod windows {
         } else {
             frame::MAX_REPLY_BYTES
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(deadline(&command), async {
             let mut pipe = open().await?;
             if !server_is_the_service(pipe.as_raw_handle()) {
                 return Err(ClientError::UntrustedController);

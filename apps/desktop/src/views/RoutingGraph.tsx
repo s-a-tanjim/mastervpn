@@ -37,6 +37,7 @@ import {
 import type { DnsSettings } from "../dns-settings";
 import {
   compareRoutes,
+  hostEntries,
   otherVpnOutcome,
   type HostRouting,
 } from "../host-routes";
@@ -79,6 +80,7 @@ import {
   Resolvers,
   type VpnResolver,
 } from "./DnsLens";
+import { useHostEdit } from "../use-host-edit";
 import { DirectFacts, LiveFacts, ProfileFacts } from "./ExitFacts";
 import {
   HostRoutes,
@@ -200,9 +202,13 @@ export function RoutingGraph({
   const asked = useMemo(() => readQuestion(question), [question]);
   const hostPanel = useId();
   const [hostOpen, toggleHost] = useHostRoutesOpen();
+  const editable = features.includes("hostNetwork");
+  const hostEditing = useHostEdit(editable);
   const hostRoutes = useMemo(
-    () => hostRouting && routesToShow(hostRouting),
-    [hostRouting],
+    () =>
+      hostRouting &&
+      (editable ? hostEntries(hostRouting) : routesToShow(hostRouting)),
+    [hostRouting, editable],
   );
 
   const measure = useCallback(() => {
@@ -1210,6 +1216,8 @@ export function RoutingGraph({
           id={hostPanel}
           entries={hostRoutes}
           incomplete={hostRouting!.host.incomplete}
+          editing={editable ? hostEditing : undefined}
+          connected={connected !== undefined || session !== undefined}
         />
       )}
       {/* Not a list: the board's destinations are the only list items here. */}

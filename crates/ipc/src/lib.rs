@@ -3,6 +3,7 @@ pub mod crash;
 pub mod frame;
 
 use mastervpn_core::connection::model::ConnectionSnapshot;
+use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditState};
 pub use mastervpn_core::model::ControllerFeature;
 pub use mastervpn_core::model::DnsChoice;
 pub use mastervpn_core::model::LockdownStatus;
@@ -10,7 +11,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 29;
+pub const PROTOCOL_VERSION: u16 = 30;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -113,6 +114,46 @@ pub enum Command {
     PauseLockdown {
         seconds: u32,
     },
+    /// Edit this computer's own connections. Authorized apart from every
+    /// other command: an administrator unlocks editing for one process.
+    HostNetwork {
+        request: HostNetworkRequest,
+    },
+}
+
+/// Everything but `Unlock` and `Lock` needs the calling process to have
+/// unlocked editing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum HostNetworkRequest {
+    State {},
+    /// The desktop asked for an administrator before; the controller never
+    /// prompts.
+    Unlock {},
+    Lock {},
+    /// What these settings would change. Its reply carries the review that
+    /// `Apply` needs.
+    Preview {
+        connections: Vec<HostConnectionChange>,
+    },
+    /// Applies a reviewed change, which reverts by itself unless kept.
+    Apply {
+        review: String,
+    },
+    /// Keeps the applied change with this ID.
+    Keep {
+        change: String,
+    },
+    Revert {
+        change: String,
+    },
+    /// Puts back the settings from before the first edit, as a change to keep.
+    RestoreOriginal {},
 }
 
 /// Domain rules for one connection. The controller validates them again
@@ -217,13 +258,18 @@ pub enum Reply {
     Status(Box<ControllerStatus>),
     Authentication(mastervpn_core::model::AuthenticationPrompt),
     Logs(mastervpn_core::logs::LogBatch),
+    HostNetwork(Box<HostEditState>),
+    HostPreview(Box<HostEditPreview>),
 }
 
 impl Reply {
     pub fn into_status(self) -> Option<ControllerStatus> {
         match self {
             Self::Status(status) => Some(*status),
-            Self::Authentication(_) | Self::Logs(_) => None,
+            Self::Authentication(_)
+            | Self::Logs(_)
+            | Self::HostNetwork(_)
+            | Self::HostPreview(_) => None,
         }
     }
 }
@@ -299,6 +345,17 @@ pub enum ErrorCode {
     InvalidAuthenticationResponse,
     RecoveryRequired,
     RateLimited,
+    /// Editing this computer's connections needs an administrator who sits
+    /// at it.
+    AdministratorRequired,
+    /// This process has not unlocked editing, or its unlock ended.
+    Locked,
+    /// The reviewed settings changed since, or the review was used.
+    StaleReview,
+    InvalidHostChange,
+    /// An applied change waits to be kept or reverted.
+    HostChangePending,
+    HostChangeFailed,
 }
 
 #[cfg(test)]

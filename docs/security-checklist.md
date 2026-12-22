@@ -185,7 +185,7 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 
 **Linux**
 
-- **LNX-1** The polkit action allows only the active local session without a prompt; inactive and remote sessions need administrator authentication.
+- **LNX-1** The polkit action for connecting allows only the active local session without a prompt; inactive and remote sessions need administrator authentication.
 - **LNX-2** D-Bus calls of the service and the desktop app use the fixed system-bus socket with no environment override. The service also verifies the peer's UID, unique name and network namespace.
 
 - **LNX-3** Another VPN is a TUN device or WireGuard interface with routes in the main table, or Tailscale's in table 52. TAP, PPP, GRE, IP-in-IP and IPsec interfaces are not listed and count as ordinary interfaces, as does a tunnel that carries the Internet. Passes and drops name the interface by index and by name. Tailscale's outer packets are TCP or UDP with its mark from any root process.
@@ -212,3 +212,21 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 - **NEW-3** It gets a row in the section 6 table, guard exceptions for exactly its transport, and a note of what it sends before the tunnel is up (names, identities, SNI).
 - **NEW-4** A third-party engine is pinned and hash-checked, runs with the least privilege that works, takes its configuration from a private directory or socket, and has its output discarded or classified by fixed patterns.
 - **NEW-5** security.md gains a pointer to where its safeguards are described and its accepted risks, and this page gains the items specific to it.
+
+## 16. Host configuration
+
+Edits of this computer's own connections ([host-network.md](host-network.md), Linux only). Look in `crates/core/src/host_edit.rs`, `crates/service/src/host_network/`, `crates/service/src/private_file.rs`, `apps/desktop/src-tauri/src/host_edit.rs` and the polkit policy.
+
+- **HST-1** Every command except Unlock and Lock, reading included, needs an unlock of the calling process (PID with start time), and asks polkit again. The caller must be at its own, active, local session, whatever a polkit rule says; every failure to ask refuses. Windows and macOS refuse the command.
+- **HST-2** An unlock lasts at most 5 minutes on a clock that runs through sleep. It ends on Lock, window hide, process exit, leaving the session and a controller restart. One password entry unlocks one process, once.
+- **HST-3** Only routes, never-default, metric, DNS servers, ignoring announced DNS and search domains are written, into the connection's current settings. No request carries a settings blob, and nothing creates, deletes or activates a connection.
+- **HST-4** VPN, WireGuard, TUN, port, unsaved and external connections, and interfaces of MasterVPN, other VPNs, Docker and libvirt, are never edited. This is checked again at every write.
+- **HST-5** Secrets are never requested, stored or logged. Settings outside the allow-list pass through in a type without `Debug` or serialization.
+- **HST-6** The controller validates every value: bounded counts, parsed networks and addresses, a gateway on the connection's own networks, metrics in range, valid hostnames; no default, loopback, link-local or multicast route. Names from connections are bounded and lose control and bidirectional characters.
+- **HST-7** Apply takes only the ID of a review the controller made for that process. It is used once, and refused when an editable setting or the interface changed since.
+- **HST-8** The previous values are synced to disk before the first write. Without Keep the change reverts after 30 s: with the app gone, after a crash or reset, and when the controller stops. An unreadable journal stops edits until a restore.
+- **HST-9** No change is made while a session, its guard or its recovery exists, and Connect and a change exclude each other. While a revert fails, Connect waits a bounded time, and no revert runs beside a session.
+- **HST-10** The original settings are saved before the first edit from an allow-list of keys, and an entry is never overwritten. The files are root's, 0600 in a 0700 directory, bounded, and opened without following links.
+- **HST-11** NetworkManager and logind are reached on the fixed system bus at the unique name of a root process, and NetworkManager must share the controller's network namespace. polkit is reached by its name, which the bus policy reserves for its daemon.
+- **HST-12** The log has a line per applied, kept, reverted and restored change, with the connection's UUID and the kinds of settings, never their values or names.
+- **HST-13** Edited routes add no pass to the session guard or lockdown. Edited DNS servers and search domains are trusted exactly as the ones a network announces, no further.

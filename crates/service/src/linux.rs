@@ -204,11 +204,15 @@ pub async fn serve_network(
         let (handle, executor) =
             crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)?;
         controller.networks.openvpn = Some(handle);
-        let (result, stopped) = tokio::join!(runtime.serve(controller), executor);
+        let (result, stopped) =
+            tokio::join!(serve_with_edits(&runtime, controller, deployment), executor);
         (result, stopped.cleanup_required)
     };
     #[cfg(not(feature = "openvpn-native"))]
-    let (result, openvpn_retained) = (runtime.serve(controller).await, false);
+    let (result, openvpn_retained) = (
+        serve_with_edits(&runtime, controller, deployment).await,
+        false,
+    );
     // Join cancellation/reconciliation even after a listener failure.
     let stopped = worker
         .await
@@ -223,6 +227,52 @@ pub async fn serve_network(
         );
     }
     Ok(())
+}
+
+/// Serves `controller`, with edits of this computer's own connections where
+/// polkit can ask for an administrator and the connections are the host's.
+async fn serve_with_edits(
+    runtime: &Runtime,
+    mut controller: Controller,
+    deployment: crate::wireguard::Deployment,
+) -> io::Result<()> {
+    if matches!(controller.access, crate::Access::User(_))
+        || deployment != crate::wireguard::Deployment::System
+    {
+        return runtime.serve(controller).await;
+    }
+    let host = crate::host_network::HostNetwork::start(
+        Path::new(crate::lockdown::STATE_DIRECTORY),
+        controller.networks.connect.clone(),
+        controller.networks.engagement(),
+    );
+    controller.networks.host = Some(host.clone());
+    let result = runtime.serve(controller).await;
+    host.stop().await;
+    result
+}
+
+/// `mastervpn-service restore-host-network` while the controller is stopped:
+/// puts back the connection settings from before the first edit. Returns the
+/// connections it could not restore.
+pub async fn restore_host_network() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    use crate::wireguard::Deployment;
+    let _runtime = Runtime::new()?;
+    let system = Deployment::System;
+    for journal in [
+        system.wireguard_journal(),
+        system.openvpn_journal(),
+        system.remote_journal(),
+    ] {
+        if journal.join("device.json").try_exists()? {
+            return Err(
+                "A saved session holds networking. Start mastervpn.service and disconnect first."
+                    .into(),
+            );
+        }
+    }
+    let state = Path::new(crate::lockdown::STATE_DIRECTORY);
+    Ok(crate::host_network::restore_directly(state).await?)
 }
 
 #[cfg(test)]

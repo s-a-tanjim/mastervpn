@@ -312,4 +312,4 @@ flowchart LR
 - **Resolvers.** The tunnel's resolvers are always routed through the tunnel, whether or not the map selects them. This network's resolvers are read per link from systemd-resolved; the guard's `direct_dns` sets hold them and the map's direct resolvers, and accept only port 53 from root's sockets with the session mark. The map's tunnel resolvers get host routes into the tunnel and no pass outside it.
 - **Block app DNS.** The forwarder answers NXDOMAIN for well-known DNS-over-HTTPS hostnames (as it does for Firefox's canary), so browsers fall back to system DNS.
 
-Design and limits: [routing map](routing-map.md), [routing groups](routing-groups.md), [security](security.md), [compatibility](compatibility.md).
+Design and limits: [routing map](routing-map.md), [edits of this computer's network](host-network.md), [routing groups](routing-groups.md), [security](security.md), [compatibility](compatibility.md).

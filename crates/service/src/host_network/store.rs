@@ -1,0 +1,161 @@
+//! What an edit leaves on disk, under `/var/lib/mastervpn/host-network`: the
+//! change that waits to be kept, and the settings from before the first edit.
+use super::{
+    Step,
+    fields::{Fields, SavedAddresses, Settings},
+};
+use crate::private_file;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+};
+
+const DIRECTORY: &str = "host-network";
+const PENDING: &str = "pending.json";
+const ORIGINAL: &str = "original.json";
+const VERSION: u32 = 1;
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The settings to go back to unless the change is kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Journal {
+    version: u32,
+    pub(super) id: String,
+    /// By connection UUID, exactly the settings that were changed.
+    pub(super) before: BTreeMap<String, Fields>,
+}
+
+impl Journal {
+    pub(super) fn new(id: String, steps: &[Step]) -> Self {
+        Self {
+            version: VERSION,
+            id,
+            before: steps
+                .iter()
+                .map(|step| (step.connection.clone(), step.before.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Original {
+    pub(super) name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ipv4: Option<SavedAddresses>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ipv6: Option<SavedAddresses>,
+    pub(super) fields: Fields,
+}
+
+impl Original {
+    pub(super) fn of(settings: &Settings) -> Self {
+        Self {
+            name: settings.name(),
+            ipv4: settings.addresses(false),
+            ipv6: settings.addresses(true),
+            fields: settings.fields(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Backup {
+    version: u32,
+    /// By connection UUID.
+    pub(super) connections: BTreeMap<String, Original>,
+    /// Routes and rules when the backup was made, for whoever reads it.
+    pub(super) routing: serde_json::Value,
+}
+
+impl Backup {
+    pub(super) fn new(routing: serde_json::Value) -> Self {
+        Self {
+            version: VERSION,
+            connections: BTreeMap::new(),
+            routing,
+        }
+    }
+}
+
+pub(super) struct Store {
+    state: PathBuf,
+    directory: PathBuf,
+    owner: u32,
+}
+
+impl Store {
+    /// `state` is the controller's state directory and belongs to `owner`.
+    pub(super) fn new(state: &Path, owner: u32) -> Self {
+        Self {
+            state: state.to_owned(),
+            directory: state.join(DIRECTORY),
+            owner,
+        }
+    }
+
+    pub(super) fn journal(&self) -> io::Result<Option<Journal>> {
+        let journal: Option<Journal> = self.load(PENDING)?;
+        supported(journal, |journal| journal.version)
+    }
+
+    pub(super) fn save_journal(&self, journal: &Journal) -> io::Result<()> {
+        self.save(PENDING, journal)
+    }
+
+    pub(super) fn clear_journal(&self) -> io::Result<()> {
+        match private_file::remove(&self.directory, PENDING, self.owner) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    pub(super) fn backup(&self) -> io::Result<Option<Backup>> {
+        let backup: Option<Backup> = self.load(ORIGINAL)?;
+        supported(backup, |backup| backup.version)
+    }
+
+    pub(super) fn save_backup(&self, backup: &Backup) -> io::Result<()> {
+        self.save(ORIGINAL, backup)
+    }
+
+    fn load<T: DeserializeOwned>(&self, name: &str) -> io::Result<Option<T>> {
+        match private_file::read(&self.directory, name, self.owner, MAX_BYTES) {
+            Ok(Some(contents)) => Ok(Some(serde_json::from_slice(&contents)?)),
+            Ok(None) => Ok(None),
+            // Nothing was ever edited here.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn save(&self, name: &str, value: &impl Serialize) -> io::Result<()> {
+        private_file::require_private_directory(&self.state, self.owner)?;
+        match fs::DirBuilder::new().mode(0o700).create(&self.directory) {
+            Ok(()) => fs::File::open(&self.state)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let contents = serde_json::to_vec(value)?;
+        if contents.len() as u64 > MAX_BYTES {
+            return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+        }
+        private_file::replace(&self.directory, name, self.owner, &contents)
+    }
+}
+
+fn supported<T>(value: Option<T>, version: impl Fn(&T) -> u32) -> io::Result<Option<T>> {
+    match value {
+        Some(value) if version(&value) != VERSION => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A saved network change has an unknown version.",
+        )),
+        value => Ok(value),
+    }
+}

@@ -256,7 +256,7 @@ fn trusted_helper() -> Result<PathBuf, EngineError> {
     trusted_program(&["/usr/bin/wg", "/usr/sbin/wg"])
 }
 
-pub(super) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineError> {
+pub(crate) fn trusted_program(candidates: &[&str]) -> Result<PathBuf, EngineError> {
     trusted_program_with(candidates, false)
 }
 

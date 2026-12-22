@@ -10,19 +10,21 @@
 //! Linux keeps it in a root-only directory and checks ownership and mode
 //! itself. Windows keeps it in the service's data directory, which the
 //! service opens and protects before reading (`windows::store`).
-use serde::{Deserialize, Serialize};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use crate::private_file;
+use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::Path,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
 };
+use std::{io, path::Path};
 
 /// Root-only state that must survive reboots (`StateDirectory=` in the unit).
 #[cfg(target_os = "linux")]
 pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";
 const FILE: &str = "lockdown.json";
+#[cfg(windows)]
 const TEMPORARY: &str = "lockdown.json.new";
 const MAX_BYTES: u64 = 1024;
 
@@ -42,28 +44,9 @@ impl Settings {
 /// directory and file must belong to: root, except in tests.
 #[cfg(unix)]
 pub fn load(directory: &Path, owner: u32) -> io::Result<Option<Settings>> {
-    require_private_directory(directory, owner)?;
-    let mut file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(directory.join(FILE))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.uid() != owner
-        || metadata.mode() & 0o077 != 0
-        || metadata.nlink() != 1
-        || metadata.len() > MAX_BYTES
-    {
-        return Err(invalid(
-            "The lockdown setting file has unsafe ownership, mode or size.",
-        ));
-    }
-    parse(&mut file)
+    private_file::read(directory, FILE, owner, MAX_BYTES)?
+        .map(|contents| parse(&contents))
+        .transpose()
 }
 
 /// The saved setting in the service's data directory, `None` when lockdown
@@ -88,49 +71,34 @@ pub fn load(directory: &Path) -> io::Result<Option<Settings>> {
             "The lockdown setting file is not a plain file of a sensible size.",
         ));
     }
-    parse(&mut file)
+    let mut contents = Vec::new();
+    Read::take(&mut file, MAX_BYTES).read_to_end(&mut contents)?;
+    parse(&contents).map(Some)
 }
 
-fn parse(file: &mut File) -> io::Result<Option<Settings>> {
-    let mut text = String::new();
-    Read::take(file, MAX_BYTES + 1).read_to_string(&mut text)?;
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|_| invalid("The lockdown setting file is not valid."))
+fn parse(contents: &[u8]) -> io::Result<Settings> {
+    serde_json::from_slice(contents).map_err(|_| invalid("The lockdown setting file is not valid."))
 }
 
 /// Saves `settings`, replacing the file in one rename.
 #[cfg(unix)]
 pub fn save(directory: &Path, owner: u32, settings: Settings) -> io::Result<()> {
-    require_private_directory(directory, owner)?;
-    let mut options = OpenOptions::new();
-    options
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    write_and_rename(directory, &options, settings)?;
-    File::open(directory)?.sync_all()
+    let contents = serde_json::to_vec(&settings).map_err(io::Error::other)?;
+    private_file::replace(directory, FILE, owner, &contents)
 }
 
 /// Saves `settings` in the service's data directory, replacing the file in
 /// one rename. The file inherits the directory's protected access list.
 #[cfg(windows)]
 pub fn save(directory: &Path, settings: Settings) -> io::Result<()> {
-    write_and_rename(directory, &OpenOptions::new(), settings)
-}
-
-fn write_and_rename(directory: &Path, options: &OpenOptions, settings: Settings) -> io::Result<()> {
     let temporary = directory.join(TEMPORARY);
-    match fs::remove_file(&temporary) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let mut file: File = options
-        .clone()
+    remove_file(&temporary)?;
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)?;
-    let text = serde_json::to_vec(&settings).map_err(io::Error::other)?;
-    file.write_all(&text)?;
+    let contents = serde_json::to_vec(&settings).map_err(io::Error::other)?;
+    file.write_all(&contents)?;
     file.sync_all()?;
     drop(file);
     fs::rename(&temporary, directory.join(FILE))
@@ -139,35 +107,21 @@ fn write_and_rename(directory: &Path, options: &OpenOptions, settings: Settings)
 /// Turns lockdown off for the next start: removes the setting file.
 #[cfg(unix)]
 pub fn clear(directory: &Path, owner: u32) -> io::Result<()> {
-    require_private_directory(directory, owner)?;
-    remove_file(directory)?;
-    File::open(directory)?.sync_all()
+    private_file::remove(directory, FILE, owner)
 }
 
 /// Turns lockdown off for the next start: removes the setting file.
 #[cfg(windows)]
 pub fn clear(directory: &Path) -> io::Result<()> {
-    remove_file(directory)
+    remove_file(&directory.join(FILE))
 }
 
-fn remove_file(directory: &Path) -> io::Result<()> {
-    match fs::remove_file(directory.join(FILE)) {
+#[cfg(windows)]
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
-}
-
-/// Owned by `owner` and closed to everyone else, so no other user can plant
-/// or replace the file.
-#[cfg(unix)]
-fn require_private_directory(directory: &Path, owner: u32) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
-        return Err(invalid(
-            "The controller state directory must be a directory owned by root with mode 0700.",
-        ));
-    }
-    Ok(())
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -177,7 +131,10 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
+    };
 
     struct Directory(std::path::PathBuf, u32);
     impl Directory {
@@ -207,7 +164,7 @@ mod tests {
         assert_eq!(fs::metadata(path.join(FILE)).unwrap().mode() & 0o777, 0o600);
         save(path, owner, Settings::FAIL_CLOSED).unwrap();
         assert_eq!(load(path, owner).unwrap(), Some(Settings::FAIL_CLOSED));
-        assert!(!path.join(TEMPORARY).exists());
+        assert_eq!(fs::read_dir(path).unwrap().count(), 1);
         clear(path, owner).unwrap();
         assert_eq!(load(path, owner).unwrap(), None);
         clear(path, owner).unwrap();

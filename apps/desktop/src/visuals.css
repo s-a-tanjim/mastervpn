@@ -811,7 +811,7 @@ button.routing-node-face {
   font-weight: 640;
 }
 
-.routing-host td {
+.routing-host > table td {
   width: 1%;
   padding: 3px 28px 3px 0;
   color: var(--ink-secondary);
@@ -819,13 +819,59 @@ button.routing-node-face {
   white-space: nowrap;
 }
 
-.routing-host td:last-child {
+.routing-host > table td:last-child {
   width: 100%;
   padding-right: 0;
 }
 
 .routing-host .routing-tag + .routing-tag {
   margin-left: 6px;
+}
+
+.routing-host-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.routing-host-connection > tr:first-child > td {
+  padding-top: 9px;
+  color: var(--ink);
+}
+
+.routing-host-connection [data-slot="input"] {
+  width: 100%;
+  min-width: 150px;
+  height: 26px;
+  padding: 2px 7px;
+  font-size: 12.5px;
+}
+
+.routing-host-connection .routing-host-metric {
+  min-width: 0;
+  width: 84px;
+}
+
+.routing-host-fields,
+.routing-host-fields label,
+.routing-host-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.routing-host-fields {
+  column-gap: 14px;
+}
+
+.routing-host-fields > [data-slot="input"] {
+  max-width: 340px;
+}
+
+.routing-host-bar {
+  color: var(--ink-secondary);
+  font-size: 12.5px;
 }
 
 .routing-misfit .routing-issue:first-child {

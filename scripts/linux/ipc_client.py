@@ -36,15 +36,18 @@ def request(uid, command):
                 stream.connect(str(SOCKET))
                 credentials = stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
                 require(struct.unpack("3i", credentials)[1] == 0, "Untrusted controller.")
-                body = json.dumps({"protocolVersion": 29, "requestId": 19, "command": command}).encode()
+                body = json.dumps({"protocolVersion": 30, "requestId": 19, "command": command}).encode()
                 stream.sendall(struct.pack(">I", len(body)) + body)
                 length = struct.unpack(">I", exact(stream, 4))[0]
                 require(0 < length <= 131072, "Oversized response.")
                 response = json.loads(exact(stream, length))
-                require(response["protocolVersion"] == 29 and response["requestId"] == 19, "Invalid response identity.")
+                require(response["protocolVersion"] == 30 and response["requestId"] == 19, "Invalid response identity.")
                 result = response["result"]
                 if "Ok" in result:
-                    expected = {"authentication": "authentication", "logs": "logs"}.get(command["type"], "status")
+                    expected = {"authentication": "authentication", "logs": "logs",
+                                "hostNetwork": "hostNetwork"}.get(command["type"], "status")
+                    if command.get("request", {}).get("type") == "preview":
+                        expected = "hostPreview"
                     require(result["Ok"]["type"] == expected, "Unexpected IPC reply type.")
                     result = {"Ok": result["Ok"]["data"]}
                 output = {"response": result}

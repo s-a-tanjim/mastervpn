@@ -54,6 +54,8 @@ pub enum ControllerFeature {
     OtherVpns,
     /// `DnsChoice::resolvers`, `assignments` and `fallback`.
     DnsRoutes,
+    /// Editing this computer's own connections (`host_edit`).
+    HostNetwork,
 }
 
 impl ControllerFeature {
@@ -65,6 +67,7 @@ impl ControllerFeature {
         Self::Lockdown,
         Self::OtherVpns,
         Self::DnsRoutes,
+        Self::HostNetwork,
     ];
     /// The options a connect request can carry.
     pub const CONNECTION: &'static [Self] = &[

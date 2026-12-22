@@ -13,6 +13,7 @@ Reference for `mastervpn-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.
 | `status`, `logs [--follow]`, `disconnect --session <uuid>` | Client commands. |
 | `lockdown on [--allow-lan]`, `lockdown off` | Block traffic without VPN, or stop. As root, `lockdown off` also works with no controller running. |
 | `lockdown pause <seconds>` | Let traffic through for at most 300 seconds; 0 blocks again. |
+| `restore-host-network` | Root only: puts back the connection settings from before the first [edit](host-network.md#original-settings). |
 | `lockdown restore`, `lockdown off --offline` | Root only: the boot unit puts the saved guard back; package removal turns lockdown off. |
 | `connect` / `connect-openvpn --profile-id <uuid> --revision <n>` | Connect; the WireGuard profile or OpenVPN JSON `configuration` comes on stdin. |
 | `--build-info` | Version, IPC version, `networkProtocols`, maintenance protocol. |
@@ -33,6 +34,7 @@ Reference for `mastervpn-service` on Linux. Read [ARCHITECTURE.md](ARCHITECTURE.
 Without `--allow-uid` (the packaged unit), access works like NetworkManager:
 
 - Any local user may read Status ([what it shows](security.md#accepted-risks)).
+- `hostNetwork` has [its own action and unlock](host-network.md#unlock).
 - Every other command is checked against polkit action `app.mastervpn.network-control` for the calling process (peer PID, UID and start time). The start time is read before any request byte, only if `/proc/<pid>/status` shows the peer UID as effective UID, and again after polkit answers. A reused PID cannot inherit a decision.
 - Default policy: active local session yes, others need an administrator. The controller never prompts, so SSH and inactive users are refused. Root is always allowed.
 - No polkit, no PID, or more than 1 s means refusal. The log records the UID only.
@@ -51,7 +53,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (29). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (30). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -62,16 +64,17 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (29). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":29,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":30,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
-- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
+- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
 - The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)).
 - `setLockdown {enabled, allowLan}` and `pauseLockdown {seconds}` (≤300; 0 ends a pause) are authorized like Connect and reply with the snapshot.
+- `hostNetwork {request}` ([requests](host-network.md)): `state`, `unlock`, `lock`, `preview {connections}`, `apply {review}`, `keep {change}`, `revert {change}`, `restoreOriginal`. Replies with `hostNetwork`, or `hostPreview` for a preview; the client waits 6 s.
 - Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
 - `authentication` returns the prompt (≤1024 bytes) and the time left of a fixed 2-minute deadline; `answerAuthentication` takes ≤4096 bytes, no NUL, and acknowledges repeats without resending. Prompts and answers never reach Status, logs or journals.
 - `logs`: 2,000 records kept, ≤500 or 128 KiB per reply, also on stderr with syslog priorities (`journalctl -u mastervpn -p warning`). No secrets.
 
-Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`.
+Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`, `administratorRequired`, `locked`, `staleReview`, `invalidHostChange`, `hostChangePending`, `hostChangeFailed`.
 
 ## Engines
 
@@ -192,7 +195,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 - Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.
 - Native system calls only; `@clock @cpu-emulation @debug @module @mount @obsolete @raw-io @reboot @swap` fail with `EPERM` for the controller and its helpers.
 - `RuntimeDirectoryPreserve=yes`, `Restart=on-failure`, `KillMode=mixed`, `TimeoutStopSec=45`, `MemoryMax=256M`, `TasksMax=256`.
-- `StateDirectory=mastervpn` (0700) holds the lockdown setting.
+- `StateDirectory=mastervpn` (0700) holds the lockdown setting and the [edits' files](host-network.md#original-settings).
 - Stopping while connected keeps the guard until start and Disconnect, or reboot.
 - `mastervpn-lockdown.service`: oneshot `lockdown restore`, `DefaultDependencies=no`, before `network-pre.target`, wanted by `sysinit.target`; `CAP_NET_ADMIN` only, `AF_UNIX AF_NETLINK`, same system call deny-list. Does nothing while lockdown is off.
 
@@ -254,6 +257,7 @@ cargo build -p mastervpn-service --locked
 | `wireguard-smoke.sh [service] [tests]` | WireGuard routes, guard, DNS leaks, retry, recovery, IPC, domain rules (`MASTERVPN_SMOKE_ONLY=domains`), desktop (`MASTERVPN_DESKTOP`) |
 | `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules |
 | `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
+| `host-network-smoke.py run`, then `arm-reboot`, `after-reboot` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
 | `openvpn-guard-smoke.sh`, `openvpn-tun-smoke.sh` | Socket approval; real TUN through Core |
 | `desktop-lab.sh <controller> [desktop]` | Interactive lab desktop in a NAT'd namespace |
 

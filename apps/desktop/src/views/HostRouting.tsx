@@ -10,13 +10,18 @@ import {
   type HostRouting,
   type RouteChange,
 } from "../host-routes";
+import { withoutEdited } from "../host-edit";
 import { reachableVpns, type OtherVpn } from "../other-vpns";
 import {
   FALLBACK,
   type CompiledRouting,
   type RoutingMap,
 } from "../routing-plan";
+import type { HostEditing } from "../use-host-edit";
+import { FormError } from "@/components/app/form-field";
 import { cn } from "@/lib/utils";
+import { Comparison } from "./Comparison";
+import { ConnectionRows, HostEditControls, HostEditFooter } from "./HostEdit";
 
 /** Rows shown before the rest fold behind a count. */
 const SHOWN_ROWS = 6;
@@ -121,33 +126,58 @@ export function routesToShow(routing: HostRouting): HostEntries | null {
 
 /**
  * This computer's own routes, which the Direct exit opens into: the default
- * route and each network that leaves another way. One line each.
+ * route and each network that leaves another way. One line each. Unlocked,
+ * its connections' settings follow in the same table.
  */
 export function HostRoutes({
   id,
   entries,
   incomplete,
+  editing,
+  connected = false,
 }: {
   id: string;
   entries: HostEntries;
   incomplete: boolean;
+  /** Absent where the controller cannot edit connections. */
+  editing?: HostEditing;
+  /** Any session is running. */
+  connected?: boolean;
 }) {
-  const { shown, toggle } = useFold(entries.others);
+  const state = connected ? null : (editing?.state ?? null);
+  const connections = state?.connections ?? [];
+  const { defaults, others } = withoutEdited(entries, connections);
+  const { shown, toggle } = useFold(others);
   return (
     <section id={id} className="routing-host" aria-label="This computer">
       <h3>
         <Globe size={14} aria-hidden="true" />
         This computer
-        {incomplete && <span className="routing-tag">Incomplete</span>}
+        {(incomplete || state?.incomplete) && (
+          <span className="routing-tag">Incomplete</span>
+        )}
+        {editing && (
+          <HostEditControls editing={editing} connected={connected} />
+        )}
       </h3>
+      {editing?.error && <FormError>{editing.error}</FormError>}
       <table>
         <tbody>
-          {[...entries.defaults, ...shown].map((entry, index) => (
+          {[...defaults, ...shown].map((entry, index) => (
             <HostRow key={`${entry.destination}:${index}`} entry={entry} />
           ))}
         </tbody>
+        {editing &&
+          connections.map((connection) => (
+            <ConnectionRows
+              key={connection.id}
+              connection={connection}
+              editing={editing}
+            />
+          ))}
       </table>
       {toggle}
+      {editing && state && <HostEditFooter editing={editing} />}
     </section>
   );
 }
@@ -219,56 +249,41 @@ export function NowAndAfter({
   );
   if (rows.length === 0) return null;
   return (
-    <section
-      className="routing-changes grid gap-2"
-      aria-label="Now and after Connect"
+    <Comparison
+      label="Now and after Connect"
+      head={["Destination", connected ? "Without VPN" : "Now", "After Connect"]}
+      footer={toggle}
     >
-      <div className="overflow-x-auto rounded-lg border">
-        <table className="w-full text-left text-[13px]">
-          <thead className="bg-muted/50 text-xs text-muted-foreground">
-            <tr>
-              <th className="w-1/2 px-3 py-1.5 font-medium">Destination</th>
-              <th className="px-3 py-1.5 font-medium">
-                {connected ? "Without VPN" : "Now"}
-              </th>
-              <th className="px-3 py-1.5 font-medium">After Connect</th>
-            </tr>
-          </thead>
-          <tbody>
-            {shown.map((row, index) => (
-              <tr
-                key={`${row.rule}:${row.destinations[0]}:${index}`}
-                className="border-t"
-                data-changed={row.changed || undefined}
-              >
-                <td className="max-w-0 truncate px-3 py-1.5">
-                  <Destination row={row} map={map} />
-                </td>
-                <td className="px-3 py-1.5 whitespace-nowrap text-muted-foreground">
-                  {row.now ? (
-                    pathText(row.now)
-                  ) : (
-                    <>
-                      <span aria-hidden="true">–</span>
-                      <span className="sr-only">Not looked up</span>
-                    </>
-                  )}
-                </td>
-                <td
-                  className={cn(
-                    "px-3 py-1.5 whitespace-nowrap",
-                    row.changed ? "font-medium" : "text-muted-foreground",
-                  )}
-                >
-                  {afterText(row, others)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {toggle}
-    </section>
+      {shown.map((row, index) => (
+        <tr
+          key={`${row.rule}:${row.destinations[0]}:${index}`}
+          className="border-t"
+          data-changed={row.changed || undefined}
+        >
+          <td className="max-w-0 truncate px-3 py-1.5">
+            <Destination row={row} map={map} />
+          </td>
+          <td className="px-3 py-1.5 whitespace-nowrap text-muted-foreground">
+            {row.now ? (
+              pathText(row.now)
+            ) : (
+              <>
+                <span aria-hidden="true">–</span>
+                <span className="sr-only">Not looked up</span>
+              </>
+            )}
+          </td>
+          <td
+            className={cn(
+              "px-3 py-1.5 whitespace-nowrap",
+              row.changed ? "font-medium" : "text-muted-foreground",
+            )}
+          >
+            {afterText(row, others)}
+          </td>
+        </tr>
+      ))}
+    </Comparison>
   );
 }
 

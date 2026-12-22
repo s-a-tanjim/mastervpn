@@ -21,7 +21,7 @@ Wires to a deleted profile are ignored; deleting a profile unwires them and move
 
 ## This computer
 
-The Direct exit opens into **This computer**: the default route and every network that leaves another way, each with its owner as a tag (kernel, DHCP, router, NetworkManager, static, Tailscale, Twingate, Docker, libvirt, unknown). The list is read-only (`host_network.rs`); nothing is imported into the map.
+The Direct exit opens into **This computer**: the default route and every network that leaves another way, each with its owner as a tag (kernel, DHCP, router, NetworkManager, static, Tailscale, Twingate, Docker, libvirt, unknown). Nothing is imported into the map. The list is read by `host_network.rs`; on Linux with NetworkManager, **Unlock** makes this computer's own connections [editable](host-network.md).
 
 - **Source.** Linux: every routing table and policy rule, and systemd-resolved, else `/etc/resolv.conf`. Windows: the routing table, adapters and name resolution policy. macOS: the routing table and the dynamic store. Read without privileges.
 - **Refresh.** When the page opens, on every network or session change, and when the window gains focus.

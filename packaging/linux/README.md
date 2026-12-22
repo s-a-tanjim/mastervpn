@@ -79,7 +79,8 @@ This package installs `/usr/lib/mastervpn/mastervpn-service` built with the
 `openvpn-native` feature, the OpenVPN 3 Core adapter
 `/usr/lib/mastervpn/libmastervpn_openvpn.so` beside it, a `mastervpn.service`
 unit that runs `serve-network`, and the polkit action
-`/usr/share/polkit-1/actions/app.mastervpn.network-control.policy`. Connections
+`/usr/share/polkit-1/actions/app.mastervpn.network-control.policy`, which also
+holds `app.mastervpn.host-network`. Connections
 change **this computer's** routes, DNS and firewall. It depends on
 wireguard-tools, nftables, systemd-resolved, dbus, polkitd and iproute2. It
 only suggests strongSwan (`charon-systemd` and its plugins), xl2tpd, ppp and
@@ -118,6 +119,8 @@ allowed. Any local user can read status. Any authorized user can disconnect the
 current connection, whoever started it. To allow others, for example a group on
 a headless machine, add a rule as shown in
 [the controller guide](../../docs/linux-controller.md#shared-access-through-polkit).
+Editing this computer's connections takes an administrator's password at the
+active local session; no rule opens it to remote users.
 
 **Install, upgrade, remove.** Installation enables and starts
 `mastervpn.service`; a later `systemctl disable` by an administrator survives
@@ -131,6 +134,10 @@ refused and the controller is started again.
 Upgrades keep "Block traffic without VPN" on, and its guard holds while they run. Removal turns it off
 (`mastervpn-service lockdown off --offline`) and fails, leaving the package in
 place, if that does not work. Purge also deletes `/var/lib/mastervpn`.
+Removal leaves [edits of this computer's connections](../../docs/host-network.md)
+in place, except one that nobody kept yet; run
+`sudo /usr/lib/mastervpn/mastervpn-service restore-host-network` before it to
+undo them. Purge deletes the saved originals with the rest of the directory.
 
 **Switching between `mastervpn` and `mastervpn-controller`.** Install the other
 package with `apt install` or `dpkg -i`; like an upgrade it is refused while a

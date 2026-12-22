@@ -32,7 +32,7 @@ pub(super) mod linux {
         other_vpn::{
             OtherVpnProgram, SESSION_LINKS, SESSION_PROTOCOL, SESSION_TABLE, SESSION_TABLE_MASK,
             TAILSCALE_BYPASS_MARK, TAILSCALE_MARK_MASK, TAILSCALE_SUBNET_MARK, TAILSCALE_TABLE,
-            named_program,
+            docker_interface, libvirt_interface, named_program,
         },
     };
 
@@ -53,10 +53,6 @@ pub(super) mod linux {
     }
 
     pub(crate) fn interface(name: &str) -> Option<HostOwner> {
-        let docker_bridge = |name: &str| {
-            name.strip_prefix("br-")
-                .is_some_and(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        };
         if SESSION_LINKS.iter().any(|link| name.starts_with(link)) {
             Some(HostOwner::MasterVpn)
         } else if let Some(program) = named_program(name) {
@@ -65,9 +61,9 @@ pub(super) mod linux {
                 OtherVpnProgram::Twingate => Some(HostOwner::Twingate),
                 OtherVpnProgram::Unknown => None,
             }
-        } else if name == "docker0" || name == "docker_gwbridge" || docker_bridge(name) {
+        } else if docker_interface(name) {
             Some(HostOwner::Docker)
-        } else if name.starts_with("virbr") {
+        } else if libvirt_interface(name) {
             Some(HostOwner::Libvirt)
         } else {
             None

@@ -9,7 +9,8 @@ export type ControllerFeature =
   | "dnsServers"
   | "lockdown"
   | "otherVpns"
-  | "dnsRoutes";
+  | "dnsRoutes"
+  | "hostNetwork";
 
 export type LockdownStatus = {
   enabled: boolean;
@@ -586,6 +587,158 @@ export type DirectStatistics = {
   latency?: LatencyStatistics;
 };
 
+export type HostStaticRoute = {
+  /**
+   * A CIDR network.
+   */
+  destination: string;
+  /**
+   * Absent for a network reached on the link itself.
+   */
+  gateway: string | null;
+  /**
+   * Absent for the connection's own.
+   */
+  metric: number | null;
+};
+
+export type HostIpEdit = {
+  routes: Array<HostStaticRoute>;
+  /**
+   * Never used for the default route.
+   */
+  neverDefault: boolean;
+  /**
+   * The lowest wins among connections with a default route.
+   */
+  metric: number | null;
+  dnsServers: Array<string>;
+  /**
+   * DNS servers the network announces are ignored.
+   */
+  ignoreAutoDns: boolean;
+  searchDomains: Array<string>;
+};
+
+export type HostIpSettings = {
+  values: HostIpEdit;
+  /**
+   * Routes with options MasterVPN does not edit; always kept.
+   */
+  fixedRoutes: Array<HostStaticRoute>;
+  /**
+   * A gateway is configured by hand, which NetworkManager drops when the
+   * connection is never used for the default route.
+   */
+  fixedGateway: boolean;
+};
+
+export type HostConnection = {
+  id: string;
+  name: string;
+  interface: string;
+  /**
+   * Absent while the connection has no such addresses to configure.
+   */
+  ipv4: HostIpSettings | null;
+  ipv6: HostIpSettings | null;
+};
+
+export type HostConnectionChange = {
+  id: string;
+  ipv4: HostIpEdit | null;
+  ipv6: HostIpEdit | null;
+};
+
+export type PendingHostEdit = {
+  id: string;
+  /**
+   * 0 while reverting.
+   */
+  seconds: number;
+};
+
+export type HostEditState = {
+  /**
+   * Seconds until editing locks by itself.
+   */
+  unlockedSeconds: number;
+  connections: Array<HostConnection>;
+  /**
+   * Connections were left out: over a limit, or not readable.
+   */
+  incomplete: boolean;
+  pending: PendingHostEdit | null;
+  /**
+   * The settings from before the first edit are saved.
+   */
+  restorable: boolean;
+  /**
+   * Names of connections the last restore could not put back.
+   */
+  notRestored: Array<string>;
+};
+
+export type HostEditField =
+  | "route"
+  | "neverDefault"
+  | "metric"
+  | "dnsServers"
+  | "ignoreAutoDns"
+  | "searchDomains";
+
+export type HostEditRow = {
+  connection: string;
+  ipv6: boolean;
+  field: HostEditField;
+  /**
+   * A route's network.
+   */
+  destination: string | null;
+  /**
+   * Absent where nothing is set.
+   */
+  before: string | null;
+  after: string | null;
+};
+
+export type HostEditReason =
+  | "invalid"
+  | "reserved"
+  | "defaultRoute"
+  | "notOnLink"
+  | "duplicate"
+  | "tooMany"
+  | "fixedGateway"
+  | "notEditable";
+
+export type HostEditProblem = {
+  /**
+   * The connection's ID.
+   */
+  connection: string;
+  ipv6: boolean;
+  /**
+   * Absent when the connection itself is the problem.
+   */
+  field: HostEditField | null;
+  /**
+   * Which entry of a list.
+   */
+  index: number | null;
+  reason: HostEditReason;
+};
+
+export type HostEditPreview = {
+  /**
+   * Applies exactly these rows, once. Absent when there are problems or
+   * nothing changes.
+   */
+  review: string | null;
+  rows: Array<HostEditRow>;
+  problems: Array<HostEditProblem>;
+};
+
 export type UnavailableReason =
   | { kind: "missingPackages"; packages: Array<string> }
   | { kind: "untrustedHelper"; path: string }
@@ -897,3 +1050,6 @@ export const SESSION_PRIORITY = 10000;
 
 /** How many other VPNs one connection may leave reachable. */
 export const MAX_OTHER_VPNS = 4;
+
+/** The highest metric an edit may set. */
+export const MAX_METRIC = 65535;

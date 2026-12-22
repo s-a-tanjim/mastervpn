@@ -81,7 +81,9 @@ pub(crate) fn refuse_unsupported(
             Err("Wiring names to DNS servers is not supported by this controller yet.".into())
         }
         // Not a connection option: `required_features` never names it.
-        Some(ControllerFeature::Lockdown) => Err("Lockdown is not a connection option.".into()),
+        Some(ControllerFeature::Lockdown | ControllerFeature::HostNetwork) => {
+            Err("This is not a connection option.".into())
+        }
     }
 }
 
