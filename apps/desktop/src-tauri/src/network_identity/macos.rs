@@ -5,16 +5,12 @@
 use super::HardwareAddress;
 #[cfg(target_os = "macos")]
 use super::Uplink;
+use crate::routing_socket::{self, AF_INET, AF_LINK, Message, RTF_GATEWAY, RTF_IFSCOPE};
+#[cfg(target_os = "macos")]
+use crate::routing_socket::{dump, interface_name};
 use std::net::Ipv4Addr;
 
-const RTF_GATEWAY: i32 = 0x2;
 const RTF_LLINFO: i32 = 0x400;
-/// A route used only by sockets bound to its interface.
-const RTF_IFSCOPE: i32 = 0x100_0000;
-/// `sizeof(struct rt_msghdr)`; the addresses follow it.
-const HEADER: usize = 92;
-const AF_INET: u8 = 2;
-const AF_LINK: u8 = 18;
 
 /// One IPv4 route: where it leads and what it goes through.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,34 +27,15 @@ enum Via {
     Hardware(HardwareAddress),
 }
 
-/// Reads `rt_msghdr` messages; one that does not parse is skipped, and a
-/// damaged length ends the list.
-fn routes(mut dump: &[u8]) -> Vec<Route> {
-    let mut found = Vec::new();
-    while let Some(length) = dump
-        .get(..2)
-        .map(|bytes| usize::from(u16::from_ne_bytes([bytes[0], bytes[1]])))
-        .filter(|length| (HEADER..=dump.len()).contains(length))
-    {
-        found.extend(route(&dump[..length]));
-        dump = &dump[length..];
-    }
-    found
+fn routes(dump: &[u8]) -> Vec<Route> {
+    routing_socket::messages(dump)
+        .iter()
+        .filter_map(route)
+        .collect()
 }
 
-fn route(message: &[u8]) -> Option<Route> {
-    let word = |at: usize| {
-        Some(i32::from_ne_bytes(
-            message.get(at..at + 4)?.try_into().ok()?,
-        ))
-    };
-    // Destination (bit 0) and gateway (bit 1) come first, in that order.
-    if word(12)? & 3 != 3 {
-        return None;
-    }
-    let destination = address(&message[HEADER..])?;
-    let next = HEADER + destination.len().next_multiple_of(4);
-    let gateway = address(message.get(next..)?)?;
+fn route(message: &Message) -> Option<Route> {
+    let gateway = message.gateway;
     let via = match gateway[1] {
         AF_INET => Via::Gateway(ipv4(gateway)?),
         AF_LINK => {
@@ -71,17 +48,11 @@ fn route(message: &[u8]) -> Option<Route> {
         _ => return None,
     };
     Some(Route {
-        interface: u16::from_ne_bytes([message[4], message[5]]),
-        scoped: word(8)? & RTF_IFSCOPE != 0,
-        destination: ipv4(destination)?,
+        interface: message.interface,
+        scoped: message.flags & RTF_IFSCOPE != 0,
+        destination: ipv4(message.destination)?,
         via,
     })
-}
-
-/// The socket address at the start of `bytes`, by its own length field.
-fn address(bytes: &[u8]) -> Option<&[u8]> {
-    let length = usize::from(*bytes.first()?);
-    bytes.get(..length).filter(|address| address.len() >= 2)
 }
 
 fn ipv4(address: &[u8]) -> Option<Ipv4Addr> {
@@ -129,9 +100,15 @@ fn is_physical(interface: &str) -> bool {
         .any(|virtual_name| interface.starts_with(virtual_name))
 }
 
+/// The IPv4 routes that carry one of `flags`.
+#[cfg(target_os = "macos")]
+fn flagged(flags: i32) -> Option<Vec<u8>> {
+    dump(libc::AF_INET, libc::NET_RT_FLAGS, flags)
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn uplink() -> Option<Uplink> {
-    let (interface, gateway) = default_route(&routes(&dump(RTF_GATEWAY)?), |index| {
+    let (interface, gateway) = default_route(&routes(&flagged(RTF_GATEWAY)?), |index| {
         interface_name(index).filter(|name| is_physical(name))
     })?;
     Some(Uplink {
@@ -142,7 +119,7 @@ pub(super) fn uplink() -> Option<Uplink> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn hardware_address(uplink: &Uplink, gateway: Ipv4Addr) -> Option<HardwareAddress> {
-    neighbour(&routes(&dump(RTF_LLINFO)?), gateway, |index| {
+    neighbour(&routes(&flagged(RTF_LLINFO)?), gateway, |index| {
         interface_name(index).as_deref() == Some(uplink.interface.as_str())
     })
 }
@@ -152,112 +129,15 @@ pub(super) fn network(_: &Uplink) -> Option<(String, String)> {
     None
 }
 
-#[cfg(target_os = "macos")]
-fn interface_name(index: u16) -> Option<String> {
-    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: the buffer holds IF_NAMESIZE bytes, as if_indextoname requires;
-    // on success it is NUL-terminated.
-    unsafe {
-        if libc::if_indextoname(u32::from(index), name.as_mut_ptr()).is_null() {
-            return None;
-        }
-        Some(
-            std::ffi::CStr::from_ptr(name.as_ptr())
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
-/// The IPv4 routes that carry one of `flags`.
-#[cfg(target_os = "macos")]
-fn dump(flags: i32) -> Option<Vec<u8>> {
-    let mut name = [
-        libc::CTL_NET,
-        libc::PF_ROUTE,
-        0,
-        libc::AF_INET,
-        libc::NET_RT_FLAGS,
-        flags,
-    ];
-    let mut length = 0usize;
-    // SAFETY: a size query: `name` holds the given number of integers, no
-    // buffer is passed and `length` receives the size.
-    let sized = unsafe {
-        libc::sysctl(
-            name.as_mut_ptr(),
-            name.len() as libc::c_uint,
-            std::ptr::null_mut(),
-            &mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if sized != 0 {
-        return None;
-    }
-    // The table may grow between the two calls.
-    let mut buffer = vec![0u8; length + 4096];
-    length = buffer.len();
-    // SAFETY: `buffer` holds `length` writable bytes; the kernel writes at
-    // most that many and stores the count in `length`.
-    let read = unsafe {
-        libc::sysctl(
-            name.as_mut_ptr(),
-            name.len() as libc::c_uint,
-            buffer.as_mut_ptr().cast(),
-            &mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if read != 0 {
-        return None;
-    }
-    buffer.truncate(length);
-    Some(buffer)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routing_socket::{
+        HEADER,
+        fixture::{inet, link, message},
+    };
 
     const ROUTER: [u8; 6] = [0x02, 0x00, 0x5e, 0x00, 0x53, 0x01];
-
-    fn inet(address: [u8; 4]) -> Vec<u8> {
-        let mut bytes = vec![16, AF_INET, 0, 0];
-        bytes.extend(address);
-        bytes.resize(16, 0);
-        bytes
-    }
-
-    fn link(name: &str, address: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![
-            20,
-            AF_LINK,
-            0,
-            0,
-            6,
-            name.len() as u8,
-            address.len() as u8,
-            0,
-        ];
-        bytes.extend(name.bytes());
-        bytes.extend(address);
-        bytes.resize(20, 0);
-        bytes
-    }
-
-    fn message(interface: u16, flags: i32, addresses: &[Vec<u8>]) -> Vec<u8> {
-        let mut bytes = vec![0; HEADER];
-        bytes[4..6].copy_from_slice(&interface.to_ne_bytes());
-        bytes[8..12].copy_from_slice(&flags.to_ne_bytes());
-        bytes[12..16].copy_from_slice(&((1i32 << addresses.len()) - 1).to_ne_bytes());
-        bytes.extend(addresses.concat());
-        let length = bytes.len() as u16;
-        bytes[..2].copy_from_slice(&length.to_ne_bytes());
-        bytes
-    }
 
     fn physical(index: u16) -> Option<String> {
         let name = ["lo0", "en0", "utun4", "en1"][usize::from(index) - 1];

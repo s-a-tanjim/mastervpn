@@ -112,6 +112,8 @@ async function demoFixture(page: Page) {
                 address: "192.0.2.77",
                 gateway: "192.0.2.1",
               };
+            case "host_network":
+              return null;
             case "direct_statistics":
               return {
                 interface: "wlan0",

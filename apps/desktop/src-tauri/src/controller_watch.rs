@@ -1,5 +1,5 @@
-//! Reads the controller's status while the app runs, for the tray and for
-//! automatic connections. It runs here because web views slow down or stop
+//! Reads the controller's status while the app runs, for the tray, and tells
+//! the window when it or the network changed. It runs here because web views slow down or stop
 //! the timers of a window hidden to the tray.
 use crate::tray;
 use mastervpn_core::{connection::model::ConnectionPhase, model::RuntimeStatus};
@@ -11,8 +11,9 @@ const INTERVAL: Duration = Duration::from_secs(2);
 /// Without a change the window is still woken this often, so a retry that is
 /// due, or a decision that waited for an open dialog, is taken.
 const HEARTBEAT: Duration = Duration::from_secs(30);
-/// Carries nothing: the window reads the status itself.
-const EVENT: &str = "desktop-auto-connect";
+/// The controller's status or this computer's network changed. Carries
+/// nothing: whoever listens in the window reads what it needs itself.
+const EVENT: &str = "desktop-changed";
 
 pub(super) fn start(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
@@ -33,7 +34,8 @@ pub(super) fn start(app: tauri::AppHandle) {
     });
 }
 
-/// The parts of a status that can call for an automatic connection's action.
+/// The parts of a status the window acts on by itself: automatic connections
+/// and reading this computer's network again.
 #[derive(PartialEq, Eq)]
 struct Seen {
     session: Option<String>,

@@ -1,4 +1,3 @@
-import { listen } from "@tauri-apps/api/event";
 import type {
   AutoConnectInput,
   AutoConnectSettings,
@@ -18,6 +17,7 @@ import {
 import { backend, isDesktop } from "./bridge";
 import { authenticationSession } from "./connection";
 import type { ControllerState } from "./controller";
+import { onDesktopChange } from "./desktop-changes";
 
 /** The part of the app that connections go through. */
 export type AutoConnectHost = {
@@ -95,17 +95,11 @@ export class AutoConnectRunner {
     if (!isDesktop()) return () => {};
     const wake = () => void this.wake();
     const unwatch = this.controller.subscribe(this.observe);
-    window.addEventListener("focus", wake);
-    const listening = listen("desktop-auto-connect", wake, {
-      target: { kind: "WebviewWindow", label: "main" },
-    });
-    // Without events, focus and start still wake it.
-    listening.catch(() => {});
+    const unlisten = onDesktopChange(wake);
     wake();
     return () => {
       unwatch();
-      window.removeEventListener("focus", wake);
-      listening.then((unlisten) => unlisten()).catch(() => {});
+      unlisten();
     };
   }
 

@@ -63,7 +63,7 @@ export async function quitFixture(page: Page) {
       surfaced: 0,
       wake: () => {
         for (const [id, event] of listeners)
-          if (event === "desktop-auto-connect")
+          if (event === "desktop-changed")
             callbacks.get(id)?.({ event, id, payload: null });
       },
       confirmed: 0,
@@ -129,7 +129,7 @@ export async function quitFixture(page: Page) {
             ![
               "desktop-quit-requested",
               "desktop-tray-action",
-              "desktop-auto-connect",
+              "desktop-changed",
             ].includes(String(args.event)) ||
             JSON.stringify(args.target) !==
               JSON.stringify({ kind: "WebviewWindow", label: "main" })

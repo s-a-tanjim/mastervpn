@@ -5,13 +5,19 @@ mod diagnostics;
 mod direct;
 #[cfg(test)]
 mod edit_tests;
+mod host_network;
 #[cfg(test)]
 mod import_tests;
 mod links;
 mod network;
 mod network_identity;
 mod quit;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod routing_socket;
 mod store;
+#[cfg(target_os = "linux")]
+mod system_bus;
 mod text;
 mod tray;
 
@@ -613,6 +619,7 @@ pub fn run() {
             runtime_status,
             direct_network,
             direct_statistics,
+            host_network::host_network,
             controller_logs,
             connect_profile,
             wireguard_connection_options,

@@ -2641,15 +2641,18 @@ dependencies = [
 name = "mastervpn-desktop"
 version = "0.2.1"
 dependencies = [
+ "core-foundation 0.10.1",
  "gio",
  "keyring",
  "libc",
  "libloading 0.8.9",
  "mastervpn-core",
  "mastervpn-ipc",
+ "rtnetlink",
  "rusqlite",
  "serde",
  "serde_json",
+ "system-configuration",
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",

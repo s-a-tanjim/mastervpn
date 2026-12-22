@@ -348,6 +348,122 @@ export type DirectNetwork = {
   gateway: string | null;
 };
 
+export type HostNetwork = {
+  /**
+   * Shortest prefix first; equal ones as the system lists them.
+   */
+  routes: Array<HostRoute>;
+  /**
+   * Linux policy rules in the order they are tried. Empty where the system
+   * has one routing table and no rules.
+   */
+  rules: Array<HostRule>;
+  resolvers: Array<HostResolver>;
+  /**
+   * Something was left out: over a limit, or not readable.
+   */
+  incomplete: boolean;
+};
+
+export type HostOwner =
+  | "kernel"
+  | "dhcp"
+  | "router"
+  | "networkManager"
+  | "static"
+  | "tailscale"
+  | "twingate"
+  | "docker"
+  | "libvirt"
+  | "masterVpn"
+  | "unknown";
+
+export type HostRouteKind =
+  "unicast" | "local" | "blackhole" | "unreachable" | "prohibit" | "throw";
+
+export type HostRouteOrigin =
+  "kernel" | "boot" | "static" | "dhcp" | "routerAdvertisement" | "other";
+
+export type HostRoute = {
+  /**
+   * A CIDR network; `0.0.0.0/0` or `::/0` for a default route.
+   */
+  destination: string;
+  kind: HostRouteKind;
+  /**
+   * Absent for a network the interface is attached to.
+   */
+  gateway: string | null;
+  interface: string | null;
+  /**
+   * The Linux routing table; 0 where there is only one.
+   */
+  table: number;
+  /**
+   * The lowest wins among routes to the same network. On Windows the
+   * interface's metric is included.
+   */
+  metric: number;
+  origin: HostRouteOrigin;
+  owner: HostOwner;
+};
+
+export type HostRuleAction =
+  "lookup" | "goto" | "nop" | "blackhole" | "unreachable" | "prohibit";
+
+export type HostRule = {
+  priority: number;
+  ipv6: boolean;
+  action: HostRuleAction;
+  /**
+   * The table a lookup reads.
+   */
+  table: number | null;
+  /**
+   * The priority a goto continues at.
+   */
+  goto: number | null;
+  /**
+   * The rule takes the traffic its conditions do not describe.
+   */
+  inverted: boolean;
+  mark: HostMark | null;
+  destination: string | null;
+  /**
+   * Another condition, such as a source address, an interface or a port,
+   * that an application's ordinary traffic does not meet.
+   */
+  limited: boolean;
+  /**
+   * Routes with a prefix this long or shorter are passed over.
+   */
+  suppressPrefixLength: number | null;
+  owner: HostOwner;
+};
+
+export type HostMark = { value: number; mask: number };
+
+export type HostResolver = {
+  /**
+   * Absent for the servers of the whole computer.
+   */
+  interface: string | null;
+  servers: Array<string>;
+  domains: Array<HostDomain>;
+  owner: HostOwner;
+};
+
+export type HostDomain = {
+  /**
+   * `.` stands for every name.
+   */
+  name: string;
+  /**
+   * Only decides which servers are asked; never completes a short name.
+   */
+  routeOnly: boolean;
+};
+
 export type DirectStatistics = {
   interface: string;
   /**

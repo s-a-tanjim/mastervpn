@@ -22,6 +22,7 @@ import type {
   AuthenticationResponse,
   DirectNetwork,
   DirectStatistics,
+  HostNetwork,
   LogBatch,
 } from "./bindings/models";
 
@@ -120,6 +121,9 @@ export const backend = {
   /** The ordinary connection, read from this computer; null when unknown. */
   directNetwork: (): Promise<DirectNetwork | null> =>
     isDesktop() ? invoke("direct_network") : Promise.resolve(null),
+  /** This computer's routes, policy rules and DNS; null when unreadable. */
+  hostNetwork: (): Promise<HostNetwork | null> =>
+    isDesktop() ? invoke("host_network") : Promise.resolve(null),
   /** Live rates and gateway latency of that connection; null when unknown. */
   directStatistics: (): Promise<DirectStatistics | null> =>
     isDesktop() ? invoke("direct_statistics") : Promise.resolve(null),

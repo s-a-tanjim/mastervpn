@@ -533,6 +533,70 @@ button.routing-node-face:hover {
   font-weight: 500;
 }
 
+/* The Direct exit opens into this computer's routes, below the board. */
+.routing-host-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 16px;
+  border-top: 1px solid var(--line-subtle);
+  border-radius: 0 0 9px 9px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  text-align: left;
+}
+
+.routing-host-toggle:hover {
+  background: var(--hover-surface);
+}
+
+.routing-host-toggle > svg {
+  margin-left: auto;
+  color: var(--ink-muted);
+  transition: transform 150ms;
+}
+
+.routing-host-toggle[aria-expanded="true"] > svg {
+  transform: rotate(180deg);
+}
+
+.routing-host {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 12px 26px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  overflow-x: auto;
+}
+
+.routing-host h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 640;
+}
+
+.routing-host td {
+  width: 1%;
+  padding: 3px 28px 3px 0;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.routing-host td:last-child {
+  width: 100%;
+  padding-right: 0;
+}
+
+.routing-host .routing-tag + .routing-tag {
+  margin-left: 6px;
+}
+
 .routing-misfit .routing-issue:first-child {
   border-top: 0;
 }

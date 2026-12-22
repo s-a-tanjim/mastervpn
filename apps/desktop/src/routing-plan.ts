@@ -94,6 +94,9 @@ export type Placed = { rule: string; group?: string; exit: Exit };
 /** The same entry on both exits, settled for `applied`; see `compileRouting`. */
 export type Override = { entry: string; applied: Placed; ignored: Placed };
 
+/** A wired network or name, and the destination it is listed in. */
+export type WiredEntry = { value: string; exit: Exit; rule: string };
+
 export type CompiledRouting = {
   destinations: string[];
   /** Networks wired direct inside tunnel traffic: the exceptions of exclude mode. */
@@ -102,6 +105,8 @@ export type CompiledRouting = {
   domains: DomainRulesInput | null;
   /** Where "everything else" goes for each family, after whole-family rules. */
   defaults: { ipv4: Exit; ipv6: Exit };
+  /** Every entry as wired, in map order. */
+  wired: { networks: WiredEntry[]; names: WiredEntry[] };
   /** Group entries left out because an earlier placement took the other exit. */
   overrides: Override[];
   full: boolean;
@@ -131,8 +136,8 @@ export const MAX_GROUPS = 32;
 export const MAX_GROUP_TEXT = 16384;
 export const MAX_RULE_GROUPS = 32;
 
-type Family = 4 | 6;
-type Prefix = { family: Family; bits: bigint; length: number };
+export type Family = 4 | 6;
+export type Prefix = { family: Family; bits: bigint; length: number };
 
 const width = (family: Family) => (family === 4 ? 32 : 128);
 
@@ -177,7 +182,7 @@ function parseV6(text: string): bigint | null {
 }
 
 /** A bare address is read as a single host; host bits are cleared. */
-function parsePrefix(text: string): Prefix | null {
+export function parsePrefix(text: string): Prefix | null {
   const parts = text.split("/");
   if (parts.length > 2 || text.length > 49) return null;
   const family: Family = parts[0].includes(":") ? 6 : 4;
@@ -193,7 +198,7 @@ function parsePrefix(text: string): Prefix | null {
   return truncate({ family, bits, length }, length);
 }
 
-function truncate(prefix: Prefix, length: number): Prefix {
+export function truncate(prefix: Prefix, length: number): Prefix {
   const shift = BigInt(width(prefix.family) - length);
   return {
     family: prefix.family,
@@ -202,7 +207,7 @@ function truncate(prefix: Prefix, length: number): Prefix {
   };
 }
 
-function formatPrefix(prefix: Prefix): string {
+export function formatPrefix(prefix: Prefix): string {
   if (prefix.family === 4) {
     const octets = [24n, 16n, 8n, 0n].map((shift) =>
       String((prefix.bits >> shift) & 0xffn),
@@ -235,7 +240,7 @@ function formatPrefix(prefix: Prefix): string {
 const key = (prefix: Prefix) =>
   `${prefix.family}/${prefix.length}/${prefix.bits}`;
 
-function contains(outer: Prefix, inner: Prefix): boolean {
+export function contains(outer: Prefix, inner: Prefix): boolean {
   return (
     outer.family === inner.family &&
     outer.length <= inner.length &&
@@ -875,6 +880,18 @@ export function compileRouting(
             ).map(formatPrefix),
           },
     defaults,
+    wired: {
+      networks: [...entries.values()].map(({ prefix, exit, source }) => ({
+        value: formatPrefix(prefix),
+        exit,
+        rule: source,
+      })),
+      names: [...named.values()].map(({ text, exit, source }) => ({
+        value: text,
+        exit,
+        rule: source,
+      })),
+    },
     overrides,
     full:
       destinations.length === 2 &&

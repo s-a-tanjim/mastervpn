@@ -2,6 +2,8 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import type {
   ConnectionSnapshot,
   DomainRulesInput,
+  HostNetwork,
+  HostRoute,
 } from "../../apps/desktop/src/bindings/models";
 import catalog from "../../apps/desktop/src/domain-groups.json";
 import { quitFixture } from "./quit-fixture";
@@ -12,6 +14,8 @@ declare global {
       destinations: string[] | null;
       domains: DomainRulesInput | null;
     }>;
+    /** What `host_network` answers; null unless a test sets it. */
+    __HOST_NETWORK__?: HostNetwork;
   }
 }
 
@@ -107,6 +111,8 @@ async function routingFixture(page: Page, others: string[] = []) {
                 address: "192.168.7.20",
                 gateway: "192.168.7.1",
               };
+            case "host_network":
+              return structuredClone(window.__HOST_NETWORK__ ?? null);
             case "direct_statistics":
               return {
                 interface: "eth0",
@@ -864,4 +870,120 @@ test("custom groups are edited in the groups sheet, and overlaps follow map orde
   await expect(home.locator(".routing-node-text small")).toHaveText(
     "Nothing added yet",
   );
+});
+
+/** A laptop's main table with a container bridge and Tailscale's own table. */
+function hostNetwork(): HostNetwork {
+  const route = (
+    destination: string,
+    iface: string,
+    owner: HostRoute["owner"],
+    rest: Partial<HostRoute> = {},
+  ): HostRoute => ({
+    destination,
+    kind: "unicast",
+    gateway: null,
+    interface: iface,
+    table: 254,
+    metric: 0,
+    origin: "kernel",
+    owner,
+    ...rest,
+  });
+  const rule = (priority: number, table: number) => ({
+    priority,
+    ipv6: false,
+    action: "lookup" as const,
+    table,
+    goto: null,
+    inverted: false,
+    mark: null,
+    destination: null,
+    limited: false,
+    suppressPrefixLength: null,
+    owner: table === 52 ? ("tailscale" as const) : ("kernel" as const),
+  });
+  return {
+    routes: [
+      route("0.0.0.0/0", "eth0", "dhcp", {
+        gateway: "192.168.7.1",
+        origin: "dhcp",
+      }),
+      route("172.17.0.0/16", "docker0", "docker"),
+      route("192.168.7.0/24", "eth0", "kernel"),
+      route("100.64.0.7/32", "tailscale0", "tailscale", { table: 52 }),
+    ],
+    rules: [rule(0, 255), rule(5270, 52), rule(32766, 254)],
+    resolvers: [],
+    incomplete: false,
+  };
+}
+
+test("this computer's routes and what connecting changes, read again on a network change", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.addInitScript((host) => {
+    window.__HOST_NETWORK__ = host;
+  }, hostNetwork());
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  const map = page.getByRole("region", { name: "Routing map" });
+  const direct = map.locator('.routing-exit[data-exit="direct"]');
+  const computer = map.getByRole("region", { name: "This computer" });
+  await expect(computer).toHaveCount(0);
+  await direct.getByRole("button", { name: "This computer" }).click();
+  await expect(computer.getByRole("row")).toHaveText([
+    /^Default.*eth0 · 192\.168\.7\.1.*DHCP$/,
+    /^172\.17\.0\.0\/16.*docker0.*Docker$/,
+    /^100\.64\.0\.7\/32.*tailscale0.*Tailscale$/,
+  ]);
+  const changes = outcomeOf(page).getByRole("region", {
+    name: "Now and after Connect",
+  });
+  const rows = changes.locator("tbody tr");
+  await expect(rows).toHaveText([
+    /^Everything else\s*IPv4.*eth0 · 192\.168\.7\.1.*Tunnel$/,
+    /^Everything else\s*IPv6.*No route.*Tunnel$/,
+    /^172\.17\.0\.0\/16.*docker0.*Tunnel$/,
+    /^192\.168\.7\.0\/24.*eth0.*Tunnel$/,
+  ]);
+
+  // A destination sent direct stays as it is and sinks below the changes.
+  await map.getByRole("button", { name: "Add destination" }).click();
+  await map.getByLabel("Name", { exact: true }).fill("Home network");
+  await addEntries(map, "192.168.7.0/24");
+  await map.getByRole("radio", { name: "Direct" }).click();
+  await expect(rows.last()).toHaveText(
+    /^Home network\s*192\.168\.7\.0\/24.*eth0.*Direct$/,
+  );
+  await expect(rows).toHaveCount(4);
+  await expect(changes.locator("tr[data-changed]")).toHaveCount(3);
+
+  await page.evaluate(() => {
+    window.__HOST_NETWORK__!.routes = window.__HOST_NETWORK__!.routes.filter(
+      (route) => route.interface === "eth0",
+    );
+    window.__QUIT__.wake();
+  });
+  await expect(computer).toHaveCount(0);
+  await expect(direct.getByRole("button")).toHaveCount(0);
+  await expect(rows).toHaveCount(3);
+  // Opening the list is remembered.
+  await page.reload();
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await expect(computer.getByRole("row")).toHaveCount(3);
+});
+
+test("a host whose routes cannot be read shows neither list", async ({
+  page,
+}) => {
+  await routingFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Routing", exact: true }).click();
+  await expect(scope(page, "tunnel")).toHaveText("All traffic");
+  await expect(page.getByRole("button", { name: "This computer" })).toHaveCount(
+    0,
+  );
+  await expect(outcomeOf(page).getByRole("table")).toHaveCount(0);
 });

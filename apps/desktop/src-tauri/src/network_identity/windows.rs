@@ -1,7 +1,8 @@
 //! The Network List Manager's network ID and the IP Helper neighbour table.
 //! UNVERIFIED on Windows.
 use super::{HardwareAddress, Uplink};
-use std::{net::Ipv4Addr, ptr};
+use crate::host_network::forward_table;
+use std::net::Ipv4Addr;
 use windows::Win32::{
     Networking::NetworkListManager::{INetworkListManager, NetworkListManager},
     System::Com::{
@@ -12,8 +13,7 @@ use windows_sys::Win32::{
     Foundation::NO_ERROR,
     NetworkManagement::{
         IpHelper::{
-            FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, GetIpNetEntry2,
-            MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+            GetIfEntry2, GetIpInterfaceEntry, GetIpNetEntry2, MIB_IF_ROW2, MIB_IPINTERFACE_ROW,
             MIB_IPNET_ROW2,
         },
         Ndis::{IfOperStatusUp, NET_LUID_LH},
@@ -31,8 +31,9 @@ pub(super) struct Adapter {
 }
 
 pub(super) fn uplink() -> Option<Uplink> {
-    default_routes()?
+    forward_table(AF_INET)?
         .into_iter()
+        .filter(|route| route.DestinationPrefix.PrefixLength == 0)
         .filter_map(|route| {
             let mut link = MIB_IF_ROW2 {
                 InterfaceLuid: route.InterfaceLuid,
@@ -70,27 +71,6 @@ pub(super) fn uplink() -> Option<Uplink> {
         })
         .min_by_key(|(metric, _)| *metric)
         .map(|(_, uplink)| uplink)
-}
-
-fn default_routes() -> Option<Vec<MIB_IPFORWARD_ROW2>> {
-    let mut table: *mut MIB_IPFORWARD_TABLE2 = ptr::null_mut();
-    // SAFETY: `table` receives an allocation that is freed below.
-    if unsafe { GetIpForwardTable2(AF_INET, &mut table) } != NO_ERROR {
-        return None;
-    }
-    // SAFETY: on success the table holds `NumEntries` rows after its header.
-    let rows = unsafe {
-        let first = ptr::addr_of!((*table).Table).cast::<MIB_IPFORWARD_ROW2>();
-        std::slice::from_raw_parts(first, (*table).NumEntries as usize)
-    };
-    let defaults = rows
-        .iter()
-        .filter(|row| row.DestinationPrefix.PrefixLength == 0)
-        .copied()
-        .collect();
-    // SAFETY: the rows were copied out; nothing refers to the table any more.
-    unsafe { FreeMibTable(table.cast()) };
-    Some(defaults)
 }
 
 fn ipv4(address: &SOCKADDR_INET) -> Option<Ipv4Addr> {

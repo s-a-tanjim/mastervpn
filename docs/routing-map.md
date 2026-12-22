@@ -19,6 +19,21 @@ One map serves every VPN profile. It lives in the desktop app (`apps/desktop/src
 
 Wires to a deleted profile are ignored; deleting a profile unwires them and moves Everything else to Direct if it pointed there.
 
+## This computer
+
+The Direct exit opens into **This computer**: the default route and every network that leaves another way, each with its owner as a tag (kernel, DHCP, router, NetworkManager, static, Tailscale, Twingate, Docker, libvirt, unknown). The list is read-only (`host_network.rs`); nothing is imported into the map.
+
+- **Source.** Linux: every routing table and policy rule, and systemd-resolved, else `/etc/resolv.conf`. Windows: the routing table, adapters and name resolution policy. macOS: the routing table and the dynamic store. Read without privileges.
+- **Refresh.** When the page opens, on every network or session change, and when the window gains focus.
+- **Left out.** Link-local, multicast and loopback networks, and a session's own entries. macOS does not say which `utun` is whose: a session's routes there show as unknown. Windows and macOS list the route to a session's server as an ordinary one.
+- **Incomplete** means a limit was reached (2048 routes, 256 rules, 128 resolvers) or something was unreadable.
+
+**When you connect** compares each destination of the profile's plan now and after Connect (`host-routes.ts`). Rules are followed as the system does: by priority, then the longest prefix, then the metric. The lookup is that of ordinary application traffic: rules for marked traffic, or for a source address, an interface, another user or a port, are passed over. Networks of this computer that connecting moves have rows of their own; changed rows come first.
+
+- On Linux a session's routes come before the main table, so an attached network inside a tunnelled one uses the tunnel. On Windows and macOS its own, longer route still wins and the guard blocks it. Either way, **Allow local network** keeps attached private networks as they are.
+- A Linux rule with a priority below 10000 is tried before a session's, so what it decides does not change.
+- A hostname shows its exit only. Nothing is looked up.
+
 ## Saving and connecting
 
 `checkMap` compiles the map for every profile. A map can be saved when:
@@ -49,4 +64,4 @@ On Connect, a map that names hostnames is not offered when the controller does n
 - An older per-profile record (`mastervpn-routing`) is migrated once and removed on the next save. Several old plans become one map whose rules keep their profiles; their Direct rules then apply to every profile.
 - A map applies when a connection starts. The app records what each session was sent (`mastervpn-routing-applied`). If the saved map now offers something different, the page says the profile is connected without this map.
 
-Tests: `apps/desktop/src/routing-plan.test.ts`, `routing.test.tsx`, `tests/ui/routing.spec.ts`.
+Tests: `apps/desktop/src/routing-plan.test.ts`, `host-routes.test.ts`, `host-routing.test.tsx`, `routing.test.tsx`, `tests/ui/routing.spec.ts`.

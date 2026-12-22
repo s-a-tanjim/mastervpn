@@ -1,11 +1,8 @@
 //! NetworkManager's connection UUID, over the system bus, and the kernel's
 //! ARP table. A host without NetworkManager has the gateway alone.
 use super::{HardwareAddress, Uplink};
-use gio::prelude::*;
+use crate::system_bus::{self, network_manager};
 use std::net::Ipv4Addr;
-
-const SERVICE: &str = "org.freedesktop.NetworkManager";
-const TIMEOUT_MILLIS: i32 = 500;
 
 pub(super) fn uplink() -> Option<Uplink> {
     // VPN sessions route through their own tables, so the main table keeps
@@ -40,70 +37,11 @@ fn neighbour(table: &str, interface: &str, gateway: Ipv4Addr) -> Option<Hardware
 
 /// The identifier and name of the connection active on the interface.
 pub(super) fn network(uplink: &Uplink) -> Option<(String, String)> {
-    let bus = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok()?;
-    let device = call(
-        &bus,
-        "/org/freedesktop/NetworkManager",
-        SERVICE,
-        "GetDeviceByIpIface",
-        &(uplink.interface.as_str(),).to_variant(),
-    )?
-    .child_value(0);
-    let active = property(
-        &bus,
-        device.str()?,
-        &format!("{SERVICE}.Device"),
-        "ActiveConnection",
-    )?;
-    let interface = format!("{SERVICE}.Connection.Active");
-    let read = |name| property(&bus, active.str()?, &interface, name);
+    let bus = system_bus::connect()?;
+    let active = network_manager::active_connection(&bus, &uplink.interface)?;
+    let read = |name| network_manager::connection_property(&bus, &active, name);
     let uuid = uuid::Uuid::parse_str(read("Uuid")?.str()?).ok()?;
     Some((format!("nm:{uuid}"), read("Id")?.str()?.to_owned()))
-}
-
-fn property(
-    bus: &gio::DBusConnection,
-    path: &str,
-    interface: &str,
-    name: &str,
-) -> Option<gio::glib::Variant> {
-    call(
-        bus,
-        path,
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        &(interface, name).to_variant(),
-    )?
-    .child_value(0)
-    .as_variant()
-}
-
-/// Never starts NetworkManager on a host where it is not running.
-fn call(
-    bus: &gio::DBusConnection,
-    path: &str,
-    interface: &str,
-    method: &str,
-    arguments: &gio::glib::Variant,
-) -> Option<gio::glib::Variant> {
-    // The device has no active connection.
-    if path == "/" {
-        return None;
-    }
-    let reply = bus
-        .call_sync(
-            Some(SERVICE),
-            path,
-            interface,
-            method,
-            Some(arguments),
-            None,
-            gio::DBusCallFlags::NO_AUTO_START,
-            TIMEOUT_MILLIS,
-            gio::Cancellable::NONE,
-        )
-        .ok()?;
-    (reply.n_children() == 1).then_some(reply)
 }
 
 #[cfg(test)]

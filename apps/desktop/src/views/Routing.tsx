@@ -33,7 +33,11 @@ import type {
   TrafficStatistics,
 } from "../bindings/models";
 import { backend } from "../bridge";
+import { onDesktopChange } from "../desktop-changes";
 import { useDirectStatistics } from "../direct-statistics";
+import { useHostNetwork } from "../host-network";
+import { HostRouting } from "../host-routes";
+import { loadAllowLan } from "../lan-access";
 import { formatLatency, formatRate } from "../traffic";
 import {
   MAX_DNS_SERVERS,
@@ -102,6 +106,12 @@ import { FormError, FormField, FormWarning } from "@/components/app/form-field";
 import { Issues } from "./RoutingIssues";
 import { RuleEntries } from "./RoutingEntries";
 import { GroupsSheet, Overlaps, groupProblem } from "./RoutingGroups";
+import {
+  HostRoutes,
+  NowAndAfter,
+  routesToShow,
+  useHostRoutesOpen,
+} from "./HostRouting";
 
 /** Networks or names listed in the breakdown before the rest fold away. */
 const SHOWN_CHIPS = 6;
@@ -164,6 +174,8 @@ export function Routing({
   const base = useMemo(() => saved ?? defaultMap(profiles), [saved, profiles]);
   const map = draft ?? base;
   const check = useMemo(() => checkMap(map, profiles), [map, profiles]);
+  const host = useHostNetwork();
+  const hostRouting = useMemo(() => host && new HostRouting(host), [host]);
   const connected = profiles.find((profile) => profile.id === connectedId);
   const offered = useMemo(
     () =>
@@ -325,6 +337,7 @@ export function Routing({
         map={map}
         check={check}
         issues={issues}
+        hostRouting={hostRouting}
         onChange={change}
         onEditProfile={onEditProfile}
       />
@@ -345,6 +358,8 @@ export function Routing({
         blockAppDns={dns.blockAppDns && features.includes("blockAppDns")}
         nameRules={features.includes("nameRules")}
         check={check}
+        hostRouting={hostRouting}
+        connected={connectedId !== undefined}
         onSelect={(id) => {
           setMessage("");
           onSelect(id);
@@ -397,6 +412,8 @@ function Outcome({
   blockAppDns,
   nameRules,
   check,
+  hostRouting,
+  connected,
   onSelect,
 }: {
   map: RoutingMap;
@@ -408,6 +425,9 @@ function Outcome({
   /** Whether the controller builds name rules. */
   nameRules: boolean;
   check: MapCheck;
+  hostRouting: HostRouting | null;
+  /** Whether any session is running. */
+  connected: boolean;
   onSelect: (id: string) => void;
 }) {
   const several = profiles.length > 1;
@@ -475,6 +495,16 @@ function Outcome({
         )}
         {result && (
           <Breakdown key={selected.id} compiled={result} lookups={lookups} />
+        )}
+        {result && hostRouting && (
+          <NowAndAfter
+            key={`routes-${selected.id}`}
+            routing={hostRouting}
+            map={map}
+            compiled={result}
+            allowLan={loadAllowLan(selected.id)}
+            connected={connected}
+          />
         )}
         {result && <Overlaps map={map} compiled={result} />}
         {nameRules && (
@@ -794,6 +824,7 @@ function RoutingGraph({
   map,
   check,
   issues,
+  hostRouting,
   onChange,
   onEditProfile,
 }: {
@@ -809,6 +840,8 @@ function RoutingGraph({
   check: MapCheck;
   /** The map's issues as shown, see `shownIssues`. */
   issues: MapIssue[];
+  /** This computer's own routing, once it is read. */
+  hostRouting: HostRouting | null;
   onChange: (map: RoutingMap) => void;
   onEditProfile?: (id: string) => void;
 }) {
@@ -819,6 +852,12 @@ function RoutingGraph({
   const [open, setOpen] = useState<string | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
   const [everyProfile, setEveryProfile] = useState(false);
+  const hostPanel = useId();
+  const [hostOpen, toggleHost] = useHostRoutesOpen();
+  const hostRoutes = useMemo(
+    () => hostRouting && routesToShow(hostRouting),
+    [hostRouting],
+  );
 
   const measure = useCallback(() => {
     const element = board.current;
@@ -1457,11 +1496,33 @@ function RoutingGraph({
                   onDirect={(direct) => onDns({ ...dns, direct })}
                   live={connected ? session?.dns : undefined}
                 />
+                {hostRoutes && (
+                  <button
+                    type="button"
+                    className="routing-host-toggle"
+                    aria-expanded={hostOpen}
+                    aria-controls={hostOpen ? hostPanel : undefined}
+                    onClick={toggleHost}
+                  >
+                    This computer
+                    <span className="routing-tag">
+                      {hostRoutes.defaults.length + hostRoutes.others.length}
+                    </span>
+                    <ChevronDown size={14} aria-hidden="true" />
+                  </button>
+                )}
               </div>
             </div>
           </div>
         </div>
       </div>
+      {hostRoutes && hostOpen && (
+        <HostRoutes
+          id={hostPanel}
+          entries={hostRoutes}
+          incomplete={hostRouting!.host.incomplete}
+        />
+      )}
       {/* Not a list: the board's destinations are the only list items here. */}
       <div className="routing-legend">
         <p>Drag a dot to an exit to wire it.</p>
@@ -1667,14 +1728,18 @@ function DirectFacts({
     measured && measured.interface === network?.interface ? measured : null;
   useEffect(() => {
     let current = true;
-    backend
-      .directNetwork()
-      .then((value) => {
-        if (current) setNetwork(value);
-      })
-      .catch(() => {});
+    const read = () =>
+      void backend
+        .directNetwork()
+        .then((value) => {
+          if (current) setNetwork(value);
+        })
+        .catch(() => {});
+    const unlisten = onDesktopChange(read);
+    read();
     return () => {
       current = false;
+      unlisten();
     };
   }, []);
   return (

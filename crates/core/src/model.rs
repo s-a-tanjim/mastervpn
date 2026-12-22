@@ -552,6 +552,147 @@ pub struct DirectNetwork {
     pub gateway: Option<String>,
 }
 
+/// This computer's own routing and DNS setup, as the desktop reads it without
+/// privileges. A session's own entries are included, owned by `masterVpn`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostNetwork {
+    /// Shortest prefix first; equal ones as the system lists them.
+    pub routes: Vec<HostRoute>,
+    /// Linux policy rules in the order they are tried. Empty where the system
+    /// has one routing table and no rules.
+    pub rules: Vec<HostRule>,
+    pub resolvers: Vec<HostResolver>,
+    /// Something was left out: over a limit, or not readable.
+    pub incomplete: bool,
+}
+
+/// Who put an entry on this computer, as far as the system tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum HostOwner {
+    Kernel,
+    Dhcp,
+    /// Announced by the network's IPv6 router.
+    Router,
+    NetworkManager,
+    /// Set by hand or by a script.
+    Static,
+    Tailscale,
+    Twingate,
+    Docker,
+    Libvirt,
+    MasterVpn,
+    Unknown,
+}
+
+/// What happens to traffic that takes a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum HostRouteKind {
+    Unicast,
+    /// An address of this computer.
+    Local,
+    Blackhole,
+    Unreachable,
+    Prohibit,
+    /// Leaves the table; the next rule decides.
+    Throw,
+}
+
+/// How a route came about, as the system records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum HostRouteOrigin {
+    Kernel,
+    /// Added without naming an origin, as `ip route add` does.
+    Boot,
+    Static,
+    Dhcp,
+    RouterAdvertisement,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostRoute {
+    /// A CIDR network; `0.0.0.0/0` or `::/0` for a default route.
+    pub destination: String,
+    pub kind: HostRouteKind,
+    /// Absent for a network the interface is attached to.
+    pub gateway: Option<String>,
+    pub interface: Option<String>,
+    /// The Linux routing table; 0 where there is only one.
+    pub table: u32,
+    /// The lowest wins among routes to the same network. On Windows the
+    /// interface's metric is included.
+    pub metric: u32,
+    pub origin: HostRouteOrigin,
+    pub owner: HostOwner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum HostRuleAction {
+    Lookup,
+    Goto,
+    Nop,
+    Blackhole,
+    Unreachable,
+    Prohibit,
+}
+
+/// A Linux policy rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostRule {
+    pub priority: u32,
+    pub ipv6: bool,
+    pub action: HostRuleAction,
+    /// The table a lookup reads.
+    pub table: Option<u32>,
+    /// The priority a goto continues at.
+    pub goto: Option<u32>,
+    /// The rule takes the traffic its conditions do not describe.
+    pub inverted: bool,
+    pub mark: Option<HostMark>,
+    pub destination: Option<String>,
+    /// Another condition, such as a source address, an interface or a port,
+    /// that an application's ordinary traffic does not meet.
+    pub limited: bool,
+    /// Routes with a prefix this long or shorter are passed over.
+    pub suppress_prefix_length: Option<u32>,
+    pub owner: HostOwner,
+}
+
+/// The firewall mark a rule asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostMark {
+    pub value: u32,
+    pub mask: u32,
+}
+
+/// DNS servers and the names they are asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostResolver {
+    /// Absent for the servers of the whole computer.
+    pub interface: Option<String>,
+    pub servers: Vec<String>,
+    pub domains: Vec<HostDomain>,
+    pub owner: HostOwner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HostDomain {
+    /// `.` stands for every name.
+    pub name: String,
+    /// Only decides which servers are asked; never completes a short name.
+    pub route_only: bool,
+}
+
 /// Live measurements of the Direct interface, taken by the desktop from local
 /// kernel counters and a probe to the gateway. The counters cover everything
 /// on the interface, a VPN's own encrypted packets included.

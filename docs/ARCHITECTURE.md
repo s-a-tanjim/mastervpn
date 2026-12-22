@@ -202,6 +202,7 @@ Where to start reading:
 | `apps/desktop/src/controller.ts` | UI state: status polling while active, idle or hidden. |
 | `apps/desktop/src/auto-connect.ts` | When to connect or disconnect automatically: one pure function. `auto-connect-runner.ts` gathers its facts, acts, and has the backend notify once when only the user can go on. |
 | `apps/desktop/src-tauri/src/network_identity.rs` | Which network this computer is on, for trusted networks. |
+| `apps/desktop/src-tauri/src/host_network.rs` | This computer's own routes, policy rules and DNS servers, for the Routing page. |
 
 ## 5. Connection states
 

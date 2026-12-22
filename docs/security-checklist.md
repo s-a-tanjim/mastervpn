@@ -148,6 +148,7 @@ Look in `apps/desktop/src-tauri` (`tauri.conf.json`, `capabilities/main.json`, `
 - **APP-6** The standing lookup approval is kept by the backend in `profiles.db`, for one profile and the exact server names shown when it was given. It is dropped when auto-connect is turned off, another profile is marked, or the profile is deleted or saved with other names, and compared with the current names on every read.
 - **APP-7** A network is trusted only when its system identifier and its gateway's hardware address both match one saved entry; anything unknown is untrusted. The backend stores and matches them and shows the window names only. Lockdown overrides trusted networks.
 - **APP-8** Auto-connect never ends a session the user started, stops after a user's disconnect until the next app start or another network, makes a bounded number of attempts, and does not drop the guard of a session that had connected while lockdown is off.
+- **APP-9** The reader of this computer's routes, rules and DNS servers runs as the user, changes and sends nothing, and bounds every count and text. Interface and domain names lose control and bidirectional characters, and damaged kernel or registry data is skipped. Only the main window receives the result, as text; it enters no log, diagnostics report or stored file.
 
 ## 12. Logs and diagnostics
 

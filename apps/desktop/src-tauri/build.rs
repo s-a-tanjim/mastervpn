@@ -31,6 +31,7 @@ fn main() {
             "runtime_status",
             "direct_network",
             "direct_statistics",
+            "host_network",
             "controller_logs",
             "connect_profile",
             "wireguard_connection_options",
