@@ -2,6 +2,7 @@ import type {
   DnsChoice,
   DomainRulesInput,
   RuntimeStatus,
+  SessionIdentity,
   AuthenticationPrompt,
   AuthenticationResponse,
 } from "./bindings/models";
@@ -53,6 +54,11 @@ type Transport = {
 
 type State = {
   status: RuntimeStatus | null;
+  /**
+   * The session last reported. Kept while the status cannot be read: it may
+   * still run, or its guard block traffic, and Disconnect needs its ID.
+   */
+  session: SessionIdentity | null;
   loading: boolean;
   pending: boolean;
   error: string;
@@ -72,6 +78,7 @@ const hidden = () => typeof document !== "undefined" && document.hidden;
 export class ControllerState {
   private state: State = {
     status: null,
+    session: null,
     loading: true,
     pending: false,
     error: "",
@@ -141,7 +148,10 @@ export class ControllerState {
     )
       return;
     this.statusKey = key;
-    this.update({ ...patch, status, loading: false, history });
+    const session = status?.connection
+      ? status.connection.session
+      : this.state.session;
+    this.update({ ...patch, status, session, loading: false, history });
   }
 
   /** A session, enforced or blocking protection, or a recent command may still move. */

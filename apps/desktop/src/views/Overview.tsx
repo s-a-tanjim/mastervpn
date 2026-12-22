@@ -4,6 +4,7 @@ import type {
   DomainActivity,
   ProfileRecord,
   RuntimeStatus,
+  SessionIdentity,
   SessionRouting,
   WebSignInStatus,
 } from "../bindings/models";
@@ -44,6 +45,7 @@ export function Overview({
   onSelect,
   activeProfile,
   status,
+  session = null,
   pending,
   history = { points: [], now: 0 },
   profileLoadState,
@@ -60,6 +62,8 @@ export function Overview({
   onSelect?: (id: string) => void;
   activeProfile?: ProfileRecord;
   status: RuntimeStatus | null;
+  /** The session last reported, also while the status cannot be read. */
+  session?: SessionIdentity | null;
   pending: boolean;
   history?: TrafficHistory;
   profileLoadState: ProfileLoadState;
@@ -74,15 +78,15 @@ export function Overview({
   onImport: () => void;
 }) {
   const connection = status?.connection;
-  const active = Boolean(connection?.session);
+  const active = Boolean(connection ? connection.session : session);
   // Read only while the traffic card shows.
   const direct = useDirectTraffic(Boolean(connection?.statistics));
   const needsAttention = Boolean(
-    connection &&
-    (active ||
-      connection.phase !== "disconnected" ||
-      connection.protection !== "off" ||
-      connection.cleanupRequired),
+    active ||
+    (connection &&
+      (connection.phase !== "disconnected" ||
+        connection.protection !== "off" ||
+        connection.cleanupRequired)),
   );
   // A protocol the controller cannot run: its state is a tag beside the
   // protocol, and the line below says only what to do about it.
@@ -141,15 +145,16 @@ export function Overview({
     );
   const displayed = active ? activeProfile : selected;
   const newerSettings = Boolean(
-    active &&
+    connection?.session &&
     displayed &&
-    displayed.revision !== connection?.session?.profileRevision,
+    displayed.revision !== connection.session.profileRevision,
   );
   const control = connectionControl(
     status,
     Boolean(selected),
     pending,
     selected?.summary.protocol,
+    session,
   );
   const controllable = Boolean(selected || active);
   // One line under the status: why the button is disabled, else what to do.
@@ -224,7 +229,7 @@ export function Overview({
                     className="size-2.5"
                   />
                   <span id="connection-status" role="status" aria-live="polite">
-                    {connectionLabel(connection)}
+                    {connectionLabel(connection, session)}
                   </span>
                   {active && connection?.statistics && (
                     <span className="font-normal text-muted-foreground tabular-nums">
@@ -335,12 +340,12 @@ export function Overview({
               )}
             </div>
           </div>
-          {active && (
+          {connection?.session && (
             <p
               aria-label="Session routing"
               className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
             >
-              {connection?.routing ? (
+              {connection.routing ? (
                 <>
                   <Badge variant="secondary">
                     {sessionScope(connection.routing)}

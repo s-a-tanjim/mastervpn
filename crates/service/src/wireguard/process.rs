@@ -201,9 +201,11 @@ pub(crate) async fn run_helper_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc};
     use uuid::Uuid;
 
+    /// A shell script. `/bin/sh` reads it: executing the file itself fails with
+    /// ETXTBSY while a child another test forked still holds it open for writing.
     struct Helper {
         directory: PathBuf,
         path: PathBuf,
@@ -215,9 +217,18 @@ mod tests {
             fs::create_dir(&directory).unwrap();
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
             let path = directory.join("helper");
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&path, body).unwrap();
             Self { directory, path }
+        }
+        async fn run(
+            &self,
+            args: &[&str],
+            input: Option<&[u8]>,
+            cancellation: watch::Receiver<bool>,
+            deadline: Duration,
+        ) -> Result<Zeroizing<Vec<u8>>, EngineError> {
+            let args = [&[self.path.to_str().unwrap()], args].concat();
+            run_helper(Path::new("/bin/sh"), &args, input, cancellation, deadline).await
         }
         fn pid(&self) -> i32 {
             fs::read_to_string(self.path.with_extension("pid"))
@@ -248,15 +259,15 @@ mod tests {
             "printf '%s\\n' \"$@\" > \"${0}.args\"\n/bin/cat > \"${0}.input\"\nprintf 'synthetic-secret-error' >&2\nprintf 'ok'",
         );
         let (_sender, receiver) = watch::channel(false);
-        let output = run_helper(
-            &helper.path,
-            &["setconf", "mvpn-test", "/dev/stdin"],
-            Some(b"public-test-payload"),
-            receiver,
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap();
+        let output = helper
+            .run(
+                &["setconf", "mvpn-test", "/dev/stdin"],
+                Some(b"public-test-payload"),
+                receiver,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
         assert_eq!(&*output, b"ok");
         assert_eq!(
             fs::read(helper.path.with_extension("input")).unwrap(),
@@ -275,7 +286,8 @@ mod tests {
             "exec /usr/bin/python3 -c 'import ctypes; value = ctypes.c_int(); libc = ctypes.CDLL(None); assert libc.prctl(2, ctypes.byref(value), 0, 0, 0) == 0; print(value.value)'",
         );
         let (_sender, receiver) = watch::channel(false);
-        let output = run_helper(&helper.path, &[], None, receiver, Duration::from_secs(2))
+        let output = helper
+            .run(&[], None, receiver, Duration::from_secs(2))
             .await
             .unwrap();
         assert_eq!(&*output, b"9\n");
@@ -341,7 +353,8 @@ mod tests {
             libc::SYS_bpf
         ));
         let (_sender, receiver) = watch::channel(false);
-        let output = run_helper(&helper.path, &[], None, receiver, Duration::from_secs(5))
+        let output = helper
+            .run(&[], None, receiver, Duration::from_secs(5))
             .await
             .unwrap();
         let output = std::str::from_utf8(&output).unwrap();
@@ -402,11 +415,15 @@ mod tests {
 
     #[tokio::test]
     async fn kills_and_reaps_a_cancelled_helper_before_returning() {
-        let helper = Helper::new("printf '%s' \"$$\" > \"${0}.pid\"\nexec /bin/sleep 60");
+        let helper = Arc::new(Helper::new(
+            "printf '%s' \"$$\" > \"${0}.pid\"\nexec /bin/sleep 60",
+        ));
         let (sender, receiver) = watch::channel(false);
-        let program = helper.path.clone();
+        let started = helper.clone();
         let running = tokio::spawn(async move {
-            run_helper(&program, &[], None, receiver, Duration::from_secs(5)).await
+            started
+                .run(&[], None, receiver, Duration::from_secs(5))
+                .await
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             while fs::read_to_string(helper.path.with_extension("pid"))
@@ -433,19 +450,22 @@ mod tests {
         let helper = Helper::new("printf '%s' \"$$\" > \"${0}.pid\"\nexec /bin/sleep 60");
         let (_sender, receiver) = watch::channel(false);
         assert!(matches!(
-            run_helper(&helper.path, &[], None, receiver, Duration::from_secs(1)).await,
+            helper
+                .run(&[], None, receiver, Duration::from_secs(1))
+                .await,
             Err(EngineError::Timeout)
         ));
         assert_reaped(helper.pid());
         let noisy = Helper::new("exec /usr/bin/head -c 100000 /dev/zero");
         let (_sender, receiver) = watch::channel(false);
         assert!(matches!(
-            run_helper(&noisy.path, &[], None, receiver, Duration::from_secs(2)).await,
+            noisy.run(&[], None, receiver, Duration::from_secs(2)).await,
             Err(EngineError::OutputLimit)
         ));
         let failure = Helper::new("printf 'synthetic-private-key' >&2\nexit 7");
         let (_sender, receiver) = watch::channel(false);
-        let error = run_helper(&failure.path, &[], None, receiver, Duration::from_secs(2))
+        let error = failure
+            .run(&[], None, receiver, Duration::from_secs(2))
             .await
             .err()
             .unwrap();

@@ -5,6 +5,7 @@ import type {
   FailureCode,
   ProtectionState,
   RuntimeStatus,
+  SessionIdentity,
   Protocol,
   UnavailableReason,
 } from "./bindings/models";
@@ -94,11 +95,14 @@ const failures: Record<FailureCode, string> = {
     "The connection controller stopped. Check networking recovery.",
 };
 
+/** `session` is the one last reported, known even while the status is not. */
 export function connectionLabel(
   snapshot?: Pick<ConnectionSnapshot, "phase" | "webSignIn"> | null,
+  session?: SessionIdentity | null,
 ): string {
   if (snapshot?.webSignIn) return "Signing in";
-  return snapshot ? phases[snapshot.phase] : "Controller unavailable";
+  if (snapshot) return phases[snapshot.phase];
+  return session ? "Status unreadable" : "Controller unavailable";
 }
 
 /** "4:05". */
@@ -361,8 +365,17 @@ export function connectionControl(
   hasProfile: boolean,
   pending: boolean,
   protocol: Protocol = "WireGuard",
+  session: SessionIdentity | null = null,
 ) {
   const snapshot = status?.connection;
+  // The session may have ended; the controller then refuses its ID.
+  if (!snapshot && session)
+    return {
+      label: pending ? "Sending request…" : "Disconnect",
+      action: "disconnect" as const,
+      disabled: pending,
+      reason: "",
+    };
   const active = Boolean(snapshot?.session);
   const label = cleanFailedAttempt(snapshot)
     ? "Clear failed attempt"

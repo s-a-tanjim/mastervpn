@@ -4,6 +4,7 @@ import type {
   ConnectionSnapshot,
   ProfileRecord,
   RuntimeStatus,
+  SessionIdentity,
 } from "./bindings/models";
 import {
   ALL_FEATURES,
@@ -52,6 +53,7 @@ function render(
   connection: ConnectionSnapshot | null,
   available = false,
   selected?: ProfileRecord,
+  session: SessionIdentity | null = connection?.session ?? null,
 ) {
   return renderToStaticMarkup(
     <Overview
@@ -59,10 +61,9 @@ function render(
       onRetryProfiles={() => {}}
       onDiagnostics={() => {}}
       status={runtime(connection, available)}
+      session={session}
       selected={selected}
-      activeProfile={
-        selected?.id === connection?.session?.profileId ? selected : undefined
-      }
+      activeProfile={selected?.id === session?.profileId ? selected : undefined}
       pending={false}
       onConnect={() => {}}
       onDisconnect={() => {}}
@@ -496,6 +497,18 @@ describe("controller snapshot presentation", () => {
     expect(idle).toContain("Protection off");
   });
 
+  it("offers Disconnect for the last reported session while the status is unreadable", () => {
+    const session = { id: "session", profileId: "profile", profileRevision: 0 };
+    const html = render(null, false, profile, session);
+    expect(panel(html)).toMatch(
+      /Office WireGuard Session only Status unreadable Disconnect $/,
+    );
+    expect(html).not.toContain('disabled=""');
+    // Deleted here, or never stored: the session is still the controller's.
+    expect(panel(render(null, false, undefined, session))).toContain(
+      "VPN session Status unreadable Disconnect",
+    );
+  });
   it("keeps protection independent of connection state and surfaces incomplete cleanup", () => {
     const active = {
       ...snapshot,

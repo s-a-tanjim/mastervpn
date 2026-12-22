@@ -296,11 +296,14 @@ async fn no_server_or_one_that_speaks_no_tls_ends_the_call() {
         let (mut stream, _) = listener.accept().unwrap();
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
         let _ = stream.read(&mut [0; 1024]);
+        // Dropping it would leave the port open while a child another test
+        // forked still holds a copy.
+        // SAFETY: the descriptor is the listener's own.
+        unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
     });
     let (client, _tunnel) = call(address, authority(), "secret");
     assert_eq!(outcome(&client), Err(FailureCode::Transport));
     server.join().unwrap();
-    // The port is closed now.
     let (client, _tunnel) = call(address, authority(), "secret");
     assert_eq!(outcome(&client), Err(FailureCode::PeerUnreachable));
 }

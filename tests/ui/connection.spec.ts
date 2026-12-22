@@ -147,6 +147,15 @@ async function networkFixture(
               case "cleanup_profile_credentials":
                 return;
               case "runtime_status":
+                if (Reflect.get(window, "__STATUS_UNREADABLE__"))
+                  return {
+                    ...status(),
+                    controllerAvailable: false,
+                    controllerReachable: false,
+                    supportedProtocols: [],
+                    connection: null,
+                    lockdown: null,
+                  };
                 return status();
               case "direct_statistics":
                 // The interface carries the tunnel's packets and the rest.
@@ -1282,6 +1291,45 @@ test("connects by profile ID, polls verified state, and can disconnect after del
       args: { sessionId: "22222222-2222-4222-8222-222222222222" },
     },
   ]);
+});
+
+test("Disconnect stays available while the status cannot be read", async ({
+  page,
+}) => {
+  const readable = (value: boolean) =>
+    page.evaluate(
+      (unreadable) => Reflect.set(window, "__STATUS_UNREADABLE__", unreadable),
+      !value,
+    );
+  await networkFixture(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  await page
+    .getByRole("dialog", { name: "Connect Office" })
+    .getByRole("button", { name: "Connect", exact: true })
+    .click();
+  const status = page.getByRole("region", { name: "Connection status" });
+  const disconnect = status.getByRole("button", { name: "Disconnect" });
+  await expect(status.getByText("Connected", { exact: true })).toBeVisible();
+  await readable(false);
+  await expect(status.getByText("Status unreadable")).toBeVisible();
+  await expect(status.getByRole("heading", { name: "Office" })).toBeVisible();
+  await expect(status.getByText("Protection on")).toHaveCount(0);
+  await expect(disconnect).toBeEnabled();
+  await disconnect.click();
+  await expect
+    .poll(() =>
+      page.evaluate(() => Reflect.get(window, "__CONNECTION_CALLS__").at(-1)),
+    )
+    .toEqual({
+      command: "disconnect_session",
+      args: { sessionId: "22222222-2222-4222-8222-222222222222" },
+    });
+  await readable(true);
+  await expect(status.getByText("Disconnected", { exact: true })).toBeVisible();
+  await expect(
+    status.getByRole("button", { name: "Connect", exact: true }),
+  ).toBeEnabled();
 });
 
 test("the traffic card shows the controller's Tunnel and Direct figures", async ({

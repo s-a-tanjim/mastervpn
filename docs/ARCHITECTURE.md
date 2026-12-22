@@ -115,7 +115,7 @@ sequenceDiagram
 9. **Hand to the executor.** The command goes over a 16-slot channel to the executor task, with a one-shot channel for the reply.
 10. **New session.** `connect_with_retry` creates a session with a fresh UUID, sets the phase to `preparing` and returns the first action, `Prepare`. Connect with the same profile while it runs does nothing; a different profile gets `busy`.
 11. **Reply at once.** The snapshot travels back to the UI. The executor runs `Prepare` only after it has replied.
-12. **Follow along.** `ControllerState` in `controller.ts` asks for `runtime_status` one second after each answer while a session is active, every 5 s when idle, and not while the window is hidden. `controller_watch.rs` reads it every 2 s for the tray and wakes auto-connect, hidden or not. If the controller cannot be reached, the status is cleared and shown as unknown.
+12. **Follow along.** `ControllerState` in `controller.ts` asks for `runtime_status` one second after each answer while a session is active, every 5 s when idle, and not while the window is hidden. `controller_watch.rs` reads it every 2 s for the tray and wakes auto-connect, hidden or not. If the controller cannot be reached, the status is cleared and shown as unknown. The last reported session ID is kept in memory, so Overview still offers Disconnect.
 
 Any user may read status. Every session belongs to one shared owner (`SHARED_OWNER`), so any authorized user can disconnect it ([polkit details](linux-controller.md#shared-access-through-polkit)).
 

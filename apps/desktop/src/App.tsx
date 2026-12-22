@@ -131,6 +131,7 @@ export function App() {
     status,
     history,
     pending: connecting,
+    session,
     loading: statusLoading,
     error: connectionError,
   } = useSyncExternalStore(
@@ -767,7 +768,7 @@ export function App() {
 
   const pageInfo = navigation.find((item) => item.id === page);
   const activeProfile = profiles.find(
-    (profile) => profile.id === status?.connection?.session?.profileId,
+    (profile) => profile.id === session?.profileId,
   );
 
   return (
@@ -822,7 +823,7 @@ export function App() {
 
         <main className="@container/main flex-1 overflow-y-auto">
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 p-4 lg:p-6">
-            {!status && (
+            {!status && !(session && page === "overview") && (
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <Info className="size-3.5 shrink-0" />
                 <p>
@@ -916,11 +917,11 @@ export function App() {
                 onSelect={setSelectedId}
                 activeProfile={activeProfile}
                 status={status}
+                session={session}
                 history={history}
                 pending={connecting || busy || signingIn}
                 onConnect={() => void connect()}
                 onDisconnect={() => {
-                  const session = status?.connection?.session;
                   if (session) void controller.disconnect(session.id);
                 }}
                 onPauseLockdown={(seconds) =>

@@ -382,6 +382,33 @@ describe("controller snapshot ownership", () => {
     expect(controller.getSnapshot().loading).toBe(false);
   });
 
+  it("keeps the session's ID while the status is unreadable, until a report says otherwise", async () => {
+    const unreachable: RuntimeStatus = {
+      ...runtime("disconnected"),
+      controllerReachable: false,
+      connection: null,
+    };
+    const transport = transportFor(() => runtime("connected"));
+    const controller = new ControllerState(transport);
+    const session = () => controller.getSnapshot().session?.id;
+    transport.status.mockResolvedValue(unreachable);
+    await controller.refresh();
+    expect(session()).toBeUndefined();
+    await controller.connect("profile");
+    expect(controller.getSnapshot().status?.connection).toBeNull();
+    expect(session()).toBe("session");
+    transport.status.mockRejectedValue(new Error("Timed out"));
+    transport.disconnect.mockRejectedValueOnce(new Error("Timed out"));
+    await controller.disconnect(session()!);
+    expect(controller.getSnapshot().error).toBe("Timed out");
+    expect(session()).toBe("session");
+    transport.disconnect.mockResolvedValueOnce(runtime("disconnected"));
+    await controller.disconnect(session()!);
+    expect(transport.disconnect).toHaveBeenLastCalledWith("session");
+    expect(controller.getSnapshot().status).toBeNull();
+    expect(session()).toBeUndefined();
+  });
+
   it("can refresh again when the desktop bridge throws before returning a promise", async () => {
     const transport = {
       authentication: vi.fn(),
