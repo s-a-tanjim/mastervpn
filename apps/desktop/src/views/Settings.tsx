@@ -20,8 +20,6 @@ const themes = [
 export function Settings({
   theme,
   setTheme,
-  blockAppDns,
-  onBlockAppDns,
   lockdown,
   lockdownPending = false,
   onLockdown,
@@ -35,10 +33,6 @@ export function Settings({
 }: {
   theme: Theme;
   setTheme: (theme: Theme) => void;
-  /** Sent with every connection; only names on the routing map need it.
-   * Absent when the controller does not build it. */
-  blockAppDns?: boolean;
-  onBlockAppDns: (value: boolean) => void;
   /** Null when the controller does not build lockdown; absent while unknown. */
   lockdown?: LockdownStatus | null;
   lockdownPending?: boolean;
@@ -53,7 +47,6 @@ export function Settings({
   onOpenAtLogin?: (value: boolean) => void;
   autoConnect?: AutoConnectView;
 }) {
-  const blockId = useId();
   const trayId = useId();
   const lockdownId = useId();
   const lanId = useId();
@@ -89,28 +82,6 @@ export function Settings({
             ))}
           </div>
         </div>
-        {blockAppDns !== undefined && (
-          <>
-            <Separator />
-            <div className="flex items-center justify-between gap-4">
-              <div className="grid gap-1">
-                <Label htmlFor={blockId}>Block app DNS</Label>
-                <p
-                  id={`${blockId}-hint`}
-                  className="text-xs text-muted-foreground"
-                >
-                  Keeps browsers on system DNS, so domain rules apply.
-                </p>
-              </div>
-              <Switch
-                id={blockId}
-                aria-describedby={`${blockId}-hint`}
-                checked={blockAppDns}
-                onCheckedChange={onBlockAppDns}
-              />
-            </div>
-          </>
-        )}
         {closeToTray !== undefined && onCloseToTray && (
           <>
             <Separator />

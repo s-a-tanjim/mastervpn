@@ -3,7 +3,7 @@ import type {
   DnsChoice,
   ProfileRecord,
 } from "./bindings/models";
-import { normalizeAddress } from "./routing-plan";
+import { matchName, normalizeAddress } from "./routing-plan";
 import { serverAssignsDns } from "./profile";
 
 /** Where names whose traffic goes direct are looked up. */
@@ -28,6 +28,36 @@ export const DEFAULT_DNS: DnsSettings = {
 };
 /** The controller's limit on replacement servers. */
 export const MAX_DNS_SERVERS = 16;
+
+/**
+ * What Block app DNS refuses: well-known DNS-over-HTTPS hosts and their
+ * subdomains. Mirrors APP_DNS_HOSTS in crates/core/src/domain.rs.
+ */
+export const APP_DNS_HOSTS: readonly string[] = [
+  "dns.google",
+  "dns.google.com",
+  "cloudflare-dns.com",
+  "one.one.one.one",
+  "dns.quad9.net",
+  "dns9.quad9.net",
+  "dns.nextdns.io",
+  "doh.opendns.com",
+  "doh.familyshield.opendns.com",
+  "dns.adguard.com",
+  "dns.adguard-dns.com",
+  "doh.cleanbrowsing.org",
+  "doh.mullvad.net",
+  "dns.mullvad.net",
+  "chrome.cloudflare-dns.com",
+  "doh.dns.sb",
+];
+/** The name Firefox asks for before it turns on DNS-over-HTTPS by default. */
+export const FIREFOX_CANARY = "use-application-dns.net";
+const APP_DNS = new Map(APP_DNS_HOSTS.map((host) => [host, true]));
+
+/** `name` comes from `queryName`. */
+export const isAppDns = (name: string): boolean =>
+  matchName(APP_DNS, name) !== null;
 
 /** Stored beside the routing map (`mastervpn-routing-map`). */
 const KEY = "mastervpn-routing-dns";

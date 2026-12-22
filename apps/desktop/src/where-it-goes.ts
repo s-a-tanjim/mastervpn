@@ -1,0 +1,208 @@
+import { APP_DNS_ROW, NETWORK_NAMES, VPN_NAMES } from "./dns-lens";
+import { FIREFOX_CANARY, isAppDns } from "./dns-settings";
+import {
+  SessionRouting,
+  type HostAnswer,
+  type HostRouting,
+} from "./host-routes";
+import {
+  FALLBACK,
+  contains,
+  matchName,
+  normalizeAddress,
+  parsePrefix,
+  queryName,
+  typedHost,
+  type CompiledRouting,
+  type Exit,
+  type Prefix,
+} from "./routing-plan";
+
+export type Question =
+  | { kind: "address"; address: Prefix }
+  /** `name` is null for a DNS name that no rule can match. */
+  | { kind: "name"; name: string | null }
+  | { kind: "unreadable" };
+
+/** Reads a hostname, an address, or a URL holding either; null when empty. */
+export function readQuestion(text: string): Question | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const bracketed = /^(?:[a-z][a-z0-9+.-]*:\/\/)?\[([^\]]*)\]/i.exec(trimmed);
+  const network = trimmed.includes("/") && parsePrefix(trimmed);
+  const host = bracketed
+    ? bracketed[1]
+    : normalizeAddress(trimmed)
+      ? trimmed
+      : typedHost(trimmed);
+  const address = normalizeAddress(host);
+  if (network) return { kind: "unreadable" };
+  if (address) return { kind: "address", address: parsePrefix(address)! };
+  // Digits and dots alone are an address still being typed.
+  if (bracketed || /^[\d.]*$/.test(host)) return { kind: "unreadable" };
+  const name = queryName(host);
+  return name !== null || /^[\w-]+(\.[\w-]+)*\.?$/.test(host)
+    ? { kind: "name", name }
+    : { kind: "unreadable" };
+}
+
+export type Leaves = {
+  to: "tunnel" | "direct" | "blocked" | "local" | "none";
+  /** What part of the traffic; absent for all of it. */
+  scope?: "IPv4" | "IPv6" | "local addresses" | "other addresses";
+};
+
+export type WhereItGoes = {
+  /** The row that decides: a destination's id, or one of the fixed rows. */
+  row: string;
+  /** The group that holds the entry, when it was not typed. */
+  group?: string;
+  /** Whose DNS answers; null for an address, which is not looked up. */
+  resolver: "tunnel" | "network" | "blocked" | null;
+  /** Empty when nothing leaves. */
+  leaves: Leaves[];
+  /** For an address: what this computer does with it without a session. */
+  now: HostAnswer | null;
+};
+
+export type WhereFacts = {
+  compiled: CompiledRouting;
+  /** Who answers names whose traffic goes direct. */
+  directDns: "tunnel" | "network";
+  /** Who answers `networkNames`. */
+  networkDns: "tunnel" | "network";
+  blockAppDns: boolean;
+  /** The connected session's own names. */
+  vpnNames: string[];
+  networkNames: string[];
+  /** The server assigned `vpnNames`: they place local addresses only. */
+  vpnNamesPushed: boolean;
+  /** The user lets attached networks stay off the tunnel. */
+  allowLan: boolean;
+  /** Null while it is unknown. */
+  host: HostRouting | null;
+};
+
+/** The network a reverse lookup asks about; mirrors `reverse_network`. */
+function reverseNetwork(name: string): Prefix | null {
+  const v4 = /^((?:\d+\.){1,4})in-addr\.arpa$/.exec(name);
+  if (v4) {
+    const octets = v4[1].split(".").slice(0, -1).reverse();
+    const padded = [...octets, "0", "0", "0"].slice(0, 4).join(".");
+    return parsePrefix(`${padded}/${8 * octets.length}`);
+  }
+  const v6 = /^((?:[0-9a-f]\.){1,32})ip6\.arpa$/.exec(name);
+  if (!v6) return null;
+  const nibbles = v6[1].split(".").slice(0, -1).reverse();
+  const groups = nibbles.join("").padEnd(32, "0").match(/.{4}/g)!;
+  return parsePrefix(`${groups.join(":")}/${4 * nibbles.length}`);
+}
+
+/** Traffic for both families at these exits, as one part where it can be. */
+function families(
+  ipv4: Exit,
+  ipv6: Exit,
+  { ipv6Blocked }: CompiledRouting,
+): Leaves[] {
+  const six = ipv6 === "direct" && ipv6Blocked ? "blocked" : ipv6;
+  return ipv4 === six
+    ? [{ to: ipv4 }]
+    : [
+        { to: ipv4, scope: "IPv4" },
+        { to: six, scope: "IPv6" },
+      ];
+}
+
+/**
+ * Where a name or an address goes in a session with this plan. Names follow
+ * the controller's order (docs/ARCHITECTURE.md, section 7): refused app DNS,
+ * the longest name on the map, the session's own names, reverse lookups by
+ * their address, then everything else. CNAME ties exist only in a session,
+ * so they are not known here.
+ */
+export function whereItGoes(
+  question: Exclude<Question, { kind: "unreadable" }>,
+  facts: WhereFacts,
+): WhereItGoes {
+  const { compiled, directDns, host } = facts;
+  if (question.kind === "address") {
+    const session = new SessionRouting(host, compiled, facts.allowLan);
+    const now = host && host.lookup(question.address);
+    const { rule, group } = session.entry(question.address);
+    const after = session.answer(question.address, now).kind;
+    return {
+      row: rule,
+      group,
+      resolver: null,
+      leaves: [{ to: after === "via" ? "direct" : after }],
+      now,
+    };
+  }
+
+  const rest = families(
+    compiled.defaults.ipv4,
+    compiled.defaults.ipv6,
+    compiled,
+  );
+  /** Local addresses one way, the others with everything else. */
+  const localTo = (to: "tunnel" | "direct"): Leaves[] =>
+    rest.length === 1 && rest[0].to === to
+      ? rest
+      : [
+          { to, scope: "local addresses" },
+          ...(rest.length === 1
+            ? [{ ...rest[0], scope: "other addresses" as const }]
+            : rest),
+        ];
+  const answer = (
+    row: string,
+    resolver: WhereItGoes["resolver"],
+    leaves: Leaves[],
+    group?: string,
+  ): WhereItGoes => ({ row, group, resolver, leaves, now: null });
+
+  const { name } = question;
+  if (name !== null) {
+    if (facts.blockAppDns && (name === FIREFOX_CANARY || isAppDns(name)))
+      return answer(APP_DNS_ROW, "blocked", []);
+    const ruled = matchName(compiled.patterns, name)?.value;
+    if (ruled)
+      return answer(
+        ruled.rule,
+        ruled.exit === "tunnel" ? "tunnel" : directDns,
+        families(ruled.exit, ruled.exit, compiled),
+        ruled.group,
+      );
+    const longest = (names: string[]) =>
+      matchName(new Map(names.map((text) => [text, true])), name)?.name
+        .length ?? 0;
+    const vpn = longest(facts.vpnNames);
+    const network = longest(facts.networkNames);
+    if (network > vpn)
+      return answer(
+        NETWORK_NAMES,
+        facts.networkDns,
+        facts.allowLan ? localTo("direct") : rest,
+      );
+    if (vpn > 0)
+      return answer(
+        VPN_NAMES,
+        "tunnel",
+        facts.vpnNamesPushed ? localTo("tunnel") : [{ to: "tunnel" }],
+      );
+    const reverse = reverseNetwork(name);
+    if (reverse) {
+      const tunneled = compiled.destinations.some((text) => {
+        const route = parsePrefix(text)!;
+        return contains(route, reverse) || contains(reverse, route);
+      });
+      const { rule, group } = new SessionRouting(
+        host,
+        compiled,
+        facts.allowLan,
+      ).entry(reverse);
+      return answer(rule, tunneled ? "tunnel" : directDns, [], group);
+    }
+  }
+  return answer(FALLBACK, compiled.restTunneled ? "tunnel" : directDns, rest);
+}

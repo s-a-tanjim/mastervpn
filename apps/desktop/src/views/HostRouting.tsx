@@ -20,7 +20,7 @@ import { cn } from "@/lib/utils";
 /** Rows shown before the rest fold behind a count. */
 const SHOWN_ROWS = 6;
 
-const OWNERS: Record<HostOwner, string> = {
+export const OWNERS: Record<HostOwner, string> = {
   kernel: "Kernel",
   dhcp: "DHCP",
   router: "Router",
@@ -35,7 +35,7 @@ const OWNERS: Record<HostOwner, string> = {
 };
 
 /** `eth0 · 192.0.2.1`, or what happens instead of leaving. */
-function pathText(answer: HostAnswer): string {
+export function pathText(answer: HostAnswer): string {
   switch (answer.kind) {
     case "via":
       return (

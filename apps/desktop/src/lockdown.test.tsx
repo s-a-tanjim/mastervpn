@@ -136,7 +136,6 @@ describe("lockdown", () => {
         <Settings
           theme="system"
           setTheme={() => {}}
-          onBlockAppDns={() => {}}
           lockdown={lockdown}
           onLockdown={() => {}}
           onLockdownLan={() => {}}

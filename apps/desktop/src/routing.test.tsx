@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { buttonTag } from "./test-markup";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { buttonTag, roleTags } from "./test-markup";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ALL_FEATURES } from "./connection";
 import { RoutingMapReview } from "./RoutingMapReview";
@@ -567,117 +567,268 @@ describe("DNS on the routing map", () => {
       ),
     )?.[0] ?? "";
 
-  it("shows each exit's DNS once, with the Direct choice", () => {
-    const html = render();
-    const tunnel = exitCard(html, TUNNEL);
-    expect(tunnel).toMatch(
-      /<dt>DNS<\/dt><dd class="network-value">10\.8\.0\.1<\/dd>/,
-    );
-    expect(html).not.toContain("Routes and DNS");
-    expect(html.match(/<dt>DNS<\/dt>/g)).toHaveLength(1);
-    const direct = exitCard(html, DIRECT);
-    expect(direct).toContain('value="network" selected=""');
-    expect(direct).toContain(">This network</option>");
-    expect(direct).toContain(">Through the tunnel</option>");
-    expect(render({ dns: { ...DEFAULT_DNS, direct: "tunnel" } })).toContain(
-      'value="tunnel" selected=""',
-    );
-  });
+  const resolverCard = (html: string, id: string) =>
+    html.match(
+      new RegExp(
+        `class="routing-node routing-exit" data-resolver="${id}"[^]*?(?=class="routing-node routing-exit"|class="routing-legend"|$)`,
+      ),
+    )?.[0] ?? "";
+  /** Each destination: its name, where its wire goes, then its tags. */
+  const destinations = (html: string) =>
+    [
+      ...html.matchAll(
+        /<li class="routing-node routing-rule[^]*?<strong>(.*?)<\/strong>([^]*?)<\/li>/g,
+      ),
+    ].map(([, name, rest]) => [
+      text(name),
+      ...[...rest.matchAll(/class="routing-(?:via|tag)">([^<]+)</g)].map(
+        ([, tag]) => tag,
+      ),
+    ]);
 
-  it("hides DNS and name-rule controls the controller does not build", () => {
-    const html = render({
-      features: [],
-      profiles: [openvpn],
-      selected: openvpn,
-      dns: { ...DEFAULT_DNS, servers: { ovpn: ["192.0.2.53"] } },
-      draft: {
-        fallback: "tunnel",
-        rules: [
-          {
-            id: "sites",
-            name: "Sites",
-            networks: "video.test",
-            exit: "direct",
-          },
-        ],
-      },
+  describe("in the DNS lens", () => {
+    beforeEach(() => {
+      vi.stubGlobal("localStorage", {
+        getItem: (key: string) =>
+          key === "mastervpn.routingLens" ? "dns" : null,
+      });
     });
-    expect(exitCard(html, DIRECT)).not.toContain(">This network</option>");
-    const tunnel = exitCard(html, TUNNEL);
-    expect(tunnel).not.toContain("Use other servers");
-    expect(tunnel).not.toContain("Change servers");
-    expect(tunnel).toContain("<dd>Assigned by the server</dd>");
-    expect(html).not.toContain("Limits of domain rules");
-    expect(html).toContain("Name rules unsupported");
-  });
+    afterEach(() => vi.unstubAllGlobals());
 
-  it("tags a map with names on Connect when name rules are unsupported", () => {
-    const html = renderToStaticMarkup(
-      <RoutingMapReview
-        routing={{
-          destinations: null,
-          domains: null,
-          unsupported: "nameRules",
-        }}
-        active={false}
-      />,
-    );
-    expect(html).toContain("Name rules unsupported");
-    expect(html).not.toContain("does not fit");
-  });
-
-  it("shows OpenVPN's assigned DNS and lets it be replaced", () => {
-    const html = render({ profiles: [openvpn], selected: openvpn });
-    const tunnel = exitCard(html, TUNNEL);
-    expect(tunnel).toContain("<dt>Routes</dt>");
-    expect(tunnel).toContain("<dd>Assigned by the server</dd>");
-    expect(buttonTag(tunnel, "Use other servers")).toBeTruthy();
-    const replaced = render({
-      profiles: [openvpn],
-      selected: openvpn,
-      dns: {
-        ...DEFAULT_DNS,
-        servers: { ovpn: ["9.9.9.9", "149.112.112.112"] },
-      },
-    });
-    expect(exitCard(replaced, TUNNEL)).toContain(
-      '<dd class="network-value">9.9.9.9, 149.112.112.112</dd>',
-    );
-    expect(buttonTag(replaced, "Change servers")).toBeTruthy();
-    // While connected, the servers the session uses.
-    const live = render({
-      profiles: [openvpn],
-      selected: openvpn,
-      connectedId: "ovpn",
-      session: { dns: sessionDns(), reconnecting: true },
-    });
-    expect(exitCard(live, TUNNEL)).toContain(
-      '<dd class="network-value">10.8.0.1</dd>',
-    );
-    expect(exitCard(live, TUNNEL)).toContain(
-      "Tunnel lookups fail until it reconnects.",
-    );
-  });
-
-  it("lists this network's DNS servers while connected, or says none were found", () => {
-    const connected = (dns: SessionDns) =>
-      exitCard(
-        render({
-          connectedId: "profile",
-          session: { dns, reconnecting: false },
-        }),
-        DIRECT,
+    it("shows each resolver once, with the choice for direct names", () => {
+      const html = render();
+      expect(buttonTag(html, "DNS")).toContain('aria-pressed="true"');
+      expect(buttonTag(html, "Traffic")).toContain('aria-pressed="false"');
+      expect(html).toContain(">Looked up by</p>");
+      expect(html).not.toContain('data-exit="direct"');
+      expect(html).not.toContain("Drag a dot");
+      expect(resolverCard(html, TUNNEL)).toMatch(
+        /<strong>Tunnel DNS<\/strong><small>Office<\/small>[^]*<dt>Servers<\/dt><dd class="network-value">10\.8\.0\.1<\/dd>/,
       );
-    expect(connected(sessionDns())).toContain(
-      '<dd class="network-value">192.168.1.1 (wlan0)</dd>',
-    );
-    expect(connected(sessionDns({ direct: [] }))).toContain(
-      "None found, so lookups use the tunnel",
-    );
-    expect(connected(sessionDns({ split: false, direct: [] }))).not.toContain(
-      "None found",
-    );
-    expect(exitCard(render(), DIRECT)).not.toContain("None found");
+      const network = resolverCard(html, "network");
+      expect(network).toContain("Names sent direct");
+      expect(network).toContain('value="network" selected=""');
+      expect(network).toContain(">Through the tunnel</option>");
+      // Not read yet, so no servers are claimed.
+      expect(network).not.toContain("Servers");
+      expect(resolverCard(html, "blocked")).toContain("Blocked");
+      expect(render({ dns: { ...DEFAULT_DNS, direct: "tunnel" } })).toContain(
+        'value="tunnel" selected=""',
+      );
+    });
+
+    it("says who answers each destination, and tags what crosses", () => {
+      const draft: RoutingMap = {
+        fallback: DIRECT,
+        rules: [
+          { id: "a", name: "Work", networks: "example.com", exit: TUNNEL },
+          { id: "b", name: "Media", networks: "video.test", exit: DIRECT },
+          { id: "c", name: "Lab", networks: "10.20.0.0/16", exit: TUNNEL },
+        ],
+      };
+      expect(destinations(render({ draft }))).toEqual([
+        ["Work", "Tunnel DNS"],
+        ["Media", "Network DNS"],
+        ["Lab", "Reverse lookups: Tunnel DNS"],
+        ["Block app DNS"],
+        ["Everything else", "Network DNS"],
+      ]);
+      expect(
+        destinations(
+          render({ draft, dns: { ...DEFAULT_DNS, direct: "tunnel" } }),
+        ),
+      ).toEqual([
+        ["Work", "Tunnel DNS"],
+        ["Media", "Tunnel DNS", "Lookup through the tunnel"],
+        ["Lab", "Reverse lookups: Tunnel DNS"],
+        ["Block app DNS"],
+        ["Everything else", "Tunnel DNS", "Lookup through the tunnel"],
+      ]);
+    });
+
+    it("tags this network's names when their traffic uses the tunnel", () => {
+      const html = render({
+        connectedId: "profile",
+        session: {
+          dns: sessionDns({ networkNames: ["home.arpa"] }),
+          reconnecting: false,
+        },
+      });
+      expect(destinations(html)[0]).toEqual([
+        "From this network",
+        "Network DNS",
+        "Lookup visible to this network",
+      ]);
+    });
+
+    it("shows the Block app DNS choice, only when the controller builds it", () => {
+      for (const on of [true, false]) {
+        const html = render({ dns: { ...DEFAULT_DNS, blockAppDns: on } });
+        const [toggle] = roleTags(html, "switch");
+        expect(toggle).toContain(`aria-checked="${on}"`);
+        expect(resolverCard(html, "blocked") !== "").toBe(on);
+      }
+      const without = render({ features: ["nameRules", "splitDns"] });
+      expect(roleTags(without, "switch")).toHaveLength(0);
+      expect(resolverCard(without, "blocked")).toBe("");
+    });
+
+    it("leaves traffic notes to the other lens and keeps problems", () => {
+      const rule = (id: string, networks: string, exit: string | null) => ({
+        id,
+        name: id,
+        networks,
+        exit,
+      });
+      const both = (draft: RoutingMap, profiles = [profile]) => {
+        const dns = render({ draft, profiles });
+        vi.stubGlobal("localStorage", { getItem: () => null });
+        const traffic = render({ draft, profiles });
+        vi.stubGlobal("localStorage", {
+          getItem: (key: string) =>
+            key === "mastervpn.routingLens" ? "dns" : null,
+        });
+        return { dns, traffic };
+      };
+      const notes = both({
+        fallback: TUNNEL,
+        rules: [
+          rule("Work", "example.com", TUNNEL),
+          rule("Idle", "idle.test", null),
+          rule("Bad", "not/valid", DIRECT),
+        ],
+      });
+      for (const note of ["Its names change nothing", "Drag its dot"]) {
+        expect(notes.traffic).toContain(note);
+        expect(notes.dns).not.toContain(note);
+      }
+      const marked = /data-issue=""/g;
+      expect(notes.dns.match(marked)).toEqual(notes.traffic.match(marked));
+
+      // A profile's DNS problem shows on its resolver.
+      const bare = {
+        ...profile,
+        summary: { ...profile.summary, dnsServers: [] },
+      };
+      const problem = both({ fallback: TUNNEL, rules: [] }, [bare]);
+      expect(exitCard(problem.traffic, TUNNEL)).toContain("has no DNS server");
+      expect(resolverCard(problem.dns, TUNNEL)).toMatch(
+        /data-issue=""[^]*has no DNS server/,
+      );
+    });
+
+    it("gives each VPN with wires of its own a resolver", () => {
+      const japan = { ...profile, id: "japan", name: "Japan" };
+      const html = render({
+        profiles: [profile, japan],
+        draft: {
+          fallback: TUNNEL,
+          rules: [
+            { id: "a", name: "Work", networks: "example.com", exit: "japan" },
+          ],
+        },
+      });
+      expect(resolverCard(html, "japan")).toContain("Japan DNS");
+      expect(resolverCard(html, "profile")).toBe("");
+      expect(resolverCard(html, TUNNEL)).toContain("<small>Office</small>");
+      expect(destinations(html)[0]).toEqual(["Work", "Japan DNS"]);
+    });
+
+    it("hides DNS and name-rule controls the controller does not build", () => {
+      const html = render({
+        features: [],
+        profiles: [openvpn],
+        selected: openvpn,
+        dns: { ...DEFAULT_DNS, servers: { ovpn: ["192.0.2.53"] } },
+        draft: {
+          fallback: "tunnel",
+          rules: [
+            {
+              id: "sites",
+              name: "Sites",
+              networks: "video.test",
+              exit: "direct",
+            },
+          ],
+        },
+      });
+      expect(html).not.toContain(">This network</option>");
+      expect(resolverCard(html, "network")).toBe("");
+      const tunnel = resolverCard(html, TUNNEL);
+      expect(tunnel).not.toContain("Use other servers");
+      expect(tunnel).not.toContain("Change servers");
+      expect(tunnel).toContain("<dd>Assigned by the server</dd>");
+      expect(html).not.toContain("Limits of domain rules");
+      expect(destinations(html)).toEqual([
+        ["Sites", "Name rules unsupported"],
+        ["Everything else", "Tunnel DNS"],
+      ]);
+    });
+
+    it("tags a map with names on Connect when name rules are unsupported", () => {
+      const html = renderToStaticMarkup(
+        <RoutingMapReview
+          routing={{
+            destinations: null,
+            domains: null,
+            unsupported: "nameRules",
+          }}
+          active={false}
+        />,
+      );
+      expect(html).toContain("Name rules unsupported");
+      expect(html).not.toContain("does not fit");
+    });
+
+    it("shows OpenVPN's assigned DNS and lets it be replaced", () => {
+      const html = render({ profiles: [openvpn], selected: openvpn });
+      const tunnel = resolverCard(html, TUNNEL);
+      expect(tunnel).toContain("<dd>Assigned by the server</dd>");
+      expect(buttonTag(tunnel, "Use other servers")).toBeTruthy();
+      const replaced = render({
+        profiles: [openvpn],
+        selected: openvpn,
+        dns: {
+          ...DEFAULT_DNS,
+          servers: { ovpn: ["9.9.9.9", "149.112.112.112"] },
+        },
+      });
+      expect(resolverCard(replaced, TUNNEL)).toContain(
+        '<dd class="network-value">9.9.9.9, 149.112.112.112</dd>',
+      );
+      expect(buttonTag(replaced, "Change servers")).toBeTruthy();
+      // While connected, the servers the session uses.
+      const live = render({
+        profiles: [openvpn],
+        selected: openvpn,
+        connectedId: "ovpn",
+        session: { dns: sessionDns(), reconnecting: true },
+      });
+      expect(resolverCard(live, TUNNEL)).toContain(
+        '<span class="network-value text-foreground">10.8.0.1</span> <span class="whitespace-nowrap">12 answered, 1 failed',
+      );
+      expect(resolverCard(live, TUNNEL)).toContain(
+        "Tunnel lookups fail until it reconnects.",
+      );
+    });
+
+    it("counts lookups on this network's servers, or says none were found", () => {
+      const connected = (dns: SessionDns, id = "profile") =>
+        resolverCard(
+          render({ connectedId: id, session: { dns, reconnecting: false } }),
+          "network",
+        );
+      expect(connected(sessionDns())).toContain(
+        '<span class="network-value text-foreground">192.168.1.1 (wlan0)</span> <span class="whitespace-nowrap">3 answered<',
+      );
+      expect(connected(sessionDns({ direct: [] }))).toContain(
+        "None found, so lookups use the tunnel",
+      );
+      expect(connected(sessionDns({ split: false, direct: [] }))).not.toContain(
+        "None found",
+      );
+      expect(render()).not.toContain("answered");
+    });
   });
 
   it("shows the session's own names as read-only rows, only when there are some", () => {
@@ -689,6 +840,7 @@ describe("DNS on the routing map", () => {
           networkNames: ["home.arpa"],
         }),
         reconnecting: false,
+        localNetworksExcluded: true,
       },
     });
     const rows = [
@@ -711,25 +863,12 @@ describe("DNS on the routing map", () => {
     expect(render()).not.toContain("routing-automatic");
   });
 
-  it("counts lookups per DNS server in the breakdown", () => {
-    const html = render({
-      connectedId: "profile",
-      session: { dns: sessionDns(), reconnecting: false },
-    });
-    const shown = outcome(html);
-    expect(shown).toContain(
-      '<span class="network-value text-foreground">10.8.0.1</span> 12 answered, 1 failed',
-    );
-    expect(shown).toContain(
-      '<span class="network-value text-foreground">192.168.1.1 (wlan0)</span> 3 answered<',
-    );
-    // Another profile's session says nothing about the selected one.
-    const other = render({
-      profiles: [profile, openvpn],
-      connectedId: "ovpn",
-      session: { dns: sessionDns(), reconnecting: false },
-    });
-    expect(outcome(other)).not.toContain("answered");
+  it("keeps DNS out of the traffic lens", () => {
+    const html = render();
+    expect(html).toContain('data-lens="traffic"');
+    expect(exitCard(html, TUNNEL)).not.toContain("10.8.0.1<");
+    expect(html).not.toContain("Block app DNS</label>");
+    expect(html).not.toContain("Names sent direct");
   });
 });
 

@@ -572,6 +572,24 @@ test("browser preview is honest, responsive, and supports theme preference", asy
   expect(errors).toEqual([]);
 });
 
+test("choosing a page closes the narrow window's sidebar", async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 800 });
+  await desktopFixture(page);
+  await page.goto("/");
+  const sheet = page.getByRole("dialog", { name: "Sidebar" });
+  for (const choose of [
+    sheet.getByRole("button", { name: "Settings", exact: true }),
+    sheet.getByRole("link", { name: "MasterVPN overview" }),
+    // The page already shown closes it too.
+    sheet.getByRole("button", { name: "Overview", exact: true }),
+  ]) {
+    await page.getByRole("button", { name: "Toggle Sidebar" }).click();
+    await expect(sheet).toBeVisible();
+    await choose.click();
+    await expect(sheet).toBeHidden();
+  }
+});
+
 test("diagnostics are copied to the clipboard for a bug report", async ({
   page,
   context,

@@ -864,6 +864,8 @@ export function App() {
                   status?.connection?.session
                     ? {
                         dns: status.connection.routing?.dns,
+                        localNetworksExcluded:
+                          status.connection.routing?.localNetworksExcluded,
                         reconnecting:
                           status.connection.phase === "reconnecting",
                         statistics: status.connection.statistics,
@@ -967,14 +969,6 @@ export function App() {
                           changeAutoConnect(autoConnect.forgetNetwork(id)),
                       }
                     : undefined
-                }
-                blockAppDns={
-                  features.includes("blockAppDns")
-                    ? dnsSettings.blockAppDns
-                    : undefined
-                }
-                onBlockAppDns={(blockAppDns) =>
-                  changeDns({ ...dnsSettings, blockAppDns })
                 }
                 lockdown={
                   status?.controllerReachable

@@ -87,6 +87,8 @@ export type RoutingIssue = {
   fix?: RoutingFix;
   /** About whether the profile can carry the map, rather than the map itself. */
   fit?: true;
+  /** About where traffic goes; it says nothing about who answers names. */
+  traffic?: true;
 };
 
 /** Where an entry was placed: a destination, and the group it came from. */
@@ -95,7 +97,7 @@ export type Placed = { rule: string; group?: string; exit: Exit };
 export type Override = { entry: string; applied: Placed; ignored: Placed };
 
 /** A wired network or name, and the destination it is listed in. */
-export type WiredEntry = { value: string; exit: Exit; rule: string };
+export type WiredEntry = Placed & { value: string };
 
 export type CompiledRouting = {
   destinations: string[];
@@ -107,11 +109,18 @@ export type CompiledRouting = {
   defaults: { ipv4: Exit; ipv6: Exit };
   /** Every entry as wired, in map order. */
   wired: { networks: WiredEntry[]; names: WiredEntry[] };
+  /** Every hostname pattern sent, and where it was placed; see `matchName`. */
+  patterns: ReadonlyMap<string, Placed>;
   /** Group entries left out because an earlier placement took the other exit. */
   overrides: Override[];
   full: boolean;
   /** IPv6 outside the tunnel is blocked while connected; see `ipv6Blocked`. */
   ipv6Blocked: boolean;
+  /**
+   * Names no rule matches are looked up through the tunnel. Mirrors
+   * RoutePlan::everything_else_tunneled in crates/core/src/policy.rs.
+   */
+  restTunneled: boolean;
   issues: RoutingIssue[];
   valid: boolean;
 };
@@ -387,6 +396,44 @@ export type DestinationEntry =
   | { kind: "name"; value: string; from?: string }
   | { kind: "invalid"; value: string; error: PatternError | "network" };
 
+/** The hostname of a URL or of a host with a port; other text as it is. */
+export const typedHost = (text: string): string =>
+  URL_LIKE.test(text) ? (URL_HOST.exec(text)?.[1] ?? "") : text;
+
+/**
+ * A hostname as an application asks for it, or null when no rule can match
+ * it. Mirrors normalize_query_name in crates/core/src/domain.rs, after the
+ * conversion to ASCII that the application does.
+ */
+export function queryName(text: string): string | null {
+  const name = asciiName(text.replace(/\.$/, ""));
+  return name !== null && validName(name) ? name : null;
+}
+
+/**
+ * The longest pattern that covers `name` (from `queryName`). Mirrors
+ * DomainRules::exit_for in crates/core/src/domain.rs: the name itself, then
+ * each shorter suffix, which either kind of pattern covers. A single label
+ * matches nothing.
+ */
+export function matchName<T>(
+  patterns: ReadonlyMap<string, T>,
+  name: string,
+): { name: string; value: T } | null {
+  const whole = name.includes(".") ? patterns.get(name) : undefined;
+  if (whole !== undefined) return { name, value: whole };
+  for (
+    let dot = name.indexOf(".");
+    dot >= 0;
+    dot = name.indexOf(".", dot + 1)
+  ) {
+    const suffix = name.slice(dot + 1);
+    const value = patterns.get(suffix) ?? patterns.get(`*.${suffix}`);
+    if (value !== undefined) return { name: suffix, value };
+  }
+  return null;
+}
+
 /** One typed entry: a network, a hostname pattern (URLs reduce to their host), or neither. */
 export function readEntry(token: string): DestinationEntry {
   const prefix = parsePrefix(token);
@@ -394,7 +441,7 @@ export function readEntry(token: string): DestinationEntry {
   if (networkLike(token))
     return { kind: "invalid", value: token, error: "network" };
   const url = URL_LIKE.test(token);
-  const host = url ? (URL_HOST.exec(token)?.[1] ?? "") : token;
+  const host = typedHost(token);
   const pattern = host ? parsePattern(host) : "invalid";
   if (typeof pattern === "string")
     return { kind: "invalid", value: token, error: pattern };
@@ -518,6 +565,25 @@ export function groupSize(
   return parsed && parsed.names.length + parsed.networks.length;
 }
 
+/** Whether a destination holds hostnames, and whether it holds networks. */
+export function ruleHolds(
+  map: Pick<RoutingMap, "groups">,
+  rule: MapRule,
+): { names: boolean; networks: boolean } {
+  const groups = groupIndex(map.groups);
+  const typed = networkList(rule.networks).map(
+    (token) => readEntry(token).kind,
+  );
+  const attached = (rule.groups ?? []).flatMap((id) => groups(id) ?? []);
+  return {
+    names:
+      typed.includes("name") || attached.some(({ names }) => names.length > 0),
+    networks:
+      typed.includes("network") ||
+      attached.some(({ networks }) => networks.length > 0),
+  };
+}
+
 export const groupTarget = (id: string) => `group:${id}`;
 
 /** Problems in custom groups' text, reported once per group, attached or not. */
@@ -613,6 +679,7 @@ function readRule(
       target: rule.id,
       message: "Not connected, so it has no effect. Drag its dot to an exit.",
       blocking: false,
+      traffic: true,
     });
 }
 
@@ -632,9 +699,9 @@ export function compileRouting(
   const entries = new Map<string, Entry>();
   /** Keyed by normalized name: one name may not take both exits. */
   const named = new Map<string, NameEntry>();
-  const patterns: Record<Exit, Set<string>> = {
-    tunnel: new Set(),
-    direct: new Set(),
+  const patterns = new Map<string, Placed>();
+  const addPattern = (text: string, place: Placed) => {
+    if (!patterns.has(text)) patterns.set(text, place);
   };
   const names = new Map(plan.rules.map((rule) => [rule.id, rule.name]));
   const groups = groupIndex(plan.groups);
@@ -653,7 +720,7 @@ export function compileRouting(
           return `${read.value} is also sent ${exitPhrase(existing.exit)} by “${names.get(existing.source)}”${existing.text === read.value ? "" : ` as ${existing.text}`}. Keep it in one destination.`;
         if (!existing)
           named.set(name, { exit, source: rule.id, text: read.value });
-        patterns[exit].add(read.value);
+        addPattern(read.value, placed(rule.id, exit));
         return null;
       }
       const prefix = parsePrefix(read.value)!;
@@ -688,7 +755,7 @@ export function compileRouting(
         }
         if (!existing)
           named.set(name, { exit, source: rule.id, text: value, group });
-        patterns[exit].add(value);
+        addPattern(value, placed(rule.id, exit, group));
         withNames.add(rule.id);
       }
       for (const prefix of parsed.networks) {
@@ -709,11 +776,15 @@ export function compileRouting(
   issues.push(...overrideIssues(overrides, plan, names));
   groupIssues(plan.groups, groups, issues);
   const namedRules = plan.rules.filter((rule) => withNames.has(rule.id));
-  const patternCount = patterns.tunnel.size + patterns.direct.size;
-  if (patternCount > MAX_PATTERNS)
+  const patternsOn = (exit: Exit) =>
+    [...patterns.keys()]
+      .filter((text) => patterns.get(text)!.exit === exit)
+      .sort();
+  const tunnelPatterns = patternsOn("tunnel");
+  if (patterns.size > MAX_PATTERNS)
     issues.push({
       target: "plan",
-      message: `This map lists ${patternCount} domain patterns. Keep it to ${MAX_PATTERNS} or fewer.`,
+      message: `This map lists ${patterns.size} domain patterns. Keep it to ${MAX_PATTERNS} or fewer.`,
       blocking: true,
     });
   if (entries.size > MAX_DESTINATIONS)
@@ -741,6 +812,7 @@ export function compileRouting(
         target: rule.id,
         message: `Its names change nothing: everything else already goes ${exitPhrase(rule.exit)}.`,
         blocking: false,
+        traffic: true,
       });
   const emit = (
     region: Prefix,
@@ -805,6 +877,7 @@ export function compileRouting(
           message: `This profile has no ${familyName(family)} tunnel address, so ${familyName(family)} destinations cannot use the tunnel.`,
           blocking: true,
           fit: true,
+          traffic: true,
           fix:
             piece.source === FALLBACK
               ? {
@@ -830,6 +903,7 @@ export function compileRouting(
               : `${formatPrefix(piece.origin)} is outside the networks this profile's peers allow (AllowedIPs). Wire it to Direct, or widen AllowedIPs in the profile's settings.`,
           blocking: true,
           fit: true,
+          traffic: true,
         });
       flagged.add(`${piece.source}/allowed`);
       continue;
@@ -842,7 +916,7 @@ export function compileRouting(
   // tunnel's DNS servers through it by itself.
   if (
     destinations.length === 0 &&
-    patterns.tunnel.size === 0 &&
+    tunnelPatterns.length === 0 &&
     !issues.some((issue) => issue.blocking)
   )
     issues.push({
@@ -867,11 +941,11 @@ export function compileRouting(
       formatPrefix,
     ),
     domains:
-      patternCount === 0
+      patterns.size === 0
         ? null
         : {
-            tunnel: [...patterns.tunnel].sort(),
-            direct: [...patterns.direct].sort(),
+            tunnel: tunnelPatterns,
+            direct: patternsOn("direct"),
             // A /0 entry is "everything else", which names exist to override.
             fixed: sorted(
               [...entries.values()]
@@ -881,22 +955,27 @@ export function compileRouting(
           },
     defaults,
     wired: {
-      networks: [...entries.values()].map(({ prefix, exit, source }) => ({
-        value: formatPrefix(prefix),
-        exit,
-        rule: source,
-      })),
-      names: [...named.values()].map(({ text, exit, source }) => ({
+      networks: [...entries.values()].map(
+        ({ prefix, exit, source, group }) => ({
+          value: formatPrefix(prefix),
+          ...placed(source, exit, group),
+        }),
+      ),
+      names: [...named.values()].map(({ text, exit, source, group }) => ({
         value: text,
-        exit,
-        rule: source,
+        ...placed(source, exit, group),
       })),
     },
+    patterns,
     overrides,
     full:
       destinations.length === 2 &&
       destinations.every((prefix) => prefix.length === 0),
     ipv6Blocked: ipv6Blocked(destinations),
+    restTunneled:
+      destinations.some((prefix) => prefix.length === 0) ||
+      carriesIpv4Internet(destinations) ||
+      carriesIpv6Internet(destinations),
     issues,
     valid: !issues.some((issue) => issue.blocking),
   };
@@ -1024,25 +1103,34 @@ const overlap = (a: Prefix, b: Prefix) =>
 const sum = (values: bigint[]) =>
   values.reduce((total, value) => total + value, 0n);
 
+/** At least half of public IPv4; `destinations` must be aggregated. */
+function carriesIpv4Internet(destinations: Prefix[]): boolean {
+  const all = (1n << 32n) - sum(LOCAL_IPV4.map(size));
+  const covered = destinations
+    .filter((prefix) => prefix.family === 4)
+    .map(
+      (prefix) =>
+        size(prefix) - sum(LOCAL_IPV4.map((local) => overlap(prefix, local))),
+    );
+  return sum(covered) * 2n >= all;
+}
+
+/** At least half of global IPv6; `destinations` must be aggregated. */
+function carriesIpv6Internet(destinations: Prefix[]): boolean {
+  const covered = destinations
+    .filter((prefix) => prefix.family === 6)
+    .map((prefix) => overlap(prefix, GLOBAL_IPV6));
+  return sum(covered) * 2n >= size(GLOBAL_IPV6);
+}
+
 /**
  * Mirrors the controller's RoutePlan::blocked (crates/core/src/policy.rs):
  * when the tunnel carries at least half of public IPv4 but less than half of
  * global IPv6, the controller blocks unselected IPv6 so it cannot bypass the
- * VPN. `destinations` must be aggregated.
+ * VPN.
  */
-function ipv6Blocked(destinations: Prefix[]): boolean {
-  const v4 = destinations.filter((prefix) => prefix.family === 4);
-  const v6 = destinations.filter((prefix) => prefix.family === 6);
-  const publicV4 = (1n << 32n) - sum(LOCAL_IPV4.map(size));
-  const coveredV4 = sum(
-    v4.map(
-      (prefix) =>
-        size(prefix) - sum(LOCAL_IPV4.map((local) => overlap(prefix, local))),
-    ),
-  );
-  const coveredV6 = sum(v6.map((prefix) => overlap(prefix, GLOBAL_IPV6)));
-  return coveredV4 * 2n >= publicV4 && coveredV6 * 2n < size(GLOBAL_IPV6);
-}
+const ipv6Blocked = (destinations: Prefix[]): boolean =>
+  carriesIpv4Internet(destinations) && !carriesIpv6Internet(destinations);
 
 let nextRule = 0;
 export function newRule(
@@ -1246,6 +1334,7 @@ export function checkMap(map: RoutingMap, profiles: ProfileRecord[]): MapCheck {
       target: "tunnel",
       message: "No VPN uses this. Each one has its own wires.",
       blocking: false,
+      traffic: true,
     });
   // A map no VPN takes would only stand in for every profile's own routing.
   if (profiles.length > 0 && onMap.length === 0)

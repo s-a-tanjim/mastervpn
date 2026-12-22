@@ -1,6 +1,6 @@
 # Routing map
 
-One map serves every VPN profile. It lives in the desktop app (`apps/desktop/src/routing-plan.ts`, `views/Routing.tsx`); on Connect the app compiles it for the chosen profile and sends networks and domain rules to the controller. How the controller applies domain rules: [ARCHITECTURE.md, section 7](ARCHITECTURE.md#7-dns-and-domain-rules).
+One map serves every VPN profile. It lives in the desktop app (`apps/desktop/src/routing-plan.ts`, `views/Routing.tsx`, `views/RoutingGraph.tsx`); on Connect the app compiles it for the chosen profile and sends networks and domain rules to the controller. How the controller applies domain rules: [ARCHITECTURE.md, section 7](ARCHITECTURE.md#7-dns-and-domain-rules).
 
 ## Exits and destinations
 
@@ -34,6 +34,22 @@ The Direct exit opens into **This computer**: the default route and every networ
 - A Linux rule with a priority below 10000 is tried before a session's, so what it decides does not change.
 - A hostname shows its exit only. Nothing is looked up.
 
+## DNS lens
+
+**Traffic | DNS** above the graph switches what the wires show; the choice is kept in `localStorage` (`mastervpn.routingLens`). The DNS lens keeps the destinations and puts resolvers on the right (`dns-lens.ts`). Its wires cannot be dragged: a name's resolver follows its traffic exit.
+
+- **Resolvers:** the DNS of each VPN exit in use, this network's DNS (what the controller would use for names sent direct), **Blocked**, and other software's resolvers with the names they take, read-only. While connected, each server shows its lookups.
+- **Names sent direct** on this network's card picks who answers names wired to Direct: this network, or the tunnel.
+- **Block app DNS** is a row that applies to every connection. It is not part of the saved map, and is hidden when the controller does not report `blockAppDns`.
+- **Lookup visible to this network** tags a row whose traffic uses the tunnel but whose names this network answers. **Lookup through the tunnel** tags the opposite.
+- A destination of networks only is dimmed; its tag says who answers reverse lookups for its addresses.
+
+## Where does this go?
+
+The field above the graph takes a hostname, an address or a URL, lights its row, wire and exit or resolver in the lens in use, and prints the matching row, the resolver and the exit (`where-it-goes.ts`). For an address it adds what the computer does without the VPN. Nothing is looked up.
+
+It answers for the connected VPN if that is on the map, else for the selected one. The order is the controller's: Block app DNS, the map's longest name, names the session added, then Everything else. `tests/fixtures/domain-routing.json` holds cases that this code and `crates/core/src/domain.rs` must both pass. A name that reaches a ruled name through a CNAME can differ in a session.
+
 ## Saving and connecting
 
 `checkMap` compiles the map for every profile. A map can be saved when:
@@ -64,4 +80,4 @@ On Connect, a map that names hostnames is not offered when the controller does n
 - An older per-profile record (`mastervpn-routing`) is migrated once and removed on the next save. Several old plans become one map whose rules keep their profiles; their Direct rules then apply to every profile.
 - A map applies when a connection starts. The app records what each session was sent (`mastervpn-routing-applied`). If the saved map now offers something different, the page says the profile is connected without this map.
 
-Tests: `apps/desktop/src/routing-plan.test.ts`, `host-routes.test.ts`, `host-routing.test.tsx`, `routing.test.tsx`, `tests/ui/routing.spec.ts`.
+Tests: `apps/desktop/src/routing-plan.test.ts`, `host-routes.test.ts`, `host-routing.test.tsx`, `routing.test.tsx`, `dns-lens.test.ts`, `where-it-goes.test.ts`, `tests/ui/routing.spec.ts`.

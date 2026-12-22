@@ -47,6 +47,11 @@ export function Sidebar({
   onQuit?: () => void;
 }) {
   const { setOpenMobile } = useSidebar();
+  const go = (page: Page) => {
+    // On a narrow window the sidebar is a sheet over the page.
+    setOpenMobile(false);
+    onNavigate(page);
+  };
   return (
     <SidebarRoot collapsible="icon" variant="inset">
       <SidebarHeader>
@@ -57,7 +62,7 @@ export function Sidebar({
                 href="#overview"
                 onClick={(e) => {
                   e.preventDefault();
-                  onNavigate("overview");
+                  go("overview");
                 }}
                 aria-label="MasterVPN overview"
               >
@@ -84,7 +89,7 @@ export function Sidebar({
                     <SidebarMenuButton
                       isActive={page === id}
                       tooltip={label}
-                      onClick={() => onNavigate(id)}
+                      onClick={() => go(id)}
                       aria-current={page === id ? "page" : undefined}
                       aria-label={label}
                     >

@@ -11,8 +11,8 @@ import {
   parsePrefix,
   truncate,
   type CompiledRouting,
-  type Exit,
   type Family,
+  type Placed,
   type Prefix,
 } from "./routing-plan";
 
@@ -311,6 +311,74 @@ function isLocalNetwork(answer: HostAnswer): boolean {
   );
 }
 
+type PlanEntry = Placed & { prefix: Prefix };
+
+/** Where a session sends what a profile's plan lists, and everything else. */
+export class SessionRouting {
+  /** Each wired network, in map order. */
+  readonly wired: PlanEntry[];
+  /** Everything else, for each family no destination takes whole. */
+  readonly rest: PlanEntry[];
+  private readonly entries = new PrefixMap<PlanEntry>();
+  private readonly tunnel = new PrefixMap<true>();
+
+  constructor(
+    /** Null while this computer's routing is unknown. */
+    private readonly host: HostRouting | null,
+    private readonly compiled: CompiledRouting,
+    private readonly allowLan: boolean,
+  ) {
+    this.wired = compiled.wired.networks.map(({ value, ...placed }) => ({
+      ...placed,
+      prefix: parsePrefix(value)!,
+    }));
+    this.rest = FAMILIES.filter(
+      (family) =>
+        !this.wired.some(
+          ({ prefix }) => prefix.length === 0 && prefix.family === family,
+        ),
+    ).map((family) => ({
+      prefix: everything(family),
+      rule: FALLBACK,
+      exit: family === 4 ? compiled.defaults.ipv4 : compiled.defaults.ipv6,
+    }));
+    for (const entry of [...this.wired, ...this.rest])
+      this.entries.set(entry.prefix, entry);
+    for (const text of compiled.destinations)
+      this.tunnel.set(parsePrefix(text)!, true);
+  }
+
+  /** The narrowest entry that holds all of `prefix`. */
+  entry(prefix: Prefix): PlanEntry {
+    return this.entries.longest(prefix)!.value;
+  }
+
+  /** `now` is this computer's own answer for `prefix`, null when unknown. */
+  answer(prefix: Prefix, now: HostAnswer | null): SessionAnswer {
+    if (
+      now &&
+      (now.kind === "local" ||
+        this.host?.decidedFirst(prefix) ||
+        (this.allowLan && isLocalNetwork(now)))
+    )
+      return now;
+    if (this.entry(prefix).exit === "tunnel") {
+      // With one table a longer route of this computer still wins, and the
+      // guard drops what it would send around the tunnel.
+      const longer =
+        this.host?.singleTable &&
+        now?.kind === "via" &&
+        // Without one the tunnel's routes are parts of `prefix`, so longer.
+        (this.tunnel.longest(prefix)?.length ?? Infinity) <
+          parsePrefix(now.route.destination)!.length;
+      return { kind: longer ? "blocked" : "tunnel" };
+    }
+    return prefix.family === 6 && this.compiled.ipv6Blocked
+      ? { kind: "blocked" }
+      : (now ?? { kind: "direct" });
+  }
+}
+
 /**
  * Where each destination of a profile's plan goes now and once connected,
  * and each network of this computer that connecting moves. Rows that change
@@ -321,49 +389,8 @@ export function compareRoutes(
   compiled: CompiledRouting,
   allowLan: boolean,
 ): RouteChange[] {
-  const wired = compiled.wired.networks.map((entry) => ({
-    ...entry,
-    prefix: parsePrefix(entry.value)!,
-  }));
-  const rest = FAMILIES.filter(
-    (family) =>
-      !wired.some(
-        ({ prefix }) => prefix.length === 0 && prefix.family === family,
-      ),
-  ).map((family) => ({
-    prefix: everything(family),
-    rule: FALLBACK,
-    exit: family === 4 ? compiled.defaults.ipv4 : compiled.defaults.ipv6,
-  }));
-  const plan = [...wired, ...rest];
-  const exits = new PrefixMap<Exit>();
-  for (const { prefix, exit } of plan) exits.set(prefix, exit);
-  const tunnel = new PrefixMap<true>();
-  for (const text of compiled.destinations)
-    tunnel.set(parsePrefix(text)!, true);
-
-  const after = (prefix: Prefix, now: HostAnswer): SessionAnswer => {
-    if (
-      now.kind === "local" ||
-      routing.decidedFirst(prefix) ||
-      (allowLan && isLocalNetwork(now))
-    )
-      return now;
-    if (exits.longest(prefix)?.value === "tunnel") {
-      // With one table a longer route of this computer still wins, and the
-      // guard drops what it would send around the tunnel.
-      const longer =
-        routing.singleTable &&
-        now.kind === "via" &&
-        // Without one the tunnel's routes are parts of `prefix`, so longer.
-        (tunnel.longest(prefix)?.length ?? Infinity) <
-          parsePrefix(now.route.destination)!.length;
-      return { kind: longer ? "blocked" : "tunnel" };
-    }
-    return prefix.family === 6 && compiled.ipv6Blocked
-      ? { kind: "blocked" }
-      : now;
-  };
+  const session = new SessionRouting(routing, compiled, allowLan);
+  const { wired, rest } = session;
 
   const rows = new Map<string, RouteChange>();
   const add = (row: Omit<RouteChange, "destinations">, destination: string) => {
@@ -380,7 +407,7 @@ export function compareRoutes(
     else rows.set(key, { ...row, destinations: [destination] });
   };
   const place = (rule: string | null, prefix: Prefix, now: HostAnswer) => {
-    const then = after(prefix, now);
+    const then = session.answer(prefix, now);
     const unreachable = now.kind === "none" && then.kind !== "tunnel";
     const changed = then.kind !== now.kind && !unreachable;
     // Only the map's own destinations are listed without a change.
@@ -398,7 +425,7 @@ export function compareRoutes(
   for (const { rule, prefix } of rest)
     place(rule, prefix, routing.lookup(prefix));
   for (const { prefix, answer } of routing.exceptions(
-    plan.map(({ prefix }) => prefix),
+    [...wired, ...rest].map(({ prefix }) => prefix),
     (answer, around) => !sameAnswer(answer, around),
   ))
     place(null, prefix, answer);

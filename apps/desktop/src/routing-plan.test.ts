@@ -884,6 +884,7 @@ describe("domain rules", () => {
         message:
           "Its names change nothing: everything else already goes direct.",
         blocking: false,
+        traffic: true,
       },
     ]);
     // With IPv6 sent direct by hand, tunnel names still move IPv6.

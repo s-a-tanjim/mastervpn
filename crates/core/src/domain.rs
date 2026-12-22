@@ -1349,6 +1349,109 @@ mod tests {
         assert!(!is_app_dns("notcloudflare-dns.com"));
     }
 
+    /// The desktop says where a name goes with its own copy of this order, so
+    /// both sides assert the same cases (`where-it-goes.test.ts`).
+    #[test]
+    fn names_go_where_the_desktop_says_they_do() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/domain-routing.json"))
+                .unwrap();
+        let list = |value: &serde_json::Value| -> Vec<String> {
+            serde_json::from_value(value.clone()).unwrap()
+        };
+        let exit = |value: &serde_json::Value| -> Option<DomainExit> {
+            serde_json::from_value(value.clone()).unwrap()
+        };
+        for map in fixture["maps"].as_array().unwrap() {
+            let entries = |side: DomainExit| -> Vec<String> {
+                let rules = map["rules"].as_array().unwrap().iter();
+                rules
+                    .filter(|rule| exit(&rule["exit"]) == Some(side))
+                    .flat_map(|rule| list(&rule["entries"]))
+                    .collect()
+            };
+            let rules = DomainRules::compile(
+                &entries(DomainExit::Tunnel),
+                &entries(DomainExit::Direct),
+                &[],
+            )
+            .unwrap();
+            let automatic =
+                AutomaticNames::new(&list(&map["vpnNames"]), &list(&map["networkNames"]));
+            for case in map["cases"].as_array().unwrap() {
+                let typed = case["name"].as_str().unwrap();
+                // An application asks for a name in its ASCII form.
+                let name = idna::domain_to_ascii(typed)
+                    .ok()
+                    .and_then(|name| normalize_query_name(&name));
+                let name = name.as_deref();
+                let ruled = name.and_then(|name| rules.exit_for(name));
+                let found = ruled.or_else(|| name.and_then(|name| automatic.exit_for(name)));
+                assert_eq!(found, exit(&case["exit"]), "{typed}");
+                match case["row"].as_str() {
+                    None => assert_eq!(found, None, "{typed}"),
+                    Some("vpn" | "network") => assert_eq!(ruled, None, "{typed}"),
+                    Some(row) => {
+                        // The longest pattern that matches is this rule's.
+                        let longest = rules
+                            .tunnel()
+                            .iter()
+                            .chain(rules.direct())
+                            .filter(|pattern| pattern.matches(name.unwrap()))
+                            .max_by_key(|pattern| pattern.name().len())
+                            .unwrap();
+                        let rule = map["rules"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|rule| rule["name"] == row)
+                            .unwrap();
+                        assert!(
+                            list(&rule["entries"]).iter().any(|entry| {
+                                DomainPattern::parse_rule(entry).unwrap().name() == longest.name()
+                            }),
+                            "{typed}"
+                        );
+                    }
+                }
+            }
+        }
+        for pair in fixture["refused"].as_array().unwrap() {
+            let side = |side: &str| vec![pair[side].as_str().unwrap().to_owned()];
+            assert_eq!(
+                DomainRules::compile(&side("tunnel"), &side("direct"), &[]),
+                Err(DomainError::Conflict),
+                "{pair}"
+            );
+        }
+        for case in fixture["everythingElse"].as_array().unwrap() {
+            let destinations = list(&case["destinations"]);
+            let destinations: Vec<_> = destinations.iter().map(String::as_str).collect();
+            assert_eq!(
+                plan(&destinations).everything_else_tunneled(),
+                case["tunnel"].as_bool().unwrap(),
+                "{case}"
+            );
+        }
+        for case in fixture["reverse"].as_array().unwrap() {
+            assert_eq!(
+                reverse_network(case["name"].as_str().unwrap()),
+                case["network"].as_str().map(|text| text.parse().unwrap()),
+                "{case}"
+            );
+        }
+        let app_dns = &fixture["appDns"];
+        assert_eq!(list(&app_dns["hosts"]), APP_DNS_HOSTS);
+        assert_eq!(app_dns["canary"], FIREFOX_CANARY);
+        for case in app_dns["cases"].as_array().unwrap() {
+            assert_eq!(
+                is_app_dns(case["name"].as_str().unwrap()),
+                case["blocked"].as_bool().unwrap(),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn journal_round_trip_revalidates() {
         let map = rules(&["*.example.com"], &["direct.test"], &["10.20.0.0/16"]);

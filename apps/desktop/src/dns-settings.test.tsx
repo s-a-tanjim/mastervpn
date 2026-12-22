@@ -145,29 +145,12 @@ describe("DNS settings", () => {
     expect(settings.direct).toBe("network");
   });
 
-  it("hides Block app DNS when the controller does not build it", () => {
+  it("leaves Block app DNS to the DNS lens", () => {
     const html = renderToStaticMarkup(
-      <Settings theme="system" setTheme={() => {}} onBlockAppDns={() => {}} />,
+      <Settings theme="system" setTheme={() => {}} />,
     );
     expect(html).not.toContain("Block app DNS");
     expect(roleTags(html, "switch")).toHaveLength(0);
-  });
-
-  it("offers Block app DNS in Settings", () => {
-    for (const on of [true, false]) {
-      const html = renderToStaticMarkup(
-        <Settings
-          theme="system"
-          setTheme={() => {}}
-          blockAppDns={on}
-          onBlockAppDns={() => {}}
-        />,
-      );
-      expect(html).toContain("Block app DNS");
-      const [toggle] = roleTags(html, "switch");
-      expect(toggle).toContain(`aria-checked="${on}"`);
-      expect(toggle).not.toContain('disabled=""');
-    }
   });
 
   it("says how to fix a server that assigns no DNS", () => {

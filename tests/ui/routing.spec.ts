@@ -1,9 +1,11 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import type {
   ConnectionSnapshot,
+  DnsChoice,
   DomainRulesInput,
   HostNetwork,
   HostRoute,
+  SessionDns,
 } from "../../apps/desktop/src/bindings/models";
 import catalog from "../../apps/desktop/src/domain-groups.json";
 import { quitFixture } from "./quit-fixture";
@@ -13,7 +15,10 @@ declare global {
     __ROUTING_CALLS__: Array<{
       destinations: string[] | null;
       domains: DomainRulesInput | null;
+      dns: DnsChoice;
     }>;
+    /** The DNS a session reports; none unless a test sets it. */
+    __SESSION_DNS__?: SessionDns;
     /** What `host_network` answers; null unless a test sets it. */
     __HOST_NETWORK__?: HostNetwork;
   }
@@ -75,10 +80,7 @@ async function routingFixture(page: Page, others: string[] = []) {
     ];
     const byId = (value: unknown) =>
       records.find((profile) => profile.id === value);
-    const calls: Array<{
-      destinations: string[] | null;
-      domains: DomainRulesInput | null;
-    }> = [];
+    const calls: typeof window.__ROUTING_CALLS__ = [];
     Object.defineProperty(window, "__ROUTING_CALLS__", { value: calls });
     const status = () => ({
       platform: "linux",
@@ -132,12 +134,14 @@ async function routingFixture(page: Page, others: string[] = []) {
                 expectedRevision: number;
                 destinations: string[] | null;
                 domains: DomainRulesInput | null;
+                dns: DnsChoice;
               };
               if (!byId(args.id) || input.expectedRevision !== 1)
                 throw "Review the current profile first.";
               calls.push({
                 destinations: input.destinations,
                 domains: input.domains,
+                dns: input.dns,
               });
               snapshot = {
                 ...idle,
@@ -154,6 +158,7 @@ async function routingFixture(page: Page, others: string[] = []) {
                     : "split",
                   destinationCount: input.destinations?.length ?? 2,
                   localNetworksExcluded: false,
+                  dns: window.__SESSION_DNS__,
                   ...(input.domains && {
                     domains: {
                       patterns:
@@ -986,4 +991,237 @@ test("a host whose routes cannot be read shows neither list", async ({
     0,
   );
   await expect(outcomeOf(page).getByRole("table")).toHaveCount(0);
+});
+
+test.describe("the DNS lens", () => {
+  /** This network's DNS server on eth0 and Tailscale's own. */
+  function hostWithDns(): HostNetwork {
+    const domain = (name: string, routeOnly: boolean) => ({ name, routeOnly });
+    return {
+      ...hostNetwork(),
+      resolvers: [
+        {
+          interface: "eth0",
+          servers: ["192.168.7.1"],
+          domains: [domain("home.arpa", false)],
+          owner: "unknown",
+        },
+        {
+          interface: "tailscale0",
+          servers: ["198.51.100.100"],
+          domains: [domain("tail.example", true)],
+          owner: "tailscale",
+        },
+      ],
+    };
+  }
+
+  async function open(page: Page) {
+    await routingFixture(page);
+    await page.addInitScript((host) => {
+      window.__HOST_NETWORK__ = host;
+      window.__SESSION_DNS__ = {
+        tunnel: [{ address: "10.8.0.1", answered: 12, failed: 1 }],
+        direct: [
+          {
+            address: "192.168.7.1",
+            interface: "eth0",
+            answered: 3,
+            failed: 0,
+          },
+        ],
+        split: true,
+        vpnNames: [],
+        networkNames: ["home.arpa"],
+      };
+    }, hostWithDns());
+    await page.goto("/");
+    await page.getByRole("button", { name: "Routing", exact: true }).click();
+    const map = page.getByRole("region", { name: "Routing map" });
+    const lens = map.getByRole("group", { name: "Show on the map" });
+    return {
+      map,
+      dns: lens.getByRole("button", { name: "DNS" }),
+      traffic: lens.getByRole("button", { name: "Traffic" }),
+      ask: map.getByRole("searchbox", { name: "Where does this go?" }),
+      rule: (name: string) =>
+        map
+          .getByRole("list", { name: "Destinations" })
+          .getByRole("listitem")
+          .filter({ hasText: name }),
+      resolver: (id: string) =>
+        map.locator(`.routing-exit[data-resolver="${id}"]`),
+    };
+  }
+
+  async function addDestination(
+    map: Locator,
+    name: string,
+    entries: string,
+    exit: string,
+  ) {
+    await map.getByRole("button", { name: "Add destination" }).click();
+    await map.getByLabel("Name", { exact: true }).fill(name);
+    await addEntries(map, entries);
+    await map.getByRole("radio", { name: exit }).check();
+    await map.getByRole("heading", { name: "Routing map" }).click();
+  }
+
+  test("draws who answers each destination's names, and is remembered", async ({
+    page,
+  }) => {
+    const { map, dns, traffic, rule, resolver } = await open(page);
+    await addDestination(map, "Media", "video.test", "Direct");
+    await addDestination(map, "Lab", "10.20.0.0/16", "Tunnel");
+    await expect(traffic).toHaveAttribute("aria-pressed", "true");
+    await dns.click();
+    await expect(dns).toHaveAttribute("aria-pressed", "true");
+    await expect(map.locator('.routing-exit[data-exit="direct"]')).toHaveCount(
+      0,
+    );
+
+    await expect(resolver("tunnel")).toContainText("Tunnel DNS");
+    await expect(resolver("tunnel")).toContainText("10.8.0.1");
+    await expect(resolver("network")).toContainText("192.168.7.1 (eth0)");
+    await expect(resolver("other")).toHaveText(
+      /Tailscale DNS.*Read-only.*198\.51\.100\.100.*tail\.example/,
+    );
+    await expect(rule("Media").locator(".routing-via")).toHaveText(
+      "Network DNS",
+    );
+    await expect(rule("Media").locator(".routing-tag")).toHaveCount(0);
+    await expect(rule("Lab")).toHaveAttribute("data-dimmed", "");
+    await expect(rule("Lab").locator(".routing-tag")).toHaveText(
+      "Reverse lookups: Tunnel DNS",
+    );
+    // Media, Block app DNS and everything else; Lab has no names.
+    await expect(map.locator(".routing-wire")).toHaveCount(3);
+    await expect(map.locator('.routing-wire[data-exit="network"]')).toHaveCount(
+      1,
+    );
+
+    await map
+      .getByLabel("Names sent direct")
+      .selectOption({ label: "Through the tunnel" });
+    await expect(rule("Media").locator(".routing-tag")).toHaveText(
+      "Lookup through the tunnel",
+    );
+    await expect(map.locator('.routing-wire[data-exit="network"]')).toHaveCount(
+      0,
+    );
+
+    // Lookups follow the traffic wires here: a dot cannot be dragged.
+    const target = (await resolver("network").boundingBox())!;
+    await dragDot(page, rule("Media"), { x: target.x + 40, y: target.y + 20 });
+    await expect(map.locator(".routing-wire-held")).toHaveCount(0);
+    await page.mouse.up();
+    await expect(rule("Media").locator(".routing-via")).toHaveText(
+      "Tunnel DNS",
+    );
+
+    await page.reload();
+    await page.getByRole("button", { name: "Routing", exact: true }).click();
+    await expect(dns).toHaveAttribute("aria-pressed", "true");
+    await traffic.click();
+    await expect(map.locator('.routing-exit[data-exit="direct"]')).toHaveCount(
+      1,
+    );
+  });
+
+  test("says where a name or an address goes, and lights its way", async ({
+    page,
+  }) => {
+    const { map, dns, ask, rule, resolver } = await open(page);
+    await addDestination(map, "Media", "*.video.test, YouTube", "Direct");
+    await addDestination(map, "Lab", "192.0.2.0/24", "Direct");
+    const answer = map.locator(".routing-answer");
+    await expect(answer).toHaveText("");
+
+    await ask.fill("https://live.video.test/watch");
+    await expect(answer).toHaveText(
+      "Matched by Media, Looked up by This network's DNS, Leaves through Direct",
+    );
+    await expect(rule("Media")).toHaveAttribute("data-lit", "");
+    await expect(
+      map.locator('.routing-exit[data-exit="direct"]'),
+    ).toHaveAttribute("data-lit", "");
+    await expect(map.locator(".routing-wire[data-lit]")).toHaveAttribute(
+      "data-exit",
+      "direct",
+    );
+
+    // The same question in the other lens lights the resolver instead.
+    await dns.click();
+    await expect(resolver("network")).toHaveAttribute("data-lit", "");
+    await expect(map.locator(".routing-wire[data-lit]")).toHaveAttribute(
+      "data-exit",
+      "network",
+    );
+
+    await ask.fill("www.youtube.com");
+    await expect(answer).toContainText("Matched by Media YouTube");
+    await ask.fill("dns.google");
+    await expect(answer).toHaveText("Matched by Block app DNS, Blocked");
+    await expect(resolver("blocked")).toHaveAttribute("data-lit", "");
+    await ask.fill("video.test");
+    await expect(answer).toHaveText(
+      "Matched by Everything else, Looked up by Tunnel DNS, Leaves through Tunnel",
+    );
+    await ask.fill("192.0.2.7");
+    await expect(answer).toHaveText(
+      "Matched by Lab, Leaves through Direct, Now eth0 · 192.168.7.1",
+    );
+    await expect(rule("Lab")).toHaveAttribute("data-lit", "");
+    // An address has no resolver, so no wire is singled out or faded.
+    await expect(map.locator(".routing-wire[data-lit]")).toHaveCount(0);
+    await expect(map.locator(".routing-board")).not.toHaveAttribute(
+      "data-asked",
+    );
+    await ask.fill("*.video.test");
+    await expect(answer).toHaveText("Not a hostname or an address.");
+    await ask.fill("");
+    await expect(map.locator("[data-lit]")).toHaveCount(0);
+  });
+
+  test("Block app DNS is set here, applies at once and reaches Connect", async ({
+    page,
+  }) => {
+    const { map, dns, rule, resolver } = await open(page);
+    await dns.click();
+    const toggle = map.getByRole("switch", { name: "Block app DNS" });
+    await expect(toggle).toBeChecked();
+    await expect(map.locator('.routing-wire[data-path="blocked"]')).toHaveCount(
+      1,
+    );
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    await expect(resolver("blocked")).toHaveCount(0);
+    // A control, so it is never set back.
+    await expect(rule("Block app DNS")).not.toHaveAttribute("data-dimmed");
+    await expect(map.locator('.routing-wire[data-path="blocked"]')).toHaveCount(
+      0,
+    );
+    // It is not part of the map, so there is nothing to save.
+    await expect(map.locator(".routing-state")).toHaveText("No saved map");
+
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await expect(page.getByText("Block app DNS")).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Overview", exact: true }).click();
+    await page.getByRole("button", { name: "Connect", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect Office" });
+    await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    const [call] = await page.evaluate(() => window.__ROUTING_CALLS__);
+    expect(call.dns).toEqual({ split: true, blockAppDns: false, servers: [] });
+
+    // Connected: each resolver counts its lookups, and the network's own
+    // names are looked up outside the tunnel that carries their traffic.
+    await page.getByRole("button", { name: "Routing", exact: true }).click();
+    await expect(resolver("tunnel")).toContainText("12 answered, 1 failed");
+    await expect(resolver("network")).toContainText("3 answered");
+    await expect(rule("From this network").locator(".routing-tag")).toHaveText(
+      "Lookup visible to this network",
+    );
+  });
 });

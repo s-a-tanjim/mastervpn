@@ -78,6 +78,44 @@ dialog.modal[open] {
   overflow-x: auto;
 }
 
+/* The graph's header: the lens switch and the question for both lenses. */
+.routing-lens {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 26px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.routing-answer {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  color: var(--ink-muted);
+  font-size: 12.5px;
+}
+
+.routing-answer:empty {
+  position: absolute;
+}
+
+.routing-answer > span:not(.routing-tag) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.routing-answer strong {
+  color: var(--ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
 .routing-board {
   position: relative;
   min-width: 700px;
@@ -120,6 +158,21 @@ dialog.modal[open] {
 .routing-wire-core {
   stroke: var(--well);
   stroke-width: 1.8;
+}
+
+.routing-wire[data-path="blocked"] {
+  stroke: var(--line-strong);
+  stroke-width: 2;
+}
+
+/* A question lights its row, its wire and where that ends. */
+.routing-board[data-asked] .routing-wires path:not([data-lit]) {
+  opacity: 0.25;
+}
+
+.routing-node[data-lit] {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .routing-wire-held {
@@ -298,6 +351,18 @@ button.routing-node-face:hover {
   border-style: dashed;
 }
 
+/* No name of this row is looked up, so the DNS lens sets it back. */
+.routing-rule[data-dimmed]:not([data-open], [data-lit]) strong {
+  color: var(--ink-muted);
+}
+
+.routing-row-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 16px 9px;
+}
+
 .routing-rule[data-open] {
   border-color: var(--brand);
   box-shadow: 0 0 0 3px var(--focus-ring);
@@ -314,7 +379,8 @@ button.routing-node-face:hover {
 }
 
 .routing-rule.routing-automatic .routing-port-out,
-.routing-rule.routing-automatic .routing-port-out:hover {
+.routing-rule.routing-automatic .routing-port-out:hover,
+.routing-board[data-lens="dns"] .routing-rule .routing-port-out {
   cursor: default;
   transform: none;
 }
@@ -985,8 +1051,8 @@ button.routing-node-face:hover {
   font-size: 12px;
 }
 
-.routing-legend > p:first-child {
-  margin-right: auto;
+.routing-legend > p + p {
+  margin-left: auto;
 }
 
 .routing-order {

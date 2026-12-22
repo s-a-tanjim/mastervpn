@@ -50,7 +50,6 @@ const render = (
     <Settings
       theme="system"
       setTheme={noop}
-      onBlockAppDns={noop}
       lockdown={lockdown}
       onLockdown={noop}
       onLockdownLan={noop}
