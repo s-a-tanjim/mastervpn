@@ -343,6 +343,30 @@ pub fn reply_with(query: &Query, message: &[u8], rcode: u8) -> Vec<u8> {
     output
 }
 
+/// A successful reply that names `addresses` for the question itself, with
+/// none of the records that led to them. Those of the other family are left out.
+pub fn address_reply(query: &Query, message: &[u8], addresses: &[IpAddr], ttl: u32) -> Vec<u8> {
+    let mut output = reply_with(query, message, 0);
+    let mut count = 0u16;
+    for address in addresses {
+        let data = match address {
+            IpAddr::V4(address) if query.qtype == TYPE_A => address.octets().to_vec(),
+            IpAddr::V6(address) if query.qtype == TYPE_AAAA => address.octets().to_vec(),
+            _ => continue,
+        };
+        // The owner is the question's name, by a pointer to it.
+        output.extend_from_slice(&[0xc0, HEADER as u8]);
+        output.extend_from_slice(&query.qtype.to_be_bytes());
+        output.extend_from_slice(&query.qclass.to_be_bytes());
+        output.extend_from_slice(&ttl.to_be_bytes());
+        output.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        output.extend_from_slice(&data);
+        count += 1;
+    }
+    output[6..8].copy_from_slice(&count.to_be_bytes());
+    output
+}
+
 pub const RCODE_SERVFAIL: u8 = 2;
 pub const RCODE_NXDOMAIN: u8 = 3;
 
@@ -865,5 +889,30 @@ mod tests {
                 let _ = parse_query(&corrupt);
             }
         }
+    }
+
+    #[test]
+    fn an_address_reply_names_only_the_question() {
+        let message = query("login.example.com", TYPE_A);
+        let parsed = parse_query(&message).unwrap();
+        let addresses = [
+            "203.0.113.9".parse().unwrap(),
+            "2001:db8::9".parse().unwrap(),
+            "203.0.113.10".parse().unwrap(),
+        ];
+        let reply = address_reply(&parsed, &message, &addresses, 60);
+        let answer = inspect_answer(&parsed, &reply).unwrap();
+        assert_eq!((answer.rcode, answer.truncated), (0, false));
+        assert!(answer.aliases.is_empty());
+        let found: Vec<_> = answer.addresses.iter().map(|found| found.address).collect();
+        assert_eq!(found, [addresses[0], addresses[2]]);
+        assert_eq!(answer.ttl(0), Some(60));
+        let empty = address_reply(&parsed, &message, &[], 60);
+        assert!(
+            inspect_answer(&parsed, &empty)
+                .unwrap()
+                .addresses
+                .is_empty()
+        );
     }
 }

@@ -103,7 +103,9 @@ async fn preview_import(
         };
         match draft {
             ImportDraft::Ready(profile) => {
-                review_import(s, profile).map(|preview| ImportStep::Ready { preview })
+                review_import(s, profile).map(|preview| ImportStep::Ready {
+                    preview: Box::new(preview),
+                })
             }
             ImportDraft::NeedsMaterial(draft) => {
                 let token = Uuid::new_v4().to_string();
@@ -477,6 +479,17 @@ async fn answer_authentication(
     network::authentication::answer(input).await
 }
 
+/// Opens the sign-in page a VPN server waits for in the default browser.
+#[tauri::command]
+async fn open_sign_in(
+    session_id: String,
+    host: String,
+    approve: bool,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    network::web_sign_in::open(state.inner().clone(), session_id, host, approve).await
+}
+
 fn controller_status(
     result: Result<mastervpn_ipc::ControllerStatus, mastervpn_ipc::client::ClientError>,
 ) -> RuntimeStatus {
@@ -651,7 +664,8 @@ pub fn run() {
             set_lockdown,
             pause_lockdown,
             authentication_prompt,
-            answer_authentication
+            answer_authentication,
+            open_sign_in
         ])
         .build(tauri::generate_context!())
         .expect("MasterVPN could not start")
@@ -666,7 +680,7 @@ mod tests {
         state: tauri::State<'_, super::SharedState>,
     ) -> Result<mastervpn_core::model::ImportPreview, String> {
         match super::preview_import(content, None, state).await? {
-            mastervpn_core::model::ImportStep::Ready { preview } => Ok(preview),
+            mastervpn_core::model::ImportStep::Ready { preview } => Ok(*preview),
             mastervpn_core::model::ImportStep::NeedsMaterial { .. } => {
                 Err("Select missing certificate/key files.".into())
             }
@@ -683,6 +697,7 @@ mod tests {
             ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionState, SessionIdentity,
         };
         let reported = ConnectionSnapshot {
+            web_sign_in: None,
             routing: Some(mastervpn_core::connection::model::SessionRouting {
                 other_vpns: Vec::new(),
                 dns: None,

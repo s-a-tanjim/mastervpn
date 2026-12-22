@@ -18,7 +18,7 @@ Attackers: another local user or unprivileged program; the network path; the VPN
 Look in `crates/ipc`, and in `crates/service/src`: `lib.rs`, `linux.rs`, `linux/polkit.rs`, `unix_socket.rs`, `slots.rs`, `windows/pipe.rs`, `windows/authorization.rs`, `macos/authorization.rs`.
 
 - **IPC-1** The caller's identity comes from the kernel (peer credentials, pipe impersonation token, audit token) before the request body is read, never from the request.
-- **IPC-2** Every command except Status is authorized per request, and any error or timeout refuses. Status carries no profile name, server address, key or credential; its network change counter is a bare number, and lookups are counted per resolver, never named.
+- **IPC-2** Every command except Status is authorized per request, and any error or timeout refuses. Status carries no profile name, server address, key or credential, but during a web sign-in the page's host; its network change counter is a bare number, and lookups are counted per resolver, never named.
 - **IPC-3** A decision is bound to the calling process (PID with start time, or token), so a reused PID cannot borrow it. Sandboxed and low-integrity callers are refused.
 - **IPC-4** A user cannot squat or replace the socket or pipe, and the client checks that the server is root or the installed service before it sends a secret.
 - **IPC-5** Frames are length-bounded, deadline-bound and strictly parsed (unknown fields and other protocol versions refused). Connections are capped per user with a reserve for root/LocalSystem, and no caller input ends the listener or the service. Status fits the client's reply limit whatever a server, a network or another program supplies, and Disconnect is sent without reading Status first.
@@ -56,8 +56,9 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **INP-2** Import executes nothing, opens no path named in the file and resolves no name. Hooks, scripts, plugins, management interfaces and nested configurations are refused.
 - **INP-3** Errors do not echo input; an OpenVPN refusal names an option only from the app's own list. Names and prompts shown in the window, tray or logs are length-bounded and free of control and bidirectional characters.
 - **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for; the standing lookup approval (APP-6) covers its server names instead. The desktop shows the DNS-lookup consent ticked; clearing it blocks Connect.
-- **INP-5** Parsers of attacker-reachable bytes cannot panic, loop or allocate without bound. IPC frames, the routing map of a connect request, edits of this computer's connections, profiles, certificates and keys, DNS messages, domains claimed by a server, a network or another VPN, other VPNs' interfaces and routes, pushed options, engine records, VICI packets, PPTP, PPP and SSTP each have a fuzz target whose corpus and regressions the ordinary tests replay ([Fuzzing](development.md#fuzzing)); reports and logs of helpers (pppd, charon, wg) have malformed-input tests. A parser added here gets a target.
+- **INP-5** Parsers of attacker-reachable bytes cannot panic, loop or allocate without bound. IPC frames, the routing map of a connect request, edits of this computer's connections, profiles, certificates and keys, DNS messages, domains claimed by a server, a network or another VPN, other VPNs' interfaces and routes, pushed options, engine records, web sign-in pages, VICI packets, PPTP, PPP and SSTP each have a fuzz target whose corpus and regressions the ordinary tests replay ([Fuzzing](development.md#fuzzing)); reports and logs of helpers (pppd, charon, wg) have malformed-input tests. A parser added here gets a target.
 - **INP-6** A profile that names a proxy password, a proxy sign-in file or Basic proxy sign-in gets none of them: the password is asked for, the file is never opened, and Basic waits for the user's consent. OpenVPN's advanced settings pass the import allowlist on every save.
+- **INP-7** A sign-in page a server names is parsed by one function, again in the desktop before the browser opens it: `https`, port 443, a public DNS name in ASCII form, bounded, no user part, control or non-ASCII characters. What is opened is rebuilt from the checked parts, so its host is the one shown.
 
 ## 5. Hostile server
 
@@ -68,6 +69,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **SRV-5** What a server can reach through the tunnel is a stated decision in security.md, and the guard matches it: unsolicited connections to this computer's services, and packets it would forward to its other networks.
 - **SRV-6** An HTTP proxy is as untrusted as a server: its replies are bounded in size, count and time, redirects are not followed, its words never reach logs, Status or retry policy, and it cannot be a loopback address.
 - **SRV-7** A server that changes its settings mid-session (`PUSH_UPDATE`) ends the attempt; the immediate retries this causes are bounded and count as retries.
+- **SRV-8** A server can ask for a web sign-in only of a profile that allows it. It chooses the page, never what else is reachable: a host outside the profile's sites needs the user's approval, bound to the session, its owner and that host. One page per attempt, and no automatic retry.
 
 ## 6. Server identity and cryptography
 
@@ -90,7 +92,8 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 | Shared-secret proxies, not built (Shadowsocks) | AEAD key | non-AEAD ciphers; a listener beyond loopback |
 | IKEv1/XAuth, not built | certificate, hybrid, or group key | aggressive mode with a pre-shared key, unless consented as legacy |
 | Mesh, not built (Tailscale-style, Nebula) | node keys or CA-signed host certificates; the coordinator by TLS | routes, exit nodes or DNS from the coordinator beyond the user's selection |
-| Browser sign-in, not built (any protocol) | system browser, HTTPS only, loopback callback bound to a one-time state value | sign-in inside the app's WebView; tokens handled outside section 3 |
+| Browser sign-in for OpenVPN (Linux) | the VPN server as above, before it names a page; the page by the system browser, HTTPS only. The server learns the result from its provider, so there is no callback to this computer | sign-in inside the app's WebView; a browser opened without the user's press; the page's address in Status, logs or journals |
+| Browser sign-in, not built (other protocols) | system browser, HTTPS only, loopback callback bound to a one-time state value | sign-in inside the app's WebView; tokens handled outside section 3 |
 
 ## 7. Leak guard
 
@@ -98,7 +101,7 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 
 - **GRD-1** The guard is installed and verified before any tunnel device, engine or helper starts. Only an explicit Disconnect releases it, after verified cleanup.
 - **GRD-2** Fail closed: tunnel loss, engine or service crash or kill, retry, failed cleanup, sleep/wake and network change all leave protected destinations blocked.
-- **GRD-3** Exceptions are exact: loopback, the pinned endpoint by address, port and protocol (tied to the service's mark or program where the OS allows), neighbour discovery, and DHCP where the platform needs it. No established-connection or mark-only pass. Other VPN software: GRD-17.
+- **GRD-3** Exceptions are exact: loopback, the pinned endpoint by address, port and protocol (tied to the service's mark or program where the OS allows), neighbour discovery, and DHCP where the platform needs it. No established-connection or mark-only pass. Other VPN software: GRD-17. Web sign-in: GRD-19.
 - **GRD-4** A selected address family the tunnel cannot carry is blocked, never sent direct.
 - **GRD-5** Tunnel permits, ours and other VPNs', name the device by kernel index or LUID, not by name alone. The guard is re-verified on a timer and on change events, and an unexplained change is `protectionLost`.
 - **GRD-6** Inner cleartext cannot leave: L2TP only through its IPsec SA, GRE and other carriers only to the pinned server.
@@ -115,6 +118,7 @@ Look in `crates/service/src`: `wireguard/firewall.rs`, `windows/wfp.rs`, `macos/
 - **GRD-17** Another VPN passes the session's guard only if the user left it reachable, the request names its interface and the controller itself recognises it as another program's tunnel; an unrecognised name refuses Connect. It passes only on that interface and to the networks pinned at Connect; everything else through any other VPN found at Connect is dropped, in split mode too; one started later gets no pass. A Tailscale whose routes add up to an eighth of either family's Internet refuses Connect as an exit node does, and no other VPN with that much, or with more than 1024 networks, can be reachable. Only Tailscale's outer packets pass outside the tunnel, never to DNS ports, and not on macOS; they include its DNS over HTTPS for names the tailnet claims. What refuses Connect (an exit node, on macOS any VPN that carries the Internet, or software that answers every name) also ends a running session, guard kept. Other changes while connected are reported and widen nothing, and the standing guard has no exception. What "found" and the passes match: LNX-3, WIN-5, MAC-3.
 
 - **GRD-18** A switch between the Linux packages keeps lockdown on. When dpkg replaces the package itself, the standing guard holds throughout. apt removes the old package first, so removal turns lockdown off (GRD-14), and only a package configured in the same run of apt puts the setting and guard back; no later installation does.
+- **GRD-19** The web sign-in window (Linux) opens only on the user's request, from a verified blocking guard, and passes only TCP 443 to addresses its own resolver found for the page's host and the profile's sites, and that resolver's DNS queries. It passes nothing over another VPN found at Connect, and what refuses Connect (GRD-17) ends it. It lasts at most 5 minutes, counted through suspend; its passes also expire in the kernel, in time spent awake, it is never journaled, and the ordinary guard is verified again before the tunnel is negotiated and after every other end, a crash included.
 
 ## 8. DNS
 
@@ -131,6 +135,7 @@ Look in `crates/service/src/names` (`forwarder.rs`, `state.rs`), `crates/service
 - **DNS-9** A name wired to a resolver is asked nowhere else: failure is SERVFAIL, and a name wired to Blocked is NXDOMAIN and leaves the computer by no path.
 - **DNS-10** A learned tunnel address is given up only when the session's table is full and its TTL and grace are over. Its route goes, the guard still blocks it outside the tunnel, and an answer that names it routes it again.
 - **DNS-11** The local network cannot stop or break a session by advertising search or routing domains, a catch-all included. On Linux a link is the local network's by what the kernel says it is, never by its name. Its catch-all is no conflict, its domains also go on the tunnel's link (at most 256, those of other VPNs first), and its resolver gets no lookup but the forwarder's (DNS-1); under split DNS those are the names of its domains, never of a top-level one. On Windows and macOS what it advertises becomes neither an NRPT rule nor a match domain. A catch-all of another VPN still refuses Connect (DNS-6).
+- **DNS-12** During a web sign-in only the page's host and the profile's sites are looked up, at this network's DNS servers. Private and local addresses are never let through, and a name another VPN claims (DNS-6) is asked only there. A domain the local network advertises adds no name and takes none away: below a listed site its lookups come here too, and the guard refuses those sent to the network's own link.
 
 ## 9. Routing
 

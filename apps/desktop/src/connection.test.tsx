@@ -305,6 +305,46 @@ describe("controller snapshot presentation", () => {
     expect(expired).toContain("Restore networking");
     expect(expired).not.toContain("server rejected authentication");
   });
+  it("shows the host and time of a web sign-in, and asks only for a new host", () => {
+    const signIn = {
+      host: "login.example.com",
+      remainingSeconds: 65,
+      siteCount: 0,
+      needsApproval: true,
+      open: false,
+    };
+    const waiting: ConnectionSnapshot = {
+      ...snapshot,
+      session: { id: "session", profileId: "profile", profileRevision: 1 },
+      phase: "authenticating",
+      protection: "blocking",
+      webSignIn: signIn,
+    };
+    const html = render(waiting, true);
+    for (const text of [
+      "Signing in",
+      "login.example.com",
+      "1:05",
+      "Cancel connection",
+      "every program can reach login.example.com outside the VPN",
+    ])
+      expect(html).toContain(text);
+    const known = { ...signIn, needsApproval: false };
+    expect(render({ ...waiting, webSignIn: known }, true)).not.toContain(
+      "every program",
+    );
+    expect(
+      render(
+        {
+          ...waiting,
+          webSignIn: undefined,
+          phase: "failed",
+          failure: "signInTimedOut",
+        },
+        true,
+      ),
+    ).toContain("not finished in time");
+  });
   it("shows an engine failure while retaining explicit protection recovery", () => {
     const failed: ConnectionSnapshot = {
       ...snapshot,

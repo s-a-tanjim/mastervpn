@@ -90,6 +90,7 @@ impl OpenVpnSession {
             input.domains.as_ref(),
             input.dns.as_ref(),
             &input.other_vpns,
+            input.web_sign_in.is_some(),
         )?;
         let names_only = input.destinations.is_empty();
         if names_only && !DomainSelection::has_tunnel_names(input.domains.as_ref()) {
@@ -108,6 +109,7 @@ impl OpenVpnSession {
             Consents {
                 legacy_crypto: input.allow_legacy_crypto,
                 proxy_basic_auth: input.allow_proxy_basic,
+                web_sign_in: input.web_sign_in.clone(),
             },
         )?;
         profile.validate_at(SystemTime::now())?;
@@ -258,6 +260,7 @@ mod tests {
             password: "synthetic-password".to_owned().into(),
             response: Zeroizing::new(String::new()),
             allow_proxy_basic: false,
+            web_sign_in: None,
             proxy_username: Default::default(),
             proxy_password: Default::default(),
         }
@@ -318,6 +321,7 @@ mod tests {
                     ..Default::default()
                 }),
                 &[],
+                false,
             )
             .is_ok()
         );

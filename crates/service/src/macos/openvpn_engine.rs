@@ -34,7 +34,7 @@ struct Info {
 }
 
 type AbiVersion = unsafe extern "C" fn() -> u32;
-type Create = unsafe extern "C" fn(*const u8, usize, *mut Info, *mut Handle) -> i32;
+type Create = unsafe extern "C" fn(*const u8, usize, u32, *mut Info, *mut Handle) -> i32;
 type Credentials =
     unsafe extern "C" fn(Handle, *const u8, usize, *const u8, usize, *const u8, usize) -> i32;
 type PinTarget = unsafe extern "C" fn(Handle, *const TransportTarget) -> i32;
@@ -183,6 +183,7 @@ impl Engine {
             (library.create)(
                 input.profile.as_ptr(),
                 input.profile.len(),
+                0,
                 &mut info,
                 &mut handle,
             )

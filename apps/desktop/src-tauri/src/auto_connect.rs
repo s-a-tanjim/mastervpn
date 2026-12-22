@@ -35,6 +35,10 @@ pub(crate) fn block<V: CredentialStore>(
             // Its keys are part of the profile.
             ImportedProfile::WireGuard(_) => false,
             ImportedProfile::OpenVpn(profile) => {
+                // Only the user opens a browser.
+                if profile.summary().web_sign_in.is_some() {
+                    return Some(AutoConnectBlock::SignInNeeded);
+                }
                 proxy = profile
                     .proxy()
                     .filter(|proxy| proxy.requires_password())

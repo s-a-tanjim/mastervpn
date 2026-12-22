@@ -1,10 +1,11 @@
 import { useEffect, useRef } from "react";
-import { Power, RefreshCw } from "lucide-react";
+import { ExternalLink, Power, RefreshCw } from "lucide-react";
 import type {
   DomainActivity,
   ProfileRecord,
   RuntimeStatus,
   SessionRouting,
+  WebSignInStatus,
 } from "../bindings/models";
 import {
   connectionControl,
@@ -14,6 +15,7 @@ import {
   installPlan,
   pauseLeft,
   protectionLabel,
+  signInTime,
   standingGuard,
   unavailableReason,
   unavailableRemedy,
@@ -50,6 +52,7 @@ export function Overview({
   onConnect,
   onDisconnect,
   onPauseLockdown,
+  onSignIn,
   onImport,
 }: {
   profiles?: ProfileRecord[];
@@ -66,6 +69,8 @@ export function Overview({
   onDisconnect: () => void;
   /** Lets traffic through lockdown for `seconds`; 0 blocks again. */
   onPauseLockdown?: (seconds: number) => void;
+  /** Opens the sign-in page the server waits for. */
+  onSignIn?: (signIn: WebSignInStatus) => void;
   onImport: () => void;
 }) {
   const connection = status?.connection;
@@ -160,6 +165,7 @@ export function Overview({
   // With no session, lockdown's standing guard is the protection to show.
   const standing = standingGuard(status);
   const domains = active ? connection?.routing?.domains : undefined;
+  const signIn = connection?.webSignIn;
   return (
     <div className="flex flex-col gap-4">
       <section
@@ -226,6 +232,22 @@ export function Overview({
                     </span>
                   )}
                 </span>
+                {signIn && (
+                  <>
+                    <Badge
+                      variant="secondary"
+                      className="max-w-full min-w-0 shrink"
+                      title={signIn.host}
+                    >
+                      <span className="truncate font-mono text-[11px] leading-4 tracking-tight">
+                        {signIn.host}
+                      </span>
+                    </Badge>
+                    <Badge variant="outline" className="tabular-nums">
+                      {signInTime(signIn.remainingSeconds)}
+                    </Badge>
+                  </>
+                )}
                 {connection && (
                   <Badge
                     variant="outline"
@@ -268,6 +290,16 @@ export function Overview({
                     {standing.state === "paused" ? "Block now" : "Allow 5 min"}
                   </Button>
                 )}
+              {signIn && onSignIn && (
+                <Button
+                  disabled={pending}
+                  aria-describedby={note ? "connection-note" : undefined}
+                  onClick={() => onSignIn(signIn)}
+                >
+                  <ExternalLink />
+                  Open sign-in
+                </Button>
+              )}
               {controllable ? (
                 <Button
                   variant={

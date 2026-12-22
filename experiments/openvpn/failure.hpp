@@ -52,7 +52,8 @@ inline unsigned failure_priority(uint32_t cause) noexcept {
         case MVP_FAILURE_PROXY_UNREACHABLE: return 1;
         case MVP_FAILURE_ENGINE: return 2;
         case MVP_FAILURE_UNSUPPORTED: case MVP_FAILURE_POLICY:
-        case MVP_FAILURE_PROXY_REFUSED: case MVP_FAILURE_SETTINGS_CHANGED: return 3;
+        case MVP_FAILURE_PROXY_REFUSED: case MVP_FAILURE_SETTINGS_CHANGED:
+        case MVP_FAILURE_SIGN_IN_TIMEOUT: case MVP_FAILURE_SIGN_IN_ENDED: return 3;
         case MVP_FAILURE_AUTHENTICATION: case MVP_FAILURE_CERTIFICATE:
         case MVP_FAILURE_PROXY_AUTHENTICATION: return 4;
         default: return 5; // Invalid data must never be downgraded to retryable.

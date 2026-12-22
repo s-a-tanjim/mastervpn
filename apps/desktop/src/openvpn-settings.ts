@@ -140,6 +140,11 @@ export function settingsChanges(
       now.proxy?.signIn === "basic" && "Unencrypted password",
     ),
     row(
+      "Web sign-in",
+      ({ webSignIn }) => webSignIn?.sites.join(", ") || onOff(!!webSignIn),
+      !!now.webSignIn && "Outside the VPN",
+    ),
+    row(
       "Server certificate name",
       serverName,
       !now.serverName

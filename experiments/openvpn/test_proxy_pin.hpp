@@ -12,7 +12,7 @@ static void check_proxy_pin(const char *fixture) {
     const auto make = [&] {
         mvp_profile_info info{};
         mvp_ovpn *client = nullptr;
-        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(source.data()), source.size(), &info, &client) == MVP_OK);
+        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(source.data()), source.size(), 0, &info, &client) == MVP_OK);
         return std::unique_ptr<mvp_ovpn, decltype(&mvp_ovpn_destroy)>(client, mvp_ovpn_destroy);
     };
     const mvp_transport_target address{{4, {192, 0, 2, 8}}, 3128, MVP_TRANSPORT_TCP};

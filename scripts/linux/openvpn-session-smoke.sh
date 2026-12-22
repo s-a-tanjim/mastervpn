@@ -8,11 +8,11 @@ if [[ ${1:-} == --help ]]; then
   printf '%s\n' 'Usage: sudo bash scripts/linux/openvpn-session-smoke.sh [openvpn_guard_lab] [mastervpn-service]' \
     'Run on a disposable Linux VM with OpenVPN 2.6+, OpenSSL, TUN, nftables, iproute2, util-linux, iputils-ping, procps, dbus, systemd-resolved and Python 3.' \
     'Creates fresh network/mount namespaces and private /run and resolver configuration before any mutation.' \
-    'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, profile options, an HTTP proxy, DNS blocking, cancellation and recovery.'
+    'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, profile options, an HTTP proxy, web sign-in, DNS blocking, cancellation and recovery.'
   exit 0
 fi
 [[ $(uname -s) == Linux && $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
-for tool in unshare mount umount readlink mktemp timeout python3 nft ip ping sysctl dbus-daemon busctl resolvectl openssl openvpn; do
+for tool in unshare mount umount readlink mktemp timeout python3 nft ip ping setpriv sysctl dbus-daemon busctl resolvectl openssl openvpn; do
   command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"
 done
 [[ -c /dev/net/tun && -x /usr/lib/systemd/systemd-resolved ]] || fail 'TUN and systemd-resolved are required.'
@@ -93,6 +93,12 @@ mkdir "$workdir/etc-upper" "$workdir/etc-work"
 chmod 0755 "$workdir/etc-upper"
 mount_owned -t overlay -o "lowerdir=/etc,upperdir=$workdir/etc-upper,workdir=$workdir/etc-work" mastervpn-etc /etc
 ln -sfn /usr/lib/systemd/resolv.conf /etc/resolv.conf
+# The controller's own mode saves its lockdown setting here.
+mkdir "$workdir/lib-upper" "$workdir/lib-work"
+chmod 0755 "$workdir/lib-upper"
+mount_owned -t overlay -o "lowerdir=/var/lib,upperdir=$workdir/lib-upper,workdir=$workdir/lib-work" mastervpn-lib /var/lib
+mkdir -p /var/lib/mastervpn
+mount_owned -t tmpfs -o mode=0700,nosuid,nodev,noexec mastervpn-state /var/lib/mastervpn
 mkdir "$workdir/systemd" "$workdir/empty"
 chmod 0755 "$workdir/systemd" "$workdir/empty"
 cat > "$workdir/systemd/resolved.conf" <<'RESOLVED'

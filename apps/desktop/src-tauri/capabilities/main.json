@@ -60,6 +60,7 @@
     "allow-pause-lockdown",
     "allow-authentication-prompt",
     "allow-answer-authentication",
+    "allow-open-sign-in",
     "allow-diagnostics-report",
     "allow-profile-settings",
     "allow-preview-profile-edit",

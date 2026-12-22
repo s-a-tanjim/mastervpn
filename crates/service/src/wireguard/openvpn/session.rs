@@ -5,17 +5,22 @@ use super::*;
 use crate::{
     executor::{Depth, Executor, HEARTBEAT, Platform},
     openvpn_server::attempt_limit,
+    sign_in::SignIn,
 };
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, Verification,
     model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
 };
 use mastervpn_core::openvpn::auth::{AuthState, AuthStatus};
-use std::{error::Error, time::Duration};
-use tokio::signal::unix::{SignalKind, signal};
+use std::{error::Error, sync::Arc, time::Duration};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::Instant,
+};
 use zeroize::Zeroizing;
 
 mod authentication;
+mod web_sign_in;
 use authentication::Pending;
 
 enum Progress {
@@ -30,6 +35,9 @@ pub(super) struct Session<S: ObservedEngine, B: TunBackend, F> {
     profile: Option<ProfileRef>,
     pending: Option<Pending<S>>,
     authentication_seen: bool,
+    sign_in: Option<Arc<SignIn>>,
+    /// When the server first held this attempt for a web sign-in.
+    signing_in: Option<Instant>,
 }
 
 impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, EngineError>>
@@ -43,6 +51,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             profile: None,
             pending: None,
             authentication_seen: false,
+            sign_in: None,
+            signing_in: None,
         }
     }
 
@@ -120,7 +130,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         let auth = self.auth_status()?;
         match auth.state() {
             AuthState::Dynamic => return Err(EngineError::OpenVpnAuthenticationPending),
-            AuthState::Static | AuthState::Waiting => {
+            AuthState::Waiting => return self.await_sign_in().await,
+            AuthState::Static => {
                 return Err(EngineError::OpenVpnFailure(
                     FailureCode::UnsupportedConfiguration,
                 ));
@@ -132,8 +143,10 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
             }
             _ => {}
         }
+        self.close_sign_in().await?;
         match raw.event {
-            2 => {
+            // The latest event can still be the request the user has met.
+            2 if self.signing_in.is_none() => {
                 return Err(EngineError::OpenVpnFailure(
                     FailureCode::UnsupportedConfiguration,
                 ));
@@ -182,6 +195,9 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
     }
+    fn sign_in(config: &Configuration) -> Option<&SignIn> {
+        config.sign_in().map(AsRef::as_ref)
+    }
 
     async fn execute(
         &mut self,
@@ -222,6 +238,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     if self.host.engine.is_none() {
                         self.host.engine = Some((self.create)(config).map_err(failure)?);
                     }
+                    self.sign_in = config.sign_in().cloned();
                     self.profile = Some(profile.clone());
                     Ok(Event::Prepared)
                 }
@@ -235,7 +252,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 }
                 Action::VerifyPolicy => {
                     let config = config.ok_or(FailureCode::UnsupportedConfiguration)?;
-                    let deadline = tokio::time::Instant::now() + attempt_limit(config.profile());
+                    let limit = attempt_limit(config.profile());
+                    let mut deadline = Instant::now() + limit;
                     // The engine is polled every 20 ms; the host check need not be.
                     self.host.freshness.max_age = Duration::from_secs(1);
                     loop {
@@ -257,7 +275,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                                 statistics,
                             }));
                         }
-                        if tokio::time::Instant::now() >= deadline {
+                        if self.sign_in.as_ref().is_some_and(|sign_in| sign_in.waiting()) {
+                            // It has its own limit; what follows starts anew.
+                            deadline = Instant::now() + limit;
+                        }
+                        if Instant::now() >= deadline {
                             return Err(FailureCode::PeerUnreachable);
                         }
                         tokio::select! {
@@ -278,6 +300,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 Action::WaitRetry { .. } | Action::WaitAuthentication { .. } | Action::AnswerAuthentication { .. } => unreachable!("the executor owns timers and response dispatch"),
             }
         }.await;
+        let result = if matches!(effect.action, Action::VerifyPolicy) {
+            self.end_sign_in(result).await
+        } else {
+            result
+        };
         // Authentication is discovered only while verifying or observing.
         result.unwrap_or_else(|code| {
             if matches!(effect.action, Action::VerifyPolicy) {

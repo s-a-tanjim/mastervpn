@@ -1,5 +1,6 @@
 //! Opens the project's GitHub pages in the default browser. The window names a
-//! page, never a URL, so it cannot open anything else.
+//! page, never a URL, so it cannot open anything else. The one other page is a
+//! VPN server's sign-in, checked by `network::web_sign_in`.
 use serde::Deserialize;
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
@@ -24,12 +25,12 @@ pub(super) fn open_project_page(page: ProjectPage) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn open(url: &str) -> Result<(), ()> {
+pub(super) fn open(url: &str) -> Result<(), ()> {
     gio::AppInfo::launch_default_for_uri(url, None::<&gio::AppLaunchContext>).map_err(|_| ())
 }
 
 #[cfg(target_os = "macos")]
-fn open(url: &str) -> Result<(), ()> {
+pub(super) fn open(url: &str) -> Result<(), ()> {
     std::process::Command::new("/usr/bin/open")
         .arg(url)
         .spawn()
@@ -38,7 +39,7 @@ fn open(url: &str) -> Result<(), ()> {
 }
 
 #[cfg(target_os = "windows")]
-fn open(url: &str) -> Result<(), ()> {
+pub(super) fn open(url: &str) -> Result<(), ()> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
     use windows_sys::{
         Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
@@ -65,7 +66,7 @@ fn open(url: &str) -> Result<(), ()> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-fn open(_url: &str) -> Result<(), ()> {
+pub(super) fn open(_url: &str) -> Result<(), ()> {
     Err(())
 }
 

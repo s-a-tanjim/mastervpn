@@ -16,7 +16,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | Latency | The Linux probe (`crates/service/src/latency.rs`): a `. NS` query to the session's DNS server every 5 s from a socket bound to the tunnel's interface (`IP_UNICAST_IF`) |
 | Sleep and wake | A resume (`SERVICE_CONTROL_POWEREVENT`) runs every session's full check and the standing guard's check at once |
 
-Status reports every feature in `supportedFeatures`. Refused: OpenVPN web authentication. Replacement DNS servers work for OpenVPN and the RAS protocols; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
+Status reports every feature in `supportedFeatures` but `webSignIn`: OpenVPN [web sign-in](openvpn-import.md#web-sign-in) is refused. Replacement DNS servers work for OpenVPN and the RAS protocols; WireGuard refuses them, as on every platform. Hostname endpoints are looked up only after the user approves, before the guard. Trusted networks use the Network List Manager ID and the gateway's hardware address; where Windows withholds Wi-Fi security without the location permission, Wi-Fi cannot be trusted.
 
 ## Authorization
 

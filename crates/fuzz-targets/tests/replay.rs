@@ -65,6 +65,7 @@ replays! {
     ipc_request,
     openvpn_profile,
     openvpn_records,
+    openvpn_sign_in,
     openvpn_tun_offer,
     other_vpns,
     ppp_link,

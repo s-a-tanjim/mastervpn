@@ -36,12 +36,15 @@ export function settingsList(value: string): string[] {
 
 export function ProfileEditor({
   initial,
+  webSignIn,
   active,
   onClose,
   onSaved,
   onStorageChange,
 }: {
   initial: ProfileSettings;
+  /** The controller can run a web sign-in. */
+  webSignIn: boolean;
   active: boolean;
   onClose: () => void;
   onSaved: (profile: ProfileRecord) => void;
@@ -263,6 +266,9 @@ export function ProfileEditor({
           <OpenVpnFields
             settings={settings}
             legacyCrypto={initial.profile.summary.legacyCrypto}
+            webSignIn={
+              webSignIn || initial.profile.summary.webSignIn !== undefined
+            }
             busy={busy}
             errors={errors}
             refusal={refusal && !refusal.field ? refusal.message : undefined}

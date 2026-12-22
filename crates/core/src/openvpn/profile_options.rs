@@ -5,9 +5,9 @@ use crate::{
     authentication::displayable,
     model::{
         MssfixMode, OpenVpnAdvanced, OpenVpnMssfix, OpenVpnProxySettings, OpenVpnServerName,
-        ProxySignIn, ServerNameKind, SettingsField, TlsVersion,
+        OpenVpnWebSignIn, ProxySignIn, ServerNameKind, SettingsField, TlsVersion,
     },
-    openvpn::proxy::HttpProxy,
+    openvpn::{proxy::HttpProxy, web_sign_in::providers},
     policy::usable_unicast,
 };
 use std::ops::RangeInclusive;
@@ -83,7 +83,7 @@ pub(super) fn server_name(args: &[Zeroizing<String>]) -> bool {
 /// absent, `auto-nct` (Digest) or `auto` (Digest, or Basic with consent).
 pub(super) fn proxy(
     tokens: &[Zeroizing<String>],
-    consents: Consents,
+    consents: &Consents,
 ) -> Result<HttpProxy, &'static str> {
     const ENDPOINT: &str = "Use an HTTP proxy's address or hostname and a port from 1 to 65535.";
     let args = &tokens[1..];
@@ -152,7 +152,25 @@ pub(super) fn imported_proxy(
     Ok(stored)
 }
 
-/// The settings in checked `options`.
+/// The stored form of what the user allowed for web sign-in. It is no
+/// directive, so a file can never switch it on.
+pub(super) fn web_sign_in(
+    allowed: Option<&OpenVpnWebSignIn>,
+) -> Result<Option<OpenVpnWebSignIn>, ImportError> {
+    allowed
+        .map(|allowed| {
+            let sites = providers(&allowed.sites).map_err(|error| ImportError {
+                field: Some(SettingsField::WebSignIn),
+                ..ImportError::new(error.to_string())
+            })?;
+            Ok(OpenVpnWebSignIn {
+                sites: sites.iter().map(ToString::to_string).collect(),
+            })
+        })
+        .transpose()
+}
+
+/// The settings in checked `options`; web sign-in is none of them.
 pub(super) fn read(options: &Options, proxy: Option<&HttpProxy>) -> OpenVpnAdvanced {
     let first = |name: &str| options.get(name).map(|tokens| tokens[1].as_str());
     let number = |name: &str| first(name).and_then(|value| value.parse().ok());
@@ -201,6 +219,7 @@ pub(super) fn read(options: &Options, proxy: Option<&HttpProxy>) -> OpenVpnAdvan
         connect_timeout_seconds: number("server-poll-timeout"),
         silence_seconds: number("ping-restart"),
         push_peer_info: options.contains_key("push-peer-info"),
+        web_sign_in: None,
     }
 }
 

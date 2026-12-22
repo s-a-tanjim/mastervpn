@@ -225,6 +225,7 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
             password: "synthetic-password".to_owned().into(),
             response: "synthetic-code".to_owned().into(),
             allow_proxy_basic: false,
+            web_sign_in: None,
             proxy_username: Default::default(),
             proxy_password: Default::default(),
         })
@@ -274,7 +275,7 @@ async fn authentication_events_never_retry_or_replay_credentials() {
     for (event, auth_state, failure) in [
         (2, 0, FailureCode::UnsupportedConfiguration),
         (3, 0, FailureCode::AuthenticationRejected),
-        (1, 3, FailureCode::UnsupportedConfiguration),
+        (1, 3, FailureCode::SignInDisabled),
         (1, 4, FailureCode::PolicyVerificationFailed),
     ] {
         let directory = Directory::new();

@@ -168,24 +168,9 @@ impl<H: Host> Forwarder<H> {
         if context.upstream.is_empty() || context.index == 0 {
             return Err(StartError::InvalidConfiguration);
         }
-        let address = SocketAddr::new(context.listen, PORT);
-        let udp = UdpSocket::bind(address)
+        let listener = Listener::bind(context.listen, context.index)
             .await
             .map_err(|_| StartError::Unavailable)?;
-        #[cfg(unix)]
-        enable_packet_info(&udp, context.listen).map_err(|_| StartError::Unavailable)?;
-        let tcp = if context.listen.is_ipv4() {
-            TcpSocket::new_v4()
-        } else {
-            TcpSocket::new_v6()
-        }
-        .and_then(|socket| {
-            socket.set_reuseaddr(true)?;
-            socket.bind(address)?;
-            socket.listen(32)
-        })
-        .map_err(|_| StartError::Unavailable)?;
-        let loopback = loopback_index().map_err(|_| StartError::Unavailable)?;
         context.state.set_tunnel_servers(&context.upstream);
         let shared = Arc::new(Shared {
             context,
@@ -196,46 +181,107 @@ impl<H: Host> Forwarder<H> {
         });
         let installer = shared.clone();
         let sweeper = shared.clone();
-        Ok(Self {
-            tasks: vec![
-                tokio::spawn(serve_udp(Arc::new(udp), shared.clone(), loopback)),
-                tokio::spawn(serve_tcp(tcp, shared.clone())),
-                tokio::spawn(async move {
-                    installer.installs.run(&installer.context.host).await;
-                }),
-                tokio::spawn(async move {
-                    let mut ticker =
-                        tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
-                    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                    loop {
-                        ticker.tick().await;
-                        sweep(
-                            &sweeper.context.state,
-                            &sweeper.installs,
-                            Instant::now().into_std(),
-                        )
-                        .await;
-                    }
-                }),
-            ],
-            shared,
-        })
+        let mut tasks = Vec::from(listener.serve(shared.clone()));
+        tasks.extend([
+            tokio::spawn(async move {
+                installer.installs.run(&installer.context.host).await;
+            }),
+            tokio::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval_at(Instant::now() + SWEEP_INTERVAL, SWEEP_INTERVAL);
+                ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    sweep(
+                        &sweeper.context.state,
+                        &sweeper.installs,
+                        Instant::now().into_std(),
+                    )
+                    .await;
+                }
+            }),
+        ]);
+        Ok(Self { tasks, shared })
     }
 }
 
-async fn serve_udp<H: Host>(socket: Arc<UdpSocket>, shared: Arc<Shared<H>>, loopback: u32) {
+/// What answers the queries a [`Listener`] takes.
+pub(super) trait Answers: Send + Sync + 'static {
+    /// The reply for one query, or `None` to stay silent (malformed input).
+    fn answer(&self, message: &[u8], tcp: bool) -> impl Future<Output = Option<Vec<u8>>> + Send;
+}
+
+impl<H: Host> Answers for Shared<H> {
+    async fn answer(&self, message: &[u8], tcp: bool) -> Option<Vec<u8>> {
+        answer(self, message, tcp).await
+    }
+}
+
+/// The DNS sockets of one loopback address, for this computer's queries only.
+pub(super) struct Listener {
+    udp: UdpSocket,
+    tcp: TcpListener,
+    listen: IpAddr,
+    loopback: u32,
+    /// The interface whose resolver settings name this address.
+    index: u32,
+}
+
+impl Listener {
+    pub async fn bind(listen: IpAddr, index: u32) -> io::Result<Self> {
+        let address = SocketAddr::new(listen, PORT);
+        let udp = UdpSocket::bind(address).await?;
+        #[cfg(unix)]
+        enable_packet_info(&udp, listen)?;
+        let tcp = if listen.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        tcp.set_reuseaddr(true)?;
+        tcp.bind(address)?;
+        Ok(Self {
+            udp,
+            tcp: tcp.listen(32)?,
+            listen,
+            loopback: loopback_index()?,
+            index,
+        })
+    }
+
+    /// The tasks that serve it; aborting them stops new queries.
+    pub fn serve(self, answers: Arc<impl Answers>) -> [JoinHandle<()>; 2] {
+        let Self {
+            udp,
+            tcp,
+            listen,
+            loopback,
+            index,
+        } = self;
+        [
+            tokio::spawn(serve_udp(udp, answers.clone(), listen, [loopback, index])),
+            tokio::spawn(serve_tcp(tcp, answers)),
+        ]
+    }
+}
+
+async fn serve_udp<A: Answers>(
+    socket: UdpSocket,
+    answers: Arc<A>,
+    listen: IpAddr,
+    interfaces: [u32; 2],
+) {
+    let socket = Arc::new(socket);
     let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut buffer = vec![0u8; MAX_UDP];
     loop {
-        let Ok((length, source, arrived)) =
-            receive(&socket, &mut buffer, shared.context.listen).await
-        else {
+        let Ok((length, source, arrived)) = receive(&socket, &mut buffer, listen).await else {
             continue;
         };
         // Only this computer: the resolver's queries come from loopback, and
         // the kernel drops 127.0.0.0/8 sources arriving from any other device.
         let local = match arrived {
-            Arrival::Interface(index) => index == loopback || index == shared.context.index,
+            Arrival::Interface(index) => interfaces.contains(&index),
             Arrival::Unknown => cfg!(windows),
         };
         if !local || !source.ip().is_loopback() {
@@ -246,9 +292,9 @@ async fn serve_udp<H: Host>(socket: Arc<UdpSocket>, shared: Arc<Shared<H>>, loop
             continue;
         };
         let message = buffer[..length].to_vec();
-        let (socket, shared) = (socket.clone(), shared.clone());
+        let (socket, answers) = (socket.clone(), answers.clone());
         tokio::spawn(async move {
-            if let Some(reply) = answer(&shared, &message, false).await {
+            if let Some(reply) = answers.answer(&message, false).await {
                 let _ = socket.send_to(&reply, source).await;
             }
             drop(permit);
@@ -256,7 +302,7 @@ async fn serve_udp<H: Host>(socket: Arc<UdpSocket>, shared: Arc<Shared<H>>, loop
     }
 }
 
-async fn serve_tcp<H: Host>(listener: TcpListener, shared: Arc<Shared<H>>) {
+async fn serve_tcp<A: Answers>(listener: TcpListener, answers: Arc<A>) {
     let permits = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
@@ -268,15 +314,15 @@ async fn serve_tcp<H: Host>(listener: TcpListener, shared: Arc<Shared<H>>) {
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             continue;
         };
-        let shared = shared.clone();
+        let answers = answers.clone();
         tokio::spawn(async move {
-            let _ = serve_stream(stream, &shared).await;
+            let _ = serve_stream(stream, &*answers).await;
             drop(permit);
         });
     }
 }
 
-async fn serve_stream<H: Host>(mut stream: TcpStream, shared: &Shared<H>) -> io::Result<()> {
+async fn serve_stream(mut stream: TcpStream, answers: &impl Answers) -> io::Result<()> {
     loop {
         let mut length = [0u8; 2];
         match tokio::time::timeout(TCP_IDLE, stream.read_exact(&mut length)).await {
@@ -287,7 +333,7 @@ async fn serve_stream<H: Host>(mut stream: TcpStream, shared: &Shared<H>) -> io:
         tokio::time::timeout(TCP_IDLE, stream.read_exact(&mut message))
             .await
             .map_err(|_| io::ErrorKind::TimedOut)??;
-        let Some(reply) = answer(shared, &message, true).await else {
+        let Some(reply) = answers.answer(&message, true).await else {
             return Ok(());
         };
         let Ok(size) = u16::try_from(reply.len()) else {
@@ -960,7 +1006,7 @@ async fn relay<H: Host>(
 }
 
 /// Servers reached around the tunnel, each through its own interface.
-fn directly(servers: impl Iterator<Item = (IpAddr, u32)>) -> Vec<Upstream> {
+pub(super) fn directly(servers: impl Iterator<Item = (IpAddr, u32)>) -> Vec<Upstream> {
     servers
         .map(|(address, index)| Upstream {
             target: direct_target(address, index),
@@ -1018,7 +1064,7 @@ fn direct_target(address: IpAddr, index: u32) -> SocketAddr {
 /// whole query is bounded by `(count - 1) * HEDGE_DELAY + UPSTREAM_TIMEOUT`.
 /// `settled` hears each server that answered (true), or that failed or was
 /// silent for its whole time; one still asked when another answers is neither.
-async fn hedged<F, Fut>(
+pub(super) async fn hedged<F, Fut>(
     count: usize,
     start: usize,
     ask: F,

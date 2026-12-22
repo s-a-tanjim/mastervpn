@@ -16,7 +16,7 @@
 | State | `/Library/Application Support/MasterVPN` (root, 0700): journal, guard files, endpoint routes |
 | Logs | `/Library/Logs/MasterVPN` (root:admin, 0750), `service.log` rotated |
 
-Status reports every feature in `supportedFeatures`, as Linux does. Replacement DNS servers work for OpenVPN, IKEv2, L2TP, PPTP and SSTP; WireGuard refuses them, as on Linux. A map of names only is refused for IKEv2, whose selectors are the selected networks. Hostname endpoints are looked up only after the user approves, before any guard exists. Only wired networks can be trusted, by the gateway's hardware address; the Wi-Fi name would need the Location permission. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
+Status reports every feature in `supportedFeatures` but `webSignIn`: OpenVPN [web sign-in](openvpn-import.md#web-sign-in) is refused. Replacement DNS servers work for OpenVPN, IKEv2, L2TP, PPTP and SSTP; WireGuard refuses them, as on Linux. A map of names only is refused for IKEv2, whose selectors are the selected networks. Hostname endpoints are looked up only after the user approves, before any guard exists. Only wired networks can be trusted, by the gateway's hardware address; the Wi-Fi name would need the Location permission. Connection slots and request limits are shared with Linux (`crates/service/src/slots.rs`).
 
 A root daemon was chosen over a NetworkExtension: it runs in CI without Apple entitlements, pf blocks without `includeAllNetworks` exceptions, and split routing follows the Linux rules. The cost is root attack surface and pf and route changes Apple discourages. The unfinished extension sources stay in `native/macos` (never compiled, signed or run, not shipped).
 

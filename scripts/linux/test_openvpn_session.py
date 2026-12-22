@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sys
 import signal
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from unittest import mock
 import openvpn_advanced_cases as advanced
 import openvpn_auth_fixture as auth_fixture
 import openvpn_proxy_fixture as proxy_fixture
+import openvpn_sign_in_cases as sign_in
 from dns_counters import Counts
 
 spec = importlib.util.spec_from_file_location('session', Path(__file__).with_name('openvpn-session-smoke.py'))
@@ -46,9 +48,9 @@ class Harness(unittest.TestCase):
         session.certificates(cls.directory)
         cls.native = ctypes.CDLL(os.environ['MASTERVPN_OPENVPN_LIBRARY'])
         cls.native.mvp_ovpn_abi_version.restype = ctypes.c_uint32
-        if cls.native.mvp_ovpn_abi_version() != 14:
-            raise RuntimeError('Fixture check requires native ABI 14.')
-        cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
+        if cls.native.mvp_ovpn_abi_version() != 15:
+            raise RuntimeError('Fixture check requires native ABI 15.')
+        cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
         cls.native.mvp_ovpn_create.restype = ctypes.c_int
         cls.native.mvp_ovpn_destroy.argtypes = [ctypes.c_void_p]
         cls.native.mvp_ovpn_destroy.restype = ctypes.c_int
@@ -77,7 +79,7 @@ class Harness(unittest.TestCase):
                 source = request['profile'].encode()
                 self.assertEqual(request['destinations'], ['0.0.0.0/0', '::/0'] if full else session.SPLIT)
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     self.assertTrue(handle.value)
                     self.assertEqual(info.requires_password, 0)
@@ -102,7 +104,7 @@ class Harness(unittest.TestCase):
                 self.assertIn('remote endpoint.mastervpn.test 1194', request['profile'])
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     address = ipaddress.ip_address(protocol[2])
                     raw = (ctypes.c_uint8 * 16)(*address.packed)
@@ -254,7 +256,7 @@ class Harness(unittest.TestCase):
                 request = session.profile(self.directory, session.PROTOCOLS[0], False, authentication=mode)
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 try:
                     self.assertEqual(info.requires_password, 1)
                     self.assertEqual(info.static_challenge, mode == 'static')
@@ -274,11 +276,34 @@ class Harness(unittest.TestCase):
                 request, extra = advanced.option_request(session, self.directory, name)
                 source = request['profile'].encode()
                 info, handle = ProfileInfo(), ctypes.c_void_p()
-                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), 0, ctypes.byref(info), ctypes.byref(handle)), 0)
                 self.assertEqual(self.native.mvp_ovpn_destroy(handle), 0)
                 config = self.directory / 'option-server.conf'
                 config.write_text(session.server_config(self.directory, session.PROTOCOLS[0], False) + extra)
                 session.run('openvpn', '--config', str(config), '--show-ciphers')
+
+    def test_the_sign_in_server_starts_with_a_management_socket(self):
+        path = self.directory / 'management.sock'
+        config = self.directory / 'sign-in-server.conf'
+        config.write_text(session.server_config(self.directory, session.PROTOCOLS[0], True) + sign_in.server_options(path))
+        session.run('openvpn', '--config', str(config), '--show-ciphers')
+
+    def test_management_holds_and_answers_the_client_that_connected(self):
+        path = self.directory / 'fake-management.sock'
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            listener.listen(1)
+            with sign_in.Management(path) as management:
+                server, _ = listener.accept()
+                with server:
+                    server.settimeout(5)
+                    server.sendall(b'>INFO:ready\n>CLIENT:CONNECT,4,1\n>CLIENT:ENV,END\nSUCCESS: held\nERROR: refused\n')
+                    client = management.client()
+                    management.hold(client, f'WEB_AUTH::{sign_in.URL}', 60)
+                    with self.assertRaises(RuntimeError):
+                        management.approve(client)
+                    self.assertEqual(server.recv(4096).decode(),
+                                     f'client-pending-auth 4 1 "WEB_AUTH::{sign_in.URL}" 60\nclient-auth-nt 4 1\n')
 
     def test_revocation_list_revokes_only_when_asked(self):
         for revoked in (False, True):

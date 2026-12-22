@@ -27,6 +27,7 @@ fn input(address: &str) -> OpenVpnInput {
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
         allow_proxy_basic: false,
+        web_sign_in: None,
         proxy_username: Default::default(),
         proxy_password: Default::default(),
     }

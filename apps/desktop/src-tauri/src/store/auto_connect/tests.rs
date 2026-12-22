@@ -4,7 +4,8 @@ use crate::{
     store::tests::{Vault, wireguard},
 };
 use mastervpn_core::{
-    import::{ImportedProfile, parse_import},
+    import::{ImportedProfile, ProfileSource, parse_import, parse_import_with},
+    openvpn::profile::Consents,
     other_vpn::OtherVpnProgram,
 };
 
@@ -356,6 +357,16 @@ fn a_profile_qualifies_only_when_nothing_has_to_be_typed() {
     );
     store.remember_login(&password.id, "user", "pass").unwrap();
     assert_eq!(block(&store, &password), None);
+
+    // The app never opens a browser by itself, whatever is saved.
+    let consents = Consents {
+        web_sign_in: Some(Default::default()),
+        ..Consents::from(parsed.summary())
+    };
+    let parsed = parse_import_with(source.to_owned().into(), consents).unwrap();
+    let web = store.save("Web sign-in", &parsed, true).unwrap();
+    store.remember_login(&web.id, "user", "pass").unwrap();
+    assert_eq!(block(&store, &web), Some(AutoConnectBlock::SignInNeeded));
 
     // What the keychain returns is not what was saved.
     let cut = crate::store::secret_text::encode("[Interface]");

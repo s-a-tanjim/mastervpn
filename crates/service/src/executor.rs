@@ -1,9 +1,11 @@
 //! One owner, pinned configuration, and one awaited platform operation at a time.
+use crate::sign_in::SignIn;
 use mastervpn_core::connection::{
     Action, Attempt, ChallengeOffer, ConnectionManager, ControlError, CounterSample, Effect, Event,
     ProfileRef, RetryPolicy, Time,
     model::{ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionMode, ProtectionState},
 };
+use mastervpn_core::openvpn::web_sign_in::SignInPage;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -36,6 +38,10 @@ pub(crate) trait Platform {
     }
     fn retry_policy(_: &Self::Configuration) -> RetryPolicy {
         RetryPolicy::Automatic
+    }
+    /// Where a web sign-in the server waits for is kept, if there can be one.
+    fn sign_in(_: &Self::Configuration) -> Option<&SignIn> {
+        None
     }
     async fn execute(
         &mut self,
@@ -81,6 +87,8 @@ pub(crate) trait Platform {
 pub(crate) enum Error {
     #[error(transparent)]
     Control(#[from] ControlError),
+    #[error("The sign-in page's site was not approved.")]
+    SignInNotApproved,
     #[error("The connection executor is unavailable.")]
     Unavailable,
 }
@@ -99,6 +107,13 @@ enum Command<C> {
         challenge: String,
         response: Zeroizing<String>,
         reply: Reply,
+    },
+    OpenSignIn {
+        owner: u32,
+        session: String,
+        host: String,
+        approve: bool,
+        reply: oneshot::Sender<Result<SignInPage, Error>>,
     },
     Connect {
         owner: u32,
@@ -155,6 +170,31 @@ impl<C> Handle<C> {
             .await
             .map_err(|_| Error::Unavailable)?;
         result.await.map_err(|_| Error::Unavailable)?
+    }
+    /// The page of the web sign-in this session waits for, once its sites are
+    /// let through.
+    pub async fn open_sign_in(
+        &self,
+        owner: u32,
+        session: String,
+        host: String,
+        approve: bool,
+    ) -> Result<SignInPage, Error> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(Command::OpenSignIn {
+                owner,
+                session,
+                host,
+                approve,
+                reply,
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        // Dropped unanswered when the sign-in ended meanwhile.
+        response
+            .await
+            .map_err(|_| Error::Control(ControlError::StaleChallenge))?
     }
     pub async fn connect(
         &self,
@@ -215,6 +255,7 @@ struct State<C> {
     response: Option<(Attempt, Zeroizing<String>)>,
     clock: AuthenticationClock,
     routing: fn(&C) -> Option<mastervpn_core::connection::model::SessionRouting>,
+    sign_in: fn(&C) -> Option<&SignIn>,
 }
 
 impl<C> State<C> {
@@ -222,8 +263,12 @@ impl<C> State<C> {
         let mut snapshot = self.manager.snapshot();
         if snapshot.session.is_some() {
             snapshot.routing = self.config.as_deref().and_then(self.routing);
+            snapshot.web_sign_in = self.sign_in().and_then(SignIn::status);
         }
         snapshot
+    }
+    fn sign_in(&self) -> Option<&SignIn> {
+        self.config.as_deref().and_then(self.sign_in)
     }
     fn command(
         &mut self,
@@ -246,6 +291,27 @@ impl<C> State<C> {
                     )
                 };
                 let _ = reply.send(result.map_err(Error::from));
+                return None;
+            }
+            Command::OpenSignIn {
+                owner,
+                session,
+                host,
+                approve,
+                reply,
+            } => {
+                let allowed = if owner != self.owner {
+                    Err(ControlError::PermissionDenied)
+                } else {
+                    self.manager.check_owner(owner, &session)
+                };
+                match (allowed, self.sign_in()) {
+                    (Ok(()), Some(sign_in)) => sign_in.ask(&host, approve, reply),
+                    (allowed, _) => {
+                        let error = allowed.err().unwrap_or(ControlError::StaleChallenge);
+                        let _ = reply.send(Err(error.into()));
+                    }
+                }
                 return None;
             }
             Command::AnswerAuthentication {
@@ -389,6 +455,7 @@ impl<P: Platform> Executor<P> {
                     response: None,
                     clock: Arc::new(crate::clock::boot_time),
                     routing: P::routing,
+                    sign_in: P::sign_in,
                 },
                 commands: receiver,
                 changes: None,
@@ -540,6 +607,9 @@ impl<P: Platform> Executor<P> {
                         let _ = state.report(attempt, Event::StatisticsUnavailable);
                         stale_reported = true;
                     }
+                    // The user signs in while an action runs: tell them, and
+                    // how long is left.
+                    _ = observation.tick(), if state.sign_in().is_some() && !connected => state.publish(),
                     command = commands.recv(), if !closing => {
                         let effect = if let Some(command) = command { state.command(command, P::retry_policy) }
                             else {

@@ -491,6 +491,7 @@ impl RemoteAccessProfile {
             legacy_crypto: !legacy.is_empty(),
             proxy: None,
             random_server: false,
+            web_sign_in: None,
         };
         let source = Zeroizing::new(
             serde_json::to_string_pretty(&document)

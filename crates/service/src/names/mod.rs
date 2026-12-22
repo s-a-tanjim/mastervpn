@@ -9,6 +9,8 @@ use std::{io, mem::size_of, os::fd::RawFd};
 pub(crate) mod darwin;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod forwarder;
+#[cfg(target_os = "linux")]
+pub(crate) mod sign_in;
 pub(crate) mod state;
 
 /// Binds a socket to one interface, so it leaves there even if routes

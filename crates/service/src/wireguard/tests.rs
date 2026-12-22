@@ -67,6 +67,10 @@ pub(super) struct FakeBackend {
     pub(super) mtu: Option<u16>,
     /// The request id of the last IPsec flush.
     pub(super) flushed: Option<u32>,
+    /// The names of the open sign-in window.
+    pub(super) sign_in: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    /// Another VPN answers every name.
+    pub(super) other_dns: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeBackend {
@@ -154,11 +158,29 @@ impl FakeBackend {
 
 impl super::openvpn::tun::TunBackend for FakeBackend {
     fn set_cancellation(&mut self, _: tokio::sync::watch::Receiver<bool>) {}
+    async fn open_sign_in(
+        &mut self,
+        _: Uuid,
+        _: &GuardPolicy,
+        sites: crate::sign_in::Sites,
+        _: std::time::Duration,
+    ) -> Result<(), EngineError> {
+        assert_eq!(self.guard_state, Some(None), "the guard blocks first");
+        *self.sign_in.lock().unwrap() = Some(sites.domains(&[]));
+        self.step("open_sign_in")
+    }
+    async fn close_sign_in(&mut self, _: Uuid, _: &GuardPolicy) -> Result<(), EngineError> {
+        if self.sign_in.lock().unwrap().take().is_some() {
+            self.step("close_sign_in")?;
+        }
+        Ok(())
+    }
     async fn create_tun(
         &mut self,
         id: Uuid,
         _: u16,
     ) -> Result<super::openvpn::tun::TunDevice, EngineError> {
+        assert!(self.sign_in.lock().unwrap().is_none(), "the window ended");
         self.step("create_tun")?;
         self.configured = true;
         self.link = Some(LinkIdentity {
@@ -218,7 +240,11 @@ impl Backend for FakeBackend {
         self.step("verify_addresses")
     }
     async fn dns_available(&mut self) -> Result<(), EngineError> {
-        self.step("dns_available")
+        self.step("dns_available")?;
+        if self.other_dns.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(EngineError::OtherDns);
+        }
+        Ok(())
     }
     async fn apply_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError> {
         assert_eq!(index, 42);

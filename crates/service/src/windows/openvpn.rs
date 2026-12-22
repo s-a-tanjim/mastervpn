@@ -333,10 +333,17 @@ impl WindowsOpenVpn {
                 self.authentication_seen = true;
                 return Ok(Progress::Challenged);
             }
-            AuthState::Waiting | AuthState::Static => {
+            AuthState::Waiting => {
                 crate::log_warn!(
                     "engine",
                     "The server asked for a web or pending sign-in, which Windows does not support yet."
+                );
+                return Err(FailureCode::SignInUnsupported);
+            }
+            AuthState::Static => {
+                crate::log_warn!(
+                    "engine",
+                    "The server asked for an answer this profile lacks."
                 );
                 return Err(FailureCode::UnsupportedConfiguration);
             }
@@ -1000,6 +1007,7 @@ mod tests {
             password: "synthetic-password".to_owned().into(),
             response: Zeroizing::new(String::new()),
             allow_proxy_basic: false,
+            web_sign_in: None,
             proxy_username: Default::default(),
             proxy_password: Default::default(),
         };

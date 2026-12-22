@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* Experimental, process-local C ABI used by the Linux lab and the Windows
- * service. Check ABI version 14 before using the interface. All buffers are borrowed
+ * service. Check ABI version 15 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
  * The host serializes create/credentials/transport_pin/transport_pin_resolved/transport_pin_proxy/start/destroy; cancel and snapshot
@@ -52,7 +52,11 @@ enum mvp_failure {
     /* The proxy refused CONNECT, or its reply is malformed or too large. */
     MVP_FAILURE_PROXY_REFUSED = 10,
     /* The server sent PUSH_UPDATE: a new connection gets its new settings. */
-    MVP_FAILURE_SETTINGS_CHANGED = 11
+    MVP_FAILURE_SETTINGS_CHANGED = 11,
+    /* The attempt ran out of time while the server waited for a web sign-in. */
+    MVP_FAILURE_SIGN_IN_TIMEOUT = 12,
+    /* The attempt ended for another reason while the server waited for one. */
+    MVP_FAILURE_SIGN_IN_ENDED = 13
 };
 typedef struct {
     uint32_t requires_password;
@@ -93,6 +97,27 @@ typedef struct {
     uint32_t prompt_length;
     uint8_t prompt[MVP_AUTH_MAX_PROMPT];
 } mvp_auth_offer;
+
+#define MVP_SIGN_IN_MAX_TEXT 2112
+enum mvp_sign_in_state {
+    MVP_SIGN_IN_NONE = 0,
+    /* The server holds the attempt (MVP_AUTH_WAITING) and named no page yet. */
+    MVP_SIGN_IN_PENDING = 1,
+    /* text is the server's whole request, such as "WEB_AUTH::https://...". */
+    MVP_SIGN_IN_REQUESTED = 2,
+    /* Too long, or with characters no request holds; the text is dropped. */
+    MVP_SIGN_IN_REFUSED = 3
+};
+/* text is untrusted, length-delimited UTF-8 and can carry a one-time code. The
+ * host checks it before showing, opening or logging any of it. timeout_seconds
+ * is how long the server holds the attempt, 0 when it did not say; Core ends
+ * the attempt after half the renegotiation interval at the latest. */
+typedef struct {
+    uint32_t state;
+    uint32_t timeout_seconds;
+    uint32_t length;
+    uint8_t text[MVP_SIGN_IN_MAX_TEXT];
+} mvp_sign_in;
 
 #define MVP_TUN_MAX_ADDRESSES 2
 #define MVP_TUN_MAX_ROUTES 256
@@ -194,7 +219,10 @@ typedef struct {
 } mvp_tun_offer;
 
 MVP_OVPN_API uint32_t mvp_ovpn_abi_version(void);
-MVP_OVPN_API int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out);
+/* Announce to the server that this client can sign in at a web page (IV_SSO).
+ * Only for a profile whose user allowed it. */
+#define MVP_CREATE_WEB_SIGN_IN 1u
+MVP_OVPN_API int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, mvp_profile_info *info, mvp_ovpn **out);
 MVP_OVPN_API int mvp_ovpn_credentials(mvp_ovpn *, const uint8_t *username, size_t username_length,
                          const uint8_t *password, size_t password_length,
                          const uint8_t *response, size_t response_length);
@@ -260,6 +288,10 @@ MVP_OVPN_API int mvp_ovpn_snapshot(mvp_ovpn *, mvp_snapshot *out);
  * server or engine text. Empty while there is no failure. */
 MVP_OVPN_API int mvp_ovpn_failure_reason(mvp_ovpn *, char *out, size_t size);
 MVP_OVPN_API int mvp_ovpn_auth_read(mvp_ovpn *, mvp_auth_offer *out);
+/* The server's request for a web sign-in, only while auth_read says WAITING and
+ * the handle was created with MVP_CREATE_WEB_SIGN_IN. The tunnel offer follows
+ * once the server has seen the user sign in; nothing is answered here. */
+MVP_OVPN_API int mvp_ovpn_sign_in_read(mvp_ovpn *, mvp_sign_in *out);
 /* Join a terminal FINISHED/FAILED attempt without a classified failure, preserving its
  * pending dynamic challenge. Rejects running/ready/cancelled attempts, missing
  * or stale generations, and classified failures. Successful repeated calls for

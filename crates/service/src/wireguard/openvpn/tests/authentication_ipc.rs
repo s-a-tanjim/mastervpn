@@ -92,6 +92,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
             allow_proxy_basic: false,
+            web_sign_in: None,
             proxy_username: Default::default(),
             proxy_password: Default::default(),
         };

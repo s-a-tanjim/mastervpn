@@ -67,7 +67,9 @@ impl ControllerClient for Fake {
                 self.calls.lock().unwrap().push("disconnect");
             }
             Command::Connect { .. } => panic!("WireGuard input sent to OpenVPN controller"),
-            Command::Authentication { .. } | Command::AnswerAuthentication { .. } => {
+            Command::Authentication { .. }
+            | Command::AnswerAuthentication { .. }
+            | Command::OpenSignIn { .. } => {
                 panic!("authentication must use its own command path")
             }
         }

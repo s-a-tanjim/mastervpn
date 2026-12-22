@@ -2,7 +2,56 @@
 #include <fstream>
 #include <iterator>
 
+static void check_sign_in() {
+    static_assert(sizeof(mvp_sign_in) == 2124);
+    static_assert(offsetof(mvp_sign_in, text) == 12);
+    for (const auto &[keywords, seconds] : std::vector<std::pair<std::string, uint32_t>>{
+        {"", 0}, {"timeout 60", 60}, {"a b,timeout 90", 90}, {"timeout 60,a b", 60}, {"timeout 99999999999", 86400},
+        {"timeout", 0}, {"timeout ", 0}, {"timeout -1", 0}, {"timeout 6x", 0}, {"idle timeout 60", 0}})
+        CHECK(SignIn::timeout(keywords) == seconds);
+    const auto send = [](mvp_ovpn &client, const char *name, const std::string &info) {
+        api::Event event; event.name = name; event.info = info;
+        client.event(event);
+    };
+    const auto read = [](mvp_ovpn &client) {
+        mvp_sign_in offer;
+        CHECK(mvp_ovpn_sign_in_read(&client, &offer) == MVP_OK);
+        for (size_t i = offer.length; i < sizeof(offer.text); ++i) CHECK(!offer.text[i]);
+        return offer;
+    };
+    const std::string page = "WEB_AUTH::https://login.example.com/?code=1";
+    mvp_ovpn client; client.snapshot.phase = MVP_RUNNING; client.web_sign_in = true;
+    send(client, "INFO", page);
+    CHECK(read(client).state == MVP_SIGN_IN_NONE);
+    send(client, "AUTH_PENDING", "timeout 60");
+    CHECK(read(client).state == MVP_SIGN_IN_PENDING && read(client).timeout_seconds == 60 && !read(client).length);
+    send(client, "INFO", "Welcome"); // Not a request.
+    CHECK(read(client).state == MVP_SIGN_IN_PENDING);
+    send(client, "INFO", page);
+    send(client, "INFO", "OPEN_URL:https://other.example.com/"); // The first stands.
+    const auto offer = read(client);
+    CHECK(offer.state == MVP_SIGN_IN_REQUESTED && offer.timeout_seconds == 60);
+    CHECK(std::string(reinterpret_cast<const char *>(offer.text), offer.length) == page);
+    client.cancel();
+    CHECK(read(client).state == MVP_SIGN_IN_NONE);
+    for (const std::string &text : {std::string("OPEN_URL:https://example.com/\xe2\x80\xae"),
+        "WEB_AUTH::" + std::string(MVP_SIGN_IN_MAX_TEXT, 'a')}) {
+        mvp_ovpn hostile; hostile.snapshot.phase = MVP_RUNNING; hostile.web_sign_in = true;
+        send(hostile, "AUTH_PENDING", "");
+        send(hostile, "INFO", text);
+        CHECK(read(hostile).state == MVP_SIGN_IN_REFUSED && !read(hostile).length);
+    }
+    // Without the profile's consent no page is taken over.
+    mvp_ovpn plain; plain.snapshot.phase = MVP_RUNNING;
+    send(plain, "AUTH_PENDING", "timeout 60");
+    send(plain, "INFO", page);
+    CHECK(plain.auth.state() == MVP_AUTH_WAITING && read(plain).state == MVP_SIGN_IN_NONE);
+    mvp_sign_in offer_out;
+    CHECK(mvp_ovpn_sign_in_read(nullptr, &offer_out) == MVP_INVALID_ARGUMENT);
+}
+
 static void check_auth_exchange(const char *fixture) {
+    check_sign_in();
     CHECK(mvp_ovpn_auth_join(nullptr, 1) == MVP_INVALID_ARGUMENT);
     for (int challenge : {0, 1, 2}) {
         openvpn::ClientCreds creds;
@@ -90,7 +139,7 @@ static void check_auth_exchange(const char *fixture) {
     auto create = [&] {
         mvp_ovpn *client = nullptr;
         mvp_profile_info info;
-        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(profile.data()), profile.size(), &info, &client) == MVP_OK);
+        CHECK(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(profile.data()), profile.size(), 0, &info, &client) == MVP_OK);
         return client;
     };
     for (int i = 0; i < 32; ++i) {

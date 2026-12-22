@@ -23,20 +23,22 @@ use crate::{
     config::{ImportError, MAX_PROFILE_BYTES, parse_endpoint},
     import::ImportMaterial,
     model::{
-        IgnoredOption, MaterialKind, OpenVpnAdvanced, ProfileSummary, Protocol, ProxySignIn,
-        ProxySummary, RoutingMode, ServerCheck,
+        IgnoredOption, MaterialKind, OpenVpnAdvanced, OpenVpnWebSignIn, ProfileSummary, Protocol,
+        ProxySignIn, ProxySummary, RoutingMode, ServerCheck,
     },
 };
 use std::{collections::BTreeMap, fmt::Write};
 use zeroize::Zeroizing;
 
 /// What the user allowed for one profile. Never taken from an imported file.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Consents {
     /// Data-channel algorithms without authenticated encryption.
     pub legacy_crypto: bool,
     /// Basic sign-in at the profile's HTTP proxy.
     pub proxy_basic_auth: bool,
+    /// Signing in at a web page of the server's choice.
+    pub web_sign_in: Option<OpenVpnWebSignIn>,
 }
 
 impl From<&ProfileSummary> for Consents {
@@ -44,6 +46,7 @@ impl From<&ProfileSummary> for Consents {
         Self {
             legacy_crypto: summary.legacy_crypto,
             proxy_basic_auth: summary.proxy.as_ref().is_some_and(|proxy| proxy.basic_auth),
+            web_sign_in: summary.web_sign_in.clone(),
         }
     }
 }
@@ -261,7 +264,7 @@ impl OpenVpnDraft {
     ) -> Result<Self, ImportError> {
         let consents = Consents {
             legacy_crypto: allow_legacy,
-            proxy_basic_auth: false,
+            ..Consents::default()
         };
         input::parse(source, true, consents)
     }

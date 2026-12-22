@@ -55,6 +55,8 @@ mod remote_access_windows;
 mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_journal;
+#[cfg(networked)]
+mod sign_in;
 mod slots;
 /// The SSTP engine of the Linux and macOS controllers.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -704,6 +706,22 @@ impl Controller {
                         .await
                         .map_err(control_error)?
                 }
+                Command::OpenSignIn {
+                    session_id,
+                    host,
+                    approve,
+                } => {
+                    let Some(handle) = &networks.openvpn else {
+                        return Err(ErrorCode::NetworkingUnavailable);
+                    };
+                    let page = handle
+                        .open_sign_in(peer_uid, session_id, host, approve)
+                        .await
+                        .map_err(control_error)?;
+                    return Ok(Reply::SignIn(mastervpn_ipc::SignInUrl {
+                        url: page.url().to_owned().into(),
+                    }));
+                }
                 Command::Logs { after } => return Ok(Reply::Logs(logging::read(after))),
                 Command::SetLockdown { enabled, allow_lan } => {
                     set_lockdown(enabled, allow_lan).await?;
@@ -771,6 +789,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Disconnect { .. } => "disconnect",
         Command::Authentication { .. } => "authentication",
         Command::AnswerAuthentication { .. } => "answer-authentication",
+        Command::OpenSignIn { .. } => "open-sign-in",
         Command::Logs { .. } => "logs",
         Command::SetLockdown { .. } => "set-lockdown",
         Command::PauseLockdown { .. } => "pause-lockdown",
@@ -966,6 +985,7 @@ fn control_error(error: executor::Error) -> ErrorCode {
             ControlError::InvalidProfile => ErrorCode::InvalidProfile,
             ControlError::InvalidResponse => ErrorCode::InvalidAuthenticationResponse,
         },
+        executor::Error::SignInNotApproved => ErrorCode::SignInNotApproved,
     }
 }
 

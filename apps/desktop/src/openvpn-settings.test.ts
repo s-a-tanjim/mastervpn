@@ -22,6 +22,7 @@ const defaults: OpenVpnAdvanced = {
   connectTimeoutSeconds: null,
   silenceSeconds: null,
   pushPeerInfo: false,
+  webSignIn: null,
 };
 const settings = (
   advanced: Partial<OpenVpnAdvanced> = {},
@@ -94,6 +95,7 @@ describe("OpenVPN settings", () => {
       connectTimeoutSeconds: 20,
       silenceSeconds: 60,
       pushPeerInfo: true,
+      webSignIn: { sites: ["example.com"] },
     };
     // The proxy has a row for its address and one for its sign-in.
     expect(settingsChanges(settings(), settings(every))).toHaveLength(
@@ -121,12 +123,19 @@ describe("OpenVPN settings", () => {
       [{}, { cipher: "AES-128-CBC" }],
       [{}, { auth: "SHA1" }],
       [{}, { renegotiateSeconds: 0 }],
+      [{}, { webSignIn: { sites: [] } }],
     ];
     for (const [strong, weak] of weakening) {
       expect(change(strong, weak)).toMatchObject({ weaker: true });
       expect(change(strong, weak).tag).toBeTruthy();
       expect(change(weak, strong).weaker ?? false).toBe(false);
     }
+    expect(
+      change(
+        { webSignIn: { sites: [] } },
+        { webSignIn: { sites: ["*.idp.example", "example.com"] } },
+      ),
+    ).toMatchObject({ before: "On", after: "*.idp.example, example.com" });
     expect(change({}, { dataCiphers: ["AES-128-GCM"] })).toMatchObject({
       tag: "Encryption",
       weaker: false,

@@ -55,6 +55,7 @@ fn main() {
             "pause_lockdown",
             "authentication_prompt",
             "answer_authentication",
+            "open_sign_in",
             "diagnostics_report",
             "profile_settings",
             "preview_profile_edit",

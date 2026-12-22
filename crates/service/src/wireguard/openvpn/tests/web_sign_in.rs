@@ -1,0 +1,320 @@
+use super::session::phase;
+use super::*;
+use crate::{
+    executor::{Error, Executor, Handle},
+    sign_in::SignIn,
+};
+use mastervpn_core::{
+    connection::{
+        ControlError,
+        model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState, WebSignInStatus},
+    },
+    model::OpenVpnWebSignIn,
+    openvpn::web_sign_in::SignInPage,
+};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+const URL: &str = "https://login.example.com/start?code=synthetic";
+
+fn asks(request: &str, timeout_seconds: u32) -> SignInOffer {
+    let mut offer = SignInOffer {
+        state: if request.is_empty() { 1 } else { 2 },
+        timeout_seconds,
+        length: request.len() as u32,
+        ..Default::default()
+    };
+    offer.text[..request.len()].copy_from_slice(request.as_bytes());
+    offer
+}
+
+fn allowing(sites: Option<&[&str]>) -> Configuration {
+    Configuration::parse(mastervpn_ipc::OpenVpnInput {
+        source: include_str!("../../../../../../experiments/openvpn/fixture.ovpn")
+            .replace("proto udp", "proto tcp-client")
+            .into(),
+        web_sign_in: sites.map(|sites| OpenVpnWebSignIn {
+            sites: sites.iter().map(ToString::to_string).collect(),
+        }),
+        ..serde_json::from_value(serde_json::json!({
+            "source": "", "remote": 0, "destinations": ["0.0.0.0/0", "::/0"],
+            "username": "synthetic-user", "password": "synthetic-password"
+        }))
+        .unwrap()
+    })
+    .unwrap()
+}
+
+struct Attempt {
+    handle: Handle<Configuration>,
+    engine: Rc<RefCell<Observed>>,
+    /// The names of the open window.
+    window: Arc<Mutex<Option<Vec<String>>>>,
+    sign_in: Option<Arc<SignIn>>,
+    /// Another VPN answers every name.
+    other_dns: Arc<AtomicBool>,
+}
+
+impl Attempt {
+    fn session(&self) -> String {
+        self.handle
+            .snapshots
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .id
+            .clone()
+    }
+    async fn waiting(&self) -> WebSignInStatus {
+        let mut snapshots = self.handle.snapshots.clone();
+        let snapshot = snapshots.wait_for(|snapshot| snapshot.web_sign_in.is_some());
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), snapshot).await;
+        snapshot.unwrap().unwrap().web_sign_in.clone().unwrap()
+    }
+    async fn open(&self, uid: u32, host: &str, approve: bool) -> Result<SignInPage, Error> {
+        self.handle
+            .open_sign_in(uid, self.session(), host.into(), approve)
+            .await
+    }
+    fn names(&self) -> Option<Vec<String>> {
+        self.window.lock().unwrap().clone()
+    }
+    async fn failed(&self) -> Option<FailureCode> {
+        phase(&self.handle, ConnectionPhase::Failed).await;
+        let snapshot = self.handle.snapshots.borrow().clone();
+        assert_eq!(snapshot.web_sign_in, None);
+        assert_eq!(self.names(), None);
+        snapshot.failure
+    }
+}
+
+/// Runs `controls` over an attempt the server holds with `offer`.
+async fn held(sites: Option<&[&str]>, offer: SignInOffer, controls: impl AsyncFnOnce(&Attempt)) {
+    let directory = Directory::new();
+    let (host, engine, _cancel) = fixture(&directory);
+    engine.borrow_mut().auth_state = 3;
+    engine.borrow_mut().snapshot.event = 2;
+    engine.borrow_mut().sign_in = offer;
+    let window = host.backend.sign_in.clone();
+    let other_dns = host.backend.other_dns.clone();
+    let configuration = allowing(sites);
+    // A web sign-in is never repeated without the user.
+    let platform = super::super::session::Session::new(host, 1000, |_: &Configuration| {
+        panic!("a second attempt")
+    });
+    let (handle, executor) = Executor::new(1000, platform).unwrap();
+    let attempt = Attempt {
+        handle,
+        engine,
+        window,
+        sign_in: configuration.sign_in().cloned(),
+        other_dns,
+    };
+    let run = async {
+        attempt
+            .handle
+            .connect(
+                1000,
+                profile_ref(),
+                ProtectionMode::WhileActive,
+                configuration,
+            )
+            .await
+            .unwrap();
+        attempt.engine.borrow_mut().connect_on_tun = true;
+        controls(&attempt).await;
+        attempt
+            .handle
+            .disconnect(1000, attempt.session())
+            .await
+            .unwrap();
+        phase(&attempt.handle, ConnectionPhase::Disconnected).await;
+        assert_eq!(attempt.names(), None);
+        drop(attempt);
+    };
+    let (_, last) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(run, executor.run())
+    })
+    .await
+    .unwrap();
+    assert_eq!(last.protection, ProtectionState::Off);
+    assert!(!directory.path.join("device.json").exists());
+}
+
+#[tokio::test]
+async fn a_page_opens_only_for_its_owner_its_host_and_an_approved_site() {
+    held(
+        Some(&["*.idp.example"]),
+        asks(&format!("WEB_AUTH::{URL}"), 60),
+        async |attempt| {
+            let status = attempt.waiting().await;
+            assert_eq!(status.host, "login.example.com");
+            assert!((1..=60).contains(&status.remaining_seconds));
+            assert_eq!(status.site_count, 1);
+            assert!(status.needs_approval && !status.open);
+            assert_eq!(attempt.names(), None);
+            let host = "login.example.com";
+            for (uid, host, approve, refusal) in [
+                (1001, host, true, "PermissionDenied"),
+                (1000, "other.example.com", true, "StaleChallenge"),
+                (1000, host, false, "SignInNotApproved"),
+            ] {
+                let error = attempt.open(uid, host, approve).await.unwrap_err();
+                assert!(format!("{error:?}").contains(refusal), "{error:?}");
+                assert_eq!(attempt.names(), None);
+            }
+            assert!(matches!(
+                attempt
+                    .handle
+                    .open_sign_in(1000, Uuid::new_v4().to_string(), host.into(), true)
+                    .await,
+                Err(Error::Control(ControlError::StaleSession))
+            ));
+            let page = attempt.open(1000, host, true).await.unwrap();
+            assert_eq!(page.url(), URL);
+            assert_eq!(attempt.names().unwrap(), ["idp.example", host]);
+            // Again: the same page, without another window or approval.
+            attempt.open(1000, host, false).await.unwrap();
+            let mut snapshots = attempt.handle.snapshots.clone();
+            let open = |status: &WebSignInStatus| status.open && !status.needs_approval;
+            snapshots
+                .wait_for(|snapshot| snapshot.web_sign_in.as_ref().is_some_and(open))
+                .await
+                .unwrap();
+            // The address, which can hold a one-time code, is never in Status.
+            let snapshot = serde_json::to_string(&*attempt.handle.snapshots.borrow()).unwrap();
+            assert!(!snapshot.contains("synthetic"));
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_tunnel_follows_a_finished_sign_in_once_the_window_is_closed() {
+    held(
+        Some(&["example.com"]),
+        asks(&format!("OPEN_URL:{URL}"), 60),
+        async |attempt| {
+            assert!(!attempt.waiting().await.needs_approval);
+            attempt
+                .open(1000, "login.example.com", false)
+                .await
+                .unwrap();
+            // One listed name covers the host, and both stay in the window.
+            assert_eq!(
+                attempt.names().unwrap(),
+                ["example.com", "login.example.com"]
+            );
+            {
+                // The fake backend refuses a tunnel while the window is open.
+                let mut engine = attempt.engine.borrow_mut();
+                let target = configuration().target().unwrap();
+                engine.tun_offer = tun_offer(&target);
+                engine.auth_state = 0;
+                engine.sign_in = SignInOffer::default();
+            }
+            phase(&attempt.handle, ConnectionPhase::Connected).await;
+            assert_eq!(attempt.names(), None);
+            assert_eq!(attempt.handle.snapshots.borrow().web_sign_in, None);
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn every_other_ending_has_its_reason_closes_the_window_and_is_not_repeated() {
+    for (sites, request, expected) in [
+        (
+            None,
+            format!("WEB_AUTH::{URL}"),
+            FailureCode::SignInDisabled,
+        ),
+        (
+            Some(&[][..]),
+            "CR_TEXT:R,E:Code".into(),
+            FailureCode::SignInUnsupported,
+        ),
+        (
+            Some(&[]),
+            format!("WEB_AUTH:hidden:{URL}"),
+            FailureCode::SignInUnsupported,
+        ),
+        (
+            Some(&[]),
+            "OPEN_URL:http://example.com/".into(),
+            FailureCode::SignInPageRefused,
+        ),
+        (
+            Some(&[]),
+            "OPEN_URL:https://192.0.2.1/".into(),
+            FailureCode::SignInPageRefused,
+        ),
+    ] {
+        held(sites, asks(&request, 60), async |attempt| {
+            assert_eq!(attempt.failed().await, Some(expected));
+        })
+        .await;
+    }
+    // The engine says the time is up, the server refuses, or our own limit
+    // passes, all with the window open.
+    for (failure, timeout, expected) in [
+        (12, 60, FailureCode::SignInTimedOut),
+        (13, 60, FailureCode::SignInRejected),
+        (2, 60, FailureCode::SignInRejected),
+        (0, 3, FailureCode::SignInTimedOut),
+    ] {
+        held(
+            Some(&["example.com"]),
+            asks(&format!("WEB_AUTH::{URL}"), timeout),
+            async |attempt| {
+                attempt.waiting().await;
+                attempt
+                    .open(1000, "login.example.com", false)
+                    .await
+                    .unwrap();
+                if failure > 0 {
+                    let mut engine = attempt.engine.borrow_mut();
+                    engine.snapshot.failure = failure;
+                    engine.snapshot.phase = 4;
+                }
+                assert_eq!(attempt.failed().await, Some(expected));
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_window_ends_when_the_computer_wakes_too_late_or_another_vpn_takes_every_name() {
+    for slept in [true, false] {
+        held(
+            Some(&["example.com"]),
+            asks(&format!("WEB_AUTH::{URL}"), 120),
+            async |attempt| {
+                attempt.waiting().await;
+                attempt
+                    .open(1000, "login.example.com", false)
+                    .await
+                    .unwrap();
+                let expected = if slept {
+                    let sign_in = attempt.sign_in.as_ref().unwrap();
+                    sign_in.sleep(Duration::from_secs(60));
+                    assert!(!sign_in.expired());
+                    sign_in.sleep(Duration::from_secs(3600));
+                    FailureCode::SignInTimedOut
+                } else {
+                    attempt.other_dns.store(true, Ordering::Relaxed);
+                    FailureCode::OtherDns
+                };
+                assert_eq!(attempt.failed().await, Some(expected));
+            },
+        )
+        .await;
+    }
+}

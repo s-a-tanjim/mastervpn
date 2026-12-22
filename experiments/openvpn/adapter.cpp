@@ -29,6 +29,7 @@ namespace openvpn::ClientAPI { struct LogReceiver; }
 #include <thread>
 #include "tun_negotiation.hpp"
 #include "auth_exchange.hpp"
+#include "sign_in.hpp"
 #include "remote_selection.hpp"
 #include "transport_gate.hpp"
 #include "failure.hpp"
@@ -178,6 +179,8 @@ struct mvp_ovpn : NegotiatingClient {
     std::mutex mutex;
     mvp_snapshot snapshot{};
     AuthExchange auth;
+    SignIn sign_in;
+    bool web_sign_in = false;
     RemoteSelection remotes;
     unsigned char profile_digest[SHA256_DIGEST_LENGTH]{};
     bool requires_password = false;
@@ -235,7 +238,7 @@ struct mvp_ovpn : NegotiatingClient {
         }
         // An interrupted deferred authentication exchange cannot be treated as
         // an ordinary timeout and replayed by this host's retry policy.
-        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_UNSUPPORTED, "AUTH_PENDING interrupted");
+        if (auth.state() == MVP_AUTH_WAITING) fail_locked(MVP_FAILURE_SIGN_IN_ENDED, "AUTH_PENDING interrupted");
     }
     void note(uint32_t event) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -277,29 +280,38 @@ struct mvp_ovpn : NegotiatingClient {
     }
     void cancel() {
         cancelled.store(true);
-        { std::lock_guard<std::mutex> lock(mutex); auth.cancel(); snapshot.connected = 0; }
+        { std::lock_guard<std::mutex> lock(mutex); auth.cancel(); sign_in.clear(); snapshot.connected = 0; }
         cancel_offer();
         transport.cancel();
         if (run_ready.load()) stop();
+    }
+    // The server let the attempt go on: nothing waits for a sign-in any more.
+    bool tun_builder_new() override {
+        { std::lock_guard<std::mutex> lock(mutex); auth.finish(); sign_in.clear(); }
+        return NegotiatingClient::tun_builder_new();
     }
     void event(const api::Event &event) override {
         std::lock_guard<std::mutex> lock(mutex);
         uint32_t kind = MVP_EVENT_PROGRESS;
         if (event.name == "WAIT_PROXY") waiting_for_proxy = true;
         else if (event.name == "WAIT") waiting_for_proxy = false;
-        const auto cause = mastervpn::failure_event(event.name, event.info, waiting_for_proxy);
+        const bool signing_in = auth.state() == MVP_AUTH_WAITING;
+        const auto cause = signing_in && event.name == "CONNECTION_TIMEOUT" ? MVP_FAILURE_SIGN_IN_TIMEOUT
+            : mastervpn::failure_event(event.name, event.info, waiting_for_proxy);
         if (cause) failed_event = event.name;
         const auto label = event_label(event);
         fail_locked(cause, label);
         if (event.name == "AUTH_FAILED") {
             kind = MVP_EVENT_AUTH_FAILED;
             auth.failed();
+            sign_in.clear();
         } else if (event.name == "DYNAMIC_CHALLENGE") {
             kind = auth.set_dynamic(event.info) ? MVP_EVENT_AUTH_REQUIRED : MVP_EVENT_ENGINE_ERROR;
         } else if (event.name == "AUTH_PENDING") {
             kind = MVP_EVENT_AUTH_REQUIRED;
             auth.waiting();
-        }
+            if (web_sign_in) sign_in.begin(event.info);
+        } else if (event.name == "INFO" && signing_in) sign_in.request(event.info);
         else if (cause || event.error || event.fatal) {
             kind = MVP_EVENT_ENGINE_ERROR;
             if (!cause) fail_locked(MVP_FAILURE_ENGINE, label);
@@ -376,11 +388,11 @@ struct mvp_ovpn : NegotiatingClient {
     void external_pki_sign_request(api::ExternalPKISignRequest &request) override { request.error = true; }
 };
 
-extern "C" uint32_t mvp_ovpn_abi_version(void) { return 14; }
-extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profile_info *info, mvp_ovpn **out) {
+extern "C" uint32_t mvp_ovpn_abi_version(void) { return 15; }
+extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, uint32_t flags, mvp_profile_info *info, mvp_ovpn **out) {
     if (out) *out = nullptr;
     if (info) *info = {};
-    if (!out || !info || !length || !valid_buffer(profile, length, profile_limit)) return MVP_INVALID_ARGUMENT;
+    if (!out || !info || !length || (flags & ~MVP_CREATE_WEB_SIGN_IN) || !valid_buffer(profile, length, profile_limit)) return MVP_INVALID_ARGUMENT;
     try {
         initialize();
         api::Config config;
@@ -406,6 +418,11 @@ extern "C" int mvp_ovpn_create(const uint8_t *profile, size_t length, mvp_profil
         config.retryOnAuthFailed = false;
         config.tunPersist = false;
         config.compressionMode = "no";
+        if (flags & MVP_CREATE_WEB_SIGN_IN) {
+            client->web_sign_in = true;
+            config.ssoMethods = "webauth,openurl";
+            config.info = true; // The page arrives in an INFO message.
+        }
         const auto evaluated = client->eval_config(config);
         if (evaluated.error) return MVP_INVALID_PROFILE;
         if (evaluated.privateKeyPasswordRequired || (evaluated.externalPki && !config.disableClientCert)) return MVP_UNSUPPORTED;
@@ -571,6 +588,15 @@ extern "C" int mvp_ovpn_auth_read(mvp_ovpn *client, mvp_auth_offer *out) {
     try {
         std::lock_guard<std::mutex> lock(client->mutex);
         *out = client->auth.read();
+        return MVP_OK;
+    } catch (...) { return MVP_ENGINE_ERROR; }
+}
+extern "C" int mvp_ovpn_sign_in_read(mvp_ovpn *client, mvp_sign_in *out) {
+    if (out) *out = {};
+    if (!client || !out) return MVP_INVALID_ARGUMENT;
+    try {
+        std::lock_guard<std::mutex> lock(client->mutex);
+        if (client->auth.state() == MVP_AUTH_WAITING) *out = client->sign_in.read();
         return MVP_OK;
     } catch (...) { return MVP_ENGINE_ERROR; }
 }

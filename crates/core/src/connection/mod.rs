@@ -292,6 +292,7 @@ impl ConnectionManager {
             stage: Stage::Failed,
             snapshot: ConnectionSnapshot {
                 routing: None,
+                web_sign_in: None,
                 session: Some(SessionIdentity {
                     id: id.to_string(),
                     profile_id: profile.id(),

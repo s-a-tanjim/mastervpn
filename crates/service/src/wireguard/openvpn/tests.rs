@@ -8,6 +8,7 @@ mod authentication_ipc;
 mod controller;
 mod failures;
 mod session;
+mod web_sign_in;
 
 #[derive(Default)]
 struct Observed {
@@ -23,6 +24,7 @@ struct Observed {
     snapshot: Snapshot,
     connect_on_tun: bool,
     auth_state: u32,
+    sign_in: SignInOffer,
     fail_on_offer_read: bool,
     fail_on_tun_read: bool,
     auth_joins: usize,
@@ -77,6 +79,9 @@ impl TransportEngine for Engine {
             offer.response_required = 1;
         }
         Ok(offer)
+    }
+    fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError> {
+        Ok(self.observed.borrow().sign_in.clone())
     }
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError> {
         if self.observed.borrow().challenge_on_offer {
@@ -242,6 +247,7 @@ fn configuration() -> Configuration {
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
         allow_proxy_basic: false,
+        web_sign_in: None,
         proxy_username: Default::default(),
         proxy_password: Default::default(),
     })
@@ -920,6 +926,7 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
         allow_proxy_basic: false,
+        web_sign_in: None,
         proxy_username: Default::default(),
         proxy_password: Default::default(),
     };

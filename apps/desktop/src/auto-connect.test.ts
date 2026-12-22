@@ -779,6 +779,7 @@ describe("choices", () => {
     expect(candidateTag(null, "L2TP", status())).toBe("Unavailable");
     expect(candidateTag(null, "L2TP", null)).toBeNull();
     expect(candidateTag("sessionOnly", "WireGuard", null)).toBe("Session only");
+    expect(problem({ block: "signInNeeded" })).toBe("Sign-in needed");
   });
 
   it("sends what the Connect dialogs send, with the approval as stored", () => {

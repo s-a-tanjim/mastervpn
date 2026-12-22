@@ -208,6 +208,15 @@ export const backend = {
     input: AuthenticationResponse,
   ): Promise<RuntimeStatus> =>
     isDesktop() ? invoke("answer_authentication", { input }) : desktopOnly(),
+  /** Opens the waiting sign-in page in the browser; `approve` keeps its host. */
+  openSignIn: (
+    sessionId: string,
+    host: string,
+    approve: boolean,
+  ): Promise<void> =>
+    isDesktop()
+      ? invoke("open_sign_in", { sessionId, host, approve })
+      : desktopOnly(),
   preview: (content: string, allowLegacyCrypto = false): Promise<ImportStep> =>
     isDesktop()
       ? invoke("preview_import", { content, allowLegacyCrypto })

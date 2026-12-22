@@ -1,5 +1,6 @@
 //! Nonpersistent raw-IP TUN ownership; packet I/O belongs exclusively to Core.
-use super::{Backend, EngineError, LinuxBackend};
+use super::{Backend, EngineError, GuardPolicy, LinuxBackend};
+use crate::sign_in::Sites;
 use futures_util::TryStreamExt;
 use rtnetlink::{
     LinkMessageBuilder, LinkUnspec,
@@ -15,6 +16,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -35,6 +37,17 @@ pub(in crate::wireguard) trait TunBackend: Backend {
     fn close_tun(&mut self, device: TunDevice) {
         drop(device);
     }
+    /// Lets `sites` be looked up, and reached over HTTPS, outside the blocking
+    /// guard until `ends` (see [`crate::clock::boot_time`]) or `close_sign_in`.
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: Sites,
+        ends: Duration,
+    ) -> Result<(), EngineError>;
+    /// Puts the blocking guard back, verified, if a window is open.
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError>;
 }
 
 pub(in crate::wireguard) fn name(id: Uuid) -> String {
@@ -256,6 +269,18 @@ impl LinuxBackend {
 impl TunBackend for LinuxBackend {
     fn set_cancellation(&mut self, cancellation: tokio::sync::watch::Receiver<bool>) {
         LinuxBackend::set_cancellation(self, cancellation);
+    }
+    async fn open_sign_in(
+        &mut self,
+        id: Uuid,
+        policy: &GuardPolicy,
+        sites: Sites,
+        ends: Duration,
+    ) -> Result<(), EngineError> {
+        LinuxBackend::open_sign_in(self, id, policy, sites, ends).await
+    }
+    async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
+        LinuxBackend::close_sign_in(self, id, policy).await
     }
     async fn create_tun(&mut self, id: Uuid, mtu: u16) -> Result<TunDevice, EngineError> {
         let fd = open(&name(id))?;

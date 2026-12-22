@@ -26,6 +26,7 @@ import {
   type NumberSetting,
   type SettingsErrors,
 } from "./openvpn-settings";
+import { settingsList } from "./ProfileEditor";
 
 const DIGESTS = ["SHA256", "SHA384", "SHA512"];
 
@@ -36,6 +37,7 @@ const same = (values: string[]): Options => values.map((v) => [v, v]);
 export function OpenVpnAdvancedFields({
   settings,
   legacyCrypto,
+  webSignIn,
   servers,
   busy,
   errors,
@@ -44,6 +46,7 @@ export function OpenVpnAdvancedFields({
 }: {
   settings: OpenVpnAdvanced;
   legacyCrypto: boolean;
+  webSignIn: boolean;
   servers: number;
   busy: boolean;
   errors: SettingsErrors;
@@ -55,8 +58,13 @@ export function OpenVpnAdvancedFields({
     onChange({ ...settings, ...change });
   const { proxy, serverName, mssfix } = settings;
   // Kept while the field they belong to is emptied and typed again.
+  // Without the feature, one that is on can still be turned off.
+  const [hadWebSignIn] = useState(settings.webSignIn !== null);
   const [signIn, setSignIn] = useState(proxy?.signIn ?? "none");
   const [match, setMatch] = useState(serverName?.kind ?? "name");
+  const [sites, setSites] = useState(
+    settings.webSignIn?.sites.join(", ") ?? "",
+  );
   const [mssMode, setMssMode] = useState(mssfix?.mode ?? "payload");
   const ciphers = legacyCrypto
     ? [...DATA_CIPHERS, ...LEGACY_CIPHERS]
@@ -132,6 +140,32 @@ export function OpenVpnAdvancedFields({
               onChange={(basic) => changeSignIn(basic ? "basic" : "digest")}
             />
           </div>
+        )}
+        {(webSignIn || hadWebSignIn) && (
+          <div className="sm:col-span-6">
+            <CheckRow
+              label="Web sign-in"
+              checked={settings.webSignIn !== null}
+              onChange={(on) =>
+                set({ webSignIn: on ? { sites: settingsList(sites) } : null })
+              }
+            />
+          </div>
+        )}
+        {settings.webSignIn && (
+          <TextField
+            className="sm:col-span-6"
+            label="Sign-in sites"
+            value={sites}
+            placeholder="example.com, *.example.com"
+            maxLength={4096}
+            description="While you sign in, every program can reach these sites outside the VPN."
+            error={errors.webSignIn}
+            onChange={(text) => {
+              setSites(text);
+              set({ webSignIn: { sites: settingsList(text) } });
+            }}
+          />
         )}
         <TextField
           className="sm:col-span-4"
@@ -348,6 +382,8 @@ function TextField({
   label,
   value,
   placeholder,
+  maxLength = 300,
+  description,
   error,
   className,
   onChange,
@@ -355,12 +391,19 @@ function TextField({
   label: string;
   value: string;
   placeholder: string;
+  maxLength?: number;
+  description?: string;
   error?: string;
   className: string;
   onChange: (value: string) => void;
 }) {
   return (
-    <FormField label={label} error={error} className={className}>
+    <FormField
+      label={label}
+      description={description}
+      error={error}
+      className={className}
+    >
       {(id, refused) => (
         <Input
           id={id}
@@ -368,7 +411,7 @@ function TextField({
           className="font-mono text-[13px]"
           value={value}
           placeholder={placeholder}
-          maxLength={300}
+          maxLength={maxLength}
           spellCheck={false}
           onChange={(event) => onChange(event.target.value)}
         />

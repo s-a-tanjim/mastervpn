@@ -364,6 +364,8 @@ export function candidateTag(
       return "Keychain locked";
     case "damaged":
       return "Import again";
+    case "signInNeeded":
+      return "Sign-in needed";
   }
   return status?.controllerReachable &&
     !status.supportedProtocols.includes(protocol)

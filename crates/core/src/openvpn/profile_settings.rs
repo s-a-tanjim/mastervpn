@@ -19,7 +19,7 @@ impl OpenVpnProfile {
     /// Replace the editable options. Authentication material and every other
     /// option stay, and the result is reparsed through the allowlist used for
     /// imports. Legacy algorithms need the consent given at import; choosing
-    /// Basic proxy sign-in is itself the consent to it.
+    /// Basic proxy sign-in or web sign-in is itself the consent to it.
     pub fn with_settings(&self, settings: &OpenVpnSettings) -> Result<Self, ImportError> {
         if !(1..=8).contains(&settings.remotes.len()) {
             return Err(ImportError::new("Use one to eight servers."));
@@ -61,14 +61,15 @@ impl OpenVpnProfile {
                     .proxy
                     .as_ref()
                     .is_some_and(|proxy| proxy.sign_in == ProxySignIn::Basic),
+                web_sign_in: settings.advanced.web_sign_in.clone(),
             },
         )
         // The user sees fields, not these lines. The servers are the first ones.
         .map_err(|error| ImportError {
-            field: match (error.line, error.option) {
+            field: error.field.or(match (error.line, error.option) {
                 (Some(line), Some("remote")) => Some(SettingsField::Server(line as u32 - 1)),
                 (_, option) => option.and_then(tunables::field),
-            },
+            }),
             ..ImportError::new(error.message)
         })
     }

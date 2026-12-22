@@ -18,7 +18,7 @@ mod vici;
 pub use dns::{dns_answer, dns_query};
 pub use host_edit::host_edit;
 pub use ipc::{ipc_reply, ipc_request};
-pub use openvpn_engine::{openvpn_records, openvpn_tun_offer};
+pub use openvpn_engine::{openvpn_records, openvpn_sign_in, openvpn_tun_offer};
 pub use ppp::ppp_link;
 pub use pptp::{pptp_control, pptp_packet, pptp_session};
 pub use profiles::{
@@ -64,6 +64,7 @@ targets! {
     ipc_request: 4 + mastervpn_ipc::frame::MAX_MESSAGE_BYTES + 1,
     openvpn_profile: PROFILE,
     openvpn_records: 1100,
+    openvpn_sign_in: 4096,
     openvpn_tun_offer: 16 * 1024,
     other_vpns: 16 * 1024,
     ppp_link: 8192,

@@ -93,6 +93,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "openvpn_sign_in"
+path = "fuzz_targets/openvpn_sign_in.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "openvpn_tun_offer"
 path = "fuzz_targets/openvpn_tun_offer.rs"
 test = false

@@ -3,7 +3,7 @@
 use super::{
     Backend, EngineError,
     backend::LinuxBackend,
-    firewall::GuardPolicy,
+    firewall::{Firewall, GuardPolicy},
     journal::{Journal, SessionOwner},
     lab, routing,
 };
@@ -11,7 +11,7 @@ use mastervpn_core::{
     connection::ProfileRef,
     openvpn::{
         TunPlan,
-        abi::{AuthOffer, Snapshot, TransportOffer, TunOffer},
+        abi::{AuthOffer, SignInOffer, Snapshot, TransportOffer, TunOffer},
         observation::{EngineObservation, EnginePhase},
         remote::TransportTarget,
         transport::TransportReview,
@@ -49,6 +49,8 @@ pub trait TransportEngine {
     fn transport_offer(&mut self) -> Result<TransportOffer, EngineError>;
     /// Persistent authentication metadata, including after socket/TUN offers close.
     fn auth_offer(&mut self) -> Result<AuthOffer, EngineError>;
+    /// The server's request for a web sign-in while it holds the attempt.
+    fn sign_in_offer(&mut self) -> Result<SignInOffer, EngineError>;
     fn approve_transport(&mut self, generation: u64, mark: u32) -> Result<(), EngineError>;
     /// Read the persistent cause on this same owner, including after an offer closes.
     fn failure(

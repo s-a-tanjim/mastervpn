@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn mvp_ovpn_create(
         data: *const u8,
         size: usize,
+        flags: u32,
         info: *mut ProfileInfo,
         out: *mut *mut c_void,
     ) -> i32;
@@ -53,7 +54,7 @@ impl Session {
         let mut handle = std::ptr::null_mut();
         // Buffers and out parameters stay alive for this call. Success transfers ownership.
         assert_eq!(
-            unsafe { mvp_ovpn_create(bytes.as_ptr(), bytes.len(), &mut info, &mut handle) },
+            unsafe { mvp_ovpn_create(bytes.as_ptr(), bytes.len(), 0, &mut info, &mut handle) },
             0
         );
         bytes.fill(0);

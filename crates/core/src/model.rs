@@ -25,6 +25,10 @@ pub struct ProfileSummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub random_server: bool,
+    /// OpenVPN only: the user allowed web sign-in for this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub web_sign_in: Option<OpenVpnWebSignIn>,
 }
 
 /// The proxy looks the VPN server's name up; this computer never does.
@@ -76,6 +80,8 @@ pub enum ControllerFeature {
     DnsRoutes,
     /// Editing this computer's own connections (`host_edit`).
     HostNetwork,
+    /// Signing in at the server's web page before an OpenVPN tunnel is up.
+    WebSignIn,
 }
 
 impl ControllerFeature {
@@ -88,6 +94,7 @@ impl ControllerFeature {
         Self::OtherVpns,
         Self::DnsRoutes,
         Self::HostNetwork,
+        Self::WebSignIn,
     ];
     /// The options a connect request can carry.
     pub const CONNECTION: &'static [Self] = &[
@@ -97,6 +104,7 @@ impl ControllerFeature {
         Self::DnsServers,
         Self::OtherVpns,
         Self::DnsRoutes,
+        Self::WebSignIn,
     ];
 }
 
@@ -228,6 +236,16 @@ pub struct OpenVpnAdvanced {
     /// Reconnect after this long without a packet, whatever the server asks.
     pub silence_seconds: Option<u32>,
     pub push_peer_info: bool,
+    /// Absent refuses a server that asks for web sign-in.
+    pub web_sign_in: Option<OpenVpnWebSignIn>,
+}
+
+/// What signing in at a web page may use while the server holds the attempt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnWebSignIn {
+    /// The provider's sites, as `example.com` or `*.example.com`.
+    pub sites: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -354,6 +372,7 @@ pub enum SettingsField {
     RenegotiateSeconds,
     ConnectTimeoutSeconds,
     SilenceSeconds,
+    WebSignIn,
 }
 
 /// Why an edit was refused; without a field, for the profile as a whole.
@@ -659,7 +678,7 @@ pub enum MaterialKind {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ImportStep {
     Ready {
-        preview: ImportPreview,
+        preview: Box<ImportPreview>,
     },
     NeedsMaterial {
         token: String,
@@ -752,6 +771,8 @@ pub enum AutoConnectBlock {
     /// Kept for this run of the app only.
     SessionOnly,
     PasswordNotSaved,
+    /// The profile allows web sign-in, which takes the user each time.
+    SignInNeeded,
     /// This computer cannot run the profile.
     Unsupported,
     /// The keychain did not return the profile or its sign-in.

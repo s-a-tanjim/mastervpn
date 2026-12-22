@@ -45,9 +45,11 @@ Checked by the [import parser](openvpn-import.md#accepted-configuration) on save
 | Push peer info | Off by default. See [client details](openvpn-import.md#client-details) |
 | MTU discovery | Not possible: not in Core |
 
+Not in NetworkManager: [**Web sign-in**](openvpn-import.md#web-sign-in) and its sites.
+
 ## Revisions
 
-Each import starts at revision 1. A save must name the current revision and increments it; a stale editor must reopen. Rename does not change the revision.
+Each import starts at revision 1. A save must name the current revision and increments it; a stale editor must reopen. Rename, and a sign-in site added while connecting, do not change the revision.
 
 Connect sends the saved revision to the controller, which keeps that configuration for the session and its retries. Editing or deleting the profile does not affect the active session. When the saved revision is newer, the overview shows "Connected with older settings. Reconnect to apply the saved ones."
 

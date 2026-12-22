@@ -124,7 +124,19 @@ static void check_failure_projection() {
     mvp_ovpn pending; pending.snapshot.phase = MVP_RUNNING;
     send(pending, AUTH_PENDING);
     status.status.clear(); pending.finish_status(status);
-    CHECK(read(pending).failure == MVP_FAILURE_UNSUPPORTED);
+    CHECK(read(pending).failure == MVP_FAILURE_SIGN_IN_ENDED);
+    mvp_ovpn slow; slow.snapshot.phase = MVP_RUNNING;
+    send(slow, AUTH_PENDING); send(slow, CONNECTION_TIMEOUT);
+    status.status = "CONNECTION_TIMEOUT"; slow.finish_status(status);
+    CHECK(read(slow).failure == MVP_FAILURE_SIGN_IN_TIMEOUT);
+    mvp_ovpn refused; refused.snapshot.phase = MVP_RUNNING;
+    send(refused, AUTH_PENDING); send(refused, AUTH_FAILED);
+    CHECK(read(refused).failure == MVP_FAILURE_AUTHENTICATION);
+    mvp_ovpn signed_in; signed_in.snapshot.phase = MVP_RUNNING;
+    send(signed_in, AUTH_PENDING);
+    CHECK(signed_in.tun_builder_new());
+    send(signed_in, TRANSPORT_ERROR);
+    CHECK(read(signed_in).failure == MVP_FAILURE_TRANSPORT);
     // Cancellation wins before late callback errors can invent another cause.
     for (unsigned n = 0; n < 20; ++n) {
         mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;

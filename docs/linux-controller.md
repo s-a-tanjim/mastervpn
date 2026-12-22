@@ -53,7 +53,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (33). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (34). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -64,17 +64,18 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (33). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":33,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":34,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
-- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
+- Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`, `webSignIn`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
 - The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)).
 - `setLockdown {enabled, allowLan}` and `pauseLockdown {seconds}` (≤300; 0 ends a pause) are authorized like Connect and reply with the snapshot.
 - `hostNetwork {request}` ([requests](host-network.md)): `state`, `unlock`, `lock`, `preview {connections}`, `apply {review}`, `keep {change}`, `revert {change}`, `restoreOriginal`. Replies with `hostNetwork`, or `hostPreview` for a preview; the client waits 6 s.
 - Connect replies with a `preparing` snapshot; poll Status. The same profile and revision returns the pinned session; another gets `busy`. After a timeout, read Status before retrying.
 - `authentication` returns the prompt (≤1024 bytes) and the time left of a fixed 2-minute deadline; `answerAuthentication` takes ≤4096 bytes, no NUL, and acknowledges repeats without resending. Prompts and answers never reach Status, logs or journals.
+- `openSignIn {sessionId, host, approve}` opens the [sign-in window](#web-sign-in) and returns the page's address, which is never in Status, logs or journals. It names the host that Status showed; one the profile does not list needs `approve`.
 - `logs`: 2,000 records kept, ≤500 or 128 KiB per reply, also on stderr with syslog priorities (`journalctl -u mastervpn -p warning`). No secrets.
 
-Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`, `administratorRequired`, `locked`, `staleReview`, `invalidHostChange`, `hostChangePending`, `hostChangeFailed`.
+Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `invalidProfile`, `busy`, `staleSession`, `staleChallenge`, `signInNotApproved`, `challengeExpired`, `invalidAuthenticationResponse`, `recoveryRequired`, `rateLimited`, `administratorRequired`, `locked`, `staleReview`, `invalidHostChange`, `hostChangePending`, `hostChangeFailed`.
 
 ## Engines
 
@@ -201,7 +202,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 ## OpenVPN engine
 
-`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 14 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
+`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 15 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
 
 - **Pin**: [3.11.8](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, archive SHA-256 `522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef`.
 - **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) hash-checks five headers and writes patched copies to the build directory. A changed hash stops the build; rebuild with `--clean-first` after adding one.
@@ -211,7 +212,7 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
   - `hwaddr.hpp`: returns no hardware address, so `push-peer-info` cannot send one.
   - `unicode.hpp`: fixes a heap over-read in `utf8_length()` on truncated UTF-8, found by fuzzing.
 - **Boundary**: no C++ objects, exceptions or free text cross it. Sockets and the TUN descriptor are approved by the host only after it verifies the guard, routes and DNS; the TUN is raw-IP, single-queue, non-persistent.
-- **Authentication**: password and certificates; static challenges (session not retried); dynamic CRV1 under the kept guard, continued on a fresh handle without resending the password. `AUTH_PENDING` fails as `unsupportedConfiguration`.
+- **Authentication**: password and certificates; static challenges (session not retried); dynamic CRV1 under the kept guard, continued on a fresh handle without resending the password. `AUTH_PENDING`: [web sign-in](#web-sign-in).
 
 | Native failure | Code | Retried |
 |---|---|---|
@@ -219,8 +220,19 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 | Proxy unreachable / server changed its settings | `proxyUnreachable` / `serverSettingsChanged` | Yes; the latter at once, up to three times a session |
 | Proxy sign-in / proxy refusal | `proxyAuthenticationRejected` / `proxyRefused` | No |
 | Credentials / certificate | `authenticationRejected` / `certificateRejected` | No |
+| Web sign-in | `signInDisabled`, `signInUnsupported`, `signInPageRefused`, `signInTimedOut`, `signInRejected` | No |
 | Setting / host policy | `unsupportedConfiguration` / `policyVerificationFailed` | No |
 | Other | `engineFailed` | No |
+
+### Web sign-in
+
+A profile that allows it announces `IV_SSO=webauth,openurl`. On `AUTH_PENDING` the session waits up to 10 s for the page, which `crates/core/src/openvpn/web_sign_in.rs` checks, then shows its host in Status until `openSignIn` (`openvpn/session/web_sign_in.rs`).
+
+- **Window** (`wireguard/sign_in.rs`): one transaction replaces the session's table with the same rules plus passes for TCP 443 to the sites' addresses and for port 53 to the network's DNS servers, the latter only for root's sockets with the session mark. The passes come after the drops for other VPNs. Under lockdown the session's own guard decides, as in any session.
+- **Names**: a temporary TUN link `mvpw…` (192.0.0.8, no routes) holds systemd-resolved's routing domains for the sites. Its resolver (`names/sign_in.rs`) asks this network's DNS servers for the listed names only and adds an address to the guard before it answers; other names get SERVFAIL. Domains the local network advertises below a listed site go on this link too, since resolved asks only the longest match. Private and local addresses are dropped, and a name another VPN claims stays with that VPN.
+- **End**: the ordinary guard is installed and verified before the tunnel is negotiated, and after a failure, timeout or Disconnect. The window is never journaled: its elements also carry a kernel timeout, and a controller that starts after a crash replaces a leftover table.
+- **Limits**: 512 addresses. It needs a DNS server on a network link, and fails with systemd-resolved's `DNSSEC=yes`.
+- After the sign-in Core renews keys with the server's `auth-token`; without one the server asks again on the next connection.
 
 Push allowlist ([`push_policy.hpp`](../experiments/openvpn/push_policy.hpp)); anything else halts the session. `PUSH_UPDATE` ends the attempt, and the retry fetches the new settings:
 
@@ -259,7 +271,7 @@ cargo build -p mastervpn-service --locked
 |---|---|
 | `controller-smoke.py <service>` | IPC and authorization only |
 | `wireguard-smoke.sh [service] [tests]` | WireGuard routes, guard, DNS leaks, retry, recovery, IPC, domain rules (`MASTERVPN_SMOKE_ONLY=domains`), desktop (`MASTERVPN_DESKTOP`) |
-| `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules, profile options and HTTP proxy (`MASTERVPN_SMOKE_ONLY=advanced`) |
+| `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules, profile options and HTTP proxy (`MASTERVPN_SMOKE_ONLY=advanced`), web sign-in (`MASTERVPN_SMOKE_ONLY=sign-in`; its lockdown case needs a service built with `openvpn-native`) |
 | `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
 | `host-network-smoke.py run`, then `arm-reboot`, `after-reboot` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
 | `remote-access-smoke.py` with `remote-access-peer.sh up` | Every protocol against servers in namespaces: leaks, split DNS, a NAT router, changing uplinks, a frozen controller ([cases](remote-access.md#qualification)) |

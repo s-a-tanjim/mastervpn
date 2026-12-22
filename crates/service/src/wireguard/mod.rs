@@ -16,6 +16,7 @@ pub(crate) mod process;
 pub(crate) mod remote;
 mod routing;
 mod session;
+mod sign_in;
 mod stats;
 pub use deployment::Deployment;
 pub(crate) use dns::changes::Monitor as ResolverMonitor;

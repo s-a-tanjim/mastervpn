@@ -643,6 +643,7 @@ fn stored_legacy_source_loads_only_with_the_records_consent() {
     const LEGACY: Consents = Consents {
         legacy_crypto: true,
         proxy_basic_auth: false,
+        web_sign_in: None,
     };
     let fixture = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
     let legacy = format!("cipher AES-256-CBC\n{fixture}");
@@ -729,6 +730,7 @@ fn proxied(directives: &str, basic: bool) -> ImportedProfile {
     let consents = Consents {
         legacy_crypto: false,
         proxy_basic_auth: basic,
+        web_sign_in: None,
     };
     parse_import_with(source.into(), consents).unwrap()
 }
@@ -894,4 +896,36 @@ fn windows_logins_of_any_script_fit_wherever_they_fitted_as_utf16() {
         assert_eq!(decoded.map_or(stored, |text| text.to_string()), secret);
     }
     entry.delete_credential().unwrap();
+}
+
+#[test]
+fn an_approved_sign_in_site_joins_a_stored_profile_that_allows_web_sign_in() {
+    use mastervpn_core::{import::parse_import_with, model::OpenVpnWebSignIn};
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    let source = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
+    let consents = |sites: Option<&[&str]>| Consents {
+        web_sign_in: sites.map(|sites| OpenVpnWebSignIn {
+            sites: sites.iter().map(ToString::to_string).collect(),
+        }),
+        ..Consents::default()
+    };
+    let parse = |sites| parse_import_with(source.to_owned().into(), consents(sites)).unwrap();
+    let on = store.save("On", &parse(Some(&[])), true).unwrap();
+    for host in ["login.example.com", "a.example.com", "login.example.com"] {
+        store.approve_sign_in(&on.id, host).unwrap();
+    }
+    let loaded = store.load(&on.id).unwrap().record;
+    assert_eq!(loaded.revision, on.revision);
+    let sites = loaded.summary.web_sign_in.unwrap().sites;
+    assert_eq!(sites, ["a.example.com", "login.example.com"]);
+    assert!(store.approve_sign_in(&on.id, "192.0.2.1").is_err());
+
+    let off = store.save("Off", &parse(None), true).unwrap();
+    assert!(store.approve_sign_in(&off.id, "login.example.com").is_err());
+    let names: Vec<String> = (0..16).map(|n| format!("n{n}.example.com")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let full = store.save("Full", &parse(Some(&names)), true).unwrap();
+    assert!(store.approve_sign_in(&full.id, "more.example.com").is_err());
+    assert!(store.load(&full.id).is_ok());
 }

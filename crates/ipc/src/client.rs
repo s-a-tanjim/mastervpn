@@ -41,6 +41,8 @@ pub enum ClientError {
     ChallengeExpired,
     #[error("The authentication response is missing or exceeds its allowed format or length.")]
     InvalidAuthenticationResponse,
+    #[error("Approve the sign-in page's site first.")]
+    SignInNotApproved,
     #[error("Restore the saved session before connecting.")]
     RecoveryRequired,
     #[error("Too many connection requests. Wait briefly before retrying.")]
@@ -91,6 +93,7 @@ fn validate_response(response: Response, request_id: u64) -> Result<Reply, Clien
         ErrorCode::StaleChallenge => ClientError::StaleChallenge,
         ErrorCode::ChallengeExpired => ClientError::ChallengeExpired,
         ErrorCode::InvalidAuthenticationResponse => ClientError::InvalidAuthenticationResponse,
+        ErrorCode::SignInNotApproved => ClientError::SignInNotApproved,
         ErrorCode::RecoveryRequired => ClientError::RecoveryRequired,
         ErrorCode::RateLimited => ClientError::RateLimited,
         ErrorCode::AdministratorRequired => ClientError::AdministratorRequired,
@@ -110,7 +113,10 @@ pub async fn request(command: Command) -> Result<ControllerStatus, ClientError> 
     // Reject an accidental private query through the status/diagnostics interface.
     if matches!(
         command,
-        Command::Authentication { .. } | Command::Logs { .. } | Command::HostNetwork { .. }
+        Command::Authentication { .. }
+            | Command::OpenSignIn { .. }
+            | Command::Logs { .. }
+            | Command::HostNetwork { .. }
     ) {
         return Err(ClientError::InvalidResponse);
     }
@@ -128,6 +134,24 @@ pub async fn authentication(
     })
     .await?;
     validate_authentication(reply, &session_id)
+}
+
+/// The address of the sign-in page on `host`, once the controller has let its
+/// sites through.
+pub async fn open_sign_in(
+    session_id: String,
+    host: String,
+    approve: bool,
+) -> Result<zeroize::Zeroizing<String>, ClientError> {
+    let command = Command::OpenSignIn {
+        session_id,
+        host,
+        approve,
+    };
+    match exchange(command).await? {
+        Reply::SignIn(page) => Ok(page.url),
+        _ => Err(ClientError::InvalidResponse),
+    }
 }
 
 /// The controller's log records after `after`.
@@ -172,12 +196,12 @@ fn validate_authentication(
 }
 
 /// How long to wait for the reply. NetworkManager answers before a change of
-/// this computer's connections is, so those outlast the controller's own
-/// limit for a request.
+/// this computer's connections is, and a sign-in page is let through the guard
+/// first, so those outlast the controller's own limit for a request.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn deadline(command: &Command) -> Duration {
     match command {
-        Command::HostNetwork { .. } => Duration::from_secs(6),
+        Command::HostNetwork { .. } | Command::OpenSignIn { .. } => Duration::from_secs(6),
         _ => Duration::from_secs(if cfg!(windows) { 3 } else { 2 }),
     }
 }

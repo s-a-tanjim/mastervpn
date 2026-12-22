@@ -21,6 +21,7 @@ fn profile(id: u128, protocol: Protocol) -> ProfileRecord {
             warnings: vec![],
             legacy_crypto: false,
             proxy: None,
+            web_sign_in: None,
             random_server: false,
         },
     }

@@ -16,7 +16,7 @@ void run(const std::string &input) {
 void accepted(const std::string &input, bool challenge) {
     mvp_profile_info info{};
     mvp_ovpn *client = nullptr;
-    require(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(input.data()), input.size(), &info, &client) == MVP_OK);
+    require(mvp_ovpn_create(reinterpret_cast<const uint8_t *>(input.data()), input.size(), 0, &info, &client) == MVP_OK);
     require(client && info.requires_password && bool(info.static_challenge) == challenge);
     require(mvp_ovpn_destroy(client) == MVP_OK);
     run(input);

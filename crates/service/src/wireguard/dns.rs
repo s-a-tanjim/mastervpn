@@ -89,7 +89,9 @@ pub(super) enum Change {
     Servers(Vec<IpAddr>),
     /// The root and these route-only domains (see `routing_domains`).
     Domains(Vec<String>),
-    DefaultRoute,
+    /// Only these route-only domains, without the root.
+    Names(Vec<String>),
+    DefaultRoute(bool),
     Llmnr,
     Mdns,
     Revert,
@@ -103,17 +105,12 @@ pub(super) trait Resolver {
     async fn change(&self, index: u32, change: Change) -> Result<(), EngineError>;
 }
 
-/// `lan`: the links to local networks. Their domains go on the tunnel's link
-/// after `extra`.
-pub(super) async fn apply(
+/// Waits until the resolver knows a new link, which must have no settings yet.
+async fn pristine(
     resolver: &impl Resolver,
     index: u32,
-    lan: &[u32],
-    plan: &DnsPlan,
-    extra: &[String],
     cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
-    let extra = [extra, &resolver.context(index, lan).await?].concat();
     let deadline = tokio::time::Instant::now() + DEADLINE;
     let state = loop {
         if *cancellation.borrow() {
@@ -130,11 +127,26 @@ pub(super) async fn apply(
     if !state.pristine() || state.tls != "no" {
         return Err(EngineError::DnsConflict);
     }
+    Ok(())
+}
+
+/// `lan`: the links to local networks. Their domains go on the tunnel's link
+/// after `extra`.
+pub(super) async fn apply(
+    resolver: &impl Resolver,
+    index: u32,
+    lan: &[u32],
+    plan: &DnsPlan,
+    extra: &[String],
+    cancellation: &watch::Receiver<bool>,
+) -> Result<(), EngineError> {
+    let extra = [extra, &resolver.context(index, lan).await?].concat();
+    pristine(resolver, index, cancellation).await?;
     for change in [
         Change::Llmnr,
         Change::Mdns,
         Change::Servers(plan.servers().to_vec()),
-        Change::DefaultRoute,
+        Change::DefaultRoute(true),
         Change::Domains(extra.clone()),
     ] {
         // A cancellation never abandons a sent mutation while its reply is pending.
@@ -144,6 +156,29 @@ pub(super) async fn apply(
         resolver.change(index, change).await?;
     }
     verify(resolver, index, lan, plan, &extra).await
+}
+
+/// Sends lookups under `names`, and no others, to `server` through a link made
+/// for that; the settings go with the link.
+pub(super) async fn apply_names(
+    resolver: &impl Resolver,
+    index: u32,
+    server: IpAddr,
+    mut names: Vec<String>,
+    cancellation: &watch::Receiver<bool>,
+) -> Result<(), EngineError> {
+    names.truncate(MAX_LINK_DOMAINS);
+    pristine(resolver, index, cancellation).await?;
+    for change in [
+        Change::Llmnr,
+        Change::Mdns,
+        Change::DefaultRoute(false),
+        Change::Names(names),
+        Change::Servers(vec![server]),
+    ] {
+        resolver.change(index, change).await?;
+    }
+    Ok(())
 }
 
 /// Checks the link. When only its routing domains differ, because this
@@ -656,7 +691,12 @@ impl Resolver for Resolved {
                         .collect();
                     manager.call("SetLinkDomains", &(index, domains)).await
                 }
-                Change::DefaultRoute => manager.call("SetLinkDefaultRoute", &(index, true)).await,
+                Change::Names(names) => {
+                    let domains: Vec<(&str, bool)> =
+                        names.iter().map(|name| (name.as_str(), true)).collect();
+                    manager.call("SetLinkDomains", &(index, domains)).await
+                }
+                Change::DefaultRoute(on) => manager.call("SetLinkDefaultRoute", &(index, on)).await,
                 Change::Llmnr => manager.call("SetLinkLLMNR", &(index, "no")).await,
                 Change::Mdns => manager.call("SetLinkMulticastDNS", &(index, "no")).await,
                 Change::Revert => manager.call("RevertLink", &(index,)).await,

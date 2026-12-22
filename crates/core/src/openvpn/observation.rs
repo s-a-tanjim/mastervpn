@@ -48,6 +48,8 @@ impl EngineObservation {
             9 => Some(FailureCode::ProxyAuthenticationRejected),
             10 => Some(FailureCode::ProxyRefused),
             11 => Some(FailureCode::ServerSettingsChanged),
+            12 => Some(FailureCode::SignInTimedOut),
+            13 => Some(FailureCode::SignInRejected),
             _ => return Err(ObservationError),
         };
         if value.event > 6
@@ -114,6 +116,8 @@ mod tests {
             FailureCode::ProxyAuthenticationRejected,
             FailureCode::ProxyRefused,
             FailureCode::ServerSettingsChanged,
+            FailureCode::SignInTimedOut,
+            FailureCode::SignInRejected,
         ];
         for (index, expected) in causes.into_iter().enumerate() {
             for phase in [1, 2, 3, 4] {
@@ -132,7 +136,7 @@ mod tests {
         for value in [
             Snapshot {
                 phase: 1,
-                failure: 12,
+                failure: 14,
                 ..Default::default()
             },
             Snapshot {

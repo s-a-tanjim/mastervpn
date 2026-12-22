@@ -7,11 +7,11 @@ use mastervpn_core::host_edit::{HostConnectionChange, HostEditPreview, HostEditS
 pub use mastervpn_core::model::ControllerFeature;
 pub use mastervpn_core::model::DnsChoice;
 pub use mastervpn_core::model::LockdownStatus;
-use mastervpn_core::model::ReadinessCheck;
+use mastervpn_core::model::{OpenVpnWebSignIn, ReadinessCheck};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 33;
+pub const PROTOCOL_VERSION: u16 = 34;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -93,6 +93,15 @@ pub enum Command {
         session_id: String,
         challenge_id: String,
         response: Zeroizing<String>,
+    },
+    /// The user asks to open the web sign-in page the server waits for, on the
+    /// host Status names. Its sites become reachable outside the tunnel until
+    /// the sign-in ends.
+    OpenSignIn {
+        session_id: String,
+        host: String,
+        /// The user approved this host, which the profile's sites do not cover.
+        approve: bool,
     },
     /// The controller's log records after the cursor `after`, or from the
     /// oldest one kept. Authorized like a networking command: records may
@@ -193,6 +202,9 @@ pub struct OpenVpnInput {
     /// The user's stored per-profile consent to Basic sign-in at its proxy.
     #[serde(default)]
     pub allow_proxy_basic: bool,
+    /// The user's stored per-profile consent to sign in at a web page.
+    #[serde(default)]
+    pub web_sign_in: Option<OpenVpnWebSignIn>,
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
@@ -266,9 +278,17 @@ pub struct Response {
 pub enum Reply {
     Status(Box<ControllerStatus>),
     Authentication(mastervpn_core::model::AuthenticationPrompt),
+    /// The web sign-in page, which can carry a one-time code.
+    SignIn(SignInUrl),
     Logs(mastervpn_core::logs::LogBatch),
     HostNetwork(Box<HostEditState>),
     HostPreview(Box<HostEditPreview>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInUrl {
+    pub url: Zeroizing<String>,
 }
 
 impl Reply {
@@ -276,6 +296,7 @@ impl Reply {
         match self {
             Self::Status(status) => Some(*status),
             Self::Authentication(_)
+            | Self::SignIn(_)
             | Self::Logs(_)
             | Self::HostNetwork(_)
             | Self::HostPreview(_) => None,
@@ -306,14 +327,18 @@ pub struct ControllerStatus {
 }
 
 /// The features a connect request needs: name rules only when it lists names,
-/// each DNS option only when it is turned on, and other VPNs only when it
-/// keeps any reachable.
+/// each DNS option only when it is turned on, other VPNs only when it keeps
+/// any reachable, and web sign-in only when the profile allows it.
 pub fn required_features(
     domains: Option<&DomainSelection>,
     dns: Option<&DnsChoice>,
     other_vpns: &[String],
+    web_sign_in: bool,
 ) -> Vec<ControllerFeature> {
     let mut needed = Vec::new();
+    if web_sign_in {
+        needed.push(ControllerFeature::WebSignIn);
+    }
     if !other_vpns.is_empty() {
         needed.push(ControllerFeature::OtherVpns);
     }
@@ -352,6 +377,9 @@ pub enum ErrorCode {
     StaleChallenge,
     ChallengeExpired,
     InvalidAuthenticationResponse,
+    /// The profile's sites do not cover the sign-in page's host, and the user
+    /// has not approved it.
+    SignInNotApproved,
     RecoveryRequired,
     RateLimited,
     /// Editing this computer's connections needs an administrator who sits
@@ -378,7 +406,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            required_features(Some(&names), None, &[]),
+            required_features(Some(&names), None, &[], false),
             [ControllerFeature::NameRules]
         );
         let choice = |split, block_app_dns, servers: &[&str]| DnsChoice {
@@ -388,15 +416,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            required_features(None, Some(&choice(true, false, &[])), &[]),
+            required_features(None, Some(&choice(true, false, &[])), &[], false),
             [ControllerFeature::SplitDns]
         );
         assert_eq!(
-            required_features(None, Some(&choice(false, true, &[])), &[]),
+            required_features(None, Some(&choice(false, true, &[])), &[], false),
             [ControllerFeature::BlockAppDns]
         );
         assert_eq!(
-            required_features(None, Some(&choice(false, false, &["192.0.2.53"])), &[]),
+            required_features(
+                None,
+                Some(&choice(false, false, &["192.0.2.53"])),
+                &[],
+                false
+            ),
             [ControllerFeature::DnsServers]
         );
         let resolver = mastervpn_core::model::DnsResolver {
@@ -423,7 +456,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                required_features(None, Some(&routes), &[]),
+                required_features(None, Some(&routes), &[], false),
                 [ControllerFeature::DnsRoutes]
             );
         }
@@ -431,11 +464,18 @@ mod tests {
             fixed: vec!["198.51.100.0/24".into()],
             ..Default::default()
         };
-        assert!(required_features(Some(&fixed), Some(&choice(false, false, &[])), &[]).is_empty());
-        assert!(required_features(None, None, &[]).is_empty());
+        assert!(
+            required_features(Some(&fixed), Some(&choice(false, false, &[])), &[], false)
+                .is_empty()
+        );
+        assert!(required_features(None, None, &[], false).is_empty());
         assert_eq!(
-            required_features(None, None, &["wg0".into()]),
+            required_features(None, None, &["wg0".into()], false),
             [ControllerFeature::OtherVpns]
+        );
+        assert_eq!(
+            required_features(None, None, &[], true),
+            [ControllerFeature::WebSignIn]
         );
     }
 }

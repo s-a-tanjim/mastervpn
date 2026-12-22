@@ -388,6 +388,7 @@ async function desktopFixture(
                           connectTimeoutSeconds: null,
                           silenceSeconds: null,
                           pushPeerInfo: false,
+                          webSignIn: null,
                         },
                       }
                     : {

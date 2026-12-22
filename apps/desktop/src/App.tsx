@@ -60,6 +60,7 @@ import type {
   WireGuardConnectionOptions,
   ProfileRecord,
   ProfileSettings,
+  WebSignInStatus,
 } from "./bindings/models";
 import { OpenVpnConnect } from "./OpenVpnConnect";
 import { RemoteAccessConnect } from "./RemoteAccessConnect";
@@ -162,6 +163,7 @@ export function App() {
   const [credentialCleanup, setCredentialCleanup] = useState(false);
   const [name, setName] = useState("");
   const [error, setError] = useState("");
+  const [signingIn, setSigningIn] = useState(false);
   const [message, setMessage] = useState("");
   const [profileLoadState, setProfileLoadState] =
     useState<ProfileLoadState>("loading");
@@ -600,6 +602,23 @@ export function App() {
     }
   }
 
+  async function openSignIn({ host, needsApproval }: WebSignInStatus) {
+    const session = status?.connection?.session;
+    if (!session || signingIn) return;
+    setSigningIn(true);
+    setError("");
+    try {
+      await backend.openSignIn(session.id, host, needsApproval);
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSigningIn(false);
+    }
+    void controller.refresh();
+    // The profile now lists an approved host.
+    if (needsApproval) await refreshProfiles();
+  }
+
   async function refreshProfiles() {
     try {
       setProfiles(await backend.profiles());
@@ -857,7 +876,7 @@ export function App() {
                 activeProfile={activeProfile}
                 status={status}
                 history={history}
-                pending={connecting || busy}
+                pending={connecting || busy || signingIn}
                 onConnect={() => void connect()}
                 onDisconnect={() => {
                   const session = status?.connection?.session;
@@ -866,6 +885,7 @@ export function App() {
                 onPauseLockdown={(seconds) =>
                   void controller.pauseLockdown(seconds)
                 }
+                onSignIn={(signIn) => void openSignIn(signIn)}
                 onImport={() => setImporting(true)}
               />
             )}
@@ -1089,6 +1109,7 @@ export function App() {
       {settings && (
         <ProfileEditor
           initial={settings}
+          webSignIn={features.includes("webSignIn")}
           active={
             status?.connection?.session?.profileId === settings.profile.id
           }

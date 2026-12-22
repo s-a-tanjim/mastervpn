@@ -1,7 +1,7 @@
 use mastervpn_core::{
     import::{ImportedProfile, ProfileSource, parse_import_with},
     model::{ProfileRecord, ProfileSummary, Protocol, ProxySummary, StorageMode},
-    openvpn::profile::Consents,
+    openvpn::{profile::Consents, web_sign_in},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -700,6 +700,30 @@ impl<V: CredentialStore> ProfileStore<V> {
             }
         }
         Ok(record)
+    }
+
+    /// Adds the host of a sign-in page the user opened to the profile's sites.
+    /// Nothing the profile connects with changes, so its revision stays.
+    pub fn approve_sign_in(&mut self, id: &str, host: &str) -> Result<(), String> {
+        let mut record = self.record(id)?;
+        let web = record.summary.web_sign_in.as_mut();
+        let web = web.ok_or("Web sign-in is off for this profile.")?;
+        web.sites.push(host.to_owned());
+        let sites = web_sign_in::providers(&web.sites).map_err(|error| error.to_string())?;
+        web.sites = sites.iter().map(ToString::to_string).collect();
+        if let Some((stored, _)) = self.session.get_mut(&record.id) {
+            *stored = record;
+            return Ok(());
+        }
+        let summary = serde_json::to_string(&record.summary)
+            .map_err(|_| "Could not encode profile metadata.")?;
+        self.db
+            .execute(
+                "UPDATE profiles SET summary = ?1 WHERE id = ?2 AND revision = ?3",
+                params![summary, record.id, record.revision],
+            )
+            .map_err(database_error)?;
+        Ok(())
     }
 
     pub fn rename(&mut self, id: &str, name: &str) -> Result<(), String> {

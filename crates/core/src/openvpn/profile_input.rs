@@ -45,7 +45,7 @@ pub(super) fn parse(
     allow_files: bool,
     consents: Consents,
 ) -> Result<OpenVpnDraft, ImportError> {
-    parse_lines(&source, allow_files, consents).map_err(|error| ImportError {
+    parse_lines(&source, allow_files, &consents).map_err(|error| ImportError {
         option: error.line.and_then(|line| option_at(&source, line)),
         ..error
     })
@@ -69,7 +69,7 @@ fn option_at(source: &str, line: usize) -> Option<&'static str> {
 fn parse_lines(
     source: &str,
     allow_files: bool,
-    consents: Consents,
+    consents: &Consents,
 ) -> Result<OpenVpnDraft, ImportError> {
     let allow_legacy = consents.legacy_crypto;
     let cipher = |value: &str| aead(value) || (allow_legacy && legacy_cipher(value).is_some());
@@ -84,6 +84,7 @@ fn parse_lines(
     {
         return Err(ImportError::new("Unsupported control characters."));
     }
+    let web_sign_in = tunables::web_sign_in(consents.web_sign_in.as_ref())?;
     let mut options = BTreeMap::new();
     let mut remotes = Vec::new();
     let mut blocks = BTreeMap::new();
@@ -491,8 +492,12 @@ fn parse_lines(
                 basic_auth: proxy.sign_in() == ProxySignIn::Basic,
             }),
             random_server: options.contains_key("remote-random"),
+            web_sign_in: web_sign_in.clone(),
         },
-        advanced: Box::new(tunables::read(&options, proxy.as_ref())),
+        advanced: Box::new(OpenVpnAdvanced {
+            web_sign_in,
+            ..tunables::read(&options, proxy.as_ref())
+        }),
         proxy,
         source: normalized,
         blocks,

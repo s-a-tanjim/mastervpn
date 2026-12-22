@@ -17,8 +17,9 @@ pub const SESSION_TABLE_MASK: u32 = 0xff00_0000;
 pub const SESSION_PROTOCOL: u8 = 253;
 /// The priority of a session's policy rule.
 pub const SESSION_PRIORITY: u32 = 10_000;
-/// How a session's links begin: WireGuard, OpenVPN, IKEv2 and PPP.
-pub const SESSION_LINKS: [&str; 4] = ["mvpn", "mvpt", "mvpi", "mvpp"];
+/// How a session's links begin: WireGuard, OpenVPN, IKEv2, PPP and the one
+/// that carries the lookups of a web sign-in.
+pub const SESSION_LINKS: [&str; 5] = ["mvpn", "mvpt", "mvpi", "mvpp", "mvpw"];
 /// The network a session's DNS forwarder listens in (127.77.0.0/16).
 pub const FORWARDER_RANGE: [u8; 2] = [127, 77];
 

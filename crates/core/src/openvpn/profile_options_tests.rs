@@ -1,8 +1,8 @@
 use super::*;
 use crate::{
     model::{
-        MssfixMode, OpenVpnMssfix, OpenVpnProxySettings, OpenVpnServerName, ServerNameKind,
-        SettingsField, TlsVersion,
+        MssfixMode, OpenVpnMssfix, OpenVpnProxySettings, OpenVpnServerName, OpenVpnWebSignIn,
+        ServerNameKind, SettingsField, TlsVersion,
     },
     openvpn::selection,
 };
@@ -74,6 +74,9 @@ fn every_advanced_option_round_trips_through_an_edit_and_can_be_cleared() {
         connect_timeout_seconds: Some(20),
         silence_seconds: Some(60),
         push_peer_info: true,
+        web_sign_in: Some(OpenVpnWebSignIn {
+            sites: vec!["*.example.com".into(), "example.net".into()],
+        }),
     };
     let changed = edited(&original, |settings| *settings = advanced.clone()).unwrap();
     assert_eq!(changed.advanced(), &advanced);
@@ -89,7 +92,7 @@ fn every_advanced_option_round_trips_through_an_edit_and_can_be_cleared() {
 fn an_edit_refuses_values_outside_their_bounds_without_echoing_them() {
     let original = import("").unwrap();
     type Change = fn(&mut OpenVpnAdvanced);
-    let refused: [(SettingsField, Change); 17] = [
+    let refused: [(SettingsField, Change); 19] = [
         (SettingsField::TunMtu, |s| s.tun_mtu = Some(1279)),
         (SettingsField::TunMtu, |s| s.tun_mtu = Some(1501)),
         (SettingsField::Mssfix, |s| {
@@ -145,6 +148,16 @@ fn an_edit_refuses_values_outside_their_bounds_without_echoing_them() {
             s.proxy = Some(OpenVpnProxySettings {
                 endpoint: "secret-sentinel\r\n:1".into(),
                 sign_in: ProxySignIn::None,
+            })
+        }),
+        (SettingsField::WebSignIn, |s| {
+            s.web_sign_in = Some(OpenVpnWebSignIn {
+                sites: vec!["secret-sentinel".into()],
+            })
+        }),
+        (SettingsField::WebSignIn, |s| {
+            s.web_sign_in = Some(OpenVpnWebSignIn {
+                sites: (0..17).map(|n| format!("s{n}.example.com")).collect(),
             })
         }),
     ];
@@ -345,6 +358,7 @@ fn basic_proxy_sign_in_needs_the_recorded_consent() {
     let legacy = Consents {
         legacy_crypto: true,
         proxy_basic_auth: false,
+        web_sign_in: None,
     };
     assert!(OpenVpnProfile::parse_with(basic.source().clone(), legacy).is_err());
     let back = edited(&basic, |s| {
@@ -352,6 +366,24 @@ fn basic_proxy_sign_in_needs_the_recorded_consent() {
     })
     .unwrap();
     assert_eq!(back.source(), digest.source());
+}
+
+#[test]
+fn web_sign_in_is_stored_beside_the_profile_and_never_in_it() {
+    let original = import("").unwrap();
+    assert_eq!(original.advanced().web_sign_in, None);
+    let allowed = edited(&original, |s| {
+        s.web_sign_in = Some(OpenVpnWebSignIn {
+            sites: vec!["Login.example.com ".into(), "login.example.com".into()],
+        })
+    })
+    .unwrap();
+    let sites = &allowed.summary().web_sign_in.as_ref().unwrap().sites;
+    assert_eq!(sites, &["login.example.com"]);
+    assert_eq!(allowed.source(), original.source());
+    stored(&allowed);
+    let without = OpenVpnProfile::parse(allowed.source().clone()).unwrap();
+    assert_eq!(without.summary().web_sign_in, None);
 }
 
 #[test]

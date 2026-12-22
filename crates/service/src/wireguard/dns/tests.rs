@@ -124,7 +124,10 @@ impl Resolver for FakeResolver {
                     .map(|name| (name.to_owned(), true))
                     .collect()
             }
-            Change::DefaultRoute => state.default_route = true,
+            Change::Names(names) => {
+                state.domains = names.into_iter().map(|name| (name, true)).collect()
+            }
+            Change::DefaultRoute(on) => state.default_route = on,
             Change::Llmnr => state.llmnr = "no".into(),
             Change::Mdns => state.mdns = "no".into(),
             Change::Revert => *state = empty(),
@@ -134,6 +137,31 @@ impl Resolver for FakeResolver {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn a_sign_in_link_takes_its_names_and_nothing_else() {
+    let resolver = FakeResolver::default();
+    let (_sender, cancellation) = watch::channel(false);
+    let server: IpAddr = "127.77.1.2".parse().unwrap();
+    let names = vec!["login.example.com".to_owned()];
+    apply_names(&resolver, 42, server, names.clone(), &cancellation)
+        .await
+        .unwrap();
+    let state = resolver.state.borrow().clone().unwrap();
+    assert_eq!(state.servers, [server]);
+    assert_eq!(state.domains, [("login.example.com".to_owned(), true)]);
+    assert!(!state.default_route);
+    // The server comes last: it is never asked for anything else.
+    assert!(matches!(
+        resolver.changes.borrow().last(),
+        Some(Change::Servers(_))
+    ));
+    // A link someone else configured is left alone.
+    assert_eq!(
+        apply_names(&resolver, 42, server, names, &cancellation).await,
+        Err(EngineError::DnsConflict)
+    );
 }
 
 #[tokio::test]

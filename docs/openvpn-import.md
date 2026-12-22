@@ -91,6 +91,16 @@ Older OpenVPN and SoftEther servers (many VPN Gate relays) offer only AES-CBC wi
 - Such a profile stores `legacyCrypto: true`, which is the consent record; Connect repeats the warning. A stored source that gains a legacy algorithm without the flag no longer loads.
 - The controller enables Core's CBC data channels only for that session. Server pushes stay AEAD-only.
 
+## Web sign-in
+
+Some servers accept the password or certificate, then hold the connection until the user signs in at a web page. A file cannot say so; **Web sign-in** in the profile's advanced settings allows it, off by default. Linux only.
+
+- **Page:** `WEB_AUTH` with no flags or `external`, or `OPEN_URL`. The address must be `https` on port 443 of a public DNS name, at most 2048 bytes, with no user part, IP address or control characters. Anything else ends the attempt.
+- **Flow:** Overview shows the page's host and the time left. **Open sign-in** opens it in the system browser; nothing opens by itself, also after a retry. The server learns the result from its provider, and the tunnel comes up.
+- **Sites:** the page's host and the profile's *Sign-in sites* (up to 16, `example.com` or `*.example.com`) are reachable outside the VPN until the sign-in ends. Other sites the page loads stay blocked. A host the list does not cover is added to it by pressing **Open sign-in**.
+- **Time:** what the server allows, at most 5 minutes and at most half of *Renew keys*.
+- A profile that allows it does not connect automatically. With an HTTP proxy, only the VPN connection uses the proxy.
+
 ## Storage and editing
 
 The source goes to the system keychain or session memory, metadata to SQLite ([profile settings](profile-settings.md)). Addresses, DNS and routes come from the server; the controller checks every push against the routing the user chose. Editing changes the servers and the [advanced settings](profile-settings.md#openvpn-advanced-settings), which pass the same checks as an import. The sign-in method, certificates and keys need a new import.

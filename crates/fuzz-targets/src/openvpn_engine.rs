@@ -4,12 +4,15 @@ use mastervpn_core::{
     domain::{AutomaticNames, normalize_query_name},
     openvpn::{
         TunPlan,
-        abi::{Address, AuthOffer, Dns, Ip, Route, Snapshot, TransportOffer, TunOffer},
+        abi::{
+            Address, AuthOffer, Dns, Ip, Route, SignInOffer, Snapshot, TransportOffer, TunOffer,
+        },
         auth::{AuthState, AuthStatus},
         observation::EngineObservation,
         profile::OpenVpnProfile,
         remote::TransportTarget,
         transport::{InterfaceReview, NetworkNamespace, TransportReview},
+        web_sign_in::{MAX_URL_BYTES, SignInPage, SignInRequest},
     },
 };
 use std::{net::IpAddr, num::NonZeroU32, sync::LazyLock};
@@ -228,4 +231,34 @@ fn transport(input: &mut Input) -> bool {
         assert_ne!(linux, other);
     }
     linux || other
+}
+
+/// Input: the record of a web sign-in: its state, the seconds the server
+/// holds the attempt, how many bytes more than the text its length claims,
+/// and the server's text.
+pub fn openvpn_sign_in(data: &[u8]) -> bool {
+    let mut input = Input::new(data);
+    let mut offer = SignInOffer {
+        state: u32::from(input.u8()),
+        timeout_seconds: input.u32(),
+        length: u32::from(input.u8()),
+        ..Default::default()
+    };
+    let text = input.take(offer.text.len());
+    offer.text[..text.len()].copy_from_slice(text);
+    offer.length += text.len() as u32;
+    let Ok(SignInRequest::Page { page, .. }) = SignInRequest::read(&offer) else {
+        return false;
+    };
+    // What a browser opens is https to exactly the host that is shown.
+    let (url, host) = (page.url(), page.host());
+    assert!(url.len() <= MAX_URL_BYTES);
+    assert!(url.bytes().all(|byte| byte.is_ascii_graphic()));
+    let rest = url.strip_prefix("https://").unwrap();
+    assert!(rest.strip_prefix(host).unwrap().starts_with('/'));
+    assert_eq!(normalize_query_name(host).as_deref(), Some(host));
+    assert!(host.contains('.') && host.parse::<IpAddr>().is_err());
+    // The desktop reads the address again and gets the same page.
+    assert!(SignInPage::from_url(url).unwrap() == page);
+    true
 }

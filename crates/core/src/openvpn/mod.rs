@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod remote;
 pub mod selection;
 pub mod transport;
+pub mod web_sign_in;
 
 use crate::policy::{DnsPlan, MAX_DESTINATIONS, PolicyError, usable_unicast};
 use abi::{Ip, TunOffer};

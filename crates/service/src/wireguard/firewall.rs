@@ -82,6 +82,10 @@ pub(super) struct GuardPolicy {
     /// tunnel, if anything. Absent in older journals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     other_vpns: Vec<OtherVpn>,
+    /// The guard of an open sign-in window (see `sign_in`). Never journaled:
+    /// recovery always installs the guard without it.
+    #[serde(skip)]
+    sign_in: bool,
 }
 
 /// What an IKEv2, L2TP or PPTP session adds to the guard.
@@ -237,6 +241,7 @@ impl GuardPolicy {
             accounting: true,
             remote: None,
             other_vpns: Vec::new(),
+            sign_in: false,
         };
         policy.validate()?;
         Ok(policy)
@@ -255,6 +260,7 @@ impl GuardPolicy {
             accounting: true,
             remote: None,
             other_vpns: Vec::new(),
+            sign_in: false,
         };
         policy.validate()?;
         Ok(policy)
@@ -282,6 +288,7 @@ impl GuardPolicy {
             accounting: true,
             remote: Some(remote),
             other_vpns: Vec::new(),
+            sign_in: false,
         };
         policy.validate()?;
         Ok(policy)
@@ -484,6 +491,9 @@ impl GuardPolicy {
                 "elem": prefixes.iter().map(|prefix| element(*prefix)).collect::<Vec<_>>()}}),
             );
         }
+        if self.sign_in {
+            objects.extend(sign_in::sets(&table));
+        }
         objects.push(
             json!({"chain": {"family": "inet", "table": table, "name": CHAIN,
                 "type": "filter", "hook": "postrouting", "prio": 300, "policy": "accept"}}),
@@ -606,6 +616,11 @@ impl GuardPolicy {
             for expressions in self.other_vpn_dns_rules(id) {
                 rule("other-vpn-dns", expressions);
             }
+            if self.sign_in {
+                for expressions in sign_in::lookups(id) {
+                    rule("sign-in-dns", expressions);
+                }
+            }
             for (protocol, port) in DNS_PORTS {
                 rule(
                     "dns",
@@ -618,6 +633,11 @@ impl GuardPolicy {
         }
         for (tag, expressions) in self.other_vpn_rules() {
             rule(tag, expressions);
+        }
+        if self.sign_in {
+            for expressions in sign_in::pages() {
+                rule("sign-in", expressions);
+            }
         }
         // Learned direct addresses leave the protected set; DNS stays blocked.
         let by_set = |name: &str, ipv4: bool| {
@@ -1128,6 +1148,11 @@ impl GuardPolicy {
         }
         for expressions in self.other_vpn_dns_rules(id) {
             rule("other-vpn-dns", expressions);
+        }
+        if self.sign_in {
+            for expressions in sign_in::lookups(id) {
+                rule("sign-in-dns", expressions);
+            }
         }
         for (protocol, port) in DNS_PORTS {
             rule(
@@ -1843,7 +1868,15 @@ impl Snapshot {
                         .ok_or(EngineError::FirewallVerification)?;
                 }
             }
-            if is_set && is_prefix_set(&value["name"]) {
+            if is_set && self::sign_in::is_set(&value["name"]) {
+                // What these hold is checked against the window's own list
+                // (`Firewall::verify_sign_in`).
+                value.remove("elem");
+                if let Some(flags) = value.get_mut("flags").filter(|flags| flags.is_string()) {
+                    // nft 1.1 lists a single flag bare.
+                    *flags = json!([flags.take()]);
+                }
+            } else if is_set && is_prefix_set(&value["name"]) {
                 let ipv4 = value["type"] == "ipv4_addr";
                 let listed = value.remove("elem").unwrap_or(json!([]));
                 value.insert("elem".into(), coverage(&listed, ipv4)?);
@@ -1978,6 +2011,7 @@ fn normalize_interface_index(
     Ok(())
 }
 
+pub(super) mod sign_in;
 pub(crate) mod standing;
 #[cfg(test)]
 mod tests;

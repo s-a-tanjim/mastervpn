@@ -12,6 +12,7 @@ pub(super) mod authentication;
 pub(super) mod lockdown;
 pub(super) mod openvpn;
 pub(super) mod remote_access;
+pub(super) mod web_sign_in;
 
 pub(super) const ENABLED: bool = cfg!(all(
     any(target_os = "linux", target_os = "macos", windows),
@@ -32,6 +33,15 @@ trait ControllerClient: Sync {
     {
         async { Err(ClientError::NetworkingUnavailable) }
     }
+    /// Lets the browser reach a waiting sign-in, and returns its address.
+    fn open_sign_in(
+        &self,
+        _session: String,
+        _host: String,
+        _approve: bool,
+    ) -> impl Future<Output = Result<zeroize::Zeroizing<String>, ClientError>> + Send {
+        async { Err(ClientError::NetworkingUnavailable) }
+    }
 }
 
 struct SystemController;
@@ -44,6 +54,14 @@ impl ControllerClient for SystemController {
         session: String,
     ) -> Result<mastervpn_core::model::AuthenticationPrompt, ClientError> {
         mastervpn_ipc::client::authentication(session).await
+    }
+    async fn open_sign_in(
+        &self,
+        session: String,
+        host: String,
+        approve: bool,
+    ) -> Result<zeroize::Zeroizing<String>, ClientError> {
+        mastervpn_ipc::client::open_sign_in(session, host, approve).await
     }
 }
 

@@ -2,8 +2,9 @@ use super::super::domains::{DomainState, LookupPolicy};
 use super::{EngineError, RoutePlan, TransportTarget};
 #[cfg(any(feature = "openvpn-native", test))]
 use crate::openvpn_server::Pin;
-use crate::openvpn_server::Server;
+use crate::openvpn_server::{Server, attempt_limit};
 use crate::other_vpns::OtherVpns;
+use crate::sign_in::SignIn;
 use mastervpn_core::connection::RetryPolicy;
 use mastervpn_core::domain::DomainRules;
 use mastervpn_core::{
@@ -32,6 +33,8 @@ pub struct Configuration {
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     response: Mutex<Option<Zeroizing<String>>>,
+    /// Present when the profile lets the server ask for a web sign-in.
+    sign_in: Option<Arc<SignIn>>,
 }
 
 impl Configuration {
@@ -58,6 +61,7 @@ impl Configuration {
         let consents = Consents {
             legacy_crypto: input.allow_legacy_crypto,
             proxy_basic_auth: input.allow_proxy_basic,
+            web_sign_in: input.web_sign_in.clone(),
         };
         let profile = OpenVpnProfile::parse_with(input.source.clone(), consents)
             .map_err(|_| EngineError::InvalidConfiguration)?;
@@ -130,7 +134,16 @@ impl Configuration {
             state.set_other_vpns(other_vpns.clone());
             state
         });
+        let sign_in = profile.advanced().web_sign_in.as_ref();
+        let sign_in = sign_in
+            .map(|allowed| {
+                let renewal = profile.advanced().renegotiate_seconds;
+                SignIn::new(&allowed.sites, attempt_limit(&profile), renewal).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|_| EngineError::InvalidConfiguration)?;
         Ok(Self {
+            sign_in,
             profile,
             server,
             routes,
@@ -164,6 +177,9 @@ impl Configuration {
             other_vpns: self.other_vpns.summary(),
             ..DomainState::session_routing(&self.routes, self.domains.as_deref(), &self.dns_servers)
         }
+    }
+    pub(super) fn sign_in(&self) -> Option<&Arc<SignIn>> {
+        self.sign_in.as_ref()
     }
     pub fn profile(&self) -> &OpenVpnProfile {
         &self.profile
@@ -273,6 +289,7 @@ mod tests {
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
             allow_proxy_basic: false,
+            web_sign_in: None,
             proxy_username: Default::default(),
             proxy_password: Default::default(),
         }

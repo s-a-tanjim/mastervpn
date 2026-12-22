@@ -59,6 +59,13 @@ const failures: Record<FailureCode, string> = {
   authenticationRejected: "The VPN server rejected authentication.",
   authenticationExpired:
     "The authentication prompt expired. Clear this session and connect again.",
+  signInDisabled:
+    "The server asks for a web sign-in. Turn on Web sign-in for this profile.",
+  signInUnsupported:
+    "The server asks for a kind of sign-in that is not supported.",
+  signInPageRefused: "The server's sign-in page has an unsafe address.",
+  signInTimedOut: "The web sign-in was not finished in time.",
+  signInRejected: "The server rejected the web sign-in.",
   proxyUnreachable: "The HTTP proxy did not answer.",
   proxyAuthenticationRejected: "The HTTP proxy rejected the sign-in.",
   proxyRefused: "The HTTP proxy refused to connect to the VPN server.",
@@ -88,10 +95,15 @@ const failures: Record<FailureCode, string> = {
 };
 
 export function connectionLabel(
-  snapshot?: Pick<ConnectionSnapshot, "phase"> | null,
+  snapshot?: Pick<ConnectionSnapshot, "phase" | "webSignIn"> | null,
 ): string {
+  if (snapshot?.webSignIn) return "Signing in";
   return snapshot ? phases[snapshot.phase] : "Controller unavailable";
 }
+
+/** "4:05". */
+export const signInTime = (seconds: number): string =>
+  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
 export const ALL_FEATURES: ControllerFeature[] = [
   "nameRules",
@@ -201,6 +213,11 @@ export function connectionDescription(status: RuntimeStatus | null): string {
     return "The controller confirmed that no tunnel or traffic guard remains. Clear this attempt before trying again.";
   }
   const connection = status?.connection;
+  const signIn = connection?.webSignIn;
+  if (signIn)
+    return signIn.needsApproval
+      ? `While you sign in, every program can reach ${signIn.host} outside the VPN.`
+      : "";
   // A failure that left only the traffic guard: the Blocking traffic tag and
   // the Restore networking button already say it, and no cleanup is pending.
   if (

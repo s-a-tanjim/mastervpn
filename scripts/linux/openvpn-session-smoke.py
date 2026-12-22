@@ -16,6 +16,7 @@ from ipc_client import request as ipc_request, SOCKET
 from dns_counters import read_counts as dns_counts
 import openvpn_advanced_cases as advanced
 import openvpn_auth_fixture as auth_fixture
+import openvpn_sign_in_cases as sign_in
 
 CLIENT = ['ip', 'netns', 'exec', 'mvovpn-client']
 SERVER = ['ip', 'netns', 'exec', 'mvovpn-server']
@@ -912,6 +913,9 @@ def main():
         advanced.run_all(sys.modules[__name__], binary, service, directory)
         controller_case(binary, service, directory, False, False, hostname=True, prefix=True)
         return
+    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'sign-in':
+        sign_in.run_all(sys.modules[__name__], binary, service, directory)
+        return
     for protocol in PROTOCOLS:
         for full in (False, True):
             case(binary, service, directory, protocol, full)
@@ -943,7 +947,8 @@ def main():
     controller_case(binary, service, directory, False, False, authentication='rounds', hostname=True)
     controller_case(binary, service, directory, False, False, hostname=True, prefix=True)
     advanced.run_all(sys.modules[__name__], binary, service, directory)
-    print('PASS: live OpenVPN traffic, domain rules, profile options, HTTP proxy, resolver enforcement, retained failure protection and credential-free recovery.', flush=True)
+    sign_in.run_all(sys.modules[__name__], binary, service, directory)
+    print('PASS: live OpenVPN traffic, domain rules, profile options, HTTP proxy, web sign-in, resolver enforcement, retained failure protection and credential-free recovery.', flush=True)
 
 
 if __name__ == '__main__':

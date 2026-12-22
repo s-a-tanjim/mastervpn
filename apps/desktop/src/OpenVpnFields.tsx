@@ -15,6 +15,7 @@ import { fieldKey, type SettingsErrors } from "./openvpn-settings";
 export function OpenVpnFields({
   settings,
   legacyCrypto,
+  webSignIn,
   busy,
   errors,
   refusal,
@@ -22,6 +23,8 @@ export function OpenVpnFields({
 }: {
   settings: OpenVpnSettings;
   legacyCrypto: boolean;
+  /** Offers the web sign-in setting. */
+  webSignIn: boolean;
   busy: boolean;
   errors: SettingsErrors;
   /** Why the profile as a whole was refused. */
@@ -150,6 +153,7 @@ export function OpenVpnFields({
       <OpenVpnAdvancedFields
         settings={settings.advanced}
         legacyCrypto={legacyCrypto}
+        webSignIn={webSignIn}
         servers={settings.remotes.length}
         busy={busy}
         errors={advancedErrors}

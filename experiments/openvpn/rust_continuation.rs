@@ -41,6 +41,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
         },
         domains: None,
         allow_proxy_basic: false,
+        web_sign_in: None,
         proxy_username: Default::default(),
         proxy_password: Default::default(),
     })
@@ -84,6 +85,7 @@ pub(super) fn check() {
         response: "synthetic-code".to_owned().into(),
         domains: None,
         allow_proxy_basic: false,
+        web_sign_in: None,
         proxy_username: Default::default(),
         proxy_password: Default::default(),
     })
@@ -112,6 +114,7 @@ pub(super) fn check() {
             response: Default::default(),
             domains: None,
             allow_proxy_basic: false,
+            web_sign_in: None,
             proxy_username: username.to_owned().into(),
             proxy_password: "proxy-password".to_owned().into(),
         })

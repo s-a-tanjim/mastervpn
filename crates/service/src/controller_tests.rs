@@ -321,6 +321,7 @@ fn connect_openvpn() -> Request {
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
             allow_proxy_basic: false,
+            web_sign_in: None,
             proxy_username: Default::default(),
             proxy_password: Default::default(),
         },
@@ -707,6 +708,13 @@ fn the_largest_status_fits_the_clients_reply_limit() {
             events: vec![event; MAX_TRANSITIONS],
         },
         routing: Some(routing),
+        web_sign_in: Some(mastervpn_core::connection::model::WebSignInStatus {
+            host: "a".repeat(253),
+            remaining_seconds: u32::MAX,
+            site_count: u32::MAX,
+            needs_approval: false,
+            open: false,
+        }),
     };
     let all = [
         Protocol::WireGuard,

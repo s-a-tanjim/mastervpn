@@ -376,6 +376,7 @@ mod tests {
                     password: "synthetic-password".to_owned().into(),
                     response: "synthetic-code".to_owned().into(),
                     allow_proxy_basic: false,
+                    web_sign_in: None,
                     proxy_username: Default::default(),
                     proxy_password: Default::default(),
                 },

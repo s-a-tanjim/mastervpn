@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     Controller,
     executor::{Depth, Executor, Platform},
+    sign_in::SignIn,
 };
 use mastervpn_core::connection::{
     Action, ConnectionManager, CounterSample, Effect, Event,
@@ -106,6 +107,9 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
     }
     fn retry_policy(config: &Configuration) -> mastervpn_core::connection::RetryPolicy {
         config.retry_policy()
+    }
+    fn sign_in(config: &Configuration) -> Option<&SignIn> {
+        config.sign_in().map(AsRef::as_ref)
     }
 
     async fn execute(
@@ -223,11 +227,28 @@ pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
 > {
     deployment.require()?;
     let journal = Journal::open_transport(deployment.openvpn_journal())?;
+    let left = journal
+        .record()
+        .and_then(|record| Some((record.device_id, record.guard.clone()?)));
     let (_cancel, cancel) = watch::channel(false);
-    let backend = LinuxBackend::for_recovery(cancel)?;
+    let backend = LinuxBackend::for_recovery(cancel.clone())?;
     let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create)?;
     let (handle, executor) = Executor::with_manager(owner, platform, manager)?;
-    Ok((handle, executor.run_with_network_changes()))
+    Ok((handle, async move {
+        // A sign-in window ends with the controller that opened it.
+        if let Some((id, policy)) = left
+            && Firewall::new(cancel)
+                .end_left_sign_in(id, &policy)
+                .await
+                .is_err()
+        {
+            crate::log_error!(
+                "firewall",
+                "The guard of the last session could not be restored after a web sign-in."
+            );
+        }
+        executor.run_with_network_changes().await
+    }))
 }
 
 /// Isolated OpenVPN-only controller for the disposable-VM lab.

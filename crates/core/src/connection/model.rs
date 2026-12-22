@@ -37,6 +37,16 @@ pub enum FailureCode {
     PeerUnreachable,
     AuthenticationRejected,
     AuthenticationExpired,
+    /// The server asked for a web sign-in, which the profile does not allow.
+    SignInDisabled,
+    /// The server asked for a web sign-in in a form that is not supported.
+    SignInUnsupported,
+    /// The server's sign-in page has an address that is never opened.
+    SignInPageRefused,
+    /// Nobody finished the web sign-in in time.
+    SignInTimedOut,
+    /// The server ended the attempt during the web sign-in.
+    SignInRejected,
     CertificateRejected,
     /// Nothing answered at the profile's HTTP proxy.
     ProxyUnreachable,
@@ -295,6 +305,27 @@ pub struct ConnectionSnapshot {
     pub statistics: Option<TrafficStatistics>,
     pub history: ConnectionHistory,
     pub routing: Option<SessionRouting>,
+    /// Present while the server waits for the user's web sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub web_sign_in: Option<WebSignInStatus>,
+}
+
+/// A web sign-in the server waits for. Its address stays with the controller
+/// until the user opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebSignInStatus {
+    /// The page's host, in its ASCII form.
+    pub host: String,
+    pub remaining_seconds: u32,
+    /// How many sites the profile lists.
+    pub site_count: u32,
+    /// The profile's sites do not cover the host; the user decides.
+    pub needs_approval: bool,
+    /// The user opened the page: the host and the sites are reachable outside
+    /// the tunnel until the time is up.
+    pub open: bool,
 }
 
 impl Default for ConnectionSnapshot {
@@ -310,6 +341,7 @@ impl Default for ConnectionSnapshot {
             statistics: None,
             history: ConnectionHistory::default(),
             routing: None,
+            web_sign_in: None,
         }
     }
 }

@@ -36,16 +36,17 @@ pub(super) struct LinuxBackend {
     pub(super) handle: Handle,
     connection: JoinHandle<()>,
     helper: Option<PathBuf>,
-    cancelled: watch::Receiver<bool>,
+    pub(super) cancelled: watch::Receiver<bool>,
     resolver: Option<super::dns::Resolved>,
-    domains: Option<Arc<DomainState>>,
-    others: Option<Arc<OtherVpns>>,
+    pub(super) domains: Option<Arc<DomainState>>,
+    pub(super) others: Option<Arc<OtherVpns>>,
     /// Every other VPN's interface at the last look: none of their DNS
     /// servers are this computer's own.
-    other_links: Vec<u32>,
+    pub(super) other_links: Vec<u32>,
     forwarder: Option<crate::names::forwarder::Forwarder<super::names_host::Kernel>>,
     priming: Option<JoinHandle<()>>,
     latency: Option<crate::latency::Probe>,
+    pub(super) sign_in: Option<super::sign_in::Window>,
 }
 
 impl Drop for LinuxBackend {
@@ -95,12 +96,13 @@ impl LinuxBackend {
             forwarder: None,
             priming: None,
             latency: None,
+            sign_in: None,
         })
     }
 
     /// A firewall seeded with the live session's learned addresses. The
     /// caller holds the domain lock for the whole operation.
-    fn firewall(&self, learned: Option<&mastervpn_core::domain::Learned>) -> Firewall {
+    pub(super) fn firewall(&self, learned: Option<&mastervpn_core::domain::Learned>) -> Firewall {
         let elements = match (learned, &self.domains) {
             (Some(learned), Some(state)) => Some(domains::guard_sets(learned, state)),
             _ => None,
@@ -219,7 +221,7 @@ impl LinuxBackend {
         }
     }
 
-    async fn resolver(&mut self) -> Result<&super::dns::Resolved, EngineError> {
+    pub(super) async fn resolver(&mut self) -> Result<&super::dns::Resolved, EngineError> {
         if self.resolver.is_none() {
             self.resolver = Some(super::dns::Resolved::connect().await?);
         }
@@ -705,16 +707,20 @@ impl Backend for LinuxBackend {
         {
             self.refresh_direct_dns(id, policy, index).await?;
         }
+        let passes = self.sign_in.as_ref().map(super::sign_in::Window::passes);
+        let verify = |firewall: Firewall| async move {
+            match passes {
+                Some(passes) => firewall.verify_sign_in(id, policy, passes).await,
+                None => firewall.verify(id, policy, index).await,
+            }
+        };
         match self.domains.clone() {
             Some(state) => {
                 state
-                    .read_consistent(|learned| {
-                        let firewall = self.firewall(Some(&learned));
-                        async move { firewall.verify(id, policy, index).await }
-                    })
+                    .read_consistent(|learned| verify(self.firewall(Some(&learned))))
                     .await
             }
-            None => self.firewall(None).verify(id, policy, index).await,
+            None => verify(self.firewall(None)).await,
         }
     }
     async fn block_guard(
@@ -723,6 +729,8 @@ impl Backend for LinuxBackend {
         policy: &super::firewall::GuardPolicy,
         index: Option<u32>,
     ) -> Result<(), EngineError> {
+        // Its passes go with its table, which cannot match `policy`.
+        self.sign_in = None;
         let state = self.domains.clone();
         let learned = match &state {
             Some(state) => Some(state.lock().await),
@@ -737,6 +745,7 @@ impl Backend for LinuxBackend {
         id: uuid::Uuid,
         _: &super::firewall::GuardPolicy,
     ) -> Result<(), EngineError> {
+        self.sign_in = None;
         // Lockdown's standing guard blocks again before this guard goes.
         super::lockdown::session_releasing(id).await?;
         super::firewall::Firewall::new(self.cancelled.clone())

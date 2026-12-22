@@ -352,6 +352,7 @@ fn legacy_data_channel_algorithms_require_per_profile_consent() {
     const LEGACY: Consents = Consents {
         legacy_crypto: true,
         proxy_basic_auth: false,
+        web_sign_in: None,
     };
     let legacy = format!(
         "cipher AES-128-CBC\ndata-ciphers AES-256-GCM:AES-128-CBC\nauth SHA1\nresolv-retry infinite\n{FIXTURE}"

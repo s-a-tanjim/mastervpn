@@ -58,6 +58,7 @@ const advanced: OpenVpnAdvanced = {
   connectTimeoutSeconds: null,
   silenceSeconds: null,
   pushPeerInfo: false,
+  webSignIn: null,
 };
 
 describe("profile editing presentation", () => {
@@ -78,12 +79,14 @@ describe("profile editing presentation", () => {
             advanced,
           },
         }}
+        webSignIn={false}
         active={false}
         onClose={() => {}}
         onSaved={() => {}}
         onStorageChange={() => {}}
       />,
     );
+    expect(html).not.toContain("Web sign-in");
     for (const text of [
       "Server endpoint",
       "Transport",
@@ -106,6 +109,7 @@ describe("profile editing presentation", () => {
         <OpenVpnAdvancedFields
           settings={{ ...advanced, ...patch }}
           legacyCrypto={legacyCrypto}
+          webSignIn
           servers={1}
           busy={false}
           errors={{}}
@@ -118,6 +122,11 @@ describe("profile editing presentation", () => {
     expect(plain).not.toContain("Allow Basic proxy auth");
     expect(plain).not.toContain("Random server");
     expect(plain).toContain("TLS library version");
+    expect(plain).toContain("Web sign-in");
+    expect(plain).not.toContain("Sign-in sites");
+    const sites = render({ webSignIn: { sites: ["example.com", "a.test"] } });
+    expect(sites).toContain('value="example.com, a.test"');
+    expect(sites).toContain("outside the VPN");
     const legacy = render({}, true);
     expect(legacy).toContain("AES-256-CBC");
     expect(legacy).toContain('value="SHA1"');
@@ -157,6 +166,7 @@ describe("profile editing presentation", () => {
     const html = renderToStaticMarkup(
       <ProfileEditor
         initial={initial}
+        webSignIn={false}
         active
         onClose={() => {}}
         onSaved={() => {}}

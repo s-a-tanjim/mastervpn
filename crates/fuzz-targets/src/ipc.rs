@@ -64,6 +64,7 @@ pub fn ipc_request(data: &[u8]) -> bool {
             "/command/dns",
             "/command/dns/resolvers/0",
             "/command/dns/assignments/0",
+            "/command/configuration/webSignIn",
             "/command/configuration/domains",
             "/command/configuration/dns",
             "/command/configuration/dns/resolvers/0",

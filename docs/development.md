@@ -106,6 +106,7 @@ Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads u
 | `wireguard_profile`, `openvpn_profile`, `remote_access_profile` | A profile as imported, for OpenVPN with the selected files; the last also takes `.sswan` |
 | `certificate_pem`, `certificate_der` | Certificates and private keys, in every role a profile gives them |
 | `openvpn_tun_offer`, `openvpn_records` | What the engine reports: pushed settings, prompts, state, sockets |
+| `openvpn_sign_in` | The page a server asks the user to open for a web sign-in |
 | `connect_map` | The routing map of a connect request: names, networks, resolvers and what is wired to them |
 | `host_edit` | The wanted settings of one of this computer's connections |
 | `claimed_names` | Domains that a VPN server, a DHCP server or another VPN claims |
@@ -147,7 +148,7 @@ sudo bash scripts/linux/openvpn-guard-smoke.sh target/openvpn/openvpn_guard_lab
 sudo bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-service
 ```
 
-`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
+`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one, and `sign-in` its web sign-in cases. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
 
 **Desktop end to end.** Drives a `linux-lab` desktop under Xvfb through `tauri-driver` against the WireGuard harness's peer: import, connect, disconnect, then controller kill and Restore networking. `MASTERVPN_DESKTOP_ARTIFACTS` keeps screenshots and the driver log.
 
@@ -184,7 +185,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | --- | --- |
 | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard and OpenVPN |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
-| [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`) |
+| [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
 | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `gateway-change`, `os-doh*` |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe and the data directory against other local users |

@@ -11,7 +11,8 @@ export type ControllerFeature =
   | "lockdown"
   | "otherVpns"
   | "dnsRoutes"
-  | "hostNetwork";
+  | "hostNetwork"
+  | "webSignIn";
 
 export type LockdownStatus = {
   enabled: boolean;
@@ -75,6 +76,10 @@ export type ProfileSummary = {
    * OpenVPN only: each connection picks one of `endpoints` at random.
    */
   randomServer?: boolean;
+  /**
+   * OpenVPN only: the user allowed web sign-in for this profile.
+   */
+  webSignIn?: OpenVpnWebSignIn;
 };
 
 export type ProfileRecord = {
@@ -108,6 +113,13 @@ export type WireGuardSettings = {
 export type OpenVpnRemoteSettings = { endpoint: string; transport: string };
 
 export type ProxySignIn = "none" | "digest" | "basic";
+
+export type OpenVpnWebSignIn = {
+  /**
+   * The provider's sites, as `example.com` or `*.example.com`.
+   */
+  sites: Array<string>;
+};
 
 export type OpenVpnProxySettings = { endpoint: string; signIn: ProxySignIn };
 
@@ -151,6 +163,10 @@ export type OpenVpnAdvanced = {
    */
   silenceSeconds: number | null;
   pushPeerInfo: boolean;
+  /**
+   * Absent refuses a server that asks for web sign-in.
+   */
+  webSignIn: OpenVpnWebSignIn | null;
 };
 
 export type OpenVpnSettings = {
@@ -210,7 +226,8 @@ export type SettingsField =
   | "mssfix"
   | "renegotiateSeconds"
   | "connectTimeoutSeconds"
-  | "silenceSeconds";
+  | "silenceSeconds"
+  | "webSignIn";
 
 export type EditRefusal = { message: string; field: SettingsField | null };
 
@@ -503,6 +520,7 @@ export type AutoConnectSettings = {
 export type AutoConnectBlock =
   | "sessionOnly"
   | "passwordNotSaved"
+  | "signInNeeded"
   | "unsupported"
   | "keychainLocked"
   | "damaged";
@@ -907,6 +925,11 @@ export type FailureCode =
   | "peerUnreachable"
   | "authenticationRejected"
   | "authenticationExpired"
+  | "signInDisabled"
+  | "signInUnsupported"
+  | "signInPageRefused"
+  | "signInTimedOut"
+  | "signInRejected"
   | "certificateRejected"
   | "proxyUnreachable"
   | "proxyAuthenticationRejected"
@@ -1120,6 +1143,27 @@ export type SessionRouting = {
   otherVpns?: Array<SessionOtherVpn>;
 };
 
+export type WebSignInStatus = {
+  /**
+   * The page's host, in its ASCII form.
+   */
+  host: string;
+  remainingSeconds: number;
+  /**
+   * How many sites the profile lists.
+   */
+  siteCount: number;
+  /**
+   * The profile's sites do not cover the host; the user decides.
+   */
+  needsApproval: boolean;
+  /**
+   * The user opened the page: the host and the sites are reachable outside
+   * the tunnel until the time is up.
+   */
+  open: boolean;
+};
+
 export type ConnectionSnapshot = {
   session: SessionIdentity | null;
   phase: ConnectionPhase;
@@ -1131,6 +1175,10 @@ export type ConnectionSnapshot = {
   statistics: TrafficStatistics | null;
   history: ConnectionHistory;
   routing: SessionRouting | null;
+  /**
+   * Present while the server waits for the user's web sign-in.
+   */
+  webSignIn?: WebSignInStatus;
 };
 
 export type RuntimeStatus = {

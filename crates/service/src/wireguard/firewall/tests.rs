@@ -15,6 +15,7 @@ fn policy() -> GuardPolicy {
         accounting: true,
         remote: None,
         other_vpns: Vec::new(),
+        sign_in: false,
     }
 }
 
@@ -430,7 +431,9 @@ fn passes(
                                         })
                                     } else if name.starts_with("domain_direct") {
                                         sets.direct.contains(&packet.destination)
-                                    } else if name.starts_with("direct_dns") {
+                                    } else if name.starts_with("direct_dns")
+                                        || name.starts_with("sign_in_dns")
+                                    {
                                         sets.resolvers.contains(&packet.destination)
                                     } else {
                                         sets.tunnel.contains(&packet.destination)
@@ -2609,4 +2612,168 @@ fn the_largest_guard_can_be_listed_and_released() {
     assert!(objects.len() < MAX_OBJECTS / 2, "{} objects", objects.len());
     let bytes = listed_bytes(&objects);
     assert!(bytes < MAX_DOCUMENT * 3 / 4, "{bytes} bytes");
+}
+
+#[test]
+fn a_sign_in_window_opens_https_to_its_sites_and_lookups_for_its_own_sockets() {
+    let id = Uuid::new_v4();
+    let mark = routing::table_id(id).get();
+    let ordinary = beside(true, false, &["0.0.0.0/0", "::/0"]);
+    let window = ordinary.signing_in();
+    // The evaluator reads the window's sites from `tunnel`.
+    let sets = DomainElements {
+        tunnel: vec![
+            "203.0.113.9".parse().unwrap(),
+            "2001:db8::9".parse().unwrap(),
+        ],
+        resolvers: vec!["192.0.2.53".parse().unwrap()],
+        ..Default::default()
+    };
+    let to = |destination: &str, interface: u32, tcp_port: u16, udp_port: u16| Packet {
+        destination: destination.parse().unwrap(),
+        interface,
+        mark: 0,
+        udp_port,
+        tcp_port,
+        uid: 1000,
+    };
+    let passes =
+        |policy: &GuardPolicy, packet: Packet| allowed_with(policy, id, None, packet, &sets);
+    for site in ["203.0.113.9", "2001:db8::9"] {
+        assert!(passes(&window, to(site, 2, 443, 0)));
+        // Another port, QUIC, DNS, and another VPN's interface stay blocked.
+        assert!(!passes(&window, to(site, 2, 80, 0)));
+        assert!(!passes(&window, to(site, 2, 0, 443)));
+        assert!(!passes(&window, to(site, 2, 53, 0)));
+        assert!(!passes(&window, to(site, 5, 443, 0)));
+        assert!(!passes(&window, to(site, 7, 443, 0)));
+    }
+    assert!(!passes(&window, to("203.0.113.10", 2, 443, 0)));
+    let lookup = |mark, uid| Packet {
+        mark,
+        uid,
+        ..to("192.0.2.53", 2, 0, 53)
+    };
+    assert!(passes(&window, lookup(mark, 0)));
+    assert!(!passes(&window, lookup(mark, 1000)));
+    assert!(!passes(&window, lookup(0, 0)));
+    let other = |destination: &str, udp_port| Packet {
+        mark,
+        uid: 0,
+        ..to(destination, 2, 0, udp_port)
+    };
+    assert!(!passes(&window, other("192.0.2.54", 53)));
+    assert!(!passes(&window, other("192.0.2.53", 853)));
+    // The early refusal agrees with the guard.
+    for (packet, open) in [(lookup(mark, 0), true), (lookup(0, 0), false)] {
+        assert_eq!(
+            super::tests::passes(&window, id, None, &packet, &sets, LOCAL_CHAIN),
+            open
+        );
+    }
+    // Without a window there is no such rule, and the journal never has one.
+    assert!(!passes(&ordinary, to("203.0.113.9", 2, 443, 0)));
+    assert!(!passes(&ordinary, lookup(mark, 0)));
+    assert_eq!(
+        serde_json::to_value(&window).unwrap(),
+        serde_json::to_value(&ordinary).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_window_holds_only_its_own_ending_passes_and_leaves_the_guard_as_it_was() {
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    let id = Uuid::new_v4();
+    let policy = beside(false, false, &["0.0.0.0/0", "::/0"]);
+    let window = Duration::from_millis(90_500);
+    let passes = sign_in::Passes::new(vec!["192.0.2.53".parse().unwrap()]);
+    // Only a verified blocking guard is ever opened.
+    assert!(
+        firewall
+            .open_sign_in(id, &policy, &passes, window)
+            .await
+            .is_err()
+    );
+    firewall.arm(id, &policy).await.unwrap();
+    firewall
+        .open_sign_in(id, &policy, &passes, window)
+        .await
+        .unwrap();
+    firewall.verify_sign_in(id, &policy, &passes).await.unwrap();
+    assert!(firewall.verify(id, &policy, None).await.is_err());
+    let sites: Vec<IpAddr> = vec![
+        "203.0.113.9".parse().unwrap(),
+        "2001:db8::9".parse().unwrap(),
+    ];
+    firewall
+        .admit_sign_in(id, &passes, &sites, window)
+        .await
+        .unwrap();
+    firewall.verify_sign_in(id, &policy, &passes).await.unwrap();
+    let elements = |name: &str| {
+        let objects = firewall.nft.objects.borrow();
+        let set = objects.iter().find(|object| object["set"]["name"] == name);
+        set.unwrap()["set"]["elem"].clone()
+    };
+    assert_eq!(
+        elements("sign_in4"),
+        json!([{"elem": {"val": "203.0.113.9", "timeout": 90}}])
+    );
+    assert_eq!(
+        elements("sign_in_dns4"),
+        json!([{"elem": {"val": "192.0.2.53", "timeout": 90}}])
+    );
+    // Nothing is added once the time is up.
+    assert_eq!(
+        firewall
+            .admit_sign_in(id, &passes, &sites, Duration::ZERO)
+            .await,
+        Err(EngineError::Timeout)
+    );
+    // nft 1.1 lists the sets' only flag bare.
+    let open = firewall.nft.objects.borrow().clone();
+    for object in firewall.nft.objects.borrow_mut().iter_mut() {
+        if object["set"]["flags"] == json!(["timeout"]) {
+            object["set"]["flags"] = json!("timeout");
+        }
+    }
+    firewall.verify_sign_in(id, &policy, &passes).await.unwrap();
+    // An address nobody admitted, one that would never leave, and a set that
+    // holds something else are changes to the guard.
+    for element in [
+        json!({"elem": {"val": "198.51.100.7", "timeout": 90}}),
+        json!("203.0.113.9"),
+        json!({"elem": {"val": "192.0.2.53", "timeout": 90}}),
+        json!({"elem": {"val": {"prefix": {"addr": "0.0.0.0", "len": 0}}, "timeout": 90}}),
+    ] {
+        *firewall.nft.objects.borrow_mut() = open.clone();
+        for object in firewall.nft.objects.borrow_mut().iter_mut() {
+            if object["set"]["name"] == "sign_in4" {
+                object["set"]["elem"] = json!([element]);
+            }
+        }
+        assert!(firewall.verify_sign_in(id, &policy, &passes).await.is_err());
+    }
+    *firewall.nft.objects.borrow_mut() = open.clone();
+    let plain = |firewall: &Firewall<FakeNft>| {
+        let objects = firewall.nft.objects.borrow().clone();
+        !objects
+            .iter()
+            .any(|object| sign_in::is_set(&object["set"]["name"]))
+    };
+    // The end of a window, and of one a stopped controller left.
+    firewall.block(id, &policy, None).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    assert!(plain(&firewall));
+    *firewall.nft.objects.borrow_mut() = open;
+    firewall.end_left_sign_in(id, &policy).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    assert!(plain(&firewall));
+    // A connected session's guard is not this function's business.
+    firewall.permit(id, &policy, 42).await.unwrap();
+    firewall.end_left_sign_in(id, &policy).await.unwrap();
+    firewall.verify(id, &policy, Some(42)).await.unwrap();
 }

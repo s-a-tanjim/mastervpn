@@ -99,6 +99,7 @@ async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             response: input.response,
             domains: input.domains,
             allow_proxy_basic: input.allow_proxy_basic,
+            web_sign_in: None,
             proxy_username: input.proxy_username,
             proxy_password: input.proxy_password,
         })?;
