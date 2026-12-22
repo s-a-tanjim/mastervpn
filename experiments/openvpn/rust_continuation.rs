@@ -26,7 +26,7 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
     Configuration::parse(mastervpn_ipc::OpenVpnInput {
         dns: None,
         source: source.into(),
-        remote,
+        remote: Some(remote),
         allow_bootstrap_dns: false,
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -40,6 +40,9 @@ fn configuration(remote: u32, changed: bool, static_challenge: bool) -> Configur
             Default::default()
         },
         domains: None,
+        allow_proxy_basic: false,
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
     })
     .unwrap()
 }
@@ -70,7 +73,7 @@ pub(super) fn check() {
             include_str!("fixture.ovpn").replace("198.51.100.1", "vpn.example.com")
         )
         .into(),
-        remote: 0,
+        remote: Some(0),
         allow_bootstrap_dns: true,
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -80,10 +83,53 @@ pub(super) fn check() {
         password: "synthetic-password".to_owned().into(),
         response: "synthetic-code".to_owned().into(),
         domains: None,
+        allow_proxy_basic: false,
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
     })
     .unwrap();
     assert!(Native::configured(&unresolved).is_err());
     assert_eq!(&*unresolved.take_response().unwrap(), "synthetic-code");
+    // Through a proxy the server's name needs no lookup, and only the proxy is pinned.
+    let proxied = |username: &str| {
+        Configuration::parse(mastervpn_ipc::OpenVpnInput {
+            dns: None,
+            source: format!(
+                "http-proxy 198.51.100.8 3128 auto-nct\n{}",
+                include_str!("fixture.ovpn")
+                    .replace("198.51.100.1", "vpn.example.com")
+                    .replace("proto udp", "proto tcp")
+            )
+            .into(),
+            remote: Some(0),
+            allow_bootstrap_dns: false,
+            allow_legacy_crypto: false,
+            destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
+            allow_lan: false,
+            other_vpns: Vec::new(),
+            username: "synthetic-user".to_owned().into(),
+            password: "synthetic-password".to_owned().into(),
+            response: Default::default(),
+            domains: None,
+            allow_proxy_basic: false,
+            proxy_username: username.to_owned().into(),
+            proxy_password: "proxy-password".to_owned().into(),
+        })
+    };
+    assert!(proxied("").is_err());
+    let config = proxied("proxy-user").unwrap();
+    assert_eq!(
+        config.target().unwrap().address().to_string(),
+        "198.51.100.8:3128"
+    );
+    assert_eq!(
+        Native::configured(&config)
+            .unwrap()
+            .snapshot()
+            .unwrap()
+            .phase,
+        0
+    );
     let config = configuration(0, false, false);
     // The standalone numeric lab also uses this constructor directly.
     let mut direct = Native::new(

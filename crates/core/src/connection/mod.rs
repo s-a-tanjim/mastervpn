@@ -21,6 +21,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const MAX_RETRIES: u32 = 5;
+/// Retries in one session that start at once, because its server only changed
+/// its settings. Later ones wait like any other, so no server can spin us.
+const MAX_IMMEDIATE_RETRIES: u32 = 3;
 const STABLE_CONNECTION: Duration = Duration::from_secs(60);
 
 /// Active-time measurements and a separate, suspend-inclusive monotonic clock.
@@ -194,7 +197,7 @@ pub enum Event {
 enum AfterCleanup {
     Disconnected,
     Failed,
-    Retry,
+    Retry { delay: Duration },
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +240,7 @@ struct Session {
     challenge: Option<PendingChallenge>,
     answered_challenge: Option<Uuid>,
     challenge_count: u8,
+    immediate_retries: u32,
 }
 
 pub struct ConnectionManager {
@@ -279,6 +283,7 @@ impl ConnectionManager {
                 challenge: None,
                 answered_challenge: None,
                 challenge_count: 0,
+                immediate_retries: 0,
                 attempt: Attempt {
                     session: id,
                     generation: Uuid::new_v4(),
@@ -377,6 +382,7 @@ impl ConnectionManager {
             challenge: None,
             answered_challenge: None,
             challenge_count: 0,
+            immediate_retries: 0,
             attempt: Attempt {
                 session: id,
                 generation: Uuid::new_v4(),
@@ -599,8 +605,7 @@ impl ConnectionManager {
                         self.snapshot.phase = ConnectionPhase::Failed;
                         None
                     }
-                    AfterCleanup::Retry => {
-                        let delay = retry_delay(self.snapshot.retry_count);
+                    AfterCleanup::Retry { delay } => {
                         self.stage = Stage::WaitingRetry {
                             deadline: now + delay,
                         };
@@ -660,7 +665,16 @@ impl ConnectionManager {
         {
             self.snapshot.retry_count += 1;
             self.snapshot.phase = ConnectionPhase::Reconnecting;
-            AfterCleanup::Retry
+            let session = self.session.as_mut().unwrap();
+            let delay = if code == FailureCode::ServerSettingsChanged
+                && session.immediate_retries < MAX_IMMEDIATE_RETRIES
+            {
+                session.immediate_retries += 1;
+                Duration::ZERO
+            } else {
+                retry_delay(self.snapshot.retry_count)
+            };
+            AfterCleanup::Retry { delay }
         } else {
             self.snapshot.phase = ConnectionPhase::Disconnecting;
             AfterCleanup::Failed

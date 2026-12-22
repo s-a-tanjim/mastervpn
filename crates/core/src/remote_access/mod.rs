@@ -422,6 +422,8 @@ impl RemoteAccessProfile {
             routing: RoutingMode::ServerAssigned,
             warnings: vec![],
             legacy_crypto: !legacy.is_empty(),
+            proxy: None,
+            random_server: false,
         };
         let source = Zeroizing::new(
             serde_json::to_string_pretty(&document)

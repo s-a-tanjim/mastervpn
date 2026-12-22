@@ -8,10 +8,11 @@ async function networkFixture(
   recover = false,
   openvpn = false,
   hostname = false,
+  proxy = false,
 ) {
   await quitFixture(page);
   await page.addInitScript(
-    ({ recover, openvpn, hostname }) => {
+    ({ recover, openvpn, hostname, proxy }) => {
       Object.defineProperty(window, "isTauri", { value: true });
       const id = "c3222a71-d5b3-4bee-960e-3c4e2a1c6c17";
       const session = {
@@ -63,6 +64,10 @@ async function networkFixture(
                 peerCount: 1,
                 routing: "full",
                 warnings: [],
+                ...(proxy && {
+                  randomServer: true,
+                  proxy: { endpoint: "192.0.2.8:3128", basicAuth: true },
+                }),
               },
             },
           ];
@@ -170,6 +175,14 @@ async function networkFixture(
                   throw "The profile changed. Reopen connection options.";
                 return {
                   profile: structuredClone(records[0]),
+                  proxy: proxy
+                    ? {
+                        endpoint: "192.0.2.8:3128",
+                        requiresBootstrapDns: false,
+                        requiresPassword: true,
+                        savedUsername: null,
+                      }
+                    : null,
                   requiresPassword: true,
                   staticChallenge: { prompt: "Provider code", echo: false },
                   savedUsername: null,
@@ -187,7 +200,7 @@ async function networkFixture(
                     {
                       endpoint: "vpn.example.com:1194",
                       transport: "udp",
-                      requiresBootstrapDns: true,
+                      requiresBootstrapDns: !proxy,
                     },
                   ],
                 };
@@ -202,7 +215,7 @@ async function networkFixture(
                     throw "Expected a saved profile and explicit connection input.";
                   const input = args.input as {
                     expectedRevision: number;
-                    remote: number;
+                    remote: number | null;
                     allowBootstrapDns: boolean;
                     allowLan: boolean;
                     destinations: string[];
@@ -211,17 +224,21 @@ async function networkFixture(
                     username: string;
                     password: string;
                     response: string;
+                    proxyUsername: string;
+                    proxyPassword: string;
                     rememberCredentials: boolean;
                   };
                   if (
                     Object.keys(input).sort().join() !==
-                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,otherVpns,password,rememberCredentials,remote,response,username" ||
+                      "allowBootstrapDns,allowLan,destinations,dns,domains,expectedRevision,otherVpns,password,proxyPassword,proxyUsername,rememberCredentials,remote,response,username" ||
                     typeof input.allowLan !== "boolean" ||
                     typeof input.rememberCredentials !== "boolean" ||
                     !dnsChoice(input.dns, true) ||
                     input.expectedRevision !== 1 ||
                     input.domains !== null ||
-                    ![0, 1, 2].includes(input.remote) ||
+                    ![proxy ? null : 0, 0, 1, 2].includes(input.remote) ||
+                    proxy !== !!input.proxyUsername ||
+                    proxy !== !!input.proxyPassword ||
                     typeof input.allowBootstrapDns !== "boolean" ||
                     (input.remote === 2 && !input.allowBootstrapDns) ||
                     !input.username ||
@@ -356,7 +373,7 @@ async function networkFixture(
         },
       });
     },
-    { recover, openvpn, hostname },
+    { recover, openvpn, hostname, proxy },
   );
 }
 
@@ -1070,6 +1087,45 @@ test("OpenVPN hostname lookup is ticked again on server changes and reopening", 
   });
 });
 
+test("OpenVPN sends a proxy its own sign-in and leaves a random server to the controller", async ({
+  page,
+}) => {
+  await networkFixture(page, false, true, false, true);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Connect Office" });
+  await expect(dialog.getByLabel("VPN server")).toHaveValue("random");
+  await expect(dialog).toContainText("Proxy 192.0.2.8:3128");
+  await expect(dialog).not.toContainText("Allow system DNS lookup");
+  await expect(
+    dialog.getByText("Basic proxy auth", { exact: true }),
+  ).toBeVisible();
+  for (const [label, value] of [
+    ["Username", "synthetic-user"],
+    ["Password", "synthetic-password"],
+    ["Proxy username", "proxy-user"],
+    ["Proxy password", "proxy-secret"],
+    ["Provider code", "synthetic-code"],
+  ])
+    await dialog.getByLabel(label, { exact: true }).fill(value);
+  await dialog.getByRole("button", { name: "Connect", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  const calls = await page.evaluate(
+    () =>
+      Reflect.get(window, "__CONNECTION_CALLS__") as Array<{
+        args: { input: unknown };
+      }>,
+  );
+  expect(calls).toHaveLength(1);
+  expect(calls[0].args.input).toMatchObject({
+    remote: null,
+    username: "synthetic-user",
+    password: "synthetic-password",
+    proxyUsername: "proxy-user",
+    proxyPassword: "proxy-secret",
+  });
+});
+
 test("OpenVPN reviews routes, retains choices after rejection, and clears credentials and challenge responses", async ({
   page,
 }) => {
@@ -1139,6 +1195,8 @@ test("OpenVPN reviews routes, retains choices after rejection, and clears creden
         username: "synthetic-user",
         password: "synthetic-password",
         response: "fresh-synthetic-code",
+        proxyUsername: "",
+        proxyPassword: "",
         rememberCredentials: false,
       },
     },

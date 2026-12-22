@@ -175,6 +175,42 @@ fn openvpn_covers_the_server_an_automatic_connection_uses() {
         "two.example.com:443 (tcp-client)".into(),
     ];
     assert_eq!(server_names(&summary), ["one.example.com"]);
+    summary.random_server = true;
+    assert_eq!(
+        server_names(&summary),
+        ["one.example.com", "two.example.com"]
+    );
+    // The proxy looks the servers up, not this computer.
+    summary.proxy = Some(mastervpn_core::model::ProxySummary {
+        endpoint: "Proxy.example.com:3128".into(),
+        basic_auth: false,
+    });
+    assert_eq!(server_names(&summary), ["proxy.example.com"]);
+    summary.proxy.as_mut().unwrap().endpoint = "192.0.2.8:3128".into();
+    assert!(server_names(&summary).is_empty());
+}
+
+#[test]
+fn a_proxy_password_that_is_not_saved_keeps_a_profile_from_connecting_automatically() {
+    use crate::auto_connect::block;
+    use mastervpn_core::model::AutoConnectBlock;
+    let mut store = store();
+    let source = format!(
+        "http-proxy 192.0.2.8 3128 auto-nct\n{}",
+        include_str!("../../../../../../experiments/openvpn/fixture.ovpn")
+            .replace("proto udp", "proto tcp")
+    );
+    let parsed = parse_import(source.into()).unwrap();
+    let record = store.save("Proxied", &parsed, true).unwrap();
+    store.remember_login(&record.id, "user", "pass").unwrap();
+    let missing = Some(AutoConnectBlock::PasswordNotSaved);
+    assert_eq!(block(&store, &record), missing);
+    store
+        .remember_proxy_login(&record.id, "192.0.2.8:3128", "user", "pass")
+        .unwrap();
+    assert_eq!(block(&store, &record), None);
+    store.forget_login(&record.id).unwrap();
+    assert_eq!(block(&store, &record), missing);
 }
 
 fn uplink(medium: Medium, id: &str, last: Option<u8>) -> Uplink {

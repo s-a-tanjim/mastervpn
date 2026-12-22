@@ -40,6 +40,18 @@ export type RoutingMode =
 
 export type StorageMode = "keychain" | "session";
 
+export type ProxySummary = {
+  /**
+   * `host:port`.
+   */
+  endpoint: string;
+  /**
+   * The user allowed Basic sign-in for this profile: it sends the proxy
+   * password unprotected.
+   */
+  basicAuth: boolean;
+};
+
 export type ProfileSummary = {
   protocol: Protocol;
   addresses: Array<string>;
@@ -54,6 +66,14 @@ export type ProfileSummary = {
    * (AES-CBC with HMAC) that this profile requires. Absent in older records.
    */
   legacyCrypto: boolean;
+  /**
+   * OpenVPN only: the HTTP proxy the connection goes through.
+   */
+  proxy?: ProxySummary;
+  /**
+   * OpenVPN only: each connection picks one of `endpoints` at random.
+   */
+  randomServer?: boolean;
 };
 
 export type ProfileRecord = {
@@ -86,7 +106,56 @@ export type WireGuardSettings = {
 
 export type OpenVpnRemoteSettings = { endpoint: string; transport: string };
 
-export type OpenVpnSettings = { remotes: Array<OpenVpnRemoteSettings> };
+export type ProxySignIn = "none" | "digest" | "basic";
+
+export type OpenVpnProxySettings = { endpoint: string; signIn: ProxySignIn };
+
+export type TlsVersion = "1.2" | "1.3";
+
+export type ServerNameKind = "subject" | "name" | "namePrefix";
+
+export type OpenVpnServerName = { name: string; kind: ServerNameKind };
+
+export type MssfixMode = "payload" | "mtu" | "fixed";
+
+export type OpenVpnMssfix = { size: number; mode: MssfixMode };
+
+export type OpenVpnAdvanced = {
+  /**
+   * Pick one server at random for each connection.
+   */
+  remoteRandom: boolean;
+  /**
+   * Look the server up under a new random label before its name.
+   */
+  randomHostname: boolean;
+  proxy: OpenVpnProxySettings | null;
+  /**
+   * In order of preference; empty offers the engine's list.
+   */
+  dataCiphers: Array<string>;
+  cipher: string | null;
+  auth: string | null;
+  tlsVersionMin: TlsVersion;
+  serverName: OpenVpnServerName | null;
+  tunMtu: number | null;
+  mssfix: OpenVpnMssfix | null;
+  /**
+   * 0 leaves key renewal to the server; the engine still renews after a week.
+   */
+  renegotiateSeconds: number | null;
+  connectTimeoutSeconds: number | null;
+  /**
+   * Reconnect after this long without a packet, whatever the server asks.
+   */
+  silenceSeconds: number | null;
+  pushPeerInfo: boolean;
+};
+
+export type OpenVpnSettings = {
+  remotes: Array<OpenVpnRemoteSettings>;
+  advanced: OpenVpnAdvanced;
+};
 
 export type RemoteAccessSettings = {
   /**
@@ -211,9 +280,20 @@ export type WireGuardConnectInput = {
   dns: DnsChoice | null;
 };
 
+export type OpenVpnProxyOptions = {
+  endpoint: string;
+  requiresBootstrapDns: boolean;
+  requiresPassword: boolean;
+  /**
+   * As `OpenVpnConnectionOptions::saved_username`, for the proxy.
+   */
+  savedUsername: string | null;
+};
+
 export type OpenVpnConnectionOptions = {
   profile: ProfileRecord;
   remotes: Array<OpenVpnRemoteChoice>;
+  proxy: OpenVpnProxyOptions | null;
   requiresPassword: boolean;
   staticChallenge: StaticChallengePrompt | null;
   /**
@@ -241,7 +321,10 @@ export type AuthenticationResponse = {
 
 export type OpenVpnConnectInput = {
   expectedRevision: number;
-  remote: number;
+  /**
+   * `None` leaves the choice to the profile's random server option.
+   */
+  remote: number | null;
   allowBootstrapDns: boolean;
   destinations: Array<string>;
   /**
@@ -258,8 +341,13 @@ export type OpenVpnConnectInput = {
   password: string;
   response: string;
   /**
-   * Keep the username and password in the keychain; false forgets a saved one.
-   * An empty password uses the saved one.
+   * For the profile's HTTP proxy only; never sent to the VPN server.
+   */
+  proxyUsername: string;
+  proxyPassword: string;
+  /**
+   * Keep both sign-ins in the keychain, apart from each other; false
+   * forgets saved ones. An empty password uses the saved one.
    */
   rememberCredentials: boolean;
 };
@@ -322,7 +410,12 @@ export type ServerCheck = {
 };
 
 export type MaterialKind =
-  "ca" | "clientCertificate" | "privateKey" | "tlsAuth" | "tlsCrypt";
+  | "ca"
+  | "clientCertificate"
+  | "privateKey"
+  | "tlsAuth"
+  | "tlsCrypt"
+  | "tlsCryptV2";
 
 export type ImportStep =
   | { kind: "ready"; preview: ImportPreview }
@@ -778,6 +871,10 @@ export type FailureCode =
   | "authenticationRejected"
   | "authenticationExpired"
   | "certificateRejected"
+  | "proxyUnreachable"
+  | "proxyAuthenticationRejected"
+  | "proxyRefused"
+  | "serverSettingsChanged"
   | "unsupportedConfiguration"
   | "engineFailed"
   | "policyVerificationFailed"

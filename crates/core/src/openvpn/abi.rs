@@ -1,6 +1,6 @@
-//! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 13.
+//! Untrusted integer-only records for experiments/openvpn/adapter.h, ABI version 14.
 //! Check the native ABI version before reading. Counts and flags require validation.
-pub const ABI_VERSION: u32 = 13;
+pub const ABI_VERSION: u32 = 14;
 /// Buffer size for `mvp_ovpn_failure_reason` (adapter.h MVP_FAILURE_REASON_SIZE).
 pub const FAILURE_REASON_SIZE: usize = 128;
 
@@ -54,6 +54,19 @@ pub struct TransportTarget {
     pub remote: Ip,
     pub port: u32,
     pub protocol: u32,
+}
+
+/// `mvp_proxy`. The credentials are borrowed for the call that takes it.
+#[repr(C)]
+pub struct Proxy<'a> {
+    pub target: TransportTarget,
+    pub remote_index: u32,
+    pub sign_in: u32,
+    pub username: *const u8,
+    pub username_length: usize,
+    pub password: *const u8,
+    pub password_length: usize,
+    pub credentials: std::marker::PhantomData<&'a str>,
 }
 
 #[repr(C)]

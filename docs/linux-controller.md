@@ -64,7 +64,7 @@ Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (30). All peers must matc
 | Time | 1 s to send, 5 s to answer; client 2 s in total |
 | Connect | one per 500 ms (`rateLimited`) |
 
-Request `{"protocolVersion":30,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
+Request `{"protocolVersion":31,"requestId":42,"command":{"type":"status"}}`; the reply echoes both and holds `result`, `{"Ok":{"type":…,"data":…}}` or `{"Err":"<code>"}`. Commands and fields: `Command` in the same file.
 
 - Status carries `supportedProtocols`, `supportedFeatures` (`nameRules`, `splitDns`, `blockAppDns`, `dnsServers`, `lockdown`, `otherVpns`, `dnsRoutes`, `hostNetwork`), host checks, the session snapshot and `lockdown` (`enabled`, `allowLan`, `pausedSeconds`, `enforced`). `networkChanges` counts link, address and route changes since the controller started.
 - The three connect commands take `otherVpns`: at most 4 interface names of other VPN software to keep reachable ([below](#other-vpn-software)).
@@ -201,12 +201,14 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 
 ## OpenVPN engine
 
-`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 13 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
+`experiments/openvpn` wraps OpenVPN 3 Core in a C ABI (`libmastervpn_openvpn`, ABI 14 in `crates/core/src/openvpn/abi.rs`). The controller links it with `openvpn-native` (`wireguard/openvpn/native.rs`).
 
 - **Pin**: [3.11.8](https://github.com/OpenVPN/openvpn3/tree/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef), commit `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, archive SHA-256 `522faf3f7485117423a9c398606062105c4453c11d4d5ebab45e7c209cc3a9ef`.
-- **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) hash-checks three headers and writes patched copies to the build directory. A changed hash stops the build; rebuild with `--clean-first` after adding one.
+- **Overlays**: [`core_overlay.cmake`](../experiments/openvpn/core_overlay.cmake) hash-checks five headers and writes patched copies to the build directory. A changed hash stops the build; rebuild with `--clean-first` after adding one.
   - `cliproto.hpp`: runs the push allowlist on decrypted control text. Core's pull filters match prefixes and rewrite `PUSH_UPDATE` first, so they cannot do this.
   - `clicreds.hpp`: a challenge response serves one TLS authentication; later ones need a server auth token.
+  - `httpcli.hpp`: acts on a proxy's refusal once its header is complete, never offers NTLM, and replaces the proxy's words with fixed texts.
+  - `hwaddr.hpp`: returns no hardware address, so `push-peer-info` cannot send one.
   - `unicode.hpp`: fixes a heap over-read in `utf8_length()` on truncated UTF-8, found by fuzzing.
 - **Boundary**: no C++ objects, exceptions or free text cross it. Sockets and the TUN descriptor are approved by the host only after it verifies the guard, routes and DNS; the TUN is raw-IP, single-queue, non-persistent.
 - **Authentication**: password and certificates; static challenges (session not retried); dynamic CRV1 under the kept guard, continued on a fresh handle without resending the password. `AUTH_PENDING` fails as `unsupportedConfiguration`.
@@ -214,18 +216,20 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 | Native failure | Code | Retried |
 |---|---|---|
 | Transport / peer timeout | `transport` / `peerUnreachable` | Yes |
+| Proxy unreachable / server changed its settings | `proxyUnreachable` / `serverSettingsChanged` | Yes; the latter at once, up to three times a session |
+| Proxy sign-in / proxy refusal | `proxyAuthenticationRejected` / `proxyRefused` | No |
 | Credentials / certificate | `authenticationRejected` / `certificateRejected` | No |
 | Setting / host policy | `unsupportedConfiguration` / `policyVerificationFailed` | No |
 | Other | `engineFailed` | No |
 
-Push allowlist ([`push_policy.hpp`](../experiments/openvpn/push_policy.hpp)); anything else, including `PUSH_UPDATE`, halts the session:
+Push allowlist ([`push_policy.hpp`](../experiments/openvpn/push_policy.hpp)); anything else halts the session. `PUSH_UPDATE` ends the attempt, and the retry fetches the new settings:
 
 | Category | Accepted |
 |---|---|
 | Interface | `topology subnet`/`net30`, `ifconfig`, `ifconfig-ipv6`, `route-gateway`, `tun-mtu` 576–9000 |
 | Routes | `route`, `route-ipv6`, `route-metric`, `redirect-gateway def1 ipv6 !ipv4` |
 | DNS | `dhcp-option DNS/DNS6/DOMAIN/DOMAIN-SEARCH` or `dns server N address`; `block-outside-dns` |
-| Crypto | AES-GCM, CHACHA20-POLY1305; SHA256/384/512; `key-derivation tls-ekm`; `protocol-flags`; `peer-id`; `ping`, `ping-restart` |
+| Crypto | AES-GCM, CHACHA20-POLY1305; SHA256/384/512; `key-derivation tls-ekm`; `protocol-flags`; `peer-id`; `ping`, `ping-restart`; `comp-lzo no`, `compress stub`/`stub-v2` |
 | Auth | `auth-token`, `auth-token-user`, `push-continuation` |
 
 Limits: 32 KiB per message, 128 KiB, 64 chunks and 512 options per negotiation. Profiles: inline material only, up to 8 remotes, no scripts or TAP; CBC/SHA1 only with [legacy consent](openvpn-import.md#legacy-encryption).
@@ -255,7 +259,7 @@ cargo build -p mastervpn-service --locked
 |---|---|
 | `controller-smoke.py <service>` | IPC and authorization only |
 | `wireguard-smoke.sh [service] [tests]` | WireGuard routes, guard, DNS leaks, retry, recovery, IPC, domain rules (`MASTERVPN_SMOKE_ONLY=domains`), desktop (`MASTERVPN_DESKTOP`) |
-| `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules |
+| `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules, profile options and HTTP proxy (`MASTERVPN_SMOKE_ONLY=advanced`) |
 | `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
 | `host-network-smoke.py run`, then `arm-reboot`, `after-reboot` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
 | `openvpn-guard-smoke.sh`, `openvpn-tun-smoke.sh` | Socket approval; real TUN through Core |
@@ -278,5 +282,5 @@ Packaged builds on Ubuntu 24.04, Ubuntu 26.04 and Debian 13 VMs:
 - Local network access covers networks attached at connect time.
 - Apps with their own DNS-over-HTTPS bypass domain rules.
 - Roaming, sleep/wake and split DNS lack VM runs.
-- No endpoint re-resolution; OpenVPN `PUSH_UPDATE` disconnects.
+- No endpoint re-resolution.
 - No release signing key or repository hosting.

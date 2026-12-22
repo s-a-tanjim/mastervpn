@@ -232,7 +232,7 @@ fn configuration() -> Configuration {
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .replace("proto udp", "proto tcp-client")
             .into(),
-        remote: 0,
+        remote: Some(0),
         allow_bootstrap_dns: false,
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -241,6 +241,9 @@ fn configuration() -> Configuration {
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
+        allow_proxy_basic: false,
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
     })
     .unwrap()
 }
@@ -907,7 +910,7 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
         source: include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             .to_owned()
             .into(),
-        remote: 0,
+        remote: Some(0),
         allow_bootstrap_dns: false,
         allow_legacy_crypto: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -916,6 +919,9 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
+        allow_proxy_basic: false,
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
     };
     let lan: ipnet::IpNet = "192.168.1.0/24".parse().unwrap();
     let carried = |configuration: &Configuration, address: &str| {

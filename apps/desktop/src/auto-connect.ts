@@ -515,5 +515,13 @@ export function autoConnectInput(
     password: "",
     rememberCredentials: requiresPassword,
   };
-  return protocol === "OpenVPN" ? { ...login, remote: 0, response: "" } : login;
+  return protocol === "OpenVPN"
+    ? {
+        ...login,
+        remote: profile.summary.randomServer ? null : 0,
+        response: "",
+        proxyUsername: "",
+        proxyPassword: "",
+      }
+    : login;
 }

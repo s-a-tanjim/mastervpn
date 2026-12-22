@@ -17,6 +17,25 @@ pub struct ProfileSummary {
     /// (AES-CBC with HMAC) that this profile requires. Absent in older records.
     #[serde(default)]
     pub legacy_crypto: bool,
+    /// OpenVPN only: the HTTP proxy the connection goes through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub proxy: Option<ProxySummary>,
+    /// OpenVPN only: each connection picks one of `endpoints` at random.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub random_server: bool,
+}
+
+/// The proxy looks the VPN server's name up; this computer never does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxySummary {
+    /// `host:port`.
+    pub endpoint: String,
+    /// The user allowed Basic sign-in for this profile: it sends the proxy
+    /// password unprotected.
+    pub basic_auth: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -181,6 +200,97 @@ pub struct OpenVpnRemoteSettings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenVpnSettings {
     pub remotes: Vec<OpenVpnRemoteSettings>,
+    pub advanced: OpenVpnAdvanced,
+}
+
+/// The OpenVPN options that change without a new import. `None` keeps the
+/// engine's or the server's value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnAdvanced {
+    /// Pick one server at random for each connection.
+    pub remote_random: bool,
+    /// Look the server up under a new random label before its name.
+    pub random_hostname: bool,
+    pub proxy: Option<OpenVpnProxySettings>,
+    /// In order of preference; empty offers the engine's list.
+    pub data_ciphers: Vec<String>,
+    pub cipher: Option<String>,
+    pub auth: Option<String>,
+    pub tls_version_min: TlsVersion,
+    pub server_name: Option<OpenVpnServerName>,
+    pub tun_mtu: Option<u16>,
+    pub mssfix: Option<OpenVpnMssfix>,
+    /// 0 leaves key renewal to the server; the engine still renews after a week.
+    pub renegotiate_seconds: Option<u32>,
+    pub connect_timeout_seconds: Option<u32>,
+    /// Reconnect after this long without a packet, whatever the server asks.
+    pub silence_seconds: Option<u32>,
+    pub push_peer_info: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnProxySettings {
+    pub endpoint: String,
+    pub sign_in: ProxySignIn,
+}
+
+/// How the client may prove itself to an HTTP proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ProxySignIn {
+    None,
+    Digest,
+    /// Digest when the proxy offers it, otherwise Basic.
+    Basic,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub enum TlsVersion {
+    #[default]
+    #[serde(rename = "1.2")]
+    V1_2,
+    #[serde(rename = "1.3")]
+    V1_3,
+}
+
+/// The name the server's certificate must carry (`verify-x509-name`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnServerName {
+    pub name: String,
+    pub kind: ServerNameKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum ServerNameKind {
+    /// The whole subject.
+    Subject,
+    /// The common name.
+    Name,
+    /// The start of the common name.
+    NamePrefix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenVpnMssfix {
+    pub size: u16,
+    pub mode: MssfixMode,
+}
+
+/// What an `mssfix` size counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum MssfixMode {
+    /// The packet without its IP and UDP or TCP headers.
+    Payload,
+    /// The whole packet.
+    Mtu,
+    /// The inner segment, unchanged.
+    Fixed,
 }
 
 /// IKEv2, L2TP and PPTP settings that can change without a new profile.
@@ -351,9 +461,21 @@ pub struct AuthenticationResponse {
 pub struct OpenVpnConnectionOptions {
     pub profile: ProfileRecord,
     pub remotes: Vec<OpenVpnRemoteChoice>,
+    pub proxy: Option<OpenVpnProxyOptions>,
     pub requires_password: bool,
     pub static_challenge: Option<StaticChallengePrompt>,
     /// Username of the sign-in remembered in the keychain. The password stays there.
+    pub saved_username: Option<String>,
+}
+
+/// The HTTP proxy a connection goes through.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenVpnProxyOptions {
+    pub endpoint: String,
+    pub requires_bootstrap_dns: bool,
+    pub requires_password: bool,
+    /// As `OpenVpnConnectionOptions::saved_username`, for the proxy.
     pub saved_username: Option<String>,
 }
 
@@ -362,7 +484,8 @@ pub struct OpenVpnConnectionOptions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenVpnConnectInput {
     pub expected_revision: u32,
-    pub remote: u32,
+    /// `None` leaves the choice to the profile's random server option.
+    pub remote: Option<u32>,
     #[serde(default)]
     pub allow_bootstrap_dns: bool,
     pub destinations: Vec<String>,
@@ -385,8 +508,15 @@ pub struct OpenVpnConnectInput {
     #[serde(default)]
     #[ts(type = "string")]
     pub response: zeroize::Zeroizing<String>,
-    /// Keep the username and password in the keychain; false forgets a saved one.
-    /// An empty password uses the saved one.
+    /// For the profile's HTTP proxy only; never sent to the VPN server.
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub proxy_username: zeroize::Zeroizing<String>,
+    #[serde(default)]
+    #[ts(type = "string")]
+    pub proxy_password: zeroize::Zeroizing<String>,
+    /// Keep both sign-ins in the keychain, apart from each other; false
+    /// forgets saved ones. An empty password uses the saved one.
     #[serde(default)]
     pub remember_credentials: bool,
 }
@@ -461,6 +591,7 @@ pub enum MaterialKind {
     PrivateKey,
     TlsAuth,
     TlsCrypt,
+    TlsCryptV2,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

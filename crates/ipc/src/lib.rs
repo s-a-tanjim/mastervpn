@@ -11,7 +11,7 @@ use mastervpn_core::model::ReadinessCheck;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-pub const PROTOCOL_VERSION: u16 = 30;
+pub const PROTOCOL_VERSION: u16 = 31;
 #[cfg(not(target_os = "macos"))]
 pub const SOCKET_PATH: &str = "/run/mastervpn/control.sock";
 /// macOS has no /run. The directory is root-owned, as on Linux.
@@ -183,12 +183,16 @@ impl DomainSelection {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenVpnInput {
     pub source: Zeroizing<String>,
-    pub remote: u32,
+    /// Index of the server; `None` where the profile asks for a random one.
+    pub remote: Option<u32>,
     #[serde(default)]
     pub allow_bootstrap_dns: bool,
     /// The user's stored per-profile consent to AES-CBC/SHA1 data channels.
     #[serde(default)]
     pub allow_legacy_crypto: bool,
+    /// The user's stored per-profile consent to Basic sign-in at its proxy.
+    #[serde(default)]
+    pub allow_proxy_basic: bool,
     /// Leave the networks this computer is attached to off the tunnel.
     #[serde(default)]
     pub allow_lan: bool,
@@ -207,6 +211,11 @@ pub struct OpenVpnInput {
     pub password: Zeroizing<String>,
     #[serde(default)]
     pub response: Zeroizing<String>,
+    /// For the profile's HTTP proxy only.
+    #[serde(default)]
+    pub proxy_username: Zeroizing<String>,
+    #[serde(default)]
+    pub proxy_password: Zeroizing<String>,
 }
 
 /// Secret input only; never derive Debug or echo this in a response or log.

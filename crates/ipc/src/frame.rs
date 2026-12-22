@@ -366,7 +366,7 @@ mod tests {
                     domains: None,
                     dns: None,
                     source: "client\n<key>synthetic-private-key</key>".to_owned().into(),
-                    remote: 2,
+                    remote: Some(2),
                     allow_bootstrap_dns: false,
                     allow_legacy_crypto: false,
                     destinations: vec!["10.0.0.0/8".into(), "fd00::/8".into()],
@@ -375,6 +375,9 @@ mod tests {
                     username: "synthetic-user".to_owned().into(),
                     password: "synthetic-password".to_owned().into(),
                     response: "synthetic-code".to_owned().into(),
+                    allow_proxy_basic: false,
+                    proxy_username: Default::default(),
+                    proxy_password: Default::default(),
                 },
             },
         };
@@ -389,7 +392,7 @@ mod tests {
             panic!("wrong command")
         };
         assert_eq!(profile_revision, 3);
-        assert_eq!(configuration.remote, 2);
+        assert_eq!(configuration.remote, Some(2));
         assert!(!configuration.allow_bootstrap_dns);
         assert_eq!(configuration.username.as_str(), "synthetic-user");
         assert_eq!(configuration.password.as_str(), "synthetic-password");

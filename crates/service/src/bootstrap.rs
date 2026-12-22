@@ -73,22 +73,22 @@ pub async fn resolve(
     Ok(endpoints)
 }
 
-/// The approved lookup for an OpenVPN remote that names its server: the first
+/// The approved lookup, as `name`, for an OpenVPN remote or proxy: the first
 /// answer the remote's transport family allows, pinned for the session.
 #[cfg(any(windows, target_os = "macos", test))]
 pub async fn resolve_remote(
     remote: &mastervpn_core::openvpn::remote::Remote,
+    name: &str,
     cancel: &watch::Receiver<bool>,
 ) -> Result<mastervpn_core::openvpn::remote::TransportTarget, FailureCode> {
     if let Some(target) = remote.numeric_target() {
         return Ok(target);
     }
     let mut cancel = cancel.clone();
-    let host = remote.endpoint().host().to_owned();
     let port = remote.endpoint().port();
     let answers = tokio::select! {
         _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
-        found = tokio::time::timeout(OVERALL, lookup(&host, port)) => {
+        found = tokio::time::timeout(OVERALL, lookup(name, port)) => {
             found
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?
                 .map_err(|_| FailureCode::EndpointResolutionFailed)?

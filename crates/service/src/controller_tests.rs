@@ -311,7 +311,7 @@ fn connect_openvpn() -> Request {
             source: include_str!("../../../experiments/openvpn/fixture.ovpn")
                 .to_owned()
                 .into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -320,6 +320,9 @@ fn connect_openvpn() -> Request {
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
+            allow_proxy_basic: false,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         },
     })
 }
@@ -658,7 +661,8 @@ fn the_largest_status_fits_the_clients_reply_limit() {
         protection: ProtectionState::Enforcing,
         cleanup_required: false,
         retry_count: u32::MAX,
-        failure: Some(FailureCode::EndpointResolutionFailed),
+        // The longest name.
+        failure: Some(FailureCode::ProxyAuthenticationRejected),
     };
     let connection = ConnectionSnapshot {
         session: Some(SessionIdentity {

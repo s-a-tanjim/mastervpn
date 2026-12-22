@@ -39,6 +39,7 @@ static void check_linux_sockets();
 #include "test_push_policy.hpp"
 #include "test_auth.hpp"
 #include "test_remote.hpp"
+#include "test_proxy_pin.hpp"
 #include "test_socket_gate.hpp"
 #include "test_socket_linux.hpp"
 #include "test_connection.hpp"
@@ -51,6 +52,7 @@ int main(int argc, char **argv) {
     check_connection_observation();
     check_failure_projection();
     check_remote_selection(argv[1]);
+    check_proxy_pin(argv[1]);
     check_socket_gate();
     check_auth_exchange(argv[1]);
     check_control_policy(argv[1]);

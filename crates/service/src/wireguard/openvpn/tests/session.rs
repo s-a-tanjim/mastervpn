@@ -215,7 +215,7 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
                 configuration().profile().source().as_str()
             )
             .into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -224,6 +224,9 @@ async fn static_challenge_transport_failure_never_restarts_or_reuses_pinned_cred
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: "synthetic-code".to_owned().into(),
+            allow_proxy_basic: false,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         })
         .unwrap();
         let controls = async {

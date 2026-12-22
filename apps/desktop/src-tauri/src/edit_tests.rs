@@ -16,6 +16,7 @@ fn edits() -> EditableSettings {
             endpoint: "[2001:db8::4]:443".into(),
             transport: "tcp6-client".into(),
         }],
+        advanced: Default::default(),
     })
 }
 

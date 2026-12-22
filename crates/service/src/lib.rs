@@ -31,6 +31,12 @@ pub mod lockdown;
 mod names;
 #[cfg(target_os = "linux")]
 mod network_changes;
+#[cfg(any(networked, test))]
+#[cfg_attr(
+    all(target_os = "linux", not(feature = "openvpn-native")),
+    allow(dead_code, reason = "only the engine binding reads the pin")
+)]
+mod openvpn_server;
 #[cfg(any(windows, target_os = "macos", test))]
 mod openvpn_session_config;
 #[cfg(any(networked, test))]
@@ -569,7 +575,9 @@ impl Controller {
                     log_info!(
                         "request",
                         "Connect OpenVPN profile {profile_id} revision {profile_revision}: remote {}, {} destinations, local networks {}, {} other VPNs, {} name rules.",
-                        configuration.remote,
+                        configuration
+                            .remote
+                            .map_or("random".into(), |index| index.to_string()),
                         configuration.destinations.len(),
                         if configuration.allow_lan {
                             "direct"

@@ -16,10 +16,10 @@ extern "C" {
 #endif
 
 /* Experimental, process-local C ABI used by the Linux lab and the Windows
- * service. Check ABI version 13 before using the interface. All buffers are borrowed
+ * service. Check ABI version 14 before using the interface. All buffers are borrowed
  * for the call and must be valid for their length.
  * No C++ objects, exceptions, raw logs, or borrowed engine strings cross it.
- * The host serializes create/credentials/transport_pin/transport_pin_resolved/start/destroy; cancel and snapshot
+ * The host serializes create/credentials/transport_pin/transport_pin_resolved/transport_pin_proxy/start/destroy; cancel and snapshot
  * may run concurrently with the worker. Destroy requires all host calls to
  * have finished and joins the worker before releasing the handle.
  * Socket/TUN approval requires a trusted host's verified OS protection.
@@ -44,7 +44,15 @@ enum mvp_failure {
     MVP_FAILURE_NONE = 0, MVP_FAILURE_TRANSPORT = 1,
     MVP_FAILURE_AUTHENTICATION = 2, MVP_FAILURE_CERTIFICATE = 3,
     MVP_FAILURE_UNSUPPORTED = 4, MVP_FAILURE_POLICY = 5,
-    MVP_FAILURE_ENGINE = 6, MVP_FAILURE_PEER_UNREACHABLE = 7
+    MVP_FAILURE_ENGINE = 6, MVP_FAILURE_PEER_UNREACHABLE = 7,
+    /* No TCP connection to the pinned HTTP proxy. */
+    MVP_FAILURE_PROXY_UNREACHABLE = 8,
+    /* The proxy refused the sign-in or offers none that sign_in allows. */
+    MVP_FAILURE_PROXY_AUTHENTICATION = 9,
+    /* The proxy refused CONNECT, or its reply is malformed or too large. */
+    MVP_FAILURE_PROXY_REFUSED = 10,
+    /* The server sent PUSH_UPDATE: a new connection gets its new settings. */
+    MVP_FAILURE_SETTINGS_CHANGED = 11
 };
 typedef struct {
     uint32_t requires_password;
@@ -111,6 +119,22 @@ typedef struct {
     uint32_t port;
     uint32_t protocol;
 } mvp_transport_target;
+enum mvp_proxy_sign_in {
+    MVP_PROXY_NONE = 0, MVP_PROXY_DIGEST = 1,
+    /* Digest when offered, otherwise Basic: the password is readable on the way. */
+    MVP_PROXY_BASIC = 2
+};
+/* The credentials are UTF-8 of 1 to 255 bytes without control characters, the
+ * username also without ':', '"' and '\\'; both empty for MVP_PROXY_NONE. */
+typedef struct {
+    mvp_transport_target target;
+    uint32_t remote_index;
+    uint32_t sign_in;
+    const uint8_t *username;
+    size_t username_length;
+    const uint8_t *password;
+    size_t password_length;
+} mvp_proxy;
 enum mvp_transport_state {
     MVP_TRANSPORT_EMPTY = 0, MVP_TRANSPORT_REVIEW = 1, MVP_TRANSPORT_APPROVED = 2,
     MVP_TRANSPORT_RELEASED = 3, MVP_TRANSPORT_REJECTED = 4, MVP_TRANSPORT_CANCELLED = 5,
@@ -190,6 +214,14 @@ MVP_OVPN_API int mvp_ovpn_transport_pin(mvp_ovpn *, const mvp_transport_target *
  * Any profile containing hostnames must be pinned before start, including when
  * selecting a numeric alternative. This does not authorize sockets or TUN. */
 MVP_OVPN_API int mvp_ovpn_transport_pin_resolved(mvp_ovpn *, uint32_t remote_index, const mvp_transport_target *);
+/* Reach one zero-based TCP profile remote through an HTTP proxy at a numeric
+ * address, instead of transport_pin or transport_pin_resolved. The proxy is then
+ * the only endpoint in transport and TUN offers; it gets the remote's name and
+ * port in CONNECT and looks the name up, so this library never does. A proxy
+ * that asks for a sign-in closes the first connection: expect a second
+ * transport offer. At most two requests are made, no redirect is followed, and
+ * the proxy's credentials are never sent to the VPN server or the reverse. */
+MVP_OVPN_API int mvp_ovpn_transport_pin_proxy(mvp_ovpn *, const mvp_proxy *);
 MVP_OVPN_API int mvp_ovpn_transport_read(mvp_ovpn *, mvp_transport_offer *out);
 MVP_OVPN_API int mvp_ovpn_transport_reject(mvp_ovpn *, uint64_t generation);
 /* Linux only, concurrently callable with the worker. Approve the exact pending
@@ -239,7 +271,7 @@ MVP_OVPN_API int mvp_ovpn_auth_read(mvp_ovpn *, mvp_auth_offer *out);
 MVP_OVPN_API int mvp_ovpn_auth_join(mvp_ovpn *source, uint64_t generation);
 /* Answer a pending dynamic challenge from a FINISHED/FAILED source handle into
  * a different READY handle created from byte-identical profile input with the
- * same selected remote index and numeric target (or both numeric-only, unpinned
+ * same selected remote index, proxy and numeric target (or both numeric-only, unpinned
  * failure probes). The target
  * must have no submitted credentials. The source generation must have passed
  * auth_join and have no classified failure. A matching generation is consumed once,

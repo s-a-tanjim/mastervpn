@@ -855,6 +855,55 @@ fn transient_retries_wait_for_cleanup_and_backoff_and_stop_at_the_budget() {
 }
 
 #[test]
+fn new_server_settings_reconnect_at_once_a_bounded_number_of_times() {
+    let mut network = FakeNetwork::new();
+    let mut prepare = network.begin(ProtectionMode::WhileActive);
+    for retry in 1..=MAX_RETRIES + 1 {
+        // A connection that proves stable starts the retry budget over, never
+        // the immediate one: a server cannot spin the client by staying up.
+        let attempt = network.finish_setup(prepare);
+        if retry <= 2 {
+            network.now += STABLE_CONNECTION;
+        }
+        let cleanup = network
+            .manager
+            .report(
+                attempt,
+                Event::Failed(FailureCode::ServerSettingsChanged),
+                network.now,
+            )
+            .unwrap();
+        assert_eq!(
+            cleanup.action,
+            Action::CancelAndReconcile {
+                release_protection: false
+            }
+        );
+        let waiting = network.complete(cleanup).unwrap();
+        assert_eq!(
+            network.manager.snapshot().protection,
+            ProtectionState::Blocking
+        );
+        let Action::WaitRetry { delay } = waiting.action else {
+            panic!("retry did not wait")
+        };
+        assert_eq!(delay.is_zero(), retry <= MAX_IMMEDIATE_RETRIES, "{retry}");
+        prepare = network.complete(waiting).unwrap();
+    }
+    assert_eq!(network.manager.snapshot().retry_count, MAX_RETRIES);
+    let cleanup = network
+        .manager
+        .report(
+            prepare.attempt,
+            Event::Failed(FailureCode::ServerSettingsChanged),
+            network.now,
+        )
+        .unwrap();
+    assert!(network.complete(cleanup).is_none());
+    assert_eq!(network.manager.snapshot().phase, ConnectionPhase::Failed);
+}
+
+#[test]
 fn cancellation_and_guard_loss_during_backoff_never_start_the_scheduled_retry() {
     for guard_loss in [false, true] {
         let mut network = FakeNetwork::new();
@@ -909,6 +958,8 @@ fn authentication_certificate_and_policy_failures_do_not_retry_automatically() {
         FailureCode::UnsupportedConfiguration,
         FailureCode::PolicyVerificationFailed,
         FailureCode::ProtectionLost,
+        FailureCode::ProxyAuthenticationRejected,
+        FailureCode::ProxyRefused,
     ] {
         let mut network = FakeNetwork::new();
         let prepare = network.begin(ProtectionMode::WhileActive);

@@ -29,11 +29,18 @@ pub(crate) fn block<V: CredentialStore>(
     if record.storage == StorageMode::Session {
         return Some(AutoConnectBlock::SessionOnly);
     }
+    let mut proxy = None;
     let requires_password = match profiles.try_load(&record.id) {
         Ok(loaded) => match loaded.profile {
             // Its keys are part of the profile.
             ImportedProfile::WireGuard(_) => false,
-            ImportedProfile::OpenVpn(profile) => profile.requires_password(),
+            ImportedProfile::OpenVpn(profile) => {
+                proxy = profile
+                    .proxy()
+                    .filter(|proxy| proxy.requires_password())
+                    .map(|proxy| proxy.remote().endpoint().to_string());
+                profile.requires_password()
+            }
             ImportedProfile::RemoteAccess(profile) => {
                 if profile.unsupported_on(Platform::current()).is_some() {
                     return Some(AutoConnectBlock::Unsupported);
@@ -44,14 +51,16 @@ pub(crate) fn block<V: CredentialStore>(
         Err(LoadError::Damaged(_)) => return Some(AutoConnectBlock::Damaged),
         Err(LoadError::Unavailable(_)) => return Some(AutoConnectBlock::KeychainLocked),
     };
-    if !requires_password {
-        return None;
-    }
-    match profiles.saved_login(&record.id) {
-        Ok(Some(_)) => None,
-        Ok(None) | Err(LoadError::Damaged(_)) => Some(AutoConnectBlock::PasswordNotSaved),
-        Err(LoadError::Unavailable(_)) => Some(AutoConnectBlock::KeychainLocked),
-    }
+    let server = requires_password.then(|| profiles.saved_login(&record.id));
+    let proxy = proxy.map(|endpoint| profiles.saved_proxy_login(&record.id, &endpoint));
+    [server, proxy]
+        .into_iter()
+        .flatten()
+        .find_map(|saved| match saved {
+            Ok(Some(_)) => None,
+            Ok(None) | Err(LoadError::Damaged(_)) => Some(AutoConnectBlock::PasswordNotSaved),
+            Err(LoadError::Unavailable(_)) => Some(AutoConnectBlock::KeychainLocked),
+        })
 }
 
 fn settings<V: CredentialStore>(

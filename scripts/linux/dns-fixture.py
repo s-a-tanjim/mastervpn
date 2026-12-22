@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import ipaddress
 import os
+import re
 from pathlib import Path
 import socket
 import struct
@@ -27,6 +28,8 @@ HOSTILE_NAME = "hostile.mastervpn.test"
 RECORDS = {NAME: ADDRESSES, ENDPOINT_NAME: ENDPOINT_ADDRESSES,
            RULED_NAME: RULED_ADDRESSES, OTHER_NAME: OTHER_ADDRESSES, HOSTILE_NAME: ADDRESSES,
            DEEP_NAME: DEEP_ADDRESSES}
+# The endpoint under the controller's random label (`remote-random-hostname`).
+PREFIXED_NAME = re.compile(r"[0-9a-f]{12}\." + re.escape(ENDPOINT_NAME))
 PORTS = (53, 853, 5353, 5355)
 
 
@@ -56,9 +59,10 @@ def response(data, counts=None):
     kind, cls = struct.unpack("!HH", data[cursor:cursor + 4])
     query = data[12:cursor + 4]
     name = b".".join(labels).decode("ascii", errors="replace").lower()
+    prefixed = PREFIXED_NAME.fullmatch(name) is not None
     if counts is not None:
-        counts.record("probe" if name == NAME else "endpoint" if name == ENDPOINT_NAME else "other")
-    addresses = RECORDS.get(name)
+        counts.record("probe" if name == NAME else "endpoint" if name == ENDPOINT_NAME else "prefixed" if prefixed else "other")
+    addresses = ENDPOINT_ADDRESSES if prefixed else RECORDS.get(name)
     answer = b""
     if addresses and cls == 1 and kind in addresses:
         address = ipaddress.ip_address(addresses[kind]).packed
@@ -205,7 +209,7 @@ def main():
     elif args.command == "query":
         probe(args)
     else:
-        for name, addresses in RECORDS.items():
+        for name, addresses in [*RECORDS.items(), (f"0123456789ab.{ENDPOINT_NAME}", ENDPOINT_ADDRESSES)]:
             for kind in addresses:
                 request = struct.pack("!6H", 42, 0x0100, 1, 0, 0, 0) + question(kind, name)
                 answer = response(request)

@@ -2,7 +2,10 @@
 //! The native factory stays on the owning thread; it must return fresh, unstarted
 //! handles, and must reject credentials that cannot safely be used for a retry.
 use super::*;
-use crate::executor::{Depth, Executor, HEARTBEAT, Platform};
+use crate::{
+    executor::{Depth, Executor, HEARTBEAT, Platform},
+    openvpn_server::attempt_limit,
+};
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, Verification,
     model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState},
@@ -231,7 +234,8 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                     Ok(Event::TunnelStarted)
                 }
                 Action::VerifyPolicy => {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+                    let config = config.ok_or(FailureCode::UnsupportedConfiguration)?;
+                    let deadline = tokio::time::Instant::now() + attempt_limit(config.profile());
                     // The engine is polled every 20 ms; the host check need not be.
                     self.host.freshness.max_age = Duration::from_secs(1);
                     loop {

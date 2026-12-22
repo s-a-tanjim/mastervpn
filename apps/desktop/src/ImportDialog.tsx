@@ -356,6 +356,11 @@ export function ImportDialog({
             <Detail label="Endpoint">
               <Endpoints values={preview.summary.endpoints} />
             </Detail>
+            {preview.summary.proxy && (
+              <Detail label="Proxy" mono>
+                {preview.summary.proxy.endpoint}
+              </Detail>
+            )}
             <Detail label="Traffic routing">
               {routingLabel[preview.summary.routing]}
             </Detail>

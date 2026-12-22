@@ -82,7 +82,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
             dns: None,
             domains: None,
             source: config.profile().source().as_str().to_owned().into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -91,6 +91,9 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
+            allow_proxy_basic: false,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         };
         let accepted = exchange(
             &controller,

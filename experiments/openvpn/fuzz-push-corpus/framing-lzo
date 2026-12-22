@@ -1,0 +1,1 @@
+PUSH_REPLY,topology subnet,ifconfig 10.8.0.2 255.255.255.0,route-gateway 10.8.0.1,route 10.20.0.0 255.255.0.0 vpn_gateway 30,route-metric 20,dhcp-option DNS 10.8.0.1,dhcp-option DOMAIN corp.example,comp-lzo no,tun-mtu 1400,cipher AES-256-GCM,peer-id 1,ping 10,ping-restart 60

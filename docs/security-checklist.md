@@ -57,6 +57,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **INP-3** Errors do not echo input. Names and prompts shown in the window, tray or logs are length-bounded and free of control and bidirectional characters.
 - **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for; the standing lookup approval (APP-6) covers its server names instead. The desktop shows the DNS-lookup consent ticked; clearing it blocks Connect.
 - **INP-5** Parsers of attacker-reachable bytes cannot panic, loop or allocate without bound. IPC frames, the routing map of a connect request, edits of this computer's connections, profiles, certificates and keys, DNS messages, domains claimed by a server, a network or another VPN, other VPNs' interfaces and routes, pushed options, engine records, VICI packets and PPTP each have a fuzz target whose corpus and regressions the ordinary tests replay ([Fuzzing](development.md#fuzzing)); reports and logs of helpers (pppd, charon, wg) have malformed-input tests. A parser added here gets a target.
+- **INP-6** A profile that names a proxy password, a proxy sign-in file or Basic proxy sign-in gets none of them: the password is asked for, the file is never opened, and Basic waits for the user's consent. OpenVPN's advanced settings pass the import allowlist on every save.
 
 ## 5. Hostile server
 
@@ -65,13 +66,15 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **SRV-3** Server text (prompts, banners, errors) is bounded, escaped, shown as the server's, kept out of logs and Status, and never decides retry policy.
 - **SRV-4** `Connected` is reported only after the service itself has verified the guard, routes, DNS and tunnel, never on the engine's word.
 - **SRV-5** What a server can reach through the tunnel is a stated decision in security.md, and the guard matches it: unsolicited connections to this computer's services, and packets it would forward to its other networks.
+- **SRV-6** An HTTP proxy is as untrusted as a server: its replies are bounded in size, count and time, redirects are not followed, its words never reach logs, Status or retry policy, and it cannot be a loopback address.
+- **SRV-7** A server that changes its settings mid-session (`PUSH_UPDATE`) ends the attempt; the immediate retries this causes are bounded and count as retries.
 
 ## 6. Server identity and cryptography
 
 - **CRY-1** Each protocol proves the server before any credential or traffic is sent, as in the table below. No setting skips it.
-- **CRY-2** Always refused: null ciphers, DES, Blowfish, CAST, MD5, MODP-768 and below, IPsec algorithms outside the app's list, compression, TLS below 1.2, PPP sign-in weaker than MS-CHAPv2. Only with stored per-profile consent and a tag: AES-CBC and SHA-1 (OpenVPN), 3DES and MODP-1024 (IPsec), MPPE (PPTP).
-- **CRY-3** Credentials go only to the proven, pinned server.
-- **CRY-4** The endpoint is pinned for the session: at most one lookup, only with approval, before protection and without search domains; the same address on every retry. Approval is given per connection, or stands for the one auto-connect profile until it is dropped (APP-6).
+- **CRY-2** Always refused: null ciphers, DES, Blowfish, CAST, MD5 (except inside a proxy's Digest sign-in), MODP-768 and below, IPsec algorithms outside the app's list, compression (framing without compression is accepted), TLS below 1.2, PPP sign-in weaker than MS-CHAPv2, NTLM to a proxy. Only with stored per-profile consent and a tag: AES-CBC and SHA-1 (OpenVPN), 3DES and MODP-1024 (IPsec), MPPE (PPTP), Basic sign-in to an HTTP proxy.
+- **CRY-3** VPN credentials go only to the proven, pinned server, also through a proxy. Proxy credentials are separate, go only to the pinned proxy and only after it asks: as Digest, or as Basic with consent.
+- **CRY-4** The endpoint is pinned for the session: at most one lookup, only with approval, before protection and without search domains; the same address on every retry. Behind an HTTP proxy the proxy is the endpoint, and the server's name is never looked up here. A random server is chosen before the lookup, and a random name label is made by the controller; the approval covers the names in the profile. Approval is given per connection, or stands for the one auto-connect profile until it is dropped (APP-6).
 - **CRY-5** Certificates are checked at connection time (chain, dates, usage, name). Authorities given in a profile replace the system's for that profile.
 - **CRY-6** No home-made cryptography. Session IDs, marks, interface names and tokens come from the OS random generator.
 

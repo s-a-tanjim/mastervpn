@@ -1,6 +1,8 @@
 use super::*;
-use crate::authentication::displayable;
 use std::net::IpAddr;
+
+/// Room for a random label and its dot before a server's name.
+const PREFIXED_NAME_BYTES: usize = 253 - crate::openvpn::selection::PREFIX_BYTES;
 
 /// Directives that are accepted and dropped from the normalized profile. Each
 /// is logging, Windows-only, or local tuning whose engine default is safe;
@@ -11,17 +13,32 @@ const IGNORED: [&str; 8] = [
     "float",
     "route-method",
     "explicit-exit-notify",
-    "reneg-sec",
+    "ping",
     "redirect-gateway",
     "resolv-retry",
 ];
 
-/// TUN MTU window. 1280 is the IPv6 minimum: the profile cannot know whether
-/// the server will assign IPv6, and a smaller MTU would refuse that tunnel.
-/// Above 1500 only enlarges packets, which is never what a profile needs.
-const TUN_MTU: std::ops::RangeInclusive<u16> = 1280..=1500;
-/// OpenVPN 3 Core's own mssfix floor; the ceiling matches the TUN window.
-const MSSFIX: std::ops::RangeInclusive<u16> = 576..=1500;
+/// Timing directives: an import drops a value outside our bounds, with a note,
+/// so a provider's file still works. A stored profile never holds one.
+const TIMING: [&str; 3] = ["reneg-sec", "server-poll-timeout", "ping-restart"];
+
+/// Known directives this app will not run, each with its reason.
+fn refusal(name: &str) -> &'static str {
+    match name {
+        "comp-lzo" | "compress" | "allow-compression" => {
+            "Compression is not supported. It can reveal encrypted traffic."
+        }
+        "socks-proxy" => "SOCKS proxies are not supported.",
+        "http-proxy-option" | "http-proxy-retry" => "HTTP proxy options are not supported.",
+        "http-proxy-user-pass" => {
+            "Remove the proxy sign-in from the profile. You enter it when you connect."
+        }
+        "crl-verify" | "extra-certs" => "Include this certificate file in the profile.",
+        _ => {
+            "Unsupported directive. Scripts, plugins, nested files, compression, and unlisted options are not imported."
+        }
+    }
+}
 
 /// Server-authentication EKU names that OpenVPN Core compares exactly.
 const SERVER_EKU: [&str; 2] = ["TLS Web Server Authentication", "1.3.6.1.5.5.7.3.1"];
@@ -29,8 +46,9 @@ const SERVER_EKU: [&str; 2] = ["TLS Web Server Authentication", "1.3.6.1.5.5.7.3
 pub(super) fn parse(
     source: Zeroizing<String>,
     allow_files: bool,
-    allow_legacy: bool,
+    consents: Consents,
 ) -> Result<OpenVpnDraft, ImportError> {
+    let allow_legacy = consents.legacy_crypto;
     let cipher = |value: &str| aead(value) || (allow_legacy && legacy_cipher(value).is_some());
     if source.is_empty() || source.len() > MAX_PROFILE_BYTES {
         return Err(invalid(1, "Choose a nonempty profile of at most 256 KiB."));
@@ -48,6 +66,8 @@ pub(super) fn parse(
     let mut ignored: Vec<&'static str> = Vec::new();
     // Line of a bare `mssfix` or `mssfix 0`, which only restate Core's default.
     let mut default_mssfix = None;
+    let mut proxy = None;
+    let mut proxy_wants_basic = false;
     let mut lines = source.trim_start_matches('\u{feff}').lines().enumerate();
     while let Some((index, raw)) = lines.next() {
         let number = index + 1;
@@ -61,8 +81,12 @@ pub(super) fn parse(
                 .strip_prefix('<')
                 .and_then(|s| s.strip_suffix('>'))
                 .ok_or_else(|| invalid(number, "Unsupported inline block."))?;
+            if name == "http-proxy-user-pass" {
+                return Err(invalid(number, refusal(name)));
+            }
             if tokens.len() != 1
-                || !matches!(name, "ca" | "cert" | "key" | "tls-auth" | "tls-crypt")
+                || !(MaterialKind::from_tag(name).is_some()
+                    || matches!(name, "crl-verify" | "extra-certs"))
                 || blocks.contains_key(name)
                 || MaterialKind::from_tag(name).is_some_and(|k| required.contains_key(&k))
             {
@@ -139,6 +163,23 @@ pub(super) fn parse(
             }
             continue;
         }
+        if name == "http-proxy" {
+            if proxy.is_some() {
+                return Err(invalid(number, "Invalid arguments or duplicate directive."));
+            }
+            let stored = if allow_files {
+                let (stored, wants_basic) =
+                    tunables::imported_proxy(&tokens).map_err(|reason| invalid(number, reason))?;
+                proxy_wants_basic = wants_basic;
+                stored
+            } else {
+                tokens
+            };
+            proxy =
+                Some(tunables::proxy(&stored, consents).map_err(|reason| invalid(number, reason))?);
+            options.insert("http-proxy".into(), stored);
+            continue;
+        }
         let args = &tokens[1..];
         // OpenVPN 2 reads a bare `mssfix` as its default clamp and `mssfix 0` as
         // off; Core disables on the first and keeps its default on the second.
@@ -150,25 +191,41 @@ pub(super) fn parse(
             ignored.push("mssfix");
             continue;
         }
+        if allow_files
+            && let Some(&known) = TIMING.iter().find(|&&known| known == name)
+            && !timing(name, args)
+        {
+            if !ignored.contains(&known) {
+                ignored.push(known);
+            }
+            continue;
+        }
         let valid = match name {
-            "client" | "nobind" | "persist-key" | "persist-tun" | "auth-user-pass" => {
-                args.is_empty()
+            "client"
+            | "nobind"
+            | "persist-key"
+            | "persist-tun"
+            | "auth-user-pass"
+            | "remote-random"
+            | "remote-random-hostname"
+            | "push-peer-info" => args.is_empty(),
+            "reneg-sec" | "server-poll-timeout" | "ping-restart" => timing(name, args),
+            // Framing without compression. Everything else that names a
+            // compressor could switch one on.
+            "comp-lzo" if args.len() == 1 && *args[0] == "no" => true,
+            "compress"
+                if args.is_empty()
+                    || (args.len() == 1 && matches!(args[0].as_str(), "stub" | "stub-v2")) =>
+            {
+                true
             }
             "dev" => args.len() == 1 && *args[0] == "tun",
             "proto" => args.len() == 1 && protocol(&args[0]).is_some(),
             "remote-cert-tls" => args.len() == 1 && *args[0] == "server",
             "remote-cert-eku" => args.len() == 1 && SERVER_EKU.contains(&args[0].as_str()),
-            // Core reads at most 256 bytes and compares the leaf certificate's
-            // subject, or its CN exactly or by prefix.
-            "verify-x509-name" => {
-                (1..=2).contains(&args.len())
-                    && !args[0].is_empty()
-                    && args[0].len() <= 256
-                    && displayable(&args[0])
-                    && args.get(1).is_none_or(|kind| {
-                        matches!(kind.as_str(), "subject" | "name" | "name-prefix")
-                    })
-            }
+            // Core compares the leaf certificate's subject, or its CN exactly
+            // or by prefix.
+            "verify-x509-name" => tunables::server_name(args),
             "key-direction" => args.len() == 1 && matches!(args[0].as_str(), "0" | "1"),
             "cipher" => args.len() == 1 && cipher(&args[0]),
             "auth" => {
@@ -177,11 +234,11 @@ pub(super) fn parse(
                         || (allow_legacy && *args[0] == "SHA1"))
             }
             "tls-version-min" => args.len() == 1 && matches!(args[0].as_str(), "1.2" | "1.3"),
-            "tun-mtu" => args.len() == 1 && decimal(&args[0], TUN_MTU),
+            "tun-mtu" => args.len() == 1 && tunables::decimal(&args[0], tunables::TUN_MTU),
             "mssfix" => {
                 default_mssfix.is_none()
                     && (1..=2).contains(&args.len())
-                    && decimal(&args[0], MSSFIX)
+                    && tunables::decimal(&args[0], tunables::MSSFIX)
                     && args
                         .get(1)
                         .is_none_or(|flag| matches!(flag.as_str(), "mtu" | "fixed"))
@@ -204,10 +261,7 @@ pub(super) fn parse(
                     && matches!(args[1].as_str(), "0" | "1")
             }
             _ => {
-                return Err(invalid(
-                    number,
-                    "Unsupported directive. Scripts, plugins, nested files, compression, and unlisted options are not imported.",
-                ));
+                return Err(invalid(number, refusal(name)));
             }
         };
         if !valid || options.insert(name.to_owned(), tokens).is_some() {
@@ -216,6 +270,15 @@ pub(super) fn parse(
     }
     if !options.contains_key("client") || !options.contains_key("dev") || remotes.is_empty() {
         return Err(invalid(1, "Require client, dev tun, and a remote server."));
+    }
+    if options.contains_key("comp-lzo") && options.contains_key("compress") {
+        return Err(invalid(1, "Choose one compression framing."));
+    }
+    if proxy.is_some() && options.contains_key("remote-random-hostname") {
+        return Err(invalid(
+            1,
+            "Random server names cannot be used with an HTTP proxy.",
+        ));
     }
     // Without a certificate-type check any certificate from the profile's CA,
     // a client's included, would pass as the server. OpenVPN does not require
@@ -265,7 +328,11 @@ pub(super) fn parse(
         blocks.contains_key(name)
             || MaterialKind::from_tag(name).is_some_and(|k| required.contains_key(&k))
     };
-    if (has("tls-auth") && has("tls-crypt"))
+    if ["tls-auth", "tls-crypt", "tls-crypt-v2"]
+        .into_iter()
+        .filter(|name| has(name))
+        .count()
+        > 1
         || (options.contains_key("key-direction") && !has("tls-auth"))
     {
         return Err(invalid(
@@ -347,6 +414,18 @@ pub(super) fn parse(
                 "The remote address is unusable or conflicts with its transport family.",
             ));
         }
+        if proxy.is_some() && transport.starts_with("udp") {
+            return Err(invalid(number, "An HTTP proxy needs TCP servers."));
+        }
+        if options.contains_key("remote-random-hostname")
+            && address.is_none()
+            && host.len() > PREFIXED_NAME_BYTES
+        {
+            return Err(invalid(
+                number,
+                "This server name is too long for a random prefix.",
+            ));
+        }
         writeln!(
             &mut *normalized,
             "remote {} {} {transport}",
@@ -385,7 +464,15 @@ pub(super) fn parse(
             routing: RoutingMode::ServerAssigned,
             warnings,
             legacy_crypto: !legacy.is_empty(),
+            proxy: proxy.as_ref().map(|proxy| ProxySummary {
+                endpoint: proxy.remote().endpoint().to_string(),
+                basic_auth: proxy.sign_in() == ProxySignIn::Basic,
+            }),
+            random_server: options.contains_key("remote-random"),
         },
+        advanced: Box::new(tunables::read(&options, proxy.as_ref())),
+        proxy,
+        proxy_wants_basic,
         source: normalized,
         blocks,
         required,
@@ -401,13 +488,13 @@ pub(super) fn parse(
     })
 }
 
-/// A canonical decimal in `range`: digits only, no sign or leading zero, so the
-/// stored text reparses identically and Core reads the same number.
-fn decimal(value: &str, range: std::ops::RangeInclusive<u16>) -> bool {
-    !value.starts_with('0')
-        && value.len() <= 5
-        && value.bytes().all(|b| b.is_ascii_digit())
-        && value.parse().is_ok_and(|n| range.contains(&n))
+fn timing(name: &str, args: &[Zeroizing<String>]) -> bool {
+    args.len() == 1
+        && match name {
+            "reneg-sec" => tunables::renegotiate(&args[0]),
+            "server-poll-timeout" => tunables::connect_timeout(&args[0]),
+            _ => tunables::silence(&args[0]),
+        }
 }
 
 // References are discarded, never interpreted as paths or used for I/O.

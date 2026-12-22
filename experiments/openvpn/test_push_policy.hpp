@@ -41,6 +41,7 @@ static void check_push_parser() {
         "cipher AES-256-GCM,auth SHA256,key-derivation tls-ekm,peer-id 16777214",
         "protocol-flags cc-exit dyn-tls-crypt tls-ekm aead-epoch,ping 10,ping-restart 60",
         "auth-token synthetic-token,auth-token-user dXNlcg==",
+        "comp-lzo no", "compress stub", "compress stub-v2",
         "\"topology\" \"subnet\",\"block-outside-dns\""
     }) {
         Policy policy;
@@ -48,7 +49,9 @@ static void check_push_parser() {
     }
     for (const char *options : {
         "", "unknown value", "up /tmp/hook", "plugin /tmp/plugin", "config /tmp/nested",
-        "compress", "comp-lzo no", "allow-compression no", "route-nopull", "pull-filter accept route",
+        "compress", "compress lzo", "compress lz4", "compress lz4-v2", "compress migrate", "compress stub extra",
+        "compress stub-v2 lzo", "comp-lzo", "comp-lzo yes", "comp-lzo adaptive", "comp-lzo no extra",
+        "comp-lzo no,compress stub", "allow-compression no", "route-nopull", "pull-filter accept route",
         "block-outside-dns-evil", "block-outside-dns extra", "topology subnet extra", "topology p2p",
         "topology subnet,topology subnet", "?route 10.0.0.0", "-route 10.0.0.0", "--route 10.0.0.0",
         "route example.invalid", "route 10.1.2.3 255.255.0.0", "route 10.0.0.0 255.0.255.0",
@@ -218,6 +221,42 @@ static void check_push_parser() {
     CHECK(!total.accept(padded));
 }
 
+struct CompressErrors : openvpn::SessionStats {
+    unsigned seen = 0;
+    void error(const size_t type, const std::string * = nullptr) override { seen += type == openvpn::Error::COMPRESS_ERROR; }
+};
+// Only the accepted framings, as Core builds them from the profile. A frame
+// that claims a compressor is emptied and counted, never decompressed.
+static void check_stub_framing() {
+    using Context = openvpn::CompressContext;
+    const auto frame = openvpn::frame_init(false, 1500, 1500, true);
+    for (const auto &[type, op_first] : {std::pair{Context::LZO_STUB, true}, std::pair{Context::COMP_STUB, true},
+            std::pair{Context::COMP_STUBv2, false}}) {
+        for (const unsigned op : {0x66u, 0x67u, 0x68u, 0x69u, 0x01u, 0x02u, 0x0bu}) { // LZO, LZ4, snappy, and v2's own numbers.
+            openvpn::RCPtr<CompressErrors> stats(new CompressErrors());
+            auto stub = Context(type, false).new_compressor(frame, stats);
+            CHECK(stub);
+            openvpn::BufferAllocated buffer(2048, 0);
+            frame->prepare(openvpn::Frame::DECRYPT_WORK, buffer);
+            if (!op_first) buffer.push_back(0x50);
+            buffer.push_back(static_cast<unsigned char>(op));
+            for (int i = 0; i < 64; ++i) buffer.push_back(static_cast<unsigned char>(i));
+            stub->decompress(buffer);
+            CHECK(buffer.empty() && stats->seen == 1);
+        }
+        openvpn::RCPtr<CompressErrors> stats(new CompressErrors());
+        auto stub = Context(type, false).new_compressor(frame, stats);
+        openvpn::BufferAllocated buffer(2048, 0);
+        frame->prepare(openvpn::Frame::DECRYPT_WORK, buffer);
+        const std::string packet = "Pplain packet"; // v2 escapes this first byte.
+        for (const char ch : packet) buffer.push_back(static_cast<unsigned char>(ch));
+        stub->compress(buffer, false);
+        stub->decompress(buffer);
+        CHECK(std::string(reinterpret_cast<const char *>(buffer.c_data()), buffer.size()) == packet);
+        CHECK(!stats->seen);
+    }
+}
+
 struct PushTestNotify : openvpn::ClientProto::NotifyCallback {
     unsigned terminated = 0;
     void client_proto_terminate() override { ++terminated; }
@@ -228,6 +267,7 @@ struct PushTestEvents : openvpn::ClientEvent::Queue {
 
 static void check_control_policy(const char *fixture) {
     check_push_parser();
+    check_stub_framing();
     std::ifstream file(fixture);
     CHECK(file.good());
     const std::string source{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
@@ -288,6 +328,22 @@ static void check_control_policy(const char *fixture) {
         CHECK(session->fatal_reason() == "MasterVPN rejected server push: " + reason);
         CHECK(mastervpn::ControlPolicyTest::accumulated(*session) == partial);
         CHECK(builder.read_offer().state == MVP_TUN_EMPTY);
+    }
+    // As the adapter writes it for a profile with its own silence limit: the
+    // server's is dropped and the profile's stands.
+    {
+        openvpn::OptionList own;
+        CHECK(!openvpn::ParseClientConfig::parse("pull-filter ignore ping-restart\nping-restart \"60\"\n" + source, nullptr, own).error());
+        openvpn::ClientOptions own_options(own, config);
+        const auto own_config = own_options.client_config(false);
+        CHECK(own_config->proto_context_config->keepalive_timeout == openvpn::Time::Duration::seconds(60));
+        openvpn_io::io_context own_context;
+        PushTestNotify own_notify;
+        openvpn::ClientProto::Session::Ptr own_session = new openvpn::ClientProto::Session(own_context, *own_config, &own_notify);
+        const auto before = mastervpn::ControlPolicyTest::accumulated(*own_session);
+        mastervpn::ControlPolicyTest::deliver(*own_session, "PUSH_REPLY,ping 10,ping-restart 3600,push-continuation 2");
+        CHECK(own_session->fatal() == openvpn::Error::UNDEF);
+        CHECK(mastervpn::ControlPolicyTest::accumulated(*own_session) == before + 2);
     }
     // Unrelated authentication controls still use Core's own handling.
     openvpn_io::io_context context;

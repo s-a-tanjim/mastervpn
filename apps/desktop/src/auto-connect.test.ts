@@ -822,8 +822,15 @@ describe("choices", () => {
       username: "",
       password: "",
       response: "",
+      proxyUsername: "",
+      proxyPassword: "",
       rememberCredentials: true,
     });
+    const random = profile("OpenVPN");
+    random.summary.randomServer = true;
+    expect(
+      autoConnectInput(settings, random, false, null, dns, []),
+    ).toMatchObject({ remote: null });
     const remote = input("PPTP", { traffic: "ipv4" });
     expect(remote).toMatchObject({
       destinations: ["0.0.0.0/0"],

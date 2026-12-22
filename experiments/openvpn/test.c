@@ -46,7 +46,7 @@ static mvp_ovpn *create(const uint8_t *profile, size_t length) {
     return client;
 }
 int main(int argc, char **argv) {
-    CHECK(argc == 2 && mvp_ovpn_abi_version() == 13);
+    CHECK(argc == 2 && mvp_ovpn_abi_version() == 14);
     uint8_t profile[262145];
     FILE *file = fopen(argv[1], "rb"); CHECK(file);
     size_t length = fread(profile, 1, sizeof(profile)-1, file);
@@ -65,7 +65,13 @@ int main(int argc, char **argv) {
         "auth MD5\n", "data-ciphers AES-256-GCM:BF-CBC\n", "data-ciphers AES-256-GCM::AES-128-CBC\n",
         "tun-mtu 1279\n", "tun-mtu 1501\n", "tun-mtu 01400\n", "tun-mtu\n", "mssfix\n", "mssfix 0\n",
         "mssfix 575\n", "mssfix 1501\n", "mssfix 1400 both\n", "tun-mtu-max 1400\n",
-        "tun-mtu 1400\ntun-mtu 1400\n"};
+        "tun-mtu 1400\ntun-mtu 1400\n",
+        "comp-lzo\n", "comp-lzo yes\n", "comp-lzo adaptive\n", "compress lzo\n", "compress stub extra\n",
+        "comp-lzo no\ncompress stub\n", "reneg-sec 299\n", "reneg-sec 86401\n", "reneg-sec\n",
+        "ping-restart 19\n", "ping-restart 601\n", "server-poll-timeout 4\n", "server-poll-timeout 121\n",
+        "push-peer-info extra\n", "crl-verify /tmp/list\n", "tls-crypt-v2 /tmp/key\n", "pull-filter ignore route\n",
+        // The controller does these itself and takes them out first.
+        "remote-random\n", "remote-random-hostname\n", "http-proxy 192.0.2.8 3128\n", "socks-proxy 192.0.2.8 1080\n"};
     uint8_t altered[262145];
     for (size_t i=0; i<sizeof(rejected)/sizeof(rejected[0]); ++i) {
         size_t prefix = strlen(rejected[i]);
@@ -86,6 +92,15 @@ int main(int argc, char **argv) {
     CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
     CHECK(mvp_ovpn_destroy(client) == MVP_OK);
     client = NULL;
+    const char *tuned[] = {"comp-lzo \"no\"\n", "compress\n", "compress \"stub\"\n", "compress \"stub-v2\"\n",
+        "reneg-sec \"0\"\nping-restart \"60\"\nserver-poll-timeout \"120\"\npush-peer-info\n", "reneg-sec \"300\"\n"};
+    for (size_t i=0; i<sizeof(tuned)/sizeof(tuned[0]); ++i) {
+        prefix = strlen(tuned[i]);
+        memcpy(altered, tuned[i], prefix); memcpy(altered+prefix, profile, length);
+        CHECK(mvp_ovpn_create(altered, prefix+length, &info, &client) == MVP_OK && client);
+        CHECK(mvp_ovpn_destroy(client) == MVP_OK);
+        client = NULL;
+    }
     const char *challenge_option = "static-challenge \"One-time test code\" 1\n";
     prefix = strlen(challenge_option);
     memcpy(altered, challenge_option, prefix); memcpy(altered+prefix, profile, length);
@@ -109,6 +124,13 @@ int main(int argc, char **argv) {
     mvp_transport_target target = {{4, {198, 51, 100, 1}}, 1194, MVP_TRANSPORT_UDP};
     CHECK(mvp_ovpn_transport_pin(client, &target) == MVP_OK);
     CHECK(mvp_ovpn_transport_pin(client, &target) == MVP_INVALID_STATE);
+    // A proxy needs a TCP remote, and one selection stands.
+    mvp_proxy proxy; memset(&proxy, 0, sizeof(proxy));
+    proxy.target.remote.family = 4; proxy.target.remote.bytes[0] = 192; proxy.target.remote.bytes[2] = 2;
+    proxy.target.remote.bytes[3] = 8; proxy.target.port = 3128; proxy.target.protocol = MVP_TRANSPORT_TCP;
+    CHECK(mvp_ovpn_transport_pin_proxy(NULL, &proxy) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_transport_pin_proxy(client, NULL) == MVP_INVALID_ARGUMENT);
+    CHECK(mvp_ovpn_transport_pin_proxy(client, &proxy) == MVP_INVALID_STATE);
     // Each platform has exactly one socket and one TUN approval path.
     mvp_wintun_io no_session; memset(&no_session, 0, sizeof(no_session));
     no_session.size = sizeof(no_session);

@@ -14,6 +14,7 @@ class RemoteSelection {
     std::vector<Candidate> candidates_;
     std::optional<size_t> selected_;
     bool has_names_ = false;
+    std::optional<mvp_transport_target> proxy_;
 
     static bool hostname(const std::string &host) {
         if (host.empty() || host.size() > 253) return false;
@@ -119,13 +120,24 @@ public:
             || (candidate.family && target.remote.family != candidate.family)) return false;
         return select(index, target);
     }
+    // Every connection goes to `proxy`, which looks the server's name up. The
+    // override carries no address, so Core keeps the name for the CONNECT line.
+    bool pin_proxy(uint32_t index, const mvp_transport_target &proxy) {
+        if (pinned() || index >= candidates_.size() || proxy.protocol != MVP_TRANSPORT_TCP
+            || candidates_[index].target.protocol != MVP_TRANSPORT_TCP) return false;
+        candidates_[index].override.proto = "tcp-client";
+        proxy_ = proxy;
+        selected_ = index;
+        return true;
+    }
     bool same_selection(const RemoteSelection &other) const {
-        if (selected_ != other.selected_) return false;
+        if (selected_ != other.selected_ || proxy_.has_value() != other.proxy_.has_value()) return false;
         return pinned() ? equal(target(), other.target()) : !requires_pin() && !other.requires_pin();
     }
     openvpn::ClientAPI::RemoteOverride get() const {
         if (!pinned()) throw std::logic_error("Transport target not selected");
         return candidates_.at(*selected_).override;
     }
-    mvp_transport_target target() const { return candidates_.at(selected_.value()).target; }
+    // The one endpoint this computer contacts.
+    mvp_transport_target target() const { if (proxy_) return *proxy_; return candidates_.at(selected_.value()).target; }
 };

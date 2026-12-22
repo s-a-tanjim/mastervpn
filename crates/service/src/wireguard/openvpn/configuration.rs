@@ -1,12 +1,18 @@
 use super::super::domains::{DomainState, LookupPolicy};
 use super::{EngineError, RoutePlan, TransportTarget};
+#[cfg(any(feature = "openvpn-native", test))]
+use crate::openvpn_server::Pin;
+use crate::openvpn_server::Server;
 use crate::other_vpns::OtherVpns;
 use mastervpn_core::connection::RetryPolicy;
 use mastervpn_core::domain::DomainRules;
-use mastervpn_core::{openvpn::profile::OpenVpnProfile, policy::MAX_DESTINATIONS};
+use mastervpn_core::{
+    openvpn::profile::{Consents, OpenVpnProfile},
+    policy::MAX_DESTINATIONS,
+};
 use mastervpn_ipc::{DomainSelection, OpenVpnInput};
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 use tokio::sync::watch;
@@ -16,8 +22,7 @@ use zeroize::Zeroizing;
 /// must still run for every fresh handle. Secrets have no Debug/Serialize surface.
 pub struct Configuration {
     profile: OpenVpnProfile,
-    remote: u32,
-    target: OnceLock<TransportTarget>,
+    server: Server,
     pub(super) routes: RoutePlan,
     pub(super) domains: Option<Arc<DomainState>>,
     /// Other VPN software to keep reachable.
@@ -50,7 +55,11 @@ impl Configuration {
         {
             return Err(EngineError::InvalidConfiguration);
         }
-        let profile = OpenVpnProfile::parse_with(input.source, input.allow_legacy_crypto)
+        let consents = Consents {
+            legacy_crypto: input.allow_legacy_crypto,
+            proxy_basic_auth: input.allow_proxy_basic,
+        };
+        let profile = OpenVpnProfile::parse_with(input.source.clone(), consents)
             .map_err(|_| EngineError::InvalidConfiguration)?;
         profile
             .validate_at(SystemTime::now())
@@ -63,16 +72,7 @@ impl Configuration {
         {
             return Err(EngineError::InvalidConfiguration);
         }
-        let remote = profile
-            .remotes()
-            .get(input.remote as usize)
-            .ok_or(EngineError::InvalidConfiguration)?;
-        let target = OnceLock::new();
-        if let Some(numeric) = remote.numeric_target() {
-            let _ = target.set(numeric);
-        } else if !input.allow_bootstrap_dns {
-            return Err(EngineError::InvalidConfiguration);
-        }
+        let server = Server::admit(&profile, &input).ok_or(EngineError::InvalidConfiguration)?;
         let destinations = input
             .destinations
             .iter()
@@ -132,8 +132,7 @@ impl Configuration {
         });
         Ok(Self {
             profile,
-            remote: input.remote,
-            target,
+            server,
             routes,
             domains,
             other_vpns,
@@ -170,13 +169,13 @@ impl Configuration {
         &self.profile
     }
     pub fn target(&self) -> Result<TransportTarget, EngineError> {
-        self.target
-            .get()
-            .copied()
-            .ok_or(EngineError::EndpointResolution)
+        self.server.target().ok_or(EngineError::EndpointResolution)
     }
-    pub fn remote_index(&self) -> u32 {
-        self.remote
+    #[cfg(any(feature = "openvpn-native", test))]
+    pub(crate) fn pin(&self) -> Result<Pin<'_>, EngineError> {
+        self.server
+            .pin(&self.profile)
+            .ok_or(EngineError::EndpointResolution)
     }
     pub(super) async fn prepare_target(
         &self,
@@ -188,7 +187,8 @@ impl Configuration {
                 .await
                 .map_err(|_| EngineError::EndpointResolution)?;
             super::super::bootstrap::resolve_remote(
-                &self.profile.remotes()[self.remote as usize],
+                self.server.contact(),
+                self.server.lookup_name(),
                 &resolver,
                 cancelled,
             )
@@ -212,8 +212,8 @@ impl Configuration {
         if *cancelled.borrow() {
             return Err(EngineError::Cancelled);
         }
-        if let Some(target) = self.target.get() {
-            return Ok(*target);
+        if let Some(target) = self.server.target() {
+            return Ok(target);
         }
         if !clean {
             return Err(EngineError::ProtectionRetained);
@@ -222,10 +222,7 @@ impl Configuration {
         if *cancelled.borrow() {
             return Err(EngineError::Cancelled);
         }
-        self.target
-            .set(target)
-            .map_err(|_| EngineError::InvalidConfiguration)?;
-        Ok(target)
+        Ok(self.server.set_target(target))
     }
     pub fn username(&self) -> &str {
         &self.username
@@ -266,7 +263,7 @@ mod tests {
                 include_str!("../../../../../experiments/openvpn/fixture.ovpn")
             )
             .into(),
-            remote: 1,
+            remote: Some(1),
             allow_bootstrap_dns: true,
             allow_legacy_crypto: false,
             destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
@@ -275,6 +272,9 @@ mod tests {
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Default::default(),
+            allow_proxy_basic: false,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         }
     }
     fn answer(config: &Configuration) -> TransportTarget {
@@ -336,7 +336,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(target.address().to_string(), "[2001:db8::42]:443");
-            assert_eq!(config.remote_index(), 1);
+            assert!(matches!(config.pin(), Ok(Pin::Resolved(1, _))));
             assert_eq!(
                 config.profile.remotes()[1].endpoint().host(),
                 "vpn.example.com"
@@ -354,7 +354,7 @@ mod tests {
             }
         }
         let mut numeric = input();
-        numeric.remote = 0;
+        numeric.remote = Some(0);
         numeric.allow_bootstrap_dns = false;
         let numeric = Configuration::parse(numeric).unwrap();
         assert!(

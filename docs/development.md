@@ -145,7 +145,7 @@ sudo bash scripts/linux/openvpn-guard-smoke.sh target/openvpn/openvpn_guard_lab
 sudo bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-service
 ```
 
-`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
+`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
 
 **Desktop end to end.** Drives a `linux-lab` desktop under Xvfb through `tauri-driver` against the WireGuard harness's peer: import, connect, disconnect, then controller kill and Restore networking. `MASTERVPN_DESKTOP_ARTIFACTS` keeps screenshots and the driver log.
 

@@ -263,6 +263,7 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
     assert!(!source.contains("remote-cert-tls"));
     // tun-mtu is kept; a bare mssfix only restates Core's default clamp.
     assert!(source.contains("tun-mtu \"1500\"\n"));
+    assert!(source.contains("reneg-sec \"0\"\n"));
     for dropped in [
         "verb",
         "mute",
@@ -270,7 +271,6 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
         "route-method",
         "explicit-exit-notify",
         "mssfix",
-        "reneg-sec",
         "redirect-gateway",
         "firewall-",
     ] {
@@ -282,7 +282,7 @@ fn imports_firewall_exports_and_reports_ignored_options_only_at_review() {
     let notes = profile.import_notes();
     assert_eq!(notes.len(), 1);
     assert!(notes[0].starts_with(
-        "Ignored options: mssfix, float, verb, mute, route-method, reneg-sec, redirect-gateway, explicit-exit-notify."
+        "Ignored options: mssfix, float, verb, mute, route-method, redirect-gateway, explicit-exit-notify."
     ));
     assert!(
         !profile
@@ -366,7 +366,8 @@ fn verify_x509_name_is_kept_beside_the_certificate_type_check() {
         assert_eq!(stored.source(), profile.source());
         // Editing the servers keeps the name check.
         let edited = stored.with_settings(&stored.settings()).unwrap();
-        assert_eq!(edited.source(), stored.source());
+        assert_eq!(edited.advanced().server_name, stored.advanced().server_name);
+        assert_eq!(edited.server_checks().len(), 2);
     }
     let long = "a".repeat(257);
     for line in [

@@ -13,6 +13,11 @@ export function ProfileDetails({ profile }: { profile: ProfileRecord }) {
         <Detail label="Server">
           <Endpoints values={summary.endpoints} />
         </Detail>
+        {summary.proxy && (
+          <Detail label="Proxy" mono>
+            {summary.proxy.endpoint}
+          </Detail>
+        )}
         {summary.routing !== "serverAssigned" && (
           <Detail label="Routing">{routingLabel[summary.routing]}</Detail>
         )}

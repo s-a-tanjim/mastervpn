@@ -69,6 +69,13 @@ for name, bits in [('rsa', 2048), ('rsa-weak', 1024)]:
 certificate('client-ca', issuer_key, ca=True, eku=EKU.CLIENT_AUTH)
 certificate('server-ca', issuer_key, ca=True, eku=EKU.SERVER_AUTH)
 
+# Revocation lists from the same issuer; `expired.crl` ended in 2021.
+for name, end in [('current', END), ('expired', datetime(2021, 1, 1, tzinfo=timezone.utc))]:
+    revoked = (x509.RevokedCertificateBuilder().serial_number(42).revocation_date(START).build())
+    crl = (x509.CertificateRevocationListBuilder().issuer_name(issuer).last_update(START)
+           .next_update(end).add_revoked_certificate(revoked).sign(issuer_key, algorithm=None))
+    (ROOT / (name + '.crl')).write_bytes(crl.public_bytes(ser.Encoding.PEM))
+
 # Preserve well-formed DER while adding a duplicate extension. This changes the
 # signature too; import checks extensions, while trust-path signatures belong to
 # connection-time verification. This helper only operates on generated fixtures.

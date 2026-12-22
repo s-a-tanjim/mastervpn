@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ProfileEditor, settingsList } from "./ProfileEditor";
 import { Overview } from "./views/Overview";
-import type { ProfileSettings, RuntimeStatus } from "./bindings/models";
+import type {
+  OpenVpnAdvanced,
+  ProfileSettings,
+  RuntimeStatus,
+} from "./bindings/models";
+import { chosenCiphers, OpenVpnAdvancedFields } from "./OpenVpnAdvancedFields";
 
 const initial: ProfileSettings = {
   profile: {
@@ -38,6 +43,23 @@ const initial: ProfileSettings = {
   },
 };
 
+const advanced: OpenVpnAdvanced = {
+  remoteRandom: false,
+  randomHostname: false,
+  proxy: null,
+  dataCiphers: [],
+  cipher: null,
+  auth: null,
+  tlsVersionMin: "1.2",
+  serverName: null,
+  tunMtu: null,
+  mssfix: null,
+  renegotiateSeconds: null,
+  connectTimeoutSeconds: null,
+  silenceSeconds: null,
+  pushPeerInfo: false,
+};
+
 describe("profile editing presentation", () => {
   it("offers OpenVPN endpoint and transport controls without exposing authentication", () => {
     const html = renderToStaticMarkup(
@@ -53,6 +75,7 @@ describe("profile editing presentation", () => {
             remotes: [
               { endpoint: "[2001:db8::1]:443", transport: "tcp6-client" },
             ],
+            advanced,
           },
         }}
         active={false}
@@ -67,13 +90,59 @@ describe("profile editing presentation", () => {
       "TCP · IPv6",
       "Add server",
       "Review changes",
-      "Import a new profile to change authentication or TLS settings",
+      "Import a new profile to change certificates or keys",
     ])
       expect(html).toContain(text);
     expect(html).toContain('disabled="" aria-label="Remove server 1"');
+    expect(html).toContain("<details");
+    expect(html).not.toContain("<details open");
     expect(html).not.toContain("Keepalive interval");
     expect(html).not.toContain("Tunnel addresses</label>");
     expect(html).not.toContain("BEGIN PRIVATE KEY");
+  });
+  it("offers legacy ciphers only with the profile's consent and Basic only with a proxy password", () => {
+    const render = (patch: Partial<OpenVpnAdvanced>, legacyCrypto = false) =>
+      renderToStaticMarkup(
+        <OpenVpnAdvancedFields
+          settings={{ ...advanced, ...patch }}
+          legacyCrypto={legacyCrypto}
+          servers={1}
+          busy={false}
+          onChange={() => {}}
+        />,
+      );
+    const plain = render({});
+    expect(plain).not.toContain("CBC");
+    expect(plain).not.toContain("SHA1");
+    expect(plain).not.toContain("Allow Basic proxy auth");
+    expect(plain).not.toContain("Random server");
+    expect(plain).toContain("TLS library version");
+    const legacy = render({}, true);
+    expect(legacy).toContain("AES-256-CBC");
+    expect(legacy).toContain('value="SHA1"');
+    const proxy = { endpoint: "proxy.example.com:3128" };
+    expect(render({ proxy: { ...proxy, signIn: "none" } })).not.toContain(
+      "Allow Basic proxy auth",
+    );
+    const digest = render({ proxy: { ...proxy, signIn: "digest" } });
+    expect(digest).toContain("Sends the proxy password without encryption.");
+    expect(digest).toContain("Not with a proxy");
+  });
+  it("keeps the order of preference and never leaves a profile without a data cipher", () => {
+    expect(chosenCiphers([], "AES-256-GCM", false)).toEqual([
+      "AES-128-GCM",
+      "CHACHA20-POLY1305",
+    ]);
+    expect(chosenCiphers(["CHACHA20-POLY1305"], "AES-256-GCM", true)).toEqual([
+      "CHACHA20-POLY1305",
+      "AES-256-GCM",
+    ]);
+    expect(
+      chosenCiphers(["AES-256-GCM", "AES-128-GCM"], "CHACHA20-POLY1305", true),
+    ).toEqual([]);
+    expect(chosenCiphers(["AES-128-GCM"], "AES-128-GCM", false)).toEqual([
+      "AES-128-GCM",
+    ]);
   });
   it("accepts common list separators while leaving validation to the native parser", () => {
     expect(settingsList("10.8.0.2/32,\n fd00::2/128\n")).toEqual([

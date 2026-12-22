@@ -133,7 +133,7 @@ export function ProfileEditor({
           ? "Import a new profile to change keys or add/remove peers."
           : settings.protocol === "RemoteAccess"
             ? "Add a new profile to change the type, sign-in or keys."
-            : "Import a new profile to change authentication or TLS settings."}
+            : "Import a new profile to change certificates or keys."}
       </ModalDescription>
       <form
         className="grid gap-4"
@@ -216,6 +216,7 @@ export function ProfileEditor({
         ) : settings.protocol === "OpenVPN" ? (
           <OpenVpnFields
             settings={settings}
+            legacyCrypto={initial.profile.summary.legacyCrypto}
             busy={busy}
             onChange={(next) => setSettings({ protocol: "OpenVPN", ...next })}
           />

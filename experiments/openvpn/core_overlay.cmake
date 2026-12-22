@@ -85,3 +85,96 @@ endif()
 string(REPLACE "${unicode_anchor}" "${unicode_fix}" unicode_header_text "${unicode_header_text}")
 file(MAKE_DIRECTORY "${core_overlay}/openvpn/common")
 file(CONFIGURE OUTPUT "${core_overlay}/openvpn/common/unicode.hpp" CONTENT "${unicode_header_text}" @ONLY)
+
+# HTTP proxy: a reply other than 200 is acted on once its header is complete
+# instead of when the proxy closes; NTLM (MD4, DES) is never offered; every
+# failure carries a fixed text or Core's own code, never the proxy's words.
+set(proxy_header "${OPENVPN3_SOURCE_DIR}/openvpn/transport/client/httpcli.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${proxy_header}")
+file(SHA256 "${proxy_header}" proxy_header_hash)
+if(NOT proxy_header_hash STREQUAL "b02456586a844e3a7ed34eea76551cc79539874a1db8224675c6c5ccf81f4ac2")
+  message(FATAL_ERROR "OpenVPN HTTP proxy patch requires the verified 3.11.8 httpcli.hpp")
+endif()
+file(READ "${proxy_header}" proxy_header_text)
+function(patch_proxy anchor replacement)
+  string(FIND "${proxy_header_text}" "${anchor}" anchor_at)
+  if(anchor_at EQUAL -1)
+    message(FATAL_ERROR "OpenVPN HTTP proxy patch anchor not found: ${anchor}")
+  endif()
+  string(REPLACE "${anchor}" "${replacement}" patched "${proxy_header_text}")
+  set(proxy_header_text "${patched}" PARENT_SCOPE)
+endfunction()
+patch_proxy([=[                        else if (ntlm_phase_2_response_pending)
+                            ntlm_auth_phase_2_pre();
+]=] [=[                        else
+                        {
+                            proxy_eof_handler();
+                            return;
+                        }
+]=])
+patch_proxy([=[if (method == Any || method == Ntlm)]=] [=[if (method == Ntlm)]=])
+patch_proxy([=[throw Exception("HTTP proxy authentication is disabled");]=]
+  [=[{
+                    proxy_error(Error::PROXY_NEED_CREDS, "HTTP proxy authentication is disabled");
+                    return;
+                }]=])
+patch_proxy([=[throw Exception("HTTP proxy basic authentication not allowed by user preference");
+
+                        basic_auth(*pa);]=]
+  [=[{
+                            proxy_error(Error::PROXY_NEED_CREDS, "HTTP proxy basic authentication not allowed");
+                            return;
+                        }
+
+                        basic_auth(*pa);]=])
+patch_proxy([=[throw Exception("HTTP proxy-authenticate method not allowed / supported");]=]
+  [=[proxy_error(Error::PROXY_NEED_CREDS, "HTTP proxy authentication method not allowed");
+                return;]=])
+patch_proxy([=[                     || http_reply.status_code == HTTP::Status::ServiceUnavailable)]=]
+  [=[                     || http_reply.status_code == HTTP::Status::ServiceUnavailable
+                     || http_reply.status_code == 504)]=])
+patch_proxy([=[proxy_error(Error::UNDEF, "HTTP proxy server could not connect to OpenVPN server");]=]
+  [=[proxy_error(Error::PROXY_ERROR, "MasterVPN proxy could not reach the server");]=])
+patch_proxy([=[        os << "on " << proxy_host << ':' << proxy_port << ": " << what;
+]=] [=[        os << what;
+]=])
+patch_proxy([=[        os << "Transport error on '" << server_host]=]
+  [=[        if (!proxy_established)
+        {
+            proxy_error(Error::PROXY_ERROR, "MasterVPN proxy unreachable");
+            return;
+        }
+        os << "Transport error on '" << server_host]=])
+patch_proxy([=[                stop();
+                parent->transport_error(Error::UNDEF, os.str());
+            }
+        }
+    }
+
+    void http_proxy_send()]=] [=[                proxy_error(Error::PROXY_ERROR, "MasterVPN proxy unreachable");
+            }
+        }
+    }
+
+    void http_proxy_send()]=])
+file(MAKE_DIRECTORY "${core_overlay}/openvpn/transport/client")
+file(CONFIGURE OUTPUT "${core_overlay}/openvpn/transport/client/httpcli.hpp" CONTENT "${proxy_header_text}" @ONLY)
+
+# push-peer-info: Core would send the hardware address of the network card on
+# Windows and macOS. The server gets the TLS library's version only.
+set(hwaddr_header "${OPENVPN3_SOURCE_DIR}/openvpn/netconf/hwaddr.hpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${hwaddr_header}")
+file(SHA256 "${hwaddr_header}" hwaddr_header_hash)
+if(NOT hwaddr_header_hash STREQUAL "f4510f546a9a6ccd445685c0eb37980f946328403d44bc2d9353793957cd2670")
+  message(FATAL_ERROR "OpenVPN hardware address patch requires the verified 3.11.8 hwaddr.hpp")
+endif()
+file(MAKE_DIRECTORY "${core_overlay}/openvpn/netconf")
+file(CONFIGURE OUTPUT "${core_overlay}/openvpn/netconf/hwaddr.hpp" CONTENT [=[
+#pragma once
+#include <string>
+#include <openvpn/addr/ip.hpp>
+#include <openvpn/addr/macaddr.hpp>
+namespace openvpn {
+inline std::string get_hwaddr(IP::Addr) { return {}; }
+}
+]=] @ONLY)

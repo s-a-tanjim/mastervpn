@@ -286,6 +286,8 @@ pub fn parse_profile(source: Zeroizing<String>) -> Result<ValidatedProfile, Impo
             routing,
             warnings,
             legacy_crypto: false,
+            proxy: None,
+            random_server: false,
         },
         source,
         wireguard: WireGuardConfig {

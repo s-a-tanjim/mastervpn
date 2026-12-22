@@ -109,7 +109,7 @@ fn input() -> OpenVpnConnectInput {
     OpenVpnConnectInput {
         dns: None,
         expected_revision: 1,
-        remote: 0,
+        remote: Some(0),
         allow_bootstrap_dns: false,
         destinations: vec!["0.0.0.0/0".into(), "::/0".into()],
         allow_lan: false,
@@ -118,6 +118,8 @@ fn input() -> OpenVpnConnectInput {
         username: "synthetic-user".to_owned().into(),
         password: "synthetic-password".to_owned().into(),
         response: Default::default(),
+        proxy_username: Default::default(),
+        proxy_password: Default::default(),
         remember_credentials: false,
     }
 }
@@ -341,7 +343,7 @@ mod lab {
             for mode in 0..10 {
                 let mut value = input();
                 match mode {
-                    0 => value.remote = 8,
+                    0 => value.remote = Some(8),
                     1 => value.expected_revision = 2,
                     2 => value.destinations.clear(),
                     3 => value.destinations = vec!["private-sentinel".into()],
@@ -442,11 +444,90 @@ mod lab {
                     requests[0].allow_bootstrap_dns
                         && requests[0].source.contains("vpn.example.com")
                 );
-                assert_eq!(requests[0].remote, 0);
+                assert_eq!(requests[0].remote, Some(0));
             }
             *client.state.lock().unwrap() = ConnectionSnapshot::default();
             assert!(connect_using(state, id, input(), &client).await.is_err());
             assert_eq!(client.received.lock().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_proxy_takes_its_own_sign_in_and_needs_no_lookup_of_the_servers_name() {
+        tauri::async_runtime::block_on(async {
+            let named = FIXTURE
+                .replace("proto udp", "proto tcp")
+                .replace("198.51.100.1", "vpn.example.com");
+            let (state, id) = profile(&format!("http-proxy 192.0.2.8 3128 auto-nct\n{named}"));
+            let client = Fake::new();
+            let options = options_using(state.clone(), id.clone(), 1, &client)
+                .await
+                .unwrap();
+            let proxy = options.proxy.unwrap();
+            assert_eq!(proxy.endpoint, "192.0.2.8:3128");
+            assert!(proxy.requires_password && proxy.saved_username.is_none());
+            assert!(!proxy.requires_bootstrap_dns && !options.remotes[0].requires_bootstrap_dns);
+            for (username, password) in [("", ""), ("proxy:user", "p"), ("proxy-user", "")] {
+                let mut value = input();
+                value.proxy_username = username.to_owned().into();
+                value.proxy_password = password.to_owned().into();
+                let error = connect_using(state.clone(), id.clone(), value, &client)
+                    .await
+                    .unwrap_err();
+                assert!(error.contains("proxy's username"), "{error}");
+            }
+            let mut value = input();
+            value.proxy_username = "proxy-user".to_owned().into();
+            value.proxy_password = "proxy-secret".to_owned().into();
+            let status = connect_using(state, id, value, &client).await.unwrap();
+            assert!(!serde_json::to_string(&status).unwrap().contains("proxy-"));
+            {
+                let requests = client.received.lock().unwrap();
+                assert_eq!(&*requests[0].username, "synthetic-user");
+                assert_eq!(&*requests[0].proxy_username, "proxy-user");
+                assert_eq!(&*requests[0].proxy_password, "proxy-secret");
+                assert!(!requests[0].allow_proxy_basic && !requests[0].allow_bootstrap_dns);
+            }
+
+            // A proxy's own name does need approval, and credentials without a
+            // proxy that takes them are refused.
+            *client.state.lock().unwrap() = ConnectionSnapshot::default();
+            let (state, id) = profile(&format!("http-proxy proxy.example.com 3128\n{named}"));
+            let error = connect_using(state.clone(), id.clone(), input(), &client)
+                .await
+                .unwrap_err();
+            assert!(error.contains("Approve system DNS"));
+            let mut value = input();
+            value.allow_bootstrap_dns = true;
+            value.proxy_password = "proxy-secret".to_owned().into();
+            let error = connect_using(state, id, value, &client).await.unwrap_err();
+            assert!(error.contains("does not use a password"));
+        });
+    }
+
+    #[test]
+    fn a_random_server_is_chosen_only_where_the_profile_asks_for_one() {
+        tauri::async_runtime::block_on(async {
+            let client = Fake::new();
+            let (state, id) = profile(FIXTURE);
+            let random = || {
+                let mut value = input();
+                value.remote = None;
+                value
+            };
+            assert!(connect_using(state, id, random(), &client).await.is_err());
+            let (state, id) = profile(&format!(
+                "remote-random\n{FIXTURE}\nremote vpn.example.com 1194\n"
+            ));
+            // Any of the servers can come up, so the named one needs approval.
+            let error = connect_using(state.clone(), id.clone(), random(), &client)
+                .await
+                .unwrap_err();
+            assert!(error.contains("Approve system DNS"));
+            let mut value = random();
+            value.allow_bootstrap_dns = true;
+            connect_using(state, id, value, &client).await.unwrap();
+            assert_eq!(client.received.lock().unwrap()[0].remote, None);
         });
     }
 

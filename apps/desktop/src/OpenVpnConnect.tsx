@@ -1,4 +1,11 @@
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  Fragment,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { Eye, EyeOff, Power } from "lucide-react";
 import type {
   DnsChoice,
@@ -27,7 +34,7 @@ import {
 import { settingsList } from "./ProfileEditor";
 import { errorMessage } from "./bridge";
 import { loadTrafficChoice, storeTrafficChoice } from "./traffic-choice";
-import { transportLabel } from "./profile";
+import { protocolTags, transportLabel } from "./profile";
 import { RoutingMapReview } from "./RoutingMapReview";
 import {
   LAN_ACCESS_DESCRIPTION,
@@ -57,11 +64,20 @@ export function OpenVpnConnect({
   onClose: () => void;
   onConnect: (input: OpenVpnConnectInput) => Promise<string | null>;
 }) {
-  const [remote, setRemote] = useState(options.remotes.length ? 0 : -1);
+  const { proxy } = options;
+  const random =
+    options.profile.summary.randomServer === true && options.remotes.length > 1;
+  /** Null: the controller picks one at random. */
+  const [remote, setRemote] = useState(random ? null : 0);
   // Ticked to begin with: a server named by hostname cannot connect without it.
   const [allowDns, setAllowDns] = useState(true);
-  const selected = options.remotes[remote];
-  const needsDns = selected?.requiresBootstrapDns ?? false;
+  const possible =
+    remote === null
+      ? options.remotes
+      : options.remotes.slice(remote, remote + 1);
+  const needsDns = [...possible, proxy].some(
+    (contact) => contact?.requiresBootstrapDns,
+  );
   const mapped = routing?.destinations ?? null;
   const onMap = mapped !== null || routing?.unsupported !== undefined;
   // Without a routing map, the choice this profile last connected with.
@@ -77,14 +93,20 @@ export function OpenVpnConnect({
     loadAllowLan(options.profile.id),
   );
   const savedUsername = options.savedUsername ?? null;
+  const savedProxyUsername = proxy?.savedUsername ?? null;
+  const requiresPassword =
+    options.requiresPassword || proxy?.requiresPassword === true;
   const canRemember = options.profile.storage === "keychain";
-  const [remember, setRemember] = useState(savedUsername !== null);
+  const [remember, setRemember] = useState(
+    savedUsername !== null || savedProxyUsername !== null,
+  );
   const rememberId = useId();
-  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const username = useRef<HTMLInputElement>(null);
   const password = useRef<HTMLInputElement>(null);
+  const proxyUsername = useRef<HTMLInputElement>(null);
+  const proxyPassword = useRef<HTMLInputElement>(null);
   const response = useRef<HTMLInputElement>(null);
   const working = useRef(false);
   const mounted = useRef(true);
@@ -97,7 +119,7 @@ export function OpenVpnConnect({
 
   async function submit() {
     if (working.current || unavailable || unsent) return;
-    if (!selected || (needsDns && !allowDns)) return;
+    if (!possible.length || (needsDns && !allowDns)) return;
     working.current = true;
     setBusy(true);
     setError("");
@@ -124,12 +146,18 @@ export function OpenVpnConnect({
       username: username.current?.value ?? "",
       password: password.current?.value ?? "",
       response: response.current?.value ?? "",
-      rememberCredentials: options.requiresPassword && canRemember && remember,
+      proxyUsername: proxyUsername.current?.value ?? "",
+      proxyPassword: proxyPassword.current?.value ?? "",
+      rememberCredentials: requiresPassword && canRemember && remember,
     };
-    if (username.current) username.current.value = "";
-    if (password.current) password.current.value = "";
-    setShowPassword(false);
-    if (response.current) response.current.value = "";
+    for (const field of [
+      username,
+      password,
+      proxyUsername,
+      proxyPassword,
+      response,
+    ])
+      if (field.current) field.current.value = "";
     try {
       const result = await onConnect(input);
       // Kept once a connection is accepted with it, not for a rejected one.
@@ -149,6 +177,8 @@ export function OpenVpnConnect({
       input.username = "";
       input.password = "";
       input.response = "";
+      input.proxyUsername = "";
+      input.proxyPassword = "";
       working.current = false;
       if (mounted.current) setBusy(false);
     }
@@ -162,16 +192,29 @@ export function OpenVpnConnect({
     >
       <div className="flex flex-wrap items-center gap-2">
         <Badge variant="outline">{options.profile.summary.protocol}</Badge>
-        {options.remotes.length === 1 && selected && (
-          <>
-            <span className="network-value text-sm [overflow-wrap:anywhere]">
-              {selected.endpoint}
-            </span>
-            <Badge variant="outline">
-              {transportLabel(selected.transport)}
-            </Badge>
-          </>
+        {options.remotes.length === 1 &&
+          options.remotes.map(({ endpoint, transport }) => (
+            <Fragment key={endpoint}>
+              <span className="network-value text-sm [overflow-wrap:anywhere]">
+                {endpoint}
+              </span>
+              <Badge variant="outline">{transportLabel(transport)}</Badge>
+            </Fragment>
+          ))}
+        {proxy && (
+          <Badge variant="outline">
+            Proxy <span className="network-value">{proxy.endpoint}</span>
+          </Badge>
         )}
+        {protocolTags(options.profile.summary).map((tag) => (
+          <Badge
+            key={tag}
+            variant="outline"
+            className="border-warning-border bg-warning-soft text-warning-foreground"
+          >
+            {tag}
+          </Badge>
+        ))}
         {options.profile.summary.legacyCrypto && (
           <Badge
             variant="outline"
@@ -195,13 +238,17 @@ export function OpenVpnConnect({
               <NativeSelect
                 id={id}
                 className="w-full font-mono text-[13px]"
-                value={remote}
+                value={remote ?? "random"}
                 disabled={busy}
                 onChange={(event) => {
-                  setRemote(Number(event.target.value));
+                  const { value } = event.target;
+                  setRemote(value === "random" ? null : Number(value));
                   setAllowDns(true);
                 }}
               >
+                {random && (
+                  <NativeSelectOption value="random">Random</NativeSelectOption>
+                )}
                 {options.remotes.map((remote, index) => (
                   <NativeSelectOption key={index} value={index}>
                     {remote.endpoint} · {transportLabel(remote.transport)}
@@ -218,7 +265,7 @@ export function OpenVpnConnect({
             disabled={busy || !!unavailable}
             onCheckedChange={setAllowDns}
             title="Allow system DNS lookup for this connection"
-            description="The server name is looked up outside the VPN while traffic protection is off. The address stays fixed for this session, retries and authentication replies."
+            description={`The ${proxy ? "proxy" : "server"} name is looked up outside the VPN while traffic protection is off. The address stays fixed for this session, retries and authentication replies.`}
           />
         )}
         <FormField label="Traffic to protect">
@@ -301,54 +348,29 @@ export function OpenVpnConnect({
           title={LAN_ACCESS_TITLE}
           description={LAN_ACCESS_DESCRIPTION}
         />
-        {options.requiresPassword ? (
+        {requiresPassword ? (
           <FieldSet className="gap-4 rounded-lg border p-4" disabled={busy}>
             <FieldLegend className="mb-0 px-1 text-sm">Credentials</FieldLegend>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <FormField label="Username">
-                {(id) => (
-                  <Input
-                    id={id}
-                    ref={username}
-                    defaultValue={savedUsername ?? undefined}
-                    autoComplete="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    maxLength={4096}
-                    required
-                  />
-                )}
-              </FormField>
-              <FormField label="Password">
-                {(id) => (
-                  <div className="relative">
-                    <Input
-                      id={id}
-                      className="pr-9"
-                      ref={password}
-                      type={showPassword ? "text" : "password"}
-                      autoComplete="off"
-                      maxLength={4096}
-                      placeholder={savedUsername !== null ? "Saved" : undefined}
-                      required={savedUsername === null}
-                    />
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      className="absolute top-1/2 right-0.5 -translate-y-1/2 text-muted-foreground"
-                      aria-label={
-                        showPassword ? "Hide password" : "Show password"
-                      }
-                      aria-pressed={showPassword}
-                      onClick={() => setShowPassword((shown) => !shown)}
-                    >
-                      {showPassword ? <EyeOff /> : <Eye />}
-                    </Button>
-                  </div>
-                )}
-              </FormField>
-            </div>
+            {options.requiresPassword && (
+              <SignIn
+                labels={["Username", "Password"]}
+                saved={savedUsername}
+                username={username}
+                password={password}
+                busy={busy}
+                maxLength={4096}
+              />
+            )}
+            {proxy?.requiresPassword && (
+              <SignIn
+                labels={["Proxy username", "Proxy password"]}
+                saved={savedProxyUsername}
+                username={proxyUsername}
+                password={proxyPassword}
+                busy={busy}
+                maxLength={255}
+              />
+            )}
             {canRemember ? (
               <div className="flex items-center gap-2">
                 <Checkbox
@@ -420,7 +442,7 @@ export function OpenVpnConnect({
               busy ||
               Boolean(unavailable) ||
               unsent ||
-              !selected ||
+              !possible.length ||
               (needsDns && !allowDns)
             }
           >
@@ -430,5 +452,73 @@ export function OpenVpnConnect({
         </ModalFooter>
       </form>
     </Modal>
+  );
+}
+
+/** One username and password; the password can be a saved one, left blank. */
+function SignIn({
+  labels: [usernameLabel, passwordLabel],
+  saved,
+  username,
+  password,
+  busy,
+  maxLength,
+}: {
+  labels: [username: string, password: string];
+  saved: string | null;
+  username: RefObject<HTMLInputElement | null>;
+  password: RefObject<HTMLInputElement | null>;
+  busy: boolean;
+  maxLength: number;
+}) {
+  const [shown, setShown] = useState(false);
+  // Submitting hides what was typed.
+  useEffect(() => {
+    if (busy) setShown(false);
+  }, [busy]);
+  return (
+    <div className="grid gap-4 sm:grid-cols-2">
+      <FormField label={usernameLabel}>
+        {(id) => (
+          <Input
+            id={id}
+            ref={username}
+            defaultValue={saved ?? undefined}
+            autoComplete="off"
+            autoCapitalize="none"
+            spellCheck={false}
+            maxLength={maxLength}
+            required
+          />
+        )}
+      </FormField>
+      <FormField label={passwordLabel}>
+        {(id) => (
+          <div className="relative">
+            <Input
+              id={id}
+              className="pr-9"
+              ref={password}
+              type={shown ? "text" : "password"}
+              autoComplete="off"
+              maxLength={maxLength}
+              placeholder={saved !== null ? "Saved" : undefined}
+              required={saved === null}
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="absolute top-1/2 right-0.5 -translate-y-1/2 text-muted-foreground"
+              aria-label={`${shown ? "Hide" : "Show"} ${passwordLabel.toLowerCase()}`}
+              aria-pressed={shown}
+              onClick={() => setShown((shown) => !shown)}
+            >
+              {shown ? <EyeOff /> : <Eye />}
+            </Button>
+          </div>
+        )}
+      </FormField>
+    </div>
   );
 }

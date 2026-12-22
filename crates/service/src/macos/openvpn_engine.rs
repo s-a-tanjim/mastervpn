@@ -8,8 +8,9 @@
 //! Each [`Engine`] is one native handle; dropping it cancels and joins the
 //! engine's worker.
 use super::dylib::{self, export};
+use crate::openvpn_server::Pin;
 use mastervpn_core::openvpn::abi::{
-    ABI_VERSION, AuthOffer, FAILURE_REASON_SIZE, Snapshot, TransportOffer, TransportTarget,
+    self, ABI_VERSION, AuthOffer, FAILURE_REASON_SIZE, Snapshot, TransportOffer, TransportTarget,
     TunOffer,
 };
 use std::{
@@ -36,8 +37,9 @@ type AbiVersion = unsafe extern "C" fn() -> u32;
 type Create = unsafe extern "C" fn(*const u8, usize, *mut Info, *mut Handle) -> i32;
 type Credentials =
     unsafe extern "C" fn(Handle, *const u8, usize, *const u8, usize, *const u8, usize) -> i32;
-type Pin = unsafe extern "C" fn(Handle, *const TransportTarget) -> i32;
+type PinTarget = unsafe extern "C" fn(Handle, *const TransportTarget) -> i32;
 type PinResolved = unsafe extern "C" fn(Handle, u32, *const TransportTarget) -> i32;
+type PinProxy = unsafe extern "C" fn(Handle, *const abi::Proxy<'_>) -> i32;
 type StartEngine = unsafe extern "C" fn(Handle) -> i32;
 type TransportRead = unsafe extern "C" fn(Handle, *mut TransportOffer) -> i32;
 type TransportApproveInterface = unsafe extern "C" fn(Handle, u64, u32) -> i32;
@@ -54,8 +56,9 @@ pub struct Library {
     _library: dylib::Library,
     create: Create,
     credentials: Credentials,
-    pin: Pin,
+    pin: PinTarget,
     pin_resolved: PinResolved,
+    pin_proxy: PinProxy,
     start: StartEngine,
     transport_read: TransportRead,
     transport_approve_interface: TransportApproveInterface,
@@ -94,8 +97,9 @@ impl Library {
         Ok(Arc::new(Self {
             create: export!(library, "mvp_ovpn_create", Create),
             credentials: export!(library, "mvp_ovpn_credentials", Credentials),
-            pin: export!(library, "mvp_ovpn_transport_pin", Pin),
+            pin: export!(library, "mvp_ovpn_transport_pin", PinTarget),
             pin_resolved: export!(library, "mvp_ovpn_transport_pin_resolved", PinResolved),
+            pin_proxy: export!(library, "mvp_ovpn_transport_pin_proxy", PinProxy),
             start: export!(library, "mvp_ovpn_start", StartEngine),
             transport_read: export!(library, "mvp_ovpn_transport_read", TransportRead),
             transport_approve_interface: export!(
@@ -128,10 +132,7 @@ fn checked(result: i32) -> Result<(), Refused> {
 /// The engine's input for one attempt. Secret-bearing; no Debug.
 pub struct Start<'a> {
     pub profile: &'a [u8],
-    pub target: TransportTarget,
-    /// Set when the remote names its server and `target` came from the
-    /// approved lookup; the engine then pins that remote's index.
-    pub resolved_remote: Option<u32>,
+    pub pin: Pin<'a>,
     pub username: &'a str,
     pub password: &'a str,
     pub response: &'a str,
@@ -169,7 +170,7 @@ impl Engine {
 
     /// A pinned handle without credentials, to take the answer to a joined
     /// handle's challenge ([`Engine::answer_authentication`]). Only the
-    /// profile, target and remote of `input` are used.
+    /// profile and pin of `input` are used.
     pub fn create_for_answer(library: Arc<Library>, input: &Start<'_>) -> Result<Self, Refused> {
         Self::pinned(library, input).map(|(engine, _)| engine)
     }
@@ -191,11 +192,15 @@ impl Engine {
             handle: NonNull::new(handle).ok_or(Refused)?,
             reason_logged: false,
         };
-        // SAFETY: live handle; the target is copied by the call.
+        let library = &engine.library;
+        // SAFETY: live handle; the call copies the target and any credentials.
         checked(unsafe {
-            match input.resolved_remote {
-                Some(remote) => (engine.library.pin_resolved)(engine.ptr(), remote, &input.target),
-                None => (engine.library.pin)(engine.ptr(), &input.target),
+            match &input.pin {
+                Pin::Numeric(target) => (library.pin)(engine.ptr(), target),
+                Pin::Resolved(remote, target) => {
+                    (library.pin_resolved)(engine.ptr(), *remote, target)
+                }
+                Pin::Proxy(proxy) => (library.pin_proxy)(engine.ptr(), proxy),
             }
         })?;
         Ok((engine, info))

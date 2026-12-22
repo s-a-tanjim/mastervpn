@@ -59,6 +59,10 @@ const failures: Record<FailureCode, string> = {
   authenticationRejected: "The VPN server rejected authentication.",
   authenticationExpired:
     "The authentication prompt expired. Clear this session and connect again.",
+  proxyUnreachable: "The HTTP proxy did not answer.",
+  proxyAuthenticationRejected: "The HTTP proxy rejected the sign-in.",
+  proxyRefused: "The HTTP proxy refused to connect to the VPN server.",
+  serverSettingsChanged: "The VPN server changed its settings.",
   certificateRejected: "Certificate verification failed.",
   engineFailed:
     "The VPN engine failed. Disconnect, then try again or export diagnostics.",

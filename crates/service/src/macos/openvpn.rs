@@ -53,6 +53,7 @@ use super::{
 use crate::{
     executor::Depth,
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
+    openvpn_server::attempt_limit,
     other_vpns::Yield,
     session_journal::{Journal, Record},
 };
@@ -79,8 +80,6 @@ use tokio::{sync::watch, task::JoinHandle};
 
 pub type OpenVpnConfiguration = crate::openvpn_session_config::OpenVpnSession;
 
-/// How long a connection may take from engine start to Connected.
-const CONNECT_WAIT: Duration = Duration::from_secs(45);
 /// How often the engine is polled while connecting.
 const POLL: Duration = Duration::from_millis(20);
 
@@ -243,10 +242,10 @@ impl MacOpenVpn {
         // A fresh, unstarted handle for every attempt.
         self.engine = None;
         let response = config.take_response()?;
+        let source = config.profile().engine_source();
         let input = openvpn_engine::Start {
-            profile: config.profile().source().as_bytes(),
-            target: target.to_abi(),
-            resolved_remote: config.resolved_remote(),
+            profile: source.as_bytes(),
+            pin: config.pin().ok_or(FailureCode::CleanupIncomplete)?,
             username: config.username(),
             password: config.password(),
             response: &response,
@@ -602,7 +601,7 @@ impl MacOpenVpn {
         config: &OpenVpnConfiguration,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        let deadline = tokio::time::Instant::now() + CONNECT_WAIT;
+        let deadline = tokio::time::Instant::now() + attempt_limit(config.profile());
         loop {
             let observation = match self.progress(config).await? {
                 Progress::Observed(observation) => observation,
@@ -723,11 +722,14 @@ impl MacOpenVpn {
             .profile()
             .validate_at(std::time::SystemTime::now())
             .map_err(|_| FailureCode::CertificateRejected)?;
-        let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
+        // The guard and the new handle must still name the same endpoint.
+        if self.target.is_none() || self.target != config.target() {
+            return Err(FailureCode::CleanupIncomplete);
+        }
+        let source = config.profile().engine_source();
         let input = openvpn_engine::Start {
-            profile: config.profile().source().as_bytes(),
-            target: target.to_abi(),
-            resolved_remote: config.resolved_remote(),
+            profile: source.as_bytes(),
+            pin: config.pin().ok_or(FailureCode::CleanupIncomplete)?,
             username: "",
             password: "",
             response: "",
@@ -1050,7 +1052,7 @@ mod tests {
     fn input(source: String, destinations: &[&str], allow_lan: bool) -> OpenVpnInput {
         OpenVpnInput {
             source: source.into(),
-            remote: 0,
+            remote: Some(0),
             allow_bootstrap_dns: false,
             allow_legacy_crypto: false,
             allow_lan,
@@ -1061,6 +1063,9 @@ mod tests {
             username: "synthetic-user".to_owned().into(),
             password: "synthetic-password".to_owned().into(),
             response: Zeroizing::new(String::new()),
+            allow_proxy_basic: false,
+            proxy_username: Default::default(),
+            proxy_password: Default::default(),
         }
     }
 
@@ -1139,10 +1144,10 @@ mod tests {
         let library = Library::load(std::path::Path::new(&path)).unwrap();
         let session = config(&["0.0.0.0/0", "::/0"], false);
         let response = session.take_response().unwrap();
+        let source = session.profile().engine_source();
         let input = openvpn_engine::Start {
-            profile: session.profile().source().as_bytes(),
-            target: session.target().unwrap().to_abi(),
-            resolved_remote: session.resolved_remote(),
+            profile: source.as_bytes(),
+            pin: session.pin().unwrap(),
             username: session.username(),
             password: session.password(),
             response: &response,

@@ -6,8 +6,8 @@ use mastervpn_core::{
         ImportDraft, ImportedProfile, ProfileSource, legacy_requirement, parse_import_with,
         start_import_with,
     },
-    model::EditableSettings,
-    openvpn::profile::OpenVpnDraft,
+    model::{EditableSettings, ProxySignIn},
+    openvpn::profile::{Consents, OpenVpnDraft},
     remote_access::{Platform, RemoteAccessProfile, pem},
 };
 use std::{net::IpAddr, time::UNIX_EPOCH};
@@ -61,8 +61,8 @@ fn check(profile: &ImportedProfile) {
     let source = profile.source();
     assert!(source.len() <= MAX_PROFILE_BYTES);
     // A stored profile reads back as the one that was reviewed.
-    let legacy = profile.summary().legacy_crypto;
-    let stored = parse_import_with(source.clone(), legacy).unwrap();
+    let consents = Consents::from(profile.summary());
+    let stored = parse_import_with(source.clone(), consents).unwrap();
     assert!(stored.source() == source);
     assert_eq!(stored.summary(), profile.summary());
     assert_eq!(stored.settings(), profile.settings());
@@ -146,6 +146,7 @@ pub fn openvpn_profile(data: &[u8]) -> bool {
     check(&profile);
     check_edit(&profile);
     assert!((1..=8).contains(&openvpn.remotes().len()));
+    check_proxy(&profile);
     if let Some(challenge) = openvpn.static_challenge() {
         assert!(displayable(challenge.prompt()));
     }
@@ -165,7 +166,7 @@ pub fn openvpn_profile(data: &[u8]) -> bool {
             let tag = tag.strip_suffix('>').unwrap();
             assert!(matches!(
                 tag,
-                "ca" | "cert" | "key" | "tls-auth" | "tls-crypt"
+                "ca" | "cert" | "key" | "tls-auth" | "tls-crypt" | "tls-crypt-v2" | "crl-verify"
             ));
             block = Some(tag);
         } else {
@@ -184,13 +185,48 @@ pub fn openvpn_profile(data: &[u8]) -> bool {
                     | "route-up"
                     | "ipchange"
                     | "tls-verify"
-                    | "compress"
-                    | "comp-lzo"
+                    | "http-proxy-user-pass"
             ));
+            // Framing only: no compressor is ever named.
+            if matches!(directive, "compress" | "comp-lzo") {
+                let line = line.replace('"', "");
+                assert!(matches!(
+                    line.as_str(),
+                    "compress" | "compress stub" | "compress stub-v2" | "comp-lzo no"
+                ));
+            }
         }
     }
     assert!(block.is_none());
     true
+}
+
+/// A file never switches on Basic sign-in at its proxy; the user can.
+fn check_proxy(profile: &ImportedProfile) {
+    let EditableSettings::OpenVPN(mut settings) = profile.settings() else {
+        unreachable!()
+    };
+    let Some(imported) = settings.advanced.proxy.as_ref().map(|proxy| proxy.sign_in) else {
+        return;
+    };
+    assert_ne!(imported, ProxySignIn::Basic);
+    for sign_in in [ProxySignIn::None, ProxySignIn::Digest, ProxySignIn::Basic] {
+        settings.advanced.proxy.as_mut().unwrap().sign_in = sign_in;
+        let edited = profile
+            .with_settings(&EditableSettings::OpenVPN(settings.clone()))
+            .unwrap();
+        let basic = sign_in == ProxySignIn::Basic;
+        assert_eq!(edited.summary().proxy.as_ref().unwrap().basic_auth, basic);
+        // Without the consent, the stored profile is refused.
+        let consents = Consents {
+            proxy_basic_auth: false,
+            ..Consents::from(edited.summary())
+        };
+        assert_eq!(
+            parse_import_with(edited.source().clone(), consents).is_err(),
+            basic
+        );
+    }
 }
 
 /// Input: a MasterVPN IKEv2, L2TP or PPTP document, or a `.sswan` file.

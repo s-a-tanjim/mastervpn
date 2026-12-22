@@ -2,7 +2,7 @@
 use crate::{
     config::{ImportError, ValidatedProfile, parse_profile},
     model::{EditableSettings, MaterialKind, ProfileSummary},
-    openvpn::profile::{OpenVpnDraft, OpenVpnProfile},
+    openvpn::profile::{Consents, OpenVpnDraft, OpenVpnProfile},
     remote_access::{self, RemoteAccessProfile},
 };
 use serde::Deserialize;
@@ -174,22 +174,22 @@ impl From<ValidatedProfile> for ImportedProfile {
 /// Parse and check static properties. Call `validate_at` before admitting a new
 /// import or starting a connection; successful parsing does not establish trust.
 pub fn parse_import(source: Zeroizing<String>) -> Result<ImportedProfile, ImportError> {
-    parse_import_with(source, false)
+    parse_import_with(source, Consents::default())
 }
 
-/// Reparse stored source. `allow_legacy` comes from the stored record, whose
-/// summary must then still match, so source edits cannot add legacy algorithms.
+/// Reparse stored source. `consents` come from the stored record, whose
+/// summary must then still match, so source edits cannot add what they allow.
 pub fn parse_import_with(
     source: Zeroizing<String>,
-    allow_legacy: bool,
+    consents: Consents,
 ) -> Result<ImportedProfile, ImportError> {
     if is_wireguard(&source) {
         parse_profile(source).map(ImportedProfile::WireGuard)
     } else if remote_access::is_json(&source) {
-        RemoteAccessProfile::parse_with(source, allow_legacy)
+        RemoteAccessProfile::parse_with(source, consents.legacy_crypto)
             .map(|profile| ImportedProfile::RemoteAccess(Box::new(profile)))
     } else {
-        OpenVpnProfile::parse_with(source, allow_legacy).map(ImportedProfile::OpenVpn)
+        OpenVpnProfile::parse_with(source, consents).map(ImportedProfile::OpenVpn)
     }
 }
 

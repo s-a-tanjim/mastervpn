@@ -334,6 +334,22 @@ async function desktopFixture(
                         remotes: [
                           { endpoint: "192.0.2.1:1194", transport: "udp" },
                         ],
+                        advanced: {
+                          remoteRandom: false,
+                          randomHostname: false,
+                          proxy: null,
+                          dataCiphers: [],
+                          cipher: null,
+                          auth: null,
+                          tlsVersionMin: "1.2",
+                          serverName: null,
+                          tunMtu: null,
+                          mssfix: null,
+                          renegotiateSeconds: null,
+                          connectTimeoutSeconds: null,
+                          silenceSeconds: null,
+                          pushPeerInfo: false,
+                        },
                       }
                     : {
                         protocol: "WireGuard",
@@ -812,6 +828,96 @@ test("separate files are selected explicitly and reviewed before saving", async 
       .getByLabel("Server endpoint"),
   ).toHaveValue("192.0.2.12:1194");
   await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+});
+
+test("advanced OpenVPN options are validated, reviewed and saved with the profile", async ({
+  page,
+}) => {
+  await desktopFixture(page);
+  await page.goto("/");
+  await openImport(page);
+  // Allowing legacy ciphers at import is what offers them in the editor.
+  await page.getByLabel("Choose VPN configuration").setInputFiles({
+    name: "Gate.ovpn",
+    mimeType: "text/plain",
+    buffer: Buffer.from("client\ncipher AES-128-CBC\nauth SHA1\n"),
+  });
+  await page.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Save connection", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Connections", exact: false })
+    .first()
+    .click();
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  const editor = page.getByRole("dialog", { name: "Edit Gate" });
+  const proxy = editor.getByLabel("HTTP proxy", { exact: true });
+  await expect(proxy).not.toBeVisible();
+  const advanced = editor.getByText("Advanced", { exact: true });
+  await advanced.click();
+  await expect(
+    editor.getByRole("checkbox", { name: "AES-256-CBC" }),
+  ).not.toBeChecked();
+  await editor.getByRole("checkbox", { name: "AES-128-GCM" }).uncheck();
+  await editor.getByLabel("Tunnel MTU").fill("1000");
+  // A closed section opens on the field that holds the review back.
+  await advanced.click();
+  await expect(proxy).not.toBeVisible();
+  const review = editor.getByRole("button", { name: "Review changes" });
+  await review.click();
+  await expect(editor.getByLabel("Tunnel MTU")).toBeVisible();
+  await editor.getByLabel("Tunnel MTU").fill("1400");
+  await editor.getByLabel("Renew keys (seconds)").fill("600");
+  await editor.getByRole("checkbox", { name: "Random name prefix" }).check();
+  await proxy.fill("proxy.example.com:3128");
+  await expect(
+    editor.getByRole("checkbox", { name: "Random name prefix" }),
+  ).toBeDisabled();
+  const signIn = editor.getByRole("combobox", { name: "Proxy sign-in" });
+  const basic = editor.getByRole("checkbox", {
+    name: "Allow Basic proxy auth",
+  });
+  await expect(basic).toHaveCount(0);
+  await signIn.selectOption("password");
+  await expect(basic).not.toBeChecked();
+  await basic.check();
+  await review.click();
+  await editor
+    .getByRole("button", { name: "Save settings", exact: true })
+    .click();
+  await expect(editor).not.toBeVisible();
+  const saved = await page.evaluate(() =>
+    (
+      Reflect.get(window, "__IMPORT_CALLS__") as Array<{
+        command: string;
+        args: { settings?: unknown };
+      }>
+    )
+      .filter((call) => call.command === "preview_profile_edit")
+      .map((call) => call.args.settings),
+  );
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({
+    advanced: {
+      dataCiphers: ["AES-256-GCM", "CHACHA20-POLY1305"],
+      tunMtu: 1400,
+      renegotiateSeconds: 600,
+      randomHostname: false,
+      proxy: { endpoint: "proxy.example.com:3128", signIn: "basic" },
+      pushPeerInfo: false,
+    },
+  });
+  await page
+    .getByRole("button", { name: "Edit settings", exact: true })
+    .click();
+  await advanced.click();
+  await expect(basic).toBeChecked();
+  await signIn.selectOption("none");
+  await expect(basic).toHaveCount(0);
 });
 
 test("legacy encryption needs explicit per-profile consent before review", async ({

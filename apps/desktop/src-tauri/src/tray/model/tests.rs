@@ -20,6 +20,8 @@ fn profile(id: u128, protocol: Protocol) -> ProfileRecord {
             routing: RoutingMode::Full,
             warnings: vec![],
             legacy_crypto: false,
+            proxy: None,
+            random_server: false,
         },
     }
 }

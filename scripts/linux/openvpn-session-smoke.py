@@ -14,6 +14,7 @@ import uuid
 import stat
 from ipc_client import request as ipc_request, SOCKET
 from dns_counters import read_counts as dns_counts
+import openvpn_advanced_cases as advanced
 import openvpn_auth_fixture as auth_fixture
 
 CLIENT = ['ip', 'netns', 'exec', 'mvovpn-client']
@@ -254,11 +255,14 @@ def observe_plaintext():
  counter plaintext {}
  counter dns {}
  counter underlay {}
+ counter beyond_proxy {}
  chain egress {
   type filter hook postrouting priority 400; policy accept;
   oifname "lan0" ip daddr { 10.200.0.0/24, 203.0.113.9 } counter name plaintext
   oifname "lan0" ip6 daddr { fdc0:200::/64, 2001:db8:200::9 } counter name plaintext
   oifname "lan0" meta l4proto { tcp, udp } th dport { 53, 853, 5353, 5355 } counter name dns
+  oifname "lan0" ip daddr != 198.51.100.8 meta l4proto { tcp, udp } counter name beyond_proxy
+  oifname "lan0" meta nfproto ipv6 meta l4proto { tcp, udp } counter name beyond_proxy
   oifname "lan0" ip daddr 192.0.2.2 icmp type echo-request counter name underlay
   oifname "lan0" ip6 daddr 2001:db8::2 icmpv6 type echo-request counter name underlay
  }
@@ -563,8 +567,9 @@ def check_retry_policy(before, after):
 
 
 def controller_case(binary, service, directory, full, crash, negative=None, authentication=None, outcome='graceful',
-                    protocol=PROTOCOLS[0], hostname=False):
-    label = f'ipc-{protocol[0]}-hostname-{hostname}-{full}-crash-{crash}-{negative or "valid"}-{authentication or "certificate"}-{outcome}'
+                    protocol=PROTOCOLS[0], hostname=False, prefix=False):
+    label = f'ipc-{protocol[0]}-hostname-{hostname}-{full}-crash-{crash}-{negative or "valid"}-{authentication or "certificate"}-{outcome}{"-prefix" if prefix else ""}'
+    lookup = 'prefixed' if prefix else 'endpoint'
     counts_path = directory / 'dns.counts'
     require(not SOCKET.exists() and not JOURNAL.exists(), 'Previous controller state remains.')
     if authentication:
@@ -604,11 +609,14 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
             request['response'] = 'incorrect-test-response'
         request['source'] = request.pop('profile')
         request['remote'] = 0
+        if prefix:
+            request['source'] = 'remote-random-hostname\n' + request['source']
+            plain_lookups = dns_counts(counts_path)['endpoint']
         profile_id = str(uuid.uuid4())
         command = {'type': 'connectOpenVpn', 'profileId': profile_id, 'profileRevision': 1, 'configuration': request}
         if hostname:
             bootstrap_preflight(client, command, initial, counts_path)
-            resolved_before = dns_counts(counts_path)['endpoint']
+            resolved_before = dns_counts(counts_path)[lookup]
             time.sleep(0.55)
         approved = {**command, 'configuration': {**request, 'allowBootstrapDns': hostname}}
         accepted = ipc_accept(approved)
@@ -616,7 +624,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
         if hostname:
             expected_phase = 'awaitingAuthentication' if authentication and authentication != 'static' else 'connected'
             wait_for(client, lambda: ipc_status()['phase'] == expected_phase, seconds=50)
-            resolved = dns_counts(counts_path)['endpoint']
+            resolved = dns_counts(counts_path)[lookup]
             require(resolved > resolved_before, 'Fresh approved session did not resolve its endpoint.')
             # Approved lookup precedes protection. Keep this baseline immutable
             # across authentication/retry; it is not an installation-timing probe.
@@ -657,7 +665,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
         if hostname:
             check_dns_blocked(counts_path, full)
             no_plaintext(dns_before)
-            require(dns_counts(counts_path)['endpoint'] == resolved, 'A protected session repeated endpoint DNS lookup.')
+            require(dns_counts(counts_path)[lookup] == resolved, 'A protected session repeated endpoint DNS lookup.')
         if answer:
             # An accepted reply can be retried after a lost acknowledgement;
             # the service must not forward even this different body to Core.
@@ -705,17 +713,18 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
                 fresh = ipc_accept(approved)['session']['id']
                 require(fresh != session_id, 'Fresh approval reused the old session.')
                 wait_for(client, lambda: ipc_status()['phase'] == 'connected', seconds=50)
-                fresh_resolved = dns_counts(counts_path)['endpoint']
+                fresh_resolved = dns_counts(counts_path)[lookup]
                 require(fresh_resolved > resolved, 'Fresh session reused an old DNS answer.')
                 dns_before = counter('dns')
                 check_pinned_remote(json.loads(JOURNAL.read_text()), protocol)
                 table, index = verify_live_tunnel(client, initial, full, dns_before)
                 check_dns_blocked(counts_path, full)
                 no_plaintext(dns_before)
-                require(dns_counts(counts_path)['endpoint'] == fresh_resolved, 'A fresh protected session repeated endpoint DNS lookup.')
+                require(dns_counts(counts_path)[lookup] == fresh_resolved, 'A fresh protected session repeated endpoint DNS lookup.')
                 ipc_accept({'type': 'disconnect', 'sessionId': fresh})
                 wait_for(client, lambda: ipc_status()['phase'] == 'disconnected')
             reject_unapproved(command, initial, counts_path)
+            require(not prefix or dns_counts(counts_path)['endpoint'] == plain_lookups, 'The server was looked up without its random label.')
         stop(client)
         require(client.returncode == 0 and not SOCKET.exists(), 'Controller shutdown did not release its socket.')
         recovered(service, initial, table, index)
@@ -899,6 +908,10 @@ def main():
             domain_case(binary, service, directory, crash)
         domain_direct_case(binary, service, directory)
         return
+    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'advanced':
+        advanced.run_all(sys.modules[__name__], binary, service, directory)
+        controller_case(binary, service, directory, False, False, hostname=True, prefix=True)
+        return
     for protocol in PROTOCOLS:
         for full in (False, True):
             case(binary, service, directory, protocol, full)
@@ -928,7 +941,9 @@ def main():
         controller_case(binary, service, directory, number % 2 == 0, False,
                         protocol=protocol, hostname=True, outcome='retry' if number == 0 else 'graceful')
     controller_case(binary, service, directory, False, False, authentication='rounds', hostname=True)
-    print('PASS: live OpenVPN traffic, domain rules, resolver enforcement, retained failure protection and credential-free recovery.', flush=True)
+    controller_case(binary, service, directory, False, False, hostname=True, prefix=True)
+    advanced.run_all(sys.modules[__name__], binary, service, directory)
+    print('PASS: live OpenVPN traffic, domain rules, profile options, HTTP proxy, resolver enforcement, retained failure protection and credential-free recovery.', flush=True)
 
 
 if __name__ == '__main__':

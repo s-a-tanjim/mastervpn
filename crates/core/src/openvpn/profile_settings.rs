@@ -12,11 +12,14 @@ impl OpenVpnProfile {
                     transport: remote.transport().into(),
                 })
                 .collect(),
+            advanced: self.advanced().clone(),
         }
     }
 
-    /// Only remote selection is editable. Preserve native authentication material
-    /// and reparse the result through the same allowlist used for imports.
+    /// Replace the editable options. Authentication material and every other
+    /// option stay, and the result is reparsed through the allowlist used for
+    /// imports. Legacy algorithms need the consent given at import; choosing
+    /// Basic proxy sign-in is itself the consent to it.
     pub fn with_settings(&self, settings: &OpenVpnSettings) -> Result<Self, ImportError> {
         let invalid = || {
             invalid(
@@ -42,14 +45,26 @@ impl OpenVpnProfile {
             )
             .unwrap();
         }
+        tunables::write(&settings.advanced, &mut source)?;
         let mut material = false;
         for line in self.source.lines() {
             material |= line.starts_with('<');
-            if material || !line.starts_with("remote ") {
+            let name = line.split(' ').next().unwrap_or_default();
+            if material || !tunables::OWNED.contains(&name) {
                 writeln!(&mut *source, "{line}").unwrap();
             }
         }
-        Self::parse_with(source, self.summary.legacy_crypto)
+        Self::parse_with(
+            source,
+            Consents {
+                legacy_crypto: self.summary.legacy_crypto,
+                proxy_basic_auth: settings
+                    .advanced
+                    .proxy
+                    .as_ref()
+                    .is_some_and(|proxy| proxy.sign_in == ProxySignIn::Basic),
+            },
+        )
     }
 }
 
@@ -75,6 +90,7 @@ mod tests {
                     transport: "udp".into(),
                 },
             ],
+            advanced: original.settings().advanced,
         };
         let edited = original.with_settings(&settings).unwrap();
         assert_eq!(
@@ -145,6 +161,7 @@ mod tests {
                     endpoint: endpoint.into(),
                     transport: transport.into(),
                 }],
+                advanced: original.settings().advanced,
             };
             let error = original.with_settings(&settings).err().unwrap().to_string();
             assert!(!error.contains("secret") && !error.contains(endpoint));

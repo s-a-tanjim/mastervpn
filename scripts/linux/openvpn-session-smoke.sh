@@ -8,7 +8,7 @@ if [[ ${1:-} == --help ]]; then
   printf '%s\n' 'Usage: sudo bash scripts/linux/openvpn-session-smoke.sh [openvpn_guard_lab] [mastervpn-service]' \
     'Run on a disposable Linux VM with OpenVPN 2.6+, OpenSSL, TUN, nftables, iproute2, util-linux, iputils-ping, procps, dbus, systemd-resolved and Python 3.' \
     'Creates fresh network/mount namespaces and private /run and resolver configuration before any mutation.' \
-    'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, DNS blocking, cancellation and recovery.'
+    'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, profile options, an HTTP proxy, DNS blocking, cancellation and recovery.'
   exit 0
 fi
 [[ $(uname -s) == Linux && $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
@@ -69,6 +69,9 @@ ip -n mvovpn-server -6 address add 2001:db8:200::9/128 dev lo nodad
 # Learned only by looking up deep.ruled.mastervpn.test (domain-rule cases).
 ip -n mvovpn-server address add 203.0.113.10/32 dev lo
 ip -n mvovpn-server -6 address add 2001:db8:200::10/128 dev lo nodad
+# The HTTP proxy, beside the VPN server it reaches.
+ip -n mvovpn-server address add 198.51.100.8/32 dev lo
+ip -n mvovpn-client route add 198.51.100.8/32 via 192.0.2.2 dev lan0
 # Plaintext fallback routes make the retained-guard checks distinguish blocking
 # from mere lack of a route after the nonpersistent TUN disappears.
 for address in 10.200.0.1 203.0.113.9 203.0.113.10; do

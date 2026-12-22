@@ -34,8 +34,10 @@ pub(super) async fn resolve(
     Ok(endpoints)
 }
 
+/// Looks `remote` up as `name`.
 pub(super) async fn resolve_remote(
     remote: &Remote,
+    name: &str,
     lookup: &impl Lookup,
     cancelled: &watch::Receiver<bool>,
 ) -> Result<TransportTarget, EngineError> {
@@ -44,7 +46,7 @@ pub(super) async fn resolve_remote(
     if let Some(target) = remote.numeric_target() {
         return Ok(target);
     }
-    answers(remote.endpoint().host(), lookup, cancelled, started)
+    answers(name, lookup, cancelled, started)
         .await?
         .into_iter()
         .find_map(|answer| remote.resolved_target(answer))

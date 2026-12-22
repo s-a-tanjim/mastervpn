@@ -523,6 +523,7 @@ describe("saved routing map in the connection review", () => {
               requiresBootstrapDns: false,
             },
           ],
+          proxy: null,
           requiresPassword: false,
           staticChallenge: null,
           savedUsername: null,

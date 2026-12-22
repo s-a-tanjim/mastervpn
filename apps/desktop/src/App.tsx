@@ -367,7 +367,7 @@ export function App() {
       const { status } = controller.getSnapshot();
       const { id, revision, summary } = profile;
       let requiresPassword = false;
-      let savedUsername: string | null = null;
+      let passwordMissing = false;
       if (summary.protocol === "OpenVPN") {
         const options = await backend.openVpnOptions(id, revision);
         if (options.staticChallenge) {
@@ -377,13 +377,20 @@ export function App() {
           setOpenVpn(options);
           return "prompt";
         }
-        ({ requiresPassword, savedUsername } = options);
+        const signIns = [options, options.proxy].filter(
+          (signIn) => signIn?.requiresPassword,
+        );
+        requiresPassword = signIns.length > 0;
+        passwordMissing = signIns.some(
+          (signIn) => signIn?.savedUsername === null,
+        );
       } else if (isRemoteAccess(summary.protocol)) {
         const options = await backend.remoteAccessOptions(id, revision);
         if (options.unavailable) throw new Error(options.unavailable);
-        ({ requiresPassword, savedUsername } = options);
+        requiresPassword = options.requiresPassword;
+        passwordMissing = requiresPassword && options.savedUsername === null;
       }
-      if (requiresPassword && savedUsername === null)
+      if (passwordMissing)
         throw new Error(
           "The saved password could not be read. Unlock your keychain.",
         );

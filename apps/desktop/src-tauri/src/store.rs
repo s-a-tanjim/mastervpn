@@ -1,6 +1,7 @@
 use mastervpn_core::{
     import::{ImportedProfile, ProfileSource, parse_import_with},
-    model::{ProfileRecord, ProfileSummary, Protocol, StorageMode},
+    model::{ProfileRecord, ProfileSummary, Protocol, ProxySummary, StorageMode},
+    openvpn::profile::Consents,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -298,10 +299,28 @@ pub struct SavedLogin {
     pub password: Zeroizing<String>,
 }
 
+impl From<StoredLogin> for SavedLogin {
+    fn from(stored: StoredLogin) -> Self {
+        Self {
+            username: stored.username,
+            password: stored.password,
+        }
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StoredLogin {
     username: Zeroizing<String>,
     password: Zeroizing<String>,
+    /// The `host:port` of the HTTP proxy this sign-in is for; absent for a VPN
+    /// server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<String>,
+}
+
+/// The login slot of a profile's HTTP proxy, beside the profile's own.
+fn proxy_slot(id: &str) -> String {
+    format!("{id}.proxy")
 }
 
 pub struct LoadedProfile {
@@ -413,7 +432,7 @@ fn parse_stored(
 ) -> Result<LoadedProfile, LoadError> {
     // Consent comes from the record; the summary comparison below then
     // refuses a stored source that names legacy algorithms without it.
-    let profile = parse_import_with(source, record.summary.legacy_crypto).map_err(|_| {
+    let profile = parse_import_with(source, Consents::from(&record.summary)).map_err(|_| {
         LoadError::Damaged("Stored profile settings are invalid. Import the profile again.".into())
     })?;
     if *profile.summary() != record.summary {
@@ -643,6 +662,7 @@ impl<V: CredentialStore> ProfileStore<V> {
         profile: &impl ProfileSource,
     ) -> Result<ProfileRecord, String> {
         let mut record = self.record(id)?;
+        let old_proxy = record.summary.proxy.take();
         if record.revision != expected_revision {
             return Err(STALE.into());
         }
@@ -673,6 +693,11 @@ impl<V: CredentialStore> ProfileStore<V> {
             tx.commit().map_err(database_error)?;
             // The edit is committed. Cleanup failures remain visible through storage status.
             let _ = self.cleanup();
+            let endpoint = |proxy: Option<ProxySummary>| proxy.map(|proxy| proxy.endpoint);
+            if endpoint(old_proxy) != endpoint(record.summary.proxy.clone()) {
+                // It names the old proxy, so it stays unused if this fails.
+                let _ = self.vault.delete_login(&proxy_slot(&record.id));
+            }
         }
         Ok(record)
     }
@@ -739,7 +764,28 @@ impl<V: CredentialStore> ProfileStore<V> {
 
     pub fn saved_login(&self, id: &str) -> Result<Option<SavedLogin>, LoadError> {
         let id = self.kept(id)?;
-        let Some(value) = self.vault.load_login(&id)? else {
+        Ok(self
+            .stored_login(&id)?
+            .filter(|stored| stored.proxy.is_none())
+            .map(SavedLogin::from))
+    }
+
+    /// The sign-in saved for the profile's proxy at `endpoint`. One saved for
+    /// a proxy the profile no longer names is not returned.
+    pub fn saved_proxy_login(
+        &self,
+        id: &str,
+        endpoint: &str,
+    ) -> Result<Option<SavedLogin>, LoadError> {
+        let id = self.kept(id)?;
+        Ok(self
+            .stored_login(&proxy_slot(&id))?
+            .filter(|stored| stored.proxy.as_deref() == Some(endpoint))
+            .map(SavedLogin::from))
+    }
+
+    fn stored_login(&self, slot: &str) -> Result<Option<StoredLogin>, LoadError> {
+        let Some(value) = self.vault.load_login(slot)? else {
             return Ok(None);
         };
         let decoded = secret_text::decode(&value);
@@ -749,12 +795,9 @@ impl<V: CredentialStore> ProfileStore<V> {
         })?;
         if REWRITE_ON_READ && decoded.is_none() {
             // As for profiles in `try_load`.
-            let _ = self.vault.save_login(&id, &secret_text::encode(secret));
+            let _ = self.vault.save_login(slot, &secret_text::encode(secret));
         }
-        Ok(Some(SavedLogin {
-            username: stored.username,
-            password: stored.password,
-        }))
+        Ok(Some(stored))
     }
 
     pub fn remember_login(
@@ -764,14 +807,36 @@ impl<V: CredentialStore> ProfileStore<V> {
         password: &str,
     ) -> Result<(), String> {
         let id = self.kept(id)?;
+        self.store_login(&id, username, password, None)
+    }
+
+    pub fn remember_proxy_login(
+        &mut self,
+        id: &str,
+        endpoint: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let id = self.kept(id)?;
+        self.store_login(&proxy_slot(&id), username, password, Some(endpoint))
+    }
+
+    fn store_login(
+        &self,
+        slot: &str,
+        username: &str,
+        password: &str,
+        proxy: Option<&str>,
+    ) -> Result<(), String> {
         let secret = Zeroizing::new(
             serde_json::to_string(&StoredLogin {
                 username: username.to_owned().into(),
                 password: password.to_owned().into(),
+                proxy: proxy.map(str::to_owned),
             })
             .map_err(|_| "Could not encode the password.")?,
         );
-        self.vault.save_login(&id, &secret_text::encode(&secret))
+        self.vault.save_login(slot, &secret_text::encode(&secret))
     }
 
     pub fn forget_login(&mut self, id: &str) -> Result<(), String> {
@@ -779,12 +844,18 @@ impl<V: CredentialStore> ProfileStore<V> {
         self.vault.delete_login(&id)
     }
 
+    pub fn forget_proxy_login(&mut self, id: &str) -> Result<(), String> {
+        let id = self.kept(id)?;
+        self.vault.delete_login(&proxy_slot(&id))
+    }
+
     pub fn delete(&mut self, id: &str) -> Result<(), String> {
         let id = valid_id(id)?;
         if self.session.remove(&id).is_some() {
             return Ok(());
         }
-        // Forget the sign-in first: a failure leaves the profile, so retrying finds it.
+        // Forget the sign-ins first: a failure leaves the profile, so retrying finds them.
+        self.vault.delete_login(&proxy_slot(&id))?;
         self.vault.delete_login(&id)?;
         // Removing the pointer first makes interrupted deletion recoverable from the registry.
         self.db

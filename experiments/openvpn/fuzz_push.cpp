@@ -16,7 +16,7 @@ void require(bool condition) { if (!condition) std::abort(); }
 const std::set<std::string> &directives() {
     static const std::set<std::string> names{"topology", "ifconfig", "ifconfig-ipv6", "route-gateway", "route",
         "route-ipv6", "redirect-gateway", "block-outside-dns", "route-metric", "tun-mtu", "dhcp-option", "dns",
-        "cipher", "auth", "key-derivation", "protocol-flags", "peer-id", "ping", "ping-restart", "auth-token",
+        "comp-lzo", "compress", "cipher", "auth", "key-derivation", "protocol-flags", "peer-id", "ping", "ping-restart", "auth-token",
         "auth-token-user", "push-continuation"};
     return names;
 }
@@ -29,7 +29,12 @@ void check_accepted(const std::string &message) {
     openvpn::OptionList::Limits limits("", mastervpn::PushPolicy::total_limit, 64, 16, 0, 64);
     const auto options = openvpn::OptionList::parse_from_csv_static(message.substr(11), &limits);
     require(!options.empty());
-    for (const auto &option : options) require(directives().count(option.ref(0)) == 1);
+    for (const auto &option : options) {
+        require(directives().count(option.ref(0)) == 1);
+        // Framing only: no compressor.
+        if (option.ref(0) == "comp-lzo") require(option.ref(1) == "no");
+        if (option.ref(0) == "compress") require(option.ref(1) == "stub" || option.ref(1) == "stub-v2");
+    }
 }
 }
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline checks for the live harness: real certificates, Core parser and OpenVPN options."""
+import base64
 import ctypes
+import hashlib
 import importlib.util
 import ipaddress
 import json
@@ -13,7 +15,9 @@ import tempfile
 import unittest
 from unittest import mock
 
+import openvpn_advanced_cases as advanced
 import openvpn_auth_fixture as auth_fixture
+import openvpn_proxy_fixture as proxy_fixture
 from dns_counters import Counts
 
 spec = importlib.util.spec_from_file_location('session', Path(__file__).with_name('openvpn-session-smoke.py'))
@@ -42,8 +46,8 @@ class Harness(unittest.TestCase):
         session.certificates(cls.directory)
         cls.native = ctypes.CDLL(os.environ['MASTERVPN_OPENVPN_LIBRARY'])
         cls.native.mvp_ovpn_abi_version.restype = ctypes.c_uint32
-        if cls.native.mvp_ovpn_abi_version() != 13:
-            raise RuntimeError('Fixture check requires native ABI 13.')
+        if cls.native.mvp_ovpn_abi_version() != 14:
+            raise RuntimeError('Fixture check requires native ABI 14.')
         cls.native.mvp_ovpn_create.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ProfileInfo), ctypes.POINTER(ctypes.c_void_p)]
         cls.native.mvp_ovpn_create.restype = ctypes.c_int
         cls.native.mvp_ovpn_destroy.argtypes = [ctypes.c_void_p]
@@ -263,6 +267,49 @@ class Harness(unittest.TestCase):
                 self.assertIn('remote-cert-tls client', config.read_text())
                 self.assertNotIn('verify-client-cert none', config.read_text())
                 session.run('openvpn', '--config', str(config), '--show-ciphers')
+
+    def test_option_profiles_and_server_options_use_actual_parsers(self):
+        for name in ('rekey', 'tls-crypt-v2', 'mtu', 'stub-compression', 'crl', 'crl-revoked'):
+            with self.subTest(name=name):
+                request, extra = advanced.option_request(session, self.directory, name)
+                source = request['profile'].encode()
+                info, handle = ProfileInfo(), ctypes.c_void_p()
+                self.assertEqual(self.native.mvp_ovpn_create(source, len(source), ctypes.byref(info), ctypes.byref(handle)), 0)
+                self.assertEqual(self.native.mvp_ovpn_destroy(handle), 0)
+                config = self.directory / 'option-server.conf'
+                config.write_text(session.server_config(self.directory, session.PROTOCOLS[0], False) + extra)
+                session.run('openvpn', '--config', str(config), '--show-ciphers')
+
+    def test_revocation_list_revokes_only_when_asked(self):
+        for revoked in (False, True):
+            path = advanced.revocation_list(session, self.directory, revoked)
+            result = session.run('openssl', 'verify', '-crl_check', '-CAfile', str(self.directory / 'ca.crt'),
+                                 '-CRLfile', str(path), str(self.directory / 'server.crt'), check=False)
+            self.assertEqual(result.returncode == 0, not revoked)
+
+    def test_proxy_profiles_name_the_server_only_to_the_proxy(self):
+        for mode in proxy_fixture.MODES:
+            request = advanced.proxy_request(session, self.directory, mode)
+            self.assertIn(f'remote {proxy_fixture.SERVER_NAME} 1194', request['profile'])
+            self.assertEqual('proxyPassword' in request, mode != 'none')
+            self.assertEqual(request.get('allowProxyBasic', False), mode == 'basic')
+
+    def test_proxy_fixture_accepts_only_its_own_credentials(self):
+        target = f'{proxy_fixture.SERVER_NAME}:1194'
+        md5 = lambda text: hashlib.md5(text.encode()).hexdigest()
+        def digest(password):
+            proof = md5(':'.join((md5(f'{proxy_fixture.USERNAME}:{proxy_fixture.REALM}:{password}'),
+                                  'n1', '00000001', 'c1', 'auth', md5(f'CONNECT:{target}'))))
+            return (f'Digest username="{proxy_fixture.USERNAME}", realm="{proxy_fixture.REALM}", nonce="n1", '
+                    f'uri="{target}", qop=auth, nc=00000001, cnonce="c1", response="{proof}"')
+        basic = lambda password: 'Basic ' + base64.b64encode(f'{proxy_fixture.USERNAME}:{password}'.encode()).decode()
+        for mode, value in (('digest', digest), ('basic', basic)):
+            self.assertTrue(proxy_fixture.accepts(mode, value(proxy_fixture.PASSWORD), target, 'n1'))
+            for wrong in (None, value('wrong'), 'Digest', 'Basic'):
+                self.assertFalse(proxy_fixture.accepts(mode, wrong, target, 'n1'))
+        self.assertFalse(proxy_fixture.accepts('digest', digest(proxy_fixture.PASSWORD), target, 'n2'))
+        self.assertTrue(proxy_fixture.accepts('none', None, target, 'n1'))
+        self.assertFalse(proxy_fixture.accepts('none', basic(proxy_fixture.PASSWORD), target, 'n1'))
 
     def invoke_hook(self, directory, mode, password, username=auth_fixture.USERNAME):
         credentials, reason = directory / 'credentials', directory / 'reason'

@@ -7,10 +7,43 @@
 | Protocol | Editable |
 | --- | --- |
 | WireGuard | Addresses, DNS servers, MTU, listen port; per peer: endpoint, allowed routes, keepalive. Peer count and order are fixed |
-| OpenVPN | One to eight servers, each with port and UDP/TCP transport (optionally IPv4/IPv6 only). See [OpenVPN import](openvpn-import.md) |
+| OpenVPN | One to eight servers, each with port and UDP/TCP transport (optionally IPv4/IPv6 only), and the [advanced settings](#openvpn-advanced-settings) |
 | IKEv2, L2TP, PPTP | Server, DNS servers, MTU; IKEv2 remote ID. See [remote access](remote-access.md) |
 
 **Review changes** rebuilds the configuration in native code, runs the import parser and shows the normalized result. Save uses that review's single-use token, which expires after ten minutes. Saving normalizes the text and drops comments. Certificate dates are checked at review and save; an expired saved profile can still be renamed and deleted.
+
+## OpenVPN advanced settings
+
+Checked by the [import parser](openvpn-import.md#accepted-configuration) on save. NetworkManager's OpenVPN options map as follows:
+
+| NetworkManager option | Here |
+| --- | --- |
+| Gateway port, TCP | Per server |
+| Renegotiation interval | 0 or 300–86400 s |
+| Tunnel MTU | 1280–1500 |
+| Restrict MSS | 576–1500 |
+| Randomize remote hosts | One server is chosen per session and pinned |
+| Prefix remote name with random string | 12 random hex digits; not with a proxy |
+| Ping interval, ping-exit | Set by the server |
+| Ping-restart | Silence limit, 20–600 s |
+| Data compression | Framing without compression is imported; compression is refused |
+| UDP fragment size | Not possible: not in OpenVPN 3 Core |
+| TAP device, device name | Not possible: Core is TUN only, and the controller names the device |
+| Float | Not offered: the guard permits only the pinned address |
+| Allow Pull FQDN, max routes, IPv6 tun link | Not offered: Core has none of them, and routing is chosen in the app |
+| Cipher, data ciphers, HMAC | The accepted lists; legacy ones need their consent |
+| Key size | Not offered: removed in OpenVPN 2.6 |
+| Subject match | Common name, start of common name, or full subject |
+| Verify peer certificate usage | Always on. `ns-cert-type` is refused |
+| TLS-Auth, TLS-Crypt, TLS-Crypt v2, extra certificates, CRL | Import only |
+| TLS minimum version | 1.2 or 1.3 |
+| TLS maximum version | Not possible: ignored by Core |
+| HTTP proxy | Address and sign-in; the password is asked for at Connect. See [HTTP proxy](openvpn-import.md#http-proxy) |
+| SOCKS proxy | Not possible: not in Core |
+| Retry indefinitely | Not offered: retries are bounded |
+| Connect timeout | 5–120 s |
+| Push peer info | Off by default. See [client details](openvpn-import.md#client-details) |
+| MTU discovery | Not possible: not in Core |
 
 ## Revisions
 

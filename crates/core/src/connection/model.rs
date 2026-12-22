@@ -38,6 +38,14 @@ pub enum FailureCode {
     AuthenticationRejected,
     AuthenticationExpired,
     CertificateRejected,
+    /// Nothing answered at the profile's HTTP proxy.
+    ProxyUnreachable,
+    /// The proxy refused the sign-in, or offers no way in that the profile allows.
+    ProxyAuthenticationRejected,
+    /// The proxy will not connect to the VPN server, or its reply is no valid one.
+    ProxyRefused,
+    /// The server announced new settings, which take a new connection.
+    ServerSettingsChanged,
     UnsupportedConfiguration,
     EngineFailed,
     PolicyVerificationFailed,
@@ -65,7 +73,13 @@ pub enum FailureCode {
 
 impl FailureCode {
     pub(super) fn retryable(self) -> bool {
-        matches!(self, Self::Transport | Self::PeerUnreachable)
+        matches!(
+            self,
+            Self::Transport
+                | Self::PeerUnreachable
+                | Self::ProxyUnreachable
+                | Self::ServerSettingsChanged
+        )
     }
 }
 

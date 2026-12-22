@@ -14,6 +14,7 @@ export const materialLabel: Record<MaterialKind, string> = {
   privateKey: "Client private key",
   tlsAuth: "TLS authentication key",
   tlsCrypt: "TLS encryption key",
+  tlsCryptV2: "TLS client encryption key",
 };
 export type MaterialFiles = Partial<Record<MaterialKind, File>>;
 
@@ -151,11 +152,11 @@ export function transportLabel(transport: string): string {
 
 /** Short state tags for a profile's protocol and algorithms. */
 export function protocolTags(
-  summary: Pick<ProfileSummary, "protocol" | "legacyCrypto">,
+  summary: Pick<ProfileSummary, "protocol" | "legacyCrypto" | "proxy">,
 ): string[] {
   // PPTP is always legacy; "Insecure" says it once.
   if (summary.protocol === "PPTP") return ["Insecure"];
   if (summary.legacyCrypto && isRemoteAccess(summary.protocol))
     return ["Legacy crypto"];
-  return [];
+  return summary.proxy?.basicAuth ? ["Basic proxy auth"] : [];
 }

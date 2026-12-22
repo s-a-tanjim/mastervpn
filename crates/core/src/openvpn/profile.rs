@@ -12,15 +12,39 @@ mod material;
 mod pem;
 #[path = "profile_settings.rs"]
 mod settings;
+#[path = "profile_options.rs"]
+mod tunables;
 use super::auth::Challenge;
+use super::proxy::HttpProxy;
 use super::remote::Remote;
 use crate::{
     config::{ImportError, MAX_PROFILE_BYTES, parse_endpoint},
     import::ImportMaterial,
-    model::{MaterialKind, ProfileSummary, Protocol, RoutingMode, ServerCheck},
+    model::{
+        MaterialKind, OpenVpnAdvanced, ProfileSummary, Protocol, ProxySignIn, ProxySummary,
+        RoutingMode, ServerCheck,
+    },
 };
 use std::{collections::BTreeMap, fmt::Write};
 use zeroize::Zeroizing;
+
+/// What the user allowed for one profile. Never taken from an imported file.
+#[derive(Clone, Copy, Default)]
+pub struct Consents {
+    /// Data-channel algorithms without authenticated encryption.
+    pub legacy_crypto: bool,
+    /// Basic sign-in at the profile's HTTP proxy.
+    pub proxy_basic_auth: bool,
+}
+
+impl From<&ProfileSummary> for Consents {
+    fn from(summary: &ProfileSummary) -> Self {
+        Self {
+            legacy_crypto: summary.legacy_crypto,
+            proxy_basic_auth: summary.proxy.as_ref().is_some_and(|proxy| proxy.basic_auth),
+        }
+    }
+}
 
 pub struct OpenVpnProfile {
     summary: ProfileSummary,
@@ -33,6 +57,10 @@ pub struct OpenVpnProfile {
     added: Vec<&'static str>,
     legacy: Vec<&'static str>,
     static_challenge: Option<Challenge>,
+    advanced: Box<OpenVpnAdvanced>,
+    proxy: Option<HttpProxy>,
+    /// The imported file asked for Basic proxy sign-in, which only the user allows.
+    proxy_wants_basic: bool,
 }
 
 #[cfg(test)]
@@ -41,6 +69,9 @@ mod attachment_tests;
 #[cfg(test)]
 #[path = "profile_material_tests.rs"]
 mod material_tests;
+#[cfg(test)]
+#[path = "profile_options_tests.rs"]
+mod options_tests;
 #[cfg(test)]
 #[path = "profile_tests.rs"]
 mod tests;
@@ -81,6 +112,27 @@ impl OpenVpnProfile {
     pub fn remotes(&self) -> &[Remote] {
         &self.remotes
     }
+    pub fn advanced(&self) -> &OpenVpnAdvanced {
+        &self.advanced
+    }
+    pub fn proxy(&self) -> Option<&HttpProxy> {
+        self.proxy.as_ref()
+    }
+    /// The profile without the directives the controller carries out itself:
+    /// picking a server, prefixing its name and naming the proxy.
+    pub fn engine_source(&self) -> Zeroizing<String> {
+        let mut source = Zeroizing::new(String::with_capacity(self.source.len()));
+        let mut material = false;
+        for line in self.source.lines() {
+            material |= line.starts_with('<');
+            let name = line.split(' ').next().unwrap_or_default();
+            if material || !tunables::CONTROLLER_ONLY.contains(&name) {
+                source.push_str(line);
+                source.push('\n');
+            }
+        }
+        source
+    }
     pub fn requires_password(&self) -> bool {
         self.requires_password
     }
@@ -98,8 +150,15 @@ impl OpenVpnProfile {
     /// Review-time notes for directives dropped during this import. They are not
     /// part of the summary because the stored source no longer contains them.
     pub fn import_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.proxy_wants_basic {
+            notes.push(
+                "Proxy sign-in uses Digest. Allow Basic in the profile's Advanced settings if the proxy offers nothing else."
+                    .into(),
+            );
+        }
         if self.ignored.is_empty() {
-            return vec![];
+            return notes;
         }
         let mut note = format!("Ignored options: {}.", self.ignored.join(", "));
         if self.ignored.contains(&"resolv-retry") {
@@ -108,16 +167,18 @@ impl OpenVpnProfile {
         if self.ignored.contains(&"redirect-gateway") {
             note.push_str(" Choose which traffic uses the VPN when you connect.");
         }
-        if self
-            .ignored
-            .iter()
-            .any(|n| matches!(*n, "mssfix" | "reneg-sec" | "float"))
-        {
+        if self.ignored.iter().any(|n| {
+            matches!(
+                *n,
+                "mssfix" | "reneg-sec" | "float" | "ping" | "ping-restart" | "server-poll-timeout"
+            )
+        }) {
             note.push_str(
-                " Packet size, renegotiation and server address handling use the engine defaults.",
+                " Packet size, timing and server address handling use the engine defaults.",
             );
         }
-        vec![note]
+        notes.push(note);
+        notes
     }
 
     /// The server certificate checks in this profile, in stored order, each
@@ -162,11 +223,11 @@ impl OpenVpnProfile {
 
     /// Parse with modern data-channel algorithms only.
     pub fn parse(source: Zeroizing<String>) -> Result<Self, ImportError> {
-        Self::parse_with(source, false)
+        Self::parse_with(source, Consents::default())
     }
-    /// `allow_legacy` must come from the user's recorded per-profile consent.
-    pub fn parse_with(source: Zeroizing<String>, allow_legacy: bool) -> Result<Self, ImportError> {
-        input::parse(source, false, allow_legacy)?.complete(vec![])
+    /// `consents` must come from what the user recorded for this profile.
+    pub fn parse_with(source: Zeroizing<String>, consents: Consents) -> Result<Self, ImportError> {
+        input::parse(source, false, consents)?.complete(vec![])
     }
 }
 
@@ -183,6 +244,10 @@ pub struct OpenVpnDraft {
     added: Vec<&'static str>,
     legacy: Vec<&'static str>,
     static_challenge: Option<Challenge>,
+    advanced: Box<OpenVpnAdvanced>,
+    proxy: Option<HttpProxy>,
+    /// The imported file asked for Basic proxy sign-in, which only the user allows.
+    proxy_wants_basic: bool,
 }
 
 impl MaterialKind {
@@ -193,6 +258,7 @@ impl MaterialKind {
             "key" => Some(Self::PrivateKey),
             "tls-auth" => Some(Self::TlsAuth),
             "tls-crypt" => Some(Self::TlsCrypt),
+            "tls-crypt-v2" => Some(Self::TlsCryptV2),
             _ => None,
         }
     }
@@ -203,6 +269,7 @@ impl MaterialKind {
             Self::PrivateKey => "key",
             Self::TlsAuth => "tls-auth",
             Self::TlsCrypt => "tls-crypt",
+            Self::TlsCryptV2 => "tls-crypt-v2",
         }
     }
 }
@@ -215,7 +282,11 @@ impl OpenVpnDraft {
         source: Zeroizing<String>,
         allow_legacy: bool,
     ) -> Result<Self, ImportError> {
-        input::parse(source, true, allow_legacy)
+        let consents = Consents {
+            legacy_crypto: allow_legacy,
+            proxy_basic_auth: false,
+        };
+        input::parse(source, true, consents)
     }
     pub fn legacy_algorithms(&self) -> &[&'static str] {
         &self.legacy
@@ -274,6 +345,19 @@ impl OpenVpnDraft {
                 ));
             }
         }
+        // Core reads one chain, so intermediates move behind the certificate.
+        if let Some((line, extra)) = blocks.remove("extra-certs") {
+            let (_, chain) = blocks
+                .get_mut("cert")
+                .ok_or_else(|| invalid(line, "Extra certificates need a client certificate."))?;
+            if chain.len() + extra.len() > 16_384 {
+                return Err(invalid(line, "Certificate/key material exceeds 16 KiB."));
+            }
+            let mut joined = Zeroizing::new(String::with_capacity(16_384));
+            joined.push_str(chain);
+            joined.push_str(&extra);
+            *chain = joined;
+        }
         let certificate_dates = material::validate(&blocks)?;
         let mut source = Zeroizing::new(String::with_capacity(MAX_PROFILE_BYTES));
         source.push_str(&self.source);
@@ -293,6 +377,9 @@ impl OpenVpnDraft {
             added: self.added.clone(),
             legacy: self.legacy.clone(),
             static_challenge: self.static_challenge.clone(),
+            advanced: self.advanced.clone(),
+            proxy: self.proxy.clone(),
+            proxy_wants_basic: self.proxy_wants_basic,
         })
     }
 }

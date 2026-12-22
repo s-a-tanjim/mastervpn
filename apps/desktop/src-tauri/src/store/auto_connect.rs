@@ -71,16 +71,19 @@ pub(super) fn create_tables(db: &Connection) -> Result<(), String> {
 }
 
 /// The server names a connection with this profile looks up, sorted. An
-/// automatic OpenVPN connection uses the profile's first server.
+/// automatic OpenVPN connection uses the profile's first server, or any of
+/// them where the profile asks for a random one; through a proxy, only the
+/// proxy's name is looked up. The name also covers the lookup of itself under
+/// the random label of a profile's `remote-random-hostname`.
 fn server_names(summary: &ProfileSummary) -> Vec<String> {
-    let used = match summary.protocol {
-        Protocol::OpenVPN => 1,
-        _ => usize::MAX,
+    let used = match &summary.proxy {
+        Some(proxy) => std::slice::from_ref(&proxy.endpoint),
+        None if summary.protocol == Protocol::OpenVPN && !summary.random_server => {
+            &summary.endpoints[..summary.endpoints.len().min(1)]
+        }
+        None => &summary.endpoints[..],
     };
-    summary
-        .endpoints
-        .iter()
-        .take(used)
+    used.iter()
         .filter_map(|endpoint| server_name(endpoint))
         .collect::<BTreeSet<_>>()
         .into_iter()

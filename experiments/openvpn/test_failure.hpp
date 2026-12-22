@@ -31,6 +31,7 @@ static void check_failure_projection() {
         {TLS_ALERT_UNSUPPORTED_CERTIFICATE, MVP_FAILURE_CERTIFICATE}, {EPKI_ERROR, MVP_FAILURE_CERTIFICATE},
         {UNSUPPORTED_FEATURE, MVP_FAILURE_UNSUPPORTED}, {TLS_VERSION_MIN, MVP_FAILURE_UNSUPPORTED},
         {TLS_ALERT_PROTOCOL_VERSION, MVP_FAILURE_UNSUPPORTED}, {COMPRESS_ERROR, MVP_FAILURE_UNSUPPORTED},
+        {PROXY_NEED_CREDS, MVP_FAILURE_PROXY_AUTHENTICATION}, {PROXY_ERROR, MVP_FAILURE_PROXY_REFUSED},
         {TUN_ERROR, MVP_FAILURE_POLICY}, {TUN_SETUP_FAILED, MVP_FAILURE_POLICY}, {CLIENT_HALT, MVP_FAILURE_POLICY},
         {CONNECTION_TIMEOUT, MVP_FAILURE_PEER_UNREACHABLE}, {TRANSPORT_ERROR, MVP_FAILURE_TRANSPORT},
         {CLIENT_RESTART, MVP_FAILURE_TRANSPORT}, {CLIENT_SETUP, MVP_FAILURE_ENGINE},
@@ -88,6 +89,29 @@ static void check_failure_projection() {
         api::Event event; event.name = "CLIENT_HALT"; event.error = event.fatal = true; event.info = info;
         client.event(event);
         CHECK(read(client).failure == MVP_FAILURE_POLICY && reason(client) == expected);
+    }
+    // Causes told apart by this build's own fixed texts. Core's closing status
+    // repeats the event's name and must not blur them.
+    for (const auto &[name, info, expected] : {
+        std::tuple{"CLIENT_HALT", "MasterVPN rejected server push: unsupported PUSH_UPDATE", MVP_FAILURE_SETTINGS_CHANGED},
+        std::tuple{"CLIENT_HALT", "MasterVPN rejected server push: unsupported PUSH_UPDATE ", MVP_FAILURE_POLICY},
+        std::tuple{"PROXY_ERROR", "MasterVPN proxy unreachable", MVP_FAILURE_PROXY_UNREACHABLE},
+        std::tuple{"PROXY_ERROR", "MasterVPN proxy could not reach the server", MVP_FAILURE_PEER_UNREACHABLE},
+        std::tuple{"PROXY_ERROR", "HTTP proxy status code: 403", MVP_FAILURE_PROXY_REFUSED}}) {
+        mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
+        api::Event event; event.name = name; event.error = event.fatal = true; event.info = info;
+        client.event(event);
+        api::Status closing; closing.error = true; closing.status = name;
+        client.finish_status(closing);
+        CHECK(read(client).failure == static_cast<uint32_t>(expected));
+    }
+    // A timeout names the proxy only while its own connection is pending.
+    for (const bool reached : {false, true}) {
+        mvp_ovpn client; client.snapshot.phase = MVP_RUNNING;
+        send(client, WAIT_PROXY);
+        if (reached) send(client, WAIT);
+        send(client, CONNECTION_TIMEOUT);
+        CHECK(read(client).failure == static_cast<uint32_t>(reached ? MVP_FAILURE_PEER_UNREACHABLE : MVP_FAILURE_PROXY_UNREACHABLE));
     }
     {
         mvp_ovpn client; char small[MVP_FAILURE_REASON_SIZE - 1];

@@ -640,12 +640,16 @@ fn expired_openvpn_profiles_can_still_be_loaded_renamed_and_deleted() {
 #[test]
 fn stored_legacy_source_loads_only_with_the_records_consent() {
     use mastervpn_core::import::parse_import_with;
+    const LEGACY: Consents = Consents {
+        legacy_crypto: true,
+        proxy_basic_auth: false,
+    };
     let fixture = include_str!("../../../../../experiments/openvpn/fixture.ovpn");
     let legacy = format!("cipher AES-256-CBC\n{fixture}");
     let vault = Vault::default();
     let mut store =
         ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
-    let parsed = parse_import_with(legacy.into(), true).unwrap();
+    let parsed = parse_import_with(legacy.into(), LEGACY).unwrap();
     let saved = store.save("Legacy", &parsed, true).unwrap();
     assert!(saved.summary.legacy_crypto);
     assert!(store.load(&saved.id).is_ok());
@@ -665,7 +669,7 @@ fn stored_legacy_source_loads_only_with_the_records_consent() {
     let modern = store
         .save(
             "Modern",
-            &parse_import_with(fixture.to_owned().into(), true).unwrap(),
+            &parse_import_with(fixture.to_owned().into(), LEGACY).unwrap(),
             true,
         )
         .unwrap();
@@ -714,6 +718,77 @@ fn keychain_profiles_remember_and_forget_a_login_that_deletion_removes() {
     assert!(store.remember_login(&session.id, "u", "p").is_err());
     assert!(store.saved_login(&session.id).is_err());
     assert!(store.vault.logins.lock().unwrap().is_empty());
+}
+
+fn proxied(directives: &str, basic: bool) -> ImportedProfile {
+    let source = format!(
+        "{directives}\n{}",
+        include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+            .replace("proto udp", "proto tcp")
+    );
+    let consents = Consents {
+        legacy_crypto: false,
+        proxy_basic_auth: basic,
+    };
+    parse_import_with(source.into(), consents).unwrap()
+}
+
+#[test]
+fn a_proxy_login_is_apart_from_the_servers_and_serves_only_the_proxy_it_was_saved_for() {
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), Vault::default()).unwrap();
+    let proxy = |host: &str| proxied(&format!("http-proxy {host} 3128 auto-nct"), false);
+    let id = store.save("Proxied", &proxy("192.0.2.8"), true).unwrap().id;
+    let (first, second) = ("192.0.2.8:3128", "192.0.2.9:3128");
+    store.remember_login(&id, "vpn-user", "vpn-pass").unwrap();
+    assert!(store.saved_proxy_login(&id, first).unwrap().is_none());
+    store
+        .remember_proxy_login(&id, first, "proxy-user", "proxy-pass")
+        .unwrap();
+    let saved = store.saved_proxy_login(&id, first).unwrap().unwrap();
+    assert_eq!(saved.username.as_str(), "proxy-user");
+    assert_eq!(saved.password.as_str(), "proxy-pass");
+    assert_eq!(
+        store.saved_login(&id).unwrap().unwrap().username.as_str(),
+        "vpn-user"
+    );
+    assert!(store.saved_proxy_login(&id, second).unwrap().is_none());
+
+    // Editing the proxy's address drops it; going back does not restore it.
+    store.update(&id, 1, &proxy("192.0.2.9")).unwrap();
+    store.update(&id, 2, &proxy("192.0.2.8")).unwrap();
+    assert!(store.saved_proxy_login(&id, first).unwrap().is_none());
+    assert!(store.saved_login(&id).unwrap().is_some());
+
+    store
+        .remember_proxy_login(&id, first, "proxy-user", "proxy-pass")
+        .unwrap();
+    store.forget_proxy_login(&id).unwrap();
+    assert_eq!(store.vault.logins.lock().unwrap().len(), 1);
+    store
+        .remember_proxy_login(&id, first, "proxy-user", "proxy-pass")
+        .unwrap();
+    store.delete(&id).unwrap();
+    assert!(store.vault.logins.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_stored_basic_proxy_loads_only_with_the_records_consent() {
+    let vault = Vault::default();
+    let mut store =
+        ProfileStore::new(Connection::open_in_memory().unwrap(), vault.clone()).unwrap();
+    let basic = proxied("http-proxy 192.0.2.8 3128 auto", true);
+    let saved = store.save("Basic", &basic, true).unwrap();
+    assert!(saved.summary.proxy.as_ref().unwrap().basic_auth);
+    assert!(store.load(&saved.id).is_ok());
+    store
+        .db
+        .execute(
+            "UPDATE profiles SET summary = replace(summary, '\"basicAuth\":true', '\"basicAuth\":false') WHERE id = ?1",
+            [&saved.id],
+        )
+        .unwrap();
+    assert!(store.load(&saved.id).is_err());
 }
 
 #[test]

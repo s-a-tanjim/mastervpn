@@ -8,13 +8,16 @@ import {
   NativeSelectOption,
 } from "@/components/ui/native-select";
 import { FormField, HelpText } from "@/components/app/form-field";
+import { OpenVpnAdvancedFields } from "./OpenVpnAdvancedFields";
 
 export function OpenVpnFields({
   settings,
+  legacyCrypto,
   busy,
   onChange,
 }: {
   settings: OpenVpnSettings;
+  legacyCrypto: boolean;
   busy: boolean;
   onChange: (settings: OpenVpnSettings) => void;
 }) {
@@ -46,6 +49,7 @@ export function OpenVpnFields({
                   spellCheck={false}
                   onChange={(event) =>
                     onChange({
+                      ...settings,
                       remotes: settings.remotes.map((r, i) =>
                         i === index
                           ? { ...r, endpoint: event.target.value }
@@ -64,6 +68,7 @@ export function OpenVpnFields({
                   value={remote.transport}
                   onChange={(event) =>
                     onChange({
+                      ...settings,
                       remotes: settings.remotes.map((r, i) =>
                         i === index
                           ? { ...r, transport: event.target.value }
@@ -101,6 +106,7 @@ export function OpenVpnFields({
             aria-label={`Remove server ${index + 1}`}
             onClick={() =>
               onChange({
+                ...settings,
                 remotes: settings.remotes.filter((_, i) => i !== index),
               })
             }
@@ -116,12 +122,20 @@ export function OpenVpnFields({
         disabled={busy || settings.remotes.length >= 8}
         onClick={() =>
           onChange({
+            ...settings,
             remotes: [...settings.remotes, { endpoint: "", transport: "udp" }],
           })
         }
       >
         <Plus /> Add server
       </Button>
+      <OpenVpnAdvancedFields
+        settings={settings.advanced}
+        legacyCrypto={legacyCrypto}
+        servers={settings.remotes.length}
+        busy={busy}
+        onChange={(advanced) => onChange({ ...settings, advanced })}
+      />
       <HelpText>
         The transport must match the provider's server. Importing or editing a
         server does not verify its identity or establish a connection.
