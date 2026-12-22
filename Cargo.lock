@@ -2667,6 +2667,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mastervpn-fuzz-targets"
+version = "0.2.1"
+dependencies = [
+ "base64 0.22.1",
+ "mastervpn-core",
+ "mastervpn-ipc",
+ "mastervpn-pptp",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "mastervpn-ipc"
 version = "0.2.1"
 dependencies = [

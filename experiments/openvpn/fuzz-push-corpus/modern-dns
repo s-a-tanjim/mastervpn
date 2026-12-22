@@ -1,0 +1,1 @@
+PUSH_REPLY,topology subnet,ifconfig 10.8.0.2 255.255.255.0,dns server 0 address 10.8.0.1 fd00::1,protocol-flags cc-exit dyn-tls-crypt tls-ekm aead-epoch

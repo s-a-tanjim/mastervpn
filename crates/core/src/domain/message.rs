@@ -183,7 +183,9 @@ pub fn inspect_answer(query: &Query, message: &[u8]) -> Result<Answer, MessageEr
         let start = offset;
         let (record, next) = read_record(message, offset)?;
         if index >= authority && record.kind == TYPE_OPT {
-            if additional_opt.is_some() {
+            // The root owner (RFC 6891) also lets `without_records` copy the
+            // record: a compressed owner would point elsewhere in its answer.
+            if additional_opt.is_some() || message[start] != 0 {
                 return Err(MessageError::Malformed);
             }
             additional_opt = Some((start, next));
@@ -789,6 +791,13 @@ mod tests {
         assert_eq!(u16_at(&rebuilt, 6).unwrap(), 2);
         assert_eq!(u16_at(&rebuilt, 10).unwrap(), 1);
         assert_eq!(&rebuilt[..4], &reply[..4]);
+        // An OPT record whose owner is a pointer would point into other data.
+        let opt = reply.len() - 11;
+        reply.splice(opt..=opt, QUESTION_POINTER);
+        assert_eq!(
+            inspect_answer(&parsed, &reply),
+            Err(MessageError::Malformed)
+        );
     }
 
     #[test]

@@ -1,0 +1,63 @@
+//! The parsers that read untrusted bytes, each as one function from bytes to
+//! "accepted". A function panics when the parser breaks its contract, so the
+//! same body serves libFuzzer (`fuzz/fuzz_targets`) and the corpus replay
+//! (`tests/replay.rs`). Functions enter where an attacker's bytes do, not at
+//! a helper below.
+mod dns;
+mod input;
+mod ipc;
+mod openvpn_engine;
+mod pptp;
+mod profiles;
+mod vici;
+
+pub use dns::{dns_answer, dns_query};
+pub use ipc::{ipc_reply, ipc_request};
+pub use openvpn_engine::{openvpn_records, openvpn_tun_offer};
+pub use pptp::{pptp_control, pptp_packet, pptp_session};
+pub use profiles::{
+    certificate_der, certificate_pem, openvpn_profile, remote_access_profile, wireguard_profile,
+};
+pub use vici::vici_packet;
+
+/// One fuzz target. Its name is that of its binary, its corpus and its
+/// regressions.
+pub struct Target {
+    pub name: &'static str,
+    /// The longest input worth generating: one byte past the parser's own
+    /// bound where it has one, so refusal is exercised too.
+    pub max_len: usize,
+    pub run: fn(&[u8]) -> bool,
+}
+
+macro_rules! targets {
+    ($($name:ident: $max_len:expr,)*) => {
+        pub const TARGETS: &[Target] = &[$(Target {
+            name: stringify!($name),
+            max_len: $max_len,
+            run: $name,
+        }),*];
+    };
+}
+
+const PROFILE: usize = mastervpn_core::config::MAX_PROFILE_BYTES + 1;
+const MATERIAL: usize = 16 * 1024 + 1;
+const DNS: usize = mastervpn_core::domain::message::MAX_MESSAGE + 1;
+
+targets! {
+    certificate_der: MATERIAL,
+    certificate_pem: MATERIAL,
+    dns_answer: DNS,
+    dns_query: DNS,
+    ipc_reply: 4 + mastervpn_ipc::frame::MAX_LOG_BYTES + 1,
+    ipc_request: 4 + mastervpn_ipc::frame::MAX_MESSAGE_BYTES + 1,
+    openvpn_profile: PROFILE,
+    openvpn_records: 1100,
+    openvpn_tun_offer: 16 * 1024,
+    pptp_control: 4096,
+    pptp_packet: 2100,
+    pptp_session: 8192,
+    remote_access_profile: PROFILE,
+    vici_packet: mastervpn_core::remote_access::vici::MAX_PACKET + 1,
+    wireguard_profile: PROFILE,
+}

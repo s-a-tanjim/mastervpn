@@ -46,9 +46,9 @@ A JSON document, written by **Add IKEv2, L2TP or PPTP** in the import dialog; st
 ```
 
 - `protocol` is `IKEv2`, `L2TP` (adds `"l2tp": { "psk": "…" }`) or `PPTP`. Usernames and passwords are entered at Connect, never stored here.
-- IKEv2 authenticates the server by certificate (with EAP-MSCHAPv2 or a client certificate), or both sides by pre-shared key. `remoteId` defaults to the server name; one starting with `%` or containing `*` is refused. With `caCertificates`, only those authorities vouch; without, the system's.
+- IKEv2 authenticates the server by certificate (with EAP-MSCHAPv2 or a client certificate), or both sides by pre-shared key. `remoteId` defaults to the server name; `%any`, wildcards, address networks and ranges, and typed or hexadecimal forms that can hide one (`{1}:`, `fqdn:#…`) are refused. With `caCertificates`, only those authorities vouch; without, the system's.
 - L2TP and PPTP need an IPv4 server and carry IPv4 only; selected IPv6 is blocked. PPP uses MS-CHAPv2 only. PPTP requires 128-bit MPPE, is tagged **Insecure**, and needs the legacy-crypto consent.
-- `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST and null are always refused. It covers only proposals MasterVPN writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
+- `legacyCrypto` (consent at import) adds 3DES and MODP-1024. DES, MODP-768 and below, Blowfish, CAST, MD5, null and any algorithm the app does not list are always refused. It covers only proposals MasterVPN writes (Linux, IKEv2 on macOS); Windows and macOS L2TP choose their own and may use 3DES, SHA-1 and MODP-1024.
 
 `RemoteAccessProfile::unsupported_on` (`crates/core/src/remote_access/mod.rs`) decides what each platform runs; the desktop tags the rest **Unavailable** and the controller refuses them.
 

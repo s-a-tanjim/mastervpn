@@ -207,7 +207,7 @@ fn identities_are_printable_and_default_to_the_server() {
     assert_eq!(parse(&value).unwrap().remote_identity(), "vpn.example.com");
     value["ikev2"]["remoteId"] = json!("CN=gateway");
     assert_eq!(parse(&value).unwrap().remote_identity(), "CN=gateway");
-    for bad in ["a\"b", "a\\b", "a\nb", ""] {
+    for bad in ["a\"b", "a\\b", "a\nb", "a\u{202e}b", ""] {
         value["ikev2"]["remoteId"] = json!(bad);
         assert!(parse(&value).is_err(), "{bad:?}");
     }
@@ -216,7 +216,24 @@ fn identities_are_printable_and_default_to_the_server() {
 #[test]
 fn the_server_id_names_one_server() {
     let mut value = document("IKEv2");
-    for refused in ["%any", "%any6", "*.example.com", "CN=*"] {
+    for refused in [
+        "%any",
+        "%any6",
+        "*.example.com",
+        "CN=*",
+        "0.0.0.0",
+        "::",
+        "0::0",
+        "{0}:any",
+        "{4}:#00000000",
+        "fqdn:#2a",
+        "IPv4Net:192.0.2.0/24",
+        "ipv6range:2001:db8::1-2001:db8::9",
+        "192.0.2.0/24",
+        "0.0.0.0/0",
+        "192.0.2.1-192.0.2.9",
+        "2001:db8::/32",
+    ] {
         value["ikev2"]["remoteId"] = json!(refused);
         assert!(message(&value).contains("server ID"), "{refused}");
     }
@@ -225,6 +242,9 @@ fn the_server_id_names_one_server() {
         "@vpn.example.com",
         "C=CH, O=Org, CN=vpn.example.com",
         "192.0.2.1",
+        "2001:db8::1",
+        "vpn-1.example.com",
+        "C=CH, O=Org/Unit, CN=192.0.2.1",
     ] {
         value["ikev2"]["remoteId"] = json!(accepted);
         assert_eq!(parse(&value).unwrap().remote_identity(), accepted);
@@ -233,6 +253,32 @@ fn the_server_id_names_one_server() {
     value["ikev2"]["remoteId"] = json!("vpn.example.com");
     value["ikev2"]["localId"] = json!("%any");
     assert!(parse(&value).is_ok());
+}
+
+#[test]
+fn oversized_profiles_are_refused_before_and_after_normalization() {
+    let sswan = json!({ "type": "ikev2-eap", "remote": { "addr": "vpn.example.com" } });
+    assert!(from_sswan(&sswan.to_string()).is_ok());
+    let padded = format!("{sswan}{}", " ".repeat(MAX_PROFILE_BYTES));
+    assert!(from_sswan(&padded).is_err());
+    // A document that did not come from text is bounded in its stored form.
+    let mut value = document("IKEv2");
+    let pem = format!("{CA}{}", "\n".repeat(MAX_PROFILE_BYTES / 2));
+    value["ikev2"]["caCertificates"] = json!([pem]);
+    let document: Document = serde_json::from_value(value).unwrap();
+    assert!(RemoteAccessProfile::from_document(document, false).is_err());
+}
+
+#[test]
+fn refusals_do_not_echo_the_profile() {
+    let mut value = document("IKEv2");
+    value["dnsServers"] = json!(["private-sentinel"]);
+    assert!(!message(&value).contains("sentinel"));
+    value["dnsServers"] = json!([]);
+    for proposal in ["PRIVATE-sentinel", "sentinel-sha256"] {
+        value["ikev2"]["ikeProposals"] = json!([proposal]);
+        assert!(!message(&value).contains("sentinel"));
+    }
 }
 
 #[test]
@@ -279,9 +325,23 @@ fn proposals_default_per_protocol_and_legacy_needs_consent() {
         "aes128",
         "des-sha1-modp2048",
         "aes128--sha1",
+        "null-sha256-modp2048",
+        "aes256gmac-sha256-modp2048",
+        "blowfish256-sha256-modp2048",
+        "cast128-sha256-modp2048",
+        "aes256-md5-modp2048",
+        "aes256-sha256-prfmd5-modp2048",
+        "aes256-sha256-modpnull",
+        "aes256-sha256-modp768",
+        "aes256-sha256-ecp192",
+        "aes256-sha256-unknown",
     ] {
         custom["ikev2"]["ikeProposals"] = json!([bad]);
-        assert!(parse(&custom).is_err(), "{bad}");
+        let source = Zeroizing::new(custom.to_string());
+        assert!(
+            RemoteAccessProfile::parse_with(source, true).is_err(),
+            "{bad}"
+        );
     }
 
     custom["ikev2"]["ikeProposals"] = json!(["aes128-sha1-modp1024"]);

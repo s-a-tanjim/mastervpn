@@ -20,6 +20,16 @@ impl crate::model::AuthenticationPrompt {
     }
 }
 
+/// Whether text from a profile or a server can be shown as one line that reads
+/// as written: no control characters, line separators or bidirectional
+/// controls.
+pub fn displayable(text: &str) -> bool {
+    !text.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
 #[derive(Debug, PartialEq, Eq, Error)]
 #[error("The authentication prompt is malformed or unsupported.")]
 pub struct ChallengeError;
@@ -34,9 +44,7 @@ pub struct Challenge {
 
 impl Challenge {
     pub fn new(prompt: &str, echo: bool, response_required: bool) -> Result<Self, ChallengeError> {
-        if prompt.is_empty() || prompt.len() > 1024 || prompt.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        }) {
+        if prompt.is_empty() || prompt.len() > 1024 || !displayable(prompt) {
             return Err(ChallengeError);
         }
         Ok(Self {

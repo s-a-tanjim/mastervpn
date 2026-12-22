@@ -11,6 +11,7 @@ use crate::wireguard::{
 };
 use std::{
     ffi::OsStr,
+    io::Read,
     net::IpAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -173,10 +174,13 @@ pub(super) fn classify_exit(code: Option<i32>) -> FailureCode {
     }
 }
 
+/// The start of pppd's log. It quotes the server, in any bytes.
 fn read_log(dir: &Path) -> String {
-    let mut log = std::fs::read_to_string(dir.join("ppp.log")).unwrap_or_default();
-    log.truncate(64 * 1024);
-    log
+    let mut log = Vec::new();
+    if let Ok(file) = std::fs::File::open(dir.join("ppp.log")) {
+        let _ = file.take(64 * 1024).read_to_end(&mut log);
+    }
+    String::from_utf8_lossy(&log).into_owned()
 }
 
 /// Whether pppd's log in the session directory shows a refused login.

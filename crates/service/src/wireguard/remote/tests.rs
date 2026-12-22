@@ -575,6 +575,12 @@ fn failures_are_classified_from_logs_and_exit_codes() {
     assert!(!ppp::login_rejected(&directory.path));
     std::fs::write(&log, "MS-CHAP authentication failed: Access denied\n").unwrap();
     assert!(ppp::login_rejected(&directory.path));
+    // The log quotes the server: any bytes, any length.
+    let mut hostile = b"MS-CHAP authentication failed: \xff\xfe".to_vec();
+    hostile.resize(64 * 1024 - 1, b'x');
+    hostile.extend_from_slice("\u{e9}".repeat(1024).as_bytes());
+    std::fs::write(&log, hostile).unwrap();
+    assert!(ppp::login_rejected(&directory.path));
     // A successful login is not a rejection.
     assert_eq!(
         ppp::classify_log("MS-CHAP authentication succeeded: Access granted"),

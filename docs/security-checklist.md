@@ -56,7 +56,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 - **INP-2** Import executes nothing, opens no path named in the file and resolves no name. Hooks, scripts, plugins, management interfaces and nested configurations are refused.
 - **INP-3** Errors do not echo input. Names and prompts shown in the window, tray or logs are length-bounded and free of control and bidirectional characters.
 - **INP-4** An edit revalidates the whole profile. Review tokens are single-use and expire. A consent (legacy crypto, DNS lookup) covers only the profile revision it was given for; the standing lookup approval (APP-6) covers its server names instead. The desktop shows the DNS-lookup consent ticked; clearing it blocks Connect.
-- **INP-5** Parsers of attacker-reachable bytes (profiles, IPC frames, DNS messages, pushed options, helper reports) cannot panic and have malformed-input tests.
+- **INP-5** Parsers of attacker-reachable bytes cannot panic, loop or allocate without bound. IPC frames, profiles, certificates and keys, DNS messages, pushed options, engine records, VICI packets and PPTP each have a fuzz target whose corpus and regressions the ordinary tests replay ([Fuzzing](development.md#fuzzing)); reports and logs of helpers (pppd, charon, wg) have malformed-input tests. A parser added here gets a target.
 
 ## 5. Hostile server
 
@@ -69,7 +69,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 ## 6. Server identity and cryptography
 
 - **CRY-1** Each protocol proves the server before any credential or traffic is sent, as in the table below. No setting skips it.
-- **CRY-2** Always refused: null ciphers, DES, Blowfish, CAST, MD5, MODP-768 and below, compression, TLS below 1.2, PPP sign-in weaker than MS-CHAPv2. Only with stored per-profile consent and a tag: AES-CBC and SHA-1 (OpenVPN), 3DES and MODP-1024 (IPsec), MPPE (PPTP).
+- **CRY-2** Always refused: null ciphers, DES, Blowfish, CAST, MD5, MODP-768 and below, IPsec algorithms outside the app's list, compression, TLS below 1.2, PPP sign-in weaker than MS-CHAPv2. Only with stored per-profile consent and a tag: AES-CBC and SHA-1 (OpenVPN), 3DES and MODP-1024 (IPsec), MPPE (PPTP).
 - **CRY-3** Credentials go only to the proven, pinned server.
 - **CRY-4** The endpoint is pinned for the session: at most one lookup, only with approval, before protection and without search domains; the same address on every retry. Approval is given per connection, or stands for the one auto-connect profile until it is dropped (APP-6).
 - **CRY-5** Certificates are checked at connection time (chain, dates, usage, name). Authorities given in a profile replace the system's for that profile.
@@ -79,7 +79,7 @@ Look in `crates/core/src` (`import.rs`, `wireguard.rs`, `openvpn/`, `remote_acce
 | --- | --- | --- |
 | WireGuard | peer public key | hooks (`PreUp` to `PostDown`), `SaveConfig` |
 | OpenVPN | CA chain with `remote-cert-tls server` or the server EKU, plus `verify-x509-name` when given | static-key mode, `cipher none`, `auth none`, scripts, plugins, management interface |
-| IKEv2 | certificate matching the server name or `remoteId`, or a mutual pre-shared key | `%any` or wildcard IDs; EAP without a server certificate |
+| IKEv2 | certificate matching the server name or `remoteId`, or a mutual pre-shared key | `%any`, wildcard, network or range IDs, or a form that can hide one; EAP without a server certificate |
 | L2TP/IPsec | IPsec pre-shared key or certificate | L2TP outside the SA; PAP, CHAP, MS-CHAPv1 |
 | PPTP | nothing beyond MS-CHAPv2, so consent and the **Insecure** tag, always | MPPE below 128-bit or off |
 | TLS-based, not built (SSTP, OpenConnect family, SoftEther, Trojan, VLESS) | TLS certificate for the server name against system or profile authorities, or a pinned key | any "skip verification" switch; running programs or scripts the server sends |

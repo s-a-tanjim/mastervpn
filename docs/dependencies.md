@@ -19,6 +19,8 @@ Output paths must be new; existing files are refused. Output is sorted and repea
 | Frontend | npm lockfile SBOM | Includes development packages, not only shipped JavaScript |
 | OpenVPN | `experiments/openvpn/Cargo.lock` and the pinned Core archive | Native libraries inside Core are not listed |
 
+`fuzz/Cargo.lock` has no inventory: it adds `libfuzzer-sys` 0.4.13 (MIT or Apache-2.0, and NCSA) and `arbitrary` 1.5.0 (MIT or Apache-2.0) to the workspace's crates, and nothing from it ships.
+
 What the inventories are not:
 
 - Not a list of code in a binary. Cargo's workspace resolution unifies features, and build dependencies and macros may not ship.

@@ -43,5 +43,5 @@ Stated only here:
 
 ## Not yet qualified
 
-- Fuzzing covers only OpenVPN Core's profile parser ([OpenVPN engine](linux-controller.md#openvpn-engine)). IPC frames, the Rust profile and certificate parsers and server-pushed options are not fuzzed.
+- The service's readers of helper reports (pppd and charon hooks, their logs, `wg` output) have malformed-input tests but no [fuzz target](development.md#fuzzing). CI fuzzes only the two C++ targets; the Rust targets' inputs are replayed there and fuzzed by hand.
 - Per system: [Linux](linux-controller.md#system-qualification-on-2026-12-11), [Windows](windows.md#what-must-be-proven), [macOS](macos.md#must-still-be-proven-on-a-real-mac), [IKEv2, L2TP and PPTP](remote-access.md).

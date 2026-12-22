@@ -13,6 +13,7 @@ pub mod vici;
 pub use sswan::from_sswan;
 
 use crate::{
+    authentication::displayable,
     config::{ImportError, MAX_PROFILE_BYTES},
     model::{ProfileSummary, Protocol, RemoteAccessSettings, RoutingMode},
 };
@@ -52,9 +53,27 @@ pub const L2TP_ESP_PROPOSALS: &[&str] = &["aes256-sha1", "aes128-sha1"];
 pub const LEGACY_PROPOSALS: &[&str] = &["aes256-sha1-modp1024", "3des-sha1-modp1024"];
 pub const LEGACY_ESP_PROPOSALS: &[&str] = &["3des-sha1"];
 /// Algorithm names that need the user's consent when a profile lists them.
-const LEGACY_ALGORITHMS: &[&str] = &["modp768", "modp1024", "3des", "md5"];
-/// Never accepted, even with consent.
-const REFUSED_ALGORITHMS: &[&str] = &["des", "null", "blowfish", "cast", "modp512"];
+const LEGACY_ALGORITHMS: &[&str] = &["modp1024", "modp1024s160", "3des"];
+/// strongSwan's names for the algorithms a profile may list without consent.
+/// Any other name is refused, even with consent: strongSwan also knows null
+/// ciphers (`null`, `aes256gmac`), key exchange without a secret (`modpnull`)
+/// and broken algorithms.
+#[rustfmt::skip]
+const ALGORITHMS: &[&str] = &[
+    "aes", "aes128", "aes192", "aes256", "aes128ctr", "aes192ctr", "aes256ctr",
+    "aes128ccm8", "aes128ccm64", "aes128ccm12", "aes128ccm96", "aes128ccm16", "aes128ccm128", "aes128ccm",
+    "aes192ccm8", "aes192ccm64", "aes192ccm12", "aes192ccm96", "aes192ccm16", "aes192ccm128", "aes192ccm",
+    "aes256ccm8", "aes256ccm64", "aes256ccm12", "aes256ccm96", "aes256ccm16", "aes256ccm128", "aes256ccm",
+    "aes128gcm8", "aes128gcm64", "aes128gcm12", "aes128gcm96", "aes128gcm16", "aes128gcm128", "aes128gcm",
+    "aes192gcm8", "aes192gcm64", "aes192gcm12", "aes192gcm96", "aes192gcm16", "aes192gcm128", "aes192gcm",
+    "aes256gcm8", "aes256gcm64", "aes256gcm12", "aes256gcm96", "aes256gcm16", "aes256gcm128", "aes256gcm",
+    "chacha20poly1305", "camellia", "camellia128", "camellia192", "camellia256",
+    "sha", "sha1", "sha256", "sha384", "sha512", "aesxcbc", "aescmac",
+    "prfsha1", "prfsha256", "prfsha384", "prfsha512", "prfaesxcbc", "prfaescmac",
+    "modp1536", "modp2048", "modp3072", "modp4096", "modp6144", "modp8192", "modp2048s224", "modp2048s256",
+    "ecp224", "ecp256", "ecp384", "ecp521", "ecp224bp", "ecp256bp", "ecp384bp", "ecp512bp",
+    "curve25519", "x25519", "curve448", "x448", "esn", "noesn",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemoteProtocol {
@@ -270,9 +289,9 @@ impl RemoteAccessProfile {
             let address: IpAddr = value
                 .trim()
                 .parse()
-                .map_err(|_| error(format!("DNS server {value:?} is not an IP address.")))?;
+                .map_err(|_| error("Enter each DNS server as an IP address."))?;
             if !usable_dns(address) || (address.is_ipv6() && !protocol.carries_ipv6()) {
-                return Err(error(format!("DNS server {address} cannot be used.")));
+                return Err(error("A DNS server has an address the VPN cannot carry."));
             }
             if !dns_servers.contains(&address) {
                 dns_servers.push(address);
@@ -408,6 +427,10 @@ impl RemoteAccessProfile {
             serde_json::to_string_pretty(&document)
                 .map_err(|_| error("Profile encoding failed."))?,
         );
+        // The stored form must stay readable: it can be longer than the import.
+        if source.len() > MAX_PROFILE_BYTES {
+            return Err(error("The profile is too large."));
+        }
         Ok(Self {
             source,
             document,
@@ -633,7 +656,8 @@ fn usable_dns(address: IpAddr) -> bool {
 fn check_identity(id: &str) -> Result<(), ImportError> {
     if id.is_empty()
         || id.len() > MAX_IDENTITY_BYTES
-        || id.chars().any(|c| c.is_control() || c == '"' || c == '\\')
+        || !displayable(id)
+        || id.contains(['"', '\\'])
     {
         return Err(error(
             "An IKEv2 identity must be printable text without quotes or backslashes.",
@@ -642,10 +666,25 @@ fn check_identity(id: &str) -> Result<(), ImportError> {
     Ok(())
 }
 
-/// The server must prove one identity: strongSwan's `%any` and wildcards
-/// would accept any certificate the authorities vouch for.
+/// The server must prove one identity. strongSwan reads several forms as many
+/// identities, or as any, and would then accept every certificate the
+/// authorities vouch for (`identification_create_from_string`): `%any`, the
+/// unspecified addresses, wildcards, and address networks and ranges. A
+/// numeric type (`{1}:`) or a hexadecimal value (`fqdn:#2a`) can hide one.
 fn check_remote_identity(id: &str) -> Result<(), ImportError> {
-    if id.starts_with('%') || id.contains('*') {
+    let id = id.trim().to_ascii_lowercase();
+    let several = ["ipv4net:", "ipv6net:", "ipv4range:", "ipv6range:"];
+    if id.starts_with(['%', '{'])
+        || id.contains('*')
+        || id.contains(":#")
+        || several.iter().any(|prefix| id.starts_with(prefix))
+        || id
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_unspecified())
+        || id
+            .split_once(['/', '-'])
+            .is_some_and(|(address, _)| address.parse::<IpAddr>().is_ok())
+    {
         return Err(error(
             "Set the server ID to the server's name, address or certificate subject.",
         ));
@@ -685,18 +724,17 @@ fn check_proposals(
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
             })
         {
-            return Err(error(format!(
-                "Proposal {proposal:?} is not in strongSwan's form, such as aes256gcm16-prfsha256-ecp256."
-            )));
+            return Err(error(
+                "Write each proposal in strongSwan's form, such as aes256gcm16-prfsha256-ecp256.",
+            ));
         }
         for token in tokens {
-            if REFUSED_ALGORITHMS.contains(&token) {
-                return Err(error(format!("Algorithm {token} is not accepted.")));
-            }
-            if let Some(&name) = LEGACY_ALGORITHMS.iter().find(|&&name| name == token)
-                && !legacy.contains(&name)
-            {
-                legacy.push(name);
+            if let Some(&name) = LEGACY_ALGORITHMS.iter().find(|&&name| name == token) {
+                if !legacy.contains(&name) {
+                    legacy.push(name);
+                }
+            } else if !ALGORITHMS.contains(&token) {
+                return Err(error("A proposal names an algorithm that is not accepted."));
             }
         }
     }

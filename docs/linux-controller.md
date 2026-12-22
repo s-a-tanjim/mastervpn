@@ -235,7 +235,7 @@ cmake --build target/openvpn --parallel 2
 ctest --test-dir target/openvpn --output-on-failure
 ```
 
-Sanitizers: a separate build with `-DMVP_OVPN_RUST_TEST=OFF` and `-fsanitize=address,undefined`. Fuzzing: `-DMVP_OVPN_FUZZ=ON` with Clang. Linking the controller: [package guide](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone).
+Sanitizers: a separate build with `-DMVP_OVPN_RUST_TEST=OFF` and `-fsanitize=address,undefined`. Fuzzing: `-DMVP_OVPN_FUZZ=ON` with Clang builds `openvpn_profile_fuzz` (Core's profile parser) and `openvpn_push_fuzz` (`push_policy.hpp`, seeds in `fuzz-push-corpus`); CTest runs mutations of their seeds with any compiler. Linking the controller: [package guide](../packaging/linux/README.md#networking-controller-in-mastervpn-or-mastervpn-controller-alone).
 
 License: Core is MPL-2.0 or AGPL-3.0 with an OpenSSL exception ([LICENSE.md](https://github.com/OpenVPN/openvpn3/blob/4f3bdef73245d4ee9e8216c5d65baccc9568f6ef/LICENSE.md)); keep its notices.
 

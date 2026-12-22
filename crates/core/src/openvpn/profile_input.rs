@@ -1,4 +1,5 @@
 use super::*;
+use crate::authentication::displayable;
 use std::net::IpAddr;
 
 /// Directives that are accepted and dropped from the normalized profile. Each
@@ -163,6 +164,7 @@ pub(super) fn parse(
                 (1..=2).contains(&args.len())
                     && !args[0].is_empty()
                     && args[0].len() <= 256
+                    && displayable(&args[0])
                     && args.get(1).is_none_or(|kind| {
                         matches!(kind.as_str(), "subject" | "name" | "name-prefix")
                     })

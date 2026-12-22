@@ -153,11 +153,10 @@ impl DomainPattern {
             return Err(DomainError::InvalidPattern);
         }
         let rest = rest.strip_suffix('.').unwrap_or(rest);
-        if rest.parse::<IpAddr>().is_ok() {
-            return Err(DomainError::InvalidPattern);
-        }
         let name = idna::domain_to_ascii_strict(rest).map_err(|_| DomainError::InvalidPattern)?;
-        if !valid_ascii_name(&name) {
+        // The mapping also drops invisible characters, which can uncover an
+        // address.
+        if !valid_ascii_name(&name) || name.parse::<IpAddr>().is_ok() {
             return Err(DomainError::InvalidPattern);
         }
         if !name.contains('.') && !(brand && BRAND_TOP_LEVEL.binary_search(&name.as_str()).is_ok())
@@ -1033,6 +1032,7 @@ mod tests {
             ("www.*.example.com", DomainError::InvalidPattern),
             ("**.example.com", DomainError::InvalidPattern),
             ("10.0.0.1", DomainError::InvalidPattern),
+            ("10.0.0.1\u{feff}", DomainError::InvalidPattern),
             ("::1", DomainError::InvalidPattern),
             ("https://example.com/path", DomainError::InvalidPattern),
             ("exa mple.com", DomainError::InvalidPattern),

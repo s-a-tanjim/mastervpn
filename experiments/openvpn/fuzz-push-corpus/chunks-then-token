@@ -1,0 +1,3 @@
+PUSH_REPLY,topology subnet,ifconfig 10.8.0.2 255.255.255.0,push-continuation 2
+PUSH_REPLY,route 10.0.0.0 255.0.0.0,push-continuation 1
+PUSH_REPLY,auth-token second,auth-token-user dXNlcg==

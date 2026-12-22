@@ -2,7 +2,7 @@
 //! apps), turned into a MasterVPN document. Only username/password IKEv2
 //! profiles map onto this app's model; the rest are refused with a reason.
 use super::{Document, FORMAT, Ikev2Auth, Ikev2Document, RemoteProtocol, VERSION};
-use crate::config::ImportError;
+use crate::config::{ImportError, MAX_PROFILE_BYTES};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -63,6 +63,9 @@ fn list(value: Option<String>) -> Vec<String> {
 /// A canonical MasterVPN document from `.sswan` JSON. The result still goes
 /// through [`super::RemoteAccessProfile::from_document`].
 pub fn from_sswan(text: &str) -> Result<Document, ImportError> {
+    if text.len() > MAX_PROFILE_BYTES {
+        return Err(error("The profile is too large."));
+    }
     let sswan: Sswan = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| error("This is not a strongSwan .sswan profile."))?;
     match sswan.kind.as_str() {

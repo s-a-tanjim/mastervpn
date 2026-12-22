@@ -372,6 +372,8 @@ fn verify_x509_name_is_kept_beside_the_certificate_type_check() {
     for line in [
         "verify-x509-name",
         "verify-x509-name \"\"",
+        "verify-x509-name \"vpn\u{202e}example\" name",
+        "verify-x509-name \"vpn\texample\" name",
         "verify-x509-name opengw.net cn",
         "verify-x509-name opengw.net name extra",
         "verify-x509-name opengw.net name\nverify-x509-name other name",

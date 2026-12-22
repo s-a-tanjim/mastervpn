@@ -45,6 +45,20 @@ pub enum ClientError {
     RateLimited,
 }
 
+/// Reads the controller's answer to request `request_id`: one frame of at most
+/// `limit` bytes, in this protocol version.
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
+pub async fn read_reply(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    limit: usize,
+    request_id: u64,
+) -> Result<Reply, ClientError> {
+    let response = crate::frame::read_bounded(stream, limit)
+        .await
+        .map_err(|_| ClientError::InvalidResponse)?;
+    validate_response(response, request_id)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 fn validate_response(response: Response, request_id: u64) -> Result<Reply, ClientError> {
     if response.protocol_version != PROTOCOL_VERSION {
@@ -156,10 +170,7 @@ async fn exchange(command: Command) -> Result<Reply, ClientError> {
             frame::write(&mut stream, &request)
                 .await
                 .map_err(|_| ClientError::InvalidResponse)?;
-            let response = frame::read_bounded(&mut stream, limit)
-                .await
-                .map_err(|_| ClientError::InvalidResponse)?;
-            validate_response(response, request.request_id)
+            read_reply(&mut stream, limit, request.request_id).await
         })
         .await
         .map_err(|_| ClientError::Timeout)?
@@ -305,10 +316,7 @@ mod windows {
             frame::write(&mut pipe, &request)
                 .await
                 .map_err(|_| ClientError::InvalidResponse)?;
-            let response = frame::read_bounded(&mut pipe, limit)
-                .await
-                .map_err(|_| ClientError::InvalidResponse)?;
-            validate_response(response, request.request_id)
+            read_reply(&mut pipe, limit, request.request_id).await
         })
         .await
         .map_err(|_| ClientError::Timeout)?
