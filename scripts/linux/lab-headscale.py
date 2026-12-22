@@ -3,7 +3,9 @@
 
 Run as root in a disposable VM that runs no tailscaled of its own:
 
-    lab-headscale.py up                    start everything, state in /var/tmp/other-vpn-lab
+    lab-headscale.py up [--firewall MODE]  start everything, state in /var/tmp/other-vpn-lab;
+                                           MODE is how the client's Tailscale writes its
+                                           firewall rules: iptables (default) or nftables
     lab-headscale.py dns split|override    the tailnet's DNS answers its own names, or every name
     lab-headscale.py down                  stop everything and remove what was added
 
@@ -14,8 +16,8 @@ Tailscale, pinned by version and checksum, unless they are in the state folder.
 
 Topology (documentation ranges, so nothing counts as a local network):
   main, the client: tailscaled, MasterVPN; ovc0 198.51.100.1
-    --ovc0/ovc1-- ovnet  198.51.100.2: headscale, the WireGuard server (10.200.0.2:
-                         page and DNS), and the "internet" 203.0.113.10
+    --ovc0/ovc1-- ovnet  198.51.100.2: headscale, STUN, the WireGuard server
+                         (10.200.0.2: page and DNS), and the "internet" 203.0.113.10
     --ovs0/ovs1-- ovpeer 198.51.100.6: the second tailnet node, with the subnet
                          192.0.2.0/25 (page and DNS on 192.0.2.53) and an exit node;
                          also the plain WireGuard peer for wglab0 (192.0.2.129)
@@ -59,6 +61,22 @@ SUBNET = "192.0.2.0/25"
 TUNNEL_NAME, PEER_NAME, CORP_NAME, PLAIN_NAME = (
     "probe.mastervpn.test", "ovpeer.tail.test", "app.corp.test", "app.plain.test")
 CLIENT_SOCKET = STATE / "client.sock"
+# YAML by hand: headscale wants the region's key as a number, which JSON has not.
+# Nothing answers as a relay; the network check needs only STUN.
+DERP_MAP = """regions:
+  900:
+    regionid: 900
+    regioncode: lab
+    regionname: Lab
+    nodes:
+      - name: lab
+        regionid: 900
+        hostname: derp.lab.test
+        ipv4: 198.51.100.2
+        stunport: 3478
+        stunonly: false
+        derpport: 8443
+"""
 
 
 def run(*command, stdin=None, check=True, timeout=60):
@@ -68,15 +86,15 @@ def run(*command, stdin=None, check=True, timeout=60):
     return result.stdout.strip()
 
 
-def spawn(name, *command, netns=None):
+def spawn(name, *command, netns=None, environment=None):
     """A background program; `down` stops it by its recorded process group."""
     # Without the system bus: a tailscaled in a namespace would set the DNS of
     # whichever link of the VM has its interface's index.
     prefix = ["ip", "netns", "exec", netns, "sh", "-ec", 'mount -t tmpfs tmpfs /run/dbus; exec "$@"', "sh"] if netns else []
-    environment = {**os.environ, "TS_NO_LOGS_NO_SUPPORT": "true"}
     with (STATE / f"{name}.log").open("ab") as log:
         process = subprocess.Popen(prefix + [str(part) for part in command], stdin=subprocess.DEVNULL,
-                                   stdout=log, stderr=log, env=environment, start_new_session=True)
+                                   stdout=log, stderr=log, env={**os.environ, **(environment or {})},
+                                   start_new_session=True)
     start = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
     (STATE / f"{name}.pid").write_text(f"{process.pid} {start}")
 
@@ -160,7 +178,7 @@ def write_config(mode):
         "grpc_listen_addr": "127.0.0.1:0", "unix_socket": f"{STATE}/headscale.sock", "unix_socket_permission": "0700",
         "noise": {"private_key_path": f"{STATE}/noise.key"},
         "prefixes": {"v4": "100.64.0.0/10", "v6": "fd7a:115c:a1e0::/48", "allocation": "sequential"},
-        "derp": {"server": {"enabled": False}, "urls": [], "paths": [f"{STATE}/derp.json"], "auto_update_enabled": False},
+        "derp": {"server": {"enabled": False}, "urls": [], "paths": [f"{STATE}/derp.yaml"], "auto_update_enabled": False},
         "disable_check_updates": True, "logtail": {"enabled": False},
         "database": {"type": "sqlite", "sqlite": {"path": f"{STATE}/headscale.db"}},
         "policy": {"mode": "file", "path": f"{STATE}/policy.json"},
@@ -169,10 +187,7 @@ def write_config(mode):
     }
     # JSON is YAML too.
     (STATE / "headscale.json").write_text(json.dumps(config))
-    (STATE / "derp.json").write_text(json.dumps({"regions": {900: {
-        "regionid": 900, "regioncode": "lab", "regionname": "Lab", "nodes": [{
-            "name": "lab", "regionid": 900, "hostname": "derp.lab.test", "ipv4": "198.51.100.2",
-            "stunport": -1, "stunonly": False, "derpport": 8443}]}}}))
+    (STATE / "derp.yaml").write_text(DERP_MAP)
     (STATE / "policy.json").write_text(json.dumps({
         "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
         "autoApprovers": {"routes": {SUBNET: ["lab@"]}, "exitNode": ["lab@"]}}))
@@ -271,16 +286,24 @@ def write_private(name, text):
         file.write(text)
 
 
+def start_tailscaled(name):
+    environment = {"TS_NO_LOGS_NO_SUPPORT": "true"}
+    if name == "client":
+        environment["TS_DEBUG_FIREWALL_MODE"] = (STATE / "firewall-mode").read_text()
+    spawn(name, STATE / "tailscaled", f"--statedir={STATE / name}", f"--socket={STATE / name}.sock",
+          "--tun=tailscale0", "--no-logs-no-support", netns="ovpeer" if name == "peer" else None,
+          environment=environment)
+    until(f"{name} tailscaled", (STATE / f"{name}.sock").exists)
+
+
 def tailnet():
     start_headscale()
     headscale("users", "create", "lab")
     user = json.loads(headscale("users", "list", "-o", "json"))[0]["id"]
     key = headscale("preauthkeys", "create", "--user", user, "--reusable", "--expiration", "24h").splitlines()[-1]
-    for name, netns in (("peer", "ovpeer"), ("client", None)):
+    for name in ("peer", "client"):
         (STATE / name).mkdir(mode=0o700)
-        spawn(name, STATE / "tailscaled", f"--statedir={STATE / name}", f"--socket={STATE / name}.sock",
-              "--tun=tailscale0", "--no-logs-no-support", netns=netns)
-        until(f"{name} tailscaled", (STATE / f"{name}.sock").exists)
+        start_tailscaled(name)
     peer("up", f"--login-server={CONTROL}", f"--authkey={key}", "--hostname=ovpeer", "--accept-dns=false",
          f"--advertise-routes={SUBNET}", "--advertise-exit-node", "--timeout=60s")
     client("up", f"--login-server={CONTROL}", f"--authkey={key}", "--hostname=ovclient", "--accept-routes",
@@ -289,6 +312,63 @@ def tailnet():
     until("the tailnet", lambda: client("ping", "--c=1", "--timeout=3s", "ovpeer"))
     until("the subnet route", lambda: SUBNET in run("ip", "route", "show", "table", "52"))
     return addresses
+
+
+def dns(mode):
+    """New DNS settings for the tailnet, once the client's resolver has them."""
+    # A running tailscaled does not come back to a restarted headscale.
+    for name in ("client", "peer", "headscale"):
+        stop(name)
+    write_config(mode)
+    start_headscale()
+    for name in ("peer", "client"):
+        start_tailscaled(name)
+    # The matrix leaves its last row's settings behind.
+    client("set", "--accept-dns=true", "--exit-node=")
+    client("up")
+
+    def applied():
+        domains = run("resolvectl", "domain", "tailscale0").split()[3:]
+        return ("~." if mode == "override" else "~corp.test") in domains
+
+    until("the new DNS settings", applied)
+    until("the tailnet", lambda: client("ping", "--c=1", "--timeout=3s", "ovpeer"))
+
+
+def tailscale_tables():
+    """The nftables tables Tailscale may create on the client, in either
+    firewall mode, as {(family, table): {chain: its number of rules}}."""
+    tables = {}
+    for item in json.loads(run("nft", "-j", "list", "ruleset"))["nftables"]:
+        (kind, value), = item.items()
+        key = (value.get("family"), value["name"] if kind == "table" else value.get("table"))
+        if key[0] not in ("ip", "ip6") or key[1] not in ("filter", "nat", "mangle"):
+            continue
+        chains = tables.setdefault(key, {})
+        if kind == "chain":
+            chains.setdefault(value["name"], 0)
+        elif kind == "rule":
+            chains[value["chain"]] = chains.get(value["chain"], 0) + 1
+    return tables
+
+
+def remove_tailscale_tables():
+    """What was not there before `up`, unless something has rules in it now."""
+    record = STATE / "tables.json"
+    if not record.exists():
+        return
+    before = {(family, table): chains for family, table, chains in json.loads(record.read_text())}
+    for (family, table), chains in tailscale_tables().items():
+        known = before.get((family, table))
+        added = [chain for chain in chains if chain not in (known or [])]
+        used = [chain for chain in added if chains[chain]]
+        if used:
+            print(f"left {family} {table}: rules in {', '.join(used)}", file=sys.stderr)
+        elif known is None:
+            run("nft", "delete", "table", family, table)
+        else:
+            for chain in added:
+                run("nft", "delete", "chain", family, table, chain)
 
 
 def describe(peer_addresses):
@@ -334,13 +414,15 @@ def describe(peer_addresses):
     (STATE / "unknown.json").write_text(json.dumps(plain, indent=1))
 
 
-def up():
+def up(firewall):
     if STATE.joinpath("lab").exists():
         sys.exit("already up; run down first")
     if Path("/sys/class/net/tailscale0").exists() or Path("/sys/class/net/ovc0").exists():
         sys.exit("tailscale0 or ovc0 exists: this VM is in use")
     STATE.mkdir(mode=0o755, exist_ok=True)
     (STATE / "lab").touch()
+    (STATE / "firewall-mode").write_text(firewall)
+    (STATE / "tables.json").write_text(json.dumps([[*key, list(chains)] for key, chains in tailscale_tables().items()]))
     try:
         download()
         network()
@@ -365,6 +447,7 @@ def down():
                     ["ip", "netns", "delete", "ovnet"], ["ip", "netns", "delete", "ovpeer"],
                     ["nft", "delete", "table", "inet", "ov_lab"]):
         run(*command, check=False)
+    remove_tailscale_tables()
     if STATE.exists():
         for path in STATE.iterdir():
             if path.name in ("client", "peer"):
@@ -427,27 +510,45 @@ def serve_dns(address, records, log):
                 pass
 
 
+def serve_stun(address):
+    """Answers binding requests (RFC 5389): without one tailscaled rebinds its sockets all the time."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stream:
+        stream.bind((address, 3478))
+        while True:
+            data, source = stream.recvfrom(2048)
+            if len(data) < 20 or data[:2] != b"\x00\x01":
+                continue
+            cookie = data[4:8]
+            port = source[1] ^ int.from_bytes(cookie[:2])
+            host = bytes(a ^ b for a, b in zip(socket.inet_aton(source[0]), cookie, strict=True))
+            mapped = struct.pack("!HHBBH", 0x0020, 8, 0, 1, port) + host
+            stream.sendto(struct.pack("!HH", 0x0101, len(mapped)) + data[4:20] + mapped, source)
+
+
 def serve(netns):
     log = (STATE / f"dns-{netns}.log").open("a")
     for address in {"ovnet": ["10.200.0.2"], "ovpeer": ["192.0.2.53", "192.0.2.129"]}[netns]:
         threading.Thread(target=serve_dns, args=(address, RECORDS[netns], log), daemon=True).start()
+    if netns == "ovnet":
+        threading.Thread(target=serve_stun, args=("198.51.100.2",), daemon=True).start()
     DualStack(("::", 8000), Page).serve_forever()
 
 
 def main():
     arguments = sys.argv[1:]
-    if arguments not in (["up"], ["down"], ["dns", "split"], ["dns", "override"], ["serve", "ovnet"], ["serve", "ovpeer"]):
+    if arguments == ["up"]:
+        arguments += ["--firewall", "iptables"]
+    if arguments not in (["up", "--firewall", "iptables"], ["up", "--firewall", "nftables"], ["down"],
+                         ["dns", "split"], ["dns", "override"], ["serve", "ovnet"], ["serve", "ovpeer"]):
         sys.exit(__doc__)
     if os.geteuid():
         sys.exit("run as root")
     if arguments[0] == "up":
-        up()
+        up(arguments[2])
     elif arguments[0] == "down":
         down()
     elif arguments[0] == "dns":
-        stop("headscale")
-        write_config(arguments[1])
-        start_headscale()
+        dns(arguments[1])
     else:
         serve(arguments[1])
 

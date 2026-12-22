@@ -72,7 +72,12 @@ def run_all(commands, check=True):
 # The controller.
 
 def ipc(command):
-    reply = ipc_client.request(0, command)
+    # The controller takes one Connect per 500 ms.
+    for _ in range(4):
+        reply = ipc_client.request(0, command)
+        if reply.get("response") != {"Err": "rateLimited"}:
+            break
+        time.sleep(0.5)
     if "Ok" not in reply.get("response", {}):
         raise Failure(f"IPC refused: {reply}")
     return reply["response"]["Ok"]

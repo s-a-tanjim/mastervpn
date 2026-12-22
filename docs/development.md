@@ -131,7 +131,7 @@ sudo env MASTERVPN_DESKTOP=target/debug/mastervpn-desktop MASTERVPN_TAURI_DRIVER
 sudo bash scripts/linux/openvpn-live-smoke.sh target/openvpn/openvpn_guard_lab profile.ovpn [--allow-legacy-crypto] [--dual-stack]
 ```
 
-**Other VPN software.** Runs the installed controller beside a tailnet of the VM's own (headscale, no account) and beside a plain WireGuard interface. `dns override` makes the tailnet answer every name, which must refuse Connect.
+**Other VPN software.** Runs the installed controller beside a tailnet of the VM's own (headscale, no account) and beside a plain WireGuard interface. `up --firewall nftables` runs the client's Tailscale in its other firewall mode. `dns override` makes the tailnet answer every name, which must refuse Connect; `dns split` undoes it.
 
 ```sh
 sudo scripts/linux/lab-headscale.py up

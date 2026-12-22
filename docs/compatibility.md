@@ -45,63 +45,63 @@ Linux only. Each other VPN is an exit on the [routing map](routing-map.md#other-
 
 | Software | Recognised | Tested |
 | --- | --- | --- |
-| Tailscale 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode) | Yes | not yet run |
-| A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN** | not yet run |
+| Tailscale 1.60 to 1.106 (`tailscaled` as root, nftables or iptables mode) | Yes | 1.106.6 in iptables mode (iptables-nft); nftables mode not yet run |
+| A WireGuard or TUN tunnel with its own routes | Yes, as **Other VPN** | Kernel WireGuard |
 | Twingate | By its `sdwan` interface | Untested |
 
-- Tailscale's own encrypted packets leave outside MasterVPN's tunnel while it is kept reachable. Any other VPN's go through the tunnel.
+- Tailscale's own packets leave outside MasterVPN's tunnel while it is kept reachable ([which](linux-controller.md#other-vpn-software)). Any other VPN's go through the tunnel.
 - **Block traffic without VPN** blocks other VPN software too while MasterVPN is not connected.
-- Connect is refused while a Tailscale exit node is on, or while other software answers all DNS.
-- Networks another VPN adds while connected stay blocked until the next connection. A VPN started after MasterVPN reaches only what MasterVPN leaves direct.
+- Connect is refused while a Tailscale exit node is on, or while other software or another network interface answers all DNS.
+- Networks another VPN adds while connected, such as a newly approved Tailscale subnet route, stay blocked until the next connection. So does a Tailscale that was restarted. A VPN started after MasterVPN reaches only what MasterVPN leaves direct.
 - Tailscale's rules on OpenWrt with mwan3 and on UBNT devices are not recognised, so Connect is refused there.
 
-Results of [`other-vpn-matrix.py`](../scripts/linux/other-vpn-matrix.py) in the lab of [`lab-headscale.py`](../scripts/linux/lab-headscale.py). "First" is the VPN started first; one started after MasterVPN has no switch in that connection.
+Results of [`other-vpn-matrix.py`](../scripts/linux/other-vpn-matrix.py) in the lab of [`lab-headscale.py`](../scripts/linux/lab-headscale.py). Ubuntu 24.04 (kernel 6.8, nft 1.0.9), headscale 0.29.8, over WireGuard. "First" is the VPN started first; one started after MasterVPN has no switch in that connection.
 
 Tailscale:
 
 | First | MasterVPN routing | Other DNS | Exit node | Reachable | Result |
 | --- | --- | --- | --- | --- | --- |
-| Other | full | on | off | on | not yet run |
-| Other | full | on | off | off | not yet run |
-| Other | full | on | on | on | not yet run |
-| Other | full | on | on | off | not yet run |
-| Other | full | off | off | on | not yet run |
-| Other | full | off | off | off | not yet run |
-| Other | full | off | on | on | not yet run |
-| Other | full | off | on | off | not yet run |
-| Other | split | on | off | on | not yet run |
-| Other | split | on | off | off | not yet run |
-| Other | split | on | on | on | not yet run |
-| Other | split | on | on | off | not yet run |
-| Other | split | off | off | on | not yet run |
-| Other | split | off | off | off | not yet run |
-| Other | split | off | on | on | not yet run |
-| Other | split | off | on | off | not yet run |
-| MasterVPN | full | on | off | - | not yet run |
-| MasterVPN | full | on | on | - | not yet run |
-| MasterVPN | full | off | off | - | not yet run |
-| MasterVPN | full | off | on | - | not yet run |
-| MasterVPN | split | on | off | - | not yet run |
-| MasterVPN | split | on | on | - | not yet run |
-| MasterVPN | split | off | off | - | not yet run |
-| MasterVPN | split | off | on | - | not yet run |
+| Other | full | on | off | on | both reachable |
+| Other | full | on | off | off | other VPN blocked |
+| Other | full | on | on | on | refused: tailscaleExitNode |
+| Other | full | on | on | off | refused: tailscaleExitNode |
+| Other | full | off | off | on | both reachable |
+| Other | full | off | off | off | other VPN blocked |
+| Other | full | off | on | on | refused: tailscaleExitNode |
+| Other | full | off | on | off | refused: tailscaleExitNode |
+| Other | split | on | off | on | both reachable |
+| Other | split | on | off | off | other VPN blocked |
+| Other | split | on | on | on | refused: tailscaleExitNode |
+| Other | split | on | on | off | refused: tailscaleExitNode |
+| Other | split | off | off | on | both reachable |
+| Other | split | off | off | off | other VPN blocked |
+| Other | split | off | on | on | refused: tailscaleExitNode |
+| Other | split | off | on | off | refused: tailscaleExitNode |
+| MasterVPN | full | on | off | - | other VPN blocked |
+| MasterVPN | full | on | on | - | session stopped: tailscaleExitNode |
+| MasterVPN | full | off | off | - | other VPN blocked |
+| MasterVPN | full | off | on | - | session stopped: tailscaleExitNode |
+| MasterVPN | split | on | off | - | other VPN is direct traffic |
+| MasterVPN | split | on | on | - | session stopped: tailscaleExitNode |
+| MasterVPN | split | off | off | - | other VPN is direct traffic |
+| MasterVPN | split | off | on | - | session stopped: tailscaleExitNode |
 
 A plain WireGuard interface:
 
 | First | MasterVPN routing | Other DNS | Exit node | Reachable | Result |
 | --- | --- | --- | --- | --- | --- |
-| Other | full | on | - | on | not yet run |
-| Other | full | on | - | off | not yet run |
-| Other | full | off | - | on | not yet run |
-| Other | full | off | - | off | not yet run |
-| Other | split | on | - | on | not yet run |
-| Other | split | on | - | off | not yet run |
-| Other | split | off | - | on | not yet run |
-| Other | split | off | - | off | not yet run |
-| MasterVPN | full | on | - | - | not yet run |
-| MasterVPN | full | off | - | - | not yet run |
-| MasterVPN | split | on | - | - | not yet run |
-| MasterVPN | split | off | - | - | not yet run |
+| Other | full | on | - | on | both reachable |
+| Other | full | on | - | off | other VPN blocked |
+| Other | full | off | - | on | both reachable |
+| Other | full | off | - | off | other VPN blocked |
+| Other | split | on | - | on | both reachable |
+| Other | split | on | - | off | other VPN blocked |
+| Other | split | off | - | on | both reachable |
+| Other | split | off | - | off | other VPN blocked |
+| MasterVPN | full | on | - | - | other VPN blocked |
+| MasterVPN | full | off | - | - | other VPN blocked |
+| MasterVPN | split | on | - | - | other VPN is direct traffic |
+| MasterVPN | split | off | - | - | other VPN is direct traffic |
 
 ## WireGuard subset
 

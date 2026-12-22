@@ -147,7 +147,7 @@ The grid shows what each action does to each host resource, for WireGuard. OpenV
 
 On Linux a session can run beside another program's VPN, such as Tailscale. The request names the interfaces to keep reachable; the controller detects other VPNs itself, refuses a name that is not one, and pins each by interface index and networks at Connect. The guard lets traffic out through a reachable one to those networks only, and drops everything through the others.
 
-Tailscale's own encrypted packets then **leave outside the tunnel**, to its peers and relays. The guard requires Tailscale's mark and a root socket together. Any other VPN's daemon has no exception: its packets go through the tunnel like all other traffic. Rules and limits: [Linux controller](linux-controller.md#other-vpn-software).
+Tailscale's own encrypted packets then **leave outside the tunnel**, to its peers, relays and control server. The guard requires Tailscale's mark and a root socket together. Any other VPN's daemon has no exception: its packets go through the tunnel like all other traffic. Rules and limits: [Linux controller](linux-controller.md#other-vpn-software).
 
 ### Lockdown
 

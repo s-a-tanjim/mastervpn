@@ -513,7 +513,7 @@ timeout 15s ip netns exec mvpn-client "$binary" wireguard-lab < "$workdir/client
   > "$workdir/conflict.log" 2> "$workdir/conflict.error" || dns_conflict=$?
 [[ $dns_conflict == 1 ]] || fail 'Conflicting resolver policy was not rejected.'
 case $(< "$workdir/conflict.error") in
-  'The resolver configuration conflicts'*) ;;
+  "Another interface's DNS servers answer every name"*) ;;
   *) fail 'Resolver preflight failed for an unexpected reason.' ;;
 esac
 case $(ip netns exec mvpn-client resolvectl dns lan0) in

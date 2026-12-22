@@ -103,13 +103,14 @@ Prepare detects other VPNs itself (`crates/core/src/other_vpn.rs`, `wireguard/ot
 |---|---|---|
 | Recognised by | Its complete policy rules (5210, 5230, 5250 with mark `0x80000/0xff0000`; 5270) and routes in table 52 | A WireGuard or TUN link, not ours, with unicast routes in the main table |
 | Named in `otherVpns` | Its rule 5270 comes before the session's, so routing needs no change | The session's table gets a `throw` route per pinned network and leaves out the tunnel's routes inside it, except the session's own DNS servers |
-| Outer packets | Pass outside the tunnel: TCP or UDP, `meta mark & 0xff0000 == 0x80000` **and** `meta skuid 0`, never DNS ports | No exception: they follow the session's routes |
+| Pinned | The routes in table 52 at Connect, not all of `100.64.0.0/10` | Its routes in the main table at Connect |
+| Outer packets | Pass outside the tunnel: TCP or UDP, `meta mark & 0xff0000 == 0x80000` **and** `meta skuid 0`, never DNS ports. That is everything tailscaled sends itself: to peers, relays and its control server, and port mapping requests to the local gateway (UDP 5351, 1900) | No exception: they follow the session's routes |
 
 - A name in `otherVpns` that is no such tunnel, has no networks or more than 1024 refuses Connect with `otherVpnChanged`. A tunnel that carries most of the Internet is this computer's uplink and is not listed.
 - Guard, after the DNS drops: `accept` for `oif <index> oifname <name>` to the set `other_vpn<n>_4/6` of a reachable VPN, then `drop` for `oifname <name>` of every detected one, in every routing mode. The drop goes by name, so an interface made anew stays blocked.
 - DNS: only the forwarder's marked sockets reach a reachable VPN's own servers, on its interface. Tailscale's daemon may also ask servers inside its pinned networks (`skuid 0`), for split DNS of a tailnet. Port 53 only.
-- Refused at Prepare, and a failure while connected: a default route in table 52 (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns`, `otherDns`).
-- The health check compares each pinned VPN with what is there. New or changed networks, a new interface index or a missing tunnel set `changed` in `routing.otherVpns`; nothing new is let through before the next Connect. A VPN started during a session is not pinned: the guard blocks what the session protects, and the rest is ordinary direct traffic. An unrecognised policy rule still fails the session.
+- Refused at Prepare, and a failure while connected: a default route in table 52 (`tailscaleExitNode`), and `~.` on another link (`tailscaleDns` on Tailscale's, `otherDns` on any other, VPN or not).
+- The health check compares each pinned VPN with what is there. New or changed networks, a new interface index or a missing tunnel set `changed` in `routing.otherVpns` and log one line; nothing new is let through before the next Connect. A VPN started during a session is not pinned: the guard blocks what the session protects, and the rest is ordinary direct traffic. Stopping tailscaled removes its policy rules, which the session tolerates; started again it has a new interface index. An unrecognised policy rule still fails the session.
 - Lockdown's standing guard has no such exception.
 
 ## Lockdown

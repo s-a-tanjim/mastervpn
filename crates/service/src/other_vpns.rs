@@ -177,8 +177,17 @@ impl OtherVpns {
             .any(|open| open.contains(address))
     }
 
+    /// Replaces the interfaces that differ from what was pinned, and logs
+    /// each once when it starts to.
     pub fn set_changed(&self, changed: BTreeSet<String>) {
-        *self.changed.write().unwrap_or_else(PoisonError::into_inner) = changed;
+        let mut known = self.changed.write().unwrap_or_else(PoisonError::into_inner);
+        for interface in changed.difference(&known) {
+            crate::log_info!(
+                "routing",
+                "Another VPN on {interface} changed: what is new stays blocked until the next connection."
+            );
+        }
+        *known = changed;
     }
 
     pub fn summary(&self) -> Vec<SessionOtherVpn> {
