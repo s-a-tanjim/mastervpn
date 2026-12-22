@@ -281,10 +281,10 @@ impl<V: CredentialStore> ProfileStore<V> {
             )
             .map_err(database_error)?;
         }
-        let count: usize = tx
+        let count: u32 = tx
             .query_row("SELECT COUNT(*) FROM trusted_networks", [], |r| r.get(0))
             .map_err(database_error)?;
-        if count > MAX_TRUSTED_NETWORKS {
+        if count as usize > MAX_TRUSTED_NETWORKS {
             return Err("Remove a trusted network before adding another.".into());
         }
         tx.commit().map_err(database_error)

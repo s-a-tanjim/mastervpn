@@ -481,7 +481,7 @@ impl<V: CredentialStore> ProfileStore<V> {
             let file = options.open(&backup).map_err(
                 |_| "Could not create a profile metadata backup. Migration was not started.",
             )?;
-            db.backup("main", &backup, None)
+            db.backup("main", &backup, rusqlite::backup::NO_PROGRESS)
                 .map_err(|_| "Could not back up profile metadata. Migration was not started.")?;
             file.sync_all().map_err(
                 |_| "Could not synchronize the profile backup. Migration was not started.",
