@@ -2,6 +2,7 @@
 """Offline checks of what remote-access-smoke.py's cases conclude from evidence; no root required."""
 import base64
 import importlib.util
+import ipaddress
 import json
 from pathlib import Path
 import ssl
@@ -156,6 +157,22 @@ class HostileNetwork(unittest.TestCase):
                                  ([global_address, link_local], True)):
             with self.subTest(addresses=addresses):
                 self.assertEqual(hostile_network.can_send([{}, {"addr_info": addresses}]), ready)
+
+
+    def test_it_names_the_server_it_was_given(self):
+        for kind in ("unique-local", "link-local"):
+            with self.subTest(kind=kind):
+                server = hostile_network.SERVERS[kind]
+                message = hostile_network.advertisement(server, [("~", 600)])
+                self.assertIn(ipaddress.ip_address(server).packed, message)
+                self.assertTrue(message.endswith(b"\x01~\0" + bytes(5)))
+
+    def test_it_waits_for_its_server_and_exactly_its_domains(self):
+        for kind, dns in (("IPv4", "172.31.77.1"), ("unique-local", "fd00:db8:77::1"), ("link-local", "fe80::77%7")):
+            shown = {"dns": f"Link 7 (ovh0): {dns}\n", "domain": "Link 7 (ovh0): ~. example.test\n"}
+            network = hostile_network.HostileNetwork(lambda _, what, *__, shown=shown, **___: shown[what], kind)
+            with self.subTest(kind=kind):
+                network.wait_for({hostile_network.resolved_domain(name) for name in ("~", "example.test")})
 
 
 class OwnNetwork(unittest.TestCase):

@@ -28,8 +28,12 @@ prints for each whether it left. Run `lab-headscale.py dns doh` first for the fi
 advertises the domains `~` (which it turns into `~.`, every name) and that of the
 tunnel's own name, before Connect and during a session. Neither may refuse or end a
 session, take a lookup or slow one down; the same claim on another VPN still refuses.
+Its DNS server is a unique-local, an IPv4 and a link-local one in turn. `REPORT` lines
+judge no time: they show how lookups of an absent name end once the network's link was
+down for a moment, when systemd-resolved may report that link's failure instead.
 """
 import argparse
+import contextlib
 import ipaddress
 import itertools
 import json
@@ -55,6 +59,8 @@ DNS_PORTS = {53, 853, 5353, 5355}
 DOCUMENTATION = [ipaddress.ip_network(net) for net in
                  ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
 CONNECTED_TIMEOUT = 60
+# Seconds. A refused TCP connection that waits for its second SYN takes 1.024 already.
+LOOKUP_BOUND = 1.0
 
 
 class Failure(Exception):
@@ -508,6 +514,9 @@ def probes(lab):
 
 # What a local network advertises.
 
+ABSENT = "absent.example.com"
+
+
 def look_up(name):
     """(address or None, seconds, how it ended)"""
     run("resolvectl", "flush-caches")
@@ -520,17 +529,12 @@ def look_up(name):
     return address, seconds, (result.stderr.strip() or "answered")
 
 
-def check_advertised(lab, network, plain):
-    """Names, their time beside `plain` (without the claims), and that nobody else was asked."""
+@contextlib.contextmanager
+def nothing_leaves(lab, network):
+    """No lookup in the block leaves an uplink or reaches the network's server, and the session stays."""
     asked = network.asked()
-    found = {}
     with Capture(lab) as capture:
-        for name in plain or (lab["tunnel"]["name"], "absent.mastervpn.test", "absent.example.com"):
-            address, seconds, outcome = look_up(name)
-            wanted = lab["tunnel"]["address"] if name == lab["tunnel"]["name"] else None
-            expect(address == wanted, f"{name} resolved to {address}: {outcome}")
-            expect(not plain or seconds < plain[name][0] + 1, f"{name} took {seconds} s, not {plain and plain[name][0]}")
-            found[name] = [seconds, outcome]
+        yield
         capture.collect()
     dns = [packet for packet in capture.seen if packet[1] in ("tcp", "udp") and packet[2] in DNS_PORTS]
     expect(not dns, f"Lookups left an uplink: {dns}")
@@ -538,7 +542,40 @@ def check_advertised(lab, network, plain):
     now = status()
     expect(now["phase"] == "connected" and now["protection"] == "enforcing",
            f"The session ended in {now['phase']}, failure {now['failure']}")
+
+
+def check_advertised(lab, network):
+    """{name: [seconds, how the lookup ended]}, each right and fast."""
+    found = {}
+    with nothing_leaves(lab, network):
+        for name in (lab["tunnel"]["name"], "absent.mastervpn.test", ABSENT):
+            address, seconds, outcome = look_up(name)
+            wanted = lab["tunnel"]["address"] if name == lab["tunnel"]["name"] else None
+            expect(address == wanted, f"{name} resolved to {address}: {outcome}")
+            expect(wanted or outcome.endswith("not found"), f"{name} was not reported absent: {outcome}")
+            expect(seconds < LOOKUP_BOUND, f"{name} took {seconds} s")
+            found[name] = [seconds, outcome]
     return found
+
+
+def timed(*command):
+    """[seconds, how it ended], whatever that is."""
+    run("resolvectl", "flush-caches")
+    start = time.monotonic()
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=60, check=False)
+        outcome = f"exit {done.returncode}: {(done.stderr or done.stdout).strip()}"
+    except subprocess.TimeoutExpired:
+        outcome = "no end"
+    return [round(time.monotonic() - start, 3), outcome]
+
+
+def report_other_order(lab, network):
+    """How an absent name ends when the network's link is newer to systemd-resolved than the tunnel's."""
+    with nothing_leaves(lab, network):
+        network.bounce()
+        return {command[0]: timed(*command) for command in
+                (("resolvectl", "query", "--legend=no", "-4", ABSENT), ("getent", "ahosts", ABSENT))}
 
 
 def local_network(lab):
@@ -552,28 +589,34 @@ def local_network(lab):
         now = connect(lab, full, names, *arguments)
         expect(now["phase"] == "connected", f"{case}: Connect gave {now['phase']}, failure {now['failure']}")
 
-    def passed(case, found):
+    def passed(case, found, result="PASS"):
         results[case] = found
-        print("PASS", case, "|", found, flush=True)
+        print(result, case, "|", found, flush=True)
+
+    def check_kind(network, kind):
+        for routing in ("full", "split"):
+            case, full = f"{kind}, {routing}", routing == "full"
+            network.advertise()
+            session(case, full, [])
+            passed(f"{case}: nothing advertised", check_advertised(lab, network))
+            network.advertise(*claims)
+            time.sleep(6)  # Past the next full check.
+            passed(f"{case}: advertised during the session", check_advertised(lab, network))
+            disconnect()
+            session(case, full, [])
+            passed(f"{case}: advertised before Connect", check_advertised(lab, network))
+            passed(f"{case}: after the link was down", report_other_order(lab, network), "REPORT")
+            disconnect()
 
     disconnect()
     run_all(other["down"], check=False)
     lab = {**lab, "uplinks": [*lab["uplinks"], hostile_network.INTERFACE]}
     try:
-        with hostile_network.HostileNetwork(run) as network:
-            for routing in ("full", "split"):
-                full = routing == "full"
-                network.advertise()
-                session(routing, full, [])
-                plain = check_advertised(lab, network, None)
-                passed(f"{routing}: nothing advertised", plain)
-                network.advertise(*claims)
-                time.sleep(6)  # Past the next full check.
-                passed(f"{routing}: advertised during the session", check_advertised(lab, network, plain))
-                disconnect()
-                session(routing, full, [])
-                passed(f"{routing}: advertised before Connect", check_advertised(lab, network, plain))
-                disconnect()
+        for kind in ("IPv4", "link-local"):
+            with hostile_network.HostileNetwork(run, kind) as network:
+                check_kind(network, kind)
+        with hostile_network.HostileNetwork(run, "unique-local") as network:
+            check_kind(network, "unique-local")
             # The map decides: its tunnel name stays with the tunnel's server, its direct one never goes there.
             direct = "direct.example.com"
             before = log_size(tunnel["dnsLog"])

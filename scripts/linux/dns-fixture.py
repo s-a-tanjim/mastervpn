@@ -169,8 +169,8 @@ def probe(args):
             assert args.blocked, "DNS query was refused locally"
             return
         except ConnectionRefusedError:
-            # The guard's output chain answers blocked DNS with ICMP port
-            # unreachable so resolvers fail over at once; the fixture always
+            # The guard's output chain answers blocked DNS at once, UDP with
+            # ICMP port unreachable and TCP with a reset; the fixture always
             # listens, so a refusal never comes from the server itself.
             assert args.blocked, "DNS query was refused"
             return

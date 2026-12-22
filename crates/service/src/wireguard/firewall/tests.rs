@@ -1279,6 +1279,56 @@ async fn expired_direct_addresses_leave_both_direct_sets_in_one_batch() {
     );
 }
 
+/// The rules that refuse this computer's own DNS, by protocol and port.
+fn refusals(objects: &mut [Value]) -> Vec<(String, u64, &mut Value)> {
+    objects
+        .iter_mut()
+        .filter_map(|object| object.get_mut("rule"))
+        .filter(|rule| {
+            let comment = rule["comment"].as_str().unwrap_or_default();
+            rule["chain"] == LOCAL_CHAIN && comment.ends_with(":dns")
+        })
+        .map(|rule| {
+            assert_eq!(rule["expr"].as_array().unwrap().len(), 2);
+            let port = &rule["expr"][0]["match"];
+            let protocol = port["left"]["payload"]["protocol"].as_str().unwrap();
+            let protocol = protocol.to_owned();
+            let port = port["right"].as_u64().unwrap();
+            (protocol, port, &mut rule["expr"][1])
+        })
+        .collect()
+}
+
+#[test]
+fn every_state_resets_dns_over_tcp_and_answers_the_rest_with_icmp() {
+    let id = Uuid::new_v4();
+    let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
+    let policy = policy().with_dns(dns).unwrap();
+    let mut window = policy.clone();
+    window.sign_in = true;
+    for (policy, index) in [
+        (&policy, None),
+        (&policy, Some(42)),
+        (&window, None),
+        (&beside(true, true, &["0.0.0.0/0", "::/0"]), Some(42)),
+        (&beside(false, false, &["0.0.0.0/0", "::/0"]), None),
+        (&domain_policy(&["0.0.0.0/0", "::/0"]), Some(42)),
+    ] {
+        let mut objects = policy.objects(id, index);
+        let refusals = refusals(&mut objects);
+        assert_eq!(refusals.len(), DNS_PORTS.len());
+        for (protocol, port, refusal) in refusals {
+            // As nft lists them: no l4proto match, the ICMP code as a number.
+            let expected = if protocol == "tcp" && [53, 853].contains(&port) {
+                json!({"reject": {"type": "tcp reset"}})
+            } else {
+                json!({"reject": {"type": "icmpx", "expr": 1}})
+            };
+            assert_eq!(*refusal, expected, "{protocol} {port}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_dns_refusal_verifies_with_its_code_listed_by_number_or_name() {
     let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
@@ -1289,38 +1339,41 @@ async fn the_dns_refusal_verifies_with_its_code_listed_by_number_or_name() {
     };
     let id = Uuid::new_v4();
     firewall.arm(id, &policy).await.unwrap();
-    // As nft 1.0.9 lists it: no l4proto match, the code as a number.
-    let listed = firewall.nft.objects.borrow().clone();
-    let refusals: Vec<_> = listed
-        .iter()
-        .filter(|object| {
-            object["rule"]["chain"] == LOCAL_CHAIN
-                && object["rule"]["comment"]
-                    .as_str()
-                    .unwrap()
-                    .ends_with(":dns")
-        })
-        .collect();
-    assert_eq!(refusals.len(), 8);
-    for refusal in refusals {
-        assert_eq!(refusal["rule"]["expr"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            refusal["rule"]["expr"][1],
-            json!({"reject": {"type": "icmpx", "expr": 1}})
-        );
-    }
     firewall.verify(id, &policy, None).await.unwrap();
-    for object in firewall.nft.objects.borrow_mut().iter_mut() {
-        if object["rule"]["chain"] == LOCAL_CHAIN
-            && object["rule"]["comment"]
-                .as_str()
-                .unwrap()
-                .ends_with(":dns")
-        {
-            object["rule"]["expr"][1]["reject"]["expr"] = json!("port-unreachable");
+    for (_, _, refusal) in refusals(&mut firewall.nft.objects.borrow_mut()) {
+        if refusal["reject"]["type"] == "icmpx" {
+            refusal["reject"]["expr"] = json!("port-unreachable");
         }
     }
     firewall.verify(id, &policy, None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_guard_that_refuses_dns_over_tcp_with_icmp_is_replaced() {
+    let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
+    let policy = policy().with_dns(dns).unwrap();
+    // What an older build journaled is all that recovery has.
+    let journal = serde_json::to_value(&policy).unwrap();
+    let policy: GuardPolicy = serde_json::from_value(journal).unwrap();
+    for index in [None, Some(42)] {
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+            elements: None,
+        };
+        let id = Uuid::new_v4();
+        firewall.arm(id, &policy).await.unwrap();
+        if let Some(index) = index {
+            firewall.permit(id, &policy, index).await.unwrap();
+        }
+        for (_, _, refusal) in refusals(&mut firewall.nft.objects.borrow_mut()) {
+            *refusal = json!({"reject": {"type": "icmpx", "expr": 1}});
+        }
+        assert!(firewall.verify(id, &policy, index).await.is_err());
+        firewall.block(id, &policy, index).await.unwrap();
+        firewall.verify(id, &policy, None).await.unwrap();
+        firewall.release(id).await.unwrap();
+        assert!(firewall.nft.objects.borrow().is_empty());
+    }
 }
 
 #[test]

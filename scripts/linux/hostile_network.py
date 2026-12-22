@@ -4,10 +4,12 @@ Used by other-vpn-matrix.py --local-network, as root in the disposable VM. Needs
 NetworkManager installed and lab-headscale.py's `ovnet`. NetworkManager manages
 only this module's veth, for as long as the `with` block lasts:
 
-  main  ovh0, addressed by router advertisements  --  ovlan  ovh1 2001:db8:77::1
+  main  ovh0  --  ovlan  ovh1, the network's router and DNS server
 
-The advertised DNS server answers every name with 192.0.2.66. The same address
-exists behind the tunnel too, so a query to it is seen whichever way it goes.
+The network names its DNS server and domains in router advertisements, or for an
+IPv4 server in the connection's own settings, where DHCP would put them. The server
+answers every name with 192.0.2.66. The same address exists behind the tunnel too,
+unless it is a link-local one, so a query to it is seen whichever way it goes.
 """
 import ipaddress
 import json
@@ -23,15 +25,21 @@ import time
 
 INTERFACE, PEER, NETNS, BEHIND = "ovh0", "ovh1", "ovlan", "ovnet"
 CONNECTION = "mastervpn-lab"
-PREFIX, SERVER = ipaddress.ip_address("2001:db8:77::"), ipaddress.ip_address("2001:db8:77::1")
+# Private networks: a full tunnel leaves them reachable, as it does a real local network.
+PREFIX, OWN_ADDRESS = ipaddress.ip_address("fd00:db8:77::"), "172.31.77.2/24"
+# The address of the server that the network names, by its kind.
+SERVERS = {"unique-local": "fd00:db8:77::1", "IPv4": "172.31.77.1", "link-local": "fe80::77"}
+PREFIX_LENGTHS = {"unique-local": 64, "IPv4": 24, "link-local": 64}
 FALSE_ANSWER = ipaddress.ip_address("192.0.2.66")
 SETTINGS = Path("/run/NetworkManager/conf.d/90-mastervpn-lab.conf")
 LIFETIME = 600
 
 
 class HostileNetwork:
-    def __init__(self, run):
-        self.run, self.domains, self.servers, self.router = run, set(), [], None
+    def __init__(self, run, kind):
+        """`kind`: which of SERVERS the network names."""
+        self.run, self.kind, self.server = run, kind, SERVERS[kind]
+        self.domains, self.servers, self.router = set(), [], None
 
     def __enter__(self):
         self.was_active = self.run("systemctl", "is-active", "NetworkManager", check=False).strip() == "active"
@@ -53,19 +61,20 @@ class HostileNetwork:
         run("ip", "netns", "add", NETNS)
         run("ip", "link", "add", INTERFACE, "type", "veth", "peer", "name", PEER, "netns", NETNS)
         run("ip", "-n", NETNS, "link", "set", "lo", "up")
-        run("ip", "-n", NETNS, "address", "add", f"{SERVER}/64", "dev", PEER, "nodad")
-        run("ip", "-n", NETNS, "link", "set", PEER, "up")
-        run("ip", "-n", BEHIND, "address", "add", f"{SERVER}/128", "dev", "lo", "nodad")
-        for netns in (NETNS, BEHIND):
-            self.servers.append(self.spawn(netns, "serve", self.logs / netns))
+        self.link_up()
+        self.servers.append(self.spawn(NETNS, "serve", self.logs / NETNS, self.server))
+        if self.kind != "link-local":
+            run("ip", "-n", BEHIND, "address", "add", self.server, "dev", "lo")
+            self.servers.append(self.spawn(BEHIND, "serve", self.logs / BEHIND, self.server))
         SETTINGS.parent.mkdir(parents=True, exist_ok=True)
         SETTINGS.write_text(f"[keyfile]\nunmanaged-devices=*,except:interface-name:{INTERFACE}\n")
         run("systemctl", "restart", "NetworkManager")
         # udev marks veth devices as not NetworkManager's.
         run("nmcli", "device", "set", INTERFACE, "managed", "yes")
         run("nmcli", "connection", "add", "save", "no", "type", "ethernet", "ifname", INTERFACE,
-            "con-name", CONNECTION, "autoconnect", "no", "ipv4.method", "disabled", "ipv6.method", "auto")
-        self.advertise(joined=False)
+            "con-name", CONNECTION, "autoconnect", "no", *self.addressing())
+        if self.kind != "IPv4":
+            self.advertise(joined=False)
         run("nmcli", "--wait", "30", "connection", "up", CONNECTION, timeout=40)
         self.wait_for(set())
 
@@ -79,8 +88,28 @@ class HostileNetwork:
         quietly("systemctl", "restart" if self.was_active else "stop", "NetworkManager")
         quietly("ip", "link", "delete", INTERFACE)
         quietly("ip", "netns", "delete", NETNS)
-        quietly("ip", "-n", BEHIND, "address", "delete", f"{SERVER}/128", "dev", "lo")
+        quietly("ip", "-n", BEHIND, "address", "delete", self.server, "dev", "lo")
         shutil.rmtree(self.logs, ignore_errors=True)
+
+    def addressing(self):
+        if self.kind == "IPv4":
+            return ("ipv4.method", "manual", "ipv4.addresses", OWN_ADDRESS, "ipv4.dns", self.server, "ipv6.method", "disabled")
+        return "ipv4.method", "disabled", "ipv6.method", "auto"
+
+    def link_up(self):
+        """The router's end, which loses its IPv6 addresses whenever it goes down."""
+        self.run("ip", "-n", NETNS, "link", "set", PEER, "up")
+        self.run("ip", "-n", NETNS, "address", "replace", f"{self.server}/{PREFIX_LENGTHS[self.kind]}", "dev", PEER,
+                 *(["nodad"] if self.kind != "IPv4" else []))
+
+    def bounce(self):
+        """The link loses its carrier for a moment, too short for NetworkManager to leave
+        the network. systemd-resolved then takes the link's DNS up anew."""
+        self.run("ip", "-n", NETNS, "link", "set", PEER, "down")
+        time.sleep(2)
+        self.link_up()
+        time.sleep(2)
+        self.wait_for({resolved_domain(name) for name in self.advertised})
 
     @staticmethod
     def spawn(netns, *arguments):
@@ -89,21 +118,26 @@ class HostileNetwork:
 
     def advertise(self, *domains, joined=True):
         """Advertises these domains from now on, and takes back the others."""
+        self.advertised = domains
+        if self.kind == "IPv4":
+            self.run("nmcli", "device", "modify", INTERFACE, "ipv4.dns-search", ",".join(map(resolved_domain, domains)))
+            return self.wait_for({resolved_domain(name) for name in domains})
         if self.router:
             self.router.terminate()
             self.router.wait(timeout=10)
         lifetimes = {**dict.fromkeys(self.domains, 0), **dict.fromkeys(domains, LIFETIME)}
         self.domains |= set(domains)
-        self.router = self.spawn(NETNS, "advertise", *(f"{name}={left}" for name, left in lifetimes.items()))
+        self.router = self.spawn(NETNS, "advertise", self.server, *(f"{name}={left}" for name, left in lifetimes.items()))
         if joined:
-            self.wait_for({"~." if name == "~" else name for name in domains})
+            self.wait_for({resolved_domain(name) for name in domains})
 
     def wait_for(self, domains):
         """Until systemd-resolved has the server and exactly these domains."""
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             now = {kind: self.run("resolvectl", kind, INTERFACE, check=False).split()[3:] for kind in ("dns", "domain")}
-            if str(SERVER) in now["dns"] and set(now["domain"]) == domains:
+            servers = {server.partition("%")[0] for server in now["dns"]}
+            if self.server in servers and set(now["domain"]) == domains:
                 return
             time.sleep(0.5)
         raise RuntimeError(f"systemd-resolved has {now} for {INTERFACE}, not {domains}")
@@ -113,18 +147,23 @@ class HostileNetwork:
         return [name for log in sorted(self.logs.iterdir()) for name in log.read_text().split()]
 
 
+def resolved_domain(advertised):
+    """NetworkManager makes the catch-all a routing domain."""
+    return "~." if advertised == "~" else advertised
+
+
 def option(kind, body):
     """A neighbour discovery option; its length counts units of 8 bytes."""
     padded = body + bytes(-(len(body) + 2) % 8)
     return struct.pack("!BB", kind, (len(padded) + 2) // 8) + padded
 
 
-def advertisement(domains):
+def advertisement(server, domains):
     """A router that is no default route: an address prefix, a DNS server
     (RFC 8106), and each (domain, lifetime) in an option of its own."""
     message = struct.pack("!BBHBBHII", 134, 0, 0, 64, 0, 0, 0, 0)
     message += option(3, struct.pack("!BBIII", 64, 0xC0, LIFETIME, LIFETIME, 0) + PREFIX.packed)
-    message += option(25, struct.pack("!HI", 0, LIFETIME) + SERVER.packed)
+    message += option(25, struct.pack("!HI", 0, LIFETIME) + ipaddress.ip_address(server).packed)
     for domain, lifetime in domains:
         name = b"".join(bytes([len(label)]) + label.encode() for label in domain.split(".")) + b"\0"
         message += option(31, struct.pack("!HI", 0, lifetime) + name)
@@ -148,14 +187,17 @@ def wait_until_ready():
     sys.exit(f"{PEER} got no link-local address")
 
 
-def advertise(domains):
+def advertise(server, domains):
     wait_until_ready()
     index = socket.if_nametoindex(PEER)
     with socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6) as stream:
         stream.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
         stream.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, index)
         while True:
-            stream.sendto(advertisement(domains), ("ff02::1", 0, 0, index))
+            try:
+                stream.sendto(advertisement(server, domains), ("ff02::1", 0, 0, index))
+            except OSError:
+                pass  # The link is down for a moment (`bounce`).
             time.sleep(2)
 
 
@@ -170,12 +212,15 @@ def answer(query):
     return ".".join(labels).lower(), query[:2] + struct.pack("!5H", 0x8180, 1, address, 0, 0) + question + record
 
 
-def serve(log):
-    datagrams = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-    connections = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+def serve(log, server):
+    address = ipaddress.ip_address(server)
+    family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+    datagrams = socket.socket(family, socket.SOCK_DGRAM)
+    connections = socket.socket(family, socket.SOCK_STREAM)
     connections.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    scope = (0, socket.if_nametoindex(PEER)) if address.is_link_local else ()
     for stream in (datagrams, connections):
-        stream.bind((str(SERVER), 53))
+        stream.bind((server, 53, *scope))
     connections.listen()
     with open(log, "w", encoding="utf-8") as file:
         while True:
@@ -195,6 +240,6 @@ def serve(log):
 
 if __name__ == "__main__":
     if sys.argv[1] == "serve":
-        serve(sys.argv[2])
+        serve(*sys.argv[2:])
     else:
-        advertise([(name, int(left)) for name, left in (item.rsplit("=", 1) for item in sys.argv[2:])])
+        advertise(sys.argv[2], [(name, int(left)) for name, left in (item.rsplit("=", 1) for item in sys.argv[3:])])

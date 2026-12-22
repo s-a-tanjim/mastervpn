@@ -1450,10 +1450,10 @@ impl GuardPolicy {
             rule(
                 "dns",
                 vec![
-                    equal(payload(protocol, "dport"), json!(port)),
                     // The port's protocol match implies the l4proto one, and
-                    // nft lists it without; 1 is ICMPX port unreachable.
-                    json!({"reject": {"type": "icmpx", "expr": PORT_UNREACHABLE}}),
+                    // nft lists it without.
+                    equal(payload(protocol, "dport"), json!(port)),
+                    refusal(protocol, port),
                 ],
             );
         }
@@ -1563,6 +1563,16 @@ fn coverage(elements: &Value, ipv4: bool) -> Result<Value, EngineError> {
 
 /// NFT_REJECT_ICMPX_PORT_UNREACH.
 const PORT_UNREACHABLE: u8 = 1;
+
+/// How a local program learns that its DNS is refused. An ICMP error reaches
+/// a connecting TCP socket only with its second SYN, a second later, and
+/// systemd-resolved tries 24 times over TCP. A reset ends each try at once.
+fn refusal(protocol: &str, port: u16) -> Value {
+    match (protocol, port) {
+        ("tcp", 53 | 853) => json!({"reject": {"type": "tcp reset"}}),
+        _ => json!({"reject": {"type": "icmpx", "expr": PORT_UNREACHABLE}}),
+    }
+}
 
 /// Resolver traffic the guard keeps off the uplink: classic DNS, DNS over TLS,
 /// multicast DNS and LLMNR.
