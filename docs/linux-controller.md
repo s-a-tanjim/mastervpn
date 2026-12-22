@@ -53,7 +53,7 @@ polkit.addRule(function (action, subject) {
 
 ### Wire format
 
-Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (30). All peers must match, else `unsupportedVersion`.
+Version: `PROTOCOL_VERSION` in `crates/ipc/src/lib.rs` (33). All peers must match, else `unsupportedVersion`.
 
 | Item | Limit |
 |---|---|
@@ -262,6 +262,7 @@ cargo build -p mastervpn-service --locked
 | `openvpn-session-smoke.sh <guard_lab> <service>` | OpenVPN against a local server: families, transports, challenges, bootstrap, domain rules, profile options and HTTP proxy (`MASTERVPN_SMOKE_ONLY=advanced`) |
 | `openvpn-live-smoke.sh <guard_lab> profile.ovpn` | A real OpenVPN server |
 | `host-network-smoke.py run`, then `arm-reboot`, `after-reboot` | [Edits of this computer's network](host-network.md) on a test link, against the installed package; needs NetworkManager and an SSH server |
+| `remote-access-smoke.py` with `remote-access-peer.sh up` | Every protocol against servers in namespaces: leaks, split DNS, a NAT router, changing uplinks, a frozen controller ([cases](remote-access.md#qualification)) |
 | `openvpn-guard-smoke.sh`, `openvpn-tun-smoke.sh` | Socket approval; real TUN through Core |
 | `desktop-lab.sh <controller> [desktop]` | Interactive lab desktop in a NAT'd namespace |
 
@@ -281,6 +282,6 @@ Packaged builds on Ubuntu 24.04, Ubuntu 26.04 and Debian 13 VMs:
 - Blocked IPv6 also blocks IPv6 LAN hosts; an IPv6-only selection does not block IPv4.
 - Local network access covers networks attached at connect time.
 - Apps with their own DNS-over-HTTPS bypass domain rules.
-- Roaming, sleep/wake and split DNS lack VM runs.
+- The roaming, resume and split DNS [cases](remote-access.md#qualification) are not yet run; no harness covers a real sleep outside a VM.
 - No endpoint re-resolution.
 - No release signing key or repository hosting.

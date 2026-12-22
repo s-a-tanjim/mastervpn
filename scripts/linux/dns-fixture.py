@@ -38,7 +38,8 @@ def question(kind, name=NAME):
     return labels + b"\0" + struct.pack("!HH", kind, 1)
 
 
-def response(data, counts=None):
+def response(data, counts=None, names=None):
+    """The answer to `data`, or None if it is no query. `names` is called with the name asked for."""
     if len(data) < 17 or len(data) > 4096:
         return None
     ident, flags, count, _, _, _ = struct.unpack("!6H", data[:12])
@@ -60,6 +61,8 @@ def response(data, counts=None):
     query = data[12:cursor + 4]
     name = b".".join(labels).decode("ascii", errors="replace").lower()
     prefixed = PREFIXED_NAME.fullmatch(name) is not None
+    if names is not None:
+        names(name)
     if counts is not None:
         counts.record("probe" if name == NAME else "endpoint" if name == ENDPOINT_NAME else "prefixed" if prefixed else "other")
     addresses = ENDPOINT_ADDRESSES if prefixed else RECORDS.get(name)
@@ -71,24 +74,24 @@ def response(data, counts=None):
 
 
 class Datagram(asyncio.DatagramProtocol):
-    def __init__(self, counts=None):
-        self.counts = counts
+    def __init__(self, counts=None, names=None):
+        self.counts, self.names = counts, names
 
     def connection_made(self, transport):
         self.transport = transport
 
     def datagram_received(self, data, address):
-        result = response(data, self.counts)
+        result = response(data, self.counts, self.names)
         if result is not None:
             self.transport.sendto(result, address)
 
 
-async def stream(reader, writer, counts=None):
+async def stream(reader, writer, counts=None, names=None):
     try:
         size = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), 2))[0]
         if size > 4096:
             return
-        result = response(await asyncio.wait_for(reader.readexactly(size), 2), counts)
+        result = response(await asyncio.wait_for(reader.readexactly(size), 2), counts, names)
         if result is not None:
             writer.write(struct.pack("!H", len(result)) + result)
             await asyncio.wait_for(writer.drain(), 2)
@@ -98,17 +101,21 @@ async def stream(reader, writer, counts=None):
         writer.close()
 
 
-async def serve(ready, counts_path=None, also=()):
+async def serve(ready, counts_path=None, also=(), names_path=None):
     """Answers on every address. A UDP reply to the wildcard sockets leaves from the interface's
     primary address; each of `also` (a secondary address asked directly) gets its own port 53
-    socket, so its replies come from the address that was asked."""
+    socket, so its replies come from the address that was asked. `names_path` gets one line per
+    query: the address of `also` that was asked, or `any`, and the name."""
     counts = Counts(counts_path) if counts_path else None
     loop = asyncio.get_running_loop()
     servers, transports = [], []
     listeners = [(socket.AF_INET, "0.0.0.0", port, kind) for port in PORTS for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]]
     listeners += [(socket.AF_INET6, "::", port, kind) for port in PORTS for kind in [socket.SOCK_DGRAM, socket.SOCK_STREAM]]
-    listeners += [(socket.AF_INET, address, 53, socket.SOCK_DGRAM) for address in also]
+    listeners += [(socket.AF_INET6 if ":" in address else socket.AF_INET, address, 53, socket.SOCK_DGRAM) for address in also]
+    log = open(names_path, "a", encoding="ascii", errors="replace", buffering=1) if names_path else None
     for family, host, port, kind in listeners:
+        asked = host if host in also else "any"
+        names = (lambda name, asked=asked: print(asked, name or ".", file=log)) if log else None
         sock = socket.socket(family, kind)
         if family == socket.AF_INET6:
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
@@ -119,9 +126,9 @@ async def serve(ready, counts_path=None, also=()):
         sock.setblocking(False)
         if kind == socket.SOCK_STREAM:
             sock.listen(16)
-            servers.append(await asyncio.start_server(lambda reader, writer: stream(reader, writer, counts), sock=sock))
+            servers.append(await asyncio.start_server(lambda reader, writer, names=names: stream(reader, writer, counts, names), sock=sock))
         else:
-            transport, _ = await loop.create_datagram_endpoint(lambda: Datagram(counts), sock=sock)
+            transport, _ = await loop.create_datagram_endpoint(lambda names=names: Datagram(counts, names), sock=sock)
             transports.append(transport)
     Path(ready).write_text("ready\n")
     await asyncio.Event().wait()
@@ -195,7 +202,8 @@ def main():
     server = sub.add_parser("serve")
     server.add_argument("ready")
     server.add_argument("--counts")
-    server.add_argument("--also", action="append", default=[], help="a secondary IPv4 address to answer UDP from")
+    server.add_argument("--also", action="append", default=[], help="a secondary address to answer UDP from")
+    server.add_argument("--names", help="a file that gets the address and name of each query")
     query = sub.add_parser("query")
     query.add_argument("server")
     query.add_argument("--record", choices=["A", "AAAA"], default="A")
@@ -205,7 +213,7 @@ def main():
     sub.add_parser("self-test")
     args = parser.parse_args()
     if args.command == "serve":
-        asyncio.run(serve(args.ready, args.counts, args.also))
+        asyncio.run(serve(args.ready, args.counts, args.also, args.names))
     elif args.command == "query":
         probe(args)
     else:

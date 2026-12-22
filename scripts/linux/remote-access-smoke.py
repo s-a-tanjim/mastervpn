@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Qualify IKEv2, L2TP, PPTP and SSTP against the servers of remote-access-peer.sh.
+"""Qualify every engine of the installed controller against the servers of remote-access-peer.sh.
 
 Run as root in the disposable VM with the installed controller and the peer up:
 
     remote-access-peer.sh up
     remote-access-smoke.py [--protocol P] [--case C]   # default: every protocol and case
     remote-access-smoke.py --nat             # the IPsec protocols again, as behind a NAT router
+    remote-access-smoke.py --suspend --case suspend   # suspends the VM; needs a wake-up timer
     remote-access-smoke.py --list
 
 Each case connects through the controller's IPC, checks routing, DNS, the traffic
-guard and cleanup, and prints one PASS or FAIL line with the reason.
+guard and cleanup, and prints one PASS or FAIL line with the reason, or SKIP with
+what the VM lacks. More cases: split_dns_cases.py and router_cases.py.
 """
 import argparse
 import base64
@@ -20,17 +22,20 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ipc_client  # noqa: E402
+import router_cases  # noqa: E402
+import split_dns_cases  # noqa: E402
 
 PEER = Path("/var/tmp/ra-peer")
 SERVER = "172.31.1.2"
-# The same server behind a router, for SSTP.
-FAR_SERVER = "198.18.0.2"
+# The same server behind a router.
+FAR_SERVER, FAR_SERVER6 = "198.18.0.2", "2001:db8:98::2"
 NAME = "vpn.lab.test"
 USER, PASSWORD, WRONG = "alice", "lab-password-1", "not-the-password"
 PSK = "lab-shared-secret-1"
@@ -38,12 +43,14 @@ VM_LAN = "10.97.0.0/24"
 INSIDE_FILES = "http://10.200.0.2:8080/"
 INSIDE = INSIDE_FILES + "index.txt"
 INTERNET = "http://203.0.113.10/"
-DIRECT_EXIT, TUNNEL_EXIT = "exit=172.31.3.1", "exit=172.31.4.1"
+INTERNET6 = "http://[2001:db8:113::10]/"
+DIRECT_EXIT, TUNNEL_EXIT, TUNNEL_EXIT6 = "exit=172.31.3.1", "exit=172.31.4.1", "exit=2001:db8:4::1"
 CONNECT_TIMEOUT = 120
 PEER_SCRIPT = Path(__file__).resolve().parent / "remote-access-peer.sh"
 # The servers' connection for each profile, as remote-access-peer.sh names them.
 SERVER_CONNECTION = {"ikev2-eap": "eap", "ikev2-cert": "cert", "ikev2-psk": "psk", "l2tp": "l2tp"}
 NAT = False
+SUSPEND = False
 # SSTP servers a client must refuse (sstp-peer.py): a certificate for another name, a relay with a
 # valid certificate of its own, and one with the SHA-1 crypto binding only.
 SSTP_OTHER_NAME, SSTP_RELAY, SSTP_SHA1 = 4431, 4432, 4434
@@ -86,7 +93,30 @@ PROFILES = {
     "l2tp": lambda: (profile("L2TP", l2tp={"psk": PSK}), USER, PASSWORD),
     "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
     "sstp": lambda: (sstp(), USER, PASSWORD),
+    "wireguard": lambda: (pem("wg-client.conf"), "", ""),
+    "openvpn": lambda: (pem("openvpn-client.ovpn"), USER, PASSWORD),
 }
+# The tunnels that carry IPv6 here, which can also reach their server over it.
+IPV6 = {"ikev2-eap", "ikev2-cert", "ikev2-psk", "wireguard", "openvpn"}
+# What each protocol sends outside its tunnel: (protocol, port). IPsec is always inside UDP 4500.
+CARRIERS = {**dict.fromkeys(["ikev2-eap", "ikev2-cert", "ikev2-psk", "l2tp"], [("udp", 500), ("udp", 4500)]),
+            "pptp": [("tcp", 1723), ("47", 0)], "sstp": [("tcp", 443)],
+            "wireguard": [("udp", 51820)], "openvpn": [("udp", 1194)]}
+
+
+def carriers(case, address):
+    return {(address, *carrier) for carrier in CARRIERS[case]}
+
+
+def source_at(case, address):
+    """The case's profile with its server at `address`. SSTP dials by name: see `resolved`."""
+    source = PROFILES[case]()[0]
+    if case == "wireguard":
+        return source.replace(f"Endpoint = {SERVER}:", f"Endpoint = {f'[{address}]' if ':' in address else address}:")
+    if case == "openvpn":
+        source = source.replace("proto udp\n", "proto udp6\n") if ":" in address else source
+        return source.replace(f"remote {SERVER} ", f"remote {address} ")
+    return source if case == "sstp" else json.dumps({**json.loads(source), "server": address})
 
 
 def sh(*command, check=False, timeout=20):
@@ -104,13 +134,27 @@ def peer(*arguments):
     return sh("bash", str(PEER_SCRIPT), *arguments, check=True)
 
 
+def vm_card():
+    """The VM's own network card."""
+    route = json.loads(sh("ip", "-j", "route", "get", str(ipaddress.ip_network(VM_LAN)[1]), check=True))[0]
+    expect(route.get("prefsrc", "") and route["dev"] != "lo", f"{VM_LAN} is not this VM's network: {route}")
+    return route["dev"]
+
+
 def everything_but_lan():
     return [str(net) for net in sorted(ipaddress.ip_network("0.0.0.0/0").address_exclude(ipaddress.ip_network(VM_LAN)))]
 
 
+def everything():
+    return everything_but_lan() + ["::/0"]
+
+
+def controller():
+    return ipc_client.request(0, {"type": "status"})["response"]["Ok"]
+
+
 def status():
-    reply = ipc_client.request(0, {"type": "status"})
-    return reply["response"]["Ok"]["connection"]
+    return controller()["connection"]
 
 
 def send(command):
@@ -120,17 +164,20 @@ def send(command):
     return reply["response"]["Ok"]["connection"]
 
 
-def connect(case, destinations, username=None, password=None, allow_lan=False, dns=None, source=None):
+def connect(case, destinations, username=None, password=None, allow_lan=False, dns=None, source=None, domains=None):
     source_json, user, secret = PROFILES[case]()
     if source is not None:
         source_json = source
-    command = {"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
-               "configuration": {"source": source_json, "allowBootstrapDns": NAME == json.loads(source_json)["server"],
-                                 "allowLegacyCrypto": True,
-                                 "allowLan": allow_lan, "destinations": destinations, "domains": None,
-                                 "dns": dns, "username": user if username is None else username,
-                                 "password": secret if password is None else password}}
-    return send(command)
+    common = {"source": source_json, "allowLan": allow_lan, "destinations": destinations, "domains": domains, "dns": dns}
+    sign_in = {"username": user if username is None else username, "password": secret if password is None else password}
+    if case == "wireguard":
+        return send({"type": "connect", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f32", "profileRevision": 1, **common})
+    if case == "openvpn":
+        return send({"type": "connectOpenVpn", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f33", "profileRevision": 1,
+                     "configuration": {**common, **sign_in, "remote": 0}})
+    return send({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
+                 "configuration": {**common, **sign_in, "allowBootstrapDns": NAME == json.loads(source_json)["server"],
+                                   "allowLegacyCrypto": True}})
 
 
 def wait(phases, timeout=CONNECT_TIMEOUT, log=None):
@@ -173,11 +220,12 @@ def leftovers():
             if pid.isdigit() and os.readlink(f"/proc/{pid}/ns/net") == os.readlink("/proc/self/ns/net"):
                 problems.append(f"process: {name} {pid}")
     for table in sh("nft", "list", "tables").splitlines():
-        if "mastervpn" in table:
+        # A session's table; lockdown's own is there while the setting is on.
+        if " mvpn_" in table and not table.endswith(" mvpn_lockdown"):
             problems.append(f"nft: {table}")
     links = sh("ip", "-br", "link")
     for line in links.splitlines():
-        if line.startswith(("mvpi", "mvpp", "ppp")):
+        if line.startswith(("mvp", "ppp")):
             problems.append(f"link: {line}")
     rules = sh("ip", "rule")
     if "mastervpn" in rules or "fwmark" in rules:
@@ -199,6 +247,55 @@ def download(url, timeout=90):
 
 class Failure(Exception):
     pass
+
+
+class Skip(Exception):
+    """This VM lacks something the case needs."""
+
+
+@contextlib.contextmanager
+def session(case, destinations, **options):
+    """A connected session, disconnected at the end with nothing left behind."""
+    time.sleep(1)
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    try:
+        connect(case, destinations, **options)
+        current = wait({"connected", "failed"})
+        expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
+        yield current
+    except BaseException:
+        with contextlib.suppress(RuntimeError, OSError, KeyError):
+            disconnect()
+        raise
+    final = disconnect()
+    expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
+    time.sleep(1)
+    expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+class Traffic:
+    """A program that keeps asking the "internet" pages. `exits` holds every address they saw."""
+
+    def __init__(self):
+        self.exits, self.done = set(), threading.Event()
+        self.askers = [threading.Thread(target=self.ask, args=(page,), daemon=True) for page in (INTERNET, INTERNET6)]
+
+    def ask(self, page):
+        while not self.done.is_set():
+            answer = fetch(page, 2)
+            if answer.startswith("exit="):
+                self.exits.add(answer)
+            self.done.wait(0.2)
+
+    def __enter__(self):
+        for asker in self.askers:
+            asker.start()
+        return self
+
+    def __exit__(self, *_):
+        self.done.set()
+        for asker in self.askers:
+            asker.join(timeout=10)
 
 
 def expect(condition, message):
@@ -595,6 +692,7 @@ def case_far_server(case):
     expect(not leftovers(), f"left behind: {leftovers()}")
 
 
+LAB = sys.modules[__name__]
 CASES = {
     "connect": case_connect,
     "full": case_full,
@@ -613,11 +711,13 @@ CASES = {
     "pin": case_pin,
     "leak": case_leak,
     "far-server": case_far_server,
+    **split_dns_cases.CASES,
+    **router_cases.CASES,
 }
 # Cases that need something the profile lacks are skipped for it.
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
-    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp"},
+    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp", "openvpn"},
     "wrong-psk": {"ikev2-psk", "l2tp"},
     "untrusted-ca": {"ikev2-eap", "ikev2-cert", "sstp"},
     "other-name": {"sstp"},
@@ -626,16 +726,26 @@ APPLIES = {
     "pin": {"sstp"},
     "leak": {"sstp"},
     "far-server": {"sstp"},
+    "router-full-v6": IPV6,
+    "roam-to-v6": IPV6,
 }
 
 
+def needs(protocol):
+    """Raises Skip without the protocol's server or a controller that offers it."""
+    file = {"wireguard": "wg-client.conf", "openvpn": "openvpn-client.ovpn"}.get(protocol)
+    if file and not (PEER / file).exists():
+        raise Skip(f"the lab server has no {protocol} (is it installed?)")
+
+
 def main():
-    global NAT
+    global NAT, SUSPEND
     parser = argparse.ArgumentParser()
     parser.add_argument("--protocol", action="append", choices=list(PROFILES), help="default: all")
     parser.add_argument("--case", action="append", choices=list(CASES), help="default: all")
     parser.add_argument("--nat", action="store_true",
                         help="the servers see the client as behind a NAT router; default: the IPsec protocols' traffic cases")
+    parser.add_argument("--suspend", action="store_true", help="let the case `suspend` suspend this VM for a minute")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
     if args.list:
@@ -644,10 +754,11 @@ def main():
         return 0
     if os.geteuid():
         sys.exit("run as root")
-    NAT = args.nat
+    NAT, SUSPEND = args.nat, args.suspend
     protocols = args.protocol or (list(SERVER_CONNECTION) if NAT else list(PROFILES))
     cases = args.case or (["connect", "full", "server-down", "transfer", "rekey"] if NAT else list(CASES))
     peer("outage", "off")
+    peer("router", "off")
     peer("nat", "on" if NAT else "off")
     try:
         failures = run(protocols, cases)
@@ -672,9 +783,14 @@ def run(protocols, cases):
                 time.sleep(2)
             try:
                 with resolved(SERVER) if protocol == "sstp" else contextlib.nullcontext():
-                    CASES[case](protocol)
+                    needs(protocol)
+                    run_case = CASES[case]
+                    # The cases of the other modules get this one: its servers, helpers and checks.
+                    run_case(protocol) if run_case.__module__ == __name__ else run_case(LAB, protocol)
                 print(f"PASS {label}", flush=True)
-            except (Failure, RuntimeError, OSError, KeyError) as error:
+            except Skip as reason:
+                print(f"SKIP {label}: {reason}", flush=True)
+            except (Failure, RuntimeError, OSError, LookupError, ValueError, subprocess.SubprocessError) as error:
                 failures += 1
                 print(f"FAIL {label}: {error}", flush=True)
                 try:

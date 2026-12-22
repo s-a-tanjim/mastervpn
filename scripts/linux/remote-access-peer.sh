@@ -1,7 +1,8 @@
 #!/bin/bash
-# Local IKEv2, L2TP/IPsec, PPTP and SSTP servers for qualifying the remote-access engine.
+# Local IKEv2, L2TP/IPsec, PPTP, SSTP, WireGuard and OpenVPN servers for qualifying the engines.
 # Run as root in a disposable VM (mvpn-lab); it never touches the VM's own routes
-# except 172.31.1.0/24, 203.0.113.0/24 and 198.18.0.2, and uses only documentation ranges.
+# except 172.31.1.0/24, 203.0.113.0/24 and 198.18.0.2, and, while the router is on, the
+# default routes. It uses only documentation ranges.
 #
 #   remote-access-peer.sh up      start the servers (state in /var/tmp/ra-peer)
 #   remote-access-peer.sh down    stop them and remove every namespace and link
@@ -9,6 +10,11 @@
 #   remote-access-peer.sh nat on|off      the servers see the client as behind a NAT router
 #   remote-access-peer.sh rekey NAME      rekey connection NAME (eap, cert, psk, l2tp) from the server
 #   remote-access-peer.sh spis            the SPIs of the servers' IPsec SAs, on one line
+#   remote-access-peer.sh wg-peer         the WireGuard server forgets the client's last handshake
+#   remote-access-peer.sh router on|off   namespace mode: the servers' far address and the
+#                                         "internet" lie behind a NAT router with two uplinks
+#   remote-access-peer.sh uplink a|b v4|v6|dual|none [HOST]   the client leaves by this uplink alone,
+#                                         with these families (none: it is down); HOST (default 2) ends its address
 #
 # RA_MODE=vm runs the servers directly on a dedicated server VM instead (no
 # namespaces): RA_NIC (default enp0s8) is the lab network, address 172.31.1.2,
@@ -21,6 +27,14 @@
 #   main --rd0/rd1-- rainet ("internet": 203.0.113.10, replies exit=<source address>)
 #   rasrv --rs0/rs1-- rainet (the servers NAT client pools to 172.31.4.1)
 # A page fetched directly shows exit=172.31.3.1, through a tunnel exit=172.31.4.1.
+# Tunnels of IKEv2, WireGuard and OpenVPN carry IPv6 too, NATed to 2001:db8:4::1. The network
+# has a DNS server of its own on 172.31.3.2 and 2001:db8:3::2.
+#
+# With the router on, everything but the client's attached networks goes through it:
+#   main --ru0/ru1-- rarouter   uplink a: 172.31.5.0/24, 2001:db8:5::/64
+#   main --rv0/rv1-- rarouter   uplink b: 172.31.6.0/24, 2001:db8:6::/64
+#   rarouter --rw0/rw1-- rasrv, rarouter --rx0/rx1-- rainet; IPv4 is NATed, IPv6 is not
+# A page fetched directly then shows exit=172.31.8.1, or the uplink's own IPv6 address.
 set -euo pipefail
 
 dir=/var/tmp/ra-peer
@@ -28,8 +42,9 @@ here=$(readlink -f -- "$(dirname -- "${BASH_SOURCE[0]}")")
 server_ip=172.31.1.2
 # An address of the server behind a router, which a full tunnel's own routes cover: the client must
 # keep its carrier off the tunnel. In VM mode every server answers there, behind the client's
-# default gateway (this VM); in namespace mode SSTP does.
+# default gateway (this VM); in namespace mode it is behind the server's own, or the router.
 far_ip=198.18.0.2
+far_ip6=2001:db8:98::2
 client_ip=172.31.1.1
 nat_ip=172.31.1.77
 server_name=vpn.lab.test
@@ -44,11 +59,19 @@ challenge_code=246810
 mode=${RA_MODE:-ns}
 nic=${RA_NIC:-enp0s8}
 
-# Where the servers listen: the far address too in VM mode. xl2tpd answers
+# Where the servers listen: the far address too. xl2tpd answers
 # from the address the route picks, not the one asked, so each address gets
 # its own xl2tpd: a reply from the wrong one misses the IPsec transport SA.
-if [[ $mode == ns ]]; then ike_addrs=$server_ip; l2tp_addrs=$server_ip; pptp_bind="bind $server_ip"
-else ike_addrs="$server_ip, $far_ip"; l2tp_addrs="$server_ip $far_ip"; pptp_bind=""; fi
+ike_addrs="$server_ip, $far_ip"
+l2tp_addrs="$server_ip $far_ip"
+# Inside a namespace the servers also listen on IPv6, and IKEv2 carries it.
+ike_ts=0.0.0.0/0
+v6_pool() { :; }
+if [[ $mode == ns ]]; then
+  ike_addrs+=", $far_ip6"
+  ike_ts+=", ::/0"
+  v6_pool() { printf ', pool-%s6' "$1"; }
+fi
 
 in_srv() { if [[ $mode == ns ]]; then ip netns exec rasrv "$@"; else "$@"; fi; }
 in_net() { if [[ $mode == ns ]]; then ip netns exec rainet "$@"; else "$@"; fi; }
@@ -109,6 +132,8 @@ up() {
     ip -n rasrv addr add 172.31.4.1/24 dev rs0; ip -n rasrv link set rs0 up
     ip -n rasrv addr add 10.200.0.2/32 dev lo
     ip -n rasrv addr add "$far_ip/32" dev lo
+    # Resolvers inside the VPN that no selected network covers.
+    ip -n rasrv addr add 10.210.0.53/32 dev lo
     ip route add "$far_ip/32" via "$server_ip"
     ip -n rainet addr add 172.31.3.2/24 dev rd1; ip -n rainet link set rd1 up
     ip -n rainet addr add 172.31.4.2/24 dev rs1; ip -n rainet link set rs1 up; ip -n rainet link set lo up
@@ -121,10 +146,24 @@ up() {
     # charon's own routes for the virtual addresses (table 220) pick the outer source.
     ip -n rasrv rule add priority 100 to 10.201.0.0/24 lookup main
     ip -n rainet route add 172.31.1.0/24 via 172.31.4.1 || true
-    in_srv sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
+    # IPv6: the "inside", the servers' far address and the resolvers, in the same places.
+    ip -6 addr add 2001:db8:3::1/64 dev rd0 nodad; ip -n rainet -6 addr add 2001:db8:3::2/64 dev rd1 nodad
+    ip -n rasrv -6 addr add 2001:db8:4::1/64 dev rs0 nodad; ip -n rainet -6 addr add 2001:db8:4::2/64 dev rs1 nodad
+    ip -n rasrv -6 addr add fdc0:200::2/128 dev lo; ip -n rasrv -6 addr add "$far_ip6/128" dev lo
+    ip -n rasrv -6 addr add fdc0:210::53/128 dev lo; ip -n rainet -6 addr add 2001:db8:113::10/128 dev lo
+    # A resolver of the "internet", for the routing map.
+    ip -n rainet addr add 203.0.113.53/32 dev lo
+    ip -n rasrv -6 route add default via 2001:db8:4::2
+    ip -n rasrv -6 route add fdc0:201::/64 via 2001:db8:4::2 src fdc0:200::2
+    ip -n rasrv -6 rule add priority 100 to fdc0:201::/64 lookup main
+    in_srv sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 \
+      net.ipv6.conf.all.forwarding=1
     in_srv nft -f - <<NFT
 table ip lab_nat {
-  chain post { type nat hook postrouting priority 100; ip saddr { 10.201.0.0/24, 10.202.0.0/24, 10.203.0.0/24, 10.206.0.0/24 } oifname "rs0" masquerade; }
+  chain post { type nat hook postrouting priority 100; ip saddr 10.200.0.0/13 oifname "rs0" masquerade; }
+}
+table ip6 lab_nat {
+  chain post { type nat hook postrouting priority 100; ip6 saddr fdc0::/16 oifname "rs0" masquerade; }
 }
 NFT
 
@@ -135,20 +174,33 @@ NFT
   # A file large enough to need full-size packets for a while, and its checksum.
   head -c 8388608 /dev/urandom > "$dir/www/big.bin"
   sha256sum < "$dir/www/big.bin" | cut -d' ' -f1 > "$dir/www/big.sha256"
+  if [[ $mode == ns ]]; then
+    (in_srv python3 -m http.server 8080 --bind fdc0:200::2 --directory "$dir/www" > "$dir/inside6.log" 2>&1 & echo $! > "$dir/inside6.pid")
+  fi
   (in_srv python3 -m http.server 8080 --bind 10.200.0.2 --directory "$dir/www" > "$dir/inside.log" 2>&1 & echo $! > "$dir/inside.pid")
   # In VM mode the Windows harness also asks the gateway address 172.31.1.3 directly (split DNS).
-  also=(); [[ $mode == ns ]] || also=(--also 172.31.1.3)
-  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" "${also[@]}" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
+  if [[ $mode == ns ]]; then also=(--also 10.210.0.53 --also fdc0:210::53); else also=(--also 172.31.1.3); fi
+  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" --names "$dir/dns.names" "${also[@]}" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
+  # The network's own DNS server gives the same answers: only who was asked tells them apart.
+  if [[ $mode == ns ]]; then
+    (cd "$here" && in_net python3 dns-fixture.py serve "$dir/network-dns.ready" --names "$dir/network-dns.names" --also 203.0.113.53 \
+      > "$dir/network-dns.log" 2>&1 & echo $! > "$dir/network-dns.pid")
+  fi
   cat > "$dir/echo.py" <<'PY'
-import http.server, sys
+import http.server, socket, sys, threading
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = f"exit={self.client_address[0]}\n".encode()
         self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
+class V6(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+if len(sys.argv) > 1:
+    threading.Thread(target=V6((sys.argv[1], 80), H).serve_forever, daemon=True).start()
 http.server.ThreadingHTTPServer(("203.0.113.10", 80), H).serve_forever()
 PY
-  (in_net python3 "$dir/echo.py" > "$dir/echo.log" 2>&1 & echo $! > "$dir/echo.pid")
+  echo6=(); [[ $mode != ns ]] || echo6=(2001:db8:113::10)
+  (in_net python3 "$dir/echo.py" "${echo6[@]}" > "$dir/echo.log" 2>&1 & echo $! > "$dir/echo.pid")
 
   # Certificates: a CA, the server (name and address), a client.
   (
@@ -184,7 +236,7 @@ connections {
   eap {
     version = 2
     local_addrs = $ike_addrs
-    pools = pool-eap
+    pools = pool-eap$(v6_pool eap)
     send_cert = always
     # The last proposals are what Windows' built-in IKEv2 client offers: it cannot be told to use more.
     proposals = aes256-sha256-modp2048,aes128-sha256-modp2048,aes256-sha384-modp3072,aes128-sha1-modp1024,aes256-sha1-modp1024,aes256-sha256-modp1024,aes256-sha384-modp1024,3des-sha1-modp1024
@@ -199,7 +251,7 @@ connections {
     }
     children {
       eap {
-        local_ts = 0.0.0.0/0
+        local_ts = $ike_ts
         esp_proposals = aes256-sha256,aes128-sha256,aes128-sha1,aes256gcm16,aes256-sha1,3des-sha1
       }
     }
@@ -207,7 +259,7 @@ connections {
   cert {
     version = 2
     local_addrs = $ike_addrs
-    pools = pool-cert
+    pools = pool-cert$(v6_pool cert)
     send_cert = always
     proposals = aes256-sha256-modp2048,aes128-sha256-modp2048
     local {
@@ -222,7 +274,7 @@ connections {
     }
     children {
       cert {
-        local_ts = 0.0.0.0/0
+        local_ts = $ike_ts
         esp_proposals = aes256-sha256,aes128-sha256,aes256gcm16
       }
     }
@@ -230,7 +282,7 @@ connections {
   psk {
     version = 2
     local_addrs = $ike_addrs
-    pools = pool-psk
+    pools = pool-psk$(v6_pool psk)
     proposals = aes256-sha256-modp2048,aes128-sha256-modp2048
     local {
       auth = psk
@@ -242,7 +294,7 @@ connections {
     }
     children {
       psk {
-        local_ts = 0.0.0.0/0
+        local_ts = $ike_ts
         esp_proposals = aes256-sha256,aes128-sha256,aes256gcm16
       }
     }
@@ -280,6 +332,18 @@ pools {
   pool-psk {
     addrs = 10.201.0.128/26
     dns = 10.200.0.2
+  }
+  pool-eap6 {
+    addrs = fdc0:201::100/120
+    dns = fdc0:200::2
+  }
+  pool-cert6 {
+    addrs = fdc0:201::200/120
+    dns = fdc0:200::2
+  }
+  pool-psk6 {
+    addrs = fdc0:201::300/120
+    dns = fdc0:200::2
   }
 }
 secrets {
@@ -353,7 +417,6 @@ CONF
 option $dir/options.pptpd
 localip 10.200.0.2
 remoteip 10.203.0.100-110
-$pptp_bind
 pidfile $dir/pptpd.pid
 CONF
   # pppd reads its secrets from /etc/ppp/chap-secrets.
@@ -363,34 +426,38 @@ CONF
   sstp_server
   sleep 1
   in_srv ss -lntup | sed 's/^/  server: /'
-  # A WireGuard server for the Windows qualification (VM mode, wireguard-tools installed): the
-  # client configuration is $dir/wg-client.conf. Replies from the "inside" address need it as source.
-  if [[ $mode != ns ]] && command -v wg >/dev/null; then
+  # A WireGuard server (wireguard-tools installed): the client configuration is
+  # $dir/wg-client.conf. Replies from the "inside" address need it as source.
+  local wg_dns=10.200.0.2 wg_client=10.204.0.2/32 wg_allowed=0.0.0.0/0
+  if [[ $mode == ns ]]; then wg_dns+=", fdc0:200::2" wg_client+=", fdc0:204::2/128" wg_allowed+=", ::/0"; fi
+  if command -v wg >/dev/null; then
     wg genkey | tee "$dir/wg-server.key" | wg pubkey > "$dir/wg-server.pub"
     wg genkey | tee "$dir/wg-client.key" | wg pubkey > "$dir/wg-client.pub"
-    ip link add wg0 type wireguard
-    ip addr add 10.204.0.1/24 dev wg0
-    wg set wg0 listen-port 51820 private-key "$dir/wg-server.key" peer "$(cat "$dir/wg-client.pub")" allowed-ips 10.204.0.2/32
-    ip link set wg0 mtu 1420 up
-    ip route replace 10.204.0.0/24 dev wg0 src 10.200.0.2
+    in_srv ip link add wg0 type wireguard
+    in_srv ip addr add 10.204.0.1/24 dev wg0
+    in_srv wg set wg0 listen-port 51820 private-key "$dir/wg-server.key"
+    wg_peer
+    in_srv ip link set wg0 mtu 1420 up
+    in_srv ip route replace 10.204.0.0/24 dev wg0 src 10.200.0.2
+    [[ $mode != ns ]] || in_srv ip -6 route replace fdc0:204::/64 dev wg0 src fdc0:200::2
     cat > "$dir/wg-client.conf" <<WG
 [Interface]
 PrivateKey = $(cat "$dir/wg-client.key")
-Address = 10.204.0.2/32
-DNS = 10.200.0.2
+Address = $wg_client
+DNS = $wg_dns
 MTU = 1420
 
 [Peer]
 PublicKey = $(cat "$dir/wg-server.pub")
-AllowedIPs = 0.0.0.0/0
+AllowedIPs = $wg_allowed
 Endpoint = $server_ip:51820
 PersistentKeepalive = 0
 WG
   fi
-  # An OpenVPN 2 server for the Windows qualification (VM mode, openvpn installed) on UDP 1194,
-  # pool 10.205.0.0/24. User $user signs in with the password; user $challenge_user gets a dynamic
+  # An OpenVPN 2 server (openvpn installed) on UDP 1194, pool 10.205.0.0/24, in namespace mode
+  # with IPv6 and a DNS domain. User $user signs in with the password; user $challenge_user gets a dynamic
   # (CRV1) challenge through deferred authentication, and only its answer signs in.
-  if [[ $mode != ns ]] && command -v openvpn >/dev/null; then
+  if command -v openvpn >/dev/null; then
     cat > "$dir/openvpn-check.sh" <<CHECK
 #!/bin/sh
 name=\$(sed -n 1p "\$1"); pass=\$(sed -n 2p "\$1")
@@ -430,14 +497,114 @@ writepid $dir/openvpn.pid
 log $dir/openvpn.log
 verb 3
 OVPN
-    openvpn --config "$dir/openvpn.conf" --daemon
+    if [[ $mode == ns ]]; then
+      # The obsolete tun-ipv6 flag older servers push is one MasterVPN refuses.
+      install -d "$dir/openvpn-clients"; echo 'push-remove tun-ipv6' > "$dir/openvpn-clients/DEFAULT"
+      cat >> "$dir/openvpn.conf" <<OVPN
+server-ipv6 fdc0:205::/64
+client-config-dir $dir/openvpn-clients
+push "dhcp-option DNS6 fdc0:200::2"
+push "dhcp-option DOMAIN corp.mastervpn.test"
+OVPN
+    fi
+    in_srv openvpn --config "$dir/openvpn.conf" --daemon
     for _ in $(seq 30); do grep -q 'Initialization Sequence Completed' "$dir/openvpn.log" 2>/dev/null && break; sleep 1; done
-    ip route replace 10.205.0.0/24 dev ovpn0 src 10.200.0.2
+    in_srv ip route replace 10.205.0.0/24 dev ovpn0 src 10.200.0.2
+    [[ $mode != ns ]] || in_srv ip -6 route replace fdc0:205::/64 dev ovpn0 src fdc0:200::2
     # The client's profile: the password or the challenge user signs in with it.
     printf 'client\ndev tun\nproto udp\nremote %s 1194\nnobind\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\nauth-user-pass\n<ca>\n%s\n</ca>\n' \
       "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"
   fi
   echo "peer up: server $server_ip ($server_name) user $user; state in $dir"
+}
+
+# The WireGuard server knows the client afresh. A server remembers the newest handshake time and
+# refuses older ones, so a client whose clock went back needs this.
+wg_peer() {
+  local allowed=10.204.0.2/32
+  [[ $mode != ns ]] || allowed+=,fdc0:204::2/128
+  in_srv wg set wg0 peer "$(cat "$dir/wg-client.pub")" remove
+  in_srv wg set wg0 peer "$(cat "$dir/wg-client.pub")" allowed-ips "$allowed"
+}
+
+# Namespace mode: a NAT router between the client and both the servers' far address and the
+# "internet". The client's default routes point at it with a metric that wins over the VM's own.
+router() {
+  [[ $mode == ns ]] || { echo 'the router needs namespace mode' >&2; exit 2; }
+  if ip netns list | grep -qw rarouter; then
+    ip netns del rarouter
+    ip link del ru0 2>/dev/null || true
+    ip link del rv0 2>/dev/null || true
+    for family in -4 -6; do while ip $family route del default metric 50 2>/dev/null; do :; done; done
+    ip -n rasrv link del rw1 2>/dev/null || true
+    ip -n rainet link del rx1 2>/dev/null || true
+    ip route replace 203.0.113.0/24 via 172.31.3.2
+    ip route replace "$far_ip/32" via "$server_ip"
+  fi
+  [[ ${1:-} == on ]] || return 0
+  ip netns add rarouter
+  ip -n rarouter link set lo up
+  ip link add ru0 type veth peer name ru1 netns rarouter
+  ip link add rv0 type veth peer name rv1 netns rarouter
+  ip -n rarouter link add rw0 type veth peer name rw1 netns rasrv
+  ip -n rarouter link add rx0 type veth peer name rx1 netns rainet
+  local link
+  for link in ru1:5 rv1:6 rw0:7 rx0:8; do
+    ip -n rarouter addr add "172.31.${link#*:}.1/24" dev "${link%:*}"
+    ip -n rarouter -6 addr add "2001:db8:${link#*:}::1/64" dev "${link%:*}" nodad
+    ip -n rarouter link set "${link%:*}" up
+  done
+  ip -n rasrv addr add 172.31.7.2/24 dev rw1; ip -n rasrv -6 addr add 2001:db8:7::2/64 dev rw1 nodad; ip -n rasrv link set rw1 up
+  ip -n rainet addr add 172.31.8.2/24 dev rx1; ip -n rainet -6 addr add 2001:db8:8::2/64 dev rx1 nodad; ip -n rainet link set rx1 up
+  ip -n rarouter route add "$far_ip/32" via 172.31.7.2; ip -n rarouter route add 203.0.113.0/24 via 172.31.8.2
+  ip -n rarouter -6 route add "$far_ip6/128" via 2001:db8:7::2; ip -n rarouter -6 route add 2001:db8:113::/48 via 2001:db8:8::2
+  local uplink
+  for uplink in 5 6; do
+    ip -n rasrv -6 route add "2001:db8:$uplink::/64" via 2001:db8:7::1
+    ip -n rainet -6 route add "2001:db8:$uplink::/64" via 2001:db8:8::1
+  done
+  ip netns exec rarouter sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
+    net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
+  ip netns exec rarouter nft -f - <<NFT
+table ip router {
+  chain post { type nat hook postrouting priority 100; oifname { "rw0", "rx0" } masquerade; }
+}
+NFT
+  # GRE passes a NAT only with the kernel's PPTP helper.
+  modprobe -a nf_conntrack_pptp nf_nat_pptp 2>/dev/null || true
+  rm -f "$dir/router-no-pptp"
+  ip netns exec rarouter nft -f - 2>/dev/null <<NFT || touch "$dir/router-no-pptp"
+table ip router {
+  ct helper pptp { type "pptp" protocol tcp; }
+  chain helpers { type filter hook prerouting priority 0; ip daddr $far_ip tcp dport 1723 ct helper set "pptp"; }
+}
+NFT
+  ip route del "$far_ip/32" 2>/dev/null || true
+  ip route del 203.0.113.0/24 2>/dev/null || true
+}
+
+# The new uplink works before the old one goes, as when a computer changes networks. A family it
+# lacks gets an unreachable default route, or the VM's own default route would carry it.
+uplink() {
+  local dev=ru0 other=rv0 net=5 family=$2 host=${3:-2}
+  [[ $1 == a ]] || { dev=rv0 other=ru0 net=6; }
+  ip link set "$dev" up
+  ip addr flush dev "$dev" scope global
+  if [[ $family == v6 || $family == none ]]; then
+    ip route replace unreachable default metric 50
+  else
+    ip addr add "172.31.$net.$host/24" dev "$dev"
+    ip route replace default via "172.31.$net.1" dev "$dev" metric 50
+  fi
+  while ip -6 route del default metric 50 2>/dev/null; do :; done
+  if [[ $family == v4 || $family == none ]]; then
+    ip -6 route add unreachable default metric 50
+  else
+    ip -6 addr add "2001:db8:$net::$host/64" dev "$dev" nodad
+    ip -6 route add default via "2001:db8:$net::1" dev "$dev" metric 50
+  fi
+  ip link set "$other" down
+  [[ $family != none ]] || ip link set "$dev" down
 }
 
 # The VPN servers stop answering: every packet of a VPN carrier (IKE, ESP, L2TP,
@@ -508,7 +675,8 @@ down() {
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
   outage off 2>/dev/null || true
   in_srv nft delete table ip ranat 2>/dev/null || true
-  for name in inside dns echo charon sstp; do
+  [[ $mode != ns ]] || router off 2>/dev/null || true
+  for name in inside inside6 dns network-dns echo charon sstp; do
     [[ -f $dir/$name.pid ]] && kill_tree "$(cat "$dir/$name.pid")"
   done
   if [[ $mode != ns ]]; then
@@ -554,11 +722,17 @@ down() {
 case ${1:-} in
 up) up ;;
 down) down ;;
-outage | nat)
+outage | nat | router)
   [[ $EUID -eq 0 && ${2:-} =~ ^(on|off)$ ]] || { echo "usage (as root): $0 $1 on|off" >&2; exit 2; }
   "$1" "$2"
   ;;
 rekey) rekey "${2:-}" ;;
 spis) spis ;;
-*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis" >&2; exit 2 ;;
+uplink)
+  [[ $EUID -eq 0 && ${2:-} =~ ^[ab]$ && ${3:-} =~ ^(v4|v6|dual|none)$ && ${4:-2} =~ ^[0-9]+$ ]] ||
+    { echo "usage (as root): $0 uplink a|b v4|v6|dual|none [HOST]" >&2; exit 2; }
+  uplink "$2" "$3" "${4:-2}"
+  ;;
+wg-peer) wg_peer ;;
+*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer" >&2; exit 2 ;;
 esac

@@ -215,21 +215,55 @@ impl WinHost {
     /// route first, so the address falls back into the tunnel while the
     /// guard still permits it, then the set entry.
     fn remove_expired(&self, addresses: &[IpAddr]) -> io::Result<()> {
-        let gone: Vec<HostRoute> = lock(&self.routes)
-            .iter()
-            .filter(|route| addresses.contains(&route.destination))
-            .copied()
-            .collect();
-        for route in &gone {
-            net::delete_host_route(route)?;
+        {
+            // Held throughout, so `follow_default` never replaces a route
+            // that is being removed.
+            let mut routes = lock(&self.routes);
+            for route in routes.iter() {
+                if addresses.contains(&route.destination) {
+                    net::delete_host_route(route)?;
+                }
+            }
+            routes.retain(|route| !addresses.contains(&route.destination));
+            record(&self.directory, &routes)?;
         }
-        lock(&self.routes).retain(|route| !addresses.contains(&route.destination));
-        self.record()?;
         self.change_sets(|sets| {
             for address in addresses {
                 sets.direct.remove(address);
             }
         })
+    }
+
+    /// Moves the direct routes to the physical default route of now, after a
+    /// change of gateway or network.
+    fn follow_default(&self) -> io::Result<()> {
+        let mut routes = lock(&self.routes);
+        if routes.is_empty() {
+            return Ok(());
+        }
+        let moved = moved_routes(
+            &routes,
+            net::physical_default(false, &self.exclude)?,
+            net::physical_default(true, &self.exclude)?,
+        );
+        if moved.is_empty() {
+            return Ok(());
+        }
+        // Old and new are both recorded while both may exist.
+        routes.extend(moved.iter().map(|(_, new)| *new));
+        record(&self.directory, &routes)?;
+        for (old, new) in &moved {
+            net::add_host_route(new)?;
+            net::delete_host_route(old)?;
+        }
+        routes.retain(|route| !moved.iter().any(|(old, _)| old == route));
+        record(&self.directory, &routes)?;
+        crate::log_info!(
+            "tunnel",
+            "Moved {} direct routes to this network's gateway.",
+            moved.len()
+        );
+        Ok(())
     }
 
     /// Removes the routes of retired tunnel addresses. The name sets keep
@@ -265,6 +299,31 @@ impl WinHost {
         Ok(learned.tunnel().iter().all(|address| on(address, true))
             && learned.direct().iter().all(|address| on(address, false)))
     }
+}
+
+/// The routes that do not leave by their family's default route, each with
+/// its replacement. Without a default route there is nowhere to move them.
+fn moved_routes(
+    routes: &[HostRoute],
+    ipv4: Option<(u64, IpAddr)>,
+    ipv6: Option<(u64, IpAddr)>,
+) -> Vec<(HostRoute, HostRoute)> {
+    routes
+        .iter()
+        .filter_map(|old| {
+            let (interface, next_hop) = if old.destination.is_ipv6() {
+                ipv6
+            } else {
+                ipv4
+            }?;
+            let new = HostRoute {
+                destination: old.destination,
+                interface,
+                next_hop,
+            };
+            (new != *old).then_some((*old, new))
+        })
+        .collect()
 }
 
 impl Apply for WinHost {
@@ -376,7 +435,8 @@ pub(super) async fn start_forwarder(
 }
 
 /// The forwarder runs, this computer's own DNS servers are current, other
-/// VPNs' names are sent to the forwarder, and every learned address is filtered and routed where its rule says.
+/// VPNs' names are sent to the forwarder, direct routes follow the default
+/// route, and every learned address is filtered and routed where its rule says.
 pub(super) async fn check(
     state: &DomainState,
     forwarder: Option<&Forwarder<WinHost>>,
@@ -395,6 +455,11 @@ pub(super) async fn check(
         .map_err(|error| failed(&format!("Reading the name rules failed: {error}")))?
     {
         return Err(failed("The rules for other VPNs' names are not in place."));
+    }
+    if let Err(error) = forwarder.host().follow_default() {
+        return Err(failed(&format!(
+            "Direct routes could not follow the default route: {error}"
+        )));
     }
     let routed = state
         .read_consistent(|learned| async move { forwarder.host().routes_match(&learned) })
@@ -618,6 +683,32 @@ mod tests {
         assert_eq!(parse_route("203.0.113.7 1689399632855040"), None);
         assert_eq!(parse_route("203.0.113.7 x 192.0.2.1"), None);
         assert_eq!(parse_route("203.0.113.7 1 192.0.2.1 extra"), None);
+    }
+
+    #[test]
+    fn direct_routes_follow_the_default_route_of_their_family() {
+        let route = |destination: &str, interface, next_hop: &str| HostRoute {
+            destination: destination.parse().unwrap(),
+            interface,
+            next_hop: next_hop.parse().unwrap(),
+        };
+        let routes = [
+            route("203.0.113.7", 1, "192.0.2.1"),
+            route("2001:db8::7", 1, "fe80::1"),
+        ];
+        let same = Some((1, "192.0.2.1".parse().unwrap()));
+        let same6 = Some((1, "fe80::1".parse().unwrap()));
+        assert_eq!(moved_routes(&routes, same, same6), []);
+        // Another gateway on the same interface, and another interface.
+        assert_eq!(
+            moved_routes(&routes, Some((1, "192.0.2.254".parse().unwrap())), same6),
+            [(routes[0], route("203.0.113.7", 1, "192.0.2.254"))]
+        );
+        assert_eq!(
+            moved_routes(&routes, same, Some((2, "fe80::1".parse().unwrap()))),
+            [(routes[1], route("2001:db8::7", 2, "fe80::1"))]
+        );
+        assert_eq!(moved_routes(&routes, None, None), []);
     }
 
     #[test]

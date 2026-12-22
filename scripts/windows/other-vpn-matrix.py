@@ -27,7 +27,6 @@ import importlib.util
 import ipaddress
 import itertools
 import json
-import re
 import shutil
 import sys
 import time
@@ -37,11 +36,10 @@ spec = importlib.util.spec_from_file_location("smoke", Path(__file__).with_name(
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 Failure, expect, run, run_status, powershell = smoke.Failure, smoke.expect, smoke.run, smoke.run_status, smoke.powershell
+Capture = smoke.Capture
 
 PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
-CAPTURE = Path(r"C:\py\other-vpn.etl")
 FORGED = Path(r"C:\py\forged\tailscaled.exe")
-GUARD_PROVIDER = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
 OWN_NAME_RULES = "5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a0"
 NAME_RULES = r"HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig"
 DNS_PORTS = {53, 853, 5353, 5355}
@@ -84,7 +82,7 @@ def filters(path):
 def disconnect():
     smoke.disconnect()
     path = Path(r"C:\py\wfp-after.xml")
-    expect(GUARD_PROVIDER not in filters(path), "Disconnect left filters of the guard")
+    expect(smoke.GUARD_PROVIDER not in filters(path), "Disconnect left filters of the guard")
     expect(OWN_NAME_RULES not in name_rules(), "Disconnect left name rules")
 
 
@@ -135,49 +133,6 @@ def resolve(name):
     """Through the system resolver, as an application would."""
     run("ipconfig", "/flushdns")
     return powershell(f"(Resolve-DnsName -Name '{name}' -Type A -ErrorAction SilentlyContinue).IPAddress").split()[:1]
-
-
-class Capture:
-    """Everything sent on the physical adapters, as (address, protocol, port)."""
-
-    def __enter__(self):
-        run("pktmon", "stop")
-        run("pktmon", "filter", "remove")
-        code, text = run_status("pktmon", "start", "--capture", "--comp", "nics", "--pkt-size", "128", "--file-name", str(CAPTURE))
-        expect(code == 0, f"pktmon did not start: {text.strip()[:200]}")
-        time.sleep(1)
-        return self
-
-    def __exit__(self, *_):
-        run("pktmon", "stop")
-
-    def stop(self):
-        run("pktmon", "stop")
-        text = CAPTURE.with_suffix(".txt")
-        run("pktmon", "etl2txt", str(CAPTURE), "--out", str(text), timeout=120)
-        macs = powershell("(Get-NetAdapter -Physical).MacAddress").upper()
-        physical = set(re.findall(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", macs))
-        expect(physical, "no physical network adapter found to tell the uplink's packets from the others")
-        return {packet for line in text.read_text(encoding="utf-16", errors="replace").splitlines()
-                if (packet := parse(line, physical))}
-
-
-def parse(line, physical):
-    """(destination, protocol, port or 0) of a packet one of `physical` sent; None for other lines."""
-    sender = re.match(r"\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}) > ", line)
-    packet = re.search(r"(?:IPv4|IPv6|ethertype IPv[46])[^:]*:.*? (\S+) > (\S+?): (.*)", line)
-    if not sender or sender.group(1).upper() not in physical or not packet:
-        return None
-    target, about = packet.group(2), packet.group(3)
-    try:
-        return str(ipaddress.ip_address(target)), "other", 0
-    except ValueError:
-        address, _, port = target.rpartition(".")
-    try:
-        return str(ipaddress.ip_address(address)), "tcp" if about.startswith("Flags") else "udp", int(port)
-    except ValueError:
-        # Never read a packet nobody understood as nothing sent.
-        raise Failure(f"pktmon line not understood: {line.strip()[:160]}") from None
 
 
 def leaks(lab, seen, full, reachable):

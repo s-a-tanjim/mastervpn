@@ -86,7 +86,7 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 
 - **Listener:** `127.77.77.53:53` (all of 127/8 is loopback), set as the tunnel interface's only DNS server.
 - **Name sets:** WFP filters marked in their provider data, replaced in one transaction per change (512 addresses per filter); they go with the guard.
-- **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route that is not MasterVPN's. Direct routes are written to `learned-routes` before they exist and removed on cleanup, at start and by `windows-restore-networking`.
+- **Routes:** a tunnel-ruled address gets a host route on the tunnel; a direct-ruled one a host route through the lowest-metric default route that is not MasterVPN's. Direct routes are written to `learned-routes` before they exist, move to the new gateway when that default route changes (checked every 5 s), and are removed on cleanup, at start and by `windows-restore-networking`.
 - **Upstream:** sockets bound with `IP_UNICAST_IF`; under split DNS this computer's servers are read from the adapter holding the physical default route. The map's direct resolvers are asked through that adapter too, so one reached only through a second adapter does not answer. Never run with added resolvers.
 - **Cache:** `ipconfig /flushdns` at connect, then the exact ruled names are looked up.
 
@@ -144,11 +144,11 @@ CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
 In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](remote-access.md#qualification): leak, name-lookup, outage, `taskkill /f`, IPv6, large-download and rekey checks, IKEv2 and L2TP also behind NAT. WireGuardNT installed its driver on first use. OpenVPN connected to public servers over UDP and TCP with a clean capture. Unproven, by risk:
 
 1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
-2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters.
-3. Names: learned routes across network changes.
-4. DNS: OS DoH. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
-5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting.
-6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting.
+2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters ([`boot-smoke.py`](../scripts/windows/boot-smoke.py), not yet run).
+3. Names: learned routes across network changes (`gateway-change`, not yet run).
+4. DNS: OS DoH (`os-doh*`, not yet run). The lab captures ports 53, 853, 5353 and 5355 on every adapter.
+5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting ([`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), not yet run; it does not cover the lock screen).
+6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting (`local-attacks-smoke.py`, not yet run).
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
 9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.

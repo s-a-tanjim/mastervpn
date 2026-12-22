@@ -14,7 +14,7 @@ remote-access-peer.sh. Windows trusts IKEv2 and SSTP servers by its own
 root store only, so the harness imports ca.pem into LocalMachine\\Root for the run
 (and removes it at the end). The lab VM routes its "internet" through the server:
 a default route on the lab NIC that wins over the management NIC's.
-Prints one PASS or FAIL line per case.
+Prints one PASS or FAIL line per case, or SKIP with what the VM lacks.
 """
 import argparse
 import hashlib
@@ -52,6 +52,11 @@ OWN_DNS, OWN_DNS_LATER, OWN_SUFFIX = "172.31.1.3", "172.31.1.2", "home.mastervpn
 OTHER, OTHER_ADDRESS = "other.mastervpn.test", "198.51.100.9"
 # The servers also answer behind the lab gateway, where a full tunnel's own routes cover them.
 LAB_GATEWAY, LAB_GATEWAY6 = "172.31.1.3", "2001:db8:97::1"
+# The gateway the lab network changes to while connected.
+LAB_GATEWAY_LATER, LAB_NETWORK = "172.31.1.4", "172.31.1.0/24"
+GUARD_PROVIDER = "d12e9fa5-9bd8-42c8-b567-4ee9fbb11994"
+LOCKDOWN_PROVIDER = "54120230-cad2-4d45-a52d-44b84dc7217c"
+WFP_DUMP = Path(r"C:\py\wfp.xml")
 FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
 DIRECT_EXIT = "exit=172.31.1.1"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
@@ -69,6 +74,7 @@ SERVER_CONNECTION = {"ikev2-eap": "eap", "l2tp": "l2tp"}
 # Name lookups of every kind: DNS, DNS over TLS, mDNS, LLMNR.
 NAME_PORTS = ("53", "853", "5353", "5355")
 CAPTURE = r"C:\py\names.etl"
+UPLINK_CAPTURE = Path(r"C:\py\uplinks.etl")
 HOSTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/drivers/etc/hosts"
 HOSTS_BASELINE = ""
 
@@ -237,9 +243,37 @@ class Failure(Exception):
     pass
 
 
+class Skip(Exception):
+    """This VM lacks something the case needs."""
+
+
 def expect(condition, message):
     if not condition:
         raise Failure(message)
+
+
+def filters(text):
+    """{provider: [persistent, other]} filter counts of ours in `netsh wfp show filters`."""
+    counts = {GUARD_PROVIDER: [0, 0], LOCKDOWN_PROVIDER: [0, 0]}
+    # A filter is an <item> with a <filterKey>; the conditions inside are items without one.
+    for block in re.split(r"<filterkey>", text.lower())[1:]:
+        provider = re.search(r"<providerkey>\{([0-9a-f-]+)\}", block)
+        if provider and provider.group(1) in counts:
+            persistent = "fwpm_filter_flag_persistent" in block
+            counts[provider.group(1)][0 if persistent else 1] += 1
+    return counts
+
+
+def own_filters():
+    code, text = run_status("netsh", "wfp", "show", "filters", f"file={WFP_DUMP}", timeout=120)
+    expect(code == 0, f"netsh did not list the filters: {text.strip()[:200]}")
+    data = WFP_DUMP.read_bytes()
+    text = data.decode("utf-16" if data[:2] == b"\xff\xfe" else "utf-8", errors="replace")
+    expect("<filterKey>" in text, "netsh listed no filters")
+    found = filters(text)
+    missed = [provider for provider, count in found.items() if provider in text.lower() and not sum(count)]
+    expect(not missed, f"filters of {missed} are there, but were not understood")
+    return found
 
 
 def leftovers():
@@ -253,9 +287,9 @@ def leftovers():
     routes = powershell("Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -like '10.200.*' -or $_.DestinationPrefix -like '10.20?.*' } | ForEach-Object { $_.DestinationPrefix }").split()
     if routes:
         problems.append(f"routes: {routes}")
-    wfp = powershell(r"netsh wfp show filters file=C:\py\wfp.xml | Out-Null; (Select-String -Path C:\py\wfp.xml -Pattern 'd12e9fa5-9bd8-42c8-b567-4ee9fbb11994' -SimpleMatch -CaseSensitive:$false | Measure-Object).Count", 120).strip()
-    if wfp not in ("0", ""):
-        problems.append(f"WFP filters of the guard: {wfp} lines")
+    left = sum(own_filters()[GUARD_PROVIDER])
+    if left:
+        problems.append(f"{left} filters of the guard")
     learned = powershell(f"Get-NetRoute -DestinationPrefix {RULED_ADDRESS}/32 -ErrorAction SilentlyContinue | ForEach-Object {{ $_.InterfaceAlias }}").split()
     if learned:
         problems.append(f"learned route to {RULED_ADDRESS} on {learned}")
@@ -364,6 +398,64 @@ def queried(line):
     """The name a captured query asks for, as pktmon and tcpdump print it ("1234+ A? name. (38)")."""
     query = re.search(r"\s[A-Z0-9]+\? (\S+?)\.? \(", line)
     return query.group(1).lower() if query else "?"
+
+
+class Capture:
+    """Everything sent on the physical adapters, as (address, protocol, port)."""
+
+    def __enter__(self):
+        run("pktmon", "stop")
+        run("pktmon", "filter", "remove")
+        code, text = run_status("pktmon", "start", "--capture", "--comp", "nics", "--pkt-size", "128", "--file-name", str(UPLINK_CAPTURE))
+        expect(code == 0, f"pktmon did not start: {text.strip()[:200]}")
+        time.sleep(1)
+        return self
+
+    def __exit__(self, *_):
+        run("pktmon", "stop")
+
+    def stop(self):
+        run("pktmon", "stop")
+        text = UPLINK_CAPTURE.with_suffix(".txt")
+        run("pktmon", "etl2txt", str(UPLINK_CAPTURE), "--out", str(text), timeout=120)
+        macs = powershell("(Get-NetAdapter -Physical).MacAddress").upper()
+        physical = set(re.findall(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", macs))
+        expect(physical, "no physical network adapter found to tell the uplink's packets from the others")
+        return {packet for line in text.read_text(encoding="utf-16", errors="replace").splitlines()
+                if (packet := parse(line, physical))}
+
+
+def parse(line, physical):
+    """(destination, protocol, port or 0) of a packet one of `physical` sent; None for other lines."""
+    sender = re.match(r"\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}) > ", line)
+    packet = re.search(r"(?:IPv4|IPv6|ethertype IPv[46])[^:]*:.*? (\S+) > (\S+?): (.*)", line)
+    if not sender or sender.group(1).upper() not in physical or not packet:
+        return None
+    target, about = packet.group(2), packet.group(3)
+    try:
+        return str(ipaddress.ip_address(target)), "other", 0
+    except ValueError:
+        address, _, port = target.rpartition(".")
+    try:
+        return str(ipaddress.ip_address(address)), "tcp" if about.startswith("Flags") else "udp", int(port)
+    except ValueError:
+        # Never read a packet nobody understood as nothing sent.
+        raise Failure(f"pktmon line not understood: {line.strip()[:160]}") from None
+
+
+def strays(seen, direct=()):
+    """What a full tunnel should have kept in, of what Capture saw. The attached networks are left
+    off the tunnel, and so are the addresses in `direct`; no lookup is."""
+    attached = [ipaddress.ip_network(network) for network in (LAB_LAN, LAB_NETWORK)]
+    found = []
+    for address, protocol, port in sorted(seen):
+        ip = ipaddress.ip_address(address)
+        if str(port) not in NAME_PORTS and (
+                address in direct or ip.is_multicast or ip.is_link_local or port in (67, 547)
+                or any(ip in network for network in attached if network.version == ip.version)):
+            continue
+        found.append(f"{protocol} {address}:{port}")
+    return found
 
 
 def everything_but_lan():
@@ -525,6 +617,145 @@ def case_names_direct(case):
     resolve_ruled()
     expect(fetch(INTERNET) == DIRECT_EXIT, "after the lookup the internet page did not leave direct")
     names_done()
+
+
+def direct_route():
+    """The next hops of the host routes to the ruled name's address."""
+    return powershell(f"Get-NetRoute -DestinationPrefix {RULED_ADDRESS}/32 -ErrorAction SilentlyContinue | "
+                      "ForEach-Object { $_.NextHop }").split()
+
+
+def move_gateway(old, new):
+    """The lab network's router is now at `new`: `old` answers no more, and the default route follows."""
+    server(f"sudo ip addr replace {new}/24 dev enp0s8")
+    powershell(f"$old = Get-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias '{LAB_CARD}' -NextHop {old} -PolicyStore ActiveStore; "
+               f"New-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias '{LAB_CARD}' -NextHop {new} -RouteMetric $old.RouteMetric | Out-Null; "
+               f"Remove-NetRoute -DestinationPrefix 0.0.0.0/0 -InterfaceAlias '{LAB_CARD}' -NextHop {old} -Confirm:$false")
+    server(f"sudo ip addr del {old}/24 dev enp0s8 2>/dev/null || true")
+    powershell(f"Remove-NetNeighbor -InterfaceAlias '{LAB_CARD}' -IPAddress {old} -Confirm:$false -ErrorAction SilentlyContinue")
+
+
+def case_gateway_change(case):
+    """The network's gateway changes while a direct name's address has a route of its own: the route
+    moves to the new gateway, the session stays, and nothing protected leaves meanwhile."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    current = connected(case, everything_but_lan(), allow_lan=True, domains={"tunnel": [], "direct": [RULED_PATTERN], "fixed": []},
+                        dns={"split": False, "blockAppDns": False, "servers": []})
+    resolve_ruled()
+    expect(fetch(INTERNET) == DIRECT_EXIT, "the direct name's address did not leave direct before the change")
+    expect(direct_route() == [LAB_GATEWAY], f"the learned route goes to {direct_route()}, not {LAB_GATEWAY}")
+    try:
+        with Capture() as capture:
+            move_gateway(LAB_GATEWAY, LAB_GATEWAY_LATER)
+            # The service checks every 5 s; the rest is for a slow VM.
+            deadline = time.time() + 20
+            while direct_route() != [LAB_GATEWAY_LATER] and time.time() < deadline:
+                reaches(OTHER_ADDRESS, 80)  # A protected address that nobody has.
+            hops, page = direct_route(), fetch(INTERNET)
+            expect(fetch(INSIDE) == "hello through remote access", "the inside page is not reachable after the change")
+            seen = capture.stop()
+        left = strays(seen, {RULED_ADDRESS})
+        print(f"    learned route now by {hops}; {len(seen)} kinds of packets seen")
+        expect(hops == [LAB_GATEWAY_LATER], f"the learned route goes to {hops}, not {LAB_GATEWAY_LATER}")
+        expect(page == DIRECT_EXIT, f"the direct name's page after the change: {page!r}")
+        expect(not left, f"left the uplink around the change: {left[:4]}")
+        now = status()
+        expect(now["phase"] == "connected" and now["retryCount"] == current["retryCount"],
+               f"the session did not survive: {now['phase']} {now['failure']}")
+    finally:
+        if phase() not in ("disconnected", None):
+            disconnect()
+        move_gateway(LAB_GATEWAY_LATER, LAB_GATEWAY)
+    names_done()
+
+
+def doh_server(state, address):
+    """Windows itself asks `address` over HTTPS, without falling back to plain DNS. A server Windows
+    knows already keeps its template."""
+    known = powershell(f"(Get-DnsClientDohServerAddress -ServerAddress {address} -ErrorAction SilentlyContinue).DohTemplate").strip()
+    verb = "Set" if known else "Add"
+    if state == "on":
+        powershell(f"{verb}-DnsClientDohServerAddress -ServerAddress {address} -DohTemplate '{known or f'https://{NAME}/dns-query'}' "
+                   "-AllowFallbackToUdp $false -AutoUpgrade $true")
+    elif known.startswith(f"https://{NAME}/"):
+        powershell(f"Remove-DnsClientDohServerAddress -ServerAddress {address}")
+    else:
+        powershell(f"Set-DnsClientDohServerAddress -ServerAddress {address} -DohTemplate '{known}' -AllowFallbackToUdp $false -AutoUpgrade $false")
+
+
+def well_known_doh():
+    """An IPv4 resolver Windows ships a DNS-over-HTTPS template for."""
+    known = powershell("(Get-DnsClientDohServerAddress | Where-Object ServerAddress -notlike '*:*' | "
+                       "Select-Object -First 1).ServerAddress").strip()
+    if not known:
+        raise Skip("this Windows knows no DNS-over-HTTPS server")
+    return known
+
+
+def asks_over_https(address):
+    """Whether system lookups send anything to `address` on TCP 443 outside the tunnel."""
+    with Capture() as capture:
+        lookup(f"doh-{int(time.time())}.mastervpn.test")
+        lookup("probe.mastervpn.test")
+        time.sleep(2)
+        return (address, "tcp", 443) in capture.stop()
+
+
+def os_doh(case, destinations, **options):
+    """Windows' own DNS over HTTPS: off the tunnel it asks nobody, although it did before the
+    session. Tried with a server added by hand and with one Windows knows."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    for address in (OWN_DNS, well_known_doh()):
+        doh_server("on", address)
+        own_dns(address)
+        try:
+            if not asks_over_https(address):
+                raise Skip(f"Windows sent no DNS over HTTPS to {address} even without a session")
+            connected(case, destinations, **options)
+            expect(not asks_over_https(address), f"system lookups left for {address} over HTTPS, outside the tunnel")
+            answer = lookup("probe.mastervpn.test")
+            expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
+            print(f"    {address}: asked over HTTPS without the session, not with it")
+            names_done()
+        finally:
+            if phase() not in ("disconnected", None):
+                disconnect()
+            own_dns()
+            doh_server("off", address)
+
+
+def case_os_doh(case):
+    """Full tunnel. The attached networks are in it too, or the lab's own resolver would count as local."""
+    os_doh(case, everything_but_lan())
+
+
+def case_os_doh_split(case):
+    """Split tunnel, where HTTPS to the resolver is not otherwise the session's business."""
+    os_doh(case, ["10.200.0.0/24"])
+
+
+def case_os_doh_tunnel(case):
+    """Windows may ask the tunnel's own resolver over HTTPS: the guard lets that through, the lab's
+    refuses the port, and names still resolve over plain DNS."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    powershell(f"Add-DnsClientDohServerAddress -ServerAddress {RESOLVER} -DohTemplate 'https://{NAME}/dns-query' "
+               "-AllowFallbackToUdp $true -AutoUpgrade $true")
+    try:
+        connected(case, everything_but_lan(), allow_lan=True)
+        server("sudo systemctl stop ra-doh 2>/dev/null; sudo systemd-run --quiet --unit=ra-doh sh -c "
+               f"\"timeout 60 tcpdump -nn -l -i any 'dst host {RESOLVER} and tcp dst port 443' > /tmp/ra-doh.txt 2>/dev/null\"")
+        time.sleep(2)
+        answer = lookup("probe.mastervpn.test")
+        time.sleep(2)
+        seen = server("sudo systemctl stop ra-doh 2>/dev/null; cat /tmp/ra-doh.txt; true")
+        expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
+        if f"> {RESOLVER}.443" not in seen:
+            raise Skip("Windows did not ask the tunnel's resolver over HTTPS")
+        names_done()
+    finally:
+        if phase() not in ("disconnected", None):
+            disconnect()
+        powershell(f"Remove-DnsClientDohServerAddress -ServerAddress {RESOLVER}")
 
 
 def lookup(name, server=None):
@@ -983,6 +1214,10 @@ CASES = {
     "block-app-dns": case_block_app_dns,
     "far-server": case_far_server,
     "far-server-v6": case_far_server_v6,
+    "gateway-change": case_gateway_change,
+    "os-doh": case_os_doh,
+    "os-doh-split": case_os_doh_split,
+    "os-doh-tunnel": case_os_doh_tunnel,
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
@@ -1012,11 +1247,18 @@ def lab_arguments(parser):
                         help="how the server runs remote-access-peer.sh")
 
 
+def use_lab(args, nat=False):
+    """Where the lab is, and the hosts file as a session must leave it."""
+    global LAB, SSH, PEER, NAT, HOSTS_BASELINE
+    LAB, SSH, PEER, NAT = Path(args.lab_dir), args.ssh.split(), args.peer, nat
+    HOSTS_BASELINE = HOSTS.read_text(errors="replace")
+
+
 def prepare(args, nat=False):
     """Checks the lab and readies it for a run: the server's outage and NAT switches, the lab name
     in the hosts file and the lab CA among the trusted roots (`trust("off")` at the end)."""
-    global LAB, SSH, PEER, NAT, HOSTS_BASELINE
-    LAB, SSH, PEER, NAT = Path(args.lab_dir), args.ssh.split(), args.peer, nat
+    global HOSTS_BASELINE
+    use_lab(args, nat)
     peer("outage off")
     peer("nat on" if NAT else "nat off")
     # The lab's name resolves through the hosts file, which a session must leave as it found it.
@@ -1070,6 +1312,8 @@ def main():
                     time.sleep(2)
                 CASES[case](protocol)
                 print(f"PASS {label}", flush=True)
+            except Skip as reason:
+                print(f"SKIP {label}: {reason}", flush=True)
             except (Failure, RuntimeError, OSError, KeyError, ValueError) as error:
                 failures += 1
                 print(f"FAIL {label}: {error}", flush=True)

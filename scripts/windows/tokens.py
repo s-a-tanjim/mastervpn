@@ -1,0 +1,170 @@
+"""Acting as another user from a LocalSystem process, for local-attacks-smoke.py.
+
+The calling thread impersonates a token: Windows checks files and pipes against it, a file made
+under it belongs to that user, and a pipe server that identifies its client sees it. No process of
+that user is started. ctypes finds the Windows libraries only when a function is called."""
+import contextlib
+import ctypes
+from ctypes import wintypes
+
+INTERACTIVE, NETWORK = 2, 3  # LOGON32_LOGON_*
+MAXIMUM_ALLOWED, IMPERSONATION = 0x02000000, 2
+SESSION_ID, INTEGRITY_LEVEL = 12, 25  # TOKEN_INFORMATION_CLASS
+SE_GROUP_INTEGRITY = 0x20
+GENERIC_READ, WRITE_DATA, WRITE_ATTRIBUTES, OPEN_EXISTING = 0x80000000, 0x2, 0x100, 3
+SQOS_PRESENT = 0x00100000
+# What a client lets a server do with its identity: SECURITY_IMPERSONATION_LEVEL << 16.
+ANONYMOUS, IDENTIFICATION = 0, 1 << 16
+DUPLEX, FIRST_INSTANCE, REJECT_REMOTE = 3, 0x00080000, 8
+SHARE_READ_WRITE, BACKUP_SEMANTICS = 3, 0x02000000
+INVALID_HANDLE = ctypes.c_void_p(-1).value
+NO_SESSION = 0xFFFFFFFF
+
+
+class Label(ctypes.Structure):
+    _fields_ = [("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD)]
+
+
+def library(name):
+    return ctypes.WinDLL(name, use_last_error=True)
+
+
+def check(result, what):
+    if not result:
+        code = ctypes.get_last_error()
+        raise OSError(None, f"{what}: {ctypes.FormatError(code).strip()}", None, code)
+    return result
+
+
+def close(handle):
+    kernel = library("kernel32")
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle(handle)
+
+
+@contextlib.contextmanager
+def owned(handle):
+    try:
+        yield handle
+    finally:
+        close(handle)
+
+
+def duplicate(token):
+    """An impersonation token like `token`, which may then be changed."""
+    advapi, copy = library("advapi32"), wintypes.HANDLE()
+    advapi.DuplicateTokenEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                        ctypes.POINTER(wintypes.HANDLE)]
+    check(advapi.DuplicateTokenEx(token, MAXIMUM_ALLOWED, None, IMPERSONATION, 2, ctypes.byref(copy)), "DuplicateTokenEx")
+    return copy
+
+
+def log_on(user, password, kind=INTERACTIVE):
+    """A token of a local user, in this process's session."""
+    advapi, token = library("advapi32"), wintypes.HANDLE()
+    advapi.LogonUserW.argtypes = [wintypes.LPCWSTR] * 3 + [wintypes.DWORD] * 2 + [ctypes.POINTER(wintypes.HANDLE)]
+    check(advapi.LogonUserW(user, ".", password, kind, 0, ctypes.byref(token)), f"LogonUser {user}")
+    with owned(token):
+        return duplicate(token)
+
+
+def console_session():
+    """The session at the computer's own screen, or None."""
+    kernel = library("kernel32")
+    kernel.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
+    session = kernel.WTSGetActiveConsoleSessionId()
+    return None if session == NO_SESSION else session
+
+
+def session_user(session):
+    """The token of the user signed in to a session, or None."""
+    wts, token = library("wtsapi32"), wintypes.HANDLE()
+    wts.WTSQueryUserToken.argtypes = [wintypes.ULONG, ctypes.POINTER(wintypes.HANDLE)]
+    if not wts.WTSQueryUserToken(session, ctypes.byref(token)):
+        return None
+    with owned(token):
+        return duplicate(token)
+
+
+def set_information(token, kind, value, size):
+    advapi = library("advapi32")
+    advapi.SetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    check(advapi.SetTokenInformation(token, kind, ctypes.byref(value), size), "SetTokenInformation")
+
+
+def set_session(token, session):
+    value = wintypes.DWORD(session)
+    set_information(token, SESSION_ID, value, ctypes.sizeof(value))
+
+
+def set_integrity(token, sid):
+    """`sid` is the label's text, such as S-1-16-4096 for low."""
+    advapi, label = library("advapi32"), Label(None, SE_GROUP_INTEGRITY)
+    advapi.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    parsed = ctypes.c_void_p()
+    check(advapi.ConvertStringSidToSidW(sid, ctypes.byref(parsed)), "ConvertStringSidToSid")
+    label.sid = parsed.value
+    advapi.GetLengthSid.argtypes = [ctypes.c_void_p]
+    set_information(token, INTEGRITY_LEVEL, label, ctypes.sizeof(label) + advapi.GetLengthSid(parsed))
+
+
+@contextlib.contextmanager
+def acting_as(token):
+    advapi = library("advapi32")
+    advapi.ImpersonateLoggedOnUser.argtypes = [wintypes.HANDLE]
+    check(advapi.ImpersonateLoggedOnUser(token), "ImpersonateLoggedOnUser")
+    try:
+        yield
+    finally:
+        # Going on as the other user would make every later result wrong.
+        if not advapi.RevertToSelf():
+            raise SystemExit("RevertToSelf failed")
+
+
+def open_file(path, access, share, flags):
+    kernel = library("kernel32")
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                   wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(path), access, share, None, OPEN_EXISTING, flags, None)
+    check(handle != INVALID_HANDLE, f"opening {path}")
+    return handle
+
+
+def open_pipe(path, level=IDENTIFICATION):
+    """A client end of a pipe, with the rights its DACL gives ordinary users."""
+    return open_file(path, GENERIC_READ | WRITE_DATA | WRITE_ATTRIBUTES, 0, SQOS_PRESENT | level)
+
+
+def hold(directory):
+    """Keeps a directory open in a way that lets nobody rename or delete it."""
+    return open_file(directory, GENERIC_READ, SHARE_READ_WRITE, BACKUP_SEMANTICS)
+
+
+def create_pipe(path, first=True, reject_remote=True):
+    """A server end of a pipe with this name; raises OSError if Windows refuses it."""
+    kernel = library("kernel32")
+    kernel.CreateNamedPipeW.argtypes = [wintypes.LPCWSTR] + [wintypes.DWORD] * 6 + [ctypes.c_void_p]
+    kernel.CreateNamedPipeW.restype = ctypes.c_void_p
+    handle = kernel.CreateNamedPipeW(path, DUPLEX | (FIRST_INSTANCE if first else 0), REJECT_REMOTE if reject_remote else 0,
+                                     17, 4096, 4096, 0, None)
+    check(handle != INVALID_HANDLE, f"creating {path}")
+    return handle
+
+
+def write(handle, data):
+    kernel, done = library("kernel32"), wintypes.DWORD()
+    kernel.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    check(kernel.WriteFile(handle, data, len(data), ctypes.byref(done), None) and done.value == len(data), "writing to the pipe")
+
+
+def read(handle, size):
+    """`size` bytes, or fewer when the server closes."""
+    kernel, data = library("kernel32"), b""
+    kernel.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    while len(data) < size:
+        chunk, done = ctypes.create_string_buffer(size - len(data)), wintypes.DWORD()
+        if not kernel.ReadFile(handle, chunk, len(chunk), ctypes.byref(done), None) or not done.value:
+            break
+        data += chunk.raw[:done.value]
+    return data

@@ -203,6 +203,7 @@ Look in `.github/workflows`, `scripts/`, `packaging/` and `experiments/openvpn`.
 - **WIN-4** A RAS entry never takes the remote default gateway, never skips the server-name check, names one protocol with no fallback, requires maximum encryption and stores no Windows credentials. IKEv2 and SSTP dial the name the certificate must carry. SSTP's permit is one TCP port at the pinned address, for `svchost.exe` only. The hosts pin names only the profile's own server and is removed by its marker.
 - **WIN-5** Another VPN is an adapter with an installed device (administrators only) that is a virtual tunnel (interface type 53) or an OpenVPN TAP or DCO adapter. A PPP or RAS connection, or a tunnel without a device, may be any user's: it is always blocked, and naming it refuses Connect. Filters match the LUID. Tailscale is its adapter's fixed GUID; its outer packets pass only for the full path of the `Tailscale` service's `tailscaled.exe` under Program Files, running as LocalSystem, never for a program name.
 - **WIN-6** Our name resolution rules have fixed keys, exist only while a session does and are removed by Disconnect, recovery and restore.
+- **WIN-7** A learned direct route is recorded before it exists and follows the physical default route: after a change of gateway or network it never keeps pointing at the old one.
 
 **macOS**
 

@@ -80,10 +80,11 @@ def proxy_request(lab, directory, mode, wrong_password=False):
 class Session:
     """A server, optionally the proxy, and one lab session; cleaned up on exit."""
 
-    def __init__(self, lab, binary, service, directory, label, protocol, request, server_options='', proxy=None):
+    def __init__(self, lab, binary, service, directory, label, protocol, request, server_options='', proxy=None, authentication=None):
         self.lab, self.service, self.label = lab, service, label
         self.binary, self.directory, self.protocol = binary, directory, protocol
         self.request, self.server_options, self.proxy_mode = request, server_options, proxy
+        self.authentication = authentication
         self.server = self.proxy = self.client = None
         self.log = directory / f'{label}-client.log'
         self.proxy_state = directory / f'{label}-proxy.json'
@@ -103,7 +104,7 @@ class Session:
         lab, directory = self.lab, self.directory
         self.initial = lab.base_state()
         config = directory / 'server.conf'
-        config.write_text(lab.server_config(directory, self.protocol, False) + self.server_options)
+        config.write_text(lab.server_config(directory, self.protocol, False, authentication=self.authentication) + self.server_options)
         self.server_log = directory / f'{self.label}-server.log'
         self.server = lab.start(lab.SERVER + ['openvpn', '--config', str(config)], self.server_log)
         lab.wait_for(self.server, lambda: any(link['ifname'] == 'tun0' for link in lab.capture(*lab.SERVER, 'ip', '-j', 'link', 'show')))
@@ -185,6 +186,33 @@ def option_case(lab, binary, service, directory, name):
         session.finish()
 
 
+def one_time_code_case(lab, binary, service, directory):
+    """`reneg-sec 0` with a one-time code: nothing renews the keys, so the used code is never asked
+    for again. The renewal Core still makes after 7 days is out of reach here."""
+    # Short: the path of the server's hook must fit one OpenVPN configuration line.
+    own = directory / 'code'
+    own.mkdir(mode=0o700)
+    for name in ('ca.crt', 'client.crt', 'client.key', 'server.crt', 'server.key'):
+        (own / name).write_bytes((directory / name).read_bytes())
+    lab.auth_fixture.initialize(own / 'authentication')
+    request = lab.profile(own, lab.PROTOCOLS[UDP], False, authentication='static')
+    request['profile'] = f'reneg-sec 0\n{request["profile"]}'
+    with Session(lab, binary, service, own, 'one-time-code-reneg-0', lab.PROTOCOLS[UDP], request, 'reneg-sec 0\n',
+                 authentication='static') as session:
+        session.connected()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            for address in lab.PROTECTED:
+                lab.ping(address)
+            time.sleep(5)
+        seen = lab.events(session.log, True)
+        lab.require(set(seen[seen.index('connected'):]) == {'connected'}, f'The session was interrupted: {seen}')
+        lab.require('soft reset' not in session.server_log.read_text(errors='replace'), 'The keys were renewed.')
+        state = json.loads((own / 'authentication/state.json').read_text())
+        lab.require((state['calls'], state['accepted']) == (1, 1), f'The code was asked for again: {state}')
+        session.finish()
+
+
 def random_remote_case(lab, binary, service, directory):
     """Each session pins one of the two servers; both come up over several sessions."""
     lab.run(*lab.SERVER, 'nft', '-f', '-', input=f'''table inet second_port {{
@@ -237,6 +265,7 @@ def proxy_case(lab, binary, service, directory, mode, wrong_password=False):
 def run_all(lab, binary, service, directory):
     for name in ('rekey', 'tls-crypt-v2', 'mtu', 'stub-compression', 'crl', 'crl-revoked'):
         option_case(lab, binary, service, directory, name)
+    one_time_code_case(lab, binary, service, directory)
     random_remote_case(lab, binary, service, directory)
     for mode in proxy_fixture.MODES:
         proxy_case(lab, binary, service, directory, mode)

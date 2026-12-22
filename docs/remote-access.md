@@ -13,7 +13,7 @@ Tests: `cargo test -p mastervpn-service remote`; pure parts in `crates/service/s
 
 ## Qualification
 
-`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec, PPTP and SSTP (`sstp-peer.py`) servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, with WireGuard and OpenVPN, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`. Run only in disposable VMs.
+`scripts/linux/remote-access-peer.sh up` starts IKEv2 (EAP-MSCHAPv2, certificate, PSK), L2TP/IPsec, PPTP and SSTP (`sstp-peer.py`) servers with an "inside" page, large file and DNS, and an "internet" page that echoes the client's source address. WireGuard and OpenVPN servers run beside them. Namespace mode (default) is for a Linux client VM; `RA_MODE=vm` runs the servers on a second VM, for a Windows client. Its other commands serve the cases: `outage on|off` drops only the VPN carriers, `nat on|off` makes the servers see the client as behind a NAT router (needs `conntrack`), `rekey NAME`, `spis`; in namespace mode `router on|off` puts a NAT router with two uplinks before the client, `uplink a|b v4|v6|dual|none [HOST]` chooses one, and `wg-peer` makes the WireGuard server forget the client. Run only in disposable VMs.
 
 - Linux: `scripts/linux/remote-access-smoke.py`, as root.
 - Windows: `scripts/windows/remote-access-smoke.py`, as LocalSystem (it imports the lab CA into the machine's roots and a hosts line for the server name, and reaches the server VM over SSH).
@@ -33,9 +33,14 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `transfer`: an 8 MiB download arrives whole.
 - `rekey` (IKEv2, L2TP): the server rekeys; the session stays connected and traffic continues.
 - `--nat` repeats connect, full, server-down, transfer and rekey for the IPsec protocols and requires ESP in UDP 4500.
-- `far-server` (Windows, and SSTP on Linux; `far-server-v6` for WireGuard and OpenVPN): full tunnel to the servers on an address behind the lab gateway (198.18.0.2, 2001:db8:98::2), which the tunnel's own routes cover, so the carriers pass only through the guard's server permit. In VM mode each server answers on that address too.
+- `far-server` (Windows, and SSTP on Linux; `far-server-v6` for WireGuard and OpenVPN): full tunnel to the servers on an address behind the lab gateway (198.18.0.2, 2001:db8:98::2), which the tunnel's own routes cover, so the carriers pass only through the guard's server permit. Each server answers on that address too.
+- `split-dns`, `split-dns-full`, `split-dns-v6`, `split-dns-map` (Linux): the VPN's names are asked only at its resolver, the network's only there and the rest as the map says, with a resolver inside the tunnel's network, behind a host route, or on IPv6. Captures on both exits, and DNS that programs send themselves is blocked. `plain-resolv-conf`: without systemd-resolved the session refuses and blocks.
+- `router-full`, `router-full-v6` (Linux): full tunnel through a NAT router to a server on a far network, IPv6 inside too. Only the carrier leaves, IPsec in UDP 4500; packets of the full MTU and fragments arrive; a rekey does not interrupt.
+- `roam-uplink`, `roam-same-link`, `roam-to-v6`, `roam-out-of-reach`, `link-down-3s`, `-30s`, `-75s` (Linux): another uplink, families, gateway or address, or none for a while. WireGuard stays connected through up to 30 s; the others may reconnect; out of retries, the session blocks. Nothing leaves either uplink meanwhile.
+- `resume`, `resume-changed`, `resume-lockdown`, `clock-jump` (Linux): the controller is frozen, or the clock jumps 8 h. That stands in for sleep as the controller sees it, not for what the kernel does. `suspend` (needs `--suspend`) puts the VM to sleep.
+- `gateway-change` (Windows): learned direct routes follow the network's new gateway. `os-doh`, `os-doh-split`, `os-doh-tunnel`: Windows' own DNS over HTTPS leaves only through the tunnel.
 
-Both platforms pass them all, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). The SSTP cases have not been run. Not covered: a real NAT router, other server software, the installer and the desktop app (the harnesses drive the controller).
+Both platforms pass the cases up to `far-server`, repeated three times (Windows: IKEv2 with EAP-MSCHAPv2, L2TP, PPTP and WireGuard; IKEv2 certificate and PSK are refused up front). Not yet run: the SSTP cases, WireGuard and OpenVPN on Linux, and every case after `far-server`. Not covered: a hardware NAT router, other server software, the installer and the desktop app (the harnesses drive the controller).
 
 ## Profiles
 
