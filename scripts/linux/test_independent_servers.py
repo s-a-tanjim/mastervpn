@@ -11,6 +11,7 @@ import itertools
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -191,6 +192,76 @@ class RouterOs(unittest.TestCase):
             run.side_effect = unknown
             with self.assertRaisesRegex(RuntimeError, "/x certificate=server.*does not match any value"):
                 peer.chr_with_certificate("/x certificate=server")
+
+    @contextlib.contextmanager
+    def chr(self, *answers):
+        """A CHR's folder, and the commands that `answers` answer."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            with mock.patch.object(peer, "PEER", folder), mock.patch.object(peer, "CHR_SOCKET", folder / "chr.mux"), \
+                    mock.patch.object(peer, "run", side_effect=answers) as run:
+                yield run
+
+    def test_commands_share_one_login(self):
+        shared, fresh = peer.chr_options(True), peer.chr_options(False)
+        self.assertLessEqual({"ControlMaster=auto", f"ControlPath={peer.CHR_SOCKET}"}, set(shared))
+        self.assertEqual([option for option in fresh if option.startswith("Control")], ["ControlPath=none"])
+        for options in (shared, fresh):
+            self.assertLessEqual({"ServerAliveInterval=5", "ServerAliveCountMax=3", "NumberOfPasswordPrompts=1"}, set(options))
+            self.assertEqual(options[::2], ["-o"] * (len(options) // 2))
+        # What ssh binds first is this and "." with 16 characters; sun_path has 108 bytes with its end.
+        self.assertLess(len(str(peer.CHR_SOCKET)) + 17, 108)
+        for program in ("ssh", "scp"):
+            with self.chr("ready") as run:
+                peer.chr_login("password", program, "x")
+                self.assertIn(f"ControlPath={peer.CHR_SOCKET}", run.call_args.args)
+
+    def test_the_new_password_is_tried_by_a_login_of_its_own(self):
+        with self.chr("ready", "", "ready") as run, mock.patch.object(peer, "private", side_effect=lambda path, text: path.write_text(text) and path):
+            peer.chr_first_login()
+            paths = [next(part for part in call.args if str(part).startswith("ControlPath=")) for call in run.call_args_list]
+            self.assertEqual(paths, ["ControlPath=none", "ControlPath=none", f"ControlPath={peer.CHR_SOCKET}"])
+
+    def test_a_refused_login_says_why_and_is_not_repeated(self):
+        with self.chr(peer.Failed("admin@chr: Permission denied (publickey,password).", 255)) as run:
+            peer.CHR_SOCKET.touch()
+            with self.assertRaisesRegex(RuntimeError, "Permission denied.*RouterOS refuses logins that follow each other closely"):
+                peer.chr_run(":put ready")
+            self.assertEqual(run.call_count, 1)
+
+    def test_a_lost_connection_is_replaced_once(self):
+        lost = peer.Failed("ssh: ", 255)
+        with self.chr(lost, "", "ready") as run:
+            peer.CHR_SOCKET.touch()
+            self.assertEqual(peer.chr_run(":put ready"), "ready")
+            self.assertIn("exit", run.call_args_list[1].args)
+        with self.chr(lost, "", lost) as run:
+            peer.CHR_SOCKET.touch()
+            self.assertRaises(peer.Failed, peer.chr_run, ":put ready")
+            self.assertEqual(run.call_count, 3)
+        # RouterOS refused the command, or there was no connection to lose.
+        for error, connected in ((peer.Failed("bad command name", 1), True), (lost, False)):
+            with self.chr(error) as run:
+                if connected:
+                    peer.CHR_SOCKET.touch()
+                self.assertRaises(peer.Failed, peer.chr_run, "x")
+                self.assertEqual(run.call_count, 1)
+
+    def test_what_ssh_says_about_its_connection_is_no_answer(self):
+        with self.chr("mux_client_request_session: read from master failed: Broken pipe\r\n"):
+            peer.chr_order("/x")
+
+    def test_down_ends_the_shared_connection_and_a_stale_socket(self):
+        for answer in ("Exit request sent.", "Control socket connect: Connection refused", subprocess.TimeoutExpired("ssh", 10)):
+            with self.subTest(answer=answer), self.chr(answer, "") as run, mock.patch.object(peer, "base") as base:
+                peer.CHR_SOCKET.touch()
+                base.side_effect = lambda *_: self.assertFalse(peer.CHR_SOCKET.exists())
+                peer.down()
+                base.assert_called_once_with("down")
+                self.assertEqual(run.call_args_list[0].args, ("ssh", "-o", f"ControlPath={peer.CHR_SOCKET}", "-O", "exit", "chr"))
+        with self.chr() as run:
+            peer.chr_close()
+            run.assert_not_called()
 
     def test_every_name_it_uses_exists(self):
         for site in (servers.NAMESPACE_SITE, servers.vm_site("fe80::2")):

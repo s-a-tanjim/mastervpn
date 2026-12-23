@@ -47,6 +47,8 @@ import independent_servers as servers  # noqa: E402
 
 PEER, CACHE = Path("/var/tmp/ra-peer"), Path("/var/tmp/mastervpn-lab")
 STATE = PEER / "independent"
+# ssh binds it under a name 17 characters longer first; a Unix socket's path has 107 at most.
+CHR_SOCKET = PEER / "chr.mux"
 SCRIPT = Path(__file__).resolve().parent / "remote-access-peer.sh"
 NAME, USER, PASSWORD, PSK = "vpn.lab.test", "alice", "lab-password-1", "lab-shared-secret-1"
 VM = os.environ.get("RA_MODE") == "vm"
@@ -59,11 +61,17 @@ PROVIDER_MAC = "52:54:00:4f:57:10"
 OPENWRT_VERBS = {"mss-clamping", "wan-mtu", "udp-timeout", "random-ports", "hairpin", "flows"}
 
 
+class Failed(RuntimeError):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
 def run(*command, check=True, timeout=120, **options):
     done = subprocess.run([str(part) for part in command], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           timeout=timeout, **{"stdin": subprocess.DEVNULL, **options})
     if check and done.returncode:
-        raise RuntimeError(f"{' '.join(map(str, command))[:200]}: {done.stdout.strip()[-400:]}")
+        raise Failed(f"{' '.join(map(str, command))[:200]}: {done.stdout.strip()[-400:]}", done.returncode)
     return done.stdout
 
 
@@ -132,20 +140,52 @@ def chr_address():
     return servers.link_local(servers.MACS["lab" if VM else "management"])
 
 
-def chr_login(password, *command):
-    """An OpenSSH command signed in as the CHR's admin. The password is read from a file."""
+def chr_options(shared):
+    """OpenSSH's options. RouterOS refuses logins for minutes after some 20 close together, so all
+    commands share the connection of the first, unless told to sign in by themselves. A connection
+    to a CHR that went away ends after 15 s."""
+    sharing = ["ControlMaster=auto", f"ControlPath={CHR_SOCKET}", "ControlPersist=900"] if shared else ["ControlPath=none"]
+    options = ["ConnectTimeout=10", "PreferredAuthentications=password,keyboard-interactive", "PubkeyAuthentication=no",
+               "NumberOfPasswordPrompts=1", "StrictHostKeyChecking=accept-new", f"UserKnownHostsFile={PEER / 'chr.known'}", "LogLevel=ERROR",
+               "ServerAliveInterval=5", "ServerAliveCountMax=3", *sharing]
+    return [part for option in options for part in ("-o", option)]
+
+
+def chr_close():
+    """Ends the shared connection, if there is one. A socket whose ssh was killed is only removed."""
+    if CHR_SOCKET.exists():
+        try:
+            run("ssh", "-o", f"ControlPath={CHR_SOCKET}", "-O", "exit", "chr", check=False, timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        CHR_SOCKET.unlink(missing_ok=True)
+
+
+def chr_login(password, *command, shared=True):
+    """An OpenSSH command signed in as the CHR's admin. The password is read from a file. If the
+    shared connection turns out to be lost, the command is sent once more over a new one."""
     ask = PEER / "chr.askpass"
     ask.write_text(f"#!/bin/sh\ncat {password}\n")
     ask.chmod(0o700)
-    options = ["ConnectTimeout=10", "PreferredAuthentications=password,keyboard-interactive", "PubkeyAuthentication=no",
-               "NumberOfPasswordPrompts=1", "StrictHostKeyChecking=accept-new", f"UserKnownHostsFile={PEER / 'chr.known'}", "LogLevel=ERROR"]
     program, *rest = command
-    return run(*within("rasrv", program, *(part for option in options for part in ("-o", option)), *rest),
-               env={**os.environ, "SSH_ASKPASS": str(ask), "SSH_ASKPASS_REQUIRE": "force"})
+    signed_in = shared and CHR_SOCKET.exists()
+    try:
+        answer = run(*within("rasrv", program, *chr_options(shared), *rest),
+                     env={**os.environ, "SSH_ASKPASS": str(ask), "SSH_ASKPASS_REQUIRE": "force"})
+        # ssh says so when it replaced a lost connection by itself; it is no answer of RouterOS.
+        return "".join(line for line in answer.splitlines(keepends=True) if not line.startswith("mux_client_"))
+    except Failed as error:
+        if "Permission denied" in str(error):
+            raise Failed(f"{error} (RouterOS refuses logins that follow each other closely)", error.status) from error
+        # ssh's own status, not the command's.
+        if not signed_in or error.status != 255:
+            raise
+    chr_close()
+    return chr_login(password, *command)
 
 
-def chr_run(command, password=PEER / "chr.password"):
-    return chr_login(password, "ssh", f"admin@{chr_address()}%{chr_link()}", command)
+def chr_run(command, password=PEER / "chr.password", shared=True):
+    return chr_login(password, "ssh", f"admin@{chr_address()}%{chr_link()}", command, shared=shared)
 
 
 def chr_order(command):
@@ -173,19 +213,20 @@ def chr_with_certificate(command):
 
 
 def chr_first_login():
-    """Waits for a CHR nobody set up yet, and gives its admin a password at once."""
+    """Waits for a CHR nobody set up yet, and gives its admin a password at once. The logins without
+    a password are not shared, so the first with it is a real one, and all later commands use it."""
     empty, password = private(PEER / "chr.empty", "\n"), private(PEER / "chr.password", secrets.token_hex(16) + "\n")
     deadline = time.time() + BOOT_TIMEOUT
     while True:
         try:
-            if "ready" in (answer := chr_run(":put ready", empty)):
+            if "ready" in (answer := chr_run(":put ready", empty, shared=False)):
                 break
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             answer = str(error)
         if time.time() > deadline:
             raise RuntimeError(f"no login to a fresh CHR at {chr_address()}%{chr_link()} (see {PEER}/chr.console): {answer[-300:]}")
         time.sleep(3)
-    if answer := chr_run(f'/user/set [find name=admin] password="{password.read_text().strip()}"', empty).strip():
+    if answer := chr_run(f'/user/set [find name=admin] password="{password.read_text().strip()}"', empty, shared=False).strip():
         raise RuntimeError(f"RouterOS refused the admin's password: {answer[:300]}")
     if "ready" not in chr_run(":put ready"):
         raise RuntimeError("the CHR does not take its new password")
@@ -418,6 +459,7 @@ def up(server, router_kind):
 
 
 def down():
+    chr_close()
     if (pid := PEER / "radius/radiusd.pid").exists():
         run("kill", pid.read_text().strip(), check=False)
     if VM:
