@@ -1081,28 +1081,53 @@ with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as raw:
 """
 
 
+# `MAX_INSPECTED` of routing.rs: more messages than this in one dump were refused.
+INSPECTED = 8192
+# Halves of /24s: the controller joins neighbouring networks into one route, and these have none.
+HINTED_NETWORKS = ["10.200.0.0/24", *(f"10.100.{number}.0/25" for number in range(255))]
+HINTED = [f"10.100.0.{host}" for host in range(1, 41)]
+
+
+def listed_exceptions(networks, hinted):
+    """(routes, exceptions) of a session for `networks` after a hint for each address of `hinted`.
+    The kernel keeps exceptions with the next hop. The session's routes differ in their destination
+    alone, so they share one, and a dump lists all its exceptions again for each route. It drops
+    some only when 7 or more fall into one of 2048 buckets, which 40 practically never do."""
+    routes = len(list(ipaddress.collapse_addresses(map(ipaddress.ip_network, networks))))
+    return routes, routes * len(hinted)
+
+
 def case_path_mtu_hints(case):
-    """Anyone may report a smaller path MTU. 256 networks and hints for 40 destinations make the
-    kernel list more exceptions than a check reads routes: the session stays, and ends cleanly."""
+    """Anyone may report a smaller path MTU. Hints for 40 destinations of a session with 256 routes
+    make the kernel list more exceptions than a check reads routes: the session stays, and ends cleanly."""
     if "rasrv" not in sh("ip", "netns", "list"):
         raise Skip("needs the servers in namespaces")
-    networks, hinted = [f"10.100.{number}.0/24" for number in range(255)], [f"10.100.0.{host}" for host in range(1, 41)]
-    with session(case, ["10.200.0.0/24", *networks]):
-        watch = router_cases.Watch(LAB)
-        _, addresses = tunnel_link()
-        for _ in range(2):
-            sh("ip", "netns", "exec", "rasrv", "python3", "-c", PATH_MTU_HINTS, addresses[4], *hinted, check=True)
-            # An exception is listed once a route was made from it.
-            for address in hinted:
-                sh("ip", "route", "get", address, check=True)
-        noted = sh("ip", "-4", "-o", "route", "show", "table", "all", "cached", check=True).count(" mtu 1000")
-        print(f"    the kernel lists {noted} exceptions")
-        expect(noted > 8192, f"this proves nothing: the kernel lists only {noted} exceptions")
-        # A full check runs at least every 5 s.
-        time.sleep(15)
-        watch.check()
-        expect(not watch.events() and status()["phase"] == "connected", f"the hints ended the session: {watch.events()}")
-        expect(fetch(INSIDE) == "hello through remote access", "the inside page does not load any more")
+    routes, exceptions = listed_exceptions(HINTED_NETWORKS, HINTED)
+    try:
+        with session(case, HINTED_NETWORKS):
+            watch = router_cases.Watch(LAB)
+            link, addresses = tunnel_link()
+            installed = json.loads(sh("ip", "-j", "-4", "route", "show", "table", "all", "dev", link, check=True))
+            installed = sum(route.get("type", "unicast") == "unicast" for route in installed)
+            expect(installed == routes, f"this proves nothing: the session has {installed} routes, not {routes}")
+            for _ in range(2):
+                sh("ip", "netns", "exec", "rasrv", "python3", "-c", PATH_MTU_HINTS, addresses[4], *HINTED, check=True)
+                # An exception is listed once a route was made from it.
+                for address in HINTED:
+                    sh("ip", "route", "get", address, check=True)
+            noted = sh("ip", "-4", "-o", "route", "show", "table", "all", "cached", check=True).count(" mtu 1000")
+            configured = len(sh("ip", "-4", "-o", "route", "show", "table", "all", check=True).splitlines())
+            print(f"    {installed} routes x {len(HINTED)} hints = {exceptions} exceptions expected; the kernel lists "
+                  f"{noted}, and {configured} configured routes in all tables")
+            expect(noted > INSPECTED, f"this proves nothing: the kernel lists {noted} exceptions, not over {INSPECTED}")
+            # A full check runs at least every 5 s.
+            time.sleep(15)
+            watch.check()
+            expect(not watch.events() and status()["phase"] == "connected", f"the hints ended the session: {watch.events()}")
+            expect(fetch(INSIDE) == "hello through remote access", "the inside page does not load any more")
+    finally:
+        # Only after Disconnect, which has to cope with them.
+        sh("ip", "route", "flush", "cache")
 
 
 LAB = sys.modules[__name__]

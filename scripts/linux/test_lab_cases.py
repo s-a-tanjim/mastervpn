@@ -517,6 +517,20 @@ class HelperCapabilities(unittest.TestCase):
 
 
 class PathMtuHints(unittest.TestCase):
+    def test_the_networks_and_hints_exceed_what_a_check_reads(self):
+        self.assertEqual(smoke.listed_exceptions(smoke.HINTED_NETWORKS, smoke.HINTED), (256, 10240))
+        self.assertGreater(10240, smoke.INSPECTED)
+        source = (Path(__file__).parents[2] / "crates/service/src/wireguard/routing.rs").read_text()
+        self.assertIn(f"const MAX_INSPECTED: usize = {smoke.INSPECTED};", source)
+        networks = [ipaddress.ip_network(network) for network in smoke.HINTED_NETWORKS]
+        for address in smoke.HINTED:
+            self.assertTrue(any(ipaddress.ip_address(address) in network for network in networks), address)
+
+    def test_neighbouring_networks_are_one_route(self):
+        # 255 of them join into a /17, a /18 and so on to a /24: 8 routes, and the inside network.
+        neighbours = ["10.200.0.0/24", *(f"10.100.{number}.0/24" for number in range(255))]
+        self.assertEqual(smoke.listed_exceptions(neighbours, smoke.HINTED), (9, 360))
+
     def test_each_message_quotes_an_echo_reply_of_the_client(self):
         raw = mock.MagicMock()
         raw.__enter__.return_value = raw
