@@ -253,21 +253,22 @@ def case_roam_out_of_reach(lab, case):
         watch.works(may_fail=True)
 
 
-def link_down(lab, case, seconds, stays, may_fail=False):
+def link_down(lab, case, seconds, stays, may_fail=False, timeout=240):
     with router(lab, case), full_tunnel(lab, case):
         watch = Watch(lab)
         lab.peer("uplink", "a", "none")
         time.sleep(seconds)
         watch.check()
         lab.peer("uplink", "a", "dual")
-        watch.works(stays, may_fail)
+        watch.works(stays, may_fail, timeout)
 
 
 def case_link_down_3s(lab, case):
-    """The uplink is gone for 3 s, less than any protocol waits: the session stays."""
-    # OpenVPN and charon may give up a socket or path at once, and pptp ends at the first packet
-    # it cannot send; they reconnect.
-    link_down(lab, case, 3, stays=case in {"wireguard", "l2tp"} | lab.BY_NAME)
+    """The uplink is gone for 3 s, less than any protocol waits: the session stays. OpenVPN and
+    charon may give up a socket or path at once, and pptp ends at the first packet it cannot send:
+    they may reconnect. Traffic is back within a minute either way, and `full_tunnel` proves that
+    nothing but the VPN left an uplink meanwhile."""
+    link_down(lab, case, 3, stays=case in {"wireguard", "l2tp"} | lab.BY_NAME, timeout=60)
 
 
 def case_link_down_30s(lab, case):

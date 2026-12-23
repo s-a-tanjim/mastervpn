@@ -18,6 +18,11 @@ const DIRECTORY: &str = "host-network";
 const PENDING: &str = "pending.json";
 const ORIGINAL: &str = "original.json";
 const VERSION: u32 = 1;
+/// The controller writes 2: the backup holds the edited connections. Builds that
+/// were never released wrote 1, most of them with every connection of the
+/// computer. Which of those were edited cannot be told, so all of them count as
+/// edited: a restore puts each back that can be edited and names the others.
+const BACKUP_VERSIONS: [u32; 2] = [1, 2];
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The settings to go back to unless the change is kept.
@@ -69,7 +74,7 @@ impl Original {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Backup {
     version: u32,
-    /// The edited connections, by UUID.
+    /// The edited connections, by UUID; see [`BACKUP_VERSIONS`].
     pub(super) connections: BTreeMap<String, Original>,
     /// Routes and rules when the backup was made, for whoever reads it.
     pub(super) routing: serde_json::Value,
@@ -78,7 +83,7 @@ pub(super) struct Backup {
 impl Backup {
     pub(super) fn new(routing: serde_json::Value) -> Self {
         Self {
-            version: VERSION,
+            version: BACKUP_VERSIONS[1],
             connections: BTreeMap::new(),
             routing,
         }
@@ -103,7 +108,7 @@ impl Store {
 
     pub(super) fn journal(&self) -> io::Result<Option<Journal>> {
         let journal: Option<Journal> = self.load(PENDING)?;
-        supported(journal, |journal| journal.version)
+        supported(journal, |journal| journal.version == VERSION)
     }
 
     pub(super) fn save_journal(&self, journal: &Journal) -> io::Result<()> {
@@ -116,7 +121,7 @@ impl Store {
 
     pub(super) fn backup(&self) -> io::Result<Option<Backup>> {
         let backup: Option<Backup> = self.load(ORIGINAL)?;
-        supported(backup, |backup| backup.version)
+        supported(backup, |backup| BACKUP_VERSIONS.contains(&backup.version))
     }
 
     pub(super) fn save_backup(&self, backup: &Backup) -> io::Result<()> {
@@ -162,9 +167,9 @@ impl Store {
     }
 }
 
-fn supported<T>(value: Option<T>, version: impl Fn(&T) -> u32) -> io::Result<Option<T>> {
+fn supported<T>(value: Option<T>, known: impl Fn(&T) -> bool) -> io::Result<Option<T>> {
     match value {
-        Some(value) if version(&value) != VERSION => Err(io::Error::new(
+        Some(value) if !known(&value) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "A saved network change has an unknown version.",
         )),

@@ -994,6 +994,48 @@ def stale_senders_are_refused(case):
                 held.close()
 
 
+# ICMP "fragmentation needed" from the inside server to argv[1], each quoting an echo reply from
+# there to one of the addresses that follow: the kernel notes a path MTU for that address.
+PATH_MTU_HINTS = """import ipaddress, socket, struct, sys
+def checksum(data):
+    total = sum(struct.unpack(f">{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xffff) + (total >> 16)
+    return ~total & 0xffff
+client, *addresses = (ipaddress.ip_address(word).packed for word in sys.argv[1:])
+with socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP) as raw:
+    raw.bind(("10.200.0.2", 0))
+    for address in addresses:
+        quoted = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 1400, 1, 0x4000, 64, 1, 0, client, address) + bytes(8)
+        message = lambda total: struct.pack(">BBHHH", 3, 4, total, 0, 1000) + quoted
+        raw.sendto(message(checksum(message(0))), (sys.argv[1], 0))
+"""
+
+
+def case_path_mtu_hints(case):
+    """Anyone may report a smaller path MTU. 256 networks and hints for 40 destinations make the
+    kernel list more exceptions than a check reads routes: the session stays, and ends cleanly."""
+    if "rasrv" not in sh("ip", "netns", "list"):
+        raise Skip("needs the servers in namespaces")
+    networks, hinted = [f"10.100.{number}.0/24" for number in range(255)], [f"10.100.0.{host}" for host in range(1, 41)]
+    with session(case, ["10.200.0.0/24", *networks]):
+        watch = router_cases.Watch(LAB)
+        _, addresses = tunnel_link()
+        for _ in range(2):
+            sh("ip", "netns", "exec", "rasrv", "python3", "-c", PATH_MTU_HINTS, addresses[4], *hinted, check=True)
+            # An exception is listed once a route was made from it.
+            for address in hinted:
+                sh("ip", "route", "get", address, check=True)
+        noted = sh("ip", "-4", "-o", "route", "show", "table", "all", "cached", check=True).count(" mtu 1000")
+        print(f"    the kernel lists {noted} exceptions")
+        expect(noted > 8192, f"this proves nothing: the kernel lists only {noted} exceptions")
+        # A full check runs at least every 5 s.
+        time.sleep(15)
+        watch.check()
+        expect(not watch.events() and status()["phase"] == "connected", f"the hints ended the session: {watch.events()}")
+        expect(fetch(INSIDE) == "hello through remote access", "the inside page does not load any more")
+
+
 LAB = sys.modules[__name__]
 CASES = {
     "connect": case_connect,
@@ -1015,6 +1057,7 @@ CASES = {
     "far-server": case_far_server,
     "neighbour": case_neighbour,
     "uplink-source": case_uplink_source,
+    "path-mtu-hints": case_path_mtu_hints,
     **split_dns_cases.CASES,
     **router_cases.CASES,
     **ipv6_only_cases.CASES,
@@ -1033,6 +1076,7 @@ APPLIES = {
     "pin": {"sstp"},
     "leak": BY_NAME,
     "far-server": BY_NAME,
+    "path-mtu-hints": {"wireguard", "ikev2-eap", "ikev2-cert", "ikev2-psk"},
     "router-full-v6": IPV6_SERVER,
     "roam-to-v6": IPV6_SERVER,
     **ipv6_only_cases.APPLIES,

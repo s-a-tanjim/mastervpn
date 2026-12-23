@@ -832,11 +832,13 @@ def credentials(pid):
 
 def confined(held):
     """Whether a helper is bounded by exactly what its role keeps. It may give up more itself, as
-    charon does, and may pass on what it still holds; nothing passes to a program that did not ask."""
+    charon does. That leaves charon's inheritable set filled, which passes nothing on by itself; every
+    other helper's is empty."""
     sets = {kind: int(held[kind], 16) for kind in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")}
     kept = TOOL_CAPABILITIES if held["Name"] in TOOLS else ENGINE_CAPABILITIES
     return (sets["CapBnd"] == kept and not sets["CapAmb"] and not sets["CapEff"] & ~sets["CapPrm"]
-            and not (sets["CapPrm"] | sets["CapInh"]) & ~kept and held["NoNewPrivs"] == "1" and held["Seccomp"] == "2")
+            and not sets["CapPrm"] & ~kept and not sets["CapInh"] & ~(kept if held["Name"] == "charon-systemd" else 0)
+            and held["NoNewPrivs"] == "1" and held["Seccomp"] == "2")
 
 
 def helpers_are_confined(question):

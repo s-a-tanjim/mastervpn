@@ -52,10 +52,11 @@ FETCH = '''import ssl, sys, urllib.request
 context = ssl.create_default_context(); context.check_hostname = False; context.verify_mode = ssl.CERT_NONE
 print(urllib.request.urlopen(sys.argv[1], timeout=4, context=context).read().decode())
 '''
+# Says so once it is connected, which for UDP proves nothing.
 REACH = '''import socket, sys
 kind = {"tcp": socket.SOCK_STREAM, "udp": socket.SOCK_DGRAM}[sys.argv[1]]
-with socket.socket(socket.AF_INET, kind) as sock:
-    sock.settimeout(1); sock.connect((sys.argv[2], int(sys.argv[3]))); sock.send(b"probe")
+with socket.socket(socket.AF_INET6 if ":" in sys.argv[2] else socket.AF_INET, kind) as sock:
+    sock.settimeout(1); sock.connect((sys.argv[2], int(sys.argv[3]))); print("connected", flush=True); sock.send(b"probe")
 '''
 
 
@@ -137,14 +138,20 @@ def loads(lab, url=URL, seconds=10):
 
 
 def stays_out(lab, url=URL):
-    """The page does not load. systemd-resolved repeats a blocked lookup for over 20 s; the first
-    2 s show as much, since what leaves on the uplink is counted beside this."""
+    """The page does not load by its name. systemd-resolved repeats a blocked lookup for over 20 s,
+    so 2 s do not tell blocked from slow: `closed` and `open_page` also connect to addresses, and
+    compare what left on the uplink."""
     return not loads(lab, url, seconds=2)
 
 
 def blocked(lab, kind, address, port):
-    """The probe leaves nothing on the uplink; `stray` proves it."""
-    lab.run(*lab.CLIENT, 'python3', '-c', REACH, kind, address, str(port), check=False, timeout=5)
+    """TCP does not connect. That nothing left on the uplink, the counters prove."""
+    lab.require(not reach(lab, kind, address, port) or kind == 'udp', f'{address} answered on TCP {port}.')
+
+
+def reach(lab, kind, address, port):
+    result = lab.run(*lab.CLIENT, 'python3', '-c', REACH, kind, address, str(port), check=False, timeout=5)
+    return 'connected' in result.stdout
 
 
 def leftovers(lab):
@@ -299,7 +306,9 @@ class SignIn:
         lab.require(not leftovers(lab), f'The window left {leftovers(lab)}.')
         before = seen(lab, 'site'), seen(lab, 'lookup')
         lab.require(loads(lab) if connected else stays_out(lab), 'The provider follows neither the tunnel nor the guard.')
-        blocked(lab, 'tcp', SITE[0], 443)
+        for address in SITE:
+            # A tunnel may answer; the uplink may not.
+            (reach if connected else blocked)(lab, 'tcp', address, 443)
         lab.require((seen(lab, 'site'), seen(lab, 'lookup')) == before, 'The provider was reached after the window.')
         self.contained()
 

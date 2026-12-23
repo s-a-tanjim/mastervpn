@@ -1121,6 +1121,58 @@ async fn a_restore_by_root_that_misses_nothing_forgets_the_backup() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_restore_without_a_controller_says_what_it_did() {
+    let lab = Lab::new();
+    let store = lab.directory.store();
+    let before = lab.manager.world().fields(OFFICE);
+    let restore = || restore_unattended(&lab.manager, &store);
+    assert!(restore().await.unwrap_err().contains("has not edited"));
+
+    // The first edit ever, and its controller died before it was kept.
+    lab.unlock().await;
+    lab.apply(vec![route_to(OFFICE, "10.8.0.0/16")]).await;
+    assert_ne!(lab.manager.world().fields(OFFICE), before);
+    assert_eq!(restore().await, Ok(Vec::new()));
+    assert_eq!(lab.manager.world().fields(OFFICE), before);
+    assert!(store.journal().unwrap().is_none() && store.backup().unwrap().is_none());
+    assert!(restore().await.unwrap_err().contains("has not edited"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_connection_of_an_old_backup_counts_as_edited() {
+    let lab = Lab::new();
+    let store = lab.directory.store();
+    lab.unlock().await;
+    let originals = [OFFICE, LAB].map(|id| lab.manager.world().fields(id));
+    for id in [OFFICE, LAB] {
+        let pending = lab.apply(vec![route_to(id, "10.8.0.0/16")]).await;
+        lab.state(HostNetworkRequest::Keep { change: pending.id })
+            .await
+            .unwrap();
+    }
+    let file = lab.directory.file("original.json");
+    let saved = fs::read_to_string(&file).unwrap();
+    let marked = |version: u32| {
+        let mut backup: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(backup["version"], 2);
+        backup["version"] = version.into();
+        backup.to_string()
+    };
+    fs::write(&file, marked(3)).unwrap();
+    assert!(store.backup().is_err());
+    fs::write(&file, marked(1)).unwrap();
+    assert_eq!(
+        restore_unattended(&lab.manager, &store).await,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        [OFFICE, LAB].map(|id| lab.manager.world().fields(id)),
+        originals
+    );
+    assert!(!file.exists());
+}
+
 /// Either the connection names the interface, or it is in use on it.
 fn hand_over(world: &mut World, id: &str, interface: &str, named: bool) {
     if named {

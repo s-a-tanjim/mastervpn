@@ -47,7 +47,7 @@ SAVED = Path("/var/lib/host-network-smoke.json")
 USERS = ("hostsmoke1", "hostsmoke2")
 NAME, LINK, PEER, SPACE = "host-smoke", "hsmoke0", "hsmoke1", "hostsmoke"
 UUID = "5d0c1c0e-52b5-4d0e-9a1b-7f6f2d9b3a10"
-# Settings from before the first edit; `clean` deletes them, so a phase starts without any.
+# Settings from before the first edit; `clean` deletes the test's own, so a phase starts without any.
 ORIGINAL = STATE / "original.json"
 PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
 # Behind the far end; reached only through the static route the test edits.
@@ -244,9 +244,8 @@ def prepare():
     require(status()["connection"]["phase"] == "disconnected", "Disconnect first.")
     require(not journal().exists(), "A change waits to be kept.")
     if ORIGINAL.exists():
-        names = [saved["name"] for saved in json.loads(ORIGINAL.read_text())["connections"].values()]
-        raise RuntimeError(f"{ORIGINAL} holds the settings of {names} from earlier edits. Undo those with "
-                           f"`{SERVICE} restore-host-network`, then delete it: `clean` does the latter.")
+        only_the_labs_originals()
+        raise RuntimeError(f"{ORIGINAL} is left of an earlier run: `clean` deletes it.")
     require("hostNetwork" in status()["supportedFeatures"], "The controller does not offer hostNetwork.")
     WORK.mkdir(mode=0o755)
     PROGRAM.mkdir(parents=True)
@@ -271,8 +270,24 @@ def prepare():
     wait(reachable, 15, "The test link")
 
 
+def only_the_labs_originals():
+    """The file is the only copy of what its connections were like: it is not the lab's to delete
+    unless it holds the test connection alone."""
+    if not ORIGINAL.exists():
+        return
+    try:
+        saved = json.loads(ORIGINAL.read_text())["connections"]
+        others = [f"{entry['name']} ({key})" for key, entry in saved.items() if (key, entry["name"]) != (UUID, NAME)]
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise RuntimeError(f"{ORIGINAL} cannot be read ({error!r}). Nothing was cleaned; look at it first.") from error
+    require(not others, f"{ORIGINAL} holds the original settings of connections that are not this test's: {', '.join(others)}. "
+                        f"Nothing was changed. Undo those edits with `{SERVICE} restore-host-network`.")
+
+
 def clean():
-    """Best effort: every step runs whatever the ones before it did."""
+    """Refuses while somebody else's originals are there. Then best effort: every step runs whatever
+    the ones before it did."""
+    only_the_labs_originals()
     for user in USERS:
         run("loginctl", "terminate-user", user, check=False)
         run("pkill", "-KILL", "-u", user, check=False)

@@ -51,6 +51,8 @@ const HELPER_PRIORITY: u32 = PRIORITY - 1;
 const METRIC: u32 = 100;
 const MAIN_TABLE: u32 = 254;
 const PROTOCOL: RouteProtocol = RouteProtocol::Other(SESSION_PROTOCOL);
+/// What one dump may hold of the messages it is asked to keep. More refuses a
+/// session or ends it; cleanup keeps only the session's own.
 const MAX_INSPECTED: usize = 8192;
 const DEADLINE: Duration = Duration::from_secs(5);
 /// The routing table of tunnel-only apps, and the metric of the unreachable
@@ -226,6 +228,15 @@ impl LinuxRoutes {
         family: IpVersion,
         cancellable: bool,
     ) -> Result<Vec<RuleMessage>, EngineError> {
+        self.rules_where(family, cancellable, |_| true).await
+    }
+
+    async fn rules_where(
+        &self,
+        family: IpVersion,
+        cancellable: bool,
+        keep: impl Fn(&RuleMessage) -> bool,
+    ) -> Result<Vec<RuleMessage>, EngineError> {
         let mut message = RuleMessage::default();
         message.header.family = match family {
             IpVersion::V4 => AddressFamily::Inet,
@@ -240,6 +251,7 @@ impl LinuxRoutes {
                     None
                 }
             },
+            keep,
             cancellable,
         )
         .await
@@ -250,29 +262,37 @@ impl LinuxRoutes {
         family: AddressFamily,
         cancellable: bool,
     ) -> Result<Vec<RouteMessage>, EngineError> {
+        self.routes_where(family, cancellable, |_| true).await
+    }
+
+    async fn routes_where(
+        &self,
+        family: AddressFamily,
+        cancellable: bool,
+        keep: impl Fn(&RouteMessage) -> bool,
+    ) -> Result<Vec<RouteMessage>, EngineError> {
         let mut message = RouteMessage::default();
         message.header.address_family = family;
-        let mut routes = self
-            .dump(
-                RouteNetlinkMessage::GetRoute(message),
-                |message| {
-                    if let RouteNetlinkMessage::NewRoute(route) = message {
-                        Some(route)
-                    } else {
-                        None
-                    }
-                },
-                cancellable,
-            )
-            .await?;
-        routes.retain(configured);
-        Ok(routes)
+        self.dump(
+            RouteNetlinkMessage::GetRoute(message),
+            |message| {
+                if let RouteNetlinkMessage::NewRoute(route) = message {
+                    Some(route)
+                } else {
+                    None
+                }
+            },
+            |route| configured(route) && keep(route),
+            cancellable,
+        )
+        .await
     }
 
     async fn dump<T>(
         &self,
         message: RouteNetlinkMessage,
         decode: fn(RouteNetlinkMessage) -> Option<T>,
+        keep: impl Fn(&T) -> bool,
         cancellable: bool,
     ) -> Result<Vec<T>, EngineError> {
         let mut request = NetlinkMessage::from(message);
@@ -282,7 +302,7 @@ impl LinuxRoutes {
             .clone()
             .request(request)
             .map_err(|_| EngineError::Netlink)?;
-        self.bounded(collect_dump(stream, decode), cancellable)
+        self.bounded(collect_dump(stream, decode, keep), cancellable)
             .await
     }
 
@@ -314,10 +334,7 @@ impl LinuxRoutes {
             {
                 return Err(EngineError::RoutingConflict);
             }
-            if routes
-                .iter()
-                .any(|route| [table, APP_TABLE].contains(&route_table(route)))
-            {
+            if routes.iter().any(|route| in_session_tables(route, table)) {
                 return Err(EngineError::RoutingConflict);
             }
             inventory.add(rules, routes);
@@ -387,6 +404,7 @@ impl LinuxRoutes {
                     None
                 }
             },
+            |_| true,
             true,
         )
         .await
@@ -663,6 +681,7 @@ impl LinuxRoutes {
                         None
                     }
                 },
+                |_| true,
                 true,
             )
             .await?;
@@ -671,17 +690,13 @@ impl LinuxRoutes {
 
     /// Removes the owned policy rules, then the owned unreachable and throw
     /// routes, which are not tied to a link, those for apps included. Tunnel
-    /// routes disappear with their link instead.
+    /// routes disappear with their link instead. However many rules and routes
+    /// others added, they do not get in the way.
     pub async fn remove_rules(&self, table: u32) -> Result<(), EngineError> {
         self.remove_policy_rules(table).await?;
         for (_, family) in families() {
-            let blocked: Vec<_> = self
-                .routes(family, false)
-                .await?
-                .into_iter()
-                .filter(|route| outlives_link(route, table))
-                .collect();
-            for route in blocked {
+            let owned = |route: &RouteMessage| outlives_link(route, table);
+            for route in self.routes_where(family, false, owned).await? {
                 let result = self
                     .bounded(
                         async {
@@ -699,12 +714,7 @@ impl LinuxRoutes {
                     return Err(EngineError::CleanupIncomplete);
                 }
             }
-            if self
-                .routes(family, false)
-                .await?
-                .iter()
-                .any(|route| outlives_link(route, table))
-            {
+            if !self.routes_where(family, false, owned).await?.is_empty() {
                 return Err(EngineError::CleanupIncomplete);
             }
         }
@@ -712,12 +722,11 @@ impl LinuxRoutes {
     }
 
     async fn remove_policy_rules(&self, table: u32) -> Result<(), EngineError> {
+        let relevant_rule = |rule: &RuleMessage| of_session(rule, table);
         for (version, _) in families() {
-            let rules = self.rules(version.clone(), false).await?;
-            let relevant: Vec<_> = rules
-                .into_iter()
-                .filter(|rule| of_session(rule, table))
-                .collect();
+            let relevant = self
+                .rules_where(version.clone(), false, relevant_rule)
+                .await?;
             if relevant.iter().any(|rule| {
                 rule_table(rule) == table
                     && !owns_rule(rule, table)
@@ -740,20 +749,18 @@ impl LinuxRoutes {
                     )
                     .await;
                 if result.is_err()
-                    && self
-                        .rules(version.clone(), false)
+                    && !self
+                        .rules_where(version.clone(), false, relevant_rule)
                         .await?
-                        .iter()
-                        .any(|rule| of_session(rule, table))
+                        .is_empty()
                 {
                     return result;
                 }
             }
-            if self
-                .rules(version, false)
+            if !self
+                .rules_where(version, false, relevant_rule)
                 .await?
-                .iter()
-                .any(|rule| of_session(rule, table))
+                .is_empty()
             {
                 return Err(EngineError::CleanupIncomplete);
             }
@@ -763,17 +770,13 @@ impl LinuxRoutes {
 
     pub async fn verify_removed(&self, table: u32) -> Result<(), EngineError> {
         for (version, family) in families() {
-            if self
-                .rules(version, false)
-                .await?
-                .iter()
-                .any(|rule| of_session(rule, table))
-                || self
-                    .routes(family, false)
-                    .await?
-                    .iter()
-                    .any(|route| [table, APP_TABLE].contains(&route_table(route)))
-            {
+            let rules = self
+                .rules_where(version, false, |rule| of_session(rule, table))
+                .await?;
+            let routes = self
+                .routes_where(family, false, |route| in_session_tables(route, table))
+                .await?;
+            if !rules.is_empty() || !routes.is_empty() {
                 // Routes attached to our link disappear with that link. Anything
                 // remaining is an unexpected object; preserve it for inspection.
                 return Err(EngineError::CleanupIncomplete);
@@ -783,9 +786,12 @@ impl LinuxRoutes {
     }
 }
 
+/// The whole dump, or an error. Of its messages only those to `keep` are
+/// stored and count towards the limit.
 async fn collect_dump<T>(
     stream: impl Stream<Item = NetlinkMessage<RouteNetlinkMessage>>,
     decode: fn(RouteNetlinkMessage) -> Option<T>,
+    keep: impl Fn(&T) -> bool,
 ) -> Result<Vec<T>, EngineError> {
     futures_util::pin_mut!(stream);
     let mut values = Vec::new();
@@ -796,10 +802,14 @@ async fn collect_dump<T>(
         }
         match message.payload {
             NetlinkPayload::InnerMessage(value) if message.header.flags & NLM_F_MULTIPART != 0 => {
+                let value = decode(value).ok_or(EngineError::Netlink)?;
+                if !keep(&value) {
+                    continue;
+                }
                 if values.len() == MAX_INSPECTED {
                     return Err(EngineError::RoutingConflict);
                 }
-                values.push(decode(value).ok_or(EngineError::Netlink)?);
+                values.push(value);
             }
             NetlinkPayload::Done(done) if done.code == 0 => complete = true,
             _ => return Err(EngineError::Netlink),
@@ -1013,6 +1023,10 @@ fn owns_blocked_route(route: &RouteMessage, table: u32) -> bool {
         && route.header.protocol == PROTOCOL
 }
 
+fn in_session_tables(route: &RouteMessage, table: u32) -> bool {
+    [table, APP_TABLE].contains(&route_table(route))
+}
+
 /// Such a route in the session's table or in that of tunnel-only apps.
 fn outlives_link(route: &RouteMessage, table: u32) -> bool {
     owns_blocked_route(route, table) || owns_blocked_route(route, APP_TABLE)
@@ -1117,9 +1131,10 @@ enum RouteKind {
     Unreachable,
 }
 
-/// Whether somebody added this route. A dump also lists what the kernel noted
-/// about one destination of a route, such as the smaller MTU a router on the
-/// way reported: any host may cause that, and it keeps to its route's link.
+/// Whether somebody added this route. A dump without strict checking also lists
+/// what the kernel noted about one destination of a route, such as the smaller
+/// MTU a router on the way reported: any host may cause that, it keeps to its
+/// route's link, and it is listed once for every route with the same attributes.
 fn configured(route: &RouteMessage) -> bool {
     !route.header.flags.contains(RouteFlags::Cloned)
 }

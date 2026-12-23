@@ -91,8 +91,10 @@ impl LinuxBackend {
         cancelled: watch::Receiver<bool>,
         helper: Option<PathBuf>,
     ) -> Result<Self, EngineError> {
+        // With strict checking a route dump lists configured routes alone, not
+        // what the kernel noted about single destinations (see `configured`).
         let (mut connection, handle, _) =
-            rtnetlink::new_connection().map_err(|_| EngineError::Netlink)?;
+            rtnetlink::new_connection_with_strict_check().map_err(|_| EngineError::Netlink)?;
         // Routing inspection must observe NLMSG_DONE and interrupted-dump flags.
         connection.set_forward_done(true);
         Ok(Self {

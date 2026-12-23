@@ -313,15 +313,17 @@ async fn incomplete_or_excessive_inspection_never_counts_as_an_empty_table() {
         }
     }
     assert!(
-        collect_dump(futures_util::stream::iter([done()]), decode)
+        collect_dump(futures_util::stream::iter([done()]), decode, |_| true)
             .await
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        collect_dump(futures_util::stream::iter([item(), done()]), decode)
-            .await
-            .unwrap(),
+        collect_dump(futures_util::stream::iter([item(), done()]), decode, |_| {
+            true
+        })
+        .await
+        .unwrap(),
         [1]
     );
     let mut interrupted = done();
@@ -338,7 +340,7 @@ async fn incomplete_or_excessive_inspection_never_counts_as_an_empty_table() {
         vec![done(), item()],
     ] {
         assert_eq!(
-            collect_dump(futures_util::stream::iter(messages), decode)
+            collect_dump(futures_util::stream::iter(messages), decode, |_| true)
                 .await
                 .unwrap_err(),
             EngineError::Netlink
@@ -346,7 +348,7 @@ async fn incomplete_or_excessive_inspection_never_counts_as_an_empty_table() {
     }
     let stream = futures_util::stream::iter((0..MAX_INSPECTED + 1).map(|_| item()).chain([done()]));
     assert_eq!(
-        collect_dump(stream, decode).await.unwrap_err(),
+        collect_dump(stream, decode, |_| true).await.unwrap_err(),
         EngineError::RoutingConflict
     );
 }
@@ -746,14 +748,104 @@ fn unicast(table: u32, index: u32, destination: &str) -> RouteMessage {
         .build()
 }
 
-#[test]
-fn a_reported_path_mtu_is_no_route_of_the_table() {
+fn dumped(
+    routes: impl IntoIterator<Item = RouteMessage>,
+) -> impl Stream<Item = NetlinkMessage<RouteNetlinkMessage>> {
+    let listed = routes.into_iter().map(|route| {
+        let mut message = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(route));
+        message.header.flags = NLM_F_MULTIPART;
+        message
+    });
+    let done = NetlinkMessage::new(Default::default(), NetlinkPayload::Done(Default::default()));
+    futures_util::stream::iter(listed.chain([done]).collect::<Vec<_>>())
+}
+
+fn route_of(message: RouteNetlinkMessage) -> Option<RouteMessage> {
+    match message {
+        RouteNetlinkMessage::NewRoute(route) => Some(route),
+        _ => None,
+    }
+}
+
+/// 256 selected networks and hints about 40 destinations, listed as a kernel
+/// without strict checking does: every hint once for every route.
+#[tokio::test]
+async fn path_mtu_hints_neither_count_nor_hide_a_foreign_route() {
     let table = table_id(Uuid::new_v4()).get();
-    let mut noted = unicast(table, 42, "10.0.0.1/32");
-    noted.header.flags = RouteFlags::Cloned;
-    let mut routes = vec![unicast(table, 42, "10.0.0.0/8"), noted];
-    routes.retain(configured);
-    assert_eq!(routes, [unicast(table, 42, "10.0.0.0/8")]);
+    let expected: Vec<IpNet> = (0..=255)
+        .map(|network| format!("10.1.{network}.0/24").parse().unwrap())
+        .collect();
+    let (mut listed, mut owned) = (Vec::new(), Vec::new());
+    for prefix in &expected {
+        let route = route_message(42, table, prefix.addr(), prefix.prefix_len()).unwrap();
+        listed.push(route.clone());
+        owned.push(route);
+        listed.extend((1..=40).map(|host| {
+            let mut hint = unicast(table, 42, &format!("10.1.0.{host}/32"));
+            hint.header.flags = RouteFlags::Cloned;
+            hint
+        }));
+    }
+    assert!(listed.len() > MAX_INSPECTED);
+    let wanted = Wanted {
+        expected: &expected,
+        blocked: &[],
+        tunnel: &[],
+        direct: &[],
+        handed_back: &[],
+    };
+    let matches = |routes: &[RouteMessage]| {
+        table_matches(&routes.iter().collect::<Vec<_>>(), Some(42), table, &wanted)
+    };
+    let routes = collect_dump(dumped(listed.clone()), route_of, configured)
+        .await
+        .unwrap();
+    assert_eq!(routes, owned);
+    assert!(matches(&routes));
+
+    let foreign = unicast(table, 7, "10.1.3.4/32");
+    listed.insert(5000, foreign.clone());
+    let routes = collect_dump(dumped(listed), route_of, configured)
+        .await
+        .unwrap();
+    assert!(routes.contains(&foreign) && !matches(&routes));
+}
+
+#[tokio::test]
+async fn cleanup_finds_its_routes_among_more_than_a_check_would_read() {
+    let table = table_id(Uuid::new_v4()).get();
+    let owned = throw_route_message(table, "198.51.100.0/24".parse().unwrap()).unwrap();
+    let others = (0..=MAX_INSPECTED).map(|_| unicast(MAIN_TABLE, 2, "192.0.2.0/24"));
+    let listed: Vec<_> = others.chain([owned.clone()]).collect();
+    assert_eq!(
+        collect_dump(dumped(listed.clone()), route_of, configured)
+            .await
+            .unwrap_err(),
+        EngineError::RoutingConflict
+    );
+    let found = collect_dump(dumped(listed), route_of, |route| {
+        outlives_link(route, table)
+    })
+    .await;
+    assert_eq!(found.unwrap(), [owned]);
+}
+
+/// The kernel refuses a dump request it does not accept in full once strict
+/// checking is on. Reads only.
+#[tokio::test]
+async fn every_dump_passes_the_kernels_strict_checking() {
+    let (mut connection, handle, _) = rtnetlink::new_connection_with_strict_check().unwrap();
+    connection.set_forward_done(true);
+    let connection = tokio::spawn(connection);
+    let (_cancel, cancelled) = watch::channel(false);
+    let kernel = LinuxRoutes::new(handle, cancelled);
+    for (version, family) in families() {
+        kernel.rules(version, true).await.unwrap();
+        kernel.routes(family, true).await.unwrap();
+    }
+    assert!(!kernel.dump_links().await.unwrap().is_empty());
+    kernel.verify_addresses(1, &[]).await.unwrap();
+    connection.abort();
 }
 
 fn tunnel_link(index: u32, name: &str, kind: InfoKind) -> LinkMessage {

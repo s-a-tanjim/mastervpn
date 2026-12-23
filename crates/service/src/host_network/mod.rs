@@ -995,25 +995,32 @@ pub(crate) async fn revert_directly(state: &Path) -> Result<(), String> {
 /// `mastervpn-service restore-host-network` while no controller runs. The
 /// caller holds the controller's locks and made sure that no session is saved.
 pub(crate) async fn restore_directly(state: &Path) -> Result<Vec<String>, String> {
-    let store = Store::new(state, 0);
-    let manager = NetworkManager;
+    restore_unattended(&NetworkManager, &Store::new(state, 0)).await
+}
+
+async fn restore_unattended(manager: &dyn Manager, store: &Store) -> Result<Vec<String>, String> {
     // An unreadable change is replaced by the backup's settings below.
-    if store.journal().is_ok() {
-        go_back(&manager, &store).await.map_err(failed)?;
+    let unkept = matches!(store.journal(), Ok(Some(_)));
+    if unkept {
+        go_back(manager, store).await.map_err(failed)?;
     }
-    let restoration = restoration(&manager, &store)
-        .await
-        .map_err(failed)?
-        .ok_or("MasterVPN has not edited this computer's connections.")?;
+    let Some(restoration) = restoration(manager, store).await.map_err(failed)? else {
+        // Reverting the only edit there was restored everything.
+        return if unkept {
+            Ok(Vec::new())
+        } else {
+            Err("MasterVPN has not edited this computer's connections.".into())
+        };
+    };
     let id = Uuid::new_v4().to_string();
-    apply_all(&manager, &store, &id, &restoration.steps)
+    apply_all(manager, store, &id, &restoration.steps)
         .await
         .map_err(|failure| failed(failure.error))?;
     store
         .clear_journal()
         .map_err(|error| failed(storage(error)))?;
     log_steps("Restored", &restoration.steps);
-    forget_restored(&store, &restoration);
+    forget_restored(store, &restoration);
     Ok(restoration.missing)
 }
 

@@ -507,11 +507,50 @@ class HelperCapabilities(unittest.TestCase):
         confined = load("app_rules_smoke", "app-rules-smoke.py").confined
         self.assertTrue(confined(self.CHARON))
         self.assertTrue(confined({**self.CHARON, "Name": "pppd", "CapInh": "0", "CapPrm": "3400", "CapEff": "3400"}))
+        for name in ("pppd", "openconnect"):
+            self.assertFalse(confined({**self.CHARON, "Name": name}), "Only charon may keep an inheritable set.")
         self.assertTrue(confined({**self.CHARON, "Name": "ip", "CapInh": "0", "CapBnd": "1000"}))
         for changed in ({"CapBnd": "1000"}, {"CapBnd": "1ffffffffff"}, {"CapPrm": "83560"}, {"CapInh": "100"}, {"CapAmb": "1000"},
                         {"CapEff": "3400"}, {"NoNewPrivs": "0"}, {"Seccomp": "0"}, {"Name": "nft"}):
             with self.subTest(changed=changed):
                 self.assertFalse(confined({**self.CHARON, **changed}))
+
+
+class PathMtuHints(unittest.TestCase):
+    def test_each_message_quotes_an_echo_reply_of_the_client(self):
+        raw = mock.MagicMock()
+        raw.__enter__.return_value = raw
+        with mock.patch.object(sys, "argv", ["-c", "192.0.2.7", "198.51.100.1", "198.51.100.2"]), \
+                mock.patch.object(socket, "socket", return_value=raw):
+            exec(smoke.PATH_MTU_HINTS, {})
+        sent = [call.args for call in raw.sendto.call_args_list]
+        self.assertEqual([to for _, to in sent], [("192.0.2.7", 0)] * 2)
+        for (message, _), address in zip(sent, ("198.51.100.1", "198.51.100.2")):
+            self.assertEqual((message[0], message[1], int.from_bytes(message[6:8], "big")), (3, 4, 1000))
+            self.assertEqual(sum(struct.unpack(">18H", message)) % 0xffff, 0)
+            quoted = message[8:]
+            self.assertEqual((quoted[0], quoted[9], quoted[20]), (0x45, 1, 0))
+            self.assertEqual((quoted[12:16], quoted[16:20]), (socket.inet_aton("192.0.2.7"), socket.inet_aton(address)))
+
+
+class HostNetworkOriginals(unittest.TestCase):
+    def test_clean_deletes_only_the_labs_own_originals(self):
+        smoke_test = load("host_network_smoke", "host-network-smoke.py")
+        own = {smoke_test.UUID: {"name": smoke_test.NAME}}
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory, "original.json")
+            with mock.patch.object(smoke_test, "ORIGINAL", file), mock.patch.object(smoke_test, "run") as run:
+                smoke_test.only_the_labs_originals()
+                file.write_text(json.dumps({"connections": own}))
+                smoke_test.only_the_labs_originals()
+                for text, found in ((json.dumps({"connections": {**own, "1b2c": {"name": "Office"}}}), r"Office \(1b2c\)"),
+                                    (json.dumps({"connections": {"1b2c": {"name": smoke_test.NAME}}}), "1b2c"),
+                                    ("{", "cannot be read"), ("[]", "cannot be read")):
+                    file.write_text(text)
+                    with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, found):
+                        smoke_test.clean()
+                    self.assertEqual(file.read_text(), text)
+                run.assert_not_called()
 
 
 class Controller(unittest.TestCase):
