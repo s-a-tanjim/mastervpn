@@ -173,13 +173,22 @@ impl Files {
 
 /// What one attempt starts openconnect with.
 struct Attempt {
-    profile: RemoteAccessProfile,
+    profile: Arc<RemoteAccessProfile>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     code: Zeroizing<String>,
 }
 
 impl Attempt {
+    fn new(config: &Configuration) -> Self {
+        Self {
+            profile: config.profile.clone(),
+            username: config.username.clone(),
+            password: config.password.clone(),
+            code: config.code.clone(),
+        }
+    }
+
     /// The address on the command line, which every local user can read: the
     /// server, and the path its administrator gave out.
     fn address(&self) -> String {
@@ -561,7 +570,10 @@ struct Running {
     output: Output,
     channel: Arc<OwnedFd>,
     told: Arc<Mutex<Told>>,
-    carrier: Option<JoinHandle<()>>,
+    /// Gives the device back when it is joined. The link lasts as long as its
+    /// device is open, so it outlives openconnect until the attempt is stopped:
+    /// a link that went by itself would fail the guard's check first.
+    carrier: Option<JoinHandle<OwnedFd>>,
     up: bool,
 }
 
@@ -595,13 +607,7 @@ impl OpenConnect {
         Ok(Self {
             program: openconnect()?,
             user: user().ok_or(EngineError::HelperUnavailable)?,
-            attempt: Some(Attempt {
-                profile: RemoteAccessProfile::parse(config.profile.source().clone())
-                    .map_err(|_| EngineError::InvalidConfiguration)?,
-                username: config.username.clone(),
-                password: config.password.clone(),
-                code: config.code.clone(),
-            }),
+            attempt: Some(Attempt::new(config)),
             mtu: config.profile.mtu(),
             running: None,
         })
@@ -662,6 +668,7 @@ impl OpenConnect {
                 move || {
                     carry(&channel, &device, &told);
                     lock(&told).ended = true;
+                    device
                 }
             })?;
         Ok(Running {

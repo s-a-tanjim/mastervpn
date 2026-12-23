@@ -40,7 +40,9 @@ pub enum RequestError {
 
 /// A validated request. Secrets have no Debug or Serialize surface.
 pub struct Request {
-    pub profile: RemoteAccessProfile,
+    /// Read once, with the user's consent to legacy algorithms. Engines share
+    /// it, since reading it again would need that consent again.
+    pub profile: Arc<RemoteAccessProfile>,
     /// The whole selection; families the tunnel cannot carry are blocked by the engine.
     pub routes: RoutePlan,
     /// DNS servers that replace the ones the server assigns; empty keeps them.
@@ -176,7 +178,7 @@ impl Request {
             })
             .map_err(|_| RequestError::Routing)?;
         Ok(Self {
-            profile,
+            profile: Arc::new(profile),
             routes,
             dns_servers,
             lookup,

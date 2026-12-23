@@ -15,6 +15,7 @@ use mastervpn_core::remote_access::{
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::oneshot;
@@ -293,7 +294,7 @@ pub(super) fn system_authorities() -> Result<Vec<Vec<u8>>, EngineError> {
 /// charon for one session, with its connection loaded and initiated in the
 /// background.
 pub(super) struct Charon {
-    profile: RemoteAccessProfile,
+    profile: Arc<RemoteAccessProfile>,
     username: Zeroizing<String>,
     password: Zeroizing<String>,
     helper: Option<Helper>,
@@ -308,11 +309,7 @@ impl Charon {
             trusted_program(&[HOOK])?;
         }
         Ok(Self {
-            profile: RemoteAccessProfile::parse_with(
-                config.profile.source().clone(),
-                !config.profile.legacy_algorithms().is_empty(),
-            )
-            .map_err(|_| EngineError::InvalidConfiguration)?,
+            profile: config.profile.clone(),
             username: config.username.clone(),
             password: config.password.clone(),
             helper: None,

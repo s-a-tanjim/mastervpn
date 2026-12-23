@@ -1,11 +1,27 @@
 use super::*;
+use crate::remote_access::RequestError;
 use crate::wireguard::journal::tests::Directory;
+use mastervpn_core::remote_access::Platform;
+use mastervpn_ipc::RemoteAccessInput;
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
 const PIN: &str = "pin-sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
-fn attempt(protocol: &str, server: &str, section: serde_json::Value) -> Attempt {
+/// The request the desktop sends for this profile, with the credentials its
+/// sign-in takes, as the controller reads it.
+fn request(
+    protocol: &str,
+    server: &str,
+    section: serde_json::Value,
+    allow_legacy_crypto: bool,
+) -> Result<Configuration, RequestError> {
+    let (user, password, code) = match section["signIn"].as_str() {
+        Some("password") => ("alice", "secret", ""),
+        Some("passwordAndCode") => ("alice", "secret", "123456"),
+        _ => ("", "", ""),
+    };
+    let secret = |text: &str| Zeroizing::new(text.to_owned());
     let source = json!({
         "format": "mastervpn-remote-access",
         "version": 1,
@@ -13,12 +29,25 @@ fn attempt(protocol: &str, server: &str, section: serde_json::Value) -> Attempt 
         "server": server,
         "openconnect": section,
     });
-    Attempt {
-        profile: RemoteAccessProfile::parse_with(Zeroizing::new(source.to_string()), true).unwrap(),
-        username: Zeroizing::new("alice".into()),
-        password: Zeroizing::new("secret".into()),
-        code: Zeroizing::new("123456".into()),
-    }
+    let input = RemoteAccessInput {
+        source: Zeroizing::new(source.to_string()),
+        allow_bootstrap_dns: true,
+        allow_legacy_crypto,
+        allow_lan: false,
+        other_vpns: Vec::new(),
+        app_rules: None,
+        destinations: vec!["0.0.0.0/0".into()],
+        domains: None,
+        dns: None,
+        username: secret(user),
+        password: secret(password),
+        code: secret(code),
+    };
+    Configuration::parse(input, &[], Platform::Linux)
+}
+
+fn attempt(protocol: &str, server: &str, section: serde_json::Value) -> Attempt {
+    Attempt::new(&request(protocol, server, section, true).unwrap())
 }
 
 fn options(attempt: &Attempt) -> Vec<String> {
@@ -101,6 +130,21 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
         let lines = options(&other);
         assert!(lines.contains(&format!("protocol={name}")) && has(&lines, "no-dtls"));
         assert!(lines.contains(&"local-hostname=localhost".to_owned()));
+    }
+}
+
+#[test]
+fn the_consent_to_dtls_reaches_every_attempt_of_a_connection() {
+    let section = json!({ "port": 443, "signIn": "password", "dtls": true });
+    assert_eq!(
+        request("AnyConnect", "192.0.2.1", section.clone(), false).err(),
+        Some(RequestError::Profile)
+    );
+    let config = request("AnyConnect", "192.0.2.1", section, true).unwrap();
+    // The first attempt, and one after a lost connection.
+    for _ in 0..2 {
+        let lines = options(&Attempt::new(&config));
+        assert!(!lines.contains(&"no-dtls".to_owned()), "{lines:?}");
     }
 }
 
@@ -370,6 +414,53 @@ async fn an_attempt_reports_the_tunnel_carries_packets_and_ends_with_its_program
     assert!(engine.start(&session).await.is_err());
     engine.stop().await;
     assert_eq!(helpers::start_time(children[0].pid), None);
+}
+
+#[tokio::test]
+async fn the_link_outlives_a_program_that_ended_until_the_attempt_is_stopped() {
+    let directory = Directory::new();
+    let mut engine = engine(
+        &directory,
+        "printf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n",
+        password(),
+    );
+    // Reads as closed once the last descriptor of the device is.
+    let (network, device) = Socket::pair(Domain::UNIX, Type::STREAM, None).unwrap();
+    network.set_nonblocking(true).unwrap();
+    device.set_nonblocking(true).unwrap();
+    let session = Session {
+        dir: &directory.path,
+        link: "mvpp0123456789a",
+        server: "192.0.2.1".parse().unwrap(),
+        mark: 1,
+        device: Some(device.into()),
+    };
+    engine.start(&session).await.unwrap();
+    drop(session);
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(error) = finished(&mut engine).await {
+                return error;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    assert_eq!(
+        ended.await.unwrap(),
+        EngineError::RemoteFailure(FailureCode::Transport)
+    );
+    // The carrier has seen it too.
+    while !lock(&engine.running.as_ref().unwrap().told).ended {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut packet = [0; 64];
+    assert_eq!(
+        read(network.as_raw_fd(), &mut packet).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    engine.stop().await;
+    assert_eq!(read(network.as_raw_fd(), &mut packet).unwrap(), 0);
 }
 
 #[tokio::test]
