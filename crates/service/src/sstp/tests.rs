@@ -33,6 +33,8 @@ struct Server {
     behind_relay: bool,
     hashes: u8,
     dns: Ipv4Addr,
+    /// Drops the connection at the first packet from the tunnel.
+    hangs_up: bool,
 }
 
 const HONEST: Server = Server {
@@ -40,6 +42,7 @@ const HONEST: Server = Server {
     behind_relay: false,
     hashes: 3,
     dns: Ipv4Addr::new(192, 0, 2, 53),
+    hangs_up: false,
 };
 
 impl Server {
@@ -117,6 +120,9 @@ impl Server {
                     PeerOutput::Stream(bytes) => tls.writer().write_all(&bytes).unwrap(),
                     PeerOutput::Ip(packet) => echoes.push(packet),
                 }
+            }
+            if self.hangs_up && !echoes.is_empty() {
+                return connected;
             }
             for packet in echoes {
                 peer.send_ip(&packet);
@@ -198,20 +204,53 @@ async fn a_call_comes_up_over_tls_carries_packets_and_ends() {
 
         client.stop().await.unwrap();
         assert_eq!(client.poll(), Err(FailureCode::ControllerStopped));
-        // The thread held this process's last descriptor of the device. A
-        // program another test is starting has a copy until it runs, so fill
-        // the queue: that send waits until the last copy is closed.
-        tunnel
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let closed = loop {
-            if let Err(error) = tunnel.send(PACKET) {
-                break error;
-            }
-        };
-        assert!(!retry(&closed), "the device is still open");
+        assert_closed(&tunnel);
         assert!(server.join().unwrap());
     }
+}
+
+/// The thread held this process's last descriptor of the device. A program
+/// another test is starting has a copy until it runs, so this fills the
+/// queue: that send waits until the last copy is closed.
+fn assert_closed(tunnel: &UnixDatagram) {
+    tunnel
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let closed = loop {
+        if let Err(error) = tunnel.send(PACKET) {
+            break error;
+        }
+    };
+    assert!(!retry(&closed), "the device is still open");
+}
+
+#[tokio::test]
+async fn the_link_outlives_a_lost_call_until_it_is_stopped() {
+    let server = Server {
+        hangs_up: true,
+        ..HONEST
+    };
+    let (address, server) = server.listen();
+    let (mut client, tunnel) = call(address, authority(), "secret");
+    outcome(&client).unwrap();
+    tunnel.send(&[HEADER, PACKET].concat()).unwrap();
+    assert!(server.join().unwrap());
+    let waiting = Instant::now();
+    let ended = loop {
+        if let Err(ended) = client.poll() {
+            break ended;
+        }
+        assert!(waiting.elapsed() < Duration::from_secs(5), "not noticed");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(ended, FailureCode::Transport);
+    // Also once the thread is over.
+    while !client.thread.as_ref().unwrap().is_finished() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    tunnel.send(PACKET).unwrap();
+    client.stop().await.unwrap();
+    assert_closed(&tunnel);
 }
 
 #[tokio::test]

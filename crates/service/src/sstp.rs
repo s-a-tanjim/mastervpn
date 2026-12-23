@@ -99,7 +99,10 @@ struct Shared {
 pub(crate) struct Client {
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    /// Gives the device back when it is joined. The link lasts as long as its
+    /// device is open, so it outlives the call until the controller stops it:
+    /// a link that went by itself would fail a check before the end is seen.
+    thread: Option<JoinHandle<File>>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -129,8 +132,9 @@ impl Client {
         let thread = std::thread::Builder::new().name("sstp".into()).spawn({
             let (shared, stop) = (shared.clone(), stop.clone());
             move || {
+                let device = File::from(device);
                 let server = SocketAddrV4::new(server, settings.port);
-                let ended = match run(settings, server, mark, device.into(), &shared, &stop) {
+                let ended = match run(settings, server, mark, &device, &shared, &stop) {
                     Ok(()) => FailureCode::ControllerStopped,
                     Err(end) => {
                         crate::log_error!("engine", "SSTP: {end}.");
@@ -140,6 +144,7 @@ impl Client {
                 let mut shared = lock(&shared);
                 shared.link = None;
                 shared.ended = Some(ended);
+                device
             }
         })?;
         Ok(Self {
@@ -165,8 +170,8 @@ impl Client {
         (shared.received, shared.sent)
     }
 
-    /// Ends the call politely and waits for the thread, which holds the
-    /// device's descriptor.
+    /// Ends the call politely, waits for the thread and closes its descriptor
+    /// of the device.
     pub async fn stop(&mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else {
@@ -175,6 +180,7 @@ impl Client {
         tokio::task::spawn_blocking(move || thread.join())
             .await
             .map_err(io::Error::other)?
+            .map(drop)
             .map_err(|_| io::Error::other("the SSTP thread panicked"))
     }
 }
@@ -246,12 +252,12 @@ impl From<io::Error> for End {
     }
 }
 
-struct Call {
+struct Call<'a> {
     stream: Socket,
     tls: ClientConnection,
     /// Encrypted bytes the socket has not taken yet.
     pending: Vec<u8>,
-    device: File,
+    device: &'a File,
     session: Option<Session>,
     config: Option<Config>,
     started: Instant,
@@ -261,7 +267,7 @@ fn run(
     settings: Settings,
     server: SocketAddrV4,
     mark: Option<u32>,
-    device: File,
+    device: &File,
     shared: &Mutex<Shared>,
     stop: &AtomicBool,
 ) -> Result<(), End> {
@@ -378,7 +384,7 @@ fn poll(fds: &mut [libc::pollfd]) -> io::Result<()> {
     Ok(())
 }
 
-impl Call {
+impl Call<'_> {
     /// One round: send what is queued, wait for input or the next tick, take
     /// it.
     fn turn(&mut self, shared: &Mutex<Shared>) -> Result<(), End> {
@@ -406,7 +412,7 @@ impl Call {
         };
         let mut fds = [
             poll_for(&self.stream, stream),
-            poll_for(&self.device, tunnel),
+            poll_for(self.device, tunnel),
         ];
         poll(&mut fds)?;
         let ended = libc::POLLHUP | libc::POLLERR;

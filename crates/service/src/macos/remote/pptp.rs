@@ -55,7 +55,10 @@ pub(in crate::macos) struct Pptp {
     mtu: Option<u16>,
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    /// Gives the utun back when it is joined, so the link outlives the call
+    /// until the controller stops it: one that went by itself would fail a
+    /// check before the end is seen.
+    thread: Option<JoinHandle<Utun>>,
 }
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -115,8 +118,7 @@ impl Pptp {
                 let mut shared = lock(&shared);
                 shared.link = None;
                 shared.ended = Some(ended);
-                // The utun, and with it its addresses and routes, goes here.
-                drop(utun);
+                utun
             }
         })?;
         Ok(Self {
@@ -149,8 +151,8 @@ impl Pptp {
         Some((shared.received, shared.sent))
     }
 
-    /// Ends the call politely and waits for the thread, which also removes
-    /// the utun.
+    /// Ends the call politely, waits for the thread and closes the utun, with
+    /// which its addresses and routes go.
     pub async fn stop(&mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Release);
         let Some(thread) = self.thread.take() else {
@@ -159,6 +161,7 @@ impl Pptp {
         tokio::task::spawn_blocking(move || thread.join())
             .await
             .map_err(io::Error::other)?
+            .map(drop)
             .map_err(|_| io::Error::other("the PPTP thread panicked"))
     }
 }
