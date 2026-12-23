@@ -730,13 +730,39 @@ def case_pin(case):
     expect(not leftovers(), f"left behind: {leftovers()}")
 
 
+def not_the_sessions(lines, sockets, server, carriers):
+    """What is wrong with the packets that left, "" if they are the session's own transport alone.
+    `lines` are of `tcpdump -nn -q`, `sockets` of `ss -Htun` while only the session is connected to
+    the server. It has one TCP connection, and one UDP socket at most, if `carriers` allow DTLS;
+    then DTLS may carry everything and the TCP connection stay silent."""
+    own = {carrier: set() for carrier in carriers}
+    for protocol, state, _, _, local, remote, *_ in map(str.split, sockets):
+        address, _, port = remote.rpartition(":")
+        if state == "ESTAB" and address == server and (protocol, int(port)) in own:
+            own[protocol, int(port)].add(local.rpartition(":")[2])
+    for (protocol, port), ports in own.items():
+        if len(ports) > 1 or protocol == "tcp" and not ports:
+            return f"not one {protocol} connection to port {port}: from ports {sorted(ports)}"
+    for line in lines:
+        # "TIME IP SOURCE.PORT > ADDRESS.PORT: tcp LENGTH", or "UDP, length LENGTH".
+        _, _, source, _, target, what, *_ = line.split()
+        address, _, port = target.rstrip(":").rpartition(".")
+        carrier = (what.rstrip(",").lower(), int(port) if port.isdecimal() else 0)
+        if address != server or carrier not in own:
+            return f"left outside the tunnel: {line}"
+        if source.rpartition(".")[2] not in own[carrier]:
+            return f"not from the session's own port {sorted(own[carrier])}: {line}"
+    return "" if lines else "this proves nothing: the capture saw none of the session's packets"
+
+
 def case_leak(case):
     """While connected with everything selected, only the VPN's own connections leave for the server or
     the internet; another program cannot use the guard's openings for them."""
     connect(case, everything_but_lan())
     current = wait({"connected", "failed"})
     expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
-    captures = [subprocess.Popen(["tcpdump", "-nn", "-l", "-Q", "out", "-i", link, "ip or (ip6 and not icmp6)"],
+    # ARP and neighbour discovery are not captured.
+    captures = [subprocess.Popen(["tcpdump", "-nn", "-q", "-l", "-Q", "out", "-i", link, "ip or (ip6 and not icmp6)"],
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) for link in ("ra0", "rd0")]
     time.sleep(1)
     expect(fetch(INTERNET) == TUNNEL_EXIT, "not through the tunnel")
@@ -749,17 +775,16 @@ def case_leak(case):
     fetch(f"http://{SERVER}:4431/", 3)
     sh("ping", "-c", "2", "-W", "1", "203.0.113.10")
     time.sleep(1)
+    # The probes above are closed, so what is connected to the server is the session's.
+    sockets = sh("ss", "-Htun", check=True).splitlines()
     seen = []
     for capture in captures:
         capture.terminate()
         # A capture that ends without a packet can still print an empty line.
         seen.append([line for line in capture.communicate()[0].splitlines() if line])
-    # tcpdump -nn: "TIME IP SOURCE.PORT > ADDRESS.PORT: ..."; ARP and neighbour discovery are not captured.
-    stray = [line for line in seen[0] if not any(f"> {SERVER}.{port}:" in line for _, port in CARRIERS[case])] + seen[1]
-    expect(not stray, f"left outside the tunnel: {stray[:3]}")
-    for _, port in CARRIERS[case]:
-        ports = {line.split()[2].rsplit(".", 1)[1] for line in seen[0] if f"> {SERVER}.{port}:" in line}
-        expect(len(ports) == 1, f"not the VPN's one connection to port {port} alone: from ports {sorted(ports)}")
+    expect(not seen[1], f"left on the other uplink: {seen[1][:3]}")
+    wrong = not_the_sessions(seen[0], sockets, SERVER, CARRIERS[case])
+    expect(not wrong, wrong)
     disconnect()
     time.sleep(1)
     expect(not leftovers(), f"left behind: {leftovers()}")

@@ -553,6 +553,56 @@ class HelperCapabilities(unittest.TestCase):
                 self.assertFalse(confined({**self.CHARON, **changed}))
 
 
+class Leak(unittest.TestCase):
+    CLIENT, SERVER = "192.0.2.1", "192.0.2.2"
+    TLS, DTLS = [("tcp", 4440)], [("tcp", 4440), ("udp", 443)]
+    TCP_SOCKET = "tcp   ESTAB 0      0          192.0.2.1:40000    192.0.2.2:4440"
+    UDP_SOCKET = "udp   ESTAB 0      0          192.0.2.1:50000    192.0.2.2:443"
+    OTHERS = ["tcp   ESTAB 0      0          192.0.2.1:22       192.0.2.9:61000", "tcp   ESTAB 0      0      [2001:db8::1]:22   [2001:db8::9]:61000",
+              "tcp   FIN-WAIT-1 0 1          192.0.2.1:40001    192.0.2.2:4440"]
+
+    def packet(self, source, port, what, address=SERVER):
+        return f"12:00:00.000001 IP {self.CLIENT}.{source} > {address}.{port}: {what}"
+
+    def judge(self, lines, carriers=DTLS, sockets=(TCP_SOCKET, UDP_SOCKET)):
+        return smoke.not_the_sessions(lines, [*sockets, *self.OTHERS], self.SERVER, carriers)
+
+    def test_the_sessions_own_transport_passes(self):
+        tcp, udp = self.packet(40000, 4440, "tcp 83"), self.packet(50000, 443, "UDP, length 83")
+        self.assertEqual(self.judge([tcp, tcp], self.TLS, [self.TCP_SOCKET]), "")
+        self.assertEqual(self.judge([udp, udp]), "", "DTLS carries everything, TCP is silent")
+        self.assertEqual(self.judge([udp, tcp, udp]), "")
+        self.assertEqual(self.judge([tcp], sockets=[self.TCP_SOCKET]), "", "DTLS did not come up")
+
+    def test_anything_else_fails(self):
+        tcp, udp = self.packet(40000, 4440, "tcp 83"), self.packet(50000, 443, "UDP, length 83")
+        for name, lines, found in (
+                ("a second connection", [udp, tcp, self.packet(40001, 4440, "tcp 0")], "own port"),
+                ("a second connection while the session's is silent", [udp, self.packet(40001, 4440, "tcp 0")], "own port"),
+                ("a second UDP port", [udp, self.packet(50001, 443, "UDP, length 5")], "own port"),
+                ("a UDP port while DTLS is silent", [tcp, self.packet(50001, 443, "UDP, length 5")], "own port"),
+                ("another port", [udp, self.packet(40001, 4431, "tcp 0")], "outside the tunnel"),
+                ("TCP to the DTLS port", [udp, self.packet(50000, 443, "tcp 0")], "outside the tunnel"),
+                ("another address", [udp, self.packet(50000, 443, "UDP, length 5", "192.0.2.3")], "outside the tunnel"),
+                ("a ping", [udp, f"12:00:00.000001 IP {self.CLIENT} > 203.0.113.10: ICMP echo request, id 1, seq 1, length 64"], "outside the tunnel"),
+                ("a ping of the server", [udp, f"12:00:00.000001 IP {self.CLIENT} > {self.SERVER}: ICMP echo request, id 1, seq 1, length 64"], "outside the tunnel"),
+                ("IPv6", [udp, "12:00:00.000001 IP6 2001:db8::1.50000 > 2001:db8::2.443: UDP, length 5"], "outside the tunnel"),
+                ("nothing", [], "proves nothing")):
+            with self.subTest(name):
+                self.assertIn(found, self.judge(lines))
+
+    def test_a_profile_of_tls_alone_allows_no_udp(self):
+        tcp, udp = self.packet(40000, 4440, "tcp 83"), self.packet(50000, 443, "UDP, length 83")
+        self.assertIn("outside the tunnel", self.judge([tcp, udp], self.TLS))
+        self.assertIn("own port", self.judge([tcp, self.packet(40001, 4440, "tcp 0")], self.TLS, [self.TCP_SOCKET]))
+
+    def test_the_session_has_one_connection_and_one_udp_socket_at_most(self):
+        second = self.TCP_SOCKET.replace("40000", "40001"), self.UDP_SOCKET.replace("50000", "50001")
+        for sockets in ([self.UDP_SOCKET], [self.TCP_SOCKET, second[0]], [self.TCP_SOCKET, self.UDP_SOCKET, second[1]]):
+            with self.subTest(sockets):
+                self.assertIn("not one", self.judge([self.packet(50000, 443, "UDP, length 83")], sockets=sockets))
+
+
 class PathMtuHints(unittest.TestCase):
     def test_the_networks_and_hints_exceed_what_a_check_reads(self):
         self.assertEqual(smoke.listed_exceptions(smoke.HINTED_NETWORKS, smoke.HINTED), (256, 10240))

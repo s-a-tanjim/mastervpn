@@ -26,7 +26,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `other-name` (SSTP, AnyConnect): a trusted certificate for another name is `certificateRejected`. `revocation` (Windows): so is one whose revocation list cannot be fetched.
 - `pin`, `sha1-only` (SSTP on Linux): a pinned certificate connects without a CA and another one is refused; a server with only the SHA-1 crypto binding is `unsupportedConfiguration`.
 - `relay` (SSTP): a relay with its own valid certificate for the server's name gets no tunnel: it rewrites the crypto binding for the real server, which refuses its MAC.
-- `permit` (Windows), `leak` (Linux) (SSTP, AnyConnect): another program cannot reach the server's ports outside a full tunnel; on Linux a capture shows only the VPN's own connections leaving: for AnyConnect TLS alone, and DTLS with `anyconnect-dtls`.
+- `permit` (Windows), `leak` (Linux) (SSTP, AnyConnect): another program cannot reach the server's ports outside a full tunnel; on Linux a capture shows only packets from the ports of the VPN's own connections leaving: for AnyConnect one TLS connection, and with `anyconnect-dtls` also one DTLS flow to UDP 443, which may leave TLS silent.
 - `server-down`: full tunnel, then the server stops answering while the direct path stays open. Nothing leaves outside the tunnel, protection stays on, traffic returns.
 - `disconnect-while-connecting`.
 - `controller-crash` (Windows `service-crash`): full tunnel, then the controller is killed. Nothing leaves outside the tunnel while it is down or recovering; Disconnect cleans up.
