@@ -19,6 +19,7 @@ UPLINKS = ("ru0", "rv0")
 FREEZE_SECONDS, LONG_FREEZE_SECONDS, CLOCK_JUMP = 20, 75, 8 * 3600
 # What a check may report only after something really changed the guard, routes or DNS.
 FALSE_ALARMS = {"protectionLost", "policyVerificationFailed", "cleanupIncomplete", "otherVpnChanged"}
+ROUTER_SECONDS = 60
 CGROUP = Path("/sys/fs/cgroup/system.slice/mastervpn.service/cgroup.events")
 
 
@@ -30,13 +31,20 @@ def router(lab, case, family="dual"):
         lab.peer("uplink", "a", family)
         if case == "pptp" and lab.ROUTER_KIND == "peer" and (lab.PEER / "router-no-pptp").exists():
             raise lab.Skip("the kernel has no nf_nat_pptp, so the router cannot pass GRE")
-        time.sleep(1)
-        page = lab.fetch(lab.INTERNET)
-        lab.expect(page == lab.ROUTED_EXIT, f"the internet page behind the router: {page!r}, expected {lab.ROUTED_EXIT}")
+        path_ready(lab)
         with lab.resolved(lab.FAR_SERVER) if case in lab.BY_NAME else contextlib.nullcontext():
             yield
     finally:
         lab.peer("router", "off")
+
+
+def path_ready(lab):
+    """Waits until the "internet" sees the router: the links are new, and OpenWrt finds its neighbours again."""
+    deadline = time.monotonic() + ROUTER_SECONDS
+    while (page := lab.fetch(lab.INTERNET, 3)) != lab.ROUTED_EXIT:
+        lab.expect(time.monotonic() < deadline, f"no way through the router within {ROUTER_SECONDS} s: "
+                                                f"the internet page is {page!r}, expected {lab.ROUTED_EXIT}")
+        time.sleep(0.5)
 
 
 @contextlib.contextmanager

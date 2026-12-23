@@ -74,7 +74,7 @@ What answers in the lab, and what does not come from this repository:
 - What RouterOS or OpenWrt cannot do is one table, `LIMITS` in [`independent_servers.py`](../scripts/linux/independent_servers.py); those cases print SKIP with the reason.
 - CHR's free licence sends at most 1 Mbit/s per card, so `transfer` takes 1 MiB there and says nothing about speed.
 - RouterOS signs EAP users in through RADIUS only; FreeRADIUS runs on the inside for it. It has no command to rekey: for `rekey` phase 2 lives 3 minutes.
-- `tls-versions` (SSTP with CHR): TLS 1.2 alone, then 1.3 alone. RouterOS's log of every case is kept; for SSTP the run prints its lines on TLS and the crypto binding.
+- `tls-versions` (SSTP): TLS 1.2 alone, then 1.3 alone; needs a RouterOS with TLS 1.3, which the pinned one is not. Its SSTP and OpenVPN servers take TLS 1.2 alone. It gives IKEv2 clients IPv4 only. RouterOS's log of every case is kept; for SSTP the run prints its lines on TLS and the crypto binding.
 - With OpenWrt: `gre-through-nat` (PPTP) records whether a session comes up and that nothing leaks; `hairpin`: the server is on the client's own network behind OpenWrt's outer address; `small-path`: a 1400-byte line, with MSS clamping and without; `nat-rebind`: OpenWrt forgets a UDP flow after 10 s and gives it another port. Its IPv6 prefixes are routed to it statically, not delegated by DHCPv6.
 
 Windows Server RRAS is not available in this lab. It would add what CHR cannot: Microsoft's own SSTP and IKEv2 servers, the reference for the crypto binding and for Windows' proposals, and EAP through NPS. An evaluation VM needs 32 GB of disk at least, besides its ISO.

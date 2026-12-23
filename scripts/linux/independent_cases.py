@@ -43,7 +43,7 @@ def case_tls_versions(lab, case):
                 lab.expect(page == "hello through remote access", f"inside page over TLS {version}: {page}")
                 print(f"    TLS {version}: " + " ".join(lab.peer("sessions").split())[:300])
     finally:
-        lab.peer("sstp-tls", "min-1.2")
+        lab.peer("sstp-tls", "only-1.2")
 
 
 @contextlib.contextmanager

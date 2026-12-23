@@ -1047,7 +1047,7 @@ def main():
     if NAT and SERVER_KIND != "peer":
         parser.error("--nat is a trick of our own servers: use the router-full case")
     if SERVER_KIND == "chr":
-        IPV6.discard("openvpn")
+        IPV6.difference_update(independent_servers.CHR_IPV4_ONLY)
     if ROUTER_KIND == "openwrt":
         ROUTED_EXIT = f"exit={independent_cases.OPENWRT}"
     protocols = args.protocol or (list(SERVER_CONNECTION) if NAT else [name for name in PROFILES if name != "openvpn-tcp" or SERVER_KIND == "chr"])

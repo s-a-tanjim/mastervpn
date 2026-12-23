@@ -173,7 +173,8 @@ SILENCED = ("protocol=gre", "protocol=ipsec-esp", "protocol=udp {side}-port=500,
 
 def routeros_script(site, name, user, password, psk, radius_secret, wireguard_key, wireguard_peer):
     """The .rsc that makes a fresh CHR the lab's server. It expects ca, server and other-name as PEM
-    files, and gives every protocol the lab's user, resolver and address ranges."""
+    files, and gives every protocol the lab's user, resolver and address ranges. Every name and value
+    is in the CLI reference of its release: https://manual.mikrotik.com/docs/7.25/cli-reference/"""
     v6 = site.carries_ipv6
     script = [f'/interface/ethernet/set [find mac-address="{MACS[link].upper()}"] name={link}' for link in site.links]
     add = script.append
@@ -184,10 +185,7 @@ def routeros_script(site, name, user, password, psk, radius_secret, wireguard_ke
             else f"/ip/address/add address={address} interface={link}")
     for network, gateway in site.routes:
         add(f"/{'ipv6' if ':' in network else 'ip'}/route/add dst-address={network} gateway={gateway}")
-    # Management: SSH from the harness alone.
-    add("/ip/service/disable telnet,ftp,www,api,api-ssl,winbox")
-    add("/ip/firewall/filter/add chain=input protocol=tcp dst-port=22 action=drop")
-    add(f"/ipv6/firewall/filter/add chain=input protocol=tcp dst-port=22 src-address=!{site.manager}/128 action=drop")
+    add("/ip/service/disable [find dynamic=no name!=ssh]")
     add("/system/logging/action/set [find name=memory] memory-lines=5000")
     for topic in ("sstp", "pptp", "l2tp", "ovpn", "ppp", "ipsec"):
         add(f"/system/logging/add topics={topic},debug,!packet")
@@ -204,10 +202,10 @@ def routeros_script(site, name, user, password, psk, radius_secret, wireguard_ke
     add("/interface/pptp-server/server/set enabled=yes authentication=mschap2 default-profile=lab")
     add(f"/interface/l2tp-server/server/set enabled=no use-ipsec=required ipsec-secret={quoted(psk)} authentication=mschap2 default-profile=lab")
     add("/interface/sstp-server/server/set enabled=yes port=443 certificate=server authentication=mschap2 "
-        "tls-version=min-1.2 pfs=yes ciphers=aes256-gcm-sha384,aes256-sha default-profile=lab")
+        "tls-version=only-1.2 pfs=yes ciphers=aes256-gcm-sha384,aes256-sha default-profile=lab")
     for protocol in ("udp", "tcp"):
         add(f"/interface/ovpn-server/server/add name={protocol} protocol={protocol} port=1194 mode=ip netmask=24 certificate=server "
-            "auth=sha256 cipher=aes256-gcm tls-version=min-1.2 require-client-certificate=no default-profile=lab disabled=no")
+            "auth=sha256 cipher=aes256-gcm tls-version=only-1.2 require-client-certificate=no default-profile=lab disabled=no")
 
     # IKEv2, and the IKEv1 that L2TP's server makes from the default profile and proposal.
     add("/ip/ipsec/profile/set [find name=default] hash-algorithm=sha1 enc-algorithm=aes-256,aes-128,3des dh-group=modp2048,modp1024")
@@ -215,14 +213,9 @@ def routeros_script(site, name, user, password, psk, radius_secret, wireguard_ke
     add("/ip/ipsec/profile/add name=ike2 hash-algorithm=sha256 enc-algorithm=aes-256,aes-128 dh-group=ecp256,modp2048,modp1024 dpd-interval=10s")
     add("/ip/ipsec/proposal/add name=ike2 auth-algorithm=sha256,sha1 enc-algorithm=aes-256-gcm,aes-256-cbc,aes-128-cbc pfs-group=none")
     add("/ip/pool/add name=ike2 ranges=10.201.0.10-10.201.0.99")
-    if v6:
-        add("/ipv6/pool/add name=ike2 prefix=fdc0:201::/112 prefix-length=128")
-    add("/ip/ipsec/mode-config/add name=ike2 address-pool=ike2 address-prefix-length=32 system-dns=no static-dns=10.200.0.2"
-        + (" address6-pool=ike2" if v6 else ""))
+    add("/ip/ipsec/mode-config/add name=ike2 address-pool=ike2 address-prefix-length=32 system-dns=no static-dns=10.200.0.2")
     add("/ip/ipsec/policy/group/add name=ike2")
     add("/ip/ipsec/policy/add template=yes group=ike2 proposal=ike2 src-address=0.0.0.0/0 dst-address=10.201.0.0/24")
-    if v6:
-        add("/ip/ipsec/policy/add template=yes group=ike2 proposal=ike2 src-address=::/0 dst-address=fdc0:201::/64")
     for protocol, sign_in in IDENTITIES.items():
         for peer, address in ((protocol, "0.0.0.0/0"), *([(f"{protocol}-v6", "::/0")] if v6 else [])):
             add(f"/ip/ipsec/peer/add name={peer} address={address} exchange-mode=ike2 passive=yes profile=ike2 disabled=yes")
@@ -245,7 +238,22 @@ def routeros_script(site, name, user, password, psk, radius_secret, wireguard_ke
         for chain, side in (("prerouting", "dst"), ("output", "src")):
             for carrier in SILENCED:
                 add(f"/{family}/firewall/raw/add chain={chain} {carrier.format(side=side)} action=drop comment=outage disabled=yes")
+
+    # SSH from the harness alone. Last, and never against the session that imports this script.
+    add("/ip/firewall/filter/add chain=input protocol=tcp dst-port=22 action=drop")
+    add("/ipv6/firewall/filter/add chain=input connection-state=established action=accept")
+    add(f"/ipv6/firewall/filter/add chain=input protocol=tcp dst-port=22 src-address=!{site.manager}/128 action=drop")
     return "\n".join(script) + "\n"
+
+
+def refusal(script, answer):
+    """What RouterOS said about `script`, with the text of the line it names, without its secrets."""
+    said, lines = answer.strip()[-600:], script.splitlines()
+    named = re.findall(r"\bline (\d+)", said)
+    if not named or not 0 < int(named[-1]) <= len(lines):
+        return said
+    line = re.sub(r'(secret|password|private-key)="(?:\\.|[^"\\])*"', r"\1=...", lines[int(named[-1]) - 1])
+    return f"{said}\n  line {named[-1]}: {line}"
 
 
 LOG_MARK = "lab case:"
@@ -276,7 +284,7 @@ def routeros_command(verb, argument=""):
         return "/interface/wireguard/peers/disable [find]; /interface/wireguard/peers/enable [find]"
     if verb == "certificate" and argument in ("server", "other-name"):
         return f"/interface/sstp-server/server/set certificate={argument}"
-    if verb == "sstp-tls" and argument in ("only-1.2", "only-1.3", "min-1.2"):
+    if verb == "sstp-tls" and argument in ("only-1.2", "only-1.3"):
         return f"/interface/sstp-server/server/set tls-version={argument}"
     if verb == "mppe" and argument in ("128", "none"):
         return f"/ppp/profile/set [find name=lab] use-encryption={'yes' if argument == '128' else 'no'}"
@@ -378,6 +386,9 @@ def nat_ports(flows, server):
 OWN_SERVER = "a trick of our own server (sstp-peer.py)"
 NO_OPENVPN_DNS = "RouterOS documents no DNS push for OpenVPN; the profile's resolver is typed in instead"
 NO_OPENVPN_IPV6 = "RouterOS's IPv6 in OpenVPN is not set up here"
+NO_IKEV2_IPV6 = f"RouterOS {CHR_VERSION} gives IKEv2 clients no IPv6 address or resolver"
+# The tunnels that carry IPv6 from our own servers, but not from a CHR.
+CHR_IPV4_ONLY = {"openvpn", *IDENTITIES}
 CHR_TCP_CASES = {"connect", "full", "wrong-secret", "transfer", "server-down", "router-full", "small-path"}
 NEEDS_OPENWRT = {"gre-through-nat", "hairpin", "small-path", "nat-rebind"}
 LIMITS = {
@@ -388,8 +399,10 @@ LIMITS = {
         "weak-encryption": "RouterOS has no setting for MPPE with 40 bits alone",
         "far-server-v6": "the CHR of the Windows lab has no IPv6",
         "hairpin": "the CHR has no card on OpenWrt's LAN",
+        "tls-versions": f"RouterOS {CHR_VERSION} has no TLS 1.3; every SSTP case here runs over TLS 1.2 alone",
         "ipv6-only": "a profile and a pushed route of our own servers",
-        **{case: {"openvpn": NO_OPENVPN_DNS} for case in ("split-dns", "split-dns-full", "split-dns-v6", "split-dns-map")},
+        **{case: {"openvpn": NO_OPENVPN_DNS} for case in ("split-dns", "split-dns-full", "split-dns-map")},
+        "split-dns-v6": {"openvpn": NO_OPENVPN_DNS, **dict.fromkeys(IDENTITIES, NO_IKEV2_IPV6)},
         **{case: {"openvpn": NO_OPENVPN_IPV6} for case in ("router-full-v6", "roam-to-v6")},
     },
     "openwrt": {

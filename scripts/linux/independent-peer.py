@@ -19,7 +19,7 @@ any, joined to the lab's namespaces by taps.
 It takes every command of remote-access-peer.sh, and for the CHR also:
     select PROTOCOL CASE    make it the server of this protocol; its log starts afresh
     log, sessions           its log since then, and the PPP sessions it has
-    certificate server|other-name, sstp-tls only-1.2|only-1.3|min-1.2, mppe 128|none
+    certificate server|other-name, sstp-tls only-1.2|only-1.3, mppe 128|none
 for OpenWrt:
     mss-clamping on|off, wan-mtu BYTES, udp-timeout SECONDS [STREAM], random-ports on|off, hairpin on|off, flows
 and `serving`, which says what is up. `up` ends with SKIP and status 3 when something is missing.
@@ -54,6 +54,8 @@ NIC = os.environ.get("RA_NIC", "enp0s8")
 BOOT_TIMEOUT, REKEY_TIMEOUT = 600, 240
 BIG_FILE = 1 << 20
 CHR_VERBS = {"outage", "select", "spis", "wg-peer", "certificate", "sstp-tls", "mppe", "sessions", "log"}
+# The provider's end of OpenWrt's line. The same each time: OpenWrt would send to the former one for up to a minute.
+PROVIDER_MAC = "52:54:00:4f:57:10"
 OPENWRT_VERBS = {"mss-clamping", "wan-mtu", "udp-timeout", "random-ports", "hairpin", "flows"}
 
 
@@ -95,8 +97,10 @@ def state():
 
 # QEMU.
 
-def tap(namespace, name, bridge=None):
-    ip(namespace, f"tuntap add dev {name} mode tap", f"link set {name} up")
+def tap(namespace, name, bridge=None, link_local=True):
+    """Without `link_local` it has only the addresses it is given: the kernel would add its own once the
+    VM is there, and prefer that one as the source."""
+    ip(namespace, f"tuntap add dev {name} mode tap", *([] if link_local else [f"link set {name} addrgenmode none"]), f"link set {name} up")
     if bridge:
         ip(namespace, f"link set {name} master {bridge}")
 
@@ -185,7 +189,7 @@ def chr_configure():
     chr_login(PEER / "chr.password", "scp", *files, f"admin@[{chr_address()}%{chr_link()}]:/")
     answer = chr_run("/import file-name=lab.rsc")
     if "executed successfully" not in answer:
-        raise RuntimeError(f"RouterOS refused lab.rsc: {answer.strip()[-600:]}")
+        raise RuntimeError(f"RouterOS refused lab.rsc: {servers.refusal(script.read_text(), answer)}")
     (PEER / "chr.export").write_text(chr_run("/system/resource/print; /export"))
     # The client's profiles.
     address = servers.VM_ADDRESS if VM else "172.31.1.2"
@@ -264,7 +268,7 @@ def chr_topology():
         add_bridge("rasrv", f"b{link}", *([member] if member else []))
         tap("rasrv", f"t{link}", f"b{link}")
     tap("rasrv", "tinside")
-    tap("rasrv", "tmanagement")
+    tap("rasrv", "tmanagement", link_local=False)
     ip("rasrv", "addr add 10.200.0.2/24 dev tinside", "-6 addr add fdc0:200::2/64 dev tinside nodad", "-6 addr add fe80::1/64 dev tmanagement nodad",
        "route add default via 10.200.0.1", "-6 route add default via fdc0:200::1")
     run("ip", "neigh", "flush", "dev", "ra0")
@@ -325,7 +329,7 @@ def openwrt_start(image):
 def openwrt_join():
     """Puts OpenWrt between the client's uplinks and the lab's own router, which stops translating."""
     run("ip", "netns", "exec", "rarouter", "nft", "delete", "table", "ip", "router")
-    ip("rarouter", "link set ru1 netns raopenwrt", "link set rv1 netns raopenwrt", "link add ry0 type veth peer name ry1 netns raopenwrt",
+    ip("rarouter", "link set ru1 netns raopenwrt", "link set rv1 netns raopenwrt", f"link add ry0 address {PROVIDER_MAC} type veth peer name ry1 netns raopenwrt",
        "addr add 172.31.9.1/24 dev ry0", "-6 addr add 2001:db8:9::1/64 dev ry0 nodad", "link set ry0 up",
        "-6 route add 2001:db8:5::/64 via 2001:db8:9::2", "-6 route add 2001:db8:6::/64 via 2001:db8:9::2")
     for link, bridge in (("ru1", "blan"), ("rv1", "blan2"), ("ry1", "bwan")):

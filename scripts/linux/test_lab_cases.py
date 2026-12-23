@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Offline checks of what remote-access-smoke.py's cases conclude from evidence; no root required."""
 import base64
+import contextlib
 import importlib.util
 import io
 import ipaddress
 import json
 from pathlib import Path
+import socket
 import ssl
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -502,6 +505,71 @@ class HelperCapabilities(unittest.TestCase):
                         {"CapEff": "3400"}, {"NoNewPrivs": "0"}, {"Seccomp": "0"}, {"Name": "nft"}):
             with self.subTest(changed=changed):
                 self.assertFalse(confined({**self.CHARON, **changed}))
+
+
+class Controller(unittest.TestCase):
+    """ipc_client.request against a socket that answers with `body`."""
+
+    def ask(self, body, command="status", declared=None):
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as listener:
+            path = Path(directory, "control.sock")
+            listener.bind(str(path))
+            listener.listen(1)
+
+            def serve():
+                stream, _ = listener.accept()
+                with stream, contextlib.suppress(OSError):
+                    ipc_client.exact(stream, struct.unpack(">I", ipc_client.exact(stream, 4))[0])
+                    stream.sendall(struct.pack(">I", declared or len(body)) + body)
+            server = threading.Thread(target=serve)
+            server.start()
+            # The peer is this user, not root; the child cannot change its user either.
+            with mock.patch.multiple(ipc_client, SOCKET=path), mock.patch.multiple(ipc_client.os, setgroups=mock.Mock(), setgid=mock.Mock(), setuid=mock.Mock()), \
+                    mock.patch.object(ipc_client.struct, "unpack", side_effect=self.unpack):
+                reply = ipc_client.request(0, {"type": command})
+            server.join()
+        return reply
+
+    @staticmethod
+    def unpack(form, data, real=struct.unpack):
+        return (0, 0, 0) if form == "3i" else real(form, data)
+
+    def answer(self, kind, data):
+        return json.dumps({"protocolVersion": ipc_client.PROTOCOL_VERSION, "requestId": 19,
+                           "result": {"Ok": {"type": kind, "data": data}}}).encode()
+
+    def test_an_answer_is_read_up_to_the_controllers_own_limit(self):
+        self.assertEqual(self.ask(self.answer("status", {"version": "1"})), {"response": {"Ok": {"version": "1"}}})
+        self.assertIn("response", self.ask(self.answer("status", "a" * (ipc_client.MAX_REPLY - 200))))
+        self.assertIn("response", self.ask(self.answer("logs", "a" * (ipc_client.MAX_LOGS - 200)), "logs"))
+
+    def test_no_answer_says_why(self):
+        for body, declared, why in ((b"", ipc_client.MAX_REPLY + 1, f"{ipc_client.MAX_REPLY + 1} bytes"), (b"{}", 3, "end of stream")):
+            reply = self.ask(body, declared=declared)
+            self.assertIn(why, reply["closed"])
+            with self.assertRaisesRegex(RuntimeError, f"no response: .*{why}"):
+                reply["response"]
+
+    def test_the_limits_are_the_controllers(self):
+        source = (Path(__file__).resolve().parents[2] / "crates/ipc/src/frame.rs").read_text()
+        for name, size in (("MAX_REPLY_BYTES", ipc_client.MAX_REPLY), ("MAX_LOG_BYTES", ipc_client.MAX_LOGS)):
+            self.assertIn(f"pub const {name}: usize = {size // 1024} * 1024;", source)
+
+
+class RouterPath(unittest.TestCase):
+    def wait(self, pages):
+        """path_ready with these pages, each fetch taking 3 s."""
+        clock = iter(range(0, 3000, 3))
+        lab = mock.Mock(INTERNET="page", ROUTED_EXIT="exit=192.0.2.1", expect=smoke.expect, fetch=mock.Mock(side_effect=pages))
+        with mock.patch.object(router_cases, "time", mock.Mock(monotonic=lambda: next(clock))):
+            router_cases.path_ready(lab)
+        return lab.fetch.call_count
+
+    def test_it_waits_for_the_router_but_not_for_ever(self):
+        self.assertEqual(self.wait(["exit=192.0.2.1"]), 1)
+        self.assertEqual(self.wait(["ERR timed out", "exit=192.0.2.9", "exit=192.0.2.1"]), 3)
+        with self.assertRaisesRegex(smoke.Failure, "within 60 s: the internet page is 'ERR timed out'"):
+            self.wait(["ERR timed out"] * 100)
 
 
 class Evidence(unittest.TestCase):

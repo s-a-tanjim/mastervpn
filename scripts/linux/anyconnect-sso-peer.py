@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import socketserver
 import ssl
 import struct
 import subprocess
@@ -112,9 +113,16 @@ class Page(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class PageServer(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer's own looks up the address's name before it listens: 10 s without an answer.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def page(directory):
     Page.shared = directory / "sso"
-    server = http.server.ThreadingHTTPServer((PAGE_ADDRESS, 443), Page)
+    server = PageServer((PAGE_ADDRESS, 443), Page)
     server.socket = context(directory, "login").wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     server.serve_forever()
 

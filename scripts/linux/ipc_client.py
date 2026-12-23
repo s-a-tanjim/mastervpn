@@ -4,11 +4,23 @@ import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import time
 
 SOCKET = Path("/run/mastervpn/control.sock")
 # crates/ipc/src/lib.rs
 PROTOCOL_VERSION = 36
+# crates/ipc/src/frame.rs: MAX_REPLY_BYTES, and MAX_LOG_BYTES for logs.
+MAX_REPLY, MAX_LOGS = 128 * 1024, 256 * 1024
+
+
+class Reply(dict):
+    """What came of a request: {"response": ...}, or {"closed": why} if no usable answer came. Asking the
+    latter for its response raises that reason."""
+
+    def __missing__(self, key):
+        raise RuntimeError(f"The controller gave no {key}: {self.get('closed')}")
+
 
 def require(condition, message):
     if not condition:
@@ -42,7 +54,8 @@ def request(uid, command):
                 body = json.dumps({"protocolVersion": PROTOCOL_VERSION, "requestId": 19, "command": command}).encode()
                 stream.sendall(struct.pack(">I", len(body)) + body)
                 length = struct.unpack(">I", exact(stream, 4))[0]
-                require(0 < length <= 131072, "Oversized response.")
+                limit = MAX_LOGS if command["type"] == "logs" else MAX_REPLY
+                require(0 < length <= limit, f"A response of {length} bytes; the limit is {limit}.")
                 response = json.loads(exact(stream, length))
                 require(response["protocolVersion"] == PROTOCOL_VERSION and response["requestId"] == 19, "Invalid response identity.")
                 result = response["result"]
@@ -54,14 +67,14 @@ def request(uid, command):
                     require(result["Ok"]["type"] == expected, "Unexpected IPC reply type.")
                     result = {"Ok": result["Ok"]["data"]}
                 output = {"response": result}
-        except (OSError, RuntimeError, ValueError, KeyError):
-            output = {"closed": True}
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            output = {"closed": f"{type(error).__name__}: {error}"}
         with os.fdopen(writer, "w") as pipe:
             json.dump(output, pipe)
         os._exit(0)
     os.close(writer)
     with os.fdopen(reader) as pipe:
-        output = json.load(pipe)
+        output = Reply(json.load(pipe))
     _, status = os.waitpid(pid, 0)
     require(os.waitstatus_to_exitcode(status) == 0, "IPC child failed.")
     return output
@@ -88,3 +101,7 @@ def request_connect(uid, command):
             break
         time.sleep(0.5)
     return reply
+
+
+if __name__ == "__main__":
+    sys.exit("This is a module. To ask the controller: mastervpn-service status")

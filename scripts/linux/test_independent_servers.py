@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -79,6 +80,25 @@ class Images(unittest.TestCase):
             servers.unpack(packed, target)
 
 
+# What RouterOS 7.25 takes, from https://manual.mikrotik.com/docs/7.25/cli-reference/ and the path.
+DOCUMENTED = {
+    "/interface/sstp-server/server/set": {"enabled", "port", "certificate", "authentication", "tls-version", "pfs", "ciphers", "default-profile"},
+    "/interface/ovpn-server/server/add": {"name", "protocol", "port", "mode", "netmask", "certificate", "auth", "cipher", "tls-version",
+                                          "require-client-certificate", "default-profile", "disabled"},
+    "/interface/l2tp-server/server/set": {"enabled", "use-ipsec", "ipsec-secret", "authentication", "default-profile"},
+    "/interface/pptp-server/server/set": {"enabled", "authentication", "default-profile"},
+    "/ip/ipsec/mode-config/add": {"name", "address-pool", "address-prefix-length", "system-dns", "static-dns"},
+    "/ip/ipsec/profile/add": {"name", "hash-algorithm", "enc-algorithm", "dh-group", "dpd-interval"},
+    "/ip/ipsec/proposal/add": {"name", "auth-algorithm", "enc-algorithm", "pfs-group"},
+    "/ip/ipsec/peer/add": {"name", "address", "exchange-mode", "passive", "profile", "disabled"},
+    "/ip/ipsec/identity/add": {"peer", "auth-method", "certificate", "secret", "my-id", "remote-id", "generate-policy", "mode-config",
+                               "policy-template-group"},
+    "/ip/ipsec/policy/add": {"template", "group", "proposal", "src-address", "dst-address"},
+    "/certificate/import": {"file-name", "name", "passphrase", "trusted"},
+    "/radius/add": {"service", "address", "secret", "timeout"},
+}
+
+
 class RouterOs(unittest.TestCase):
     def script(self, site):
         return servers.routeros_script(site, smoke.NAME, "alice", 'pa"s$', "psk", "radius", "PRIVATE=", "PUBLIC=")
@@ -91,7 +111,44 @@ class RouterOs(unittest.TestCase):
         script = self.script(servers.NAMESPACE_SITE)
         self.assertIn("/ip/firewall/filter/add chain=input protocol=tcp dst-port=22 action=drop", script)
         self.assertIn("dst-port=22 src-address=!fe80::1/128 action=drop", script)
-        self.assertIn("/ip/service/disable telnet,ftp,www,api,api-ssl,winbox", script)
+        self.assertIn("/ip/service/disable [find dynamic=no name!=ssh]", script)
+
+    def test_the_import_keeps_its_own_session(self):
+        lines = self.script(servers.NAMESPACE_SITE).splitlines()
+        established, ssh = lines[-2:]
+        self.assertIn("connection-state=established action=accept", established)
+        self.assertIn("dst-port=22", ssh)
+        self.assertFalse([line for line in lines[:-3] if "chain=input" in line])
+
+    def test_management_leaves_from_the_address_the_chr_lets_in(self):
+        with mock.patch.object(peer, "run") as run, mock.patch.object(peer.time, "sleep"), \
+                mock.patch.object(peer.subprocess, "run"):
+            run.return_value = ""
+            peer.chr_topology()
+        orders = [" ".join(map(str, call.args)) for call in run.call_args_list]
+        added, silent, up = (orders.index(f"ip -n rasrv {order}") for order in (
+            "tuntap add dev tmanagement mode tap", "link set tmanagement addrgenmode none", "link set tmanagement up"))
+        self.assertTrue(added < silent < up)
+        self.assertIn(f"ip -n rasrv -6 addr add {servers.NAMESPACE_SITE.manager}/64 dev tmanagement nodad", orders)
+
+    def test_only_what_this_release_documents(self):
+        for site in (servers.NAMESPACE_SITE, servers.vm_site("fe80::2")):
+            seen = set()
+            for line in self.script(site).splitlines():
+                command, *parameters = shlex.split(line)
+                if command in DOCUMENTED:
+                    seen.add(command)
+                    self.assertLessEqual({parameter.partition("=")[0] for parameter in parameters}, DOCUMENTED[command], line)
+            self.assertEqual(seen, set(DOCUMENTED))
+            # A floor of TLS 1.2 has one spelling: `any` is TLS 1.0 to 1.2.
+            self.assertEqual(re.findall(r"tls-version=(\S+)", self.script(site)), ["only-1.2"] * 3)
+
+    def test_a_refusal_names_the_line_without_its_secrets(self):
+        script = 'one\n/ppp/secret/add name="alice" password="pa\\"s" service=any\n'
+        self.assertEqual(servers.refusal(script, "syntax error (line 2 column 9)\r\n"),
+                         'syntax error (line 2 column 9)\n  line 2: /ppp/secret/add name="alice" password=... service=any')
+        for unknown in ("bad command name", "syntax error (line 9 column 1)"):
+            self.assertEqual(servers.refusal(script, unknown), unknown)
 
     def test_every_name_it_uses_exists(self):
         for site in (servers.NAMESPACE_SITE, servers.vm_site("fe80::2")):
@@ -99,7 +156,7 @@ class RouterOs(unittest.TestCase):
             links = {*site.links, "servers", "wireguard"}
             self.assertEqual({name for name in re.findall(r"interface=(\S+)", script)} - links, set())
             pools = set(re.findall(r"pool/add name=(\S+)", script))
-            self.assertLessEqual(set(re.findall(r"(?:remote-address|address-pool|address6-pool)=(\S+)", script)), pools)
+            self.assertLessEqual(set(re.findall(r"(?:remote-address|address-pool)=(\S+)", script)), pools)
             peers = re.findall(r"ipsec/peer/add name=(\S+)", script)
             self.assertEqual(peers, re.findall(r"identity/add peer=(\S+)", script))
             self.assertEqual(any(":" in line.split("address=")[1].split()[0] for line in script.splitlines() if "/address/add" in line),
@@ -115,7 +172,7 @@ class RouterOs(unittest.TestCase):
         self.assertFalse([(a, b) for a in servers.IDENTITIES for b in servers.IDENTITIES if a != b and b.startswith(a)])
 
     def test_unknown_commands_are_refused(self):
-        for verb, argument in (("outage", "maybe"), ("mppe", "40"), ("certificate", "ca"), ("sstp-tls", "any"), ("reboot", "")):
+        for verb, argument in (("outage", "maybe"), ("mppe", "40"), ("certificate", "ca"), ("sstp-tls", "min-1.2"), ("reboot", "")):
             with self.subTest(verb=verb), self.assertRaises((ValueError, KeyError)):
                 servers.routeros_command(verb, argument)
 
@@ -164,7 +221,9 @@ class Expectations(unittest.TestCase):
         self.assertIsNone(limit("peer", "peer", "sstp", "relay"))
         self.assertIsNone(limit("chr", "peer", "sstp", "other-name"))
         self.assertIsNone(limit("chr", "openwrt", "ikev2-eap", "split-dns"))
-        for skipped in (("chr", "peer", "sstp", "relay"), ("chr", "peer", "openvpn", "split-dns"), ("chr", "peer", "openvpn-tcp", "clock-jump"),
+        self.assertIsNone(limit("chr", "peer", "wireguard", "split-dns-v6"))
+        for skipped in (("chr", "peer", "sstp", "relay"), ("chr", "peer", "openvpn", "split-dns"), ("chr", "peer", "sstp", "tls-versions"),
+                        ("chr", "peer", "ikev2-psk", "split-dns-v6"), ("chr", "peer", "openvpn-tcp", "clock-jump"),
                         ("peer", "openwrt", "pptp", "router-full"), ("peer", "peer", "wireguard", "hairpin"), ("chr", "openwrt", "wireguard", "hairpin"),
                         ("chr", "peer", "anyconnect", "connect")):
             with self.subTest(skipped=skipped):

@@ -10,6 +10,10 @@
 namespace {
 using tcp = openvpn_io::ip::tcp;
 
+// Holds the byte that separates the replies, so no reply can hold it: in a
+// request it is always a disclosure, never an echo of a challenge.
+constexpr char password[] = "proxy\x1e" "secret";
+
 // Keep invariants active in optimized fuzz builds too.
 void require(bool condition) { if (!condition) std::abort(); }
 
@@ -76,7 +80,7 @@ void check_request(const std::string &request, uint32_t sign_in, bool first) {
     const bool signs_in = request.find("\r\nProxy-Authorization: ") != std::string::npos;
     require(lines == (signs_in ? 4 : 3));
     require(!signs_in || (sign_in != MVP_PROXY_NONE && !first));
-    require(request.find("proxy-secret") == std::string::npos);
+    require(request.find(password) == std::string::npos);
     // Basic only with consent.
     require(sign_in == MVP_PROXY_BASIC || request.find("\r\nProxy-Authorization: Basic ") == std::string::npos);
 }
@@ -96,7 +100,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     Parent parent(context);
     Proxy proxy(context, std::move(replies));
     ResetOnClose reset;
-    auto client = proxy_client(context, parent, proxy.port(), sign_in, &reset);
+    auto client = proxy_client(context, parent, proxy.port(), sign_in, &reset, password);
     client->transport_start();
     context.run_for(std::chrono::seconds(5));
     client->stop();
