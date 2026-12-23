@@ -920,9 +920,42 @@ def way_to_page6():
 
 def case_uplink_source(case):
     """Sockets on the uplink's own address, from before the session and made during it, are refused at
-    once instead of telling the VPN's side that address; new connections use the tunnel's."""
+    once instead of telling the VPN's side that address; new connections use the tunnel's. Nor does
+    the attached network see the tunnel's address."""
     with way_to_page6() if case in IPV6 else contextlib.nullcontext():
         stale_senders_are_refused(case)
+    the_tunnels_address_stays_inside(case)
+
+
+def the_tunnels_address_stays_inside(case):
+    with session(case, ["10.200.0.0/24"]):
+        _, addresses = tunnel_link()
+        expect(addresses, "the tunnel's link has no address")
+        for version, address in addresses.items():
+            neighbour, here = NEIGHBOURS[version]
+            family = socket.AF_INET6 if version == 6 else socket.AF_INET
+            before = ipv6_only_cases.counted(LAB, "addresses_dropped")
+            capture = subprocess.Popen(["tcpdump", "-nn", "-l", "-Q", "out", "-i", "rd0", "host", address, "or", "host", here],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            try:
+                time.sleep(1)
+                # The neighbour is asked for anew, so a request in the tunnel's name would show.
+                sh("ip", "neigh", "flush", "dev", "rd0")
+                for source in (address, here):
+                    with socket.socket(family, socket.SOCK_DGRAM) as datagram, contextlib.suppress(OSError):
+                        datagram.bind((source, 0))
+                        datagram.sendto(b"source", (neighbour, 9))
+                    with contextlib.suppress(OSError):
+                        socket.create_connection((neighbour, 9), 2, (source, 0)).close()
+                time.sleep(1)
+            finally:
+                capture.terminate()
+                lines = capture.communicate()[0].splitlines()
+            expect(any(here in line for line in lines), f"the capture saw nothing from {here}, so it proves nothing")
+            shown = [line for line in lines if re.search(rf"(?<![\da-f:.]){re.escape(address)}(?![\da-f:])", line)]
+            expect(not shown, f"the attached network saw the tunnel's {address}: {shown[:3]}")
+            dropped = ipv6_only_cases.counted(LAB, "addresses_dropped") - before
+            expect(dropped >= 2, f"the guard counted {dropped} packets from {address}, not both")
 
 
 def stale_senders_are_refused(case):

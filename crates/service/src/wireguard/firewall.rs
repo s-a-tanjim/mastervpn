@@ -41,7 +41,8 @@ const ADDRESS_CHAIN: &str = "tunnel_address";
 const ARP_CHAIN: &str = "tunnel_address_arp";
 /// Only the tunnel's address sends into the tunnel (see `tunnel_source`).
 const SOURCE_CHAIN: &str = "tunnel_source";
-/// The same, for what only the final route shows (see `tunnel_sent`).
+/// The same where the route is final, and the tunnel's address leaves by no
+/// other interface (see `tunnel_sent`).
 const LEAVING_CHAIN: &str = "tunnel_sent";
 const MAX_TUNNEL_ADDRESSES: usize = 64;
 const INET: &str = "inet";
@@ -59,6 +60,7 @@ const ARRIVALS_DROPPED: &str = "arrivals_dropped";
 const REQUESTS_DROPPED: &str = "requests_dropped";
 const SOURCES_REFUSED: &str = "sources_refused";
 const SOURCES_DROPPED: &str = "sources_dropped";
+const ADDRESSES_DROPPED: &str = "addresses_dropped";
 /// What the tunnel does not carry: refused to this computer's own programs,
 /// dropped when forwarded.
 const UNCARRIED_REFUSED: &str = "uncarried_refused";
@@ -718,16 +720,7 @@ impl GuardPolicy {
         }
         if let Some(remote) = &self.remote {
             if let Some(reqid) = remote.reqid {
-                rule(
-                    "ipsec",
-                    vec![
-                        equal(
-                            json!({"ipsec": {"key": "reqid", "dir": "out"}}),
-                            json!(reqid),
-                        ),
-                        json!({"accept": null}),
-                    ],
-                );
+                rule("ipsec", vec![our_sa(reqid), json!({"accept": null})]);
             }
             // L2TP to the server that our SA did not take (SA or policy gone)
             // never leaves in cleartext, whatever accepts the address later.
@@ -1194,47 +1187,83 @@ impl GuardPolicy {
                 rule("uncarried", to_uncarried(index), expressions);
             }
         }
-        for expressions in self.own_sources().chain(refused(SOURCES_REFUSED)) {
-            let on_tunnel = vec![equal(meta("oif"), json!(index))];
-            rule("tunnel-source", on_tunnel, expressions);
+        let on_tunnel = || vec![equal(meta("oif"), json!(index))];
+        for source in self.own_sources() {
+            let accept = vec![source, json!({"accept": null})];
+            rule("tunnel-source", on_tunnel(), accept);
+        }
+        for expressions in refused(SOURCES_REFUSED) {
+            rule("tunnel-source", on_tunnel(), expressions);
         }
     }
 
-    /// Accepts for each of the tunnel's addresses as the source.
-    fn own_sources(&self) -> impl Iterator<Item = Vec<Value>> {
+    /// A match on each of the tunnel's addresses as the source.
+    fn own_sources(&self) -> impl Iterator<Item = Value> {
         self.tunnel_addresses.iter().map(|address| {
             let family = if address.is_ipv4() { "ip" } else { "ip6" };
-            vec![
-                equal(payload(family, "saddr"), json!(address.to_string())),
-                json!({"accept": null}),
-            ]
+            equal(payload(family, "saddr"), json!(address.to_string()))
         })
     }
 
-    /// Drops what this computer still sends by the tunnel's link from another
-    /// address. In postrouting, where the interface is the one a packet leaves
-    /// by: one rerouted after `tunnel_source` saw it is caught here. After
-    /// source NAT, so masqueraded packets have their final address. No
-    /// transport of the session's needs a pass: none leaves by its own tunnel.
+    /// Holds the tunnel's link and its addresses together, in postrouting,
+    /// where the interface is the one a packet leaves by, and after source
+    /// NAT, so masqueraded packets have their final address.
+    ///
+    /// The tunnel's address leaves by no other interface: it would show the
+    /// local network who this computer is to the VPN. Not for a socket bound to
+    /// it and routed elsewhere, nor for a container's answer to a peer of the
+    /// tunnel. Loopback stays, and what IKEv2's SA is about to encrypt, which
+    /// already names the uplink.
+    ///
+    /// Then nothing of this computer's own leaves by the tunnel from another
+    /// address: a packet rerouted after `tunnel_source` saw it is caught here.
+    ///
+    /// No transport of the session's needs a pass: each leaves by the uplink,
+    /// from the uplink's address.
     fn tunnel_sent(&self, objects: &mut Vec<Value>, id: Uuid, index: u32) {
         let table = table_name(id);
-        objects.push(json!({"counter": {"family": INET, "table": table, "name": SOURCES_DROPPED}}));
+        for name in [SOURCES_DROPPED, ADDRESSES_DROPPED] {
+            objects.push(json!({"counter": {"family": INET, "table": table, "name": name}}));
+        }
         objects.push(
             json!({"chain": {"family": INET, "table": table, "name": LEAVING_CHAIN,
                 "type": "filter", "hook": "postrouting", "prio": 300, "policy": "accept"}}),
         );
-        // Forwarded packets, which alone have an input interface, may keep
-        // their own address.
-        let forwarded = vec![differs(meta("iif"), json!(0)), json!({"accept": null})];
-        let dropped = vec![json!({"counter": SOURCES_DROPPED}), json!({"drop": null})];
-        for expressions in self.own_sources().chain([forwarded, dropped]) {
-            let mut expr = vec![equal(meta("oif"), json!(index))];
-            expr.extend(expressions);
+        let mut rule = |tag: &str, expr: Vec<Value>| {
             objects.push(json!({"rule": {
                 "family": INET, "table": table, "chain": LEAVING_CHAIN,
-                "comment": format!("mastervpn:{id}:tunnel-sent"), "expr": expr
+                "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
             }}));
+        };
+        let accept = || json!({"accept": null});
+        let dropped = |counter: &str| [json!({"counter": counter}), json!({"drop": null})];
+        let on_tunnel = || equal(meta("oif"), json!(index));
+        rule(
+            "loopback",
+            vec![equal(meta("oifname"), json!("lo")), accept()],
+        );
+        // Not L2TP's SA, which would leave the source as it is.
+        let reqid = self.remote.as_ref().and_then(|remote| remote.reqid);
+        if let Some(reqid) = reqid.filter(|_| self.l2tp().next().is_none()) {
+            rule("ipsec", vec![our_sa(reqid), accept()]);
         }
+        for source in self.own_sources() {
+            rule("tunnel-sent", vec![on_tunnel(), source, accept()]);
+        }
+        for source in self.own_sources() {
+            let mut expr = vec![source];
+            expr.extend(dropped(ADDRESSES_DROPPED));
+            rule("tunnel-address", expr);
+        }
+        // Forwarded packets, which alone have an input interface, may keep
+        // their own address.
+        rule(
+            "tunnel-sent",
+            vec![on_tunnel(), differs(meta("iif"), json!(0)), accept()],
+        );
+        let mut expr = vec![on_tunnel()];
+        expr.extend(dropped(SOURCES_DROPPED));
+        rule("tunnel-sent", expr);
     }
 
     /// Mark helper transports early in output, so routing sends them off
@@ -1696,6 +1725,14 @@ const PREFIX_SETS: [&str; 5] = [
 fn is_prefix_set(name: &Value) -> bool {
     name.as_str()
         .is_some_and(|name| PREFIX_SETS.contains(&name) || name.starts_with(OTHER_VPN_SET))
+}
+
+/// Matches plaintext that the session's SA is about to encrypt.
+fn our_sa(reqid: u32) -> Value {
+    equal(
+        json!({"ipsec": {"key": "reqid", "dir": "out"}}),
+        json!(reqid),
+    )
 }
 
 /// Matches on IPv4 sent into the tunnel that does not carry it.

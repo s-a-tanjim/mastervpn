@@ -1927,6 +1927,7 @@ async fn counters_verify_whatever_they_hold_and_are_read_in_one_listing() {
         (REQUESTS_DROPPED, 8),
         (SOURCES_REFUSED, 9),
         (SOURCES_DROPPED, 10),
+        (ADDRESSES_DROPPED, 11),
     ];
     for object in firewall.nft.objects.borrow_mut().iter_mut() {
         if let Some(counter) = object.get_mut("counter") {
@@ -3605,8 +3606,15 @@ fn every_engines_own_packets_reach_the_server_whichever_interface_was_chosen_fir
                         "{what} via {chosen}"
                     );
                 }
-                // Into its own tunnel it never goes.
+                // Into its own tunnel it never goes, nor out with its address.
                 assert!(!leaves(&policy, id, packet, 42, 42), "{what}");
+                let inside = Sent {
+                    source: "10.8.0.2".parse().unwrap(),
+                    ..packet.clone()
+                };
+                for chosen in [2, 42] {
+                    assert!(!leaves(&policy, id, &inside, chosen, 2), "{what}");
+                }
                 // The pass is the server's, on the port and protocol used.
                 let elsewhere = Sent {
                     destination: Some("192.0.2.3".parse().unwrap()),
@@ -3646,21 +3654,21 @@ fn l2tp_in_the_clear_and_other_users_pptp_get_no_further_than_before() {
 
 /// The output hook misses a packet that a mark sends into the tunnel later.
 #[test]
-fn only_the_tunnels_addresses_and_forwarded_packets_leave_by_the_tunnel() {
+fn the_tunnels_addresses_and_its_link_keep_to_each_other() {
     let id = Uuid::new_v4();
     let selected =
         RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
             .unwrap();
     for (engine, policy, _) in engines(id, &selected) {
         let policy = addressed(policy, &["10.8.0.2/32", "2001:db8:8::2/128"]);
-        for (source, forwarded, passes) in [
-            ("10.8.0.2", false, true),
-            ("2001:db8:8::2", false, true),
-            ("198.51.100.20", false, false),
-            ("2001:db8::20", false, false),
-            ("172.16.0.9", true, true),
-            // Masqueraded before this hook.
-            ("10.8.0.2", true, true),
+        for (source, forwarded, passes, elsewhere) in [
+            ("10.8.0.2", false, true, false),
+            ("2001:db8:8::2", false, true, false),
+            ("198.51.100.20", false, false, true),
+            ("2001:db8::20", false, false, true),
+            ("172.16.0.9", true, true, true),
+            // Given the tunnel's address before this hook.
+            ("10.8.0.2", true, true, false),
         ] {
             let source: IpAddr = source.parse().unwrap();
             let to = if source.is_ipv4() {
@@ -3684,7 +3692,13 @@ fn only_the_tunnels_addresses_and_forwarded_packets_leave_by_the_tunnel() {
                 end(42).unwrap().get(expected).is_some(),
                 "{engine} {source}"
             );
-            assert_eq!(end(2), None, "{engine} {source}");
+            // The uplink, and another VPN's link.
+            for interface in [2, 7] {
+                let dropped = end(interface).is_some_and(|end| end.get("drop").is_some());
+                assert_eq!(dropped, !elsewhere, "{engine} {source} on {interface}");
+            }
+            assert!(end(1).unwrap().get("accept").is_some(), "{engine} {source}");
+            assert!(leaves(&policy, id, &packet, 1, 1), "{engine} {source}");
             if !forwarded {
                 assert_eq!(
                     leaves(&policy, id, &packet, 2, 42),
@@ -3693,6 +3707,23 @@ fn only_the_tunnels_addresses_and_forwarded_packets_leave_by_the_tunnel() {
                 );
             }
         }
+        // What IKEv2 encrypts passes here once more, on the uplink and still
+        // with the tunnel's address, before its SA takes it.
+        let encrypted = Sent {
+            source: "2001:db8:8::2".parse().unwrap(),
+            destination: Some("2001:db8::7".parse().unwrap()),
+            protocol: TCP,
+            port: 443,
+            mark: 0,
+            uid: Some(1000),
+            reqid: Some(routing::table_id(id).get()),
+            forwarded: true,
+        };
+        assert_eq!(
+            leaves(&policy, id, &encrypted, 42, 2),
+            engine == "IKEv2",
+            "{engine}"
+        );
         let objects = policy.objects(id, Some(42));
         let chain = objects
             .iter()
@@ -4139,6 +4170,32 @@ async fn a_missing_or_changed_address_chain_is_found_and_never_outlives_the_tunn
         firewall.release(id).await.unwrap();
         assert!(firewall.nft.objects.borrow().is_empty());
     }
+}
+
+/// As a service of before that rule left it.
+#[tokio::test]
+async fn a_guard_that_lets_the_tunnels_address_out_elsewhere_is_replaced() {
+    let id = Uuid::new_v4();
+    let policy = policy();
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.permit(id, &policy, 42).await.unwrap();
+    firewall.nft.objects.borrow_mut().retain(|object| {
+        let comment = object["rule"]["comment"].as_str().unwrap_or_default();
+        let added = object["rule"]["chain"] == LEAVING_CHAIN && !comment.ends_with(":tunnel-sent");
+        !added && object["counter"]["name"] != ADDRESSES_DROPPED
+    });
+    assert_eq!(
+        firewall.verify(id, &policy, Some(42)).await,
+        Err(EngineError::FirewallVerification)
+    );
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+    firewall.release(id).await.unwrap();
+    assert!(firewall.nft.objects.borrow().is_empty());
 }
 
 #[tokio::test]
