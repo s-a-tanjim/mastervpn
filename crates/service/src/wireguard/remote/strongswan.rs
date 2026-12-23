@@ -53,6 +53,11 @@ pub(super) fn charon() -> Result<PathBuf, EngineError> {
 /// strongswan.conf for one session: its own VICI socket, no routes or
 /// virtual addresses of its own, random local ports so a system strongSwan
 /// can run alongside, and its sockets marked to leave the tunnel.
+///
+/// `roam_events = no`: charon looks routes up without its sockets' mark, so
+/// once ours are in place it finds the way to the server through the tunnel,
+/// and answers any network event by ending the session from the tunnel's own
+/// address. A path that really is gone fails dead peer detection instead.
 pub(super) fn configuration(dir: &Path, mark: u32) -> String {
     let dir = dir.display();
     format!(
@@ -74,7 +79,7 @@ pub(super) fn configuration(dir: &Path, mark: u32) -> String {
       fwmark = {mark}
     }}
     kernel-netlink {{
-      fwmark = !{mark}
+      roam_events = no
     }}
     updown {{
       dns_handler = yes

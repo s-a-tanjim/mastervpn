@@ -131,7 +131,7 @@ The package only suggests them. For a protocol whose packages are missing, the a
 
 Session files live in `/run/mastervpn/remote-access/s<session>`; `/usr/lib/mastervpn/remote-hook` reports addresses and DNS.
 
-- **IKEv2.** xfrm interface `mvpi…` with ID *M*; a private charon with its own VICI socket and ports, no routes, virtual IPs or `resolve` plugin, socket mark *M*. Credentials load over VICI only.
+- **IKEv2.** xfrm interface `mvpi…` with ID *M*; a private charon with its own VICI socket and ports, no routes, virtual IPs or `resolve` plugin, socket mark *M*. It ignores network events (`roam_events = no`), because it would look for a new path through the tunnel; a lost path is found by dead peer detection: a check after 10 s of silence, given up after about 24 s, then a reconnect. Credentials load over VICI only.
 - **L2TP.** charon's IKEv1 transport SA for UDP 1701; private `xl2tpd` (accepts no incoming tunnel) runs `pppd` on `mvpp…`.
 - **PPTP.** `pppd` with `pty "pptp <server> --nolaunchpppd"` and `require-mppe-128`.
 - **SSTP.** The [client](#sstp-client) runs as a thread of the controller on TUN `mvpp…`, which goes with the controller and stays until it stops the attempt, also after the call has ended. It trusts `/etc/ssl/certs/ca-certificates.crt` unless the profile says otherwise. Its socket carries mark *M*.

@@ -563,6 +563,33 @@ class Controller(unittest.TestCase):
             self.assertIn(f"pub const {name}: usize = {size // 1024} * 1024;", source)
 
 
+class IkeEndpoint(unittest.TestCase):
+    LISTING = """mvpn: #1, {state}, IKEv2, 1a2b_i* 3c4d_r
+  local  'psk@lab.test' @ {local}[39923] [10.201.0.136 2001:db8:201::308]
+  remote 'vpn.lab.test' @ 2001:db8:98::2[4500]
+"""
+    LINKS = json.dumps([{"ifname": "ru0", "addr_info": [{"local": "2001:db8:5::2"}]},
+                        {"ifname": "mvpi0123456789a", "addr_info": [{"local": "2001:db8:201::308"}]}])
+
+    def check(self, listing):
+        with tempfile.TemporaryDirectory() as root:
+            socket_path = Path(root, "s1/charon.vici")
+            socket_path.parent.mkdir()
+            socket_path.touch()
+            lab = mock.Mock(expect=smoke.expect, sh=lambda program, *_, check: listing if program == "swanctl" else self.LINKS)
+            with mock.patch.object(router_cases, "CHARON_SOCKETS", Path(root)):
+                router_cases.ike_leaves_by_the_uplink(lab)
+
+    def test_only_an_established_sa_from_the_uplink_passes(self):
+        self.check(self.LISTING.format(state="ESTABLISHED", local="2001:db8:5::2"))
+        for state, local, why in (("ESTABLISHED", "2001:db8:201::308", "an address of .'mvpi"), ("ESTABLISHED", "2001:db8:5::9", "no link"),
+                                  ("DELETING", "2001:db8:5::2", "charon's IKE_SAs")):
+            with self.subTest(state=state, local=local), self.assertRaisesRegex(smoke.Failure, why):
+                self.check(self.LISTING.format(state=state, local=local))
+        with self.assertRaisesRegex(smoke.Failure, "none"):
+            self.check("")
+
+
 class RouterPath(unittest.TestCase):
     def wait(self, pages):
         """path_ready with these pages, each fetch taking 3 s."""

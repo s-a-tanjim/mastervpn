@@ -582,7 +582,9 @@ fn charon_gets_a_private_socket_marked_sockets_and_no_resolver_plugin() {
     let conf = strongswan::configuration(dir, 0x1234);
     assert!(conf.contains("socket = unix:///run/mastervpn/remote-access/s1/charon.vici"));
     assert!(conf.contains("fwmark = 4660\n"));
-    assert!(conf.contains("fwmark = !4660\n"));
+    // Its own reaction to network events would pick the tunnel's address as
+    // the source of its packets to the server.
+    assert!(conf.contains("kernel-netlink {\n      roam_events = no\n    }"));
     // The hook reads the server's DNS attributes from PLUTO_DNS4_n, which the
     // updown plugin exports only with its DNS handler (there is no resolve plugin).
     assert!(conf.contains("updown {\n      dns_handler = yes\n    }"));
