@@ -18,6 +18,7 @@ use mastervpn_core::{
         reverse_network,
     },
     model::DnsChoice,
+    other_vpn::registry_name,
     policy::RoutePlan,
 };
 use std::{
@@ -66,6 +67,16 @@ impl LookupPolicy {
     pub fn asks_direct(&self) -> bool {
         self.split || self.routes.servers(DomainExit::Direct).next().is_some()
     }
+}
+
+/// Domains the tunnel's link takes besides the root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkDomains {
+    /// In the order they are kept when there are too many.
+    pub names: Vec<String>,
+    /// Those of this computer's search domains that may complete a single
+    /// word on the tunnel's link: this computer's own DNS servers answer it.
+    pub completing: Vec<String>,
 }
 
 /// Why a resolver answers a name.
@@ -431,11 +442,11 @@ impl DomainState {
             .unwrap_or_else(PoisonError::into_inner) = AutomaticNames::new(&sources.0, &sources.1);
     }
 
-    /// The domains the forwarder accepts besides the root, for the tunnel
-    /// link's routing domains: those other VPNs claim, then under split DNS
-    /// this computer's search domains.
+    /// The domains the forwarder accepts besides the root, for the tunnel's
+    /// link: those other VPNs claim, then under split DNS this computer's
+    /// search domains.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn link_domains(&self) -> Vec<String> {
+    pub async fn link_domains(&self) -> LinkDomains {
         let mut names: Vec<String> = self
             .other_vpns
             .get()
@@ -444,7 +455,10 @@ impl DomainState {
             .cloned()
             .collect();
         if !self.lookup.split {
-            return names;
+            return LinkDomains {
+                names,
+                completing: Vec::new(),
+            };
         }
         let network = self
             .automatic
@@ -454,8 +468,45 @@ impl DomainState {
             .iter()
             .map(|pattern| pattern.name().to_owned())
             .collect::<Vec<_>>();
+        let mut completing = Vec::new();
+        for name in &network {
+            if self.left_to_the_network(name).await {
+                completing.push(name.clone());
+            }
+        }
         names.extend(network);
-        names
+        LinkDomains { names, completing }
+    }
+
+    /// Whether every name under `domain`, one of this computer's search
+    /// domains, is asked of this computer's own DNS servers: nothing in it is
+    /// the VPN's, another VPN's or ruled into the tunnel, and it is no
+    /// registry's.
+    async fn left_to_the_network(&self, domain: &str) -> bool {
+        // No hostname has this label, so no pattern names it.
+        let any_name = format!("_.{domain}");
+        if registry_name(domain)
+            || self.other_vpn_servers(&any_name).is_some()
+            || self.lookup_for(Some(&any_name)).await.target != LookupTarget::Network
+        {
+            return false;
+        }
+        let within = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            name.strip_suffix(domain)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        };
+        let automatic = self
+            .automatic
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut tunneled = self.rules.tunnel().iter().chain(automatic.vpn());
+        let mut others = self
+            .other_vpns
+            .get()
+            .into_iter()
+            .flat_map(|others| others.link_domains());
+        !tunneled.any(|pattern| within(pattern.name())) && !others.any(|name| within(name))
     }
 
     /// This computer's own search domains; their names go direct. Ignored

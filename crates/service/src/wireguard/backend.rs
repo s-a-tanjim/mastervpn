@@ -1,6 +1,6 @@
 use super::{
     Backend, EngineError, LinkIdentity,
-    domains::{self, DomainState},
+    domains::{self, DomainState, LinkDomains},
     firewall::{Firewall, GuardPolicy},
     routing::{AppRoutes, HelperRoute, Inventory, LinuxRoutes},
     stats::{DeviceStats, parse_stats},
@@ -239,12 +239,12 @@ impl LinuxBackend {
         Ok(found)
     }
 
-    /// Routing domains the tunnel link takes beyond the root while the
-    /// forwarder runs (see [`DomainState::link_domains`]).
-    fn link_domains(&self) -> Vec<String> {
+    /// Domains the tunnel link takes beyond the root while the forwarder runs
+    /// (see [`DomainState::link_domains`]).
+    async fn link_domains(&self) -> LinkDomains {
         match (&self.domains, &self.forwarder) {
-            (Some(state), Some(_)) => state.link_domains(),
-            _ => Vec::new(),
+            (Some(state), Some(_)) => state.link_domains().await,
+            _ => LinkDomains::default(),
         }
     }
 
@@ -584,7 +584,7 @@ impl Backend for LinuxBackend {
         plan: &mastervpn_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
         let cancelled = self.cancelled.clone();
-        let extra = self.link_domains();
+        let extra = self.link_domains().await;
         let lan = self.routes().lan_links().await?;
         super::dns::apply(
             self.resolver().await?,
@@ -601,7 +601,7 @@ impl Backend for LinuxBackend {
         index: u32,
         plan: &mastervpn_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
-        let extra = self.link_domains();
+        let extra = self.link_domains().await;
         let lan = self.routes().lan_links().await?;
         super::dns::verify(self.resolver().await?, index, &lan, plan, &extra).await
     }

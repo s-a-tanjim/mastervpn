@@ -1217,6 +1217,8 @@ impl GuardPolicy {
     ///
     /// Then nothing of this computer's own leaves by the tunnel from another
     /// address: a packet rerouted after `tunnel_source` saw it is caught here.
+    /// Nor does a published container's answer, forwarded but given the
+    /// uplink's address again by NAT.
     ///
     /// No transport of the session's needs a pass: each leaves by the uplink,
     /// from the uplink's address.
@@ -1255,6 +1257,9 @@ impl GuardPolicy {
             expr.extend(dropped(ADDRESSES_DROPPED));
             rule("tunnel-address", expr);
         }
+        let mut expr = vec![on_tunnel(), local_source()];
+        expr.extend(dropped(SOURCES_DROPPED));
+        rule("tunnel-sent", expr);
         // Forwarded packets, which alone have an input interface, may keep
         // their own address.
         rule(
@@ -1732,6 +1737,15 @@ fn our_sa(reqid: u32) -> Value {
     equal(
         json!({"ipsec": {"key": "reqid", "dir": "out"}}),
         json!(reqid),
+    )
+}
+
+/// Matches any of this computer's addresses as the source, whichever interface
+/// has it. By number, as nft lists the type with `-n`.
+fn local_source() -> Value {
+    equal(
+        json!({"fib": {"result": "type", "flags": ["saddr"]}}),
+        json!(libc::RTN_LOCAL),
     )
 }
 

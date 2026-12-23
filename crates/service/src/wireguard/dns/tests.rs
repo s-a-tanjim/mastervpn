@@ -1,5 +1,15 @@
 use super::*;
 
+/// What the forwarder adds to the link: `names`, those of `completing` as
+/// search domains where the local network has them so.
+fn extra(names: &[&str], completing: &[&str]) -> LinkDomains {
+    let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    LinkDomains {
+        names: owned(names),
+        completing: owned(completing),
+    }
+}
+
 #[test]
 fn hostname_answers_require_bounded_dns_results_and_well_formed_addresses() {
     let answer = (2, libc::AF_INET, vec![192, 0, 2, 42]);
@@ -160,11 +170,20 @@ async fn a_sign_in_link_takes_its_names_and_nothing_else() {
 async fn configures_verified_global_tunnel_dns_and_reverts_only_the_owned_link() {
     let resolver = FakeResolver::default();
     let (_sender, cancellation) = watch::channel(false);
-    apply(&resolver, 42, &[2], &plan(), &[], &cancellation)
+    apply(
+        &resolver,
+        42,
+        &[2],
+        &plan(),
+        &LinkDomains::default(),
+        &cancellation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolver.changes.borrow().len(), 5);
+    verify(&resolver, 42, &[2], &plan(), &LinkDomains::default())
         .await
         .unwrap();
-    assert_eq!(resolver.changes.borrow().len(), 5);
-    verify(&resolver, 42, &[2], &plan(), &[]).await.unwrap();
     clear(&resolver, 42, &plan()).await.unwrap();
     assert!(resolver.state.borrow().as_ref().unwrap().pristine());
     *resolver.state.borrow_mut() = None;
@@ -179,7 +198,15 @@ async fn partial_dns_setup_can_be_reconciled_without_silencing_failures() {
         resolver.fail_after.set(Some(count));
         let (_sender, cancellation) = watch::channel(false);
         assert_eq!(
-            apply(&resolver, 42, &[2], &plan(), &[], &cancellation).await,
+            apply(
+                &resolver,
+                42,
+                &[2],
+                &plan(),
+                &LinkDomains::default(),
+                &cancellation
+            )
+            .await,
             Err(EngineError::DnsConflict)
         );
         resolver.fail_after.set(None);
@@ -194,7 +221,15 @@ async fn refuses_foreign_dns_and_preserves_changes_during_cleanup() {
     resolver.state.borrow_mut().as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
     let (_sender, cancellation) = watch::channel(false);
     assert_eq!(
-        apply(&resolver, 42, &[2], &plan(), &[], &cancellation).await,
+        apply(
+            &resolver,
+            42,
+            &[2],
+            &plan(),
+            &LinkDomains::default(),
+            &cancellation
+        )
+        .await,
         Err(EngineError::DnsConflict)
     );
     assert_eq!(
@@ -203,12 +238,19 @@ async fn refuses_foreign_dns_and_preserves_changes_during_cleanup() {
     );
     assert!(resolver.changes.borrow().is_empty());
     *resolver.state.borrow_mut() = Some(empty());
-    apply(&resolver, 42, &[2], &plan(), &[], &cancellation)
-        .await
-        .unwrap();
+    apply(
+        &resolver,
+        42,
+        &[2],
+        &plan(),
+        &LinkDomains::default(),
+        &cancellation,
+    )
+    .await
+    .unwrap();
     resolver.state.borrow_mut().as_mut().unwrap().domains = vec![("corp.example".into(), true)];
     assert_eq!(
-        verify(&resolver, 42, &[2], &plan(), &[]).await,
+        verify(&resolver, 42, &[2], &plan(), &LinkDomains::default()).await,
         Err(EngineError::DnsVerification)
     );
     assert_eq!(
@@ -225,7 +267,15 @@ async fn cancellation_stops_between_acknowledged_mutations() {
         ..Default::default()
     };
     assert_eq!(
-        apply(&resolver, 42, &[2], &plan(), &[], &cancellation).await,
+        apply(
+            &resolver,
+            42,
+            &[2],
+            &plan(),
+            &LinkDomains::default(),
+            &cancellation
+        )
+        .await,
         Err(EngineError::Cancelled)
     );
     assert_eq!(resolver.changes.borrow().len(), 1);
@@ -378,13 +428,20 @@ async fn the_tunnels_link_takes_the_domains_the_local_network_claims() {
 
     let resolver = FakeResolver::default();
     let (_sender, cancellation) = watch::channel(false);
-    apply(&resolver, 42, &[2], &plan(), &[], &cancellation)
-        .await
-        .unwrap();
+    apply(
+        &resolver,
+        42,
+        &[2],
+        &plan(),
+        &LinkDomains::default(),
+        &cancellation,
+    )
+    .await
+    .unwrap();
     // One that arrives during a session is added, however many there are.
     let many = (0..300).map(|n| (format!("n{n}.example"), false)).collect();
     resolver.lan.replace(many);
-    let own = ["corp.example".to_owned()];
+    let own = extra(&["corp.example"], &[]);
     verify(&resolver, 42, &[2], &plan(), &own).await.unwrap();
     let names = |resolver: &FakeResolver| -> Vec<String> {
         let state = resolver.state.borrow();
@@ -399,7 +456,9 @@ async fn the_tunnels_link_takes_the_domains_the_local_network_claims() {
         ("example.COM".into(), false),
     ]);
     let before = resolver.changes.borrow().len();
-    verify(&resolver, 42, &[2], &plan(), &[]).await.unwrap();
+    verify(&resolver, 42, &[2], &plan(), &LinkDomains::default())
+        .await
+        .unwrap();
     assert!(matches!(
         &resolver.changes.borrow()[before],
         Change::Domains(root) if *root == [(".".to_owned(), true)]
@@ -410,23 +469,34 @@ async fn the_tunnels_link_takes_the_domains_the_local_network_claims() {
 
 /// resolved completes a single word with search domains only.
 #[test]
-fn a_local_networks_search_domain_stays_one_on_the_tunnels_link() {
-    let names = ["corp.example".to_owned(), "example.com".to_owned()];
+fn a_search_domain_stays_one_on_the_tunnels_link_only_when_its_network_answers() {
     let lan = [
         ("example.com".to_owned(), false),
         ("example.net".to_owned(), false),
         ("example.org".to_owned(), true),
         (".".to_owned(), false),
     ];
+    let on_link = |extra: &LinkDomains| link_domains(extra, &lan);
     assert_eq!(
-        link_domains(&names, &lan),
+        on_link(&extra(
+            &["corp.example", "example.com", "example.org"],
+            &["corp.example", "example.com", "example.org"]
+        )),
         [
             (".".to_owned(), true),
+            // No link to a local network claims it any more.
             ("corp.example".to_owned(), true),
             ("example.com".to_owned(), false),
-            ("example.net".to_owned(), false),
+            // The network's own choice.
             ("example.org".to_owned(), true),
+            ("example.net".to_owned(), true),
         ]
+    );
+    // Without split DNS none is one.
+    assert!(
+        on_link(&LinkDomains::default())
+            .iter()
+            .all(|(_, route_only)| *route_only)
     );
 }
 
@@ -435,14 +505,16 @@ async fn a_search_domain_that_became_route_only_is_set_again() {
     let resolver = FakeResolver::default();
     resolver.lan.replace(vec![("example.com".into(), false)]);
     let (_sender, cancellation) = watch::channel(false);
-    apply(&resolver, 42, &[2], &plan(), &[], &cancellation)
+    let home = extra(&["example.com"], &["example.com"]);
+    apply(&resolver, 42, &[2], &plan(), &home, &cancellation)
         .await
         .unwrap();
     let domains =
         |resolver: &FakeResolver| resolver.state.borrow().as_ref().unwrap().domains.clone();
     assert!(domains(&resolver).contains(&("example.com".into(), false)));
-    resolver.lan.replace(vec![("example.com".into(), true)]);
-    verify(&resolver, 42, &[2], &plan(), &[]).await.unwrap();
+    // A rule or a VPN took a name in it, for one.
+    let taken = extra(&["example.com"], &[]);
+    verify(&resolver, 42, &[2], &plan(), &taken).await.unwrap();
     assert!(domains(&resolver).contains(&("example.com".into(), true)));
     // The root as a search domain is nothing this link was given.
     resolver.state.borrow_mut().as_mut().unwrap().domains = vec![(".".into(), false)];
@@ -619,32 +691,34 @@ fn ordinary_servers_come_from_every_link_but_the_tunnel() {
 async fn this_computers_search_domains_follow_the_link_without_reapplying() {
     let resolver = FakeResolver::default();
     let (_sender, cancellation) = watch::channel(false);
-    let lan = vec!["lan".to_owned(), "corp.example".to_owned()];
+    let lan = extra(&["lan", "corp.example"], &[]);
     apply(&resolver, 42, &[2], &plan(), &lan, &cancellation)
         .await
         .unwrap();
     verify(&resolver, 42, &[2], &plan(), &lan).await.unwrap();
     assert_eq!(resolver.changes.borrow().len(), 5);
     // The network's names changed: only the domains are set again.
-    let moved = ["home.arpa".to_owned()];
+    let moved = extra(&["home.arpa"], &[]);
     verify(&resolver, 42, &[2], &plan(), &moved).await.unwrap();
     assert!(matches!(
         resolver.changes.borrow().last(),
         Some(Change::Domains(domains)) if *domains == link_domains(&moved, &[])
     ));
-    verify(&resolver, 42, &[2], &plan(), &[]).await.unwrap();
+    verify(&resolver, 42, &[2], &plan(), &LinkDomains::default())
+        .await
+        .unwrap();
     assert_eq!(resolver.changes.borrow().len(), 9);
     // Any other difference is not repaired.
     resolver.state.borrow_mut().as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
     assert_eq!(
-        verify(&resolver, 42, &[2], &plan(), &[]).await,
+        verify(&resolver, 42, &[2], &plan(), &LinkDomains::default()).await,
         Err(EngineError::DnsVerification)
     );
     resolver.state.borrow_mut().as_mut().unwrap().servers = plan().servers().to_vec();
     resolver.state.borrow_mut().as_mut().unwrap().domains =
         vec![("lan".into(), false), (".".into(), false)];
     assert_eq!(
-        verify(&resolver, 42, &[2], &plan(), &[]).await,
+        verify(&resolver, 42, &[2], &plan(), &LinkDomains::default()).await,
         Err(EngineError::DnsVerification)
     );
     assert_eq!(resolver.changes.borrow().len(), 9);

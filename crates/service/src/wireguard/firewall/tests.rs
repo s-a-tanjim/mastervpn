@@ -3382,6 +3382,9 @@ fn refused_to(
         .cloned()
 }
 
+/// This computer's addresses in these tests, beside the tunnel's.
+const OWN_ADDRESSES: [&str; 2] = ["198.51.100.20", "2001:db8::20"];
+
 /// A packet this computer sends or forwards.
 #[derive(Clone, Debug)]
 struct Sent {
@@ -3449,6 +3452,11 @@ fn verdict(
             }
         } else if left.get("ipsec").is_some() {
             packet.reqid.is_some_and(|reqid| right == reqid)
+        } else if let Some(lookup) = left.get("fib") {
+            assert_eq!(*lookup, json!({"result": "type", "flags": ["saddr"]}));
+            assert_eq!(*right, 2);
+            OWN_ADDRESSES.contains(&packet.source.to_string().as_str())
+                || policy.tunnel_addresses.contains(&packet.source)
         } else {
             match field() {
                 (family, "saddr") => {
@@ -3667,8 +3675,12 @@ fn the_tunnels_addresses_and_its_link_keep_to_each_other() {
             ("198.51.100.20", false, false, true),
             ("2001:db8::20", false, false, true),
             ("172.16.0.9", true, true, true),
+            ("2001:db8:9::9", true, true, true),
             // Given the tunnel's address before this hook.
             ("10.8.0.2", true, true, false),
+            // A published container's answer, given the uplink's again.
+            ("198.51.100.20", true, false, true),
+            ("2001:db8::20", true, false, true),
         ] {
             let source: IpAddr = source.parse().unwrap();
             let to = if source.is_ipv4() {

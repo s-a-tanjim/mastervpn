@@ -2153,6 +2153,74 @@ mod tests {
         );
     }
 
+    /// Which of the network's search domains may complete a single word on the
+    /// tunnel's link.
+    async fn completing(state: &DomainState, domains: &[&str]) -> Vec<String> {
+        state.set_network_names(domains.iter().map(|name| (*name).to_owned()).collect());
+        state.link_domains().await.completing
+    }
+
+    #[tokio::test]
+    async fn a_search_domain_completes_words_only_when_its_network_answers_them() {
+        for destinations in [&["10.8.0.0/24"][..], &["0.0.0.0/0", "::/0"]] {
+            let split = split_state(destinations, true);
+            assert_eq!(
+                completing(&split, &["home.example.net", "lan"]).await,
+                ["home.example.net", "lan"]
+            );
+            for (refused, why) in [
+                ("com", "a top-level domain"),
+                ("co.uk", "a registry's"),
+                ("corp.example", "the VPN's"),
+                ("example.com", "ruled into the tunnel"),
+                ("sub.example.com", "within a tunnel rule"),
+            ] {
+                assert!(completing(&split, &[refused]).await.is_empty(), "{why}");
+            }
+            // The VPN's domain, and the rule's, lie within these.
+            split.set_vpn_names(vec!["corp.office.example.net".into()]);
+            assert!(completing(&split, &["office.example.net"]).await.is_empty());
+            let ruled = DomainState::with_lookup(
+                DomainRules::compile(&["bank.home.test".into()], &[], &[]).unwrap(),
+                split.routes().clone(),
+                None,
+                split.lookup().clone(),
+            );
+            assert!(completing(&ruled, &["home.test"]).await.is_empty());
+            assert_eq!(completing(&ruled, &["myhome.test"]).await, ["myhome.test"]);
+
+            // Without split DNS the VPN's resolver would be asked.
+            let off = split_state(destinations, false);
+            assert!(completing(&off, &["home.example.net"]).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_search_domain_holding_a_wired_or_another_vpns_name_completes_nothing() {
+        let shared = wired(None, &["198.51.100.0/24"]).await;
+        assert!(
+            completing(&shared.context.state, &["blocked.example"])
+                .await
+                .is_empty()
+        );
+
+        let state = split_state(&["10.8.0.0/24"], true);
+        let others = crate::other_vpns::OtherVpns::new(vec!["wg0".into()]).unwrap();
+        others.pin(vec![crate::other_vpns::OtherVpn {
+            index: 7,
+            luid: 0,
+            interface: "wg0".into(),
+            program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
+            reachable: None,
+            domains: vec!["DB.office.test".into()],
+        }]);
+        state.set_other_vpns(others);
+        for refused in ["office.test", "db.office.test", "eu.db.office.test"] {
+            assert!(completing(&state, &[refused]).await.is_empty(), "{refused}");
+        }
+        assert_eq!(completing(&state, &["home.test"]).await, ["home.test"]);
+    }
+
     #[test]
     fn link_local_servers_keep_their_link() {
         assert_eq!(

@@ -784,6 +784,8 @@ NEIGHBOURS = {4: ("172.31.3.2", "172.31.3.1"), 6: ("2001:db8:3::2", "2001:db8:3:
 KNOCK = """import errno, socket, sys
 stream = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET)
 stream.settimeout(3)
+if sys.argv[2:]:
+    stream.bind((sys.argv[2], 0))
 print("answered" if stream.connect_ex((sys.argv[1], 9)) in (0, errno.ECONNREFUSED) else "silence")"""
 
 # Asks on the link who has an address, by ARP or neighbour solicitation. The solicitation also goes
@@ -918,12 +920,79 @@ def way_to_page6():
         sh("ip", "-6", "route", "del", *route)
 
 
+# A network namespace that stands for a container, its address and this computer's on its link.
+CONTAINER, CONTAINER_ADDRESS, CONTAINER_GATEWAY = "racontainer", "172.31.20.2", "172.31.20.1"
+PUBLISHED = f"""table ip lab_published {{
+  chain incoming {{
+    type nat hook prerouting priority dstnat; policy accept;
+    ip daddr {NEIGHBOURS[4][1]} tcp dport 9 dnat to {CONTAINER_ADDRESS}
+  }}
+}}
+"""
+
+
+@contextlib.contextmanager
+def published_container():
+    """A container whose TCP port 9 is published on this computer's address on rd0. Nothing listens
+    there: its refusal is an answer."""
+    inside = ("ip", "-n", CONTAINER)
+    rules = Path("/run/lab-published.nft")
+    try:
+        sh("ip", "netns", "add", CONTAINER, check=True)
+        sh("ip", "link", "add", "rc0", "type", "veth", "peer", "name", "rc1", "netns", CONTAINER, check=True)
+        sh("ip", "addr", "add", f"{CONTAINER_GATEWAY}/24", "dev", "rc0", check=True)
+        sh("ip", "link", "set", "rc0", "up", check=True)
+        sh(*inside, "addr", "add", f"{CONTAINER_ADDRESS}/24", "dev", "rc1", check=True)
+        sh(*inside, "link", "set", "rc1", "up", check=True)
+        sh(*inside, "route", "add", "default", "via", CONTAINER_GATEWAY, check=True)
+        rules.write_text(PUBLISHED)
+        sh("nft", "-f", str(rules), check=True)
+        with ipv6_only_cases.setting(ipv6_only_cases.IP_FORWARD, "1"), ipv6_only_cases.setting(ipv6_only_cases.RP_FILTER, "2"):
+            yield
+    finally:
+        sh("nft", "delete", "table", "ip", "lab_published")
+        sh("ip", "link", "del", "rc0")
+        sh("ip", "netns", "del", CONTAINER)
+        rules.unlink(missing_ok=True)
+
+
+def a_containers_answer_stays_out(case):
+    """A neighbour connects to a published port from an address the session routes into the tunnel.
+    The container's answer, which NAT gives the uplink's address again, does not enter the tunnel;
+    what the container sends from its own address does."""
+    asker, here = "203.0.113.10", NEIGHBOURS[4][1]
+    knock = ("ip", "netns", "exec", "rainet", sys.executable, "-c", KNOCK, here, asker)
+    with published_container():
+        answer = sh(*knock).strip()
+        expect(answer == "answered", f"the published port does not work without a session: {answer[-160:]}")
+        with session(case, [f"{asker}/32", "10.200.0.0/24"]):
+            link, _ = tunnel_link()
+            before = ipv6_only_cases.counted(LAB, "sources_dropped")
+            capture = subprocess.Popen(["tcpdump", "-nn", "-l", "-Q", "out", "-i", link, "host", asker],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            try:
+                time.sleep(1)
+                answer = sh(*knock).strip()
+                sh("ip", "netns", "exec", CONTAINER, "ping", "-n", "-c", "2", "-W", "1", asker)
+                time.sleep(1)
+            finally:
+                capture.terminate()
+                lines = capture.communicate()[0].splitlines()
+            expect(answer == "silence", f"the neighbour's connection ended as {answer[-160:]!r}")
+            expect(any(f"IP {CONTAINER_ADDRESS} >" in line for line in lines),
+                   "the container's own packets did not enter the tunnel")
+            shown = [line for line in lines if f"IP {here}." in line]
+            expect(not shown, f"the VPN's side saw the uplink's {here}: {shown[:3]}")
+            expect(ipv6_only_cases.counted(LAB, "sources_dropped") > before, "the guard did not count the container's answer")
+
+
 def case_uplink_source(case):
     """Sockets on the uplink's own address, from before the session and made during it, are refused at
     once instead of telling the VPN's side that address; new connections use the tunnel's. Nor does
-    the attached network see the tunnel's address."""
+    a published container's answer tell it, or the attached network see the tunnel's address."""
     with way_to_page6() if case in IPV6 else contextlib.nullcontext():
         stale_senders_are_refused(case)
+    a_containers_answer_stays_out(case)
     the_tunnels_address_stays_inside(case)
 
 

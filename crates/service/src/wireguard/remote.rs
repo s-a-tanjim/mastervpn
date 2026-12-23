@@ -635,16 +635,15 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             .is_ok()
     }
 
-    /// The full host check. The guard is checked whatever became of the link,
-    /// and its failure is the one reported.
+    /// The full host check. The guard comes first, whatever became of the
+    /// link, and its failure is the one reported.
     async fn verify(&mut self) -> Result<(), EngineError> {
         self.current()?;
         let index = self.link.as_ref().map(|link| link.index);
-        let link = self.verify_link().await;
         self.backend
             .verify_guard(self.id, &self.policy, index)
             .await?;
-        link?;
+        self.verify_link().await?;
         // A link that went meanwhile leaves the guard as it was, but the
         // tunnel is gone.
         match index {

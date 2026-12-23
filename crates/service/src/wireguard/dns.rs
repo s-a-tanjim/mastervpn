@@ -1,6 +1,6 @@
 //! Per-link resolved settings only; ordinary-link and global settings are read-only.
 pub(crate) mod changes;
-use super::EngineError;
+use super::{EngineError, domains::LinkDomains};
 use mastervpn_core::{
     other_vpn::{self, Conflict, named_program},
     policy::DnsPlan,
@@ -69,15 +69,20 @@ impl LinkDns {
 const MAX_LINK_DOMAINS: usize = 256;
 
 /// The tunnel link's domains, each with whether it is route-only: every name,
-/// the VPNs' `names`, and those the local networks' links claim. resolved sends
+/// those of `extra`, and those the local networks' links claim. resolved sends
 /// a name to every link whose longest matching domain ties, so those names also
 /// reach the tunnel's server or the forwarder instead of only the network's
 /// server, which the guard refuses. It completes a single word with search
-/// domains alone, link by link, so a local network's stays one here.
-fn link_domains(names: &[String], lan: &[(String, bool)]) -> Vec<(String, bool)> {
+/// domains alone, link by link: a local network's stays one here only when that
+/// network answers its names, or it would decide what single words mean to the
+/// VPN's resolver.
+fn link_domains(extra: &LinkDomains, lan: &[(String, bool)]) -> Vec<(String, bool)> {
     let mut domains = vec![(".".to_owned(), true)];
-    let names = names.iter().map(|name| (name, true));
-    for (name, route_only) in names.chain(lan.iter().map(|(name, flag)| (name, *flag))) {
+    let names = extra.names.iter().map(|name| (name, true));
+    let lan = lan
+        .iter()
+        .map(|(name, route_only)| (name, *route_only || !extra.completing.contains(name)));
+    for (name, route_only) in names.chain(lan) {
         // resolved keeps one of two names that differ in case.
         match domains
             .iter_mut()
@@ -137,16 +142,16 @@ async fn pristine(
 }
 
 /// `lan`: the links to local networks. Their domains go on the tunnel's link
-/// after `names`, those of the VPNs.
+/// after those of `extra`.
 pub(super) async fn apply(
     resolver: &impl Resolver,
     index: u32,
     lan: &[u32],
     plan: &DnsPlan,
-    names: &[String],
+    extra: &LinkDomains,
     cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
-    let domains = link_domains(names, &resolver.context(index, lan).await?);
+    let domains = link_domains(extra, &resolver.context(index, lan).await?);
     pristine(resolver, index, cancellation).await?;
     for change in [
         Change::Llmnr,
@@ -161,7 +166,7 @@ pub(super) async fn apply(
         }
         resolver.change(index, change).await?;
     }
-    verify(resolver, index, lan, plan, names).await
+    verify(resolver, index, lan, plan, extra).await
 }
 
 /// Sends lookups under `names`, and no others, to `server` through a link made
@@ -194,9 +199,9 @@ pub(super) async fn verify(
     index: u32,
     lan: &[u32],
     plan: &DnsPlan,
-    names: &[String],
+    extra: &LinkDomains,
 ) -> Result<(), EngineError> {
-    let domains = link_domains(names, &resolver.context(index, lan).await?);
+    let domains = link_domains(extra, &resolver.context(index, lan).await?);
     let Some(state) = resolver.read(index).await? else {
         return Err(EngineError::DnsVerification);
     };
@@ -208,7 +213,7 @@ pub(super) async fn verify(
     }
     // resolved counts the old domains against its limit until the new ones are
     // all in, so they go first.
-    for change in [link_domains(&[], &[]), domains.clone()] {
+    for change in [link_domains(&LinkDomains::default(), &[]), domains.clone()] {
         resolver.change(index, Change::Domains(change)).await?;
     }
     if resolver
