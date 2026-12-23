@@ -36,6 +36,7 @@ use std::{
     mem::discriminant,
     net::{IpAddr, Ipv4Addr},
     num::NonZeroU32,
+    path::Path,
     time::Duration,
 };
 use tokio::sync::watch;
@@ -1688,8 +1689,13 @@ fn check_addresses(
 }
 
 fn check_reverse_path_filtering() -> Result<(), EngineError> {
-    let directory = "/proc/sys/net/ipv4/conf";
-    fn read(path: impl AsRef<std::path::Path>) -> Result<u8, EngineError> {
+    refuse_strict_filtering(Path::new("/proc/sys/net/ipv4/conf"))
+}
+
+/// Refuses strict filtering on any interface. The kernel uses the larger of
+/// an interface's own value and that of `all`: 2 (loose) wins over 1 (strict).
+fn refuse_strict_filtering(directory: &Path) -> Result<(), EngineError> {
+    fn read(path: impl AsRef<Path>) -> Result<u8, EngineError> {
         match fs::read_to_string(path)
             .map_err(|_| EngineError::ReversePathFiltering)?
             .trim()
@@ -1700,7 +1706,7 @@ fn check_reverse_path_filtering() -> Result<(), EngineError> {
             _ => Err(EngineError::ReversePathFiltering),
         }
     }
-    let all = read(format!("{directory}/all/rp_filter"))?;
+    let all = read(directory.join("all/rp_filter"))?;
     for (count, entry) in fs::read_dir(directory)
         .map_err(|_| EngineError::ReversePathFiltering)?
         .enumerate()

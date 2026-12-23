@@ -16,6 +16,7 @@ UPLINK = "rd0"
 BLOCKED, FORWARDED = "203.0.113.10", "198.51.100.7"
 CONF = Path("/proc/sys/net/ipv4")
 RP_FILTER, IP_FORWARD = CONF / "conf/all/rp_filter", CONF / "ip_forward"
+SERVER_LINK_RP_FILTER = CONF / "conf/ra0/rp_filter"
 
 
 @contextlib.contextmanager
@@ -130,7 +131,8 @@ def case_ipv6_only(lab, case):
     if case != "wireguard":
         return
     # Strict filtering would drop the server's replies: refused before anything is touched.
-    with setting(RP_FILTER, "1"):
+    # The kernel uses the larger value of "all" and the link's own, which is often 2.
+    with setting(RP_FILTER, "1"), setting(SERVER_LINK_RP_FILTER, "1"):
         try:
             lab.connect(case, lab.everything(), source=profile(lab.pem("wg-client.conf")))
         except RuntimeError as refusal:

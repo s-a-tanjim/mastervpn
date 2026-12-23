@@ -109,6 +109,13 @@ class Profiles(unittest.TestCase):
         self.assertEqual(ipv6_only.profile(source), "[Interface]\nAddress = fdc0:204::2/128\nDNS = fdc0:200::2\n"
                                                     "[Peer]\nAllowedIPs = ::/0\nEndpoint = 172.31.1.2:51820\n")
 
+    def test_the_way_to_the_ipv6_page_goes_even_after_a_failure(self):
+        with mock.patch.object(smoke, "sh") as sh, self.assertRaises(smoke.Failure):
+            with smoke.way_to_page6():
+                raise smoke.Failure("the case failed")
+        self.assertEqual([call.args[3] for call in sh.call_args_list], ["replace", "del"])
+        self.assertEqual(*[call.args[4:] for call in sh.call_args_list])
+
     def test_the_openvpn_server_routes_only_ipv6_during_the_case(self):
         clients = smoke.PEER / "openvpn-clients"
         clients.mkdir()

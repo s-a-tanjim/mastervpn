@@ -907,9 +907,25 @@ def ends_at_once(action, seconds=2):
     return False
 
 
+@contextlib.contextmanager
+def way_to_page6():
+    """The lab gives this computer an IPv6 way to the internet page only behind its router."""
+    route = ("2001:db8:113::/64", "via", NEIGHBOURS[6][0], "dev", "rd0")
+    sh("ip", "-6", "route", "replace", *route, check=True)
+    try:
+        yield
+    finally:
+        sh("ip", "-6", "route", "del", *route)
+
+
 def case_uplink_source(case):
     """Sockets on the uplink's own address, from before the session and made during it, are refused at
     once instead of telling the VPN's side that address; new connections use the tunnel's."""
+    with way_to_page6() if case in IPV6 else contextlib.nullcontext():
+        stale_senders_are_refused(case)
+
+
+def stale_senders_are_refused(case):
     pages = {4: "203.0.113.10", **({6: "2001:db8:113::10"} if case in IPV6 else {})}
     sources = {version: NEIGHBOURS[version][1] for version in pages}
     before = {version: stale_senders(sources[version], page) for version, page in pages.items()}

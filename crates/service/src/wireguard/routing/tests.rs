@@ -1135,3 +1135,29 @@ fn a_helpers_route_is_recognised_only_as_it_was_made() {
         assert_eq!(HelperRoute::read(&altered), None, "{index}");
     }
 }
+
+#[test]
+fn an_interface_filters_by_the_larger_of_its_own_value_and_that_of_all() {
+    let root = std::env::temp_dir().join(format!("mastervpn-rp-filter-{}", Uuid::new_v4()));
+    let set = |name: &str, value: u8| {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("rp_filter"), format!("{value}\n")).unwrap();
+    };
+    let results: Vec<_> = [(0, 0), (1, 2), (2, 1), (2, 2), (1, 1), (0, 1), (1, 0)]
+        .into_iter()
+        .map(|(all, link)| {
+            set("all", all);
+            // The strict one is found among others.
+            set("eth0", 2);
+            set("eth1", link);
+            // Neither decides for an existing link.
+            set("default", 1);
+            set("lo", 1);
+            refuse_strict_filtering(&root)
+        })
+        .collect();
+    fs::remove_dir_all(&root).unwrap();
+    let strict = Err(EngineError::ReversePathFiltering);
+    assert_eq!(results[..4], [Ok(()); 4]);
+    assert_eq!(results[4..], [strict; 3]);
+}
