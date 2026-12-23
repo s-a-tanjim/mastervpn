@@ -275,6 +275,10 @@ trait Backend {
     async fn pin_other_vpns(&mut self) -> Result<Vec<OtherVpn>, EngineError> {
         Ok(Vec::new())
     }
+    /// The user the system's resolver runs as, for the session's guard.
+    async fn resolver_user(&mut self) -> Result<Option<u32>, EngineError> {
+        Ok(None)
+    }
     /// Serves the domain-rule forwarder on the tunnel at `index`.
     async fn start_forwarder(
         &mut self,
@@ -459,6 +463,7 @@ impl<B: Backend> Device<B> {
                 guard
                     .with_other_vpns(self.backend.pin_other_vpns().await?)?
                     .with_app_rules(self.backend.app_rules())?
+                    .with_resolver_user(self.backend.resolver_user().await?)?
                     // Until it is compared with the retained guard.
                     .on_wireguard_link(&self.name),
             ),

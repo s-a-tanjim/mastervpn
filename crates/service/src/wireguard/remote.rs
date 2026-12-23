@@ -338,11 +338,13 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             self.policy = self.journal.prepare_remote_retry()?;
         } else {
             let pinned = self.backend.pin_other_vpns().await?;
+            let resolver = self.backend.resolver_user().await?;
             self.policy = self
                 .policy
                 .clone()
                 .with_other_vpns(pinned)?
-                .with_app_rules(self.backend.app_rules())?;
+                .with_app_rules(self.backend.app_rules())?
+                .with_resolver_user(resolver)?;
             self.backend.guard_available(self.id).await?;
             self.current()?;
             let remote = RemoteRecord {

@@ -665,6 +665,17 @@ impl Backend for LinuxBackend {
         others.log_pinned();
         Ok(pinned)
     }
+    async fn resolver_user(&mut self) -> Result<Option<u32>, EngineError> {
+        let user = self.resolver().await?.user;
+        if user == 0 {
+            crate::log_warn!(
+                "dns",
+                "systemd-resolved runs as root, so the guard cannot tell its lookups apart."
+            );
+            return Err(EngineError::DnsUnavailable);
+        }
+        Ok(Some(user))
+    }
     async fn start_forwarder(
         &mut self,
         id: uuid::Uuid,

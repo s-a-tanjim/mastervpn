@@ -232,6 +232,58 @@ def case_split_dns_map(lab, case):
             expect_programs_blocked(lab, NETWORK, INTERNET_DNS)
 
 
+@contextlib.contextmanager
+def known_host(lab, address, name):
+    """Both sides' resolvers know `name`, beside what they knew."""
+    path = lab.PEER / "hosts"
+    before = path.read_text()
+
+    def replace(text):
+        new = path.with_name("hosts.lab")
+        new.write_text(text)
+        new.replace(path)
+
+    replace(f"{before}{address} {name}\n")
+    try:
+        yield
+    finally:
+        replace(before)
+
+
+def asks_of(packets, servers):
+    """Packets on any link to the name ports of `servers`."""
+    return sorted((packet for packet in packets if packet.destination in servers and packet.port in lab_capture.NAME_PORTS), key=str)
+
+
+def case_network_resolver(lab, case):
+    """Full tunnel without split DNS, whose routes lead to the network's own resolver through the tunnel:
+    systemd-resolved, which that link still tells to ask it, gets no packet to it onto any link."""
+    v6 = case in lab.IPV6
+    servers = [NETWORK, *([NETWORK6] if v6 else [])]
+    known, unknown = f"nas.{HOME}", f"printer.{HOME}"
+    with network_dns(lab, *servers), known_host(lab, "198.51.100.77", known), lab.session(case, lab.everything()):
+        routes = [json.loads(lab.sh("ip", "-j", "route", "get", server, check=True))[0].get("dev", "") for server in servers]
+        lab.expect(routes[0].startswith("mvp"), f"{NETWORK} is not reached through the tunnel, so this proves nothing: {routes}")
+        tunnel, resolvers = routes[0], Resolvers(lab)
+        with lab_capture.Uplinks([tunnel, "ra0", LINK, lab.VM_CARD]) as wire:
+            resolvers.expect(known, {"vpn"}, "198.51.100.77")
+            for name in (unknown, "printer", "nas"):
+                started = time.monotonic()
+                answer, seen = resolvers.lookup(name)
+                took = time.monotonic() - started - 0.5  # What lookup() waits for the logs.
+                lab.expect(took < 1, f"{name} took {took:.1f} s: {answer.strip()[:200]}")
+                sides = sorted({side for side, _ in seen})
+                lab.expect(not {"network", "internet"} & set(sides), f"{name} was asked at {sides}")
+                print(f"    {name}: {took:.2f} s, asked at {sides or 'nobody'}: {' '.join(answer.split())[:120]}")
+            time.sleep(1)
+        asked_network = asks_of(wire.packets, servers)
+        lab.expect(not asked_network, f"the network's resolver was sent: {asked_network[:4]}")
+        lab.expect(any(packet.link == tunnel and packet.port == 53 for packet in wire.packets),
+                   "the capture saw no lookup in the tunnel, so it proves nothing")
+        leaked = name_leaks([packet for packet in wire.packets if packet.link != tunnel], set(), set())
+        lab.expect(not leaked, f"lookups left on the uplinks: {leaked[:4]}")
+
+
 def case_plain_resolv_conf(lab, case):
     """Without systemd-resolved behind /etc/resolv.conf there is no DNS to split: Connect is refused,
     the file is left alone, and nothing stays blocked."""
@@ -256,5 +308,6 @@ CASES = {
     "split-dns-full": case_split_dns_full,
     "split-dns-v6": case_split_dns_v6,
     "split-dns-map": case_split_dns_map,
+    "network-resolver": case_network_resolver,
     "plain-resolv-conf": case_plain_resolv_conf,
 }

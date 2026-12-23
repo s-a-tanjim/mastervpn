@@ -267,6 +267,8 @@ pub(super) struct Resolved {
     connection: Connection,
     owner: String,
     pid: u32,
+    /// Whose sockets its lookups come from.
+    pub(super) user: u32,
 }
 
 impl Resolved {
@@ -329,13 +331,16 @@ impl Resolved {
             let bus = zbus::fdo::DBusProxy::new(&connection)
                 .await
                 .map_err(|_| EngineError::DnsUnavailable)?;
+            let name: zbus::names::BusName = owner
+                .as_str()
+                .try_into()
+                .map_err(|_| EngineError::DnsUnavailable)?;
             let pid = bus
-                .get_connection_unix_process_id(
-                    owner
-                        .as_str()
-                        .try_into()
-                        .map_err(|_| EngineError::DnsUnavailable)?,
-                )
+                .get_connection_unix_process_id(name.clone())
+                .await
+                .map_err(|_| EngineError::DnsUnavailable)?;
+            let user = bus
+                .get_connection_unix_user(name)
                 .await
                 .map_err(|_| EngineError::DnsUnavailable)?;
             same_namespace(pid, "net")?;
@@ -343,6 +348,7 @@ impl Resolved {
                 connection,
                 owner,
                 pid,
+                user,
             })
         })
         .await

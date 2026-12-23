@@ -199,6 +199,8 @@ async fn an_ipv6_only_link_has_the_selected_ipv4_refused_on_it_until_a_retry() {
     let (_, blocked) = host.backend.applied_routes.clone().unwrap();
     assert!(!blocked.is_empty() && blocked.iter().all(|route| route.addr().is_ipv4()));
     let recorded = host.journal.record().unwrap().guard.clone();
+    let guard = serde_json::to_value(&recorded).unwrap();
+    assert_eq!(guard["resolverUser"], 989);
     let recorded = serde_json::to_value(recorded).unwrap();
     assert_eq!(recorded["uncarried"], serde_json::json!(blocked));
     // The next server may carry IPv4.

@@ -60,6 +60,21 @@ class Lookups(unittest.TestCase):
                 self.assertEqual(split_dns.name_leaks(fine | {leak}, {NETWORK}, {split_dns.RULED}), [leak])
 
 
+    def test_the_networks_resolver_is_asked_on_no_link(self):
+        fine = {Packet("mvpn0123456789a", "10.200.0.2", "udp", 53, split_dns.HOME), Packet("rd0", NETWORK, "tcp", 80, "")}
+        self.assertEqual(split_dns.asks_of(fine, [NETWORK, split_dns.NETWORK6]), [])
+        for leak in (Packet("mvpn0123456789a", NETWORK, "tcp", 53, ""), Packet("rd0", split_dns.NETWORK6, "udp", 853, "?")):
+            with self.subTest(leak=leak):
+                self.assertEqual(split_dns.asks_of(fine | {leak}, [NETWORK, split_dns.NETWORK6]), [leak])
+
+    def test_a_host_is_known_for_a_while(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hosts = Path(directory, "hosts")
+            hosts.write_text("192.0.2.1 a.example\n")
+            with split_dns.known_host(mock.Mock(PEER=Path(directory)), "198.51.100.77", "nas.example"):
+                self.assertEqual(hosts.read_text(), "192.0.2.1 a.example\n198.51.100.77 nas.example\n")
+            self.assertEqual(hosts.read_text(), "192.0.2.1 a.example\n")
+
     def test_a_resolver_the_tunnel_carries_is_asked_on_the_uplink(self):
         for device, outside in (("rd0", False), ("mvpp0123456789a", True)):
             asked = []

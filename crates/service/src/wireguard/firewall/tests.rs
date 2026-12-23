@@ -19,6 +19,7 @@ fn policy() -> GuardPolicy {
         app_rules: None,
         tunnel_addresses: vec!["10.8.0.2".parse().unwrap()],
         uncarried: Vec::new(),
+        resolver_user: None,
         wireguard_link: None,
     }
 }
@@ -537,11 +538,14 @@ fn passes(
                         }
                         ("udp", "dport") => packet.udp_port != 0 && right == packet.udp_port,
                         ("tcp", "dport") => packet.tcp_port != 0 && right == packet.tcp_port,
+                        // Every query here comes from a port of a program's.
+                        ("udp", "sport") => (packet.udp_port != 0) != (condition["op"] == "!="),
+                        ("tcp", "sport") => (packet.tcp_port != 0) != (condition["op"] == "!="),
                         ("ip6", "hoplimit") | ("icmpv6", "type") => false,
                         _ => panic!("Unexpected payload match"),
                     }
                 };
-                matched &= matches;
+                matched &= matches == (condition["op"] == "==");
             } else if matched && statement.get("accept").is_some() {
                 return true;
             } else if matched
@@ -2794,6 +2798,7 @@ fn the_largest_guard_can_be_listed_and_released() {
     });
     policy.dns = Some(serde_json::from_value(json!({"servers": dns(0x2000)})).unwrap());
     policy.domains.as_mut().unwrap().split = true;
+    policy.resolver_user = Some(u32::MAX);
     let vpns = (0..MAX_FOUND as u32)
         .map(|n| OtherVpn {
             index: u32::MAX - n,
@@ -3412,6 +3417,7 @@ fn refused_to(
         uid: Some(1000),
         reqid: None,
         forwarded: false,
+        from: SENDS_FROM,
     };
     verdict(policy, id, index, SOURCE_CHAIN, &packet, interface)?
         .get("reject")
@@ -3426,6 +3432,9 @@ const OWN_ADDRESSES: [&str; 4] = [
     "2001:db8::20",
 ];
 
+/// The port a program's sockets send from.
+const SENDS_FROM: u16 = 40000;
+
 /// A packet this computer sends or forwards.
 #[derive(Clone, Debug)]
 struct Sent {
@@ -3439,6 +3448,8 @@ struct Sent {
     /// The security association that will encrypt it.
     reqid: Option<u32>,
     forwarded: bool,
+    /// Its source port, where it has ports.
+    from: u16,
 }
 
 /// The statement that ends `chain` for the packet, which the hook sees on
@@ -3506,6 +3517,13 @@ fn verdict(
                 (family, "daddr") => destination(right, family),
                 ("udp", "dport") => packet.protocol == UDP && right == packet.port,
                 ("tcp", "dport") => packet.protocol == TCP && right == packet.port,
+                // Naming a protocol's field also matches the protocol.
+                (protocol @ ("udp" | "tcp"), "sport") => {
+                    if packet.protocol != if protocol == "udp" { UDP } else { TCP } {
+                        return false;
+                    }
+                    right == packet.from
+                }
                 ("ip6", "hoplimit") | ("icmpv6", "type") => false,
                 other => panic!("Unexpected payload match {other:?}"),
             }
@@ -3553,6 +3571,7 @@ fn nothing_is_refused_to_an_address_that_is_not_this_computers() {
                     uid: Some(1000),
                     reqid: None,
                     forwarded: false,
+                    from: SENDS_FROM,
                 };
                 let what = format!("{engine} {source} {protocol}/{port}");
                 let ends = |index, chain, interface| {
@@ -3581,6 +3600,168 @@ fn nothing_is_refused_to_an_address_that_is_not_this_computers() {
             }
         }
     }
+}
+
+/// The user systemd-resolved has in these tests.
+const RESOLVER: u32 = 989;
+
+/// Each engine's guard with the VPN's resolvers and systemd-resolved's user.
+fn with_resolver(id: Uuid, selected: &RoutePlan) -> Vec<(&'static str, GuardPolicy, Vec<Sent>)> {
+    let dns = json!({"servers": ["10.8.0.53", "2001:db8:8::53"]});
+    let mut engines = engines(id, selected);
+    for (_, policy, _) in &mut engines {
+        *policy = addressed(policy.clone(), &["10.8.0.2/32", "2001:db8:8::2/128"])
+            .with_dns(serde_json::from_value(dns.clone()).unwrap())
+            .unwrap()
+            .with_resolver_user(Some(RESOLVER))
+            .unwrap();
+    }
+    engines
+}
+
+fn asks(user: u32, server: &str, protocol: u8, port: u16, interface: u32) -> Sent {
+    let source = match (server.contains(':'), interface) {
+        (false, 42) => "10.8.0.2",
+        (true, 42) => "2001:db8:8::2",
+        (false, _) => "198.51.100.20",
+        (true, _) => "2001:db8::20",
+    };
+    Sent {
+        source: source.parse().unwrap(),
+        destination: Some(server.parse().unwrap()),
+        protocol,
+        port,
+        mark: 0,
+        uid: Some(user),
+        reqid: None,
+        forwarded: false,
+        from: SENDS_FROM,
+    }
+}
+
+/// A resolver that a local network names is refused to systemd-resolved at
+/// once wherever the routes lead, and dropped behind that.
+#[test]
+fn systemd_resolved_asks_only_the_tunnels_resolvers() {
+    const UDP: u8 = 17;
+    let id = Uuid::new_v4();
+    let reset = Some(json!({"reject": {"type": "tcp reset"}}));
+    let error = Some(json!({"reject": {"type": "icmpx", "expr": PORT_UNREACHABLE}}));
+    for selected in [
+        &["0.0.0.0/0", "::/0"][..],
+        &["10.8.0.0/16", "2001:db8:8::/48"],
+    ] {
+        let selected: Vec<IpNet> = selected.iter().map(|net| net.parse().unwrap()).collect();
+        let selected = RoutePlan::from_destinations(&selected).unwrap();
+        for (engine, policy, _) in with_resolver(id, &selected) {
+            // On the network, on the Internet, and link-local.
+            for server in ["198.51.100.1", "203.0.113.53", "2001:db8:9::53", "fe80::1"] {
+                // 443: a network can announce a resolver's port as well.
+                for (protocol, port) in [(UDP, 53), (UDP, 853), (TCP, 53), (TCP, 853), (TCP, 443)] {
+                    for (index, interface) in [(Some(42), 42), (Some(42), 2), (None, 2)] {
+                        let what = format!("{engine} {server} {protocol}/{port} {interface}");
+                        let query = asks(RESOLVER, server, protocol, port, interface);
+                        let end = |chain| verdict(&policy, id, index, chain, &query, interface);
+                        let refusal = if protocol == TCP { &reset } else { &error };
+                        assert_eq!(end(LOCAL_CHAIN), *refusal, "{what}");
+                        assert_eq!(end(CHAIN), Some(json!({"drop": null})), "{what}");
+                    }
+                }
+                // Any other program's own query goes where the routes lead.
+                let query = asks(1000, server, TCP, 53, 42);
+                assert!(leaves(&policy, id, &query, 42, 42), "{engine} {server}");
+                assert!(!leaves(&policy, id, &asks(1000, server, TCP, 53, 2), 2, 2));
+            }
+            // Also when the network names the same address.
+            for server in ["10.8.0.53", "2001:db8:8::53"] {
+                for protocol in [UDP, TCP] {
+                    let query = asks(RESOLVER, server, protocol, 53, 42);
+                    assert!(leaves(&policy, id, &query, 42, 42), "{engine} {server}");
+                    let query = asks(RESOLVER, server, protocol, 53, 2);
+                    assert!(!leaves(&policy, id, &query, 2, 2), "{engine} {server}");
+                }
+            }
+        }
+    }
+}
+
+/// A packet that encrypts one of systemd-resolved's can still name its socket.
+#[test]
+fn what_carries_a_lookup_is_no_lookup() {
+    let id = Uuid::new_v4();
+    let everything =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    for (engine, policy, packets) in with_resolver(id, &everything) {
+        for mut packet in packets.into_iter() {
+            assert!(leaves(&policy, id, &packet, 42, 2), "{engine} {packet:?}");
+            if packet.uid.is_none() {
+                packet.uid = Some(RESOLVER);
+                assert!(leaves(&policy, id, &packet, 42, 2), "{engine} {packet:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn systemd_resolveds_answers_leave_and_it_asks_the_forwarder_alone() {
+    const UDP: u8 = 17;
+    let id = Uuid::new_v4();
+    let policy = domain_policy(&["10.8.0.0/16"])
+        .with_resolver_user(Some(RESOLVER))
+        .unwrap();
+    let policy = addressed(policy, &["10.8.0.2/32"]);
+    let resolvers = policy.dns().unwrap().servers().to_vec();
+    for server in resolvers {
+        let query = asks(RESOLVER, &server.to_string(), UDP, 53, 42);
+        assert!(!leaves(&policy, id, &query, 42, 42));
+        // The forwarder's own sockets are root's.
+        let query = asks(0, &server.to_string(), UDP, 53, 42);
+        assert!(leaves(&policy, id, &query, 42, 42));
+    }
+    let listen = policy.domains().unwrap().listen().to_string();
+    assert!(leaves(
+        &policy,
+        id,
+        &asks(RESOLVER, &listen, UDP, 53, 1),
+        1,
+        1
+    ));
+    // `DNSStubListenerExtra=` serves containers.
+    let answer = Sent {
+        from: 53,
+        ..asks(RESOLVER, "198.51.100.7", UDP, 41000, 2)
+    };
+    assert!(leaves(&policy, id, &answer, 2, 2));
+}
+
+#[tokio::test]
+async fn the_resolvers_rules_verify_and_older_journals_keep_their_guard() {
+    let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
+    let old = policy().with_dns(dns).unwrap();
+    assert!(old.clone().with_resolver_user(Some(0)).is_err());
+    assert!(
+        !serde_json::to_string(&old)
+            .unwrap()
+            .contains("resolverUser")
+    );
+    let policy = old.clone().with_resolver_user(Some(RESOLVER)).unwrap();
+    let journal = serde_json::to_value(&policy).unwrap();
+    assert_eq!(
+        serde_json::from_value::<GuardPolicy>(journal).unwrap(),
+        policy
+    );
+    let id = Uuid::new_v4();
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.permit(id, &policy, 42).await.unwrap();
+    firewall.verify(id, &policy, Some(42)).await.unwrap();
+    assert!(firewall.verify(id, &old, Some(42)).await.is_err());
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
 }
 
 /// Whether the packet leaves by `leaves`, past the chains of both hooks. The
@@ -3622,6 +3803,7 @@ fn engines(id: Uuid, selected: &RoutePlan) -> Vec<(&'static str, GuardPolicy, Ve
         uid,
         reqid: None,
         forwarded: false,
+        from: SENDS_FROM,
     };
     let root = Some(0);
     let ike = [
@@ -3797,6 +3979,7 @@ fn the_tunnels_addresses_and_its_link_keep_to_each_other() {
                 port: 443,
                 mark: 0,
                 uid: (!forwarded).then_some(1000),
+                from: SENDS_FROM,
                 reqid: None,
                 forwarded,
             };
@@ -3832,6 +4015,7 @@ fn the_tunnels_addresses_and_its_link_keep_to_each_other() {
             uid: Some(1000),
             reqid: Some(routing::table_id(id).get()),
             forwarded: true,
+            from: SENDS_FROM,
         };
         assert_eq!(
             leaves(&policy, id, &encrypted, 42, 2),

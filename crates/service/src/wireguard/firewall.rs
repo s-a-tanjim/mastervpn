@@ -131,6 +131,10 @@ pub(super) struct GuardPolicy {
     /// whose sessions had unreachable routes instead.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     uncarried: Vec<IpNet>,
+    /// The user systemd-resolved runs as, whose own lookups reach the session's
+    /// resolvers alone (see `resolver_rules`). Absent in older journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolver_user: Option<u32>,
     /// The WireGuard interface's name. Every retry has a new one, so the
     /// journal keeps it apart from the guard.
     #[serde(skip)]
@@ -362,6 +366,7 @@ impl GuardPolicy {
             app_rules: None,
             tunnel_addresses: Vec::new(),
             uncarried: routing::uncarried_ipv4(plan),
+            resolver_user: None,
             wireguard_link: None,
         };
         policy.validate()?;
@@ -385,6 +390,7 @@ impl GuardPolicy {
             app_rules: None,
             tunnel_addresses: Vec::new(),
             uncarried: Vec::new(),
+            resolver_user: None,
             wireguard_link: None,
         };
         policy.validate()?;
@@ -417,6 +423,7 @@ impl GuardPolicy {
             app_rules: None,
             tunnel_addresses: Vec::new(),
             uncarried: Vec::new(),
+            resolver_user: None,
             wireguard_link: None,
         };
         policy.validate()?;
@@ -498,6 +505,14 @@ impl GuardPolicy {
     /// Sets the user's apps apart; `None` for none.
     pub fn with_app_rules(mut self, rules: Option<AppRules>) -> Result<Self, EngineError> {
         self.app_rules = rules;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Keeps the lookups of the system's resolver, which runs as `user`, to
+    /// the session's resolvers.
+    pub fn with_resolver_user(mut self, user: Option<u32>) -> Result<Self, EngineError> {
+        self.resolver_user = user;
         self.validate()?;
         Ok(self)
     }
@@ -643,6 +658,10 @@ impl GuardPolicy {
         {
             return Err(EngineError::InvalidConfiguration);
         }
+        // The service's own sockets are root's.
+        if self.resolver_user == Some(0) {
+            return Err(EngineError::InvalidConfiguration);
+        }
         if self.app_rules.as_ref().is_some_and(|rules| !rules.valid()) {
             return Err(EngineError::InvalidConfiguration);
         }
@@ -746,6 +765,13 @@ impl GuardPolicy {
                 ],
             );
         }
+        for (refused, mut expressions) in self.resolver_rules(id, index) {
+            expressions.push(match refused {
+                Some(_) => json!({"drop": null}),
+                None => json!({"accept": null}),
+            });
+            rule("resolver", expressions);
+        }
         if let Some(index) = index {
             if self.app_mode() == Some(AppMode::Direct) {
                 rule(
@@ -764,10 +790,7 @@ impl GuardPolicy {
                 dropped.extend([json!({"counter": UNCARRIED_DROPPED}), json!({"drop": null})]);
                 rule("uncarried", dropped);
             }
-            let mut expressions = vec![equal(meta("oif"), json!(index))];
-            if let Some(link) = self.link_name(id) {
-                expressions.push(equal(meta("oifname"), json!(link)));
-            }
+            let mut expressions = self.on_tunnel(id, index);
             for server in self.resolvers_in_other_vpns() {
                 let mut to_server = expressions.clone();
                 to_server.push(equal(
@@ -972,6 +995,15 @@ impl GuardPolicy {
                 .filter(|helper| !matches!(helper, HelperTransport::L2tp(_)))
                 .map(move |helper| helper.packets(id)),
         )
+    }
+
+    /// Matches on the tunnel's link.
+    fn on_tunnel(&self, id: Uuid, index: u32) -> Vec<Value> {
+        let mut matches = vec![equal(meta("oif"), json!(index))];
+        if let Some(link) = self.link_name(id) {
+            matches.push(equal(meta("oifname"), json!(link)));
+        }
+        matches
     }
 
     fn l2tp(&self) -> impl Iterator<Item = &HelperTransport> {
@@ -1623,6 +1655,46 @@ impl GuardPolicy {
         sets
     }
 
+    /// systemd-resolved also asks the resolvers that other links and its own
+    /// configuration name, and over TCP it lets the routes choose the link: a
+    /// local network could name one that is reached through the tunnel, learn
+    /// what is looked up and answer first. So its lookups pass only to the
+    /// tunnel's resolvers, and to none while the forwarder, on loopback, is the
+    /// only one its link has. Whatever the port, which a network can choose
+    /// too (RFC 9463).
+    ///
+    /// Matches for the rules of the egress chain and of `local_dns`: without a
+    /// protocol what passes, then with one what does not. The transports pass
+    /// before: a packet that encrypts another can still name its socket.
+    fn resolver_rules(&self, id: Uuid, index: Option<u32>) -> Vec<(Option<&str>, Vec<Value>)> {
+        let Some(user) = self.resolver_user else {
+            return Vec::new();
+        };
+        let resolver = || equal(meta("skuid"), json!(user));
+        let mut rules = Vec::new();
+        if let (Some(index), Some(dns), None) = (index, &self.dns, &self.domains) {
+            for server in dns.servers() {
+                let family = if server.is_ipv4() { "ip" } else { "ip6" };
+                for protocol in ["udp", "tcp"] {
+                    let mut lookup = vec![resolver()];
+                    lookup.extend(self.on_tunnel(id, index));
+                    lookup.push(equal(payload(family, "daddr"), json!(server.to_string())));
+                    lookup.push(equal(payload(protocol, "dport"), json!(53)));
+                    rules.push((None, lookup));
+                }
+            }
+        }
+        for protocol in ["udp", "tcp"] {
+            let mut rest = vec![resolver()];
+            // Its answers to others, which `DNS_PORTS` still bounds.
+            for port in [53, 5353, 5355] {
+                rest.push(differs(payload(protocol, "sport"), json!(port)));
+            }
+            rules.push((Some(protocol), rest));
+        }
+        rules
+    }
+
     /// The same exceptions as the egress chain, then a refusal for every DNS
     /// port that chain drops. It only answers sooner: whatever it refuses,
     /// postrouting would drop, and does when the source is not this computer's
@@ -1643,6 +1715,23 @@ impl GuardPolicy {
             "loopback",
             vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
         );
+        if self.resolver_user.is_some() {
+            let l2tp = self.l2tp().map(|helper| helper.packets(id));
+            for mut packets in self.transports(id).chain(l2tp) {
+                packets.push(json!({"accept": null}));
+                rule("transport", packets);
+            }
+        }
+        for (refused, mut expressions) in self.resolver_rules(id, index) {
+            match refused {
+                Some(protocol) => {
+                    expressions.insert(0, local_source());
+                    expressions.push(refusal(protocol, 53));
+                }
+                None => expressions.push(json!({"accept": null})),
+            }
+            rule("resolver", expressions);
+        }
         let endpoints = self.endpoints.iter().map(|endpoint| {
             let mark = equal(meta("mark"), json!(routing::table_id(id).get()));
             (mark, endpoint.ip(), endpoint.port())
@@ -1670,10 +1759,7 @@ impl GuardPolicy {
             );
         }
         if let Some(index) = index {
-            let mut expressions = vec![equal(meta("oif"), json!(index))];
-            if let Some(link) = self.link_name(id) {
-                expressions.push(equal(meta("oifname"), json!(link)));
-            }
+            let mut expressions = self.on_tunnel(id, index);
             expressions.push(json!({"accept": null}));
             rule("tunnel", expressions);
         }

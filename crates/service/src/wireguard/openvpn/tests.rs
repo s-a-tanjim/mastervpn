@@ -275,6 +275,7 @@ async fn startup_stages_preserve_session_ownership_and_never_start_before_verifi
         serde_json::from_slice(&std::fs::read(directory.path.join("device.json")).unwrap())
             .unwrap();
     assert_eq!(record["session"]["sessionId"], session.to_string());
+    assert_eq!(record["guard"]["resolverUser"], 989);
     assert_eq!(host.start().await, Err(EngineError::FirewallVerification));
     assert_eq!(observed.borrow().starts, 0);
     host.arm().await.unwrap();

@@ -17,6 +17,8 @@ async fn connection_verification_rejects_link_route_address_dns_and_guard_change
         .await
         .unwrap();
     assert!(!device.verify(&config, &routes).await.unwrap().established());
+    let guard = serde_json::to_value(&device.guard).unwrap();
+    assert_eq!(guard["resolverUser"], 989);
     for stage in [
         "verify_addresses",
         "verify_routes",
@@ -314,6 +316,9 @@ impl Backend for FakeBackend {
             return Err(EngineError::TailscaleExitNode);
         }
         Ok(Vec::new())
+    }
+    async fn resolver_user(&mut self) -> Result<Option<u32>, EngineError> {
+        Ok(Some(989))
     }
     async fn verify_addresses(
         &mut self,
