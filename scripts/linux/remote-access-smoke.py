@@ -864,6 +864,67 @@ def case_neighbour(case):
         print(f"    {', '.join(addresses.values())} on {link}: silent to the neighbour")
 
 
+def stale_senders(source, page):
+    """Sockets on the uplink's address: a TCP connection to `page`'s host and a UDP socket."""
+    family = socket.AF_INET6 if ":" in source else socket.AF_INET
+    stream = socket.create_connection((page, 80), 5, (source, 0))
+    datagram = socket.socket(family, socket.SOCK_DGRAM)
+    datagram.bind((source, 0))
+    datagram.connect((page, 9))
+    datagram.settimeout(2)
+    return stream, datagram
+
+
+def ends_at_once(action):
+    """Whether the system refuses `action` within two seconds."""
+    started = time.monotonic()
+    try:
+        action()
+    except (ConnectionError, PermissionError):
+        return time.monotonic() - started < 2
+    except TimeoutError:
+        pass
+    return False
+
+
+def case_uplink_source(case):
+    """Sockets on the uplink's own address, from before the session and made during it, are refused at
+    once instead of telling the VPN's side that address; new connections use the tunnel's."""
+    pages = {4: "203.0.113.10", **({6: "2001:db8:113::10"} if case in IPV6 else {})}
+    sources = {version: NEIGHBOURS[version][1] for version in pages}
+    before = {version: stale_senders(sources[version], page) for version, page in pages.items()}
+    try:
+        with session(case, everything()):
+            link, _ = tunnel_link()
+            capture = subprocess.Popen(["tcpdump", "-nn", "-l", "-Q", "out", "-i", link, "ip or ip6"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            try:
+                time.sleep(1)
+                for version, page in pages.items():
+                    source, (stream, datagram) = sources[version], before[version]
+                    # The refusal of the first packet is what the next call reports.
+                    expect(ends_at_once(lambda: (stream.sendall(b"GET / HTTP/1.0\r\n\r\n"), stream.recv(100))),
+                           f"the connection from {source} went on")
+                    expect(ends_at_once(lambda: (datagram.send(b"stale"), datagram.recv(100))), f"the UDP socket on {source} went on")
+                    expect(ends_at_once(lambda: socket.create_connection((page, 80), 5, (source, 0))), f"{source} connected during the session")
+                expect(fetch(INTERNET) == TUNNEL_EXIT, "not through the tunnel")
+                if case in IPV6:
+                    expect(fetch(INTERNET6) == TUNNEL_EXIT6, "IPv6 is not through the tunnel")
+                time.sleep(1)
+            finally:
+                capture.terminate()
+                lines = capture.communicate()[0].splitlines()
+        # tcpdump -nn: "TIME IP SOURCE.PORT > ADDRESS.PORT: ...".
+        senders = [line.split()[2] for line in lines if len(line.split()) > 3]
+        expect(any(".80:" in line for line in lines), "the capture saw nothing in the tunnel, so it proves nothing")
+        stale = [sender for sender in senders if sender.rpartition(".")[0] in sources.values()]
+        expect(not stale, f"sent into the tunnel from the uplink's address: {stale[:4]}")
+    finally:
+        for sockets in before.values():
+            for held in sockets:
+                held.close()
+
+
 LAB = sys.modules[__name__]
 CASES = {
     "connect": case_connect,
@@ -884,6 +945,7 @@ CASES = {
     "leak": case_leak,
     "far-server": case_far_server,
     "neighbour": case_neighbour,
+    "uplink-source": case_uplink_source,
     **split_dns_cases.CASES,
     **router_cases.CASES,
     **openconnect_cases.CASES,

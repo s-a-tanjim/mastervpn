@@ -54,6 +54,22 @@ class Lookups(unittest.TestCase):
                 self.assertEqual(split_dns.name_leaks(fine | {leak}, {NETWORK}, {split_dns.RULED}), [leak])
 
 
+    def test_a_resolver_the_tunnel_carries_is_asked_on_the_uplink(self):
+        for device, outside in (("rd0", False), ("mvpp0123456789a", True)):
+            asked = []
+
+            def sh(*command, **_):
+                asked.append(command)
+                return json.dumps([{"dev": device}]) if command[0] == "ip" else ""
+
+            split_dns.expect_programs_blocked(mock.Mock(sh=sh), NETWORK)
+            probes = [command for command in asked if "query" in command]
+            with self.subTest(device=device):
+                self.assertEqual(len(probes), 8)
+                self.assertEqual({("--interface", split_dns.LINK) == command[-3:-1] or ("--interface", split_dns.LINK) == command[-2:]
+                                  for command in probes}, {outside})
+
+
 class Profiles(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

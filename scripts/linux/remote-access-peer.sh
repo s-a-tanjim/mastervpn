@@ -627,7 +627,8 @@ OVPN
     in_srv openvpn --config "$dir/openvpn.conf" --daemon
     for _ in $(seq 30); do grep -q 'Initialization Sequence Completed' "$dir/openvpn.log" 2>/dev/null && break; sleep 1; done
     in_srv ip route replace 10.205.0.0/24 dev ovpn0 src 10.200.0.2
-    [[ $mode != ns ]] || in_srv ip -6 route replace fdc0:205::/64 dev ovpn0 src fdc0:200::2
+    # Ahead of the route the address of ovpn0 brings (metric 256), which IPv6 keeps beside this one.
+    [[ $mode != ns ]] || in_srv ip -6 route replace fdc0:205::/64 dev ovpn0 src fdc0:200::2 metric 100
     # The client's profile: the password or the challenge user signs in with it.
     printf 'client\ndev tun\nproto udp\nremote %s 1194\nnobind\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\nauth-user-pass\n<ca>\n%s\n</ca>\n' \
       "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"

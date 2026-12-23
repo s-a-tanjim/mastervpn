@@ -30,6 +30,7 @@ const MARK_CHAIN: &str = "mark_helpers";
 const APP_CHAIN: &str = "app_flows";
 /// The GRE protocol number, which PPTP's data channel uses.
 const GRE: u8 = 47;
+const TCP: u8 = 6;
 /// Answers this host's own off-tunnel DNS at once (see `reject_local_dns`).
 const LOCAL_CHAIN: &str = "local_dns";
 /// Count this computer's traffic outside the tunnel (see `accounting`).
@@ -38,6 +39,8 @@ const RECEIVED_CHAIN: &str = "count_received";
 /// Only the tunnel delivers to the tunnel's address (see `tunnel_address`).
 const ADDRESS_CHAIN: &str = "tunnel_address";
 const ARP_CHAIN: &str = "tunnel_address_arp";
+/// Only the tunnel's address sends into the tunnel (see `tunnel_source`).
+const SOURCE_CHAIN: &str = "tunnel_source";
 const MAX_TUNNEL_ADDRESSES: usize = 64;
 const INET: &str = "inet";
 const ARP: &str = "arp";
@@ -49,6 +52,10 @@ const DIRECT_SENT: &str = "direct_sent";
 const DIRECT_RECEIVED: &str = "direct_received";
 const TRANSPORT_SENT: &str = "transport_sent";
 const TRANSPORT_RECEIVED: &str = "transport_received";
+/// What the tunnel's address and source chains turned away, for diagnosis.
+const ARRIVALS_DROPPED: &str = "arrivals_dropped";
+const REQUESTS_DROPPED: &str = "requests_dropped";
+const SOURCES_REFUSED: &str = "sources_refused";
 const COUNTERS: [&str; 4] = [
     DIRECT_SENT,
     DIRECT_RECEIVED,
@@ -107,6 +114,10 @@ pub(super) struct GuardPolicy {
     /// once the server assigned them. Absent in older journals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tunnel_addresses: Vec<IpAddr>,
+    /// The WireGuard interface's name. Every retry has a new one, so the
+    /// journal keeps it apart from the guard.
+    #[serde(skip)]
+    wireguard_link: Option<String>,
 }
 
 /// What a remote-access session adds to the guard.
@@ -320,6 +331,7 @@ impl GuardPolicy {
             sign_in: false,
             app_rules: None,
             tunnel_addresses: Vec::new(),
+            wireguard_link: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -341,6 +353,7 @@ impl GuardPolicy {
             sign_in: false,
             app_rules: None,
             tunnel_addresses: Vec::new(),
+            wireguard_link: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -371,6 +384,7 @@ impl GuardPolicy {
             sign_in: false,
             app_rules: None,
             tunnel_addresses: Vec::new(),
+            wireguard_link: None,
         };
         policy.validate()?;
         Ok(policy)
@@ -401,14 +415,20 @@ impl GuardPolicy {
         self.is_openvpn() || self.remote.is_some()
     }
 
-    /// The tunnel's expected interface name, when the guard checks it.
+    pub fn on_wireguard_link(mut self, name: &str) -> Self {
+        self.wireguard_link = Some(name.to_owned());
+        self
+    }
+
+    /// The tunnel's interface name. The guard matches it beside the index,
+    /// which another link may take once the tunnel's is gone.
     fn link_name(&self, id: Uuid) -> Option<String> {
         if let Some(remote) = &self.remote {
             Some(remote.link.clone())
         } else if self.is_openvpn() {
             Some(super::openvpn::tun_name(id))
         } else {
-            None
+            self.wireguard_link.clone()
         }
     }
 
@@ -898,6 +918,9 @@ impl GuardPolicy {
         // any tunnel exists.
         objects.push(json!({"table": {"family": ARP, "name": table_name(id)}}));
         self.tunnel_address(&mut objects, id, index);
+        if let Some(index) = index {
+            self.tunnel_source(&mut objects, id, index);
+        }
         objects
     }
 
@@ -1003,10 +1026,11 @@ impl GuardPolicy {
             &[]
         };
         let table = table_name(id);
-        let mut protect = |family, chain, hook, priority, destinations: Vec<Value>| {
+        let mut protect = |family, chain, hook, priority, counter, destinations: Vec<Value>| {
             if destinations.is_empty() {
                 return;
             }
+            objects.push(json!({"counter": {"family": family, "table": table, "name": counter}}));
             objects.push(
                 json!({"chain": {"family": family, "table": table, "name": chain,
                     "type": "filter", "hook": hook, "prio": priority, "policy": "accept"}}),
@@ -1016,6 +1040,7 @@ impl GuardPolicy {
                 // Nothing arrives on the sign-in window's link.
                 expressions.extend(index.map(|index| differs(meta("iif"), json!(index))));
                 expressions.push(destination);
+                expressions.push(json!({"counter": counter}));
                 expressions.push(json!({"drop": null}));
                 objects.push(json!({"rule": {
                     "family": family, "table": table, "chain": chain,
@@ -1034,8 +1059,64 @@ impl GuardPolicy {
             .filter(|address| address.is_ipv4())
             .map(|address| to(payload("arp", "daddr ip"), address));
         // Before connection tracking, which is at -200.
-        protect(INET, ADDRESS_CHAIN, "prerouting", -300, packets.collect());
-        protect(ARP, ARP_CHAIN, "input", 0, requests.collect());
+        protect(
+            INET,
+            ADDRESS_CHAIN,
+            "prerouting",
+            -300,
+            ARRIVALS_DROPPED,
+            packets.collect(),
+        );
+        protect(
+            ARP,
+            ARP_CHAIN,
+            "input",
+            0,
+            REQUESTS_DROPPED,
+            requests.collect(),
+        );
+    }
+
+    /// Refuses what this computer sends into the tunnel from another address
+    /// than the tunnel's. A socket bound to the uplink's address, or connected
+    /// before the tunnel was up, follows the routes into it and would tell the
+    /// VPN server that address; the answers could not come back anyway. The
+    /// refusal ends such a connection at once, and its program makes a new one.
+    ///
+    /// In output, where a packet can be refused and not only dropped, and which
+    /// no forwarded packet passes: those of containers and virtual machines get
+    /// their source later, or keep their own.
+    fn tunnel_source(&self, objects: &mut Vec<Value>, id: Uuid, index: u32) {
+        let table = table_name(id);
+        objects.push(json!({"counter": {"family": INET, "table": table, "name": SOURCES_REFUSED}}));
+        objects.push(
+            json!({"chain": {"family": INET, "table": table, "name": SOURCE_CHAIN,
+                "type": "filter", "hook": "output", "prio": 300, "policy": "accept"}}),
+        );
+        let allowed = self.tunnel_addresses.iter().map(|address| {
+            let family = if address.is_ipv4() { "ip" } else { "ip6" };
+            vec![
+                equal(payload(family, "saddr"), json!(address.to_string())),
+                json!({"accept": null}),
+            ]
+        });
+        let counted = json!({"counter": SOURCES_REFUSED});
+        let refused = [
+            vec![
+                equal(meta("l4proto"), json!(TCP)),
+                counted.clone(),
+                tcp_reset(),
+            ],
+            vec![counted, port_unreachable()],
+        ];
+        for expressions in allowed.chain(refused) {
+            let mut expr = vec![equal(meta("oif"), json!(index))];
+            expr.extend(expressions);
+            objects.push(json!({"rule": {
+                "family": INET, "table": table, "chain": SOURCE_CHAIN,
+                "comment": format!("mastervpn:{id}:tunnel-source"), "expr": expr
+            }}));
+        }
     }
 
     /// Mark helper transports early in output, so routing sends them off
@@ -1569,9 +1650,17 @@ const PORT_UNREACHABLE: u8 = 1;
 /// systemd-resolved tries 24 times over TCP. A reset ends each try at once.
 fn refusal(protocol: &str, port: u16) -> Value {
     match (protocol, port) {
-        ("tcp", 53 | 853) => json!({"reject": {"type": "tcp reset"}}),
-        _ => json!({"reject": {"type": "icmpx", "expr": PORT_UNREACHABLE}}),
+        ("tcp", 53 | 853) => tcp_reset(),
+        _ => port_unreachable(),
     }
+}
+
+fn tcp_reset() -> Value {
+    json!({"reject": {"type": "tcp reset"}})
+}
+
+fn port_unreachable() -> Value {
+    json!({"reject": {"type": "icmpx", "expr": PORT_UNREACHABLE}})
 }
 
 /// Resolver traffic the guard keeps off the uplink: classic DNS, DNS over TLS,
@@ -1729,13 +1818,13 @@ impl<N: Nft> Firewall<N> {
             .into_iter()
             .filter(|object| object.get("flowtable").is_some())
             .collect::<Vec<_>>();
+        let mut links = Vec::new();
         for family in self.existing(&name, cancellable).await? {
-            match self
-                .nft
-                .list(Listing::Table(family, &name), cancellable)
-                .await
-            {
-                Ok(bytes) => objects.extend(Snapshot::read(&bytes)?.objects),
+            match self.table(family, &name, cancellable).await {
+                Ok(table) => {
+                    objects.extend(table.objects);
+                    links.extend(table.links);
+                }
                 // Deleted between the two reads: absent, unless it still exists.
                 Err(error) => {
                     if self.existing(&name, cancellable).await?.contains(&family) {
@@ -1744,7 +1833,36 @@ impl<N: Nft> Firewall<N> {
                 }
             }
         }
-        Ok(Snapshot { objects })
+        Ok(Snapshot { objects, links })
+    }
+
+    /// One table, with the interfaces nft names turned into the indices its
+    /// rules hold. The names are looked up after nft listed them. When a link
+    /// has gone in between, the table is listed again, now with that link's
+    /// number: a tunnel that ends is no change to the guard. A name still
+    /// unknown stays, and matches no rule of ours.
+    async fn table(
+        &self,
+        family: &'static str,
+        name: &str,
+        cancellable: bool,
+    ) -> Result<Snapshot, EngineError> {
+        let mut table = Snapshot::read(
+            &self
+                .nft
+                .list(Listing::Table(family, name), cancellable)
+                .await?,
+        )?;
+        if table.index_interfaces().is_err() {
+            table = Snapshot::read(
+                &self
+                    .nft
+                    .list(Listing::Table(family, name), cancellable)
+                    .await?,
+            )?;
+            let _ = table.index_interfaces();
+        }
+        Ok(table)
     }
 
     /// The families that have a table `name`.
@@ -1995,6 +2113,8 @@ fn delete_table((family, handle): Table) -> Value {
 
 struct Snapshot {
     objects: Vec<Value>,
+    /// The interfaces the rules name: index and name.
+    links: Vec<(u32, String)>,
 }
 
 impl Snapshot {
@@ -2051,7 +2171,30 @@ impl Snapshot {
         }
         Ok(Self {
             objects: objects.clone(),
+            links: Vec::new(),
         })
+    }
+
+    /// Turns the interface names nft 1.0.x lists for oif/iif, even with -n,
+    /// into indices. An error leaves the unknown name in place.
+    fn index_interfaces(&mut self) -> Result<(), EngineError> {
+        for object in &mut self.objects {
+            let Some(expressions) = object
+                .get_mut("rule")
+                .and_then(|rule| rule.get_mut("expr"))
+                .and_then(Value::as_array_mut)
+            else {
+                continue;
+            };
+            for expression in expressions {
+                normalize_interface_index(expression, |name| {
+                    let index = interface_index(name)?;
+                    self.links.push((index, name.to_owned()));
+                    Some(index)
+                })?;
+            }
+        }
+        Ok(())
     }
 
     fn has_flowtable(&self) -> bool {
@@ -2176,6 +2319,16 @@ impl Snapshot {
         index: Option<u32>,
         elements: Option<&DomainElements>,
     ) -> Result<Vec<Table>, EngineError> {
+        // Another link has taken the tunnel's index: its traffic would pass
+        // for the tunnel's.
+        if let (Some(index), Some(link)) = (index, policy.link_name(id))
+            && self
+                .links
+                .iter()
+                .any(|(found, name)| *found == index && *name != link)
+        {
+            return Err(EngineError::FirewallVerification);
+        }
         let mut actual = self.owned(id)?;
         let tables = self.tables(id)?;
         for object in &mut actual {
@@ -2251,13 +2404,6 @@ impl Snapshot {
                         *code = json!(PORT_UNREACHABLE);
                     }
                     normalize_ipsec_policy_number(expression);
-                    normalize_interface_index(expression, |name| {
-                        let name = std::ffi::CString::new(name).ok()?;
-                        // nft 1.0.x renders oif/iif indices as names even with -n.
-                        // SAFETY: the CString is live and NUL terminated.
-                        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-                        (index != 0).then_some(index)
-                    })?;
                 }
             }
         }
@@ -2322,6 +2468,13 @@ fn normalize_ipsec_policy_number(expression: &mut Value) {
     {
         ipsec.remove("spnum");
     }
+}
+
+fn interface_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: the CString is live and NUL terminated.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (index != 0).then_some(index)
 }
 
 fn normalize_interface_index(

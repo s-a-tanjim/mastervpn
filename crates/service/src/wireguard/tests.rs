@@ -37,6 +37,16 @@ async fn connection_verification_rejects_link_route_address_dns_and_guard_change
         );
         device.backend.link = link;
     }
+    // A changed guard is one, whatever became of the link.
+    let link = device.backend.link.clone();
+    device.backend.link_going = true;
+    let permitted = device.backend.guard_state.replace(None);
+    assert_eq!(
+        device.verify(&config, &routes).await,
+        Err(EngineError::FirewallVerification)
+    );
+    device.backend.guard_state = permitted;
+    device.backend.link = link;
     device.backend.link.as_mut().unwrap().up = false;
     assert_eq!(
         device.verify(&config, &routes).await,
@@ -66,6 +76,9 @@ pub(super) struct FakeBackend {
     /// Delete the link when this step runs, then fail it, as a concurrent
     /// `ip link del` would.
     lose_link_at: Option<&'static str>,
+    /// The link goes during the next check of the guard, which finds nothing
+    /// wrong with it.
+    pub(super) link_going: bool,
     pub(super) mtu: Option<u16>,
     /// The request id of the last IPsec flush.
     pub(super) flushed: Option<u32>,
@@ -336,6 +349,9 @@ impl Backend for FakeBackend {
             gate.notified().await;
         }
         self.step("verify_guard")?;
+        if std::mem::take(&mut self.link_going) {
+            self.link = None;
+        }
         if self.guard_state == Some(index) {
             Ok(())
         } else {

@@ -145,6 +145,16 @@ pub enum EngineError {
     IsolationRequired,
 }
 
+/// Whether a check found the guard itself missing or changed.
+fn guard_failed(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::FirewallHelperUnavailable
+            | EngineError::FirewallConflict
+            | EngineError::FirewallVerification
+    )
+}
+
 impl From<crate::other_vpns::Refused> for EngineError {
     fn from(refused: crate::other_vpns::Refused) -> Self {
         match refused {
@@ -320,13 +330,16 @@ impl<B: Backend> Device<B> {
         let index = record.and_then(|record| record.interface_index.map(NonZeroU32::get));
         let creation_attempted = record.is_some();
         let routing = record.is_some_and(|record| record.routing.unwrap_or(false));
-        let guard = record.and_then(|record| record.guard.clone());
+        let name = format!("mvpn{}", &interface_id.simple().to_string()[..11]);
+        let guard = record
+            .and_then(|record| record.guard.clone())
+            .map(|guard| guard.on_wireguard_link(&name));
         let guard_committed = guard.is_some();
         Self {
             backend,
             journal,
             id,
-            name: format!("mvpn{}", &interface_id.simple().to_string()[..11]),
+            name,
             alias: format!("mastervpn:{interface_id}"),
             index,
             creation_attempted,
@@ -440,7 +453,9 @@ impl<B: Backend> Device<B> {
             Some(guard) => Some(
                 guard
                     .with_other_vpns(self.backend.pin_other_vpns().await?)?
-                    .with_app_rules(self.backend.app_rules())?,
+                    .with_app_rules(self.backend.app_rules())?
+                    // Until it is compared with the retained guard.
+                    .on_wireguard_link(&self.name),
             ),
             None => None,
         };
@@ -465,7 +480,7 @@ impl<B: Backend> Device<B> {
         self.name = name;
         self.alias = format!("mastervpn:{interface_id}");
         self.routing = routes.is_some();
-        self.guard = guard;
+        self.guard = guard.map(|guard| guard.on_wireguard_link(&self.name));
         if retry {
             self.journal.prepare_retry(interface_id)?;
         } else if let Some(guard) = &self.guard {
@@ -692,14 +707,16 @@ impl<B: Backend> Device<B> {
 
     /// A link deleted while it is being checked takes its routes and DNS with
     /// it; report that as tunnel loss, which the guarded retry handles, rather
-    /// than as a policy fault that ends the session.
+    /// than as a policy fault that ends the session. A changed guard stays one:
+    /// its own check allows for the link.
     async fn verify(
         &mut self,
         config: &WireGuardConfig,
         routes: &RoutePlan,
     ) -> Result<DeviceStats, EngineError> {
         let result = self.verify_policy(config, routes).await;
-        if matches!(&result, Err(error) if !matches!(error, EngineError::NotRunning | EngineError::Cancelled))
+        if matches!(&result, Err(error) if !guard_failed(error)
+            && !matches!(error, EngineError::NotRunning | EngineError::Cancelled))
             && !matches!(self.owned().await, Ok(Some(identity)) if identity.up)
         {
             return Err(EngineError::NotRunning);

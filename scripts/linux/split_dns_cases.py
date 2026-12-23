@@ -100,10 +100,13 @@ class Resolvers:
 
 
 def expect_programs_blocked(lab, *servers):
-    """No program reaches the resolvers outside the tunnel itself, on any port names use."""
+    """No program reaches the resolvers outside the tunnel itself, on any port names use. A resolver
+    whose address the tunnel carries is reached through it, so there the program insists on the link."""
     for server in servers:
+        route = json.loads(lab.sh("ip", "-j", "route", "get", server, check=True))[0]
+        outside = ["--interface", LINK] if route.get("dev", "").startswith("mvp") else []
         for port in lab_capture.NAME_PORTS:
-            for extra in ([], ["--tcp"]):
+            for extra in (outside, [*outside, "--tcp"]):
                 result = lab.sh(sys.executable, str(FIXTURE), "query", server, "--port", str(port), "--blocked", *extra)
                 lab.expect(not result.strip(), f"asking {server} port {port} {extra} was not blocked: {result.strip()[-160:]}")
 

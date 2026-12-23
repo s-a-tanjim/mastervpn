@@ -10,6 +10,7 @@ use super::{
     backend::LinuxBackend,
     domains::DomainState,
     firewall::{Firewall, GuardPolicy, GuardRemote, HelperTransport, UserAddress},
+    guard_failed,
     journal::{ChildRecord, Journal, RemoteRecord, SessionOwner},
     routing::{self, HelperRoute},
 };
@@ -571,12 +572,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
     /// error stands at once, so the guard is blocked without delay.
     async fn helper_failure(&mut self, error: EngineError) -> EngineError {
         const GRACE: Duration = Duration::from_secs(6);
-        if matches!(
-            error,
-            EngineError::FirewallHelperUnavailable
-                | EngineError::FirewallConflict
-                | EngineError::FirewallVerification
-        ) {
+        if guard_failed(&error) {
             return error;
         }
         let deadline = tokio::time::Instant::now() + GRACE;
@@ -615,7 +611,12 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         self.backend
             .verify_guard(self.id, &self.policy, index)
             .await?;
-        self.current()
+        // A link that went meanwhile leaves the guard as it was, but the
+        // tunnel is gone.
+        match index {
+            Some(index) => self.owned(index).await,
+            None => self.current(),
+        }
     }
 
     /// Counters of the link's inner traffic, and of traffic outside it.

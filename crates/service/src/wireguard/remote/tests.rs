@@ -351,6 +351,19 @@ async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed
             assert!(started.elapsed() >= Duration::from_secs(6));
         }
         host.backend.fail_at = None;
+
+        // So does a link that goes while the guard is checked and found intact.
+        host.backend.link_going = true;
+        let error = host.verify().await.unwrap_err();
+        assert!(matches!(error, EngineError::NotRunning));
+        assert!(matches!(failure(error), FailureCode::Transport));
+        // Gone or not, a changed guard is a failed guard.
+        host.backend.add_link(&link);
+        host.backend.link_going = true;
+        host.backend.guard_state = Some(None);
+        let error = host.verify().await.unwrap_err();
+        assert!(matches!(failure(error), FailureCode::ProtectionLost));
+        host.backend.add_link(&link);
         host.reconcile(true).await.unwrap();
     }
 }

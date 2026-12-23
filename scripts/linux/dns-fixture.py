@@ -150,6 +150,8 @@ def probe(args):
     request = os.urandom(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + question(kind)
     with socket.socket(family, socket.SOCK_STREAM if args.tcp else socket.SOCK_DGRAM) as sock:
         sock.settimeout(1)
+        if args.interface:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, args.interface.encode())
         try:
             sock.connect((str(destination), args.port))
             if args.tcp:
@@ -220,6 +222,7 @@ def main():
     query.add_argument("--port", type=int, choices=PORTS, default=53)
     query.add_argument("--tcp", action="store_true")
     query.add_argument("--blocked", action="store_true")
+    query.add_argument("--interface", help="send on this link, whatever the routes say")
     sub.add_parser("self-test")
     args = parser.parse_args()
     if args.command == "serve":

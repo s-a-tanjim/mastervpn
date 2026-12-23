@@ -18,6 +18,7 @@ fn policy() -> GuardPolicy {
         sign_in: false,
         app_rules: None,
         tunnel_addresses: vec!["10.8.0.2".parse().unwrap()],
+        wireguard_link: None,
     }
 }
 
@@ -145,6 +146,32 @@ pub(super) struct FakeNft {
     pub(super) lose_ack: Cell<bool>,
     pub(super) reject: Cell<bool>,
     listings: RefCell<Vec<String>>,
+    /// An index the next listing of a table still shows by the name of its
+    /// link, which is gone by the time the name is looked up.
+    pub(super) link_going: Cell<Option<u32>>,
+}
+
+/// No interface of this name exists.
+const GONE: &str = "mvpp-gone";
+
+/// `objects` as nft lists them while the link `index` is called `name`.
+fn named(mut objects: Vec<Value>, index: u32, name: &str) -> Vec<Value> {
+    for object in &mut objects {
+        let Some(rule) = object.get_mut("rule") else {
+            continue;
+        };
+        let expressions = rule["expr"].as_array_mut().unwrap();
+        for condition in expressions
+            .iter_mut()
+            .filter_map(|expression| expression.get_mut("match"))
+        {
+            let interface = condition["left"] == meta("oif") || condition["left"] == meta("iif");
+            if interface && condition["right"] == index {
+                condition["right"] = json!(name);
+            }
+        }
+    }
+    objects
 }
 
 impl Nft for FakeNft {
@@ -176,7 +203,10 @@ impl Nft for FakeNft {
                     // nft fails for a table that does not exist.
                     return Err(EngineError::FirewallVerification);
                 }
-                kept
+                match self.link_going.take() {
+                    Some(index) => named(kept, index, GONE),
+                    None => kept,
+                }
             }
             Listing::Counters(name) => {
                 if !objects.iter().any(|object| object["table"]["name"] == name) {
@@ -1849,12 +1879,13 @@ fn counting_chains_never_change_a_verdict_and_count_sent_traffic_after_the_guard
                 );
             }
         }
-        // Each counter is declared once and the rules name only those.
+        // Each counter is declared once and the rules name only those. The
+        // chains of the tunnel's address bring their own.
         let declared: Vec<_> = objects
             .iter()
             .filter_map(|object| object["counter"]["name"].as_str())
             .collect();
-        assert_eq!(declared, COUNTERS);
+        assert_eq!(declared[..COUNTERS.len()], COUNTERS);
     }
     // Guards recorded before counting have none, and still verify as such.
     let mut legacy = serde_json::to_value(policy()).unwrap();
@@ -1862,7 +1893,9 @@ fn counting_chains_never_change_a_verdict_and_count_sent_traffic_after_the_guard
     legacy.as_object_mut().unwrap().remove("accounting");
     let legacy: GuardPolicy = serde_json::from_value(legacy).unwrap();
     assert!(legacy.objects(id, Some(42)).iter().all(|object| {
-        object.get("counter").is_none()
+        !COUNTERS
+            .iter()
+            .any(|name| object["counter"]["name"] == *name)
             && object["chain"]["name"] != SENT_CHAIN
             && object["chain"]["name"] != RECEIVED_CHAIN
             && object["rule"]["chain"] != SENT_CHAIN
@@ -1884,6 +1917,9 @@ async fn counters_verify_whatever_they_hold_and_are_read_in_one_listing() {
         (DIRECT_SENT, 1234),
         (TRANSPORT_RECEIVED, 5),
         (TRANSPORT_SENT, 6),
+        (ARRIVALS_DROPPED, 7),
+        (REQUESTS_DROPPED, 8),
+        (SOURCES_REFUSED, 9),
     ];
     for object in firewall.nft.objects.borrow_mut().iter_mut() {
         if let Some(counter) = object.get_mut("counter") {
@@ -3168,7 +3204,7 @@ fn arrives(
         rule["chain"] == chain
             && rule["expr"].as_array().unwrap().iter().all(|statement| {
                 let Some(condition) = statement.get("match") else {
-                    return statement.get("drop").is_some();
+                    return statement.get("drop").is_some() || statement.get("counter").is_some();
                 };
                 let (left, right) = (&condition["left"], &condition["right"]);
                 let equal = if *left == meta("iifname") {
@@ -3191,7 +3227,7 @@ fn addressed(policy: GuardPolicy, addresses: &[&str]) -> GuardPolicy {
 
 fn has_address_chain(objects: &[Value]) -> bool {
     objects.iter().any(|object| {
-        [ADDRESS_CHAIN, ARP_CHAIN]
+        [ADDRESS_CHAIN, ARP_CHAIN, SOURCE_CHAIN]
             .iter()
             .any(|name| object["chain"]["name"] == *name)
     })
@@ -3302,6 +3338,160 @@ fn only_the_tunnel_and_this_computer_reach_the_tunnels_address() {
     }
 }
 
+/// How a packet this computer sends from `source` on `interface` is refused;
+/// `None` when it passes.
+fn refused(
+    policy: &GuardPolicy,
+    id: Uuid,
+    index: Option<u32>,
+    (source, protocol): (&str, u8),
+    interface: u32,
+) -> Option<Value> {
+    let ipv4 = source.parse::<IpAddr>().unwrap().is_ipv4();
+    let field = payload(if ipv4 { "ip" } else { "ip6" }, "saddr");
+    for object in policy.objects(id, index) {
+        let rule = &object["rule"];
+        if rule["chain"] != SOURCE_CHAIN {
+            continue;
+        }
+        let (verdict, conditions) = rule["expr"].as_array().unwrap().split_last().unwrap();
+        let mut conditions = conditions.iter().filter_map(|part| part.get("match"));
+        let matched = conditions.all(|condition| {
+            let (left, right) = (&condition["left"], &condition["right"]);
+            assert_eq!(condition["op"], "==");
+            if *left == meta("oif") {
+                right == interface
+            } else if *left == meta("l4proto") {
+                right == protocol
+            } else {
+                *left == field && right == source
+            }
+        });
+        if matched {
+            return verdict.get("reject").cloned();
+        }
+    }
+    None
+}
+
+#[test]
+fn only_the_tunnels_addresses_send_into_the_tunnel() {
+    const UDP: u8 = 17;
+    const ICMPV6: u8 = 58;
+    let id = Uuid::new_v4();
+    let both = addressed(policy(), &["10.8.0.2/32", "2001:db8:8::2/128"]);
+    for (source, protocol) in [("10.8.0.2", TCP), ("2001:db8:8::2", UDP)] {
+        assert_eq!(refused(&both, id, Some(42), (source, protocol), 42), None);
+    }
+    for source in ["192.0.2.10", "2001:db8::10"] {
+        let tried =
+            |index, protocol, interface| refused(&both, id, index, (source, protocol), interface);
+        // A connected TCP socket ends with a reset, any other with an error.
+        assert_eq!(tried(Some(42), TCP, 42), Some(json!({"type": "tcp reset"})));
+        for protocol in [UDP, ICMPV6] {
+            assert_eq!(
+                tried(Some(42), protocol, 42),
+                Some(json!({"type": "icmpx", "expr": PORT_UNREACHABLE}))
+            );
+        }
+        // Direct traffic and the encrypted packets keep their address.
+        assert_eq!(tried(Some(42), TCP, 2), None);
+        assert_eq!(tried(None, TCP, 42), None);
+    }
+    // A family the tunnel has no address for sends nothing into it.
+    let ipv4 = addressed(policy(), &["10.8.0.2/32"]);
+    assert!(refused(&ipv4, id, Some(42), ("2001:db8:8::2", UDP), 42).is_some());
+    // Forwarded packets never pass this hook.
+    let objects = both.objects(id, Some(42));
+    let chain = objects
+        .iter()
+        .find(|object| object["chain"]["name"] == SOURCE_CHAIN)
+        .unwrap();
+    assert_eq!(chain["chain"]["hook"], "output");
+}
+
+#[tokio::test]
+async fn a_link_that_goes_during_a_check_is_no_change_to_the_guard() {
+    let id = Uuid::new_v4();
+    let policy = policy();
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.permit(id, &policy, 42).await.unwrap();
+    firewall.nft.link_going.set(Some(42));
+    firewall.verify(id, &policy, Some(42)).await.unwrap();
+    assert_eq!(firewall.nft.link_going.get(), None);
+
+    // A rule for another interface stays a change, whatever its link does.
+    for right in [json!(GONE), json!(43)] {
+        let clean = firewall.nft.objects.borrow().clone();
+        for object in firewall.nft.objects.borrow_mut().iter_mut() {
+            if object["rule"]["chain"] == SOURCE_CHAIN {
+                object["rule"]["expr"][0]["match"]["right"] = right.clone();
+            }
+        }
+        firewall.nft.link_going.set(Some(43));
+        assert_eq!(
+            firewall.verify(id, &policy, Some(42)).await,
+            Err(EngineError::FirewallVerification)
+        );
+        firewall.nft.link_going.set(None);
+        *firewall.nft.objects.borrow_mut() = clean;
+    }
+    // Nor does a link that goes hide another change.
+    let first_drop = |object: &Value| {
+        object["rule"]["comment"]
+            .as_str()
+            .is_some_and(|comment| comment.ends_with(":protected"))
+    };
+    let clean = firewall.nft.objects.borrow().clone();
+    let at = clean.iter().position(first_drop).unwrap();
+    firewall.nft.objects.borrow_mut().remove(at);
+    firewall.nft.link_going.set(Some(42));
+    assert_eq!(
+        firewall.verify(id, &policy, Some(42)).await,
+        Err(EngineError::FirewallVerification)
+    );
+    *firewall.nft.objects.borrow_mut() = clean;
+    firewall.block(id, &policy, Some(42)).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
+}
+
+/// Loopback stands in for a link that took the tunnel's index: 1 resolves to
+/// it in any namespace.
+#[tokio::test]
+async fn the_tunnels_index_on_another_link_is_a_change() {
+    let id = Uuid::new_v4();
+    for (link, accepted) in [("lo", true), ("mvpn0123456789a", false)] {
+        let policy = policy().on_wireguard_link(link);
+        let firewall = Firewall {
+            nft: FakeNft::default(),
+            elements: None,
+        };
+        firewall.arm(id, &policy).await.unwrap();
+        firewall.permit(id, &policy, 1).await.unwrap();
+        let listed = named(firewall.nft.objects.borrow().clone(), 1, "lo");
+        *firewall.nft.objects.borrow_mut() = listed;
+        assert_eq!(
+            firewall.verify(id, &policy, Some(1)).await.is_ok(),
+            accepted
+        );
+        // The accept itself names the link, for the time between two checks.
+        let accepts = policy.objects(id, Some(1)).into_iter().filter(|object| {
+            let comment = object["rule"]["comment"].as_str().unwrap_or_default();
+            object["rule"]["chain"] == CHAIN && comment.ends_with(":tunnel")
+        });
+        for accept in accepts {
+            assert_eq!(
+                accept["rule"]["expr"][1],
+                equal(meta("oifname"), json!(link))
+            );
+        }
+    }
+}
+
 #[test]
 fn a_sign_in_window_protects_only_its_own_links_address() {
     let id = Uuid::new_v4();
@@ -3364,7 +3554,7 @@ fn tunnel_addresses_are_bounded_and_optional_in_the_journal() {
 async fn a_missing_or_changed_address_chain_is_found_and_never_outlives_the_tunnel() {
     let id = Uuid::new_v4();
     let policy = addressed(policy(), &["10.8.0.2/32", "2001:db8:8::2/128"]);
-    for (chain, change) in [ADDRESS_CHAIN, ARP_CHAIN]
+    for (chain, change) in [ADDRESS_CHAIN, ARP_CHAIN, SOURCE_CHAIN]
         .into_iter()
         .flat_map(|chain| (0..4).map(move |change| (chain, change)))
     {
@@ -3387,7 +3577,7 @@ async fn a_missing_or_changed_address_chain_is_found_and_never_outlives_the_tunn
                 }
                 2 => {
                     let last = objects.iter().rposition(owned).unwrap();
-                    objects[last]["rule"]["expr"][1]["match"]["right"] = json!(43);
+                    objects[last]["rule"]["expr"].as_array_mut().unwrap().pop();
                 }
                 _ => {
                     let chain = objects.iter().position(owned).unwrap();

@@ -133,9 +133,10 @@ pub struct LockdownStatus {
     pub allow_lan: bool,
     /// Seconds left of a pause; absent when not paused.
     pub paused_seconds: Option<u32>,
-    /// The standing guard is in place as the setting says. False while it
-    /// could not be installed or checked; traffic is then still blocked
-    /// wherever a part of it is in place.
+    /// The standing guard is as the setting says: in place while lockdown is
+    /// on, gone while it is off. False while it could not be installed,
+    /// checked or removed; traffic is then still blocked wherever a part of
+    /// it is in place.
     pub enforced: bool,
 }
 

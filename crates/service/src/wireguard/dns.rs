@@ -40,11 +40,13 @@ impl LinkDns {
     fn belongs_to(&self, plan: &DnsPlan) -> bool {
         (self.servers.is_empty() || self.servers == plan.servers()) && self.owned_domains()
     }
-    /// Only route-only domains, the root among them, as `routing_domains` sets.
+    /// The root, route-only, and any others, as `link_domains` sets.
     fn owned_domains(&self) -> bool {
         self.domains.is_empty()
-            || (self.domains.iter().all(|(_, route_only)| *route_only)
-                && self.domains.iter().any(|(name, _)| name == "."))
+            || self
+                .domains
+                .iter()
+                .any(|(name, route_only)| name == "." && *route_only)
     }
     fn settings_match(&self, plan: &DnsPlan) -> bool {
         self.servers == plan.servers()
@@ -53,44 +55,47 @@ impl LinkDns {
             && self.mdns == "no"
             && self.tls == "no"
     }
-    fn domains_match(&self, extra: &[String]) -> bool {
-        let mut actual: Vec<&str> = self.domains.iter().map(|(name, _)| name.as_str()).collect();
-        actual.sort_unstable();
-        let mut expected = routing_domains(extra);
-        expected.sort_unstable();
-        self.domains.iter().all(|(_, route_only)| *route_only) && actual == expected
-    }
-    fn matches(&self, plan: &DnsPlan, extra: &[String]) -> bool {
-        self.settings_match(plan) && self.domains_match(extra)
+    fn matches(&self, plan: &DnsPlan, domains: &[(String, bool)]) -> bool {
+        let sorted = |domains: &[(String, bool)]| {
+            let mut domains = domains.to_vec();
+            domains.sort_unstable();
+            domains
+        };
+        self.settings_match(plan) && sorted(&self.domains) == sorted(domains)
     }
 }
 
 /// What systemd-resolved takes for one link (`LINK_SEARCH_DOMAINS_MAX`).
 const MAX_LINK_DOMAINS: usize = 256;
 
-/// The tunnel link's route-only domains: every name, and those other links
-/// claim. resolved sends a name to every link whose longest matching domain
-/// ties, so those names also reach the tunnel's server or the forwarder
-/// instead of only the network's server, which the guard refuses.
-fn routing_domains(extra: &[String]) -> Vec<&str> {
-    let mut names = vec!["."];
-    for name in extra {
+/// The tunnel link's domains, each with whether it is route-only: every name,
+/// the VPNs' `names`, and those the local networks' links claim. resolved sends
+/// a name to every link whose longest matching domain ties, so those names also
+/// reach the tunnel's server or the forwarder instead of only the network's
+/// server, which the guard refuses. It completes a single word with search
+/// domains alone, link by link, so a local network's stays one here.
+fn link_domains(names: &[String], lan: &[(String, bool)]) -> Vec<(String, bool)> {
+    let mut domains = vec![(".".to_owned(), true)];
+    let names = names.iter().map(|name| (name, true));
+    for (name, route_only) in names.chain(lan.iter().map(|(name, flag)| (name, *flag))) {
         // resolved keeps one of two names that differ in case.
-        if name != "." && !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
-            names.push(name);
+        match domains
+            .iter_mut()
+            .find(|(known, _)| known.eq_ignore_ascii_case(name))
+        {
+            Some((known, known_route_only)) => *known_route_only &= route_only || known == ".",
+            None => domains.push((name.clone(), route_only)),
         }
     }
-    names.truncate(MAX_LINK_DOMAINS);
-    names
+    domains.truncate(MAX_LINK_DOMAINS);
+    domains
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum Change {
     Servers(Vec<IpAddr>),
-    /// The root and these route-only domains (see `routing_domains`).
-    Domains(Vec<String>),
-    /// Only these route-only domains, without the root.
-    Names(Vec<String>),
+    /// Each with whether it is route-only.
+    Domains(Vec<(String, bool)>),
     DefaultRoute(bool),
     Llmnr,
     Mdns,
@@ -99,8 +104,9 @@ pub(super) enum Change {
 
 pub(super) trait Resolver {
     /// Checks everything but the tunnel's own link, `index` (see
-    /// [`check_context`]), and returns the domains the `lan` links claim.
-    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<String>, EngineError>;
+    /// [`check_context`]), and returns the domains the `lan` links claim, each
+    /// with whether it is route-only.
+    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<(String, bool)>, EngineError>;
     async fn read(&self, index: u32) -> Result<Option<LinkDns>, EngineError>;
     async fn change(&self, index: u32, change: Change) -> Result<(), EngineError>;
 }
@@ -131,23 +137,23 @@ async fn pristine(
 }
 
 /// `lan`: the links to local networks. Their domains go on the tunnel's link
-/// after `extra`.
+/// after `names`, those of the VPNs.
 pub(super) async fn apply(
     resolver: &impl Resolver,
     index: u32,
     lan: &[u32],
     plan: &DnsPlan,
-    extra: &[String],
+    names: &[String],
     cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
-    let extra = [extra, &resolver.context(index, lan).await?].concat();
+    let domains = link_domains(names, &resolver.context(index, lan).await?);
     pristine(resolver, index, cancellation).await?;
     for change in [
         Change::Llmnr,
         Change::Mdns,
         Change::Servers(plan.servers().to_vec()),
         Change::DefaultRoute(true),
-        Change::Domains(extra.clone()),
+        Change::Domains(domains),
     ] {
         // A cancellation never abandons a sent mutation while its reply is pending.
         if *cancellation.borrow() {
@@ -155,7 +161,7 @@ pub(super) async fn apply(
         }
         resolver.change(index, change).await?;
     }
-    verify(resolver, index, lan, plan, &extra).await
+    verify(resolver, index, lan, plan, names).await
 }
 
 /// Sends lookups under `names`, and no others, to `server` through a link made
@@ -173,7 +179,7 @@ pub(super) async fn apply_names(
         Change::Llmnr,
         Change::Mdns,
         Change::DefaultRoute(false),
-        Change::Names(names),
+        Change::Domains(names.into_iter().map(|name| (name, true)).collect()),
         Change::Servers(vec![server]),
     ] {
         resolver.change(index, change).await?;
@@ -188,13 +194,13 @@ pub(super) async fn verify(
     index: u32,
     lan: &[u32],
     plan: &DnsPlan,
-    extra: &[String],
+    names: &[String],
 ) -> Result<(), EngineError> {
-    let extra = [extra, &resolver.context(index, lan).await?].concat();
+    let domains = link_domains(names, &resolver.context(index, lan).await?);
     let Some(state) = resolver.read(index).await? else {
         return Err(EngineError::DnsVerification);
     };
-    if state.matches(plan, &extra) {
+    if state.matches(plan, &domains) {
         return Ok(());
     }
     if !state.settings_match(plan) || !state.owned_domains() || state.domains.is_empty() {
@@ -202,13 +208,13 @@ pub(super) async fn verify(
     }
     // resolved counts the old domains against its limit until the new ones are
     // all in, so they go first.
-    for domains in [Vec::new(), extra.clone()] {
-        resolver.change(index, Change::Domains(domains)).await?;
+    for change in [link_domains(&[], &[]), domains.clone()] {
+        resolver.change(index, Change::Domains(change)).await?;
     }
     if resolver
         .read(index)
         .await?
-        .is_some_and(|state| state.matches(plan, &extra))
+        .is_some_and(|state| state.matches(plan, &domains))
     {
         Ok(())
     } else {
@@ -615,7 +621,7 @@ async fn read_call<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T, 
 }
 
 impl Resolver for Resolved {
-    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<String>, EngineError> {
+    async fn context(&self, index: u32, lan: &[u32]) -> Result<Vec<(String, bool)>, EngineError> {
         self.stable_owner().await?;
         let manager: ManagerProperties = self.properties(PATH, MANAGER).await?;
         check_context(
@@ -684,18 +690,7 @@ impl Resolver for Resolved {
                         .call::<_, _, ()>("SetLinkDNS", &(index, addresses))
                         .await
                 }
-                Change::Domains(extra) => {
-                    let domains: Vec<(&str, bool)> = routing_domains(&extra)
-                        .into_iter()
-                        .map(|name| (name, true))
-                        .collect();
-                    manager.call("SetLinkDomains", &(index, domains)).await
-                }
-                Change::Names(names) => {
-                    let domains: Vec<(&str, bool)> =
-                        names.iter().map(|name| (name.as_str(), true)).collect();
-                    manager.call("SetLinkDomains", &(index, domains)).await
-                }
+                Change::Domains(domains) => manager.call("SetLinkDomains", &(index, domains)).await,
                 Change::DefaultRoute(on) => manager.call("SetLinkDefaultRoute", &(index, on)).await,
                 Change::Llmnr => manager.call("SetLinkLLMNR", &(index, "no")).await,
                 Change::Mdns => manager.call("SetLinkMulticastDNS", &(index, "no")).await,
@@ -740,7 +735,7 @@ fn checked_index(index: u32) -> Result<i32, EngineError> {
 
 /// The domains the `lan` links claim, as the tunnel's link takes them. Names
 /// resolved could store in another spelling are left out.
-fn lan_domains(domains: &[(i32, String, bool)], index: u32, lan: &[u32]) -> Vec<String> {
+fn lan_domains(domains: &[(i32, String, bool)], index: u32, lan: &[u32]) -> Vec<(String, bool)> {
     domains
         .iter()
         .filter(|(link, name, _)| {
@@ -753,7 +748,7 @@ fn lan_domains(domains: &[(i32, String, bool)], index: u32, lan: &[u32]) -> Vec<
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
         })
-        .map(|(_, name, _)| name.to_ascii_lowercase())
+        .map(|(_, name, route_only)| (name.to_ascii_lowercase(), *route_only))
         .collect()
 }
 
