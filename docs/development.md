@@ -189,7 +189,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 
 | Script | Cases |
 | --- | --- |
-| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
+| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `split-dns*`, `resolver-restart`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
 | [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
 | [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |

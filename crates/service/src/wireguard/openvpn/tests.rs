@@ -995,3 +995,33 @@ fn local_network_access_leaves_only_attached_private_networks_off_the_tunnel() {
     assert!(carried(&allowed, "8.8.8.8"));
     assert!(carried(&allowed, "2001:db8::1"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
+    use crate::wireguard::dns::current::{CurrentResolver, RESTART_GRACE, tests::Machine};
+    let directory = Directory::new();
+    let machine = Machine::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    host.approve().await.unwrap();
+    host.negotiate().await.unwrap();
+    let servers = machine.servers();
+    assert!(!servers.is_empty());
+    machine.restart();
+    host.verify().await.unwrap();
+    assert_eq!(machine.servers(), servers);
+    machine.stop();
+    host.verify().await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(Some(42)));
+    tokio::time::advance(RESTART_GRACE).await;
+    assert_eq!(host.verify().await, Err(EngineError::DnsUnavailable));
+    host.failed().await.unwrap();
+    host.reconcile(false).await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(None));
+    host.finish().await.unwrap();
+    assert!(!host.backend.has_link());
+    assert_eq!(host.backend.guard_state, None);
+    assert!(host.journal.record().is_none());
+}

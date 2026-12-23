@@ -63,7 +63,7 @@ impl LinuxBackend {
         ends: Duration,
     ) -> Result<(), EngineError> {
         let excluded = self.other_links.clone();
-        let (servers, advertised) = self.resolver().await?.ordinary(&excluded).await?;
+        let (servers, advertised) = self.resolver.get().await?.ordinary(&excluded).await?;
         if servers.is_empty() {
             crate::log_warn!(
                 "dns",
@@ -116,7 +116,9 @@ impl LinuxBackend {
             .await?;
         drop(learned);
         let cancelled = self.cancelled.clone();
-        super::dns::apply_names(self.resolver().await?, index, listen, names, &cancelled).await?;
+        self.resolver
+            .apply_names(index, listen, names, &cancelled)
+            .await?;
         self.verify_guard(id, policy, None).await
     }
 

@@ -67,6 +67,28 @@ class Lookups(unittest.TestCase):
             with self.subTest(leak=leak):
                 self.assertEqual(split_dns.asks_of(fine | {leak}, [NETWORK, split_dns.NETWORK6]), [leak])
 
+    def restarted(self, answers, after):
+        status = {"phase": "connected", "protection": "enforcing", "session": "a", "retryCount": 0, "failure": None}
+        lab = mock.Mock(expect=smoke.expect, status=mock.Mock(side_effect=[status, {**status, **after}]))
+        resolvers = mock.Mock(lookup=mock.Mock(side_effect=answers))
+        clock = iter(range(0, 1000, 5))
+        with mock.patch.object(split_dns.time, "sleep"), mock.patch.object(split_dns.time, "monotonic", lambda: next(clock)):
+            split_dns.restart_resolver(lab, resolvers, "nas.example", "vpn", "198.51.100.77")
+
+    def test_a_session_goes_on_after_the_resolver_restarted(self):
+        answer = ("nas.example: 198.51.100.77", {("vpn", "nas.example")})
+        self.restarted([("failed", set()), answer], {})
+        for answers, after in (([("failed", set())] * 9, {}), ([("198.51.100.77", {("network", "nas.example")})], {}),
+                               ([answer], {"phase": "failed"}), ([answer], {"session": "b"}), ([answer], {"retryCount": 1})):
+            with self.subTest(after=after), self.assertRaises(smoke.Failure):
+                self.restarted(answers, after)
+
+    def test_the_resolver_runs_again_whatever_happened(self):
+        lab = mock.Mock()
+        with self.assertRaises(ValueError), split_dns.resolver_stopped(lab):
+            raise ValueError
+        self.assertEqual([call.args[1] for call in lab.sh.call_args_list], ["mask", "stop", "unmask", "start"])
+
     def test_a_host_is_known_for_a_while(self):
         with tempfile.TemporaryDirectory() as directory:
             hosts = Path(directory, "hosts")

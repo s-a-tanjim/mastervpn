@@ -358,7 +358,7 @@ impl Platform for LinuxPlatform {
         }.await;
         result.unwrap_or_else(|error| {
             Event::Failed(if matches!(action, Action::CancelAndReconcile { .. }) {
-                FailureCode::CleanupIncomplete
+                cleanup_failure(error)
             } else {
                 failure(error)
             })
@@ -448,6 +448,12 @@ pub(crate) fn controller(
     let (handle, executor) = Executor::with_manager(owner, platform, manager)
         .map_err(|_| EngineError::SessionOwnership)?;
     Ok((handle, tokio::spawn(executor.run_with_network_changes())))
+}
+
+/// The status only says that cleanup is incomplete.
+pub(super) fn cleanup_failure(error: EngineError) -> FailureCode {
+    crate::log_error!("engine", "Cleanup is incomplete: {error}");
+    FailureCode::CleanupIncomplete
 }
 
 pub(super) fn failure(error: EngineError) -> FailureCode {

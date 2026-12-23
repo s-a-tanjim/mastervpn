@@ -1,5 +1,6 @@
 //! Per-link resolved settings only; ordinary-link and global settings are read-only.
 pub(crate) mod changes;
+pub(super) mod current;
 use super::{EngineError, domains::LinkDomains};
 use mastervpn_core::{
     other_vpn::{self, Conflict, named_program},
@@ -8,6 +9,7 @@ use mastervpn_core::{
 use std::{
     fs,
     future::Future,
+    io::ErrorKind,
     net::IpAddr,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
@@ -143,7 +145,7 @@ async fn pristine(
 
 /// `lan`: the links to local networks. Their domains go on the tunnel's link
 /// after those of `extra`.
-pub(super) async fn apply(
+async fn apply(
     resolver: &impl Resolver,
     index: u32,
     lan: &[u32],
@@ -171,7 +173,7 @@ pub(super) async fn apply(
 
 /// Sends lookups under `names`, and no others, to `server` through a link made
 /// for that; the settings go with the link.
-pub(super) async fn apply_names(
+async fn apply_names(
     resolver: &impl Resolver,
     index: u32,
     server: IpAddr,
@@ -194,7 +196,7 @@ pub(super) async fn apply_names(
 
 /// Checks the link. When only its routing domains differ, because this
 /// computer's search domains changed, they are set again and checked once more.
-pub(super) async fn verify(
+async fn verify(
     resolver: &impl Resolver,
     index: u32,
     lan: &[u32],
@@ -227,11 +229,25 @@ pub(super) async fn verify(
     }
 }
 
-pub(super) async fn clear(
+/// After a restart of the resolver: what it still has of the link's settings
+/// is kept if it is all there, else set anew.
+async fn restore(
     resolver: &impl Resolver,
     index: u32,
+    lan: &[u32],
     plan: &DnsPlan,
+    extra: &LinkDomains,
+    cancellation: &watch::Receiver<bool>,
 ) -> Result<(), EngineError> {
+    match verify(resolver, index, lan, plan, extra).await {
+        Err(EngineError::DnsVerification) => {}
+        result => return result,
+    }
+    clear(resolver, index, plan).await?;
+    apply(resolver, index, lan, plan, extra, cancellation).await
+}
+
+async fn clear(resolver: &impl Resolver, index: u32, plan: &DnsPlan) -> Result<(), EngineError> {
     let Some(state) = resolver.read(index).await? else {
         return Ok(());
     };
@@ -250,7 +266,7 @@ pub(super) async fn clear(
     }
 }
 
-pub(super) async fn removed(resolver: &impl Resolver, index: u32) -> Result<(), EngineError> {
+async fn removed(resolver: &impl Resolver, index: u32) -> Result<(), EngineError> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     loop {
         if resolver.read(index).await?.is_none() {
@@ -267,8 +283,26 @@ pub(super) struct Resolved {
     connection: Connection,
     owner: String,
     pid: u32,
-    /// Whose sockets its lookups come from.
-    pub(super) user: u32,
+    user: u32,
+}
+
+/// The real resolver, on the system bus.
+pub(super) struct Bus;
+
+impl current::Source for Bus {
+    type Found = Resolved;
+    async fn find(&self) -> Result<Option<Resolved>, EngineError> {
+        Resolved::find().await
+    }
+}
+
+impl current::Running for Resolved {
+    async fn is_current(&self) -> bool {
+        self.stable_owner().await.is_ok()
+    }
+    fn user(&self) -> u32 {
+        self.user
+    }
 }
 
 impl Resolved {
@@ -325,9 +359,18 @@ impl Resolved {
     }
 
     pub async fn connect() -> Result<Self, EngineError> {
+        Self::find().await?.ok_or(EngineError::DnsUnavailable)
+    }
+
+    /// `None` when no resolver is on the bus, or there is no bus.
+    async fn find() -> Result<Option<Self>, EngineError> {
         tokio::time::timeout(DEADLINE, async {
-            let connection = system_bus().await?;
-            let owner = current_owner(&connection).await?;
+            let Some(connection) = open_bus(Path::new(BUS)).await? else {
+                return Ok(None);
+            };
+            let Some(owner) = current_owner(&connection).await? else {
+                return Ok(None);
+            };
             let bus = zbus::fdo::DBusProxy::new(&connection)
                 .await
                 .map_err(|_| EngineError::DnsUnavailable)?;
@@ -344,12 +387,12 @@ impl Resolved {
                 .await
                 .map_err(|_| EngineError::DnsUnavailable)?;
             same_namespace(pid, "net")?;
-            Ok(Self {
+            Ok(Some(Self {
                 connection,
                 owner,
                 pid,
                 user,
-            })
+            }))
         })
         .await
         .map_err(|_| EngineError::DnsUnavailable)?
@@ -381,7 +424,7 @@ impl Resolved {
     }
 
     async fn stable_owner(&self) -> Result<(), EngineError> {
-        if current_owner(&self.connection).await? == self.owner {
+        if current_owner(&self.connection).await?.as_ref() == Some(&self.owner) {
             same_namespace(self.pid, "net")
         } else {
             Err(EngineError::DnsUnavailable)
@@ -421,20 +464,38 @@ fn decode_lookup(
 /// namespace. Shared by resolver control, polkit authorization and edits of
 /// this computer's connections.
 pub(crate) async fn system_bus() -> Result<Connection, EngineError> {
-    let metadata = fs::symlink_metadata(BUS).map_err(|_| EngineError::DnsUnavailable)?;
+    open_bus(Path::new(BUS))
+        .await?
+        .ok_or(EngineError::DnsUnavailable)
+}
+
+/// `None` when nothing listens there.
+async fn open_bus(socket: &Path) -> Result<Option<Connection>, EngineError> {
+    let metadata = match fs::symlink_metadata(socket) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        metadata => metadata.map_err(|_| EngineError::DnsUnavailable)?,
+    };
     if !metadata.file_type().is_socket() || metadata.uid() != 0 {
         return Err(EngineError::DnsUnavailable);
     }
-    for parent in Path::new(BUS).ancestors().skip(1) {
+    for parent in socket.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(parent).map_err(|_| EngineError::DnsUnavailable)?;
         if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
             return Err(EngineError::DnsUnavailable);
         }
     }
     tokio::time::timeout(DEADLINE, async {
-        let stream = tokio::net::UnixStream::connect(BUS)
-            .await
-            .map_err(|_| EngineError::DnsUnavailable)?;
+        let stream = match tokio::net::UnixStream::connect(socket).await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            stream => stream.map_err(|_| EngineError::DnsUnavailable)?,
+        };
         let peer = stream
             .peer_cred()
             .map_err(|_| EngineError::DnsUnavailable)?;
@@ -450,6 +511,7 @@ pub(crate) async fn system_bus() -> Result<Connection, EngineError> {
             .max_queued(16)
             .build()
             .await
+            .map(Some)
             .map_err(|_| EngineError::DnsUnavailable)
     })
     .await
@@ -472,15 +534,16 @@ fn namespace_identity(metadata: &fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
-async fn current_owner(connection: &Connection) -> Result<String, EngineError> {
+/// The resolver's unique bus name; `None` when none is running.
+async fn current_owner(connection: &Connection) -> Result<Option<String>, EngineError> {
     let bus = zbus::fdo::DBusProxy::new(connection)
         .await
         .map_err(|_| EngineError::DnsUnavailable)?;
-    tokio::time::timeout(DEADLINE, bus.get_name_owner(SERVICE.try_into().unwrap()))
-        .await
-        .map_err(|_| EngineError::DnsUnavailable)?
-        .map(|name| name.to_string())
-        .map_err(|_| EngineError::DnsUnavailable)
+    match tokio::time::timeout(DEADLINE, bus.get_name_owner(SERVICE.try_into().unwrap())).await {
+        Ok(Ok(name)) => Ok(Some(name.to_string())),
+        Ok(Err(zbus::fdo::Error::NameHasNoOwner(_))) => Ok(None),
+        _ => Err(EngineError::DnsUnavailable),
+    }
 }
 
 /// The resolver-wide settings a session depends on.

@@ -1465,3 +1465,30 @@ mod sign_in {
         assert_eq!(*window.lock().unwrap(), None);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
+    use crate::wireguard::dns::current::{CurrentResolver, RESTART_GRACE, tests::Machine};
+    let directory = Directory::new();
+    let machine = Machine::new();
+    let mut host = with_link(&directory).await;
+    host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+    assert!(host.negotiate().await.unwrap());
+    let servers = machine.servers();
+    assert!(!servers.is_empty());
+    machine.restart();
+    host.verify().await.unwrap();
+    assert_eq!(machine.servers(), servers);
+    machine.stop();
+    host.verify().await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(Some(42)));
+    tokio::time::advance(RESTART_GRACE).await;
+    assert_eq!(host.verify().await, Err(EngineError::DnsUnavailable));
+    host.failed().await.unwrap();
+    host.reconcile(false).await.unwrap();
+    assert_eq!(host.backend.guard_state, Some(None));
+    host.reconcile(true).await.unwrap();
+    assert!(!host.backend.has_link());
+    assert_eq!(host.backend.guard_state, None);
+    assert!(host.journal.record().is_none());
+}

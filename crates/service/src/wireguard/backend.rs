@@ -1,5 +1,6 @@
 use super::{
     Backend, EngineError, LinkIdentity,
+    dns::current::CurrentResolver,
     domains::{self, DomainState, LinkDomains},
     firewall::{Firewall, GuardPolicy},
     routing::{AppRoutes, HelperRoute, Inventory, LinuxRoutes},
@@ -43,7 +44,7 @@ pub(super) struct LinuxBackend {
     connection: JoinHandle<()>,
     helper: Option<PathBuf>,
     pub(super) cancelled: watch::Receiver<bool>,
-    resolver: Option<super::dns::Resolved>,
+    pub(super) resolver: CurrentResolver,
     pub(super) domains: Option<Arc<DomainState>>,
     pub(super) others: Option<Arc<OtherVpns>>,
     apps: Option<AppRules>,
@@ -102,7 +103,7 @@ impl LinuxBackend {
             connection: tokio::spawn(connection),
             helper,
             cancelled,
-            resolver: None,
+            resolver: CurrentResolver::new(super::dns::Bus),
             domains: None,
             others: None,
             apps: None,
@@ -158,7 +159,10 @@ impl LinuxBackend {
         excluded.push(tunnel);
         // An unreadable list keeps the last one.
         let ordinary = if state.lookup().split {
-            self.resolver().await?.ordinary(&excluded).await.ok()
+            match self.resolver.get().await {
+                Ok(resolver) => resolver.ordinary(&excluded).await.ok(),
+                Err(_) => None,
+            }
         } else {
             None
         };
@@ -246,13 +250,6 @@ impl LinuxBackend {
             (Some(state), Some(_)) => state.link_domains().await,
             _ => LinkDomains::default(),
         }
-    }
-
-    pub(super) async fn resolver(&mut self) -> Result<&super::dns::Resolved, EngineError> {
-        if self.resolver.is_none() {
-            self.resolver = Some(super::dns::Resolved::connect().await?);
-        }
-        Ok(self.resolver.as_ref().unwrap())
     }
 
     async fn wg(
@@ -579,7 +576,7 @@ impl Backend for LinuxBackend {
     }
     async fn dns_available(&mut self) -> Result<(), EngineError> {
         let lan = self.routes().lan_links().await?;
-        super::dns::Resolver::context(self.resolver().await?, 0, &lan).await?;
+        super::dns::Resolver::context(self.resolver.get().await?, 0, &lan).await?;
         Ok(())
     }
     async fn apply_dns(
@@ -590,34 +587,31 @@ impl Backend for LinuxBackend {
         let cancelled = self.cancelled.clone();
         let extra = self.link_domains().await;
         let lan = self.routes().lan_links().await?;
-        super::dns::apply(
-            self.resolver().await?,
-            index,
-            &lan,
-            plan,
-            &extra,
-            &cancelled,
-        )
-        .await
+        self.resolver
+            .apply(index, &lan, plan, &extra, &cancelled)
+            .await
     }
     async fn verify_dns(
         &mut self,
         index: u32,
         plan: &mastervpn_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
+        let cancelled = self.cancelled.clone();
         let extra = self.link_domains().await;
         let lan = self.routes().lan_links().await?;
-        super::dns::verify(self.resolver().await?, index, &lan, plan, &extra).await
+        self.resolver
+            .verify(index, &lan, plan, &extra, &cancelled)
+            .await
     }
     async fn clear_dns(
         &mut self,
         index: u32,
         plan: &mastervpn_core::policy::DnsPlan,
     ) -> Result<(), EngineError> {
-        super::dns::clear(self.resolver().await?, index, plan).await
+        self.resolver.clear(index, plan).await
     }
     async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError> {
-        super::dns::removed(self.resolver().await?, index).await
+        self.resolver.removed(index).await
     }
     fn set_domains(&mut self, state: Option<Arc<DomainState>>) {
         self.domains = state;
@@ -658,7 +652,7 @@ impl Backend for LinuxBackend {
         let names = if found.is_empty() {
             Vec::new()
         } else {
-            self.resolver().await?.links().await?
+            self.resolver.get().await?.links().await?
         };
         let pinned = crate::other_vpns::pin(others.allowed(), found, &names)?;
         others.pin(pinned.clone());
@@ -666,7 +660,7 @@ impl Backend for LinuxBackend {
         Ok(pinned)
     }
     async fn resolver_user(&mut self) -> Result<Option<u32>, EngineError> {
-        let user = self.resolver().await?.user;
+        let user = self.resolver.user().await?;
         if user == 0 {
             crate::log_warn!(
                 "dns",

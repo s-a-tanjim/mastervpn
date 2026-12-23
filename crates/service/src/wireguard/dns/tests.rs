@@ -68,7 +68,7 @@ fn namespace_checks_require_a_live_visible_process() {
     );
 }
 
-fn plan() -> DnsPlan {
+pub(super) fn plan() -> DnsPlan {
     let profile = parse_profile(zeroize::Zeroizing::new(
         include_str!("../../../../../tests/fixtures/wireguard-test.conf").into(),
     ))
@@ -77,7 +77,7 @@ fn plan() -> DnsPlan {
     DnsPlan::compile(&profile.wireguard, &routes).unwrap()
 }
 
-fn empty() -> LinkDns {
+pub(super) fn empty() -> LinkDns {
     LinkDns {
         servers: vec![],
         domains: vec![],
@@ -86,6 +86,35 @@ fn empty() -> LinkDns {
         mdns: "no".into(),
         tls: "no".into(),
     }
+}
+
+/// What resolved does with a link's settings.
+pub(super) fn set(state: &mut LinkDns, change: Change) {
+    match change {
+        Change::Servers(servers) => state.servers = servers,
+        // resolved lists them in an order of its own.
+        Change::Domains(domains) => state.domains = domains.into_iter().rev().collect(),
+        Change::DefaultRoute(on) => state.default_route = on,
+        Change::Llmnr => state.llmnr = "no".into(),
+        Change::Mdns => state.mdns = "no".into(),
+        Change::Revert => *state = empty(),
+    }
+}
+
+#[tokio::test]
+async fn a_missing_bus_is_told_from_one_that_cannot_be_trusted() {
+    let directory = std::env::temp_dir().join(format!("mvpn-bus-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&directory).unwrap();
+    let socket = directory.join("bus");
+    assert!(matches!(open_bus(&socket).await, Ok(None)));
+    // Below a directory that others may write to.
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        open_bus(&socket).await.err(),
+        Some(EngineError::DnsUnavailable)
+    );
+    drop(listener);
+    fs::remove_dir_all(&directory).unwrap();
 }
 
 struct FakeResolver {
@@ -125,15 +154,7 @@ impl Resolver for FakeResolver {
         self.changes.borrow_mut().push(change.clone());
         let mut guard = self.state.borrow_mut();
         let state = guard.as_mut().ok_or(EngineError::DnsUnavailable)?;
-        match change {
-            Change::Servers(servers) => state.servers = servers,
-            // resolved lists them in an order of its own.
-            Change::Domains(domains) => state.domains = domains.into_iter().rev().collect(),
-            Change::DefaultRoute(on) => state.default_route = on,
-            Change::Llmnr => state.llmnr = "no".into(),
-            Change::Mdns => state.mdns = "no".into(),
-            Change::Revert => *state = empty(),
-        }
+        set(state, change);
         if let Some(cancel) = &self.cancel_after {
             let _ = cancel.send(true);
         }

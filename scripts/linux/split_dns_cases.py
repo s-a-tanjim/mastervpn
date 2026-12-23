@@ -28,6 +28,13 @@ RESOLV_CONF = Path("/etc/resolv.conf")
 LINK = "rd0"
 
 
+def announce(lab, *servers):
+    """Tells systemd-resolved what the network on the lab's link names."""
+    lab.sh("resolvectl", "dns", LINK, *servers, check=True)
+    lab.sh("resolvectl", "domain", LINK, HOME, check=True)
+    lab.sh("resolvectl", "default-route", LINK, "yes", check=True)
+
+
 @contextlib.contextmanager
 def network_dns(lab, *servers):
     """The computer's network has these DNS servers, on the lab's link, and the search domain HOME.
@@ -55,9 +62,7 @@ def network_dns(lab, *servers):
                        "[IPv6AcceptRA]\nUseDNS=no\nUseDomains=no\n")
     try:
         reload(False)
-        lab.sh("resolvectl", "dns", LINK, *servers, check=True)
-        lab.sh("resolvectl", "domain", LINK, HOME, check=True)
-        lab.sh("resolvectl", "default-route", LINK, "yes", check=True)
+        announce(lab, *servers)
         yield
     finally:
         lab.sh("resolvectl", "revert", LINK)
@@ -284,6 +289,107 @@ def case_network_resolver(lab, case):
         lab.expect(not leaked, f"lookups left on the uplinks: {leaked[:4]}")
 
 
+RESOLVED = "systemd-resolved.service"
+BACK_WITHIN = 20  # Seconds from a restart of systemd-resolved until names resolve again.
+GIVES_UP_WITHIN = 75  # The controller waits 30 s, then may ask the protocol's helper for the cause.
+
+
+@contextlib.contextmanager
+def resolver_stopped(lab):
+    """systemd-resolved does not run and nothing can start it."""
+    try:
+        lab.sh("systemctl", "mask", "--runtime", RESOLVED, check=True)
+        lab.sh("systemctl", "stop", RESOLVED, check=True, timeout=60)
+        yield
+    finally:
+        lab.sh("systemctl", "unmask", "--runtime", RESOLVED, check=True)
+        lab.sh("systemctl", "start", RESOLVED, check=True, timeout=60)
+
+
+def restart_resolver(lab, resolvers, name, who, address):
+    """Restarts systemd-resolved under a session, which stays connected and resolves `name` again."""
+    before = lab.status()
+    lab.sh("systemctl", "restart", RESOLVED, check=True, timeout=60)
+    announce(lab, NETWORK)
+    started = time.monotonic()
+    while True:
+        answer, seen = resolvers.lookup(name)
+        took = time.monotonic() - started
+        if address in answer:
+            break
+        lab.expect(took < BACK_WITHIN, f"{name} still fails {took:.0f} s after the restart: {answer.strip()[:200]}")
+        time.sleep(1)
+    print(f"    names resolve {took:.1f} s after the restart")
+    lab.expect({side for side, asked_name in seen if asked_name == name} == {who}, f"{name} was asked at {seen}, expected {who}")
+    time.sleep(6)  # One full check of the controller.
+    after = lab.status()
+    lab.expect((after["phase"], after["protection"], after["session"], after["retryCount"])
+               == ("connected", "enforcing", before["session"], before["retryCount"]),
+               f"the session did not go on: {after['phase']} {after['protection']} {after['failure']} retry {after['retryCount']}")
+
+
+def ended_clean(lab, final):
+    lab.expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
+    time.sleep(1)
+    lab.expect(not lab.leftovers(), f"left behind: {lab.leftovers()}")
+
+
+def connected(lab, case, *destinations, **options):
+    lab.connect(case, *destinations, **options)
+    current = lab.wait({"connected", "failed"})
+    lab.expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
+
+
+def case_resolver_restart(lab, case):
+    """A session outlives a restart of systemd-resolved, as a package upgrade causes, and its names
+    never reach the network's resolver meanwhile. Without a resolver it ends blocked, and Disconnect
+    works in every state: while none runs, and in a controller started after the restart."""
+    known = f"nas.{HOME}"
+    with network_dns(lab, NETWORK), known_host(lab, "198.51.100.77", known):
+        with lab.session(case, lab.everything()):
+            tunnel = json.loads(lab.sh("ip", "-j", "route", "get", NETWORK, check=True))[0].get("dev", "")
+            lab.expect(tunnel.startswith("mvp"), f"{NETWORK} is not reached through the tunnel, so this proves nothing: {tunnel}")
+            with lab_capture.Uplinks([tunnel, "ra0", LINK, lab.VM_CARD]) as wire:
+                for _ in range(2):
+                    restart_resolver(lab, Resolvers(lab), known, "vpn", "198.51.100.77")
+            asked_network = asks_of(wire.packets, [NETWORK])
+            lab.expect(not asked_network, f"the network's resolver was sent: {asked_network[:4]}")
+            leaked = name_leaks([packet for packet in wire.packets if packet.link != tunnel], set(), set())
+            lab.expect(not leaked, f"lookups left on the uplinks: {leaked[:4]}")
+
+        source = with_dns(lab, case, f"10.200.0.2, fdc0:200::2, {CORP}")
+        with lab.session(case, inside_networks(lab, case), source=source, dns=split(),
+                         domains={"tunnel": [RULED_PATTERN], "direct": [], "fixed": []}):
+            with watched(lab, {NETWORK}, {RULED}) as resolvers:
+                restart_resolver(lab, resolvers, RULED, "vpn", "203.0.113.10")
+                resolvers.expect(OTHER, {"network"}, "198.51.100.9")
+
+        try:
+            connected(lab, case, lab.everything())
+            with resolver_stopped(lab):
+                stopped = time.monotonic()
+                current = lab.wait({"failed", "disconnected"}, GIVES_UP_WITHIN)
+                print(f"    without a resolver the session ended after {time.monotonic() - stopped:.0f} s")
+                lab.expect((current["phase"], current["protection"]) == ("failed", "blocking"),
+                           f"not blocked: {current['phase']} {current['protection']} {current['failure']}")
+                lab.expect(lab.fetch(lab.INTERNET) != lab.DIRECT_EXIT, "traffic left outside the tunnel")
+                ended_clean(lab, lab.disconnect())
+            announce(lab, NETWORK)
+
+            connected(lab, case, lab.everything())
+            Resolvers(lab).expect(known, {"vpn"}, "198.51.100.77")
+            controller = lab.sh("systemctl", "show", "-p", "MainPID", "--value", "mastervpn").strip()
+            lab.sh("kill", "-9", controller, check=True)
+            lab.sh("systemctl", "restart", RESOLVED, check=True, timeout=60)
+            announce(lab, NETWORK)
+            time.sleep(10)  # systemd starts the controller again after two seconds.
+            ended_clean(lab, lab.disconnect())
+        finally:
+            with contextlib.suppress(RuntimeError, OSError, KeyError):
+                lab.disconnect()
+        lab.expect(lab.fetch(lab.INTERNET) == lab.DIRECT_EXIT, "the direct path did not return")
+
+
 def case_plain_resolv_conf(lab, case):
     """Without systemd-resolved behind /etc/resolv.conf there is no DNS to split: Connect is refused,
     the file is left alone, and nothing stays blocked."""
@@ -309,5 +415,6 @@ CASES = {
     "split-dns-v6": case_split_dns_v6,
     "split-dns-map": case_split_dns_map,
     "network-resolver": case_network_resolver,
+    "resolver-restart": case_resolver_restart,
     "plain-resolv-conf": case_plain_resolv_conf,
 }

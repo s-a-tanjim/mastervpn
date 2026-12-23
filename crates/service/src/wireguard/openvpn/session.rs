@@ -293,7 +293,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                 Action::CancelAndReconcile { release_protection } => {
                     self.pending = None;
                     self.host.reconcile(*release_protection).await
-                        .map_err(|_| FailureCode::CleanupIncomplete)?;
+                        .map_err(super::super::session::cleanup_failure)?;
                     Ok(Event::Reconciled {
                         resources_removed: true,
                         protection: if self.host.retry_ready { ProtectionState::Blocking } else { ProtectionState::Off },

@@ -1079,7 +1079,7 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                         Action::CancelAndReconcile { release_protection } => {
                             cleanup(backend, journal, &self.root, release_protection)
                                 .await
-                                .map_err(|_| FailureCode::CleanupIncomplete)?;
+                                .map_err(super::session::cleanup_failure)?;
                             Ok(Event::Reconciled {
                                 resources_removed: true,
                                 protection: if journal.record().is_some() {
@@ -1151,7 +1151,7 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                 Action::CancelAndReconcile { release_protection } => {
                     host.reconcile(*release_protection)
                         .await
-                        .map_err(|_| FailureCode::CleanupIncomplete)?;
+                        .map_err(super::session::cleanup_failure)?;
                     Ok(Event::Reconciled {
                         resources_removed: true,
                         protection: if host.retry_ready {
