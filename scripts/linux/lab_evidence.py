@@ -5,6 +5,7 @@ import contextlib
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 
 DIRECTORY = Path("/var/tmp/mastervpn-lab/logs")
@@ -17,6 +18,15 @@ COUNTERS = "nstat -asz"
 SETTINGS = "sysctl -a -r net.ipv4.conf.*(arp_|rp_filter|src_valid_mark)"
 CAPTURE_SECONDS = 6
 LOG_BYTES = 40_000
+
+
+@contextlib.contextmanager
+def attempt():
+    """Around everything that saves evidence: an error in it is printed and never hides the failure it is about."""
+    try:
+        yield
+    except Exception as error:  # noqa: BLE001
+        print(f"Saving the evidence failed: {error!r}", file=sys.stderr, flush=True)
 
 
 def look(command, namespace=None):

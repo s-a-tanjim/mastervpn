@@ -2,6 +2,7 @@
 """Offline checks of what remote-access-smoke.py's cases conclude from evidence; no root required."""
 import base64
 import importlib.util
+import io
 import ipaddress
 import json
 from pathlib import Path
@@ -506,6 +507,17 @@ class Evidence(unittest.TestCase):
             self.assertIn((namespace, "nft list ruleset"), looked)
         self.assertIn("the server said this", text)
         self.assertIn("ArpFilter", text)
+
+    def test_evidence_that_cannot_be_saved_does_not_hide_the_failure(self):
+        failure = smoke.Failure("the case failed")
+        with mock.patch.multiple(smoke, leftovers=lambda: [], connect=mock.Mock(side_effect=failure), disconnect=mock.Mock()), \
+                mock.patch.object(smoke.time, "sleep"), mock.patch.object(lab_evidence, "save", side_effect=LookupError("no evidence")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as printed:
+            with self.assertRaises(smoke.Failure) as raised, smoke.session("l2tp", []):
+                pass
+            smoke.disconnect.assert_called_once_with()
+        self.assertIs(raised.exception, failure)
+        self.assertIn("no evidence", printed.getvalue())
 
     def test_counters_at_zero_are_left_out(self):
         self.assertEqual(lab_evidence.interesting("#kernel\nTcpExtArpFilter  3  0.0\nTcpExtOther  0  0.0"), "#kernel\nTcpExtArpFilter  3  0.0")

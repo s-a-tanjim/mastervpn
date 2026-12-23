@@ -158,7 +158,7 @@ class Session:
         """Waits for the tunnel and proves its traffic; returns the journal record."""
         lab = self.lab
         lab.wait_for(self.client, lambda: 'connected' in lab.events(self.log, True), seconds=45)
-        self.table, self.index = lab.verify_live_tunnel(self.client, self.initial, False)
+        self.table, self.index = lab.verify_live_tunnel(self.client, self.initial, False, work=self.directory)
         return json.loads(lab.JOURNAL.read_text())
 
     def finish(self):

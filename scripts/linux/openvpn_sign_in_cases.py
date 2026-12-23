@@ -365,7 +365,7 @@ def success_case(attempt):
     attempt.management.approve(client)
     lab.wait_for(attempt.client, lambda: attempt.status()['phase'] == 'connected', seconds=50)
     attempt.closed(connected=True)
-    lab.verify_live_tunnel(attempt.client, attempt.initial, True, lab.counter('dns'))
+    lab.verify_live_tunnel(attempt.client, attempt.initial, True, lab.counter('dns'), attempt.directory)
     attempt.contained()
     attempt.finish()
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Live OpenVPN qualification; launched only by the isolated shell harness."""
 import ctypes
-import functools
 import ipaddress
 import hashlib
 import json
@@ -316,25 +315,27 @@ def recovered(service, initial, table=None, index=None):
         ping(address)
 
 
-def keeps_evidence(check):
-    """Saves both ends' state, the logs and some packets when `check` fails: the lab is gone afterwards."""
-    @functools.wraps(check)
-    def checked(*args, **kwargs):
-        try:
-            return check(*args, **kwargs)
-        except Exception:
-            work = Path(sys.argv[3]).resolve()
-            probes = [' '.join([*CLIENT, 'ping', '-n', '-c', '2', '-W', '1', DNS[0]]),
-                      ' '.join([*SERVER, 'ping', '-n', '-c', '2', '-W', '1', '192.0.2.1'])]
-            logs = sorted(work.rglob('*.log'), key=lambda log: log.stat().st_mtime)[-6:]
-            path = lab_evidence.save('openvpn-session', ['mvovpn-client', 'mvovpn-server'], probes, logs)
-            print(f'The lab at that moment: {path}', file=sys.stderr, flush=True)
-            raise
-    return checked
+@lab_evidence.attempt()
+def keep_evidence(work):
+    """Saves both ends' state, the newest logs below `work` and some packets: the lab is gone afterwards."""
+    probes = [' '.join([*CLIENT, 'ping', '-n', '-c', '2', '-W', '1', DNS[0]]),
+              ' '.join([*SERVER, 'ping', '-n', '-c', '2', '-W', '1', '192.0.2.1'])]
+    logs = sorted(work.rglob('*.log'), key=lambda log: log.stat().st_mtime)[-6:]
+    path = lab_evidence.save('openvpn-session', ['mvovpn-client', 'mvovpn-server'], probes, logs)
+    print(f'The lab at that moment: {path}', file=sys.stderr, flush=True)
 
 
-@keeps_evidence
-def verify_live_tunnel(client, initial, full, dns_before=0):
+def verify_live_tunnel(client, initial, full, dns_before=0, work=None):
+    """Proves the tunnel's traffic. `work`: the lab's directory, for the evidence a failure leaves."""
+    try:
+        return check_live_tunnel(client, initial, full, dns_before)
+    except Exception:
+        if work is not None:
+            keep_evidence(work)
+        raise
+
+
+def check_live_tunnel(client, initial, full, dns_before):
     record = json.loads(JOURNAL.read_text())
     require(record['version'] == 8 and record['interfaceIndex'] > 0, 'Negotiated ownership was not journaled.')
     index = record['interfaceIndex']
@@ -414,7 +415,7 @@ def case(binary, service, directory, protocol, full, outcome='graceful', negativ
             require(JOURNAL.exists() and json.loads(JOURNAL.read_text())['version'] == 7, 'Failed negotiation lost its bootstrap guard.')
         else:
             wait_for(client, lambda: connected in read_events())
-            table, index = verify_live_tunnel(client, initial, full)
+            table, index = verify_live_tunnel(client, initial, full, work=directory)
             stop(client, signal.SIGKILL if outcome == 'crash' else signal.SIGINT)
             require(client.returncode == (-signal.SIGKILL if outcome == 'crash' else 0), 'Unexpected shutdown status.')
             if outcome == 'graceful':
@@ -666,7 +667,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
             table = verify_blocked_bootstrap(initial, dns_before)
         elif outcome != 'cancel':
             wait_for(client, lambda: ipc_status()['phase'] == 'connected', seconds=50)
-            table, index = verify_live_tunnel(client, initial, full, dns_before)
+            table, index = verify_live_tunnel(client, initial, full, dns_before, directory)
         if outcome == 'retry':
             before = json.loads(JOURNAL.read_text())
             # Silence the owned server port while stopped, avoiding ICMP refusal
@@ -681,7 +682,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
             run(*SERVER, 'nft', 'delete', 'table', 'inet', 'retry_wait')
             wait_for(client, lambda: ipc_status()['phase'] == 'connected' and ipc_status()['retryCount'] >= 1, seconds=60)
             require(ipc_status()['session']['id'] == session_id, 'Retry changed the session owner.')
-            table, index = verify_live_tunnel(client, initial, full, dns_before)
+            table, index = verify_live_tunnel(client, initial, full, dns_before, directory)
             check_retry_policy(before, json.loads(JOURNAL.read_text()))
         if hostname:
             check_dns_blocked(counts_path, full)
@@ -738,7 +739,7 @@ def controller_case(binary, service, directory, full, crash, negative=None, auth
                 require(fresh_resolved > resolved, 'Fresh session reused an old DNS answer.')
                 dns_before = counter('dns')
                 check_pinned_remote(json.loads(JOURNAL.read_text()), protocol)
-                table, index = verify_live_tunnel(client, initial, full, dns_before)
+                table, index = verify_live_tunnel(client, initial, full, dns_before, directory)
                 check_dns_blocked(counts_path, full)
                 no_plaintext(dns_before)
                 require(dns_counts(counts_path)[lookup] == fresh_resolved, 'A fresh protected session repeated endpoint DNS lookup.')

@@ -319,6 +319,7 @@ def session(case, destinations, **options):
     expect(not leftovers(), f"left behind: {leftovers()}")
 
 
+@lab_evidence.attempt()
 def keep_evidence(case):
     """Saves the state of both ends and the router while the failed session is still there."""
     # The server's packet makes it ask the link for this computer, if it does not know it any more.
@@ -327,9 +328,8 @@ def keep_evidence(case):
     probes = [f"curl -sS -m 3 {INTERNET}", "ping -n -c 2 -W 1 10.200.0.2"]
     if "rasrv" in servers:
         probes.append("ip netns exec rasrv ping -n -c 2 -W 1 172.31.1.1")
-    with contextlib.suppress(OSError):
-        path = lab_evidence.save(case, [None, *servers], probes, [*sorted(PEER.glob("*.log")), PEER / "charon.out"])
-        print(f"    the lab at that moment: {path}")
+    path = lab_evidence.save(case, [None, *servers], probes, [*sorted(PEER.glob("*.log")), PEER / "charon.out"])
+    print(f"    the lab at that moment: {path}")
 
 
 class Traffic:

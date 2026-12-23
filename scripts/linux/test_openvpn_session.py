@@ -4,6 +4,7 @@ import base64
 import ctypes
 import hashlib
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -453,6 +454,18 @@ class Harness(unittest.TestCase):
              mock.patch.object(session, 'no_plaintext'), \
              self.assertRaisesRegex(RuntimeError, 'underlay traffic onto lan0'):
             session.verify_live_tunnel(mock.Mock(), [[], [], [], []], True, dns_before=7)
+
+    def test_a_failed_tunnel_check_keeps_its_own_error(self):
+        failure = RuntimeError('the check failed')
+        for work, saved in ((None, 0), (self.directory, 1)):
+            with self.subTest(work=work), mock.patch.object(session, 'check_live_tunnel', side_effect=failure), \
+                 mock.patch.object(session.lab_evidence, 'save', side_effect=LookupError('no evidence')) as save, \
+                 mock.patch('sys.stderr', new_callable=io.StringIO) as printed:
+                with self.assertRaises(RuntimeError) as raised:
+                    session.verify_live_tunnel(mock.Mock(), [], True, work=work)
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(save.call_count, saved)
+                self.assertEqual('no evidence' in printed.getvalue(), bool(saved))
 
     def test_private_ipc_driver_handles_new_rounds_and_cancellation(self):
         session_id = '00000000-0000-0000-0000-000000000010'
