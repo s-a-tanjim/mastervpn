@@ -17,6 +17,7 @@ from unittest import mock
 import app_leftovers
 import hostile_network
 import ipc_client
+import ipv6_only_cases as ipv6_only
 from lab_capture import Packet
 import lab_evidence
 import openconnect_cases
@@ -98,6 +99,20 @@ class Profiles(unittest.TestCase):
     def test_only_wireguard_takes_its_dns_from_the_profile(self):
         self.assertIn("\nDNS = fdc0:200::2\n", split_dns.with_dns(smoke, "wireguard", "fdc0:200::2"))
         self.assertEqual(split_dns.with_dns(smoke, "openvpn", "fdc0:200::2"), smoke.PROFILES["openvpn"]()[0])
+
+    def test_an_ipv6_only_profile_keeps_its_server_and_nothing_else_of_ipv4(self):
+        source = ("[Interface]\nAddress = 10.204.0.2/32, fdc0:204::2/128\nDNS = 10.200.0.2, fdc0:200::2\n"
+                  "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 172.31.1.2:51820\n")
+        self.assertEqual(ipv6_only.profile(source), "[Interface]\nAddress = fdc0:204::2/128\nDNS = fdc0:200::2\n"
+                                                    "[Peer]\nAllowedIPs = ::/0\nEndpoint = 172.31.1.2:51820\n")
+
+    def test_the_openvpn_server_routes_only_ipv6_during_the_case(self):
+        clients = smoke.PEER / "openvpn-clients"
+        clients.mkdir()
+        (clients / "DEFAULT").write_text("push-remove tun-ipv6\n")
+        with ipv6_only.server(smoke, "openvpn"):
+            self.assertEqual((clients / smoke.USER).read_text(), 'push-remove tun-ipv6\npush "route-ipv6 ::/0"\n')
+        self.assertFalse((clients / smoke.USER).exists())
 
 
 class Missing(unittest.TestCase):

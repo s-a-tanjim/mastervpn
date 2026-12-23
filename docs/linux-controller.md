@@ -86,8 +86,9 @@ Errors: `permissionDenied`, `unsupportedVersion`, `networkingUnavailable`, `inva
 
 - `crates/core/src/policy.rs` compiles full, profile or selected routes: at most 256 prefixes, all inside the peers' `AllowedIPs`, with a tunnel address per family.
 - A selection carrying most of public IPv4 but little of `2000::/3` also blocks IPv6 (all but `fe80::/10` and `ff00::/8`) with unreachable routes and guard drops, so apps fall back to IPv4.
+- Selected IPv4 that the tunnel does not carry is routed to the tunnel, where the guard refuses it. An unreachable route would make the kernel's source check (`rp_filter=2`) drop the VPN server's own IPv4 packets and the gateway's ARP. The cost: UDP `connect()` succeeds and the first send fails, and `getaddrinfo` may sort IPv4 first when the tunnel has only a unique-local IPv6 address.
 - Routes go into a per-session table with one inverted-mark rule per family at priority 10000. Encrypted tunnel packets carry the mark and use the main table, which is never edited. Addresses use `NOPREFIXROUTE`.
-- Preflight refuses policy rules it does not recognise exactly (`RECOGNISED_RULES` in `crates/core/src/other_vpn.rs`: an idle strongSwan and Tailscale), a non-empty table and strict IPv4 `rp_filter`.
+- Preflight refuses policy rules it does not recognise exactly (`RECOGNISED_RULES` in `crates/core/src/other_vpn.rs`: an idle strongSwan and Tailscale), a non-empty table and, when any IPv4 is routed to the tunnel, strict `rp_filter`.
 - `wg setconf <name> /dev/stdin`; helpers (`wg`, `nft`) get 5 s, bounded output, a clean environment and a parent-death signal.
 - OpenVPN: the user's selection alone decides routing; server routes neither widen nor narrow it. A family the server gives no route for, while routing the other, is blocked.
 
@@ -100,7 +101,8 @@ One guard per session (`wireguard/firewall.rs`): an nftables `inet` table and an
 - Prerouting chain `tunnel_address`, priority -300, before connection tracking, while the tunnel is admitted: drops packets to each of the tunnel's addresses (at most 64) unless they arrive on the tunnel's kernel index or on `lo`. Only the tunnel delivers to the tunnel's address: a container, a bridge or another VPN cannot reach a service on it either. A web sign-in window has the same rule for its own link's address.
 - `arp` table, input chain `tunnel_address_arp`: drops ARP for the tunnel's IPv4 addresses under the same conditions, since Linux answers ARP for any of its addresses on every interface. IPv6 needs none: a neighbour solicitation is answered only for the receiving interface's own addresses.
 - Output chain `tunnel_source`, priority 300, while the tunnel is admitted: what this computer sends on the tunnel's kernel index must have one of the tunnel's addresses as its source. Anything else is refused: TCP with a reset, the rest with ICMP port unreachable, so a socket bound to the uplink's address or older than the tunnel ends at once. A program that means to send through the tunnel from another address, or a masquerade rule for this computer's own traffic, does not work. Forwarded packets (containers, virtual machines) do not pass this chain: they are masqueraded by the host's own rules, or enter the tunnel with their own address.
-- The counters `arrivals_dropped`, `sources_refused` and, in the `arp` table, `requests_dropped` count what the last three chains turned away.
+- Set `uncarried4`, while the tunnel is admitted: the IPv4 prefixes routed to the tunnel without being carried. `tunnel_source` refuses them first, whatever the source, and the postrouting chain drops them on the tunnel's kernel index, which stops forwarded packets. When the link goes, its routes go with it, and the drops of the protected or blocked prefixes hold alone.
+- The counters `arrivals_dropped`, `sources_refused`, `uncarried_refused`, `uncarried_dropped` (forwarded) and, in the `arp` table, `requests_dropped` count what these rules turned away.
 - `count_sent`/`count_received` count traffic outside the tunnel (`statistics.direct`).
 - Flowtables are refused. Each change is one `nft` JSON transaction (5 s, 2 MiB, 4096 objects). Verification reads only the session's tables and compares rules exactly; a tampered or missing one is replaced by the blocking guard. nft lists a link that is gone by its number; one that goes during a check is a lost tunnel, not a changed guard, and another link with the tunnel's index is a changed guard.
 
@@ -335,6 +337,7 @@ Packaged builds on Ubuntu 24.04, Ubuntu 26.04 and Debian 13 VMs:
 
 - Without split DNS, local search-domain names are asked at the VPN's DNS, which rarely knows them.
 - Blocked IPv6 also blocks IPv6 LAN hosts; an IPv6-only selection does not block IPv4.
+- With `arp_filter=1` and local networks routed to the tunnel, Linux stops answering the gateway's ARP requests, so the connection can stall.
 - Local network access covers networks attached at connect time.
 - Apps with their own DNS-over-HTTPS bypass domain rules.
 - The roaming, resume and split DNS [cases](remote-access.md#qualification) are not yet run; no harness covers a real sleep outside a VM.

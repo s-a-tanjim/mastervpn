@@ -286,8 +286,10 @@ impl RoutePlan {
     /// A selection that carries the IPv4 Internet through the tunnel but not
     /// the IPv6 Internet, typically for a server that assigns only IPv4, would
     /// otherwise let IPv6 reach the Internet directly. Such plans block IPv6
-    /// instead: unreachable routes fail connections at once so apps fall back
-    /// to IPv4, and the guard drops anything else. Selected IPv6 destinations
+    /// instead: connections fail at once so apps fall back to IPv4, and the
+    /// guard drops anything else. How they fail is the platform's: Linux has
+    /// unreachable routes for blocked IPv6, and the guard's refusal on the
+    /// tunnel for the IPv4 that `carried_by` blocks. Selected IPv6 destinations
     /// stay routed: they are more specific. The desktop's routing map mirrors
     /// this rule (`ipv6Blocked` in routing-plan.ts).
     fn blocked_for(destinations: &[IpNet]) -> Vec<IpNet> {
@@ -589,7 +591,7 @@ impl RoutePlan {
         })
     }
 
-    /// Prefixes that are neither routed through the tunnel nor allowed around it.
+    /// Prefixes that are neither carried by the tunnel nor allowed around it.
     pub fn blocked(&self) -> &[IpNet] {
         &self.blocked
     }

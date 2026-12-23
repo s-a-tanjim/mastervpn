@@ -293,12 +293,7 @@ impl LinuxRoutes {
         plan: &RoutePlan,
         apps: bool,
     ) -> Result<(), EngineError> {
-        if apps
-            || plan
-                .destinations()
-                .iter()
-                .any(|prefix| prefix.addr().is_ipv4())
-        {
+        if apps || routes_ipv4(plan) {
             check_reverse_path_filtering()?;
         }
         let mut inventory = Inventory::default();
@@ -428,14 +423,14 @@ impl LinuxRoutes {
             let message = throw_route_message(table, network)?;
             self.add_route(message, true).await?;
         }
-        for prefix in yielded.destinations(plan) {
+        for prefix in tunnel_routes(plan, yielded) {
             let message = route_message(index, table, prefix.addr(), prefix.prefix_len())?;
             self.add_route(message, true).await?;
         }
         if let Some(learned) = learned {
             self.add_learned(index, table, learned, true).await?;
         }
-        for prefix in yielded.outside(plan.blocked()) {
+        for prefix in unreachable_routes(plan, yielded) {
             let message = blocked_route_message(table, prefix.addr(), prefix.prefix_len())?;
             self.add_route(message, true).await?;
         }
@@ -528,18 +523,13 @@ impl LinuxRoutes {
         yielded: &Yield,
         apps: Option<&AppRoutes>,
     ) -> Result<Inventory, EngineError> {
-        if apps.is_some()
-            || plan
-                .destinations()
-                .iter()
-                .any(|prefix| prefix.addr().is_ipv4())
-        {
+        if apps.is_some() || routes_ipv4(plan) {
             check_reverse_path_filtering()?;
         }
         let mut inventory = Inventory::default();
         let (destinations, unreachable, thrown) = (
-            yielded.destinations(plan),
-            yielded.outside(plan.blocked()),
+            tunnel_routes(plan, yielded),
+            unreachable_routes(plan, yielded),
             yielded.thrown(),
         );
         for (version, family) in families() {
@@ -1019,6 +1009,42 @@ fn owns_blocked_route(route: &RouteMessage, table: u32) -> bool {
 /// Such a route in the session's table or in that of tunnel-only apps.
 fn outlives_link(route: &RouteMessage, table: u32) -> bool {
     owns_blocked_route(route, table) || owns_blocked_route(route, APP_TABLE)
+}
+
+/// The blocked IPv4 prefixes. Their routes lead to the tunnel, where the guard
+/// refuses them, and are not unreachable like those of IPv6: with
+/// `rp_filter=2` the kernel looks up the sender of every IPv4 packet it
+/// receives, and an unreachable route drops the packet, the VPN server's and
+/// the gateway's included.
+pub(super) fn uncarried_ipv4(plan: &RoutePlan) -> Vec<IpNet> {
+    plan.blocked()
+        .iter()
+        .filter(|prefix| prefix.addr().is_ipv4())
+        .copied()
+        .collect()
+}
+
+/// The networks the session's table sends to the tunnel's link.
+fn tunnel_routes(plan: &RoutePlan, yielded: &Yield) -> Vec<IpNet> {
+    let mut routes = yielded.destinations(plan);
+    routes.extend(yielded.outside(&uncarried_ipv4(plan)));
+    routes
+}
+
+/// The networks the session's table makes unreachable: blocked IPv6.
+fn unreachable_routes(plan: &RoutePlan, yielded: &Yield) -> Vec<IpNet> {
+    let mut routes = yielded.outside(plan.blocked());
+    routes.retain(|prefix| prefix.addr().is_ipv6());
+    routes
+}
+
+/// Whether the session's table sends IPv4 to the tunnel, which strict
+/// `rp_filter` does not survive.
+fn routes_ipv4(plan: &RoutePlan) -> bool {
+    plan.destinations()
+        .iter()
+        .chain(plan.blocked())
+        .any(|prefix| prefix.addr().is_ipv4())
 }
 
 fn needs_rule(plan: &RoutePlan, domains: bool, family: AddressFamily) -> bool {

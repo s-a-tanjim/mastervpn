@@ -13,7 +13,7 @@ Run as root in the disposable VM with the installed controller and the peer up:
 Each case connects through the controller's IPC, checks routing, DNS, the traffic
 guard and cleanup, and prints one PASS or FAIL line with the reason, or SKIP with
 what the VM or the server lacks. More cases: split_dns_cases.py, router_cases.py,
-openconnect_cases.py and independent_cases.py. A failed case leaves the state of both ends in
+ipv6_only_cases.py, openconnect_cases.py and independent_cases.py. A failed case leaves the state of both ends in
 /var/tmp/mastervpn-lab/logs, and with --server chr every case leaves RouterOS's log there.
 """
 import argparse
@@ -37,6 +37,7 @@ import independent_cases  # noqa: E402
 import independent_servers  # noqa: E402
 import app_leftovers  # noqa: E402
 import ipc_client  # noqa: E402
+import ipv6_only_cases  # noqa: E402
 import lab_capture  # noqa: E402
 import lab_evidence  # noqa: E402
 import openconnect_cases  # noqa: E402
@@ -894,13 +895,13 @@ def stale_senders(source, page):
     return stream, datagram
 
 
-def ends_at_once(action):
-    """Whether the system refuses `action` within two seconds."""
+def ends_at_once(action, seconds=2):
+    """Whether the system refuses `action` within so many seconds."""
     started = time.monotonic()
     try:
         action()
     except (ConnectionError, PermissionError):
-        return time.monotonic() - started < 2
+        return time.monotonic() - started < seconds
     except TimeoutError:
         pass
     return False
@@ -967,6 +968,7 @@ CASES = {
     "uplink-source": case_uplink_source,
     **split_dns_cases.CASES,
     **router_cases.CASES,
+    **ipv6_only_cases.CASES,
     **openconnect_cases.CASES,
     **independent_cases.CASES,
 }
@@ -984,6 +986,7 @@ APPLIES = {
     "far-server": BY_NAME,
     "router-full-v6": IPV6_SERVER,
     "roam-to-v6": IPV6_SERVER,
+    **ipv6_only_cases.APPLIES,
     **openconnect_cases.APPLIES,
     **independent_cases.APPLIES,
 }

@@ -189,7 +189,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 
 | Script | Cases |
 | --- | --- |
-| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `uplink-source`, `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
+| [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py) (Linux) | `neighbour`, `uplink-source`, `ipv6-only`, `split-dns*`, `plain-resolv-conf`, `router-*`, `roam-*`, `link-down-*`, `resume*`, `clock-jump`, `suspend`, `no-encryption`, `weak-encryption`, and every case over WireGuard, OpenVPN, SSTP and AnyConnect (needs `ocserv openconnect python3-cryptography`) |
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
 | [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
 | [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |
@@ -228,7 +228,7 @@ Changes to these need the platform's other smokes too, since every session uses 
 | --- | --- |
 | WFP filters or weights, name resolution rules (`windows/wfp.rs`, `windows/name_rules.rs`) | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py), every protocol and case, then with `--nat`; [`installer-smoke.py`](../scripts/windows/installer-smoke.py) for uninstall and upgrade; [`boot-smoke.py`](../scripts/windows/boot-smoke.py), every kind |
 | Pipe, authorization, data directory (`windows/pipe.rs`, `windows/identity.rs`, `windows/authorization.rs`, `windows/store.rs`) | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), then its `planted-*` cases with `--msi` |
-| Linux routes, guard, split DNS, or what a session does when the network changes | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py), every protocol, the `neighbour`, `uplink-source`, `split-dns*`, `router-*`, `roam-*`, `link-down-*` and `resume*` cases |
+| Linux routes, guard, split DNS, or what a session does when the network changes | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py), every protocol, the `neighbour`, `uplink-source`, `ipv6-only`, `split-dns*`, `router-*`, `roam-*`, `link-down-*` and `resume*` cases |
 | pf anchor, DNS entry (`macos/guard.rs`, `guard_macos.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
 | IKEv2 selectors (`remote_access_macos.rs`) | [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) |
 

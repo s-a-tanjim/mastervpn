@@ -18,6 +18,7 @@ fn policy() -> GuardPolicy {
         sign_in: false,
         app_rules: None,
         tunnel_addresses: vec!["10.8.0.2".parse().unwrap()],
+        uncarried: Vec::new(),
         wireguard_link: None,
     }
 }
@@ -474,6 +475,11 @@ fn passes(
                                         networks
                                             .iter()
                                             .any(|network| network.contains(&packet.destination))
+                                    } else if name == UNCARRIED_SET {
+                                        policy
+                                            .uncarried
+                                            .iter()
+                                            .any(|prefix| prefix.contains(&packet.destination))
                                     } else if PREFIX_SETS.contains(&name) {
                                         policy.prefix_sets().iter().any(|(set, _, prefixes)| {
                                             *set == name
@@ -3344,8 +3350,20 @@ fn refused(
     policy: &GuardPolicy,
     id: Uuid,
     index: Option<u32>,
+    packet: (&str, u8),
+    interface: u32,
+) -> Option<Value> {
+    refused_to(policy, id, index, packet, interface, None)
+}
+
+/// [`refused`], for a packet to `destination`.
+fn refused_to(
+    policy: &GuardPolicy,
+    id: Uuid,
+    index: Option<u32>,
     (source, protocol): (&str, u8),
     interface: u32,
+    destination: Option<&str>,
 ) -> Option<Value> {
     let ipv4 = source.parse::<IpAddr>().unwrap().is_ipv4();
     let field = payload(if ipv4 { "ip" } else { "ip6" }, "saddr");
@@ -3363,6 +3381,12 @@ fn refused(
                 right == interface
             } else if *left == meta("l4proto") {
                 right == protocol
+            } else if *left == payload("ip", "daddr") {
+                assert_eq!(*right, format!("@{UNCARRIED_SET}"));
+                destination.is_some_and(|address| {
+                    let address: IpAddr = address.parse().unwrap();
+                    policy.uncarried.iter().any(|net| net.contains(&address))
+                })
             } else {
                 *left == field && right == source
             }
@@ -3408,6 +3432,211 @@ fn only_the_tunnels_addresses_send_into_the_tunnel() {
         .find(|object| object["chain"]["name"] == SOURCE_CHAIN)
         .unwrap();
     assert_eq!(chain["chain"]["hook"], "output");
+}
+
+/// A selection of both families whole, through a tunnel that carries only IPv6.
+fn ipv6_only() -> RoutePlan {
+    RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+        .unwrap()
+        .carried_by(false, true)
+        .unwrap()
+}
+
+/// The guards of a tunnel that carries only IPv6: WireGuard's knows that from
+/// the profile, the others' learn it from the server.
+fn uncarrying() -> [(&'static str, GuardPolicy); 3] {
+    use mastervpn_core::openvpn::profile::OpenVpnProfile;
+    let selected =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    let plan = ipv6_only();
+    let profile = OpenVpnProfile::parse(
+        include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+            .to_owned()
+            .into(),
+    )
+    .unwrap();
+    let target = profile.remotes()[0].numeric_target().unwrap();
+    let link = GuardRemote {
+        link: "mvpi0123456789a".into(),
+        reqid: Some(7),
+        helpers: Vec::new(),
+    };
+    let server = ["192.0.2.2:500".parse().unwrap()];
+    [
+        (
+            "WireGuard",
+            GuardPolicy::compile(&plan, &["192.0.2.2:51820".parse().unwrap()]).unwrap(),
+        ),
+        (
+            "OpenVPN",
+            GuardPolicy::openvpn(&selected, &target)
+                .unwrap()
+                .with_uncarried(&plan)
+                .unwrap(),
+        ),
+        (
+            "IKEv2",
+            GuardPolicy::remote_access(&selected, &server, link)
+                .unwrap()
+                .with_uncarried(&plan)
+                .unwrap(),
+        ),
+    ]
+    // With an IPv4 address of its own, which alone would let IPv4 in.
+    .map(|(engine, policy)| {
+        let policy = addressed(policy, &["10.8.0.2/32", "2001:db8:8::2/128"]);
+        (engine, policy)
+    })
+}
+
+#[test]
+fn ipv4_the_tunnel_does_not_carry_is_refused_on_it_and_never_forwarded_into_it() {
+    const UDP: u8 = 17;
+    let id = Uuid::new_v4();
+    let reset = Some(json!({"type": "tcp reset"}));
+    let unreachable = Some(json!({"type": "icmpx", "expr": PORT_UNREACHABLE}));
+    for (engine, policy) in uncarrying() {
+        // The guard refuses exactly what routing sends to the tunnel.
+        assert_eq!(policy.uncarried, routing::uncarried_ipv4(&ipv6_only()));
+        for source in ["10.8.0.2", "192.0.2.10"] {
+            let to = |protocol, interface, destination| {
+                let packet = (source, protocol);
+                refused_to(&policy, id, Some(42), packet, interface, Some(destination))
+            };
+            assert_eq!(to(TCP, 42, "203.0.113.7"), reset, "{engine}");
+            assert_eq!(to(UDP, 42, "203.0.113.7"), unreachable, "{engine}");
+            assert_eq!(to(TCP, 2, "203.0.113.7"), None, "{engine}");
+        }
+        let own = ("2001:db8:8::2", TCP);
+        assert_eq!(refused(&policy, id, Some(42), own, 42), None, "{engine}");
+        // Forwarded packets skip the output hook, and end at the last one.
+        for port in [0, 53, 443] {
+            for (destination, interface, leaves) in [
+                ("203.0.113.7", 42, false),
+                ("203.0.113.7", 2, false),
+                ("2001:db8::7", 42, true),
+                ("2001:db8::7", 2, false),
+            ] {
+                let packet = Packet {
+                    destination: destination.parse().unwrap(),
+                    interface,
+                    mark: 0,
+                    udp_port: port,
+                    tcp_port: 0,
+                    uid: 1000,
+                    flow: 0,
+                };
+                let mut named = policy.clone();
+                // Matched by its index alone, as the test's links have no names.
+                named.transport = None;
+                named.remote = None;
+                assert_eq!(
+                    allowed(&named, id, Some(42), packet),
+                    leaves,
+                    "{engine}: {destination} port {port} via {interface}"
+                );
+            }
+        }
+        // Ahead of every rule that lets packets into the tunnel.
+        let objects = policy.objects(id, Some(42));
+        let tags = |chain: &str| -> Vec<String> {
+            objects
+                .iter()
+                .filter(|object| object["rule"]["chain"] == chain)
+                .map(|object| {
+                    let comment = object["rule"]["comment"].as_str().unwrap();
+                    comment.rsplit(':').next().unwrap().to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(tags(SOURCE_CHAIN)[..2], ["uncarried", "uncarried"]);
+        let egress = tags(CHAIN);
+        let at = |tag: &str| egress.iter().position(|found| found == tag).unwrap();
+        assert!(at("uncarried") < at("tunnel"), "{engine}");
+        // Without the tunnel the guard is the one armed before the server
+        // said what it carries, so a retry finds it unchanged.
+        let mut before = policy.clone();
+        before.uncarried.clear();
+        assert_eq!(policy.objects(id, None), before.objects(id, None));
+        if engine != "WireGuard" {
+            let retried = policy.clone().transport_only().unwrap();
+            assert!(retried.uncarried.is_empty());
+            assert_eq!(policy.objects(id, None), retried.objects(id, None));
+        }
+    }
+    // A tunnel that carries IPv4 has none of it.
+    let ipv4 = policy().objects(id, Some(42));
+    assert!(!json!(ipv4).to_string().contains("uncarried"));
+    for invalid in ["0.0.0.0/0", "2001:db8::/32"] {
+        let mut policy = policy();
+        policy.uncarried = vec![invalid.parse().unwrap()];
+        assert_eq!(policy.validate(), Err(EngineError::InvalidConfiguration));
+    }
+}
+
+#[tokio::test]
+async fn refusals_of_uncarried_ipv4_are_verified_and_older_guards_are_still_replaced() {
+    let id = Uuid::new_v4();
+    let [(_, policy), ..] = uncarrying();
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    firewall.arm(id, &policy).await.unwrap();
+    firewall.permit(id, &policy, 42).await.unwrap();
+    let clean = firewall.nft.objects.borrow().clone();
+    let of_uncarried = |object: &Value| {
+        let rule = object["rule"]["comment"]
+            .as_str()
+            .is_some_and(|comment| comment.ends_with(":uncarried"));
+        rule || object["set"]["name"] == UNCARRIED_SET
+            || [UNCARRIED_REFUSED, UNCARRIED_DROPPED]
+                .iter()
+                .any(|name| object["counter"]["name"] == *name)
+    };
+    let places: Vec<usize> = (0..clean.len())
+        .filter(|at| of_uncarried(&clean[*at]))
+        .collect();
+    // A set, two counters, two refusals and a drop.
+    assert_eq!(places.len(), 6);
+    for at in places {
+        let mut changed = clean.clone();
+        changed.remove(at);
+        *firewall.nft.objects.borrow_mut() = changed;
+        assert_eq!(
+            firewall.verify(id, &policy, Some(42)).await,
+            Err(EngineError::FirewallVerification)
+        );
+    }
+    let mut narrowed = clean.clone();
+    for object in &mut narrowed {
+        if let Some(set) = object
+            .get_mut("set")
+            .filter(|set| set["name"] == UNCARRIED_SET)
+        {
+            set["elem"].as_array_mut().unwrap().pop();
+        }
+    }
+    *firewall.nft.objects.borrow_mut() = narrowed;
+    assert_eq!(
+        firewall.verify(id, &policy, Some(42)).await,
+        Err(EngineError::FirewallVerification)
+    );
+    // A journal written before the field: its guard is known as it was, and
+    // cleanup blocks and releases it.
+    let mut older = serde_json::to_value(&policy).unwrap();
+    assert!(older.as_object_mut().unwrap().remove("uncarried").is_some());
+    let older: GuardPolicy = serde_json::from_value(older).unwrap();
+    *firewall.nft.objects.borrow_mut() = clean
+        .iter()
+        .filter(|object| !of_uncarried(object))
+        .cloned()
+        .collect();
+    firewall.verify(id, &older, Some(42)).await.unwrap();
+    firewall.block(id, &older, Some(42)).await.unwrap();
+    firewall.verify(id, &older, None).await.unwrap();
+    firewall.release(id).await.unwrap();
 }
 
 #[tokio::test]

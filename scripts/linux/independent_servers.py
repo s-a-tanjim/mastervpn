@@ -388,6 +388,7 @@ LIMITS = {
         "weak-encryption": "RouterOS has no setting for MPPE with 40 bits alone",
         "far-server-v6": "the CHR of the Windows lab has no IPv6",
         "hairpin": "the CHR has no card on OpenWrt's LAN",
+        "ipv6-only": "a profile and a pushed route of our own servers",
         **{case: {"openvpn": NO_OPENVPN_DNS} for case in ("split-dns", "split-dns-full", "split-dns-v6", "split-dns-map")},
         **{case: {"openvpn": NO_OPENVPN_IPV6} for case in ("router-full-v6", "roam-to-v6")},
     },

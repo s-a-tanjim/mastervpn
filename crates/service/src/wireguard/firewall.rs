@@ -56,6 +56,12 @@ const TRANSPORT_RECEIVED: &str = "transport_received";
 const ARRIVALS_DROPPED: &str = "arrivals_dropped";
 const REQUESTS_DROPPED: &str = "requests_dropped";
 const SOURCES_REFUSED: &str = "sources_refused";
+/// What the tunnel does not carry: refused to this computer's own programs,
+/// dropped when forwarded.
+const UNCARRIED_REFUSED: &str = "uncarried_refused";
+const UNCARRIED_DROPPED: &str = "uncarried_dropped";
+/// The interval set of `GuardPolicy::uncarried`.
+const UNCARRIED_SET: &str = "uncarried4";
 const COUNTERS: [&str; 4] = [
     DIRECT_SENT,
     DIRECT_RECEIVED,
@@ -67,7 +73,7 @@ const COUNTERS: [&str; 4] = [
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct GuardPolicy {
     destinations: Vec<IpNet>,
-    // Never routed through the tunnel, so always dropped (see RoutePlan::blocked).
+    // Never carried by the tunnel, so always dropped (see RoutePlan::blocked).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     blocked: Vec<IpNet>,
     endpoints: Vec<SocketAddr>,
@@ -114,6 +120,12 @@ pub(super) struct GuardPolicy {
     /// once the server assigned them. Absent in older journals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tunnel_addresses: Vec<IpAddr>,
+    /// IPv4 the session's table sends to the tunnel although the tunnel does
+    /// not carry it (`routing::uncarried_ipv4`): WireGuard's from the profile,
+    /// the others' once the server's offer is known. Absent in older journals,
+    /// whose sessions had unreachable routes instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    uncarried: Vec<IpNet>,
     /// The WireGuard interface's name. Every retry has a new one, so the
     /// journal keeps it apart from the guard.
     #[serde(skip)]
@@ -331,6 +343,7 @@ impl GuardPolicy {
             sign_in: false,
             app_rules: None,
             tunnel_addresses: Vec::new(),
+            uncarried: routing::uncarried_ipv4(plan),
             wireguard_link: None,
         };
         policy.validate()?;
@@ -353,6 +366,7 @@ impl GuardPolicy {
             sign_in: false,
             app_rules: None,
             tunnel_addresses: Vec::new(),
+            uncarried: Vec::new(),
             wireguard_link: None,
         };
         policy.validate()?;
@@ -384,6 +398,7 @@ impl GuardPolicy {
             sign_in: false,
             app_rules: None,
             tunnel_addresses: Vec::new(),
+            uncarried: Vec::new(),
             wireguard_link: None,
         };
         policy.validate()?;
@@ -483,6 +498,14 @@ impl GuardPolicy {
         Ok(self)
     }
 
+    /// What `plan`, the one the session routes, sends to the tunnel without the
+    /// tunnel carrying it.
+    pub fn with_uncarried(mut self, plan: &RoutePlan) -> Result<Self, EngineError> {
+        self.uncarried = routing::uncarried_ipv4(plan);
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Let the forwarder reach DNS servers outside the tunnel.
     pub fn with_split_dns(mut self, split: bool) -> Result<Self, EngineError> {
         match &mut self.domains {
@@ -518,14 +541,16 @@ impl GuardPolicy {
     }
 
     /// OpenVPN blocks off-tunnel DNS even before a negotiated DNS plan exists,
-    /// and the tunnel's addresses matter only once it is admitted. Removing
-    /// that metadata therefore preserves the blocking firewall objects.
+    /// and the tunnel's addresses and what it does not carry matter only once it
+    /// is admitted. Removing that metadata therefore preserves the blocking
+    /// firewall objects.
     pub fn transport_only(mut self) -> Result<Self, EngineError> {
         if !self.server_assigned() {
             return Err(EngineError::JournalInvalid);
         }
         self.dns = None;
         self.tunnel_addresses.clear();
+        self.uncarried.clear();
         self.validate()?;
         Ok(self)
     }
@@ -591,6 +616,15 @@ impl GuardPolicy {
         if self.tunnel_addresses.len() > MAX_TUNNEL_ADDRESSES {
             return Err(EngineError::InvalidConfiguration);
         }
+        if self.uncarried.len() > MAX_DESTINATIONS
+            || self.uncarried != IpNet::aggregate(&self.uncarried)
+            || self
+                .uncarried
+                .iter()
+                .any(|prefix| prefix.addr().is_ipv6() || prefix.prefix_len() == 0)
+        {
+            return Err(EngineError::InvalidConfiguration);
+        }
         if self.app_rules.as_ref().is_some_and(|rules| !rules.valid()) {
             return Err(EngineError::InvalidConfiguration);
         }
@@ -636,6 +670,16 @@ impl GuardPolicy {
         }
         if self.sign_in {
             objects.extend(sign_in::sets(&table));
+        }
+        if index.is_some() && !self.uncarried.is_empty() {
+            objects.push(
+                json!({"set": {"family": INET, "table": table, "name": UNCARRIED_SET,
+                "type": "ipv4_addr", "flags": ["interval"],
+                "elem": self.uncarried.iter().map(|prefix| element(*prefix)).collect::<Vec<_>>()}}),
+            );
+            for name in [UNCARRIED_REFUSED, UNCARRIED_DROPPED] {
+                objects.push(json!({"counter": {"family": INET, "table": table, "name": name}}));
+            }
         }
         objects.push(
             json!({"chain": {"family": "inet", "table": table, "name": CHAIN,
@@ -738,6 +782,13 @@ impl GuardPolicy {
                         json!({"drop": null}),
                     ],
                 );
+            }
+            // Forwarded packets only: this computer's own were refused in
+            // output (see `tunnel_source`).
+            if !self.uncarried.is_empty() {
+                let mut dropped = to_uncarried(index);
+                dropped.extend([json!({"counter": UNCARRIED_DROPPED}), json!({"drop": null})]);
+                rule("uncarried", dropped);
             }
             let mut expressions = vec![equal(meta("oif"), json!(index))];
             if let Some(link) = self.link_name(id) {
@@ -1083,6 +1134,10 @@ impl GuardPolicy {
     /// VPN server that address; the answers could not come back anyway. The
     /// refusal ends such a connection at once, and its program makes a new one.
     ///
+    /// First, whatever the source, IPv4 the tunnel does not carry: a tunnel may
+    /// have an IPv4 address and still lead nowhere, and a program refused at
+    /// once goes on to IPv6.
+    ///
     /// In output, where a packet can be refused and not only dropped, and which
     /// no forwarded packet passes: those of containers and virtual machines get
     /// their source later, or keep their own.
@@ -1100,22 +1155,32 @@ impl GuardPolicy {
                 json!({"accept": null}),
             ]
         });
-        let counted = json!({"counter": SOURCES_REFUSED});
-        let refused = [
-            vec![
-                equal(meta("l4proto"), json!(TCP)),
-                counted.clone(),
-                tcp_reset(),
-            ],
-            vec![counted, port_unreachable()],
-        ];
-        for expressions in allowed.chain(refused) {
-            let mut expr = vec![equal(meta("oif"), json!(index))];
+        let refused = |counter: &str| {
+            let counted = json!({"counter": counter});
+            [
+                vec![
+                    equal(meta("l4proto"), json!(TCP)),
+                    counted.clone(),
+                    tcp_reset(),
+                ],
+                vec![counted, port_unreachable()],
+            ]
+        };
+        let mut rule = |tag: &str, mut expr: Vec<Value>, expressions: Vec<Value>| {
             expr.extend(expressions);
             objects.push(json!({"rule": {
                 "family": INET, "table": table, "chain": SOURCE_CHAIN,
-                "comment": format!("mastervpn:{id}:tunnel-source"), "expr": expr
+                "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
             }}));
+        };
+        if !self.uncarried.is_empty() {
+            for expressions in refused(UNCARRIED_REFUSED) {
+                rule("uncarried", to_uncarried(index), expressions);
+            }
+        }
+        for expressions in allowed.chain(refused(SOURCES_REFUSED)) {
+            let on_tunnel = vec![equal(meta("oif"), json!(index))];
+            rule("tunnel-source", on_tunnel, expressions);
         }
     }
 
@@ -1567,11 +1632,25 @@ fn element(prefix: IpNet) -> Value {
     }
 }
 
-const PREFIX_SETS: [&str; 4] = ["protected4", "protected6", "blocked4", "blocked6"];
+const PREFIX_SETS: [&str; 5] = [
+    "protected4",
+    "protected6",
+    "blocked4",
+    "blocked6",
+    UNCARRIED_SET,
+];
 
 fn is_prefix_set(name: &Value) -> bool {
     name.as_str()
         .is_some_and(|name| PREFIX_SETS.contains(&name) || name.starts_with(OTHER_VPN_SET))
+}
+
+/// Matches on IPv4 sent into the tunnel that does not carry it.
+fn to_uncarried(index: u32) -> Vec<Value> {
+    vec![
+        equal(meta("oif"), json!(index)),
+        equal(payload("ip", "daddr"), json!(format!("@{UNCARRIED_SET}"))),
+    ]
 }
 
 /// The addresses an interval set's listing covers, as merged inclusive

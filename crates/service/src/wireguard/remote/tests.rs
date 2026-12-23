@@ -185,6 +185,31 @@ async fn ikev2_creates_its_xfrm_link_first_and_assigns_the_virtual_addresses() {
 }
 
 #[tokio::test]
+async fn an_ipv6_only_link_has_the_selected_ipv4_refused_on_it_until_a_retry() {
+    let directory = Directory::new();
+    let mut host = host(RemoteProtocol::Ikev2, &directory);
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let up = report(None, &["fd77::2"], &["2001:db8::53"]);
+    let (engine, _) = engine(vec![Ok(Some(up))]);
+    host.start(engine).await.unwrap();
+    assert!(host.negotiate().await.unwrap());
+    let (_, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert!(!blocked.is_empty() && blocked.iter().all(|route| route.addr().is_ipv4()));
+    let recorded = host.journal.record().unwrap().guard.clone();
+    let recorded = serde_json::to_value(recorded).unwrap();
+    assert_eq!(recorded["uncarried"], serde_json::json!(blocked));
+    // The next server may carry IPv4.
+    host.reconcile(false).await.unwrap();
+    let kept = host.journal.prepare_remote_retry().unwrap();
+    let kept = serde_json::to_value(kept).unwrap();
+    assert!(kept.get("uncarried").is_none());
+    host.reconcile(true).await.unwrap();
+}
+
+#[tokio::test]
 async fn sstp_moves_packets_on_its_own_tun_which_gets_the_agreed_address_and_mtu() {
     let directory = Directory::new();
     let mut host = host(RemoteProtocol::Sstp, &directory);

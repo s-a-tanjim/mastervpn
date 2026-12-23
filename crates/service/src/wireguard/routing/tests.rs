@@ -216,6 +216,84 @@ fn blocked_routes_are_owned_unreachable_entries_that_never_match_a_tunnel_route(
     assert!(!owns_blocked_route(&foreign, table));
 }
 
+#[test]
+fn blocked_ipv4_leads_to_the_tunnel_and_blocked_ipv6_is_unreachable() {
+    let nets = |values: &[&str]| -> Vec<IpNet> {
+        values.iter().map(|value| value.parse().unwrap()).collect()
+    };
+    let selected = |values: &[&str], ipv4, ipv6| {
+        RoutePlan::from_destinations(&nets(values))
+            .unwrap()
+            .carried_by(ipv4, ipv6)
+            .unwrap()
+    };
+    let nothing = Yield::default();
+    let table = table_id(Uuid::new_v4()).get();
+
+    // Both families whole, through a tunnel that carries only IPv6.
+    let plan = selected(&["0.0.0.0/0", "::/0"], false, true);
+    let refused = uncarried_ipv4(&plan);
+    assert!(!refused.is_empty());
+    let holds = |address: &str| {
+        let address: IpAddr = address.parse().unwrap();
+        refused.iter().any(|prefix| prefix.contains(&address))
+    };
+    assert!(holds("203.0.113.7") && holds("192.0.2.1"));
+    assert!(!holds("169.254.1.1") && !holds("224.0.0.251"));
+    let routed = tunnel_routes(&plan, &nothing);
+    assert_eq!(routed, [nets(&["::/0"]), refused.clone()].concat());
+    assert!(unreachable_routes(&plan, &nothing).is_empty());
+    assert!(routes_ipv4(&plan));
+    assert!(needs_rule(&plan, false, AddressFamily::Inet));
+
+    // The table must hold them as tunnel routes; an unreachable one, as older
+    // sessions had, fails the check and is still cleaned up.
+    let wanted = Wanted {
+        expected: &refused,
+        blocked: &[],
+        tunnel: &[],
+        direct: &[],
+        handed_back: &[],
+    };
+    let mut routes: Vec<_> = refused
+        .iter()
+        .map(|prefix| route_message(42, table, prefix.addr(), prefix.prefix_len()).unwrap())
+        .collect();
+    let matches = |routes: &[RouteMessage]| {
+        table_matches(&routes.iter().collect::<Vec<_>>(), 42, table, &wanted)
+    };
+    assert!(matches(&routes));
+    routes[0] = blocked_route_message(table, refused[0].addr(), refused[0].prefix_len()).unwrap();
+    assert!(!matches(&routes));
+    assert!(outlives_link(&routes[0], table));
+    assert!(!outlives_link(&routes[1], table));
+
+    // A partial map: only what it selects is refused.
+    let plan = selected(&["198.51.100.0/24", "2001:db8::/32"], false, true);
+    assert_eq!(uncarried_ipv4(&plan), nets(&["198.51.100.0/24"]));
+    assert_eq!(
+        tunnel_routes(&plan, &nothing),
+        nets(&["2001:db8::/32", "198.51.100.0/24"])
+    );
+    // What another VPN keeps goes back to the main table.
+    let yielded = Yield {
+        networks: nets(&["198.51.100.0/24"]),
+        resolvers: Vec::new(),
+    };
+    assert_eq!(tunnel_routes(&plan, &yielded), nets(&["2001:db8::/32"]));
+
+    // An IPv4-only tunnel: blocked IPv6 has nothing of its own to receive.
+    let plan = selected(&["0.0.0.0/0", "::/0"], true, false);
+    assert!(uncarried_ipv4(&plan).is_empty());
+    assert_eq!(tunnel_routes(&plan, &nothing), nets(&["0.0.0.0/0"]));
+    assert_eq!(unreachable_routes(&plan, &nothing), plan.blocked());
+    assert!(!plan.blocked().is_empty());
+
+    // No IPv4 in the table, no need of loose reverse-path filtering.
+    let plan = RoutePlan::from_destinations(&nets(&["2001:db8::/32"])).unwrap();
+    assert!(!routes_ipv4(&plan));
+}
+
 #[tokio::test]
 async fn incomplete_or_excessive_inspection_never_counts_as_an_empty_table() {
     fn item() -> NetlinkMessage<RouteNetlinkMessage> {

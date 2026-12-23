@@ -521,6 +521,43 @@ async fn an_ipv4_only_server_tunnels_ipv4_and_blocks_the_selected_ipv6() {
 }
 
 #[tokio::test]
+async fn a_server_that_routes_only_ipv6_has_the_selected_ipv4_refused_on_the_tunnel() {
+    let directory = Directory::new();
+    let (host, observed, _cancel) = fixture(&directory);
+    // It assigns an IPv4 address all the same.
+    let mut offer = tun_offer(&host.target);
+    offer.redirect_ipv4 = 0;
+    offer.redirect_ipv6 = 0;
+    offer.redirect_flags = 0;
+    offer.route_count = 1;
+    offer.routes[0] = mastervpn_core::openvpn::abi::Route {
+        network: mastervpn_core::openvpn::abi::Ip {
+            family: 6,
+            ..Default::default()
+        },
+        prefix: 0,
+        metric: -1,
+        exclude: 0,
+    };
+    observed.borrow_mut().tun_offer = offer;
+    let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+    host.dns_servers = vec!["2001:db8::53".parse().unwrap()];
+    assert!(host.approve().await.unwrap());
+    assert!(host.negotiate().await.unwrap());
+    let (destinations, blocked) = host.backend.applied_routes.clone().unwrap();
+    assert!(destinations.iter().all(|route| route.addr().is_ipv6()));
+    assert!(!blocked.is_empty() && blocked.iter().all(|route| route.addr().is_ipv4()));
+    // The guard's list is the routes' own, and is durable before the tunnel.
+    let guard = serde_json::to_value(&host.policy).unwrap();
+    assert_eq!(guard["uncarried"], serde_json::json!(blocked));
+    let recorded = host.journal.record().unwrap().guard.clone();
+    assert_eq!(recorded.as_ref(), Some(&host.policy));
+    host.verify().await.unwrap();
+    host.finish().await.unwrap();
+    assert!(host.journal.record().is_none());
+}
+
+#[tokio::test]
 async fn a_selection_wider_than_the_servers_routes_is_routed_whole() {
     let directory = Directory::new();
     let (mut host, observed, _cancel) = fixture(&directory);

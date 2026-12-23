@@ -2,7 +2,10 @@
 //! Callers supply a trusted local directory, never a path from IPC or a profile.
 use super::EngineError;
 use super::firewall::GuardPolicy;
-use mastervpn_core::connection::{ConnectionManager, ProfileRef};
+use mastervpn_core::{
+    connection::{ConnectionManager, ProfileRef},
+    policy::RoutePlan,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::CStr,
@@ -412,6 +415,7 @@ impl Journal {
         &mut self,
         dns: mastervpn_core::policy::DnsPlan,
         addresses: &[ipnet::IpNet],
+        routes: &RoutePlan,
     ) -> Result<GuardPolicy, EngineError> {
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
         if self.kind != Kind::Remote || record.version != 9 {
@@ -422,7 +426,8 @@ impl Journal {
             .clone()
             .ok_or(EngineError::JournalInvalid)?
             .with_dns(dns)?
-            .with_tunnel_addresses(addresses)?;
+            .with_tunnel_addresses(addresses)?
+            .with_uncarried(routes)?;
         record.version = 10;
         record.routing = Some(true);
         record.guard = Some(guard.clone());
@@ -456,11 +461,13 @@ impl Journal {
     }
 
     /// Durably authorize one nonpersistent TUN and its DNS/routes before creation.
-    /// Adding DNS and the addresses does not change the already-armed OpenVPN firewall objects.
+    /// Adding DNS, the addresses and what the tunnel does not carry leaves the
+    /// already-armed OpenVPN firewall objects as they are.
     pub fn prepare_tun(
         &mut self,
         dns: mastervpn_core::policy::DnsPlan,
         addresses: &[ipnet::IpNet],
+        routes: &RoutePlan,
     ) -> Result<GuardPolicy, EngineError> {
         let record = self.record.as_mut().ok_or(EngineError::JournalInvalid)?;
         if self.kind != Kind::OpenVpn || record.version != 7 {
@@ -471,7 +478,8 @@ impl Journal {
             .clone()
             .ok_or(EngineError::JournalInvalid)?
             .with_dns(dns)?
-            .with_tunnel_addresses(addresses)?;
+            .with_tunnel_addresses(addresses)?
+            .with_uncarried(routes)?;
         record.version = 8;
         record.routing = Some(true);
         record.guard = Some(guard.clone());

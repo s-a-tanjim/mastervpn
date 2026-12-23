@@ -613,7 +613,9 @@ impl<S: TunnelEngine, B: TunBackend> Protected<S, B> {
         self.backend.dns_available().await?;
         self.current()?;
         let addresses: Vec<_> = plan.addresses().iter().map(|a| a.address).collect();
-        self.policy = self.journal.prepare_tun(plan.dns().clone(), &addresses)?;
+        self.policy = self
+            .journal
+            .prepare_tun(plan.dns().clone(), &addresses, &routes)?;
         let device = self.backend.create_tun(self.id, plan.mtu()).await?;
         let index = device.index;
         self.tunnel = Some(Tunnel {
