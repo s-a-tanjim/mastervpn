@@ -172,12 +172,13 @@ SILENCED = ("protocol=gre", "protocol=ipsec-esp", "protocol=udp {side}-port=500,
 
 
 def routeros_script(site, name, user, password, psk, radius_secret, wireguard_key, wireguard_peer):
-    """The .rsc that makes a fresh CHR the lab's server. It expects ca, server and other-name as PEM
-    files, and gives every protocol the lab's user, resolver and address ranges. Every name and value
+    """What makes a fresh CHR the lab's server: an .rsc to import, and then the commands that name a
+    certificate, for `CERTIFICATE_UNKNOWN`. It expects ca, server and other-name as PEM files, and
+    gives every protocol the lab's user, resolver and address ranges. Every name and value
     is in the CLI reference of its release: https://manual.mikrotik.com/docs/7.25/cli-reference/"""
     v6 = site.carries_ipv6
     script = [f'/interface/ethernet/set [find mac-address="{MACS[link].upper()}"] name={link}' for link in site.links]
-    add = script.append
+    add, with_certificate = script.append, []
     add("/ip/dhcp-client/remove [find]")
     add("/interface/bridge/add name=servers protocol-mode=none")
     for address, link in (*site.addresses, *((address, "servers") for address in site.far)):
@@ -201,10 +202,10 @@ def routeros_script(site, name, user, password, psk, radius_secret, wireguard_ke
     add(f"/ppp/secret/add name={quoted(user)} password={quoted(password)} service=any profile=lab")
     add("/interface/pptp-server/server/set enabled=yes authentication=mschap2 default-profile=lab")
     add(f"/interface/l2tp-server/server/set enabled=no use-ipsec=required ipsec-secret={quoted(psk)} authentication=mschap2 default-profile=lab")
-    add("/interface/sstp-server/server/set enabled=yes port=443 certificate=server authentication=mschap2 "
+    with_certificate.append("/interface/sstp-server/server/set enabled=yes port=443 certificate=server authentication=mschap2 "
         "tls-version=only-1.2 pfs=yes ciphers=aes256-gcm-sha384,aes256-sha default-profile=lab")
     for protocol in ("udp", "tcp"):
-        add(f"/interface/ovpn-server/server/add name={protocol} protocol={protocol} port=1194 mode=ip netmask=24 certificate=server "
+        with_certificate.append(f"/interface/ovpn-server/server/add name={protocol} protocol={protocol} port=1194 mode=ip netmask=24 certificate=server "
             "auth=sha256 cipher=aes256-gcm tls-version=only-1.2 require-client-certificate=no default-profile=lab disabled=no")
 
     # IKEv2, and the IKEv1 that L2TP's server makes from the default profile and proposal.
@@ -219,7 +220,8 @@ def routeros_script(site, name, user, password, psk, radius_secret, wireguard_ke
     for protocol, sign_in in IDENTITIES.items():
         for peer, address in ((protocol, "0.0.0.0/0"), *([(f"{protocol}-v6", "::/0")] if v6 else [])):
             add(f"/ip/ipsec/peer/add name={peer} address={address} exchange-mode=ike2 passive=yes profile=ike2 disabled=yes")
-            add(f"/ip/ipsec/identity/add peer={peer} {sign_in.format(name=name, psk=quoted(psk))} generate-policy=port-strict "
+            (with_certificate.append if "certificate=" in sign_in else add)(
+                f"/ip/ipsec/identity/add peer={peer} {sign_in.format(name=name, psk=quoted(psk))} generate-policy=port-strict "
                 "mode-config=ike2 policy-template-group=ike2")
     add(f"/radius/add service=ipsec address={site.radius} secret={quoted(radius_secret)} timeout=3s")
 
@@ -243,17 +245,23 @@ def routeros_script(site, name, user, password, psk, radius_secret, wireguard_ke
     add("/ip/firewall/filter/add chain=input protocol=tcp dst-port=22 action=drop")
     add("/ipv6/firewall/filter/add chain=input connection-state=established action=accept")
     add(f"/ipv6/firewall/filter/add chain=input protocol=tcp dst-port=22 src-address=!{site.manager}/128 action=drop")
-    return "\n".join(script) + "\n"
+    return "\n".join(script) + "\n", with_certificate
+
+
+# RouterOS's answer to a command that names a certificate it imported a moment ago. The certificate is
+# listed by then, with its key and as trusted, so only the command itself tells when it is usable.
+CERTIFICATE_UNKNOWN = "input does not match any value of certificate"
 
 
 def refusal(script, answer):
-    """What RouterOS said about `script`, with the text of the line it names, without its secrets."""
-    said, lines = answer.strip()[-600:], script.splitlines()
+    """What RouterOS said about `script`, with the text of the line it names, without its secrets.
+    An error in a command ends in a trace: first the line of `script`, then the one of the import."""
+    said, lines = answer[max(answer.rfind("Script Error:"), 0):].strip()[-600:], script.splitlines()
     named = re.findall(r"\bline (\d+)", said)
-    if not named or not 0 < int(named[-1]) <= len(lines):
+    if not named or not 0 < int(named[0]) <= len(lines):
         return said
-    line = re.sub(r'(secret|password|private-key)="(?:\\.|[^"\\])*"', r"\1=...", lines[int(named[-1]) - 1])
-    return f"{said}\n  line {named[-1]}: {line}"
+    line = re.sub(r'(secret|password|private-key)="(?:\\.|[^"\\])*"', r"\1=...", lines[int(named[0]) - 1])
+    return f"{said}\n  line {named[0]}: {line}"
 
 
 LOG_MARK = "lab case:"

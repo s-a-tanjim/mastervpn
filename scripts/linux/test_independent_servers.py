@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Offline checks of the servers and routers that are not ours: their images' checksums, the
 configurations written for them and what the cases expect of them; no root required."""
+import contextlib
 import dataclasses
 import gzip
 import hashlib
 import importlib.util
+import io
+import itertools
 from pathlib import Path
 import re
 import shlex
@@ -100,8 +103,12 @@ DOCUMENTED = {
 
 
 class RouterOs(unittest.TestCase):
-    def script(self, site):
+    def parts(self, site):
         return servers.routeros_script(site, smoke.NAME, "alice", 'pa"s$', "psk", "radius", "PRIVATE=", "PUBLIC=")
+
+    def script(self, site):
+        imported, with_certificate = self.parts(site)
+        return imported + "\n".join(with_certificate)
 
     def test_secrets_are_quoted(self):
         self.assertIn(r'password="pa\"s\$"', self.script(servers.NAMESPACE_SITE))
@@ -114,7 +121,7 @@ class RouterOs(unittest.TestCase):
         self.assertIn("/ip/service/disable [find dynamic=no name!=ssh]", script)
 
     def test_the_import_keeps_its_own_session(self):
-        lines = self.script(servers.NAMESPACE_SITE).splitlines()
+        lines = self.parts(servers.NAMESPACE_SITE)[0].splitlines()
         established, ssh = lines[-2:]
         self.assertIn("connection-state=established action=accept", established)
         self.assertIn("dst-port=22", ssh)
@@ -147,8 +154,43 @@ class RouterOs(unittest.TestCase):
         script = 'one\n/ppp/secret/add name="alice" password="pa\\"s" service=any\n'
         self.assertEqual(servers.refusal(script, "syntax error (line 2 column 9)\r\n"),
                          'syntax error (line 2 column 9)\n  line 2: /ppp/secret/add name="alice" password=... service=any')
+        # The trace ends with the import's own line; what it printed before is noise.
+        self.assertEqual(servers.refusal(script, "  files-imported: 1\r\nScript Error: no such item (/ppp/secret/add (service); line 2) (:import; line 1)\r\n"),
+                         "Script Error: no such item (/ppp/secret/add (service); line 2) (:import; line 1)\n"
+                         '  line 2: /ppp/secret/add name="alice" password=... service=any')
         for unknown in ("bad command name", "syntax error (line 9 column 1)"):
             self.assertEqual(servers.refusal(script, unknown), unknown)
+
+    def test_the_import_names_no_certificate(self):
+        for site, commands in ((servers.NAMESPACE_SITE, 7), (servers.vm_site("fe80::2"), 5)):
+            imported, with_certificate = self.parts(site)
+            self.assertNotIn(" certificate=", imported)
+            self.assertEqual(len(with_certificate), commands)
+            for command in with_certificate:
+                self.assertIn(" certificate=server ", command)
+                # Sent over SSH and shown in errors.
+                self.assertNotRegex(command, r'["$;\[]|secret|password')
+
+    def test_a_certificate_is_waited_for_and_nothing_else_is(self):
+        unknown = RuntimeError(f"ssh: {servers.CERTIFICATE_UNKNOWN} (/interface/sstp-server/server/set (certificate); line 1)")
+        clock = itertools.count()
+        with mock.patch.object(peer, "chr_run") as run, mock.patch.object(peer.time, "sleep"), \
+                mock.patch.object(peer.time, "time", side_effect=lambda: next(clock)), contextlib.redirect_stdout(io.StringIO()):
+            run.side_effect = [unknown, unknown, ""]
+            peer.chr_with_certificate("/x certificate=server")
+            self.assertEqual(run.call_count, 3)
+            # Printed with exit status 0.
+            run.side_effect = [f"{servers.CERTIFICATE_UNKNOWN}\r\n", ""]
+            peer.chr_with_certificate("/x certificate=server")
+            for answer in (RuntimeError("ssh: syntax error"), ["bad command name"]):
+                run.side_effect = answer
+                run.reset_mock()
+                with self.assertRaisesRegex(RuntimeError, "syntax error|bad command"):
+                    peer.chr_with_certificate("/x certificate=server")
+                self.assertEqual(run.call_count, 1)
+            run.side_effect = unknown
+            with self.assertRaisesRegex(RuntimeError, "/x certificate=server.*does not match any value"):
+                peer.chr_with_certificate("/x certificate=server")
 
     def test_every_name_it_uses_exists(self):
         for site in (servers.NAMESPACE_SITE, servers.vm_site("fe80::2")):
@@ -158,7 +200,7 @@ class RouterOs(unittest.TestCase):
             pools = set(re.findall(r"pool/add name=(\S+)", script))
             self.assertLessEqual(set(re.findall(r"(?:remote-address|address-pool)=(\S+)", script)), pools)
             peers = re.findall(r"ipsec/peer/add name=(\S+)", script)
-            self.assertEqual(peers, re.findall(r"identity/add peer=(\S+)", script))
+            self.assertCountEqual(peers, re.findall(r"identity/add peer=(\S+)", script))
             self.assertEqual(any(":" in line.split("address=")[1].split()[0] for line in script.splitlines() if "/address/add" in line),
                              site.carries_ipv6)
 

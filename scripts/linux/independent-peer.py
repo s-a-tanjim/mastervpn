@@ -51,7 +51,7 @@ SCRIPT = Path(__file__).resolve().parent / "remote-access-peer.sh"
 NAME, USER, PASSWORD, PSK = "vpn.lab.test", "alice", "lab-password-1", "lab-shared-secret-1"
 VM = os.environ.get("RA_MODE") == "vm"
 NIC = os.environ.get("RA_NIC", "enp0s8")
-BOOT_TIMEOUT, REKEY_TIMEOUT = 600, 240
+BOOT_TIMEOUT, REKEY_TIMEOUT, CERTIFICATE_TIMEOUT = 600, 240, 60
 BIG_FILE = 1 << 20
 CHR_VERBS = {"outage", "select", "spis", "wg-peer", "certificate", "sstp-tls", "mppe", "sessions", "log"}
 # The provider's end of OpenWrt's line. The same each time: OpenWrt would send to the former one for up to a minute.
@@ -154,6 +154,24 @@ def chr_order(command):
         raise RuntimeError(f"RouterOS on {command[:120]!r}: {answer[:400]}")
 
 
+def chr_with_certificate(command):
+    """A command that names an imported certificate, repeated until RouterOS knows it. One that is
+    refused has changed nothing."""
+    start = time.time()
+    while True:
+        try:
+            chr_order(command)
+        except RuntimeError as error:
+            if servers.CERTIFICATE_UNKNOWN not in str(error):
+                raise
+            if time.time() - start > CERTIFICATE_TIMEOUT:
+                raise RuntimeError(f"RouterOS still does not know the certificate after {CERTIFICATE_TIMEOUT} s: {command}: {error}") from error
+            time.sleep(1)
+        else:
+            print(f"chr: {command.split()[0]} took its certificate after {time.time() - start:.0f} s")
+            return
+
+
 def chr_first_login():
     """Waits for a CHR nobody set up yet, and gives its admin a password at once."""
     empty, password = private(PEER / "chr.empty", "\n"), private(PEER / "chr.password", secrets.token_hex(16) + "\n")
@@ -182,14 +200,17 @@ def chr_configure():
     chr_first_login()
     secret = secrets.token_hex(16)
     radius(secret, servers.VM_ADDRESS if VM else "10.200.0.1")
-    script = private(PEER / "lab.rsc", servers.routeros_script(
-        site, NAME, USER, PASSWORD, PSK, secret, (PEER / "wg-server.key").read_text().strip(), (PEER / "wg-client.pub").read_text().strip()))
+    text, with_certificate = servers.routeros_script(
+        site, NAME, USER, PASSWORD, PSK, secret, (PEER / "wg-server.key").read_text().strip(), (PEER / "wg-client.pub").read_text().strip())
+    script = private(PEER / "lab.rsc", text)
     files = [script, *(PEER / f"{name}.{kind}" for name, kinds in (("ca", ["pem"]), ("server", ["pem", "key"]), ("other-name", ["pem", "key"]))
                        for kind in kinds)]
     chr_login(PEER / "chr.password", "scp", *files, f"admin@[{chr_address()}%{chr_link()}]:/")
     answer = chr_run("/import file-name=lab.rsc")
     if "executed successfully" not in answer:
-        raise RuntimeError(f"RouterOS refused lab.rsc: {servers.refusal(script.read_text(), answer)}")
+        raise RuntimeError(f"RouterOS refused lab.rsc: {servers.refusal(text, answer)}")
+    for command in with_certificate:
+        chr_with_certificate(command)
     (PEER / "chr.export").write_text(chr_run("/system/resource/print; /export"))
     # The client's profiles.
     address = servers.VM_ADDRESS if VM else "172.31.1.2"
