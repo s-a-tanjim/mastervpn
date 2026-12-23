@@ -250,8 +250,12 @@ trait Backend {
     async fn dns_available(&mut self) -> Result<(), EngineError>;
     async fn apply_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
     async fn verify_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
-    async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError>;
-    async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError>;
+    /// Reverts the link's settings, as far as the resolver lets it. The link is
+    /// deleted next, and they go with it.
+    async fn clear_dns(&mut self, index: u32, plan: &DnsPlan);
+    /// Waits, for a bounded time, until the resolver knows the deleted link no
+    /// more.
+    async fn dns_removed(&mut self, index: u32);
     /// Domain rules: the session state the Linux backend's route and guard
     /// operations include. Test backends ignore it.
     fn set_domains(&mut self, _state: Option<std::sync::Arc<domains::DomainState>>) {}
@@ -635,9 +639,7 @@ impl<B: Backend> Device<B> {
         if let Some(identity) = &identity
             && let Some(dns) = self.guard.as_ref().and_then(GuardPolicy::link_dns)
         {
-            let result = self.backend.clear_dns(identity.index, &dns).await;
-            self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
-            result?;
+            self.backend.clear_dns(identity.index, &dns).await;
         }
         if self.routing {
             self.backend
@@ -661,7 +663,7 @@ impl<B: Backend> Device<B> {
         if self.guard.as_ref().and_then(GuardPolicy::dns).is_some()
             && let Some(index) = self.index
         {
-            self.backend.dns_removed(index).await?;
+            self.backend.dns_removed(index).await;
         }
         if let Some(guard) = &self.guard
             && self.guard_committed

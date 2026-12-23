@@ -63,6 +63,14 @@ impl Machine {
     pub fn stop(&self) {
         self.state().running = None;
     }
+    /// It runs and never answers.
+    pub fn hang(&self) {
+        self.state().answers = false;
+    }
+    /// Other software points the tunnel's link at a resolver of its own.
+    pub fn take_over(&self) {
+        self.state().link.as_mut().unwrap().servers = vec!["192.0.2.53".parse().unwrap()];
+    }
     pub fn link_deleted(&self) {
         self.state().link = None;
     }
@@ -165,10 +173,11 @@ impl Session {
             .verify(42, &[], &plan(), &LinkDomains::default(), &self.cancelled)
             .await
     }
+    /// Whether the resolver confirmed each step.
     async fn cleanup(&mut self) -> Result<(), EngineError> {
-        self.resolver.clear(42, &plan()).await?;
+        self.resolver.remove(42, Removal::Settings(&plan())).await?;
         self.machine.link_deleted();
-        self.resolver.removed(42).await
+        self.resolver.remove(42, Removal::Link).await
     }
     fn settled(&self) -> bool {
         self.machine.servers() == plan().servers()
@@ -273,31 +282,42 @@ async fn cleanup_completes_whatever_became_of_the_resolver() {
 
         let mut session = Session::connected().await;
         session.machine.state().during_change = Some(happens);
-        assert_eq!(session.resolver.clear(42, &plan()).await, Ok(()), "{name}");
+        let plan = plan();
+        let reverted = session.resolver.remove(42, Removal::Settings(&plan)).await;
+        assert_eq!(reverted, Ok(()), "{name}");
         if session.machine.state().running.is_some() {
             assert!(session.machine.servers().is_empty(), "reverted: {name}");
         }
         // Back, or replaced once more, before it is asked about the link.
         session.machine.restart_keeping();
         session.machine.link_deleted();
-        assert_eq!(session.resolver.removed(42).await, Ok(()), "after: {name}");
+        let removed = session.resolver.remove(42, Removal::Link).await;
+        assert_eq!(removed, Ok(()), "after: {name}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_resolver_that_runs_must_confirm_the_removal() {
+async fn a_resolver_that_runs_is_asked_for_a_bounded_time() {
     let mut session = Session::connected().await;
-    session.machine.state().answers = false;
-    let clear = session.resolver.clear(42, &plan()).await;
-    assert_eq!(clear, Err(EngineError::DnsUnavailable));
-    session.machine.state().answers = true;
+    let plan = plan();
     session.machine.state().during_change = Some(|_| {});
-    let clear = session.resolver.clear(42, &plan()).await;
-    assert_eq!(clear, Err(EngineError::DnsUncertain));
-    session.resolver.clear(42, &plan()).await.unwrap();
+    let reverted = session.resolver.remove(42, Removal::Settings(&plan)).await;
+    assert_eq!(reverted, Err(EngineError::DnsUncertain));
     // It still lists the link.
-    let removed = session.resolver.removed(42).await;
-    assert_eq!(removed, Err(EngineError::DnsVerification));
-    session.machine.link_deleted();
-    session.resolver.removed(42).await.unwrap();
+    let started = Instant::now();
+    assert!(session.resolver.remove(42, Removal::Link).await.is_err());
+    assert!(started.elapsed() <= DEADLINE);
+    // It answers nothing, not even who it is.
+    session.machine.hang();
+    session.resolver.found = None;
+    let started = Instant::now();
+    session.resolver.clear(42, &plan).await;
+    session.resolver.removed(42).await;
+    assert!(started.elapsed() <= 2 * DEADLINE);
+    // What other software set is left as it is.
+    let mut session = Session::connected().await;
+    session.machine.take_over();
+    let theirs = session.machine.servers();
+    session.resolver.clear(42, &plan).await;
+    assert_eq!(session.machine.servers(), theirs);
 }

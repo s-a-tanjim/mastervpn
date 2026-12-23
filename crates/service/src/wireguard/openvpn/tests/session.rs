@@ -332,10 +332,7 @@ async fn retained_cleanup_failure_cannot_authorize_retry_or_discard_recovery_met
     for stage in [
         "block_guard",
         "inspect_tun",
-        "clear_dns",
-        "uncertain_clear_dns",
         "remove_rules",
-        "dns_removed",
         "verify_routes_removed",
         "verify_guard",
     ] {
@@ -356,9 +353,6 @@ async fn retained_cleanup_failure_cannot_authorize_retry_or_discard_recovery_met
         );
         assert!(!host.backend.history.contains(&"release_guard"));
         host.backend.fail_at = None;
-        if stage == "uncertain_clear_dns" {
-            assert_eq!(host.reconcile(false).await, Err(EngineError::DnsUncertain));
-        }
         host.finish().await.unwrap();
         assert!(host.journal.record().is_none());
     }

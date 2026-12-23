@@ -1492,3 +1492,21 @@ async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
     assert_eq!(host.backend.guard_state, None);
     assert!(host.journal.record().is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_does_not_depend_on_what_the_resolver_says() {
+    use crate::wireguard::dns::current::{CurrentResolver, tests::Machine};
+    for obstruct in [Machine::hang, Machine::take_over] {
+        let directory = Directory::new();
+        let machine = Machine::new();
+        let mut host = with_link(&directory).await;
+        host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+        assert!(host.negotiate().await.unwrap());
+        obstruct(&machine);
+        assert!(host.verify().await.is_err());
+        host.reconcile(true).await.unwrap();
+        assert!(!host.backend.has_link());
+        assert_eq!(host.backend.guard_state, None);
+        assert!(host.journal.record().is_none());
+    }
+}

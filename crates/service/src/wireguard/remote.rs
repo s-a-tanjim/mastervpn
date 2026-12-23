@@ -720,9 +720,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         if self.dns_uncertain && !release {
             return Err(EngineError::DnsUncertain);
         }
-        let result = cleanup(&mut self.backend, &mut self.journal, &self.root, release).await;
-        self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
-        result?;
+        cleanup(&mut self.backend, &mut self.journal, &self.root, release).await?;
         self.retry_ready = !release && self.journal.record().is_some();
         self.guard_armed = self.retry_ready;
         if release {
@@ -791,7 +789,7 @@ async fn cleanup<B: LinkBackend>(
         if index.is_some_and(|index| index != found) {
             return Err(EngineError::OwnershipChanged);
         }
-        backend.clear_dns(found, &dns).await?;
+        backend.clear_dns(found, &dns).await;
     }
     backend.remove_rules(routing::table_id(id).get()).await?;
     if let Some((found, _)) = found {
@@ -806,7 +804,7 @@ async fn cleanup<B: LinkBackend>(
     if let Some(index) = index.or(found.map(|(index, _)| index))
         && policy.link_dns().is_some()
     {
-        backend.dns_removed(index).await?;
+        backend.dns_removed(index).await;
     }
     backend
         .verify_routes_removed(routing::table_id(id).get())

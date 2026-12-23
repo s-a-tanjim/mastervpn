@@ -291,6 +291,7 @@ def case_network_resolver(lab, case):
 
 RESOLVED = "systemd-resolved.service"
 BACK_WITHIN = 20  # Seconds from a restart of systemd-resolved until names resolve again.
+FROZEN_WITHIN = 40  # Two questions of 5 s each, after a check that may be waiting for the resolver.
 GIVES_UP_WITHIN = 75  # The controller waits 30 s, then may ask the protocol's helper for the cause.
 
 
@@ -304,6 +305,16 @@ def resolver_stopped(lab):
     finally:
         lab.sh("systemctl", "unmask", "--runtime", RESOLVED, check=True)
         lab.sh("systemctl", "start", RESOLVED, check=True, timeout=60)
+
+
+@contextlib.contextmanager
+def resolver_frozen(lab):
+    """systemd-resolved runs and answers nothing. systemd's watchdog leaves it alone for minutes."""
+    lab.sh("systemctl", "kill", "--signal=STOP", RESOLVED, check=True)
+    try:
+        yield
+    finally:
+        lab.sh("systemctl", "kill", "--signal=CONT", RESOLVED, check=True)
 
 
 def restart_resolver(lab, resolvers, name, who, address):
@@ -343,7 +354,7 @@ def connected(lab, case, *destinations, **options):
 def case_resolver_restart(lab, case):
     """A session outlives a restart of systemd-resolved, as a package upgrade causes, and its names
     never reach the network's resolver meanwhile. Without a resolver it ends blocked, and Disconnect
-    works in every state: while none runs, and in a controller started after the restart."""
+    works in every state: while none runs, while it is frozen, and in a controller started after the restart."""
     known = f"nas.{HOME}"
     with network_dns(lab, NETWORK), known_host(lab, "198.51.100.77", known):
         with lab.session(case, lab.everything()):
@@ -384,6 +395,15 @@ def case_resolver_restart(lab, case):
             announce(lab, NETWORK)
             time.sleep(10)  # systemd starts the controller again after two seconds.
             ended_clean(lab, lab.disconnect())
+
+            connected(lab, case, lab.everything())
+            with resolver_frozen(lab):
+                started = time.monotonic()
+                final = lab.disconnect()
+                took = time.monotonic() - started
+                ended_clean(lab, final)
+                print(f"    with a frozen resolver Disconnect took {took:.0f} s")
+                lab.expect(took < FROZEN_WITHIN, f"Disconnect took {took:.0f} s")
         finally:
             with contextlib.suppress(RuntimeError, OSError, KeyError):
                 lab.disconnect()

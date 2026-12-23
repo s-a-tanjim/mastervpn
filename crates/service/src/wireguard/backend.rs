@@ -603,14 +603,10 @@ impl Backend for LinuxBackend {
             .verify(index, &lan, plan, &extra, &cancelled)
             .await
     }
-    async fn clear_dns(
-        &mut self,
-        index: u32,
-        plan: &mastervpn_core::policy::DnsPlan,
-    ) -> Result<(), EngineError> {
+    async fn clear_dns(&mut self, index: u32, plan: &mastervpn_core::policy::DnsPlan) {
         self.resolver.clear(index, plan).await
     }
-    async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError> {
+    async fn dns_removed(&mut self, index: u32) {
         self.resolver.removed(index).await
     }
     fn set_domains(&mut self, state: Option<Arc<DomainState>>) {

@@ -721,10 +721,7 @@ async fn active_tun_rejects_repeated_negotiation_and_retains_cleanup_failures() 
         "renegotiate",
         "block_guard",
         "inspect_tun",
-        "clear_dns",
-        "uncertain_clear_dns",
         "remove_rules",
-        "dns_removed",
         "verify_routes_removed",
         "release_guard",
     ] {
@@ -769,10 +766,7 @@ async fn recovery_refuses_a_live_tun_and_cleans_absent_devices_without_core() {
     assert!(host.tunnel.is_some());
     // Closing all process descriptors removes the nonpersistent device/routes.
     // A reopened host must still clean rules and verify resolver disappearance.
-    host.backend
-        .clear_dns(42, host.policy.dns().unwrap())
-        .await
-        .unwrap();
+    host.backend.clear_dns(42, host.policy.dns().unwrap()).await;
     let device = host.tunnel.take().unwrap().device;
     host.backend.close_tun(device);
     let mut backend = std::mem::take(&mut host.backend);
@@ -1024,4 +1018,25 @@ async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
     assert!(!host.backend.has_link());
     assert_eq!(host.backend.guard_state, None);
     assert!(host.journal.record().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_does_not_depend_on_what_the_resolver_says() {
+    use crate::wireguard::dns::current::{CurrentResolver, tests::Machine};
+    for obstruct in [Machine::hang, Machine::take_over] {
+        let directory = Directory::new();
+        let machine = Machine::new();
+        let (mut host, observed, _cancel) = fixture(&directory);
+        host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+        observed.borrow_mut().tun_offer = tun_offer(&host.target);
+        let mut host = host.begin(1000, &profile_ref()).await.unwrap();
+        host.approve().await.unwrap();
+        host.negotiate().await.unwrap();
+        obstruct(&machine);
+        assert!(host.verify().await.is_err());
+        host.finish().await.unwrap();
+        assert!(!host.backend.has_link());
+        assert_eq!(host.backend.guard_state, None);
+        assert!(host.journal.record().is_none());
+    }
 }

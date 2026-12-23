@@ -400,15 +400,13 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
         if self.dns_uncertain && !release {
             return Err(EngineError::DnsUncertain);
         }
-        let result = cleanup(
+        cleanup(
             &mut self.backend,
             &mut self.journal,
             &mut self.tunnel,
             release,
         )
-        .await;
-        self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
-        result?;
+        .await?;
         self.retry_ready = !release && self.journal.record().is_some();
         self.guard_armed = self.retry_ready;
         if release {
@@ -717,7 +715,7 @@ async fn cleanup<B: TunBackend>(
             if tunnel.as_ref().map(|t| t.device.index) != Some(found) {
                 return Err(EngineError::ProtectionRetained);
             }
-            backend.clear_dns(found, &dns).await?;
+            backend.clear_dns(found, &dns).await;
         }
         backend.remove_rules(routing::table_id(id).get()).await?;
         if let Some(tunnel) = tunnel.take() {
@@ -727,7 +725,7 @@ async fn cleanup<B: TunBackend>(
             return Err(EngineError::CleanupIncomplete);
         }
         if let Some(index) = index {
-            backend.dns_removed(index).await?;
+            backend.dns_removed(index).await;
         }
     }
     backend

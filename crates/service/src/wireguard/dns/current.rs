@@ -207,41 +207,55 @@ impl<S: Source> CurrentResolver<S> {
         }
     }
 
-    /// Reverts the link's settings, before the link is deleted.
-    pub async fn clear(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError> {
+    /// Reverts the link's settings, before the link is deleted. Cleanup goes on
+    /// either way: they are the link's, and go with it.
+    pub async fn clear(&mut self, index: u32, plan: &DnsPlan) {
         self.link = None;
-        self.remove(index, Removal::Settings(plan)).await
-    }
-
-    /// Waits until the resolver has let go of a link the kernel no longer has.
-    pub async fn removed(&mut self, index: u32) -> Result<(), EngineError> {
-        self.remove(index, Removal::Link).await
-    }
-
-    /// A resolver that runs must confirm the removal. One that does not has
-    /// nothing to confirm: the settings go with the link, which the caller
-    /// deletes, and one started later knows only links that exist. One that is
-    /// replaced meanwhile is asked anew.
-    async fn remove(&mut self, index: u32, removal: Removal<'_>) -> Result<(), EngineError> {
-        let deadline = Instant::now() + DEADLINE;
-        loop {
-            let result = match self.find().await {
-                Ok(None) => return Ok(()),
-                Ok(Some(resolver)) => match removal {
-                    Removal::Settings(plan) => clear(resolver, index, plan).await,
-                    Removal::Link => removed(resolver, index).await,
-                },
-                Err(error) => Err(error),
-            };
-            let replaced = match &self.found {
-                Some(found) => !found.is_current().await,
-                None => true,
-            };
-            if result.is_ok() || !replaced || Instant::now() >= deadline {
-                return result;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        if self.remove(index, Removal::Settings(plan)).await == Err(EngineError::DnsConflict) {
+            crate::log_warn!(
+                "dns",
+                "The tunnel's link has DNS settings of other software. They go with the link."
+            );
         }
+    }
+
+    /// Asks whether the resolver has let go of a link that the kernel no longer
+    /// has. Its answer cannot hold up cleanup.
+    pub async fn removed(&mut self, index: u32) {
+        if self.remove(index, Removal::Link).await.is_err() {
+            crate::log_warn!(
+                "dns",
+                "systemd-resolved did not confirm that it dropped the tunnel's DNS settings. The link they belong to is gone."
+            );
+        }
+    }
+
+    /// Within `DEADLINE`. A resolver that is not running has nothing to
+    /// confirm; one that is replaced meanwhile is asked anew.
+    async fn remove(&mut self, index: u32, removal: Removal<'_>) -> Result<(), EngineError> {
+        let asking = async {
+            loop {
+                let result = match self.find().await {
+                    Ok(None) => return Ok(()),
+                    Ok(Some(resolver)) => match removal {
+                        Removal::Settings(plan) => clear(resolver, index, plan).await,
+                        Removal::Link => removed(resolver, index).await,
+                    },
+                    Err(error) => Err(error),
+                };
+                let replaced = match &self.found {
+                    Some(found) => !found.is_current().await,
+                    None => true,
+                };
+                if result.is_ok() || !replaced {
+                    return result;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(DEADLINE, asking)
+            .await
+            .unwrap_or(Err(EngineError::DnsUnavailable))
     }
 }
 

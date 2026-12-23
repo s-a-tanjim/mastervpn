@@ -374,30 +374,21 @@ impl Backend for FakeBackend {
             Err(EngineError::DnsVerification)
         }
     }
-    async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) -> Result<(), EngineError> {
+    async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) {
         assert_eq!(index, 42);
-        self.step("clear_dns")?;
+        self.history.push("clear_dns");
         self.dns = None;
         if let Some(resolver) = &mut self.resolver {
-            return resolver.clear(index, plan).await;
+            resolver.clear(index, plan).await;
         }
-        if self.fail_at == Some("uncertain_clear_dns") {
-            return Err(EngineError::DnsUncertain);
-        }
-        Ok(())
     }
-    async fn dns_removed(&mut self, index: u32) -> Result<(), EngineError> {
+    async fn dns_removed(&mut self, index: u32) {
         assert_eq!(index, 42);
-        self.step("dns_removed")?;
+        assert!(self.link.is_none(), "the link goes first");
+        self.history.push("dns_removed");
         if let Some(resolver) = &mut self.resolver {
-            assert!(self.link.is_none(), "the link goes first");
             resolver.source().link_deleted();
-            return resolver.removed(index).await;
-        }
-        if self.dns.is_none() {
-            Ok(())
-        } else {
-            Err(EngineError::DnsVerification)
+            resolver.removed(index).await;
         }
     }
     async fn guard_available(&mut self, _: Uuid) -> Result<(), EngineError> {
@@ -853,27 +844,36 @@ async fn uncertain_dns_mutations_preserve_the_interface_and_blocking_guard_for_r
     assert!(device.journal.record().is_none());
 }
 
-#[tokio::test]
-async fn dns_cleanup_failure_keeps_protection_and_prevents_reuse() {
-    let directory = Directory::new();
-    let mut device = Device::new(FakeBackend::default(), directory.open());
-    let config = config();
-    let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
-    device
-        .start(&config, &endpoints(), Some(&routes))
-        .await
-        .unwrap();
-    device.backend.fail_at = Some("clear_dns");
-    assert!(device.stop().await.is_err());
-    assert!(device.backend.link.is_some());
-    assert_eq!(device.backend.guard_state, Some(None));
-    device.backend.fail_at = Some("dns_removed");
-    assert!(device.stop().await.is_err());
-    assert!(device.backend.link.is_none());
-    assert_eq!(device.backend.guard_state, Some(None));
-    assert!(device.journal.record().is_some());
-    device.backend.fail_at = None;
-    device.stop().await.unwrap();
+#[tokio::test(start_paused = true)]
+async fn cleanup_does_not_depend_on_what_the_resolver_says() {
+    for obstruct in [Machine::hang, Machine::take_over] {
+        let directory = Directory::new();
+        let machine = Machine::new();
+        let backend = FakeBackend {
+            resolver: Some(CurrentResolver::new(machine.clone())),
+            ..Default::default()
+        };
+        let mut device = Device::new(backend, directory.open());
+        let config = config();
+        let routes = RoutePlan::compile(&config, RouteSelection::Full).unwrap();
+        device
+            .start(&config, &endpoints(), Some(&routes))
+            .await
+            .unwrap();
+        obstruct(&machine);
+        // A session never goes on with settings it could not read back.
+        assert!(device.verify(&config, &routes).await.is_err());
+        // The link is what must be gone before the guard is.
+        device.backend.fail_delete = true;
+        assert!(device.stop().await.is_err());
+        assert_eq!(device.backend.guard_state, Some(None));
+        assert!(device.journal.record().is_some());
+        device.backend.fail_delete = false;
+        device.stop().await.unwrap();
+        assert!(device.backend.link.is_none());
+        assert_eq!(device.backend.guard_state, None);
+        assert!(device.journal.record().is_none());
+    }
 }
 
 #[tokio::test]
