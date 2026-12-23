@@ -9,7 +9,7 @@ use super::{
     Backend, EngineError,
     backend::LinuxBackend,
     domains::DomainState,
-    firewall::{Firewall, GuardPolicy, GuardRemote, HelperTransport, UserAddress},
+    firewall::{GuardPolicy, GuardRemote, HelperTransport, UserAddress},
     guard_failed,
     journal::{ChildRecord, Journal, RemoteRecord, SessionOwner},
     routing::{self, HelperRoute},
@@ -123,6 +123,9 @@ pub(super) trait LinkBackend: Backend {
     ) -> Result<(), EngineError>;
     /// Puts the ordinary guard back, verified; nothing without a window.
     async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError>;
+    /// Ends a window that a stopped controller left open, with the guard the
+    /// journal records.
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy);
 }
 
 pub(super) fn link_name(protocol: RemoteProtocol, id: Uuid) -> String {
@@ -838,9 +841,11 @@ pub(super) struct RemotePlatform<F: Factory, B: LinkBackend> {
 }
 
 impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
-    pub(super) fn new(
+    /// A sign-in window ends with the controller that opened it: none is left
+    /// once the saved session can be shown.
+    pub(super) async fn new(
         owner: u32,
-        backend: B,
+        mut backend: B,
         journal: Journal,
         root: PathBuf,
         factory: F,
@@ -857,6 +862,11 @@ impl<F: Factory, B: LinkBackend> RemotePlatform<F, B> {
         } else {
             ConnectionManager::default()
         };
+        if let Some(record) = journal.record()
+            && let Some(guard) = &record.guard
+        {
+            backend.end_left_sign_in(record.device_id, guard).await;
+        }
         Ok((
             Self {
                 state: State::Dormant(Some(Box::new((backend, journal)))),
@@ -1440,7 +1450,7 @@ impl Factory for Helpers {
 
 /// The remote-access controller. Restores a saved session's owner
 /// without parsing credentials or starting helpers.
-pub(crate) fn controller(
+pub(crate) async fn controller(
     owner: u32,
     deployment: super::Deployment,
 ) -> Result<
@@ -1455,26 +1465,12 @@ pub(crate) fn controller(
         .map_err(|_| EngineError::IsolationRequired)?;
     let root = deployment.remote_journal();
     let journal = Journal::open_remote(root)?;
-    let left = journal
-        .record()
-        .and_then(|record| Some((record.device_id, record.guard.clone()?)));
-    super::app_rules::resume(left.as_ref().map(|(_, guard)| guard));
+    super::app_rules::resume(journal.record().and_then(|record| record.guard.as_ref()));
     let (_cancel, cancelled) = watch::channel(false);
-    let backend = LinuxBackend::for_recovery(cancelled.clone())?;
+    let backend = LinuxBackend::for_recovery(cancelled)?;
     let (platform, manager) =
-        RemotePlatform::new(owner, backend, journal, root.to_path_buf(), Helpers)?;
+        RemotePlatform::new(owner, backend, journal, root.to_path_buf(), Helpers).await?;
     let (handle, executor) = Executor::with_manager(owner, platform, manager)
         .map_err(|_| EngineError::SessionOwnership)?;
-    Ok((
-        handle,
-        tokio::spawn(async move {
-            // A sign-in window ends with the controller that opened it.
-            if let Some((id, policy)) = left {
-                Firewall::new(cancelled)
-                    .restore_after_sign_in(id, &policy)
-                    .await;
-            }
-            executor.run_with_network_changes().await
-        }),
-    ))
+    Ok((handle, tokio::spawn(executor.run_with_network_changes())))
 }

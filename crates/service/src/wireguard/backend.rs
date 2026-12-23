@@ -417,6 +417,10 @@ impl super::remote::LinkBackend for LinuxBackend {
         LinuxBackend::close_sign_in(self, id, policy).await
     }
 
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) {
+        LinuxBackend::end_left_sign_in(self, id, policy).await
+    }
+
     async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError> {
         let ip = trusted_program(&["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"])?;
         let reqid_text = reqid.to_string();

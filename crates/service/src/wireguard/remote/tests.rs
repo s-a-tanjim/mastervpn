@@ -630,7 +630,9 @@ async fn an_exit_node_refuses_before_the_servers_name_is_looked_up() {
     let journal = Journal::open_remote(&directory.path).unwrap();
     use mastervpn_core::connection::model::ProtectionMode;
     let (mut platform, mut manager) =
-        RemotePlatform::new(1000, backend, journal, directory.path.clone(), Never).unwrap();
+        RemotePlatform::new(1000, backend, journal, directory.path.clone(), Never)
+            .await
+            .unwrap();
     // A lookup would fail with another code.
     platform.resolve = false;
     let config = request(serde_json::json!({
@@ -1111,6 +1113,8 @@ async fn a_recorded_helper_is_ended_only_while_it_runs_its_program() {
 
 mod sign_in {
     use super::*;
+    use crate::wireguard::tests::no_window_outlives_its_attempt;
+    use mastervpn_core::connection::model::{ConnectionPhase, ProtectionMode};
     use std::sync::Arc;
 
     /// A server that waits at a page, then lets the tunnel up when told.
@@ -1120,6 +1124,7 @@ mod sign_in {
         /// The computer sleeps past this sign-in's end during a poll, which
         /// then finds that the server refused.
         sleeps_through: Option<Arc<SignIn>>,
+        refuses: Rc<Cell<bool>>,
     }
 
     impl Engine for Waiting {
@@ -1129,6 +1134,11 @@ mod sign_in {
         async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
             if let Some(sign_in) = &self.sleeps_through {
                 sign_in.sleep(Duration::from_secs(301));
+                return Err(EngineError::RemoteFailure(
+                    FailureCode::AuthenticationRejected,
+                ));
+            }
+            if self.refuses.get() {
                 return Err(EngineError::RemoteFailure(
                     FailureCode::AuthenticationRejected,
                 ));
@@ -1188,6 +1198,7 @@ mod sign_in {
             page,
             up: up.clone(),
             sleeps_through: None,
+            refuses: Rc::default(),
         };
         host.start(engine).await.unwrap();
         (host, up)
@@ -1313,5 +1324,142 @@ mod sign_in {
             host.backend.fail_at = None;
             host.reconcile(true).await.unwrap();
         }
+    }
+
+    struct Server {
+        up: Rc<Cell<bool>>,
+        refuses: Rc<Cell<bool>>,
+    }
+
+    impl Factory for Server {
+        type Engine = Waiting;
+        fn create(&mut self, _: &Configuration) -> Result<Waiting, EngineError> {
+            Ok(Waiting {
+                page: Ok(page()),
+                up: self.up.clone(),
+                sleeps_through: None,
+                refuses: self.refuses.clone(),
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_attempt_is_over_in_status_while_its_window_is_open() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Accepted,
+            Refused,
+            TimedOut,
+            Disconnected,
+            Stopped,
+        }
+        for end in [
+            End::Accepted,
+            End::Refused,
+            End::TimedOut,
+            End::Disconnected,
+            End::Stopped,
+        ] {
+            let directory = Directory::new();
+            let mut config = request(serde_json::json!({
+                "format": "mastervpn-remote-access", "version": 1, "protocol": "IKEv2",
+                "server": SERVER, "ikev2": {"auth": "eapMschapv2"},
+            }));
+            let sign_in = sites();
+            config.sign_in = Some(sign_in.clone());
+            let backend = FakeBackend::default();
+            let window = backend.sign_in.clone();
+            let (up, refuses) = <(Rc<Cell<bool>>, Rc<Cell<bool>>)>::default();
+            let (platform, manager) = RemotePlatform::new(
+                1000,
+                backend,
+                Journal::open_remote(&directory.path).unwrap(),
+                directory.path.clone(),
+                Server {
+                    up: up.clone(),
+                    refuses: refuses.clone(),
+                },
+            )
+            .await
+            .unwrap();
+            let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
+            let watched = no_window_outlives_its_attempt(handle.snapshots.clone(), window.clone());
+            let controls = async {
+                let mut snapshots = handle.snapshots.clone();
+                handle
+                    .connect(1000, profile(), ProtectionMode::WhileActive, config)
+                    .await
+                    .unwrap();
+                let session = snapshots
+                    .wait_for(|snapshot| snapshot.web_sign_in.is_some())
+                    .await
+                    .unwrap()
+                    .session
+                    .clone()
+                    .unwrap()
+                    .id;
+                handle
+                    .open_sign_in(1000, 1000, session.clone(), page().host().into(), false)
+                    .await
+                    .unwrap();
+                assert!(window.lock().unwrap().is_some());
+                let phase = match end {
+                    End::Accepted => {
+                        up.set(true);
+                        ConnectionPhase::Connected
+                    }
+                    End::Refused => {
+                        refuses.set(true);
+                        ConnectionPhase::Failed
+                    }
+                    End::TimedOut => {
+                        sign_in.sleep(Duration::from_secs(301));
+                        ConnectionPhase::Failed
+                    }
+                    End::Disconnected => {
+                        handle.disconnect(1000, session).await.unwrap();
+                        ConnectionPhase::Disconnected
+                    }
+                    End::Stopped => return drop(handle),
+                };
+                snapshots
+                    .wait_for(|snapshot| snapshot.phase == phase)
+                    .await
+                    .unwrap();
+                drop(handle);
+            };
+            tokio::time::timeout(Duration::from_secs(60), async {
+                tokio::join!(controls, executor.run(), watched)
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{end:?}"));
+            assert_eq!(*window.lock().unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_left_by_a_crash_is_closed_before_the_saved_session_is_shown() {
+        let directory = Directory::new();
+        let (mut host, _) = waiting(&directory, Ok(page()), Some(sites())).await;
+        let backend = std::mem::take(&mut host.backend);
+        drop(host);
+        let window = backend.sign_in.clone();
+        *window.lock().unwrap() = Some(vec![page().host().into()]);
+        let (platform, manager) = RemotePlatform::new(
+            1000,
+            backend,
+            Journal::open_remote(&directory.path).unwrap(),
+            directory.path.clone(),
+            Helpers,
+        )
+        .await
+        .unwrap();
+        let (handle, _executor) = Executor::with_manager(1000, platform, manager).unwrap();
+        assert_eq!(
+            handle.snapshots.borrow().phase,
+            ConnectionPhase::Failed,
+            "the executor has not run"
+        );
+        assert_eq!(*window.lock().unwrap(), None);
     }
 }

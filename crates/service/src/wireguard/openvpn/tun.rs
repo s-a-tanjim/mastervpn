@@ -48,6 +48,9 @@ pub(in crate::wireguard) trait TunBackend: Backend {
     ) -> Result<(), EngineError>;
     /// Puts the blocking guard back, verified, if a window is open.
     async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError>;
+    /// Ends a window that a stopped controller left open, with the guard the
+    /// journal records.
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy);
 }
 
 pub(in crate::wireguard) fn name(id: Uuid) -> String {
@@ -281,6 +284,9 @@ impl TunBackend for LinuxBackend {
     }
     async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
         LinuxBackend::close_sign_in(self, id, policy).await
+    }
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) {
+        LinuxBackend::end_left_sign_in(self, id, policy).await
     }
     async fn create_tun(&mut self, id: Uuid, mtu: u16) -> Result<TunDevice, EngineError> {
         let fd = open(&name(id))?;

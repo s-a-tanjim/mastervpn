@@ -89,6 +89,29 @@ pub(super) struct FakeBackend {
     pub(super) other_dns: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// Follows a session until its controller has stopped. Once Status says that
+/// an attempt is over, or connected, no sign-in window is open.
+pub(super) async fn no_window_outlives_its_attempt(
+    mut snapshots: tokio::sync::watch::Receiver<
+        mastervpn_core::connection::model::ConnectionSnapshot,
+    >,
+    window: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>,
+) {
+    use mastervpn_core::connection::model::ConnectionPhase;
+    loop {
+        let phase = snapshots.borrow_and_update().phase;
+        if matches!(
+            phase,
+            ConnectionPhase::Connected | ConnectionPhase::Failed | ConnectionPhase::Disconnected
+        ) {
+            assert_eq!(*window.lock().unwrap(), None, "{phase:?} with a window");
+        }
+        if snapshots.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 impl FakeBackend {
     /// A link brought up by a helper, as pppd would.
     pub(super) fn add_link(&mut self, name: &str) {
@@ -100,6 +123,15 @@ impl FakeBackend {
             wireguard: false,
             up: true,
         });
+    }
+    /// Whether a window was open. Whoever watches the session's state sees it
+    /// once more before the window is gone.
+    async fn end_window(&mut self) -> bool {
+        if self.sign_in.lock().unwrap().is_none() {
+            return false;
+        }
+        tokio::task::yield_now().await;
+        self.sign_in.lock().unwrap().take().is_some()
     }
     pub(super) fn has_link(&self) -> bool {
         self.link.is_some()
@@ -175,6 +207,9 @@ impl super::remote::LinkBackend for FakeBackend {
     async fn close_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) -> Result<(), EngineError> {
         super::openvpn::tun::TunBackend::close_sign_in(self, id, policy).await
     }
+    async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) {
+        super::openvpn::tun::TunBackend::end_left_sign_in(self, id, policy).await
+    }
     async fn flush_ipsec(&mut self, reqid: u32) -> Result<(), EngineError> {
         self.flushed = Some(reqid);
         self.step("flush_ipsec")
@@ -213,10 +248,15 @@ impl super::openvpn::tun::TunBackend for FakeBackend {
         self.step("open_sign_in")
     }
     async fn close_sign_in(&mut self, _: Uuid, _: &GuardPolicy) -> Result<(), EngineError> {
-        if self.sign_in.lock().unwrap().take().is_some() {
+        if self.end_window().await {
             self.step("close_sign_in")?;
         }
         Ok(())
+    }
+    async fn end_left_sign_in(&mut self, _: Uuid, _: &GuardPolicy) {
+        if self.end_window().await {
+            self.guard_state = Some(None);
+        }
     }
     async fn create_tun(
         &mut self,
@@ -368,6 +408,7 @@ impl Backend for FakeBackend {
         _: Option<u32>,
     ) -> Result<(), EngineError> {
         self.step("block_guard")?;
+        self.end_window().await;
         self.guard_state = Some(None);
         Ok(())
     }

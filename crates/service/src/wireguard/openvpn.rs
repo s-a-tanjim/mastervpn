@@ -3,7 +3,7 @@
 use super::{
     Backend, EngineError,
     backend::LinuxBackend,
-    firewall::{Firewall, GuardPolicy},
+    firewall::GuardPolicy,
     journal::{Journal, SessionOwner},
     lab, routing,
 };

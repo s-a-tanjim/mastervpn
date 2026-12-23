@@ -190,7 +190,9 @@ async fn authenticated_controller_pins_input_and_can_start_a_different_session_a
         })
     };
     let (platform, manager) =
-        ControllerPlatform::new(1000, FakeBackend::default(), journal, factory).unwrap();
+        ControllerPlatform::new(1000, FakeBackend::default(), journal, factory)
+            .await
+            .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
     controller.networks.openvpn = Some(handle);
@@ -371,11 +373,13 @@ async fn controller_recovers_saved_owner_without_profile_secrets_or_native_creat
     };
     let journal = Journal::open_transport(&directory.path).unwrap();
     assert!(matches!(
-        ControllerPlatform::new(1001, FakeBackend::default(), journal, factory),
+        ControllerPlatform::new(1001, FakeBackend::default(), journal, factory).await,
         Err(EngineError::SessionOwnership)
     ));
     let journal = Journal::open_transport(&directory.path).unwrap();
-    let (platform, manager) = ControllerPlatform::new(1000, backend, journal, factory).unwrap();
+    let (platform, manager) = ControllerPlatform::new(1000, backend, journal, factory)
+        .await
+        .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
     controller.networks.openvpn = Some(handle);
@@ -455,6 +459,7 @@ async fn native_factory_refusal_leaves_no_guard_or_recovery_record() {
         journal,
         |_: &Configuration| -> Result<Engine, EngineError> { Err(EngineError::OpenVpn) },
     )
+    .await
     .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
@@ -504,8 +509,9 @@ async fn an_exit_node_refuses_before_any_name_is_looked_up() {
             panic!("a refused connection starts nothing")
         };
         let journal = Journal::open_transport(&directory.path).unwrap();
-        let (mut platform, mut manager) =
-            ControllerPlatform::new(1000, backend, journal, factory).unwrap();
+        let (mut platform, mut manager) = ControllerPlatform::new(1000, backend, journal, factory)
+            .await
+            .unwrap();
         let request = |approved| {
             let mut input = input("vpn.example.com");
             if options.starts_with("proto") {

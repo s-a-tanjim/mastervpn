@@ -131,6 +131,12 @@ impl LinuxBackend {
         self.block_guard(id, policy, None).await?;
         self.verify_guard(id, policy, None).await
     }
+
+    pub(super) async fn end_left_sign_in(&mut self, id: Uuid, policy: &GuardPolicy) {
+        Firewall::new(self.cancelled.clone())
+            .restore_after_sign_in(id, policy)
+            .await;
+    }
 }
 
 /// Opens the guard for the addresses the window's sites resolve to.

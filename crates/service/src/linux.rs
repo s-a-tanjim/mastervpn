@@ -179,7 +179,7 @@ pub async fn serve_network(
     controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     // Always attached, so a saved session is recovered even when its
     // helpers have been uninstalled since.
-    let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment)?;
+    let (handle, remote_worker) = crate::wireguard::remote::controller(uid, deployment).await?;
     controller.networks.remote = Some(handle);
     controller.networks.remote_protocols =
         crate::RemoteProtocols::Detected(crate::wireguard::remote::availability);
@@ -204,7 +204,8 @@ pub async fn serve_network(
     #[cfg(feature = "openvpn-native")]
     let (result, openvpn_retained) = {
         let (handle, executor) =
-            crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)?;
+            crate::openvpn::executor(uid, deployment, crate::openvpn::native::Native::configured)
+                .await?;
         controller.networks.openvpn = Some(handle);
         let (result, stopped) =
             tokio::join!(serve_with_edits(&runtime, controller, deployment), executor);

@@ -1,5 +1,7 @@
+use super::super::controller::ControllerPlatform;
 use super::session::phase;
 use super::*;
+use crate::wireguard::tests::no_window_outlives_its_attempt;
 use crate::{
     executor::{Error, Executor, Handle},
     sign_in::SignIn,
@@ -7,7 +9,10 @@ use crate::{
 use mastervpn_core::{
     connection::{
         ControlError,
-        model::{ConnectionPhase, FailureCode, ProtectionMode, ProtectionState, WebSignInStatus},
+        model::{
+            ConnectionPhase, ConnectionSnapshot, FailureCode, ProtectionMode, ProtectionState,
+            WebSignInStatus,
+        },
     },
     model::OpenVpnWebSignIn,
     openvpn::web_sign_in::SignInPage,
@@ -96,10 +101,34 @@ impl Attempt {
     }
 }
 
-/// Runs `controls` over an attempt the server holds with `offer`.
+/// Runs `controls` over an attempt the server holds with `offer`, then
+/// disconnects.
 async fn held(sites: Option<&[&str]>, offer: SignInOffer, controls: impl AsyncFnOnce(&Attempt)) {
     let directory = Directory::new();
-    let (host, engine, _cancel) = fixture(&directory);
+    let last = until_stopped(&directory, sites, offer, async |attempt| {
+        controls(attempt).await;
+        attempt
+            .handle
+            .disconnect(OWNER, attempt.session())
+            .await
+            .unwrap();
+        phase(&attempt.handle, ConnectionPhase::Disconnected).await;
+        assert_eq!(attempt.names(), None);
+    })
+    .await;
+    assert_eq!(last.protection, ProtectionState::Off);
+    assert!(!directory.path.join("device.json").exists());
+}
+
+/// Runs `controls` over an attempt the server holds with `offer`, then stops
+/// the controller.
+async fn until_stopped(
+    directory: &Directory,
+    sites: Option<&[&str]>,
+    offer: SignInOffer,
+    controls: impl AsyncFnOnce(&Attempt),
+) -> ConnectionSnapshot {
+    let (host, engine, _cancel) = fixture(directory);
     engine.borrow_mut().auth_state = 3;
     engine.borrow_mut().snapshot.event = 2;
     engine.borrow_mut().sign_in = offer;
@@ -114,6 +143,7 @@ async fn held(sites: Option<&[&str]>, offer: SignInOffer, controls: impl AsyncFn
         panic!("a second attempt")
     });
     let (handle, executor) = Executor::new(OWNER, platform).unwrap();
+    let watched = no_window_outlives_its_attempt(handle.snapshots.clone(), window.clone());
     let attempt = Attempt {
         handle,
         engine,
@@ -134,22 +164,60 @@ async fn held(sites: Option<&[&str]>, offer: SignInOffer, controls: impl AsyncFn
             .unwrap();
         attempt.engine.borrow_mut().connect_on_tun = true;
         controls(&attempt).await;
-        attempt
-            .handle
-            .disconnect(OWNER, attempt.session())
-            .await
-            .unwrap();
-        phase(&attempt.handle, ConnectionPhase::Disconnected).await;
-        assert_eq!(attempt.names(), None);
         drop(attempt);
     };
-    let (_, last) = tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(run, executor.run())
+    let (_, last, _) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(run, executor.run(), watched)
     })
     .await
     .unwrap();
-    assert_eq!(last.protection, ProtectionState::Off);
-    assert!(!directory.path.join("device.json").exists());
+    last
+}
+
+#[tokio::test]
+async fn a_disconnect_or_a_stop_closes_an_open_window() {
+    let opened = async |attempt: &Attempt| {
+        attempt.waiting().await;
+        let host = "login.example.com";
+        attempt.open(1000, host, true).await.unwrap();
+        assert!(attempt.names().is_some());
+    };
+    let offer = || asks(&format!("WEB_AUTH::{URL}"), 60);
+    held(Some(&[]), offer(), opened).await;
+    let directory = Directory::new();
+    let last = until_stopped(&directory, Some(&[]), offer(), opened).await;
+    assert_eq!(last.protection, ProtectionState::Blocking);
+    assert_eq!(last.web_sign_in, None);
+}
+
+#[tokio::test]
+async fn a_window_left_by_a_crash_is_closed_before_the_saved_session_is_shown() {
+    let directory = Directory::new();
+    let (mut host, _, _cancel) = fixture(&directory);
+    host.prepare(OWNER, Uuid::new_v4(), &profile_ref())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let backend = std::mem::take(&mut host.backend);
+    drop(host);
+    let window = backend.sign_in.clone();
+    *window.lock().unwrap() = Some(vec!["login.example.com".into()]);
+    let journal = Journal::open_transport(&directory.path).unwrap();
+    let (platform, manager) = ControllerPlatform::new(
+        OWNER,
+        backend,
+        journal,
+        |_: &Configuration| -> Result<Engine, EngineError> { panic!("recovery starts nothing") },
+    )
+    .await
+    .unwrap();
+    let (handle, _executor) = Executor::with_manager(OWNER, platform, manager).unwrap();
+    assert_eq!(
+        handle.snapshots.borrow().phase,
+        ConnectionPhase::Failed,
+        "the executor has not run"
+    );
+    assert_eq!(*window.lock().unwrap(), None);
 }
 
 #[tokio::test]

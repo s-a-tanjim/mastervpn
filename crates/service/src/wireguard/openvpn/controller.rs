@@ -24,9 +24,11 @@ pub(super) struct ControllerPlatform<S: ObservedEngine, B: TunBackend, F> {
 impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, EngineError>>
     ControllerPlatform<S, B, F>
 {
-    pub(super) fn new(
+    /// A sign-in window ends with the controller that opened it: none is left
+    /// once the saved session can be shown.
+    pub(super) async fn new(
         owner: u32,
-        backend: B,
+        mut backend: B,
         journal: Journal,
         create: F,
     ) -> Result<(Self, ConnectionManager), EngineError> {
@@ -42,6 +44,11 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
         } else {
             ConnectionManager::default()
         };
+        if let Some(record) = journal.record()
+            && let Some(guard) = &record.guard
+        {
+            backend.end_left_sign_in(record.device_id, guard).await;
+        }
         Ok((
             Self {
                 state: State::Dormant(Some(Box::new((backend, journal, create)))),
@@ -215,7 +222,10 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
 /// thread and stops after every handle has been dropped.
 /// Saved sessions restore ownership without parsing credentials or constructing
 /// a native engine.
-pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, EngineError>>(
+pub(crate) async fn executor<
+    S: ObservedEngine,
+    F: FnMut(&Configuration) -> Result<S, EngineError>,
+>(
     owner: u32,
     deployment: crate::wireguard::Deployment,
     create: F,
@@ -228,23 +238,12 @@ pub(crate) fn executor<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
 > {
     deployment.require()?;
     let journal = Journal::open_transport(deployment.openvpn_journal())?;
-    let left = journal
-        .record()
-        .and_then(|record| Some((record.device_id, record.guard.clone()?)));
-    crate::wireguard::app_rules::resume(left.as_ref().map(|(_, guard)| guard));
+    crate::wireguard::app_rules::resume(journal.record().and_then(|record| record.guard.as_ref()));
     let (_cancel, cancel) = watch::channel(false);
-    let backend = LinuxBackend::for_recovery(cancel.clone())?;
-    let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create)?;
+    let backend = LinuxBackend::for_recovery(cancel)?;
+    let (platform, manager) = ControllerPlatform::new(owner, backend, journal, create).await?;
     let (handle, executor) = Executor::with_manager(owner, platform, manager)?;
-    Ok((handle, async move {
-        // A sign-in window ends with the controller that opened it.
-        if let Some((id, policy)) = left {
-            Firewall::new(cancel)
-                .restore_after_sign_in(id, &policy)
-                .await;
-        }
-        executor.run_with_network_changes().await
-    }))
+    Ok((handle, executor.run_with_network_changes()))
 }
 
 /// Isolated OpenVPN-only controller for the disposable-VM lab.
@@ -255,7 +254,7 @@ pub async fn serve_lab<S: ObservedEngine, F: FnMut(&Configuration) -> Result<S, 
     require_isolation()?;
     let mut controller = Controller::new(owner)?;
     let runtime = crate::linux::Runtime::new()?;
-    let (handle, executor) = executor(owner, crate::wireguard::Deployment::Lab, create)?;
+    let (handle, executor) = executor(owner, crate::wireguard::Deployment::Lab, create).await?;
     controller.networks.openvpn = Some(handle);
     let (result, stopped) = tokio::join!(runtime.serve(controller), executor);
     result?;

@@ -71,6 +71,7 @@ async fn authenticated_framed_challenge_exchange_is_private_single_use_and_sessi
         Journal::open_transport(&directory.path).unwrap(),
         move |_: &Configuration| Ok(source.take().expect("never replay initial credentials")),
     )
+    .await
     .unwrap();
     let (handle, executor) = Executor::with_manager(1000, platform, manager).unwrap();
     let mut controller = Controller::new(1000).unwrap();
