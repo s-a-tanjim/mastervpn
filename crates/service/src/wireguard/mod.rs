@@ -119,6 +119,10 @@ pub enum EngineError {
     AppRules,
     #[error("The nftables helper is missing or fails ownership/permissions checks.")]
     FirewallHelperUnavailable,
+    #[error(
+        "The traffic guard needs the arp family and fib matches of nftables, which this kernel or nft lacks. Check its modules nf_tables, nft_fib_inet, nft_fib_ipv4 and nft_fib_ipv6."
+    )]
+    FirewallUnsupported,
     #[error("The existing firewall state conflicts with the requested traffic guard.")]
     FirewallConflict,
     #[error("The traffic guard could not be verified. Protection must be treated as uncertain.")]

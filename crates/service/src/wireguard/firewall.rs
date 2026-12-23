@@ -1148,6 +1148,11 @@ impl GuardPolicy {
     /// have an IPv4 address and still lead nowhere, and a program refused at
     /// once goes on to IPv6.
     ///
+    /// A refusal goes to the packet's source. A program can give an IPv6 packet
+    /// one that is not this computer's (`IPV6_FREEBIND`), so such a packet is
+    /// dropped without a word: this computer would send that address a packet
+    /// in the name of another.
+    ///
     /// In output, where a packet can be refused and not only dropped, and which
     /// no forwarded packet passes: those of containers and virtual machines get
     /// their source later, or keep their own.
@@ -1158,15 +1163,16 @@ impl GuardPolicy {
             json!({"chain": {"family": INET, "table": table, "name": SOURCE_CHAIN,
                 "type": "filter", "hook": "output", "prio": 300, "policy": "accept"}}),
         );
+        let counted = |counter: &str| json!({"counter": counter});
         let refused = |counter: &str| {
-            let counted = json!({"counter": counter});
             [
                 vec![
+                    local_source(),
                     equal(meta("l4proto"), json!(TCP)),
-                    counted.clone(),
+                    counted(counter),
                     tcp_reset(),
                 ],
-                vec![counted, port_unreachable()],
+                vec![local_source(), counted(counter), port_unreachable()],
             ]
         };
         let mut rule = |tag: &str, mut expr: Vec<Value>, expressions: Vec<Value>| {
@@ -1195,6 +1201,8 @@ impl GuardPolicy {
         for expressions in refused(SOURCES_REFUSED) {
             rule("tunnel-source", on_tunnel(), expressions);
         }
+        let dropped = vec![counted(SOURCES_REFUSED), json!({"drop": null})];
+        rule("tunnel-source", on_tunnel(), dropped);
     }
 
     /// A match on each of the tunnel's addresses as the source.
@@ -1617,7 +1625,8 @@ impl GuardPolicy {
 
     /// The same exceptions as the egress chain, then a refusal for every DNS
     /// port that chain drops. It only answers sooner: whatever it refuses,
-    /// postrouting would drop.
+    /// postrouting would drop, and does when the source is not this computer's
+    /// (see `tunnel_source`).
     fn local_dns(&self, objects: &mut Vec<Value>, id: Uuid, index: Option<u32>) {
         let table = table_name(id);
         objects.push(
@@ -1683,6 +1692,7 @@ impl GuardPolicy {
             rule(
                 "dns",
                 vec![
+                    local_source(),
                     // The port's protocol match implies the l4proto one, and
                     // nft lists it without.
                     equal(payload(protocol, "dport"), json!(port)),
@@ -1900,6 +1910,8 @@ pub(super) enum Listing<'a> {
 pub(super) trait Nft {
     /// Applies `commands` as one transaction.
     async fn run(&self, commands: Value, cancellable: bool) -> Result<Vec<u8>, EngineError>;
+    /// Whether the kernel would apply `commands`, without applying them.
+    async fn check(&self, commands: Value) -> Result<(), EngineError>;
     async fn list(&self, listing: Listing<'_>, cancellable: bool) -> Result<Vec<u8>, EngineError>;
 }
 
@@ -1948,6 +1960,13 @@ impl LinuxNft {
 }
 
 impl Nft for LinuxNft {
+    async fn check(&self, commands: Value) -> Result<(), EngineError> {
+        let bytes = serde_json::to_vec(&commands).map_err(|_| EngineError::InvalidConfiguration)?;
+        self.helper(&["-c", "-j", "-n", "-f", "-"], Some(&bytes), true)
+            .await
+            .map(|_| ())
+    }
+
     async fn run(&self, commands: Value, cancellable: bool) -> Result<Vec<u8>, EngineError> {
         let bytes = serde_json::to_vec(&commands).map_err(|_| EngineError::InvalidConfiguration)?;
         if bytes.len() > MAX_DOCUMENT {
@@ -2070,6 +2089,28 @@ impl<N: Nft> Firewall<N> {
             return Err(EngineError::FirewallConflict);
         }
         Ok(())
+    }
+
+    /// Whether the kernel and nft have what not every system has and some
+    /// guards use only once the tunnel is up: the `arp` family and `fib`
+    /// matches. The kernel checks one rule and discards it.
+    pub async fn supported(&self, id: Uuid) -> Result<(), EngineError> {
+        let table = table_name(id);
+        let commands = [
+            json!({"create": {"table": {"family": ARP, "name": table}}}),
+            json!({"create": {"table": {"family": INET, "name": table}}}),
+            json!({"add": {"chain": {"family": INET, "table": table, "name": LEAVING_CHAIN,
+                "type": "filter", "hook": "postrouting", "prio": 300, "policy": "accept"}}}),
+            json!({"add": {"rule": {"family": INET, "table": table, "chain": LEAVING_CHAIN,
+                "expr": [local_source(), {"drop": null}]}}}),
+        ];
+        self.nft
+            .check(json!({"nftables": commands}))
+            .await
+            .map_err(|error| match error {
+                EngineError::FirewallVerification => EngineError::FirewallUnsupported,
+                error => error,
+            })
     }
 
     /// This computer's traffic outside the tunnel since the guard was

@@ -146,6 +146,9 @@ pub(super) struct FakeNft {
     next_handle: Cell<u64>,
     pub(super) lose_ack: Cell<bool>,
     pub(super) reject: Cell<bool>,
+    /// What `check` was asked, and an error for it to answer with.
+    checked: RefCell<Vec<Value>>,
+    unsupported: Cell<Option<EngineError>>,
     listings: RefCell<Vec<String>>,
     /// An index the next listing of a table still shows by the name of its
     /// link, which is gone by the time the name is looked up.
@@ -176,6 +179,11 @@ fn named(mut objects: Vec<Value>, index: u32, name: &str) -> Vec<Value> {
 }
 
 impl Nft for FakeNft {
+    async fn check(&self, commands: Value) -> Result<(), EngineError> {
+        self.checked.borrow_mut().push(commands);
+        self.unsupported.take().map_or(Ok(()), Err)
+    }
+
     async fn list(&self, listing: Listing<'_>, _: bool) -> Result<Vec<u8>, EngineError> {
         self.listings.borrow_mut().push(format!("{listing:?}"));
         let objects = self.objects.borrow();
@@ -312,6 +320,30 @@ async fn guard_survives_interface_lifetime_and_releases_only_explicitly() {
 }
 
 #[tokio::test]
+async fn a_kernel_without_the_guards_matches_is_told_from_a_failed_guard() {
+    let firewall = Firewall {
+        nft: FakeNft::default(),
+        elements: None,
+    };
+    let id = Uuid::new_v4();
+    firewall.supported(id).await.unwrap();
+    let asked = firewall.nft.checked.borrow()[0].to_string();
+    assert!(asked.contains(r#""family":"arp""#) && asked.contains(r#""fib""#));
+    for (answer, reported) in [
+        (
+            EngineError::FirewallVerification,
+            EngineError::FirewallUnsupported,
+        ),
+        (EngineError::Cancelled, EngineError::Cancelled),
+    ] {
+        firewall.nft.unsupported.set(Some(answer));
+        assert_eq!(firewall.supported(id).await, Err(reported));
+    }
+    // Nothing was installed for it.
+    assert!(firewall.nft.objects.borrow().is_empty());
+}
+
+#[tokio::test]
 async fn failed_or_uncertain_transactions_preserve_protection_and_foreign_state() {
     let firewall = Firewall {
         nft: FakeNft::default(),
@@ -441,6 +473,9 @@ fn passes(
                     right == packet.mark & masked[1].as_u64().unwrap() as u32
                 } else if *left == connection_mark() {
                     right == packet.flow
+                } else if *condition == local_source()["match"] {
+                    // Every sender of these packets uses an address of its own.
+                    true
                 } else {
                     let payload = &left["payload"];
                     match (
@@ -1325,12 +1360,13 @@ fn refusals(objects: &mut [Value]) -> Vec<(String, u64, &mut Value)> {
             rule["chain"] == LOCAL_CHAIN && comment.ends_with(":dns")
         })
         .map(|rule| {
-            assert_eq!(rule["expr"].as_array().unwrap().len(), 2);
-            let port = &rule["expr"][0]["match"];
+            assert_eq!(rule["expr"].as_array().unwrap().len(), 3);
+            assert_eq!(rule["expr"][0], local_source());
+            let port = &rule["expr"][1]["match"];
             let protocol = port["left"]["payload"]["protocol"].as_str().unwrap();
             let protocol = protocol.to_owned();
             let port = port["right"].as_u64().unwrap();
-            (protocol, port, &mut rule["expr"][1])
+            (protocol, port, &mut rule["expr"][2])
         })
         .collect()
 }
@@ -3383,7 +3419,12 @@ fn refused_to(
 }
 
 /// This computer's addresses in these tests, beside the tunnel's.
-const OWN_ADDRESSES: [&str; 2] = ["198.51.100.20", "2001:db8::20"];
+const OWN_ADDRESSES: [&str; 4] = [
+    "192.0.2.10",
+    "198.51.100.20",
+    "2001:db8::10",
+    "2001:db8::20",
+];
 
 /// A packet this computer sends or forwards.
 #[derive(Clone, Debug)]
@@ -3479,6 +3520,67 @@ fn verdict(
             .all(matches)
             .then(|| end.clone())
     })
+}
+
+/// A refusal is a packet to the refused one's source: only this computer's own
+/// address may get one, from any chain and in any state.
+#[test]
+fn nothing_is_refused_to_an_address_that_is_not_this_computers() {
+    let id = Uuid::new_v4();
+    let selected = RoutePlan::from_destinations(&["2001:db8:5::/48".parse().unwrap()]).unwrap();
+    for (engine, policy, _) in engines(id, &selected) {
+        let dns = serde_json::from_value(json!({"servers": ["2001:db8:5::53"]})).unwrap();
+        let policy = addressed(policy, &["10.8.0.2/32", "2001:db8:8::2/128"])
+            .with_dns(dns)
+            .unwrap();
+        let policy = GuardPolicy {
+            uncarried: vec!["0.0.0.0/0".parse().unwrap()],
+            ..policy
+        };
+        for (source, to, own) in [
+            ("2001:db8::20", "2001:db8:5::7", true),
+            ("2001:db8:bad::1", "2001:db8:5::7", false),
+            ("198.51.100.20", "203.0.113.7", true),
+            ("203.0.113.99", "203.0.113.7", false),
+        ] {
+            for (protocol, port) in [(TCP, 53), (TCP, 853), (TCP, 443), (17, 53), (17, 443)] {
+                let packet = Sent {
+                    source: source.parse().unwrap(),
+                    destination: Some(to.parse().unwrap()),
+                    protocol,
+                    port,
+                    mark: 0,
+                    uid: Some(1000),
+                    reqid: None,
+                    forwarded: false,
+                };
+                let what = format!("{engine} {source} {protocol}/{port}");
+                let ends = |index, chain, interface| {
+                    verdict(&policy, id, index, chain, &packet, interface)
+                };
+                let refused =
+                    |end: Option<Value>| end.is_some_and(|end| end.get("reject").is_some());
+                // Into the tunnel.
+                let end = ends(Some(42), SOURCE_CHAIN, 42);
+                assert!(own || end.as_ref().unwrap().get("drop").is_some(), "{what}");
+                assert_eq!(refused(end), own, "{what}");
+                assert!(!leaves(&policy, id, &packet, 42, 42), "{what}");
+                // Lookups to the uplink, with the tunnel and without.
+                for index in [None, Some(42)] {
+                    let lookup = port != 443;
+                    assert_eq!(
+                        refused(ends(index, LOCAL_CHAIN, 2)),
+                        own && lookup,
+                        "{what}"
+                    );
+                    if lookup {
+                        let end = ends(index, CHAIN, 2).unwrap();
+                        assert!(end.get("drop").is_some(), "{what}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Whether the packet leaves by `leaves`, past the chains of both hooks. The
@@ -3773,7 +3875,7 @@ fn only_the_tunnels_addresses_send_into_the_tunnel() {
     }
     // A family the tunnel has no address for sends nothing into it.
     let ipv4 = addressed(policy(), &["10.8.0.2/32"]);
-    assert!(refused(&ipv4, id, Some(42), ("2001:db8:8::2", UDP), 42).is_some());
+    assert!(refused(&ipv4, id, Some(42), ("2001:db8::10", UDP), 42).is_some());
     // Forwarded packets never pass this hook.
     let objects = both.objects(id, Some(42));
     let chain = objects

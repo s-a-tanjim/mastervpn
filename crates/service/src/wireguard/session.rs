@@ -471,9 +471,9 @@ pub(super) fn failure(error: EngineError) -> FailureCode {
         EngineError::FirewallHelperUnavailable
         | EngineError::FirewallConflict
         | EngineError::FirewallVerification => FailureCode::ProtectionLost,
-        EngineError::HelperUnavailable | EngineError::InvalidConfiguration => {
-            FailureCode::UnsupportedConfiguration
-        }
+        EngineError::HelperUnavailable
+        | EngineError::FirewallUnsupported
+        | EngineError::InvalidConfiguration => FailureCode::UnsupportedConfiguration,
         EngineError::CleanupIncomplete
         | EngineError::JournalIo
         | EngineError::JournalInvalid

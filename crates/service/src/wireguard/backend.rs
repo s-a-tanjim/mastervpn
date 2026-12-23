@@ -734,9 +734,9 @@ impl Backend for LinuxBackend {
         }
     }
     async fn guard_available(&mut self, id: uuid::Uuid) -> Result<(), EngineError> {
-        super::firewall::Firewall::new(self.cancelled.clone())
-            .available(id)
-            .await
+        let firewall = Firewall::new(self.cancelled.clone());
+        firewall.available(id).await?;
+        firewall.supported(id).await
     }
     async fn arm_guard(
         &mut self,
