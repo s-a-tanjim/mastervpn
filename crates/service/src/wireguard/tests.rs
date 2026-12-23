@@ -29,13 +29,14 @@ async fn connection_verification_rejects_link_route_address_dns_and_guard_change
     // The link vanishing mid-check is tunnel loss, not a policy fault.
     device.backend.fail_at = None;
     for stage in ["verify_routes", "verify_dns", "verify_guard"] {
-        let link = device.backend.link.clone();
+        let (link, dns) = (device.backend.link.clone(), device.backend.dns.clone());
         device.backend.lose_link_at = Some(stage);
         assert_eq!(
             device.verify(&config, &routes).await,
             Err(EngineError::NotRunning)
         );
-        device.backend.link = link;
+        (device.backend.link, device.backend.dns) = (link, dns);
+        device.backend.owned_routes = true;
     }
     // A changed guard is one, whatever became of the link.
     let link = device.backend.link.clone();
@@ -65,17 +66,17 @@ pub(super) struct FakeBackend {
     configured: bool,
     block_journal_commit: Option<PathBuf>,
     owned_routes: bool,
-    owned_rules: bool,
+    pub(super) owned_rules: bool,
     pub(super) helper_route: Option<HelperRoute>,
     pub(super) guard_state: Option<Option<u32>>,
-    dns: Option<DnsPlan>,
+    pub(super) dns: Option<DnsPlan>,
     uncertain_dns: bool,
     pub(super) guard_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Destinations and blocked prefixes of the last applied route plan.
     pub(super) applied_routes: Option<(Vec<ipnet::IpNet>, Vec<ipnet::IpNet>)>,
-    /// Delete the link when this step runs, then fail it, as a concurrent
+    /// Delete the link, its routes and DNS when this step runs, then fail it, as a concurrent
     /// `ip link del` would.
-    lose_link_at: Option<&'static str>,
+    pub(super) lose_link_at: Option<&'static str>,
     /// The link goes during the next check of the guard, which finds nothing
     /// wrong with it.
     pub(super) link_going: bool,
@@ -186,6 +187,8 @@ impl FakeBackend {
         if self.lose_link_at == Some(name) {
             self.lose_link_at = None;
             self.link = None;
+            self.dns = None;
+            self.owned_routes = false;
             return Err(EngineError::RoutingVerification);
         }
         if self.fail_at == Some(name) {
@@ -475,7 +478,7 @@ impl Backend for FakeBackend {
     }
     async fn verify_routes(
         &mut self,
-        _index: u32,
+        index: Option<u32>,
         _table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
@@ -487,7 +490,7 @@ impl Backend for FakeBackend {
                 (&destinations[..], &blocked[..])
             );
         }
-        if self.owned_routes && self.owned_rules {
+        if (self.owned_routes || index.is_none()) && self.owned_rules {
             Ok(())
         } else {
             Err(EngineError::RoutingVerification)

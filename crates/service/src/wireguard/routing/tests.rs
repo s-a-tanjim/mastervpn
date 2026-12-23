@@ -260,7 +260,7 @@ fn blocked_ipv4_leads_to_the_tunnel_and_blocked_ipv6_is_unreachable() {
         .map(|prefix| route_message(42, table, prefix.addr(), prefix.prefix_len()).unwrap())
         .collect();
     let matches = |routes: &[RouteMessage]| {
-        table_matches(&routes.iter().collect::<Vec<_>>(), 42, table, &wanted)
+        table_matches(&routes.iter().collect::<Vec<_>>(), Some(42), table, &wanted)
     };
     assert!(matches(&routes));
     routes[0] = blocked_route_message(table, refused[0].addr(), refused[0].prefix_len()).unwrap();
@@ -430,7 +430,12 @@ impl Family {
             handed_back: &[],
         };
         (
-            table_matches(&routes.iter().collect::<Vec<_>>(), index, table, &wanted),
+            table_matches(
+                &routes.iter().collect::<Vec<_>>(),
+                Some(index),
+                table,
+                &wanted,
+            ),
             reference_matches(routes, index, table, &wanted),
         )
     }
@@ -630,7 +635,7 @@ impl Family {
         let direct: Vec<_> = self.direct.iter().collect();
         table_matches(
             &routes.iter().collect::<Vec<_>>(),
-            index,
+            Some(index),
             table,
             &Wanted {
                 expected: &self.expected,
@@ -871,7 +876,7 @@ fn a_yielded_network_leaves_the_tunnel_table_but_the_sessions_resolver_stays() {
         handed_back: &handed_back,
     };
     let matches = |routes: &[RouteMessage]| {
-        table_matches(&routes.iter().collect::<Vec<_>>(), 42, table, &wanted)
+        table_matches(&routes.iter().collect::<Vec<_>>(), Some(42), table, &wanted)
     };
     assert!(matches(&routes));
     // Cleanup owns the thrown network like any throw route.
@@ -978,19 +983,35 @@ fn rules_and_table_for_apps_must_be_exactly_the_sessions() {
                 let apps = app_routes(mode, ipv6);
                 let (rules, routes) = app_state(family, &apps);
                 let matches = |rules: &[RuleMessage], routes: &[RouteMessage]| {
-                    apps_match(rules, routes, 42, family, Some(&apps))
+                    apps_match(rules, routes, Some(42), family, Some(&apps))
                 };
                 assert!(matches(&rules, &routes));
                 assert!(!matches(&rules[1..], &routes));
-                assert!(!apps_match(&rules, &routes, 43, family, Some(&apps)) || routes.len() < 3);
+                assert!(
+                    !apps_match(&rules, &routes, Some(43), family, Some(&apps)) || routes.len() < 3
+                );
                 for left_out in 0..routes.len() {
                     let mut fewer = routes.clone();
                     fewer.remove(left_out);
                     assert!(!matches(&rules, &fewer));
                 }
+                // A link that is gone took the tunnel's route and no other.
+                let left: Vec<_> = routes
+                    .iter()
+                    .filter(|route| outlives_link(route, table))
+                    .cloned()
+                    .collect();
+                let without_link =
+                    |routes: &[_]| apps_match(&rules, routes, None, family, Some(&apps));
+                assert!(without_link(&left));
+                assert_eq!(without_link(&routes), left.len() == routes.len());
+                assert_eq!(
+                    without_link(&left[..left.len().saturating_sub(1)]),
+                    left.is_empty()
+                );
                 // A session without app rules has none of it.
                 assert_eq!(
-                    apps_match(&[], &routes, 42, family, None),
+                    apps_match(&[], &routes, Some(42), family, None),
                     mode == AppMode::Direct
                 );
                 // Cleanup knows each rule, and each route that outlives the link.

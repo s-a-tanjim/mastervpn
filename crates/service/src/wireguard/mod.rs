@@ -200,9 +200,10 @@ trait Backend {
         plan: &RoutePlan,
     ) -> Result<(), EngineError>;
     async fn remove_rules(&mut self, table: u32) -> Result<(), EngineError>;
+    /// Without an `index`, once the link is gone: what does not go with it.
     async fn verify_routes(
         &mut self,
-        index: u32,
+        index: Option<u32>,
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError>;
@@ -737,7 +738,11 @@ impl<B: Backend> Device<B> {
             .verify_addresses(identity.index, config.addresses())
             .await?;
         self.backend
-            .verify_routes(identity.index, routing::table_id(self.id).get(), routes)
+            .verify_routes(
+                Some(identity.index),
+                routing::table_id(self.id).get(),
+                routes,
+            )
             .await?;
         self.statistics().await
     }

@@ -442,7 +442,7 @@ impl LinuxRoutes {
                 self.add_rule(rule_message(family, table)).await?;
             }
         }
-        self.verify(index, table, plan, learned, yielded, apps)
+        self.verify(Some(index), table, plan, learned, yielded, apps)
             .await
             .map(|_| ())
     }
@@ -514,9 +514,11 @@ impl LinuxRoutes {
         Ok(())
     }
 
+    /// Without an `index` the tunnel's link is gone, and with it the routes
+    /// through it: then the rest must be there, and nothing more.
     pub async fn verify(
         &self,
-        index: u32,
+        index: Option<u32>,
         table: u32,
         plan: &RoutePlan,
         learned: Option<&LearnedRoutes>,
@@ -540,16 +542,20 @@ impl LinuxRoutes {
                     .copied()
                     .collect()
             };
-            let expected = of_family(&destinations);
+            let mut expected = of_family(&destinations);
             let blocked = of_family(&unreachable);
             let handed_back = of_family(&thrown);
             let empty = LearnedRoutes::default();
             let learned_routes = learned.unwrap_or(&empty);
-            let tunnel: Vec<_> = learned_routes
+            let mut tunnel: Vec<_> = learned_routes
                 .tunnel
                 .iter()
                 .filter(|address| address_family(**address) == family)
                 .collect();
+            if index.is_none() {
+                expected.clear();
+                tunnel.clear();
+            }
             let direct: Vec<_> = learned_routes
                 .direct
                 .iter()
@@ -882,7 +888,7 @@ fn of_session(rule: &RuleMessage, table: u32) -> bool {
 fn apps_match(
     rules: &[RuleMessage],
     routes: &[RouteMessage],
-    index: u32,
+    index: Option<u32>,
     family: AddressFamily,
     apps: Option<&AppRoutes>,
 ) -> bool {
@@ -921,7 +927,7 @@ fn apps_match(
                 && is_default(detached_route_identity(route, APP_TABLE, LAST_METRIC))
         });
     let thrown: Vec<IpNet> = apps.thrown(family).copied().collect();
-    let tunnel: &[IpNet] = if apps.carries(family) {
+    let tunnel: &[IpNet] = if index.is_some() && apps.carries(family) {
         &[default]
     } else {
         &[]
@@ -1122,10 +1128,15 @@ fn configured(route: &RouteMessage) -> bool {
 type RouteKey = (RouteKind, bool, u8, Option<IpAddr>);
 
 /// The session table holds exactly `wanted`: as many routes as wanted, and
-/// each wanted route present. Equivalent to asking `matches_route` and
+/// each wanted route present, those of the tunnel through `index`. Equivalent to asking `matches_route` and
 /// friends of every route for every wanted entry, but indexes the dump once
 /// so thousands of learned addresses cost O(learned + routes).
-fn table_matches(routes: &[&RouteMessage], index: u32, table: u32, wanted: &Wanted) -> bool {
+fn table_matches(
+    routes: &[&RouteMessage],
+    index: Option<u32>,
+    table: u32,
+    wanted: &Wanted,
+) -> bool {
     if routes.len()
         != wanted.expected.len()
             + wanted.blocked.len()
@@ -1165,8 +1176,10 @@ fn table_matches(routes: &[&RouteMessage], index: u32, table: u32, wanted: &Want
             .all(|prefix| has(RouteKind::Unreachable, prefix.addr(), prefix.prefix_len()))
 }
 
-fn route_key(route: &RouteMessage, index: u32, table: u32) -> Option<RouteKey> {
-    if let Some((destination, ipv4, prefix)) = tunnel_route_identity(route, index, table) {
+fn route_key(route: &RouteMessage, index: Option<u32>, table: u32) -> Option<RouteKey> {
+    if let Some((destination, ipv4, prefix)) =
+        index.and_then(|index| tunnel_route_identity(route, index, table))
+    {
         return Some((RouteKind::Tunnel, ipv4, prefix, destination));
     }
     let (destination, ipv4, prefix) = detached_route_identity(route, table, METRIC)?;

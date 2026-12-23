@@ -1926,6 +1926,7 @@ async fn counters_verify_whatever_they_hold_and_are_read_in_one_listing() {
         (ARRIVALS_DROPPED, 7),
         (REQUESTS_DROPPED, 8),
         (SOURCES_REFUSED, 9),
+        (SOURCES_DROPPED, 10),
     ];
     for object in firewall.nft.objects.borrow_mut().iter_mut() {
         if let Some(counter) = object.get_mut("counter") {
@@ -3233,7 +3234,7 @@ fn addressed(policy: GuardPolicy, addresses: &[&str]) -> GuardPolicy {
 
 fn has_address_chain(objects: &[Value]) -> bool {
     objects.iter().any(|object| {
-        [ADDRESS_CHAIN, ARP_CHAIN, SOURCE_CHAIN]
+        [ADDRESS_CHAIN, ARP_CHAIN, SOURCE_CHAIN, LEAVING_CHAIN]
             .iter()
             .any(|name| object["chain"]["name"] == *name)
     })
@@ -3365,37 +3366,342 @@ fn refused_to(
     interface: u32,
     destination: Option<&str>,
 ) -> Option<Value> {
-    let ipv4 = source.parse::<IpAddr>().unwrap().is_ipv4();
-    let field = payload(if ipv4 { "ip" } else { "ip6" }, "saddr");
-    for object in policy.objects(id, index) {
-        let rule = &object["rule"];
-        if rule["chain"] != SOURCE_CHAIN {
-            continue;
-        }
-        let (verdict, conditions) = rule["expr"].as_array().unwrap().split_last().unwrap();
-        let mut conditions = conditions.iter().filter_map(|part| part.get("match"));
-        let matched = conditions.all(|condition| {
-            let (left, right) = (&condition["left"], &condition["right"]);
-            assert_eq!(condition["op"], "==");
-            if *left == meta("oif") {
-                right == interface
-            } else if *left == meta("l4proto") {
-                right == protocol
-            } else if *left == payload("ip", "daddr") {
-                assert_eq!(*right, format!("@{UNCARRIED_SET}"));
-                destination.is_some_and(|address| {
-                    let address: IpAddr = address.parse().unwrap();
-                    policy.uncarried.iter().any(|net| net.contains(&address))
-                })
-            } else {
-                *left == field && right == source
+    let packet = Sent {
+        source: source.parse().unwrap(),
+        destination: destination.map(|address| address.parse().unwrap()),
+        protocol,
+        port: 0,
+        mark: 0,
+        uid: Some(1000),
+        reqid: None,
+        forwarded: false,
+    };
+    verdict(policy, id, index, SOURCE_CHAIN, &packet, interface)?
+        .get("reject")
+        .cloned()
+}
+
+/// A packet this computer sends or forwards.
+#[derive(Clone, Debug)]
+struct Sent {
+    source: IpAddr,
+    destination: Option<IpAddr>,
+    protocol: u8,
+    port: u16,
+    mark: u32,
+    /// `None`: the kernel's own, from no user's socket.
+    uid: Option<u32>,
+    /// The security association that will encrypt it.
+    reqid: Option<u32>,
+    forwarded: bool,
+}
+
+/// The statement that ends `chain` for the packet, which the hook sees on
+/// `interface`; `None` when no rule does.
+fn verdict(
+    policy: &GuardPolicy,
+    id: Uuid,
+    index: Option<u32>,
+    chain: &str,
+    packet: &Sent,
+    interface: u32,
+) -> Option<Value> {
+    const UDP: u8 = 17;
+    let version = |address: IpAddr| if address.is_ipv4() { "ip" } else { "ip6" };
+    let destination = |right: &Value, field: &str| {
+        packet.destination.is_some_and(|address| {
+            let within = |prefixes: &[IpNet]| prefixes.iter().any(|net| net.contains(&address));
+            field == version(address)
+                && match right.as_str().unwrap().strip_prefix('@') {
+                    Some(UNCARRIED_SET) => within(&policy.uncarried),
+                    Some(name) => policy
+                        .prefix_sets()
+                        .iter()
+                        .any(|(set, _, prefixes)| *set == name && within(prefixes)),
+                    None => right == &json!(address.to_string()),
+                }
+        })
+    };
+    let matches = |condition: &Value| {
+        let (left, right) = (&condition["left"], &condition["right"]);
+        let field = || {
+            let payload = &left["payload"];
+            (
+                payload["protocol"].as_str().unwrap(),
+                payload["field"].as_str().unwrap(),
+            )
+        };
+        let found = if let Some(key) = left["meta"]["key"].as_str() {
+            match key {
+                "oif" => right == interface,
+                "iif" => right == u32::from(packet.forwarded) * 9,
+                "oifname" => match interface {
+                    1 => right == "lo",
+                    42 => policy.link_name(id).is_some_and(|name| right == &name),
+                    _ => false,
+                },
+                "mark" => right == packet.mark,
+                "skuid" => packet.uid.is_some_and(|uid| right == uid),
+                "l4proto" => right == packet.protocol,
+                "nfproto" => right == if packet.source.is_ipv4() { 2 } else { 10 },
+                _ => panic!("Unexpected meta match {key}"),
             }
-        });
-        if matched {
-            return verdict.get("reject").cloned();
+        } else if left.get("ipsec").is_some() {
+            packet.reqid.is_some_and(|reqid| right == reqid)
+        } else {
+            match field() {
+                (family, "saddr") => {
+                    family == version(packet.source) && right == &packet.source.to_string()
+                }
+                (family, "daddr") => destination(right, family),
+                ("udp", "dport") => packet.protocol == UDP && right == packet.port,
+                ("tcp", "dport") => packet.protocol == TCP && right == packet.port,
+                ("ip6", "hoplimit") | ("icmpv6", "type") => false,
+                other => panic!("Unexpected payload match {other:?}"),
+            }
+        };
+        found == (condition["op"] == "==")
+    };
+    policy.objects(id, index).iter().find_map(|object| {
+        let rule = object.get("rule").filter(|rule| rule["chain"] == chain)?;
+        let (end, rest) = rule["expr"].as_array().unwrap().split_last().unwrap();
+        rest.iter()
+            .filter_map(|part| part.get("match"))
+            .all(matches)
+            .then(|| end.clone())
+    })
+}
+
+/// Whether the packet leaves by `leaves`, past the chains of both hooks. The
+/// output hook goes on naming `chosen`, the interface of the first routing
+/// decision, after a mark set there has changed the route.
+fn leaves(policy: &GuardPolicy, id: Uuid, packet: &Sent, chosen: u32, leaves: u32) -> bool {
+    let index = Some(42);
+    let mut packet = packet.clone();
+    if verdict(policy, id, index, MARK_CHAIN, &packet, chosen).is_some() {
+        packet.mark = routing::table_id(id).get();
+    }
+    [
+        (SOURCE_CHAIN, chosen),
+        (LOCAL_CHAIN, chosen),
+        (CHAIN, leaves),
+        (LEAVING_CHAIN, leaves),
+    ]
+    .into_iter()
+    .all(|(chain, interface)| {
+        verdict(policy, id, index, chain, &packet, interface)
+            .is_none_or(|end| end.get("accept").is_some())
+    })
+}
+
+/// The guard each engine really gets for `selected`, with the packets it sends
+/// its server.
+fn engines(id: Uuid, selected: &RoutePlan) -> Vec<(&'static str, GuardPolicy, Vec<Sent>)> {
+    use crate::wireguard::remote::{TlsTransport, guard_policy};
+    use mastervpn_core::{openvpn::profile::OpenVpnProfile, remote_access::RemoteProtocol};
+    const UDP: u8 = 17;
+    const HELPER: u32 = 990;
+    let mark = routing::table_id(id).get();
+    let sent = |protocol, port, mark, uid| Sent {
+        source: "198.51.100.20".parse().unwrap(),
+        destination: Some("192.0.2.2".parse().unwrap()),
+        protocol,
+        port,
+        mark,
+        uid,
+        reqid: None,
+        forwarded: false,
+    };
+    let root = Some(0);
+    let ike = [
+        sent(UDP, 500, mark, root),
+        sent(UDP, 4500, mark, root),
+        // The encrypted packets, from the kernel.
+        sent(UDP, 4500, mark, None),
+    ];
+    let mut engines = vec![(
+        "WireGuard",
+        GuardPolicy::compile(selected, &["192.0.2.2:51820".parse().unwrap()]).unwrap(),
+        vec![sent(UDP, 51820, mark, None)],
+    )];
+    for (name, setting, protocol) in [
+        ("OpenVPN over UDP", "udp", UDP),
+        ("OpenVPN over TCP", "tcp-client", TCP),
+    ] {
+        let profile = OpenVpnProfile::parse(
+            include_str!("../../../../../experiments/openvpn/fixture.ovpn")
+                .replace("198.51.100.1", "192.0.2.2")
+                .replace("proto udp", &format!("proto {setting}"))
+                .into(),
+        )
+        .unwrap();
+        let target = profile.remotes()[0].numeric_target().unwrap();
+        let policy = GuardPolicy::openvpn(selected, &target).unwrap();
+        let port = policy.endpoints[0].port();
+        engines.push((name, policy, vec![sent(protocol, port, mark, root)]));
+    }
+    let l2tp = |uid| Sent {
+        reqid: Some(mark),
+        ..sent(UDP, 1701, 0, uid)
+    };
+    let mut l2tp_packets = ike.to_vec();
+    // xl2tpd's control messages, and the data the kernel sends.
+    l2tp_packets.extend([l2tp(root), l2tp(None)]);
+    let tls = |user| {
+        Some(TlsTransport {
+            port: 443,
+            dtls: user == Some(HELPER),
+            user,
+        })
+    };
+    for (name, protocol, tls, packets) in [
+        ("IKEv2", RemoteProtocol::Ikev2, None, ike.to_vec()),
+        ("L2TP", RemoteProtocol::L2tp, None, l2tp_packets),
+        (
+            "PPTP",
+            RemoteProtocol::Pptp,
+            None,
+            vec![sent(TCP, 1723, 0, root), sent(GRE, 0, 0, root)],
+        ),
+        (
+            "SSTP",
+            RemoteProtocol::Sstp,
+            tls(None),
+            vec![sent(TCP, 443, mark, root)],
+        ),
+        (
+            "AnyConnect",
+            RemoteProtocol::AnyConnect,
+            tls(Some(HELPER)),
+            vec![
+                sent(TCP, 443, 0, Some(HELPER)),
+                sent(UDP, 443, 0, Some(HELPER)),
+            ],
+        ),
+    ] {
+        let server = "192.0.2.2".parse().unwrap();
+        let policy = guard_policy(protocol, server, tls, selected, id, None).unwrap();
+        engines.push((name, policy, packets));
+    }
+    engines
+}
+
+#[test]
+fn every_engines_own_packets_reach_the_server_whichever_interface_was_chosen_first() {
+    const UDP: u8 = 17;
+    let id = Uuid::new_v4();
+    let all = ["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+    let selected = RoutePlan::from_destinations(&all).unwrap();
+    for (engine, policy, packets) in engines(id, &selected) {
+        let both = addressed(policy, &["10.8.0.2/32", "2001:db8:8::2/128"]);
+        let mut ipv6 = both.clone();
+        ipv6.uncarried = routing::uncarried_ipv4(&ipv6_only());
+        for (carries, policy) in [("both", both), ("IPv6", ipv6)] {
+            for packet in &packets {
+                let what = format!("{engine}, tunnel for {carries}: {packet:?}");
+                for chosen in [2, 42] {
+                    assert!(
+                        leaves(&policy, id, packet, chosen, 2),
+                        "{what} via {chosen}"
+                    );
+                }
+                // Into its own tunnel it never goes.
+                assert!(!leaves(&policy, id, packet, 42, 42), "{what}");
+                // The pass is the server's, on the port and protocol used.
+                let elsewhere = Sent {
+                    destination: Some("192.0.2.3".parse().unwrap()),
+                    ..packet.clone()
+                };
+                let other = Sent {
+                    protocol: if packet.protocol == TCP { UDP } else { TCP },
+                    port: 9,
+                    ..packet.clone()
+                };
+                for refused in [elsewhere, other] {
+                    let end = verdict(&policy, id, Some(42), SOURCE_CHAIN, &refused, 42);
+                    assert!(end.unwrap().get("reject").is_some(), "{what}");
+                }
+            }
         }
     }
-    None
+}
+
+#[test]
+fn l2tp_in_the_clear_and_other_users_pptp_get_no_further_than_before() {
+    let id = Uuid::new_v4();
+    let selected = RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap()]).unwrap();
+    for (engine, policy, packets) in engines(id, &selected) {
+        let policy = addressed(policy, &["10.8.0.2/32"]);
+        for mut packet in packets {
+            match engine {
+                "L2TP" if packet.port == 1701 => packet.reqid = None,
+                "PPTP" | "SSTP" | "AnyConnect" => packet.uid = Some(1000),
+                _ => continue,
+            }
+            assert!(!leaves(&policy, id, &packet, 42, 2), "{engine} {packet:?}");
+            assert!(!leaves(&policy, id, &packet, 2, 2), "{engine} {packet:?}");
+        }
+    }
+}
+
+/// The output hook misses a packet that a mark sends into the tunnel later.
+#[test]
+fn only_the_tunnels_addresses_and_forwarded_packets_leave_by_the_tunnel() {
+    let id = Uuid::new_v4();
+    let selected =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    for (engine, policy, _) in engines(id, &selected) {
+        let policy = addressed(policy, &["10.8.0.2/32", "2001:db8:8::2/128"]);
+        for (source, forwarded, passes) in [
+            ("10.8.0.2", false, true),
+            ("2001:db8:8::2", false, true),
+            ("198.51.100.20", false, false),
+            ("2001:db8::20", false, false),
+            ("172.16.0.9", true, true),
+            // Masqueraded before this hook.
+            ("10.8.0.2", true, true),
+        ] {
+            let source: IpAddr = source.parse().unwrap();
+            let to = if source.is_ipv4() {
+                "203.0.113.7"
+            } else {
+                "2001:db8::7"
+            };
+            let packet = Sent {
+                source,
+                destination: Some(to.parse().unwrap()),
+                protocol: TCP,
+                port: 443,
+                mark: 0,
+                uid: (!forwarded).then_some(1000),
+                reqid: None,
+                forwarded,
+            };
+            let end = |interface| verdict(&policy, id, Some(42), LEAVING_CHAIN, &packet, interface);
+            let expected = if passes { "accept" } else { "drop" };
+            assert!(
+                end(42).unwrap().get(expected).is_some(),
+                "{engine} {source}"
+            );
+            assert_eq!(end(2), None, "{engine} {source}");
+            if !forwarded {
+                assert_eq!(
+                    leaves(&policy, id, &packet, 2, 42),
+                    passes,
+                    "{engine} {source}"
+                );
+            }
+        }
+        let objects = policy.objects(id, Some(42));
+        let chain = objects
+            .iter()
+            .find(|object| object["chain"]["name"] == LEAVING_CHAIN)
+            .unwrap();
+        // After source NAT (100).
+        assert_eq!(chain["chain"]["hook"], "postrouting");
+        assert_eq!(chain["chain"]["prio"], 300);
+    }
 }
 
 #[test]
@@ -3550,7 +3856,10 @@ fn ipv4_the_tunnel_does_not_carry_is_refused_on_it_and_never_forwarded_into_it()
                 })
                 .collect()
         };
-        assert_eq!(tags(SOURCE_CHAIN)[..2], ["uncarried", "uncarried"]);
+        assert_eq!(
+            tags(SOURCE_CHAIN)[..3],
+            ["transport", "uncarried", "uncarried"]
+        );
         let egress = tags(CHAIN);
         let at = |tag: &str| egress.iter().position(|found| found == tag).unwrap();
         assert!(at("uncarried") < at("tunnel"), "{engine}");
@@ -3783,7 +4092,7 @@ fn tunnel_addresses_are_bounded_and_optional_in_the_journal() {
 async fn a_missing_or_changed_address_chain_is_found_and_never_outlives_the_tunnel() {
     let id = Uuid::new_v4();
     let policy = addressed(policy(), &["10.8.0.2/32", "2001:db8:8::2/128"]);
-    for (chain, change) in [ADDRESS_CHAIN, ARP_CHAIN, SOURCE_CHAIN]
+    for (chain, change) in [ADDRESS_CHAIN, ARP_CHAIN, SOURCE_CHAIN, LEAVING_CHAIN]
         .into_iter()
         .flat_map(|chain| (0..4).map(move |change| (chain, change)))
     {

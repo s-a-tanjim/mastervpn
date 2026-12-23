@@ -355,7 +355,7 @@ async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed
         let started = tokio::time::Instant::now();
         let error = host.verify().await.unwrap_err();
         assert!(matches!(error, EngineError::FirewallVerification));
-        let error = host.helper_failure(error).await;
+        let error = host.cause(error).await;
         assert!(matches!(error, EngineError::FirewallVerification));
         assert_eq!(tokio::time::Instant::now(), started);
         host.backend.guard_state = permitted;
@@ -365,7 +365,7 @@ async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed
         host.backend.fail_at = Some("verify_routes");
         let error = host.verify().await.unwrap_err();
         assert!(matches!(error, EngineError::Netlink));
-        let error = host.helper_failure(error).await;
+        let error = host.cause(error).await;
         if helper_exits {
             assert!(matches!(
                 error,
@@ -391,6 +391,95 @@ async fn a_failed_check_waits_for_the_helpers_own_failure_but_never_for_a_failed
         host.backend.add_link(&link);
         host.reconcile(true).await.unwrap();
     }
+}
+
+/// A PPTP session with its link up and a helper that stays quiet.
+async fn with_link(directory: &Directory) -> Host<FakeEngine, FakeBackend> {
+    let mut host = host(RemoteProtocol::Pptp, directory);
+    host.prepare(1000, Uuid::new_v4(), &profile())
+        .await
+        .unwrap();
+    host.arm().await.unwrap();
+    let link = host.link_name();
+    let up = report(Some(&link), &["10.77.0.2"], &["198.51.100.53"]);
+    let (engine, _) = engine(vec![Ok(Some(up))]);
+    host.start(engine).await.unwrap();
+    host.backend.add_link(&link);
+    host
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_that_goes_at_any_step_is_a_lost_connection_and_is_retried() {
+    let steps = [
+        "verify_addresses",
+        "apply_dns",
+        "apply_routes",
+        "verify_routes",
+        "verify_dns",
+    ];
+    for step in steps {
+        // While it negotiates.
+        let directory = Directory::new();
+        let mut host = with_link(&directory).await;
+        host.backend.lose_link_at = Some(step);
+        let error = host.negotiate().await.unwrap_err();
+        assert_eq!(failure(error), FailureCode::Transport, "{step}");
+        assert_eq!(host.backend.guard_state, Some(None), "{step}");
+        host.reconcile(false).await.unwrap();
+        assert!(host.retry_ready, "{step}");
+        host.reconcile(true).await.unwrap();
+        // And in a check of the session.
+        if step.starts_with("verify") {
+            let directory = Directory::new();
+            let mut host = with_link(&directory).await;
+            assert!(host.negotiate().await.unwrap());
+            host.backend.lose_link_at = Some(step);
+            let error = host.verify().await.unwrap_err();
+            let error = host.cause(error).await;
+            assert_eq!(failure(error), FailureCode::Transport, "{step}");
+            host.failed().await.unwrap();
+            host.reconcile(true).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_is_no_lost_link_while_the_link_stays_or_something_else_changed_too() {
+    type Change = fn(&mut FakeBackend);
+    let link_goes: Change = |backend| backend.lose_link_at = Some("verify_dns");
+    let rules_change: Change = |backend| backend.owned_rules = false;
+    let dns_changes: Change = |backend| backend.dns = None;
+    let guard_changes: Change = |backend| backend.guard_state = Some(None);
+    for (changes, expected) in [
+        (vec![link_goes], FailureCode::Transport),
+        (vec![dns_changes], FailureCode::PolicyVerificationFailed),
+        (vec![rules_change], FailureCode::PolicyVerificationFailed),
+        (vec![link_goes, guard_changes], FailureCode::ProtectionLost),
+        // Whichever check fails first, the guard's failure is reported.
+        (
+            vec![rules_change, guard_changes],
+            FailureCode::ProtectionLost,
+        ),
+    ] {
+        let directory = Directory::new();
+        let mut host = with_link(&directory).await;
+        assert!(host.negotiate().await.unwrap());
+        for change in changes {
+            change(&mut host.backend);
+        }
+        let error = host.negotiate().await.unwrap_err();
+        assert_eq!(failure(error), expected);
+        host.reconcile(true).await.unwrap();
+    }
+    // The link goes, and the policy rules are not as they were set.
+    let directory = Directory::new();
+    let mut host = with_link(&directory).await;
+    assert!(host.negotiate().await.unwrap());
+    host.backend.lose_link_at = Some("verify_addresses");
+    host.backend.owned_rules = false;
+    let error = host.negotiate().await.unwrap_err();
+    assert_eq!(failure(error), FailureCode::PolicyVerificationFailed);
+    host.reconcile(true).await.unwrap();
 }
 
 #[tokio::test]

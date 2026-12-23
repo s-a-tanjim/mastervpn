@@ -285,7 +285,11 @@ impl<S: TransportEngine, B: TunBackend> Protected<S, B> {
             let addresses: Vec<_> = tunnel.plan.addresses().iter().map(|a| a.address).collect();
             self.backend.verify_addresses(index, &addresses).await?;
             self.backend
-                .verify_routes(index, routing::table_id(self.id).get(), &tunnel.routes)
+                .verify_routes(
+                    Some(index),
+                    routing::table_id(self.id).get(),
+                    &tunnel.routes,
+                )
                 .await?;
             let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
             self.backend.verify_dns(index, &dns).await?;

@@ -136,11 +136,11 @@ pub(super) fn link_name(protocol: RemoteProtocol, id: Uuid) -> String {
 /// What the guard lets a protocol over TLS use at its server.
 #[derive(Clone, Copy)]
 pub(super) struct TlsTransport {
-    port: u16,
+    pub port: u16,
     /// Also DTLS, on its one port.
-    dtls: bool,
+    pub dtls: bool,
     /// The user of the program that connects, when this service does not.
-    user: Option<u32>,
+    pub user: Option<u32>,
 }
 
 impl TlsTransport {
@@ -248,6 +248,8 @@ struct Link {
     addresses: Vec<ipnet::IpNet>,
     /// The selection narrowed to the families the link carries.
     routes: RoutePlan,
+    /// Those routes are in place.
+    routed: bool,
 }
 
 /// Owns the helpers and the recovery journal. Dropping stops the helpers and
@@ -416,7 +418,12 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
     /// Polls the helpers; once the link is up, configures and permits it.
     /// `Ok(true)` once the link is up and verified.
     async fn negotiate(&mut self) -> Result<bool, EngineError> {
-        let mut result = self.negotiate_inner().await;
+        let mut result = match self.negotiate_inner().await {
+            Err(error) if link_bound(&error) && self.recorded_link().is_some() => {
+                Err(self.cause(error).await)
+            }
+            result => result,
+        };
         self.dns_uncertain |= result == Err(EngineError::DnsUncertain);
         if self.sign_in_expired() {
             result = result.map_err(|error| EngineError::RemoteFailure(late(failure(error))));
@@ -528,6 +535,7 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             index,
             addresses: addresses.clone(),
             routes,
+            routed: false,
         });
         self.backend.tunnel_addresses(&addresses);
         self.backend.vpn_names(&report.domains);
@@ -539,10 +547,12 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
         self.backend.apply_dns(index, &dns).await?;
         self.owned(index).await?;
-        let routes = &self.link.as_ref().unwrap().routes;
+        let table = self.mark();
+        let link = self.link.as_mut().unwrap();
         self.backend
-            .apply_routes(index, routing::table_id(self.id).get(), routes)
+            .apply_routes(index, table, &link.routes)
             .await?;
+        link.routed = true;
         self.owned(index).await?;
         self.backend
             .permit_guard(self.id, &self.policy, index)
@@ -567,10 +577,11 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
     /// unanswered, say) removes its link's addresses and routes before it
     /// reports its own failure. The check then fails first, but the helper's
     /// exit is the cause, and unlike a changed route table it is retryable.
-    /// Waits for the helper's report briefly; otherwise the check's error stands.
+    /// Waits for the helper's report briefly; otherwise a link that is gone is
+    /// the cause (see `link_lost`), and then the check's error stands.
     /// A guard that failed its own check is never a helper's doing: that
     /// error stands at once, so the guard is blocked without delay.
-    async fn helper_failure(&mut self, error: EngineError) -> EngineError {
+    async fn cause(&mut self, error: EngineError) -> EngineError {
         const GRACE: Duration = Duration::from_secs(6);
         if guard_failed(&error) {
             return error;
@@ -587,36 +598,78 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
+        if link_bound(&error) && self.link_lost().await {
+            return EngineError::NotRunning;
+        }
         error
     }
 
-    /// The full host check.
+    fn recorded_link(&self) -> Option<u32> {
+        let index = self.journal.record()?.interface_index?;
+        Some(index.get())
+    }
+
+    /// Whether the session's link is gone while the routes and policy rules
+    /// that do not go with it are still as they were set.
+    async fn link_lost(&mut self) -> bool {
+        let Some(index) = self.recorded_link() else {
+            return false;
+        };
+        if self.owned(index).await != Err(EngineError::NotRunning) {
+            return false;
+        }
+        // Before the routes were in place there are none to compare.
+        let Some(link) = self.link.as_ref().filter(|link| link.routed) else {
+            return true;
+        };
+        let routes = link.routes.clone();
+        if let Some(route) = self.policy.helper_route()
+            && self.backend.verify_helper_route(route).await.is_err()
+        {
+            return false;
+        }
+        let table = self.mark();
+        self.backend
+            .verify_routes(None, table, &routes)
+            .await
+            .is_ok()
+    }
+
+    /// The full host check. The guard is checked whatever became of the link,
+    /// and its failure is the one reported.
     async fn verify(&mut self) -> Result<(), EngineError> {
         self.current()?;
         let index = self.link.as_ref().map(|link| link.index);
-        if let Some(link) = &self.link {
-            let (index, addresses) = (link.index, link.addresses.clone());
-            self.owned(index).await?;
-            self.backend.verify_addresses(index, &addresses).await?;
-            let routes = self.link.as_ref().unwrap().routes.clone();
-            self.backend
-                .verify_routes(index, routing::table_id(self.id).get(), &routes)
-                .await?;
-            if let Some(route) = self.policy.helper_route() {
-                self.backend.verify_helper_route(route).await?;
-            }
-            let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
-            self.backend.verify_dns(index, &dns).await?;
-        }
+        let link = self.verify_link().await;
         self.backend
             .verify_guard(self.id, &self.policy, index)
             .await?;
+        link?;
         // A link that went meanwhile leaves the guard as it was, but the
         // tunnel is gone.
         match index {
             Some(index) => self.owned(index).await,
             None => self.current(),
         }
+    }
+
+    /// The link, once there is one, and what the session set on it.
+    async fn verify_link(&mut self) -> Result<(), EngineError> {
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        let (index, addresses, routes) = (link.index, link.addresses.clone(), link.routes.clone());
+        self.owned(index).await?;
+        self.backend.verify_addresses(index, &addresses).await?;
+        let table = self.mark();
+        self.backend
+            .verify_routes(Some(index), table, &routes)
+            .await?;
+        if let Some(route) = self.policy.helper_route() {
+            self.backend.verify_helper_route(route).await?;
+        }
+        let dns = self.policy.link_dns().ok_or(EngineError::JournalInvalid)?;
+        self.backend.verify_dns(index, &dns).await
     }
 
     /// Counters of the link's inner traffic, and of traffic outside it.
@@ -674,6 +727,21 @@ impl<E: Engine, B: LinkBackend> Host<E, B> {
         }
         Ok(())
     }
+}
+
+/// Whether a link that goes, or loses its addresses first, can make a step or
+/// check on it fail with this error.
+fn link_bound(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::NotRunning
+            | EngineError::Netlink
+            | EngineError::AddressNotReady
+            | EngineError::RoutingVerification
+            | EngineError::DnsConflict
+            | EngineError::DnsUnavailable
+            | EngineError::DnsVerification
+    )
 }
 
 fn session_dir(root: &Path, id: Uuid) -> PathBuf {
@@ -1117,7 +1185,7 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                     if depth == Depth::Full
                         && let Err(error) = host.verify().await
                     {
-                        let error = host.helper_failure(error).await;
+                        let error = host.cause(error).await;
                         let _ = host.failed().await;
                         return Err(failure(error));
                     }

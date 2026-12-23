@@ -41,6 +41,8 @@ const ADDRESS_CHAIN: &str = "tunnel_address";
 const ARP_CHAIN: &str = "tunnel_address_arp";
 /// Only the tunnel's address sends into the tunnel (see `tunnel_source`).
 const SOURCE_CHAIN: &str = "tunnel_source";
+/// The same, for what only the final route shows (see `tunnel_sent`).
+const LEAVING_CHAIN: &str = "tunnel_sent";
 const MAX_TUNNEL_ADDRESSES: usize = 64;
 const INET: &str = "inet";
 const ARP: &str = "arp";
@@ -56,6 +58,7 @@ const TRANSPORT_RECEIVED: &str = "transport_received";
 const ARRIVALS_DROPPED: &str = "arrivals_dropped";
 const REQUESTS_DROPPED: &str = "requests_dropped";
 const SOURCES_REFUSED: &str = "sources_refused";
+const SOURCES_DROPPED: &str = "sources_dropped";
 /// What the tunnel does not carry: refused to this computer's own programs,
 /// dropped when forwarded.
 const UNCARRIED_REFUSED: &str = "uncarried_refused";
@@ -200,6 +203,19 @@ impl HelperTransport {
             Some(uid) => equal(meta("skuid"), json!(uid)),
             None => equal(meta("mark"), json!(routing::table_id(id).get())),
         }
+    }
+    /// Matches on its own packets to the server, as they leave the program.
+    fn packets(&self, id: Uuid) -> Vec<Value> {
+        let mut matches = vec![
+            self.sender(id),
+            equal(payload("ip", "daddr"), json!(self.address().to_string())),
+            self.protocol(),
+        ];
+        // The kernel sends L2TP's data, from no user's socket.
+        if self.user().is_none() && !matches!(self, Self::L2tp(_)) {
+            matches.push(equal(meta("skuid"), json!(0)));
+        }
+        matches
     }
     fn address(&self) -> Ipv4Addr {
         match self {
@@ -696,44 +712,11 @@ impl GuardPolicy {
             vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
         );
         // Never use a general established/related or mark-only bypass.
-        for endpoint in &self.endpoints {
-            let family = if endpoint.is_ipv4() { "ip" } else { "ip6" };
-            rule(
-                "transport",
-                vec![
-                    equal(meta("mark"), json!(routing::table_id(id).get())),
-                    equal(payload(family, "daddr"), json!(endpoint.ip().to_string())),
-                    equal(
-                        payload(
-                            if self.transport == Some(TransportProtocol::Tcp) {
-                                "tcp"
-                            } else {
-                                "udp"
-                            },
-                            "dport",
-                        ),
-                        json!(endpoint.port()),
-                    ),
-                    json!({"accept": null}),
-                ],
-            );
+        for mut packets in self.transports(id) {
+            packets.push(json!({"accept": null}));
+            rule("transport", packets);
         }
         if let Some(remote) = &self.remote {
-            for helper in &remote.helpers {
-                if matches!(helper, HelperTransport::L2tp(_)) {
-                    continue;
-                }
-                let mut expressions = vec![
-                    helper.sender(id),
-                    equal(payload("ip", "daddr"), json!(helper.address().to_string())),
-                    helper.protocol(),
-                ];
-                if helper.user().is_none() {
-                    expressions.push(equal(meta("skuid"), json!(0)));
-                }
-                expressions.push(json!({"accept": null}));
-                rule("transport", expressions);
-            }
             if let Some(reqid) = remote.reqid {
                 rule(
                     "ipsec",
@@ -748,17 +731,15 @@ impl GuardPolicy {
             }
             // L2TP to the server that our SA did not take (SA or policy gone)
             // never leaves in cleartext, whatever accepts the address later.
-            for helper in &remote.helpers {
-                if matches!(helper, HelperTransport::L2tp(_)) {
-                    rule(
-                        "l2tp-clear",
-                        vec![
-                            equal(payload("ip", "daddr"), json!(helper.address().to_string())),
-                            helper.protocol(),
-                            json!({"drop": null}),
-                        ],
-                    );
-                }
+            for helper in self.l2tp() {
+                rule(
+                    "l2tp-clear",
+                    vec![
+                        equal(payload("ip", "daddr"), json!(helper.address().to_string())),
+                        helper.protocol(),
+                        json!({"drop": null}),
+                    ],
+                );
             }
         }
         // Link maintenance only: no general ICMPv6, LAN, or DNS exception.
@@ -971,8 +952,38 @@ impl GuardPolicy {
         self.tunnel_address(&mut objects, id, index);
         if let Some(index) = index {
             self.tunnel_source(&mut objects, id, index);
+            self.tunnel_sent(&mut objects, id, index);
         }
         objects
+    }
+
+    /// Matches on the session's own packets to its server, one list per
+    /// transport. L2TP is not among them: it leaves only encrypted.
+    fn transports(&self, id: Uuid) -> impl Iterator<Item = Vec<Value>> {
+        let protocol = if self.transport == Some(TransportProtocol::Tcp) {
+            "tcp"
+        } else {
+            "udp"
+        };
+        let endpoints = self.endpoints.iter().map(move |endpoint| {
+            let family = if endpoint.is_ipv4() { "ip" } else { "ip6" };
+            vec![
+                equal(meta("mark"), json!(routing::table_id(id).get())),
+                equal(payload(family, "daddr"), json!(endpoint.ip().to_string())),
+                equal(payload(protocol, "dport"), json!(endpoint.port())),
+            ]
+        });
+        let helpers = self.remote.iter().flat_map(|remote| &remote.helpers);
+        endpoints.chain(
+            helpers
+                .filter(|helper| !matches!(helper, HelperTransport::L2tp(_)))
+                .map(move |helper| helper.packets(id)),
+        )
+    }
+
+    fn l2tp(&self) -> impl Iterator<Item = &HelperTransport> {
+        let helpers = self.remote.iter().flat_map(|remote| &remote.helpers);
+        helpers.filter(|helper| matches!(helper, HelperTransport::L2tp(_)))
     }
 
     fn app_mode(&self) -> Option<AppMode> {
@@ -1134,7 +1145,13 @@ impl GuardPolicy {
     /// VPN server that address; the answers could not come back anyway. The
     /// refusal ends such a connection at once, and its program makes a new one.
     ///
-    /// First, whatever the source, IPv4 the tunnel does not carry: a tunnel may
+    /// The session's own transports come first, by the egress chain's matches.
+    /// This hook names the interface chosen before `mark_helpers` sent xl2tpd's
+    /// and pptp's packets back to the uplink, which is the tunnel once it has
+    /// the default route. Nothing leaves by this pass: the egress chain and
+    /// `tunnel_sent` see the final interface.
+    ///
+    /// Then, whatever the source, IPv4 the tunnel does not carry: a tunnel may
     /// have an IPv4 address and still lead nowhere, and a program refused at
     /// once goes on to IPv6.
     ///
@@ -1148,13 +1165,6 @@ impl GuardPolicy {
             json!({"chain": {"family": INET, "table": table, "name": SOURCE_CHAIN,
                 "type": "filter", "hook": "output", "prio": 300, "policy": "accept"}}),
         );
-        let allowed = self.tunnel_addresses.iter().map(|address| {
-            let family = if address.is_ipv4() { "ip" } else { "ip6" };
-            vec![
-                equal(payload(family, "saddr"), json!(address.to_string())),
-                json!({"accept": null}),
-            ]
-        });
         let refused = |counter: &str| {
             let counted = json!({"counter": counter});
             [
@@ -1173,14 +1183,57 @@ impl GuardPolicy {
                 "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
             }}));
         };
+        for packets in self
+            .transports(id)
+            .chain(self.l2tp().map(|helper| helper.packets(id)))
+        {
+            rule("transport", packets, vec![json!({"accept": null})]);
+        }
         if !self.uncarried.is_empty() {
             for expressions in refused(UNCARRIED_REFUSED) {
                 rule("uncarried", to_uncarried(index), expressions);
             }
         }
-        for expressions in allowed.chain(refused(SOURCES_REFUSED)) {
+        for expressions in self.own_sources().chain(refused(SOURCES_REFUSED)) {
             let on_tunnel = vec![equal(meta("oif"), json!(index))];
             rule("tunnel-source", on_tunnel, expressions);
+        }
+    }
+
+    /// Accepts for each of the tunnel's addresses as the source.
+    fn own_sources(&self) -> impl Iterator<Item = Vec<Value>> {
+        self.tunnel_addresses.iter().map(|address| {
+            let family = if address.is_ipv4() { "ip" } else { "ip6" };
+            vec![
+                equal(payload(family, "saddr"), json!(address.to_string())),
+                json!({"accept": null}),
+            ]
+        })
+    }
+
+    /// Drops what this computer still sends by the tunnel's link from another
+    /// address. In postrouting, where the interface is the one a packet leaves
+    /// by: one rerouted after `tunnel_source` saw it is caught here. After
+    /// source NAT, so masqueraded packets have their final address. No
+    /// transport of the session's needs a pass: none leaves by its own tunnel.
+    fn tunnel_sent(&self, objects: &mut Vec<Value>, id: Uuid, index: u32) {
+        let table = table_name(id);
+        objects.push(json!({"counter": {"family": INET, "table": table, "name": SOURCES_DROPPED}}));
+        objects.push(
+            json!({"chain": {"family": INET, "table": table, "name": LEAVING_CHAIN,
+                "type": "filter", "hook": "postrouting", "prio": 300, "policy": "accept"}}),
+        );
+        // Forwarded packets, which alone have an input interface, may keep
+        // their own address.
+        let forwarded = vec![differs(meta("iif"), json!(0)), json!({"accept": null})];
+        let dropped = vec![json!({"counter": SOURCES_DROPPED}), json!({"drop": null})];
+        for expressions in self.own_sources().chain([forwarded, dropped]) {
+            let mut expr = vec![equal(meta("oif"), json!(index))];
+            expr.extend(expressions);
+            objects.push(json!({"rule": {
+                "family": INET, "table": table, "chain": LEAVING_CHAIN,
+                "comment": format!("mastervpn:{id}:tunnel-sent"), "expr": expr
+            }}));
         }
     }
 

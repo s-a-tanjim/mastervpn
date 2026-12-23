@@ -534,7 +534,7 @@ impl Backend for LinuxBackend {
     }
     async fn verify_routes(
         &mut self,
-        index: u32,
+        index: Option<u32>,
         table: u32,
         plan: &RoutePlan,
     ) -> Result<(), EngineError> {
