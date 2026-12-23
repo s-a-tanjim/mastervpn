@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Live OpenVPN qualification; launched only by the isolated shell harness."""
 import ctypes
+import functools
 import ipaddress
 import hashlib
 import json
@@ -14,6 +15,7 @@ import uuid
 import stat
 from ipc_client import request as ipc_request, SOCKET
 from dns_counters import read_counts as dns_counts
+import lab_evidence
 import openvpn_advanced_cases as advanced
 import openvpn_auth_fixture as auth_fixture
 import openvpn_sign_in_cases as sign_in
@@ -314,6 +316,24 @@ def recovered(service, initial, table=None, index=None):
         ping(address)
 
 
+def keeps_evidence(check):
+    """Saves both ends' state, the logs and some packets when `check` fails: the lab is gone afterwards."""
+    @functools.wraps(check)
+    def checked(*args, **kwargs):
+        try:
+            return check(*args, **kwargs)
+        except Exception:
+            work = Path(sys.argv[3]).resolve()
+            probes = [' '.join([*CLIENT, 'ping', '-n', '-c', '2', '-W', '1', DNS[0]]),
+                      ' '.join([*SERVER, 'ping', '-n', '-c', '2', '-W', '1', '192.0.2.1'])]
+            logs = sorted(work.rglob('*.log'), key=lambda log: log.stat().st_mtime)[-6:]
+            path = lab_evidence.save('openvpn-session', ['mvovpn-client', 'mvovpn-server'], probes, logs)
+            print(f'The lab at that moment: {path}', file=sys.stderr, flush=True)
+            raise
+    return checked
+
+
+@keeps_evidence
 def verify_live_tunnel(client, initial, full, dns_before=0):
     record = json.loads(JOURNAL.read_text())
     require(record['version'] == 8 and record['interfaceIndex'] > 0, 'Negotiated ownership was not journaled.')
@@ -912,6 +932,11 @@ def main():
     if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'advanced':
         advanced.run_all(sys.modules[__name__], binary, service, directory)
         controller_case(binary, service, directory, False, False, hostname=True, prefix=True)
+        return
+    if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'full':
+        for protocol in PROTOCOLS:
+            case(binary, service, directory, protocol, True)
+        controller_case(binary, service, directory, True, False)
         return
     if os.environ.get('MASTERVPN_SMOKE_ONLY') == 'sign-in':
         sign_in.run_all(sys.modules[__name__], binary, service, directory)

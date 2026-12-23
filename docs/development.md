@@ -150,7 +150,7 @@ sudo bash scripts/linux/openvpn-guard-smoke.sh target/openvpn/openvpn_guard_lab
 sudo bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-service
 ```
 
-`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one, and `sign-in` its web sign-in cases. Their lockdown case is skipped unless the service has `openvpn-native`: build it with `MASTERVPN_OPENVPN_LIB_DIR=$PWD/target/openvpn` and without `MASTERVPN_OPENVPN_RPATH`. The packaged build (`target/network`) finds its engine only beside itself, so from there it does not start. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
+`MASTERVPN_SMOKE_ONLY=domains` runs only the domain-rule cases of the WireGuard and OpenVPN session harnesses. `MASTERVPN_SMOKE_ONLY=advanced` runs only the profile-option and HTTP proxy cases of the OpenVPN one, `sign-in` its web sign-in cases, and `full` one full tunnel per transport and one through the controller. Their lockdown case is skipped unless the service has `openvpn-native`: build it with `MASTERVPN_OPENVPN_LIB_DIR=$PWD/target/openvpn` and without `MASTERVPN_OPENVPN_RPATH`. The packaged build (`target/network`) finds its engine only beside itself, so from there it does not start. To trace a harness inside its `unshare` child, use `sudo env SHELLOPTS=xtrace`.
 
 **Desktop end to end.** Drives a `linux-lab` desktop under Xvfb through `tauri-driver` against the WireGuard harness's peer: import, connect, disconnect, then controller kill and Restore networking. `MASTERVPN_DESKTOP_ARTIFACTS` keeps screenshots and the driver log.
 
@@ -182,6 +182,8 @@ sudo scripts/linux/lab-headscale.py down
 ```
 
 On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. `--probes` tries a copy of a program named `tailscaled.exe` and a dialled RAS connection.
+
+The `suspend` case sleeps for a minute only after the kernel's suspend test (`/sys/power/pm_test`) showed that the clock's alarm wakes the VM; elsewhere it prints SKIP.
 
 Servers for every protocol, a router with two uplinks, and what their cases cover: [remote access](remote-access.md#qualification). Not yet run:
 

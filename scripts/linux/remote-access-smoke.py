@@ -6,15 +6,15 @@ Run as root in the disposable VM with the installed controller and the peer up:
     remote-access-peer.sh up
     remote-access-smoke.py [--protocol P] [--case C]   # default: every protocol and case
     remote-access-smoke.py --nat             # the IPsec protocols again, as behind a NAT router
-    remote-access-smoke.py --suspend --case suspend   # suspends the VM; needs a wake-up timer
+    remote-access-smoke.py --suspend --case suspend   # suspends the VM if its clock can wake it
     remote-access-smoke.py --server chr --router openwrt   # servers that are not ours: independent-peer.py
     remote-access-smoke.py --list
 
 Each case connects through the controller's IPC, checks routing, DNS, the traffic
 guard and cleanup, and prints one PASS or FAIL line with the reason, or SKIP with
 what the VM or the server lacks. More cases: split_dns_cases.py, router_cases.py,
-openconnect_cases.py and independent_cases.py. With --server chr, RouterOS's log of each case is kept in
-/var/tmp/mastervpn-lab/logs.
+openconnect_cases.py and independent_cases.py. A failed case leaves the state of both ends in
+/var/tmp/mastervpn-lab/logs, and with --server chr every case leaves RouterOS's log there.
 """
 import argparse
 import base64
@@ -38,6 +38,7 @@ import independent_servers  # noqa: E402
 import app_leftovers  # noqa: E402
 import ipc_client  # noqa: E402
 import lab_capture  # noqa: E402
+import lab_evidence  # noqa: E402
 import openconnect_cases  # noqa: E402
 import router_cases  # noqa: E402
 import split_dns_cases  # noqa: E402
@@ -62,7 +63,7 @@ ROUTED_EXIT = "exit=172.31.8.1"
 PEER_SCRIPT = ["bash", str(Path(__file__).resolve().parent / "remote-access-peer.sh")]
 INDEPENDENT_SCRIPT = [sys.executable, str(Path(__file__).resolve().parent / "independent-peer.py")]
 SERVER_KIND, ROUTER_KIND = "peer", "peer"
-SERVER_LOGS = Path("/var/tmp/mastervpn-lab/logs")
+SERVER_LOGS = lab_evidence.DIRECTORY
 # The servers' connection for each profile, as remote-access-peer.sh names them.
 SERVER_CONNECTION = {"ikev2-eap": "eap", "ikev2-cert": "cert", "ikev2-psk": "psk", "l2tp": "l2tp"}
 NAT = False
@@ -306,7 +307,9 @@ def session(case, destinations, **options):
         current = wait({"connected", "failed"})
         expect(current["phase"] == "connected", f"phase {current['phase']} failure {current['failure']}")
         yield current
-    except BaseException:
+    except BaseException as error:
+        if isinstance(error, Exception) and not isinstance(error, Skip):
+            keep_evidence(case)
         with contextlib.suppress(RuntimeError, OSError, KeyError):
             disconnect()
         raise
@@ -314,6 +317,19 @@ def session(case, destinations, **options):
     expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']} {final['failure']}")
     time.sleep(1)
     expect(not leftovers(), f"left behind: {leftovers()}")
+
+
+def keep_evidence(case):
+    """Saves the state of both ends and the router while the failed session is still there."""
+    # The server's packet makes it ask the link for this computer, if it does not know it any more.
+    present = {entry.name for entry in Path("/run/netns").glob("*")}
+    servers = [name for name in ("rasrv", "rarouter", "rainet") if name in present]
+    probes = [f"curl -sS -m 3 {INTERNET}", "ping -n -c 2 -W 1 10.200.0.2"]
+    if "rasrv" in servers:
+        probes.append("ip netns exec rasrv ping -n -c 2 -W 1 172.31.1.1")
+    with contextlib.suppress(OSError):
+        path = lab_evidence.save(case, [None, *servers], probes, [*sorted(PEER.glob("*.log")), PEER / "charon.out"])
+        print(f"    the lab at that moment: {path}")
 
 
 class Traffic:
@@ -861,6 +877,9 @@ def case_neighbour(case):
         neighbours = {neighbour for neighbour, _ in NEIGHBOURS.values()}
         answers = [tuple(packet) for packet in wire.packets if packet.destination in neighbours and packet.protocol != "udp"]
         expect(not answers, f"answers to the neighbour went into the tunnel: {answers[:4]}")
+        for _, here in NEIGHBOURS.values():
+            # Without an answer a router or server on the link loses this computer once its entry is old.
+            expect("link" in neighbour_asks(here), f"the link no longer learns who has this computer's own {here}")
         print(f"    {', '.join(addresses.values())} on {link}: silent to the neighbour")
 
 
@@ -1073,6 +1092,8 @@ def run(protocols, cases):
                 failures += 1
                 print(f"FAIL {label}: {error}", flush=True)
                 try:
+                    if status()["phase"] != "disconnected":
+                        keep_evidence(protocol)
                     disconnect()
                 except Exception:  # noqa: BLE001
                     pass

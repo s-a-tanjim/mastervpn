@@ -47,6 +47,8 @@ SAVED = Path("/var/lib/host-network-smoke.json")
 USERS = ("hostsmoke1", "hostsmoke2")
 NAME, LINK, PEER, SPACE = "host-smoke", "hsmoke0", "hsmoke1", "hostsmoke"
 UUID = "5d0c1c0e-52b5-4d0e-9a1b-7f6f2d9b3a10"
+# Settings from before the first edit; `clean` deletes them, so a phase starts without any.
+ORIGINAL = STATE / "original.json"
 PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
 # Behind the far end; reached only through the static route the test edits.
 FAR, FAR_NET, GATEWAY, DEAD = "198.51.100.1", "198.51.100.0/24", "192.0.2.1", "192.0.2.99"
@@ -211,8 +213,13 @@ def saved_settings():
 
 
 def other_connections():
-    """Everything saved about the VM's own connections, without their secrets."""
-    listed = [line for line in run("nmcli", "-g", "UUID", "connection", "show").split() if line != UUID]
+    """Everything saved about the VM's own connections, without their secrets. One that NetworkManager
+    made up for a card is none: it lies in /run and is another one after a reboot. netplan writes its own there."""
+    listed = []
+    for line in run("nmcli", "-g", "UUID,FILENAME", "connection", "show").splitlines():
+        uuid, _, file = line.partition(":")
+        if uuid != UUID and not (Path(file).is_relative_to("/run") and not Path(file).name.startswith("netplan-")):
+            listed.append(uuid)
     stable = "connection,802-3-ethernet,ipv4,ipv6"
     return {uuid: "\n".join(line for line in run("nmcli", "-f", stable, "connection", "show", uuid).splitlines()
                             if not line.startswith("connection.timestamp")) for uuid in sorted(listed)}
@@ -236,6 +243,10 @@ def prepare():
     require(Path("/dev/tty7").exists(), "This VM has no virtual terminals.")
     require(status()["connection"]["phase"] == "disconnected", "Disconnect first.")
     require(not journal().exists(), "A change waits to be kept.")
+    if ORIGINAL.exists():
+        names = [saved["name"] for saved in json.loads(ORIGINAL.read_text())["connections"].values()]
+        raise RuntimeError(f"{ORIGINAL} holds the settings of {names} from earlier edits. Undo those with "
+                           f"`{SERVICE} restore-host-network`, then delete it: `clean` does the latter.")
     require("hostNetwork" in status()["supportedFeatures"], "The controller does not offer hostNetwork.")
     WORK.mkdir(mode=0o755)
     PROGRAM.mkdir(parents=True)
@@ -268,7 +279,7 @@ def clean():
     run("chvt", "1", check=False)
     run("nmcli", "connection", "delete", UUID, check=False)
     run("systemctl", "disable", "--now", LINK_UNIT.name, check=False)
-    for path in (LINK_UNIT, RULE, SAVED):
+    for path in (LINK_UNIT, RULE, SAVED, ORIGINAL):
         path.unlink(missing_ok=True)
     run("systemctl", "daemon-reload", check=False)
     for user in USERS:
@@ -377,13 +388,15 @@ def check_changes(client, before):
     change = client.apply(routes=[route(metric=77)], dnsServers=["203.0.113.53"], searchDomains=["example.com"])
     private(STATE, 0o700)
     private(journal(), 0o600)
-    private(STATE / "original.json", 0o600)
+    private(ORIGINAL, 0o600)
+    require(list(json.loads(ORIGINAL.read_text())["connections"]) == [UUID], "The originals hold a connection nobody edited.")
     require("metric 77" in run("ip", "route", "show", FAR_NET), "The route is not in use.")
     require("203.0.113.53" in run("resolvectl", "dns", LINK), "The DNS server is not in use.")
     client.refused("hostChangePending", "apply", review=client.review(routes=[route(metric=78)]))
     client.refused("staleReview", "keep", change=UUID)
     client.ok("revert", change=change)
     original_is_back(before, 10, "Revert")
+    wait(lambda: not ORIGINAL.exists(), 5, "Forgetting the originals of a reverted change")
     step("a change is in use at once, holds off a second one, and reverts on request")
 
 
@@ -546,10 +559,10 @@ def purge(archive):
     require([str(STATE) in line and "install MasterVPN again" in line for line in said.splitlines()].count(True) == 1,
             f"Purge did not say once where the originals are: {said}")
     require(saved_settings() == kept and reachable(), "Purge changed the kept edit.")
-    require(list(STATE.parent.iterdir()) == [STATE] and [path.name for path in STATE.iterdir()] == ["original.json"],
+    require(list(STATE.parent.iterdir()) == [STATE] and [path.name for path in STATE.iterdir()] == [ORIGINAL.name],
             "Purge did not leave the originals alone.")
     private(STATE, 0o700)
-    private(STATE / "original.json", 0o600)
+    private(ORIGINAL, 0o600)
     step("purge leaves the kept edit and its originals, and says where they are")
 
     run("dpkg", "--install", str(archive), timeout=180)
@@ -559,7 +572,8 @@ def purge(archive):
     original_is_back(before, 5, "restore-host-network")
     step("a new installation undoes the edit from them")
     said = run("dpkg", "--purge", package, timeout=180)
-    require(str(STATE) not in said and not STATE.parent.exists(), "The second purge left something.")
+    left = sorted(map(str, STATE.parent.rglob("*")))
+    require(str(STATE) not in said and not STATE.parent.exists(), f"The second purge left {left}: {said}")
     require(saved_settings() == before, "The second purge changed the connection.")
     require(other_connections() == others, "Another connection of this VM changed.")
     step("a purge with nothing to undo leaves nothing")
@@ -572,8 +586,11 @@ def after_reboot():
     wait(lambda: not journal().exists() and saved_settings() == saved["kept"] and reachable(), 60,
          "The revert after the reset")
     step("the reset reverted the waiting change and left the kept one")
-    print(run(SERVICE, "restore-host-network").strip())
+    said = run(SERVICE, "restore-host-network").strip()
+    print(said)
     original_is_back(saved["before"], 5, "restore-host-network")
+    # Connections that NetworkManager made up before the reset are gone, but nobody edited them.
+    require("Not restored" not in said and not ORIGINAL.exists(), "A connection nobody edited keeps the originals.")
     require(other_connections() == saved["others"], "Another connection of this VM changed.")
     step("the original is restored after the reset")
     clean()

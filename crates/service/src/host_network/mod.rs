@@ -831,42 +831,85 @@ async fn go_back(manager: &dyn Manager, store: &Store) -> Result<(), HostError> 
         }
     }
     result?;
-    store.clear_journal().map_err(storage)
+    store.clear_journal().map_err(storage)?;
+    if let Err(error) = forget_reverted(manager, store, &journal).await {
+        crate::log_warn!(
+            "host-network",
+            "The change was reverted, but a copy of the original settings stays: {error}."
+        );
+    }
+    Ok(())
 }
 
-/// Saves the settings from before the first edit. A later backup only adds
-/// connections that were made since, so an entry is never overwritten.
+/// Drops the originals of reverted connections that have them again: no edit
+/// is left to undo.
+async fn forget_reverted(
+    manager: &dyn Manager,
+    store: &Store,
+    journal: &Journal,
+) -> Result<(), HostError> {
+    let Some(mut backup) = store.backup().map_err(storage)? else {
+        return Ok(());
+    };
+    let saved = backup.connections.len();
+    for id in journal.before.keys() {
+        let Some(original) = backup.connections.get(id) else {
+            continue;
+        };
+        // One that is gone may hold an earlier edit that was kept.
+        let original_again = match manager.profile(id).await {
+            Ok(profile) => profile.settings.fields() == original.fields,
+            Err(HostError::Gone) => false,
+            Err(error) => return Err(error),
+        };
+        if original_again {
+            backup.connections.remove(id);
+        }
+    }
+    if backup.connections.is_empty() {
+        store.clear_backup().map_err(storage)
+    } else if backup.connections.len() < saved {
+        store.save_backup(&backup).map_err(storage)
+    } else {
+        Ok(())
+    }
+}
+
+/// Saves the settings of each connection from before its first edit. A later
+/// edit only adds connections, so an entry is never overwritten.
 async fn back_up(manager: &dyn Manager, store: &Store, steps: &[Step]) -> Result<(), HostError> {
     let saved = store.backup().map_err(storage)?;
-    let complete = |backup: &Backup| {
-        steps
-            .iter()
-            .all(|step| backup.connections.contains_key(&step.connection))
-    };
-    if saved.as_ref().is_some_and(complete) {
+    let new: Vec<&str> = steps
+        .iter()
+        .map(|step| step.connection.as_str())
+        .filter(|id| {
+            !saved
+                .as_ref()
+                .is_some_and(|backup| backup.connections.contains_key(*id))
+        })
+        .collect();
+    if new.is_empty() {
         return Ok(());
     }
     let mut backup = match saved {
         Some(backup) => backup,
         None => Backup::new(manager.routing().await),
     };
-    for profile in manager.profiles().await? {
-        if let Some(id) = profile.settings.id() {
-            backup
-                .connections
-                .entry(id)
-                .or_insert_with(|| Original::of(&profile.settings));
-        }
-    }
-    if !complete(&backup) {
-        return Err(HostError::Changed);
+    for id in new {
+        let profile = manager.profile(id).await.map_err(|error| match error {
+            HostError::Gone => HostError::Changed,
+            error => error,
+        })?;
+        backup
+            .connections
+            .insert(id.to_owned(), Original::of(&profile.settings));
     }
     store.save_backup(&backup).map_err(storage)
 }
 
 struct Restoration {
     steps: Vec<Step>,
-    /// Names of connections that are gone or cannot be edited any more.
+    /// Names of edited connections that are gone or cannot be edited any more.
     missing: Vec<String>,
 }
 
@@ -895,8 +938,7 @@ async fn restoration(
             continue;
         };
         let (before, after) = Fields::difference(&profile.settings.fields(), &original.fields);
-        // The types this feature never edits have nothing to restore.
-        if profile.never_edited() || after.is_empty() {
+        if after.is_empty() {
             continue;
         }
         if !profile.writable(&active) {

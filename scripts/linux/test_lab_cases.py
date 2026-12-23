@@ -17,6 +17,7 @@ import app_leftovers
 import hostile_network
 import ipc_client
 from lab_capture import Packet
+import lab_evidence
 import openconnect_cases
 import router_cases
 import split_dns_cases as split_dns
@@ -378,6 +379,136 @@ class Watching(unittest.TestCase):
                       {"phase": "failed", "protection": "blocking", "failure": "protectionLost"}):
             with self.subTest(event=event), self.assertRaises(smoke.Failure):
                 self.watch(event)
+
+
+class FullTunnel(unittest.TestCase):
+    CARRIER = Packet("ru0", smoke.FAR_SERVER, "udp", 51820, "")
+    LEAK = Packet("ru0", "2001:db8:113::10", "tcp", 80, "")
+
+    def tunnel(self, exits, packets, failure=None):
+        wire, traffic = mock.MagicMock(), mock.MagicMock(exits=set(exits))
+        wire.__enter__.return_value.packets = set(packets)
+        traffic.__enter__.return_value = traffic
+        for entered in (wire, traffic):
+            entered.__exit__.return_value = False
+        with mock.patch.multiple(smoke, session=mock.MagicMock(), Traffic=lambda: traffic, source_at=mock.Mock(), VM_LAN="192.0.2.0/24"), \
+                mock.patch.object(router_cases.lab_capture, "Uplinks", lambda _: wire), \
+                router_cases.full_tunnel(smoke, "wireguard"):
+            if failure:
+                raise smoke.Failure(failure)
+
+    def test_only_the_tunnel_was_used(self):
+        self.tunnel({smoke.TUNNEL_EXIT, smoke.TUNNEL_EXIT6}, [self.CARRIER])
+
+    def test_a_failure_says_what_the_exit_and_the_uplinks_saw(self):
+        other = "exit=2001:db8:5::2"
+        for exits, packets, failure, said in [
+            ({other}, [self.CARRIER], None, ("another address", other, "nothing but the VPN")),
+            ({other}, [self.CARRIER, self.LEAK], None, ("left on an uplink", other, "2001:db8:113::10")),
+            ({smoke.TUNNEL_EXIT}, [self.CARRIER, self.LEAK], "wrong page", ("wrong page", smoke.TUNNEL_EXIT, "2001:db8:113::10")),
+            (set(), [self.CARRIER], None, ("proves nothing", "no page")),
+            ({smoke.TUNNEL_EXIT}, [], None, ("proves nothing", "no packet at all")),
+        ]:
+            with self.subTest(said=said), self.assertRaises(smoke.Failure) as raised:
+                self.tunnel(exits, packets, failure)
+            for part in said:
+                self.assertIn(part, str(raised.exception))
+
+
+class LargePackets(unittest.TestCase):
+    """`large_packets` against a way that takes `limit` bytes and `names` an MTU for more."""
+
+    def cross(self, limit, names=True, says=None, address="10.200.0.2"):
+        header = 48 if ":" in address else 28
+
+        def sh(command, *arguments, check=False):
+            if command == "ip":
+                return json.dumps([{"dev": "mvpt0"}] if "route" in arguments else [{"mtu": 1500}])
+            size, whole = int(arguments[arguments.index("-s") + 1]) + header, "do" in arguments
+            if not whole or size <= limit:
+                return "2 received, 0% packet loss"
+            if size > 1500:
+                return "ping: local error: message too long, mtu=1500"
+            said = f"Frag needed and DF set (mtu = {says or limit})\nping: local error: message too long\n" if names else ""
+            return said + "0 received, 100% packet loss"
+        with mock.patch.object(smoke, "sh", sh), mock.patch("builtins.print"):
+            router_cases.large_packets(smoke, address)
+
+    def test_the_way_takes_the_links_mtu_or_names_a_smaller_one(self):
+        self.cross(1500)
+        self.cross(1432)
+        self.cross(1432, address="fdc0:200::2")
+
+    def test_a_lost_packet_fails(self):
+        for limit, names, says in ((1432, False, None), (1400, True, 1432), (900, True, None)):
+            with self.subTest(limit=limit, names=names, says=says), self.assertRaises(smoke.Failure):
+                self.cross(limit, names, says)
+
+
+class WakeUp(unittest.TestCase):
+    def asked(self, woke, test="[none] core processors platform devices freezer", state="freeze mem disk", returned=0):
+        with tempfile.TemporaryDirectory() as directory:
+            power = Path(directory)
+            (power / "state").write_text(state)
+            (power / "pm_test").write_text(test)
+
+            def rtcwake(*_, **__):
+                self.assertEqual((power / "pm_test").read_text(), "platform")
+                if woke:
+                    (power / "pm_wakeup_irq").write_text("8\n")
+                return subprocess.CompletedProcess([], returned, "", "")
+            with mock.patch.object(router_cases.shutil, "which", return_value="/usr/sbin/rtcwake"), \
+                    mock.patch.object(router_cases.subprocess, "run", rtcwake), mock.patch("builtins.print"):
+                reason = router_cases.wake_up(power)
+            return reason, (power / "pm_test").read_text()
+
+    def test_only_an_alarm_that_woke_the_test_proves_it(self):
+        self.assertEqual(self.asked(woke=True), (None, "none"))
+        self.assertIn("did not wake", self.asked(woke=False)[0])
+        self.assertIn("failed", self.asked(woke=True, returned=1)[0])
+        self.assertEqual(self.asked(woke=False)[1], "none")
+
+    def test_nothing_is_tried_without_the_kernels_test(self):
+        self.assertIn("no suspend test", self.asked(woke=True, test="[none] core")[0])
+        self.assertIn("cannot suspend", self.asked(woke=True, state="disk")[0])
+
+
+class HelperCapabilities(unittest.TestCase):
+    CHARON = {"Name": "charon-systemd", "CapInh": "1000", "CapPrm": "1000", "CapEff": "1000", "CapBnd": "3400", "CapAmb": "0",
+              "NoNewPrivs": "1", "Seccomp": "2"}
+
+    def test_a_helper_may_hold_less_than_its_bounding_set_never_more(self):
+        confined = load("app_rules_smoke", "app-rules-smoke.py").confined
+        self.assertTrue(confined(self.CHARON))
+        self.assertTrue(confined({**self.CHARON, "Name": "pppd", "CapInh": "0", "CapPrm": "3400", "CapEff": "3400"}))
+        self.assertTrue(confined({**self.CHARON, "Name": "ip", "CapInh": "0", "CapBnd": "1000"}))
+        for changed in ({"CapBnd": "1000"}, {"CapBnd": "1ffffffffff"}, {"CapPrm": "83560"}, {"CapInh": "100"}, {"CapAmb": "1000"},
+                        {"CapEff": "3400"}, {"NoNewPrivs": "0"}, {"Seccomp": "0"}, {"Name": "nft"}):
+            with self.subTest(changed=changed):
+                self.assertFalse(confined({**self.CHARON, **changed}))
+
+
+class Evidence(unittest.TestCase):
+    def test_a_failure_leaves_the_state_of_every_side(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory, "server.log")
+            log.write_text("the server said this")
+            looked = []
+
+            def look(command, namespace=None):
+                looked.append((namespace, command))
+                return "TcpExtArpFilter 3 0.0\nTcpExtOther  0 0.0"
+            with mock.patch.multiple(lab_evidence, DIRECTORY=Path(directory, "logs"), look=look, time=mock.Mock(strftime=lambda _: "now")), \
+                    mock.patch.object(lab_evidence.subprocess, "Popen", side_effect=OSError):
+                text = lab_evidence.save("l2tp", [None, "rasrv"], ["a probe"], [log, Path(directory, "missing.log")]).read_text()
+        self.assertIn((None, "a probe"), looked)
+        for namespace in (None, "rasrv"):
+            self.assertIn((namespace, "nft list ruleset"), looked)
+        self.assertIn("the server said this", text)
+        self.assertIn("ArpFilter", text)
+
+    def test_counters_at_zero_are_left_out(self):
+        self.assertEqual(lab_evidence.interesting("#kernel\nTcpExtArpFilter  3  0.0\nTcpExtOther  0  0.0"), "#kernel\nTcpExtArpFilter  3  0.0")
 
 
 if __name__ == "__main__":

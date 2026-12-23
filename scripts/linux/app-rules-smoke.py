@@ -67,8 +67,9 @@ CGROUPS = Path("/sys/fs/cgroup")
 DIRECT, TUNNEL_ONLY = "mastervpn-direct.slice", "mastervpn-tunnel.slice"
 # crates/core/src/app_rules.rs
 MARKS = {DIRECT: 0x6E000001, TUNNEL_ONLY: 0x6E000002}
-# NET_BIND_SERVICE, NET_ADMIN and NET_RAW: the most a helper keeps (wireguard/process.rs).
-HELPER_CAPABILITIES = 1 << 10 | 1 << 12 | 1 << 13
+# What a helper keeps (wireguard/process.rs): NET_ADMIN, and an engine NET_BIND_SERVICE and NET_RAW too.
+TOOLS, TOOL_CAPABILITIES = {"nft", "ip", "wg"}, 1 << 12
+ENGINE_CAPABILITIES = 1 << 10 | 1 << 12 | 1 << 13
 # What the unit gives the controller (docs/linux-controller.md), by number.
 CONTROLLER_CAPABILITIES = {"cap_kill": 5, "cap_setgid": 6, "cap_setuid": 7, "cap_setpcap": 8, "cap_net_bind_service": 10,
                            "cap_net_admin": 12, "cap_net_raw": 13, "cap_sys_ptrace": 19, "cap_bpf": 39}
@@ -829,6 +830,15 @@ def credentials(pid):
     return {name: value.strip() for name, value in (line.split(":", 1) for line in lines)}
 
 
+def confined(held):
+    """Whether a helper is bounded by exactly what its role keeps. It may give up more itself, as
+    charon does, and may pass on what it still holds; nothing passes to a program that did not ask."""
+    sets = {kind: int(held[kind], 16) for kind in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")}
+    kept = TOOL_CAPABILITIES if held["Name"] in TOOLS else ENGINE_CAPABILITIES
+    return (sets["CapBnd"] == kept and not sets["CapAmb"] and not sets["CapEff"] & ~sets["CapPrm"]
+            and not (sets["CapPrm"] | sets["CapInh"]) & ~kept and held["NoNewPrivs"] == "1" and held["Seccomp"] == "2")
+
+
 def helpers_are_confined(question):
     """Every process of the unit but the controller has one filter more than it, and none of the
     capabilities that are the controller's alone."""
@@ -839,10 +849,8 @@ def helpers_are_confined(question):
     filters = {name: int(held["Seccomp_filters"]) for name, held in found.items()}
     row(f"{question}.filtered", bool(found) and all(count == own + 1 for count in filters.values()), f"controller {own}; {filters}")
     for name, held in found.items():
-        sets = {kind: int(held[kind], 16) for kind in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")}
-        passed = (not sets["CapInh"] and not sets["CapAmb"] and all(not value & ~HELPER_CAPABILITIES for value in sets.values())
-                  and held["NoNewPrivs"] == "1" and held["Seccomp"] == "2")
-        row(f"{question}.{name.split()[0]}.capabilities", passed, {kind: hex(value) for kind, value in sets.items()})
+        row(f"{question}.{name.split()[0]}.capabilities", confined(held),
+            {kind: hex(int(held[kind], 16)) for kind in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")})
 
 
 @contextlib.contextmanager

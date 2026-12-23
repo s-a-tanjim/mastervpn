@@ -1,5 +1,6 @@
 //! What an edit leaves on disk, under `/var/lib/mastervpn/host-network`: the
-//! change that waits to be kept, and the settings from before the first edit.
+//! change that waits to be kept, and each edited connection's settings from
+//! before its first edit.
 use super::{
     Step,
     fields::{Fields, SavedAddresses, Settings},
@@ -68,7 +69,7 @@ impl Original {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Backup {
     version: u32,
-    /// By connection UUID.
+    /// The edited connections, by UUID.
     pub(super) connections: BTreeMap<String, Original>,
     /// Routes and rules when the backup was made, for whoever reads it.
     pub(super) routing: serde_json::Value,

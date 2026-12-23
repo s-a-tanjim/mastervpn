@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -44,14 +45,22 @@ def full_tunnel(lab, case, server=None):
     program only ever sees the tunnel's exits. Yields the traffic it makes."""
     server = server or lab.FAR_SERVER
     with lab.session(case, lab.everything(), source=lab.source_at(case, server)):
+        failed = None
         with lab_capture.Uplinks([*UPLINKS, lab.VM_CARD]) as wire, lab.Traffic() as traffic:
-            yield traffic
-        lab.expect(traffic.exits, "the program never reached a page, so it proves nothing")
-        stray = traffic.exits - {lab.TUNNEL_EXIT, lab.TUNNEL_EXIT6}
-        lab.expect(not stray, f"traffic left outside the tunnel: {sorted(stray)}")
+            try:
+                yield traffic
+            except lab.Failure as error:
+                failed = error
         left = lab_capture.strays(wire.packets, lab.carriers(case, server), [lab.VM_LAN])
-        lab.expect(not left, f"left the uplinks: {[tuple(packet) for packet in left[:4]]}")
-        lab.expect(wire.packets, "the capture saw no packet of the VPN, so it proves nothing")
+        # An exit sees the client's uplink address both when a packet left there and when one went
+        # through the tunnel with that source: only the capture tells the two apart.
+        seen = (f"the program saw {sorted(traffic.exits) or 'no page'}; on the uplinks: "
+                f"{[tuple(packet) for packet in left[:4]] or 'nothing but the VPN' if wire.packets else 'no packet at all'}")
+        if failed:
+            raise lab.Failure(f"{failed} ({seen})") from failed
+        lab.expect(not left, f"traffic left on an uplink: {seen}")
+        lab.expect(traffic.exits <= {lab.TUNNEL_EXIT, lab.TUNNEL_EXIT6}, f"an exit saw another address than the tunnel's: {seen}")
+        lab.expect(traffic.exits and wire.packets, f"this proves nothing: {seen}")
 
 
 def transitions(lab):
@@ -119,8 +128,10 @@ def router_full(lab, case, server):
         lab.expect(page6 == lab.TUNNEL_EXIT6 if v6 else page6.startswith("ERR"), f"IPv6 internet page {page6!r}")
         if case in lab.SERVER_CONNECTION:
             lab.expect("espinudp" in lab.peer("spis"), "the server's SAs are not UDP-encapsulated behind the router")
+        watch = Watch(lab)
         for address in ("10.200.0.2", *(["fdc0:200::2"] if v6 else [])):
             large_packets(lab, address)
+        watch.works(stays=True)
         body = lab.download(lab.INSIDE_FILES + "big.bin")
         lab.expect(hashlib.sha256(body).hexdigest() == lab.fetch(lab.INSIDE_FILES + "big.sha256"), "the large download differs")
         if case in lab.SERVER_CONNECTION and lab.SERVER_KIND == "peer":
@@ -132,17 +143,24 @@ def router_full(lab, case, server):
 
 
 def large_packets(lab, address):
-    """The largest packet the link takes crosses the tunnel whole, one byte more is refused here
-    instead of vanishing, and a far larger one arrives in fragments."""
+    """The largest packet the tunnel takes crosses it whole, one byte more is refused here instead
+    of vanishing, and a far larger one arrives in fragments. That size is the link's MTU, or what
+    the engine answers to a packet of it: OpenVPN's names the size that fits its own packets."""
     route = json.loads(lab.sh("ip", "-j", "route", "get", address, check=True))[0]
     link = json.loads(lab.sh("ip", "-j", "link", "show", "dev", route["dev"], check=True))[0]
-    payload = link["mtu"] - (48 if ":" in address else 28)
+    headers, largest = 48 if ":" in address else 28, link["mtu"]
     ping = lambda size, *options: lab.sh("ping", "-c", "2", "-W", "2", "-s", str(size), *options, address)  # noqa: E731
-    lab.expect(" 0% packet loss" in ping(payload, "-M", "do"), f"a packet of the link's MTU {link['mtu']} is lost on the way to {address}")
-    refused = ping(payload + 1, "-M", "do")
+    answer = ping(largest - headers, "-M", "do")
+    if " 0% packet loss" not in answer:
+        smaller = re.search(r"mtu ?= ?(\d+)", answer)
+        lab.expect(smaller, f"a packet of the link's MTU {link['mtu']} vanished on the way to {address}: {answer.strip()[-160:]}")
+        largest = int(smaller[1])
+        lab.expect(1280 <= largest < link["mtu"], f"the way to {address} names an MTU of {largest}, the link {link['mtu']}")
+        lab.expect(" 0% packet loss" in ping(largest - headers, "-M", "do"), f"a packet of the named MTU {largest} is lost on the way to {address}")
+    refused = ping(largest - headers + 1, "-M", "do")
     lab.expect("too long" in refused, f"a packet over the MTU was not refused at once: {refused.strip()[-160:]}")
     lab.expect(" 0% packet loss" in ping(4000, "-M", "dont"), f"a fragmented packet is lost on the way to {address}")
-    print(f"    {route['dev']} MTU {link['mtu']}: whole and fragmented packets reach {address}")
+    print(f"    {route['dev']} MTU {link['mtu']}, packets up to {largest}: whole and fragmented ones reach {address}")
 
 
 def case_router_full(lab, case):
@@ -220,8 +238,9 @@ def link_down(lab, case, seconds, stays, may_fail=False):
 
 def case_link_down_3s(lab, case):
     """The uplink is gone for 3 s, less than any protocol waits: the session stays."""
-    # OpenVPN and charon may give up a socket or path at once; they reconnect.
-    link_down(lab, case, 3, stays=case in {"wireguard", "l2tp", "pptp"} | lab.BY_NAME)
+    # OpenVPN and charon may give up a socket or path at once, and pptp ends at the first packet
+    # it cannot send; they reconnect.
+    link_down(lab, case, 3, stays=case in {"wireguard", "l2tp"} | lab.BY_NAME)
 
 
 def case_link_down_30s(lab, case):
@@ -318,6 +337,9 @@ def case_clock_jump(lab, case):
     offset = time.time() - time.monotonic()
     try:
         with router(lab, case), full_tunnel(lab, case):
+            # The kernel first looks at an IPsec SA's age 1 s after it was made, by the system clock:
+            # a jump within that second ends the SA. From then on only its rekey can be due early.
+            time.sleep(3)
             watch = Watch(lab)
             time.clock_settime(time.CLOCK_REALTIME, time.time() + CLOCK_JUMP)
             watch.works(stays=case != "openvpn")
@@ -329,12 +351,39 @@ def case_clock_jump(lab, case):
             lab.peer("wg-peer")
 
 
+def wake_up(state=Path("/sys/power")):
+    """Why this VM might not wake from suspend to idle by its clock's alarm; None if it does. The
+    kernel's own test suspends everything but the last step and comes back after 5 s whatever
+    happens; an alarm due meanwhile must have arrived as a wake-up interrupt."""
+    try:
+        if not shutil.which("rtcwake") or "freeze" not in (state / "state").read_text().split():
+            return "this VM cannot suspend to idle"
+        test = state / "pm_test"
+        if "platform" not in test.read_text().split():
+            return "this kernel has no suspend test, so nothing proves that the VM would wake"
+        test.write_text("platform")
+        try:
+            tried = subprocess.run(["rtcwake", "-m", "freeze", "-s", "4"], capture_output=True, text=True, timeout=60)
+        finally:
+            test.write_text("none")
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"the suspend test failed: {error}"
+    if tried.returncode:
+        return f"the suspend test failed: {tried.stderr.strip()[-160:]}"
+    try:
+        number = (state / "pm_wakeup_irq").read_text().strip()
+    except OSError:  # ENODATA: nothing woke it.
+        return "the clock's alarm did not wake the VM in the suspend test"
+    print(f"    interrupt {number} wakes this VM")
+    return None
+
+
 def case_suspend(lab, case):
     """The whole VM sleeps for a minute."""
     if not lab.SUSPEND:
-        raise lab.Skip("needs --suspend: a VM without a working wake-up timer stays asleep")
-    if not shutil.which("rtcwake") or "freeze" not in Path("/sys/power/state").read_text().split():
-        raise lab.Skip("this VM cannot suspend to idle")
+        raise lab.Skip("needs --suspend")
+    if reason := wake_up():
+        raise lab.Skip(reason)
     with router(lab, case), full_tunnel(lab, case):
         watch = Watch(lab)
         slept = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()

@@ -663,6 +663,16 @@ fn unicast(table: u32, index: u32, destination: &str) -> RouteMessage {
         .build()
 }
 
+#[test]
+fn a_reported_path_mtu_is_no_route_of_the_table() {
+    let table = table_id(Uuid::new_v4()).get();
+    let mut noted = unicast(table, 42, "10.0.0.1/32");
+    noted.header.flags = RouteFlags::Cloned;
+    let mut routes = vec![unicast(table, 42, "10.0.0.0/8"), noted];
+    routes.retain(configured);
+    assert_eq!(routes, [unicast(table, 42, "10.0.0.0/8")]);
+}
+
 fn tunnel_link(index: u32, name: &str, kind: InfoKind) -> LinkMessage {
     let mut link = LinkMessage::default();
     link.header.index = index;

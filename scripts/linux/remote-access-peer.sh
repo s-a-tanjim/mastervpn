@@ -306,17 +306,22 @@ NFT
       > "$dir/network-dns.log" 2>&1 & echo $! > "$dir/network-dns.pid")
   fi
   cat > "$dir/echo.py" <<'PY'
-import http.server, socket, sys, threading
+import http.server, socket, socketserver, sys, threading
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         body = f"exit={self.client_address[0]}\n".encode()
         self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
     def log_message(self, *a): pass
-class V6(http.server.ThreadingHTTPServer):
+class V4(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer's own looks up the address's name before it listens: 10 s without an answer.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+class V6(V4):
     address_family = socket.AF_INET6
 if len(sys.argv) > 1:
     threading.Thread(target=V6((sys.argv[1], 80), H).serve_forever, daemon=True).start()
-http.server.ThreadingHTTPServer(("203.0.113.10", 80), H).serve_forever()
+V4(("203.0.113.10", 80), H).serve_forever()
 PY
   echo6=(); [[ $mode != ns ]] || echo6=(2001:db8:113::10)
   (in_net python3 "$dir/echo.py" "${echo6[@]}" > "$dir/echo.log" 2>&1 & echo $! > "$dir/echo.pid")
@@ -633,7 +638,30 @@ OVPN
     printf 'client\ndev tun\nproto udp\nremote %s 1194\nnobind\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\nauth-user-pass\n<ca>\n%s\n</ca>\n' \
       "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"
   fi
+  pages_answer
   echo "peer up: server $server_ip ($server_name) user $user; state in $dir"
+}
+
+# Waits until every page and DNS server that `up` started takes connections.
+pages_answer() {
+  local deadline=$((SECONDS + 60)) place address port
+  while read -r place address port; do
+    until "$place" timeout 1 bash -c ': < "/dev/tcp/$1/$2"' _ "$address" "$port" < /dev/null 2>/dev/null; do
+      (( SECONDS < deadline )) || { echo "the lab's server on $address port $port does not answer; see the logs in $dir" >&2; exit 1; }
+      sleep 0.2
+    done
+  done < <(
+    echo in_srv 10.200.0.2 8080
+    echo in_srv 10.200.0.2 53
+    echo in_net 203.0.113.10 80
+    if [[ $mode == ns ]]; then
+      echo in_srv fdc0:200::2 8080
+      echo in_net 2001:db8:113::10 80
+      echo in_net 172.31.3.2 53
+    fi
+    # The page of the browser sign-in.
+    if [[ -f $dir/sso-page.pid ]]; then echo in_net 203.0.113.10 443; fi
+  )
 }
 
 # pptpd starts a pppd with these options for each call.

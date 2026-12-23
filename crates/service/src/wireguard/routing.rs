@@ -22,7 +22,10 @@ use rtnetlink::{
         AddressFamily, RouteNetlinkMessage,
         address::{AddressAttribute, AddressFlags, AddressMessage},
         link::{InfoKind, LinkAttribute, LinkInfo, LinkLayerType, LinkMessage},
-        route::{RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType},
+        route::{
+            RouteAddress, RouteAttribute, RouteFlags, RouteMessage, RouteProtocol, RouteScope,
+            RouteType,
+        },
         rule::{RuleAction, RuleAttribute, RuleFlags, RuleMessage, RuleUidRange},
     },
 };
@@ -248,18 +251,21 @@ impl LinuxRoutes {
     ) -> Result<Vec<RouteMessage>, EngineError> {
         let mut message = RouteMessage::default();
         message.header.address_family = family;
-        self.dump(
-            RouteNetlinkMessage::GetRoute(message),
-            |message| {
-                if let RouteNetlinkMessage::NewRoute(route) = message {
-                    Some(route)
-                } else {
-                    None
-                }
-            },
-            cancellable,
-        )
-        .await
+        let mut routes = self
+            .dump(
+                RouteNetlinkMessage::GetRoute(message),
+                |message| {
+                    if let RouteNetlinkMessage::NewRoute(route) = message {
+                        Some(route)
+                    } else {
+                        None
+                    }
+                },
+                cancellable,
+            )
+            .await?;
+        routes.retain(configured);
+        Ok(routes)
     }
 
     async fn dump<T>(
@@ -1076,6 +1082,13 @@ enum RouteKind {
     Tunnel,
     Throw,
     Unreachable,
+}
+
+/// Whether somebody added this route. A dump also lists what the kernel noted
+/// about one destination of a route, such as the smaller MTU a router on the
+/// way reported: any host may cause that, and it keeps to its route's link.
+fn configured(route: &RouteMessage) -> bool {
+    !route.header.flags.contains(RouteFlags::Cloned)
 }
 
 /// What a well-formed owned route stands for: kind, family, prefix length

@@ -223,12 +223,14 @@ Hostname destinations (`example.com` and subdomains, `*.example.com` subdomains 
 - At start the controller logs each of these capabilities that its effective set lacks. A protocol that needs one is unavailable as `missingCapabilities`: AnyConnect, GlobalProtect and Fortinet need `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP` and `CAP_KILL`, PPTP needs `CAP_NET_RAW`.
 - Helpers start through `wireguard/process.rs`, which confines the child before exec; what it starts inherits that.
 
-  | Helper | Capabilities kept | `AF_UNIX` sockets |
+  | Helper | Capabilities kept (its bounding set) | `AF_UNIX` sockets |
   | --- | --- | --- |
   | `nft`, `ip`, `wg` | `CAP_NET_ADMIN` | No |
   | `xl2tpd` and its `pppd` | `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`, `CAP_NET_RAW` | No |
   | charon; PPTP's `pppd` and `pptp` | The same | Yes: VICI, and pptp's call manager |
   | `openconnect` and its relay | None | Yes |
+
+  Permitted and effective start as the bounding set, inheritable and ambient empty. charon gives up all but `CAP_NET_ADMIN` itself and makes that one inheritable, so it and its hook show less than the table.
 
   A seccomp filter also refuses, with `EPERM`: `bpf`, `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`, `io_uring_setup`, calls of another architecture, and every `set*uid`, `set*gid` and `setgroups` call that names a user or group but root. An `openconnect` child is given its user and group before the filter.
 - Devices: `/dev/net/tun`, `/dev/ppp`, `/dev/ptmx`, `char-pts`. `ProtectSystem=strict`, `RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6`, `NoNewPrivileges`.

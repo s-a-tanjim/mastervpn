@@ -44,14 +44,14 @@ One change waits at a time. No change is made while a session, its retained guar
 
 ## Original settings
 
-Before the first edit the controller saves the addresses and editable settings of every connection, with the routes and rules of that moment for reference. An entry is never overwritten; a connection made later is added before its own first edit.
+Before a connection's first edit the controller saves its addresses and editable settings. The file also holds the computer's routes and rules from when it was made, for reference. An entry is never overwritten. It goes when an unkept change is reverted and the connection has its original settings again.
 
-**Restore original** puts the editable settings back, as a change to keep. `sudo /usr/lib/mastervpn/mastervpn-service restore-host-network` does it at once, with or without a running controller. Where nothing differs from the original, both change nothing and succeed. Both name the connections that no longer exist; if there are none, the command also deletes the saved originals, and refuses until there is a new edit.
+**Restore original** puts the editable settings back, as a change to keep. `sudo /usr/lib/mastervpn/mastervpn-service restore-host-network` does it at once, with or without a running controller. Where nothing differs from the original, both change nothing and succeed. Both name the edited connections that no longer exist or [cannot be edited](#what-can-be-edited) any more; if there are none, the command also deletes the saved originals, and refuses until there is a new edit.
 
 | File in `/var/lib/mastervpn/host-network` (0700) | Holds |
 |---|---|
 | `pending.json` (0600) | The previous values of an unkept change |
-| `original.json` (0600) | The settings from before the first edit |
+| `original.json` (0600) | The edited connections' settings from before their first edit |
 
 Removing the package reverts an unkept change and keeps the other edits. Purging it keeps them too, with this directory, and says where it is: install MasterVPN again and run the command above to undo them. They are used only if they are root's alone.
 

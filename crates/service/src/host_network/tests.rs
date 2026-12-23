@@ -965,14 +965,14 @@ async fn the_original_settings_are_saved_once_without_secrets_and_restored() {
         .unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), saved);
 
-    // The other connection is deleted meanwhile.
+    // A connection that nobody edited is no part of it, and may go.
+    assert_eq!(parsed["connections"].as_object().unwrap().len(), 1);
     lab.manager.world().connections.remove(LAB);
     let state = lab
         .state(HostNetworkRequest::RestoreOriginal {})
         .await
         .unwrap();
-    assert!(state.restorable);
-    assert_eq!(state.not_restored, ["Lab"]);
+    assert!(state.restorable && state.not_restored.is_empty());
     assert_eq!(lab.manager.world().fields(OFFICE), before);
     // It is a change like any other: unkept, it reverts.
     tokio::time::sleep(Duration::from_secs(31)).await;
@@ -988,6 +988,54 @@ async fn the_original_settings_are_saved_once_without_secrets_and_restored() {
     assert_eq!(lab.manager.world().fields(OFFICE), before);
     assert!(!lab.host.blocks_connect());
     assert!(!lab.directory.file("pending.json").exists());
+    // Nothing is left to undo, so a purge leaves nothing.
+    assert!(!file.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edited_connection_that_is_gone_is_reported_and_its_original_stays() {
+    let lab = Lab::new();
+    lab.unlock().await;
+    for id in [OFFICE, LAB] {
+        let pending = lab.apply(vec![route_to(id, "10.8.0.0/16")]).await;
+        lab.state(HostNetworkRequest::Keep { change: pending.id })
+            .await
+            .unwrap();
+    }
+    lab.manager.world().connections.remove(LAB);
+    for _ in 0..2 {
+        let reply = lab.ask(ROOT, HostNetworkRequest::RestoreOriginal {}).await;
+        let Ok(Reply::HostNetwork(state)) = reply else {
+            panic!("wrong reply");
+        };
+        assert_eq!(state.not_restored, ["Lab"]);
+        let backup = lab.directory.store().backup().unwrap().unwrap();
+        assert!(backup.connections.contains_key(LAB));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_nobody_kept_leaves_no_originals_but_those_of_kept_ones() {
+    let lab = Lab::new();
+    let store = lab.directory.store();
+    lab.unlock().await;
+    lab.apply(vec![route_to(OFFICE, "10.8.0.0/16")]).await;
+    assert!(store.backup().unwrap().is_some());
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(store.backup().unwrap(), None);
+
+    let kept = lab.apply(vec![route_to(OFFICE, "10.8.0.0/16")]).await;
+    lab.state(HostNetworkRequest::Keep { change: kept.id })
+        .await
+        .unwrap();
+    let saved = store.backup().unwrap().unwrap();
+    lab.apply(vec![
+        route_to(OFFICE, "10.9.0.0/16"),
+        route_to(LAB, "10.9.0.0/16"),
+    ])
+    .await;
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert_eq!(store.backup().unwrap(), Some(saved));
 }
 
 #[tokio::test(start_paused = true)]
