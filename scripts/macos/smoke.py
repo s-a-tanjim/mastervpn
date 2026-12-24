@@ -141,28 +141,70 @@ def dropped_for(tunnel, address):
     raise RuntimeError(f"No counters for {address}:\n" + "\n".join(lines))
 
 
+def connects(family, address):
+    """Whether a TCP connection to a listener of ours on the address is made."""
+    with socket.socket(family) as listener, socket.socket(family) as probe:
+        listener.bind((address, 0))
+        listener.listen()
+        probe.settimeout(4)
+        try:
+            probe.connect(listener.getsockname()[:2])
+            return True
+        except OSError:
+            return False
+
+
+def datagrams_into(tunnel, family, address, count):
+    """How many packets went into the tunnel while `count` datagrams were sent
+    to the address, and the first error of sending. `count` is to be far above
+    what else this Mac sends meanwhile."""
+    before, error = tunnel_packets_out(tunnel), None
+    with socket.socket(family, socket.SOCK_DGRAM) as probe:
+        for _ in range(count):
+            try:
+                probe.sendto(b"mastervpn-ci", (address, 9))
+            except OSError as refused:
+                error = error or refused
+    deadline = time.time() + 3
+    while (sent := tunnel_packets_out(tunnel) - before) < count and time.time() < deadline:
+        time.sleep(0.2)
+    return sent, error
+
+
+def print_address_facts(cycle, tunnel, flag, address):
+    """What decides why the Mac's own packets to the address went nowhere."""
+    states = [line for line in sudo("pfctl", "-ss", check=False).splitlines() if address in line]
+    for what, text in ((f"route to {address}", sh("route", "-n", "get", flag, address, check=False)),
+                       (f"ifconfig {tunnel}", sh("ifconfig", tunnel, check=False)),
+                       (f"packets of {tunnel}", sh("netstat", "-I", tunnel, "-b", "-n", check=False)),
+                       ("guard counters", sudo("pfctl", "-a", ANCHOR, "-vsr", check=False)),
+                       (f"pf states of {address}", "\n".join(states) or "none")):
+        print(f"--- {cycle}: {what} ---\n{text}", flush=True)
+
+
 def own_address(cycle, tunnel, rules):
     """The guard keeps other links from the tunnel's addresses and leaves the
-    Mac's own traffic to them alone. The kernel may route that traffic into the
-    utun, where only the peer could return it, so it must arrive only when it
-    goes over lo0."""
+    Mac's own traffic to them alone. XNU hands that traffic to the utun, IPv6
+    too although its route names lo0 (nd6_output_list sends on the address's
+    interface), and only the peer could return it. So it must arrive or go
+    into the tunnel, and the address's rule must not have dropped any."""
+    datagrams = 50
     for address, family, flag in ((CLIENT_V4, socket.AF_INET, "-inet"), (CLIENT_V6, socket.AF_INET6, "-inet6")):
         require(guards_address(rules, tunnel, address), f"{cycle}: no rule keeps other links from {address}:\n{rules}")
         route = sh("route", "-n", "get", flag, address, check=False)
         via = next((l.split(":")[1].strip() for l in route.splitlines() if l.strip().startswith("interface:")), None)
-        with socket.socket(family) as listener, socket.socket(family) as probe:
-            listener.bind((address, 0))
-            listener.listen()
-            probe.settimeout(4)
-            try:
-                probe.connect(listener.getsockname()[:2])
-                reached = True
-            except OSError:
-                reached = False
-        require(reached or via != "lo0", f"{cycle}: this Mac cannot reach its own {address} over lo0.")
+        reached = connects(family, address)
+        sent, error = (0, None) if reached else datagrams_into(tunnel, family, address, datagrams)
+        outcome = "reached" if reached else f"NOT reached; {sent} packets went into {tunnel} for {datagrams} datagrams"
+        if error:
+            outcome += f"; sending failed: {error}"
         dropped = dropped_for(tunnel, address)
-        require(dropped == 0, f"{cycle}: the guard dropped {dropped} of this Mac's own packets to {address}.")
-        note(f"{cycle}: own address", f"{address} via {via}: {'reached' if reached else 'NOT reached'}; the guard dropped none")
+        if dropped or not (reached or sent >= datagrams):
+            print_address_facts(cycle, tunnel, flag, address)
+        require(dropped == 0, f"{cycle}: the guard dropped {dropped} of this Mac's own packets to {address} (route via {via}): {outcome}.")
+        require(reached or sent >= datagrams, f"{cycle}: this Mac's own packets to {address} are lost (route via {via}): {outcome}.")
+        held = next((line.strip() for line in sh("ifconfig", tunnel).splitlines() if address in line.split()), "not listed")
+        note(f"{cycle}: own address", f"{address}, route via {via}: {outcome}; the guard dropped none; ifconfig: {held}")
 
 
 def pf_state():
