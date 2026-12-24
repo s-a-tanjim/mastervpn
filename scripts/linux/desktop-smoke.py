@@ -18,6 +18,7 @@ import urllib.error
 import urllib.request
 
 from ipc_client import request
+import root_directory
 
 SOCKET = Path("/run/mastervpn/control.sock")
 JOURNAL = Path("/run/mastervpn-wireguard-lab/device.json")
@@ -36,7 +37,7 @@ class Lab:
     def __init__(self, service, desktop, driver, profile, uid):
         self.service, self.desktop, self.driver, self.uid = service, desktop, driver, uid
         self.user = pwd.getpwuid(uid)
-        self.artifacts = Path(os.environ["MASTERVPN_DESKTOP_ARTIFACTS"]) if os.environ.get("MASTERVPN_DESKTOP_ARTIFACTS") else None
+        self.artifacts = root_directory.claim(os.environ["MASTERVPN_DESKTOP_ARTIFACTS"]) if os.environ.get("MASTERVPN_DESKTOP_ARTIFACTS") else None
         self.root = Path("/run/mastervpn-desktop")
         self.profile_source = profile
         self.processes = {}
@@ -135,7 +136,6 @@ class Lab:
     def keep(self, label):
         if not self.artifacts:
             return
-        self.artifacts.mkdir(parents=True, exist_ok=True)
         if self.session:
             try:
                 image = self.call("GET", f"/session/{self.session}/screenshot")

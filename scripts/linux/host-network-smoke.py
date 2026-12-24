@@ -35,6 +35,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ipc_client import exact, require  # noqa: E402
+import lab_machine  # noqa: E402
 
 SERVICE = "/usr/lib/mastervpn/mastervpn-service"
 CONTROL = "/run/mastervpn/control.sock"
@@ -249,7 +250,7 @@ def prepare():
     require("hostNetwork" in status()["supportedFeatures"], "The controller does not offer hostNetwork.")
     WORK.mkdir(mode=0o755)
     PROGRAM.mkdir(parents=True)
-    for name in ("host-network-smoke.py", "ipc_client.py"):
+    for name in ("host-network-smoke.py", "ipc_client.py", "lab_machine.py"):
         shutil.copyfile(Path(__file__).resolve().parent / name, PROGRAM / name)
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(WORK / "key"))
     for user in USERS:
@@ -618,7 +619,9 @@ def main():
     options = parser.parse_args()
     if options.phase == "client":
         serve_client(options.path)
-    elif options.phase == "purge":
+        return
+    lab_machine.require_vm(__file__)
+    if options.phase == "purge":
         if not options.path:
             parser.error("purge needs the package to install again")
         purge(options.path)

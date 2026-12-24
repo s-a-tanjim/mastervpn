@@ -47,7 +47,7 @@ chmod 0755 "$bundle/bin/openvpn_guard_lab" "$bundle/bin/mastervpn-service" "$bun
 chmod 0644 "$bundle/bin/libmastervpn_openvpn.so"
 # The build tree's absolute library path does not exist in the VM.
 patchelf --set-rpath '$ORIGIN' "$bundle/bin/openvpn_guard_lab"
-install -m 0755 scripts/linux/desktop-lab.sh scripts/linux/lab-namespace.sh "$bundle/scripts/linux/"
+install -m 0755 scripts/linux/desktop-lab.sh scripts/linux/lab-namespace.sh scripts/linux/lab_machine.py scripts/linux/root_directory.py "$bundle/scripts/linux/"
 
 cat > "$bundle/run.sh" <<'RUN'
 #!/usr/bin/env bash

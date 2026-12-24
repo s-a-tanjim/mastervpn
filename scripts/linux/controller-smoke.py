@@ -11,6 +11,7 @@ import sys
 import time
 
 from ipc_client import PROTOCOL_VERSION
+import lab_machine
 
 SOCKET = Path("/run/mastervpn/control.sock")
 ALLOWED_UID = 65534
@@ -190,6 +191,7 @@ def main():
     if sys.argv[1:] == ["--help"]:
         print("Usage: sudo python3 scripts/linux/controller-smoke.py target/debug/mastervpn-service\nRun only on a disposable Linux VM; /run is replaced inside a private mount namespace.")
         return
+    lab_machine.require_vm(__file__)
     require(sys.platform == "linux" and os.geteuid() == 0, "Run as root on a disposable Linux VM.")
     if len(sys.argv) == 2:
         source = str(Path(sys.argv[1]).resolve(strict=True))

@@ -18,6 +18,7 @@ def claim(path, create=True):
         found = os.lstat(path)
     except FileNotFoundError:
         return path
-    if not stat.S_ISDIR(found.st_mode) or found.st_uid != 0 or found.st_mode & 0o022:
-        sys.exit(f"{path} must be a directory of root's that no one else can write to")
+    # Root's, as only root runs these scripts; their tests run as anybody.
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.geteuid() or found.st_mode & 0o022:
+        sys.exit(f"{path} must be a directory of root's that no one else can write to: look at it, then delete it")
     return path

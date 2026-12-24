@@ -40,7 +40,9 @@ import ipc_client  # noqa: E402
 import ipv6_only_cases  # noqa: E402
 import lab_capture  # noqa: E402
 import lab_evidence  # noqa: E402
+import lab_machine  # noqa: E402
 import openconnect_cases  # noqa: E402
+import root_directory  # noqa: E402
 import router_cases  # noqa: E402
 import split_dns_cases  # noqa: E402
 
@@ -1226,7 +1228,6 @@ def keep_server_log(label):
     except RuntimeError as error:
         print(f"    no log from RouterOS: {error}")
         return
-    SERVER_LOGS.mkdir(parents=True, exist_ok=True)
     (SERVER_LOGS / f"{label.replace('/', '-')}.log").write_text(log)
     if label.startswith("sstp/"):
         for line in [line for line in log.splitlines() if re.search("bind|crypto|tls|ssl|certificate", line, re.IGNORECASE)][:6]:
@@ -1249,8 +1250,11 @@ def main():
         print("protocols:", *PROFILES)
         print("cases:", *CASES)
         return 0
+    lab_machine.require_vm(__file__)
     if os.geteuid():
         sys.exit("run as root")
+    root_directory.claim(PEER, create=False)
+    lab_evidence.directory()
     NAT, SUSPEND, SERVER_KIND, ROUTER_KIND = args.nat, args.suspend, args.server, args.router
     serving = sh(*INDEPENDENT_SCRIPT, "serving").strip()
     if serving != f"{SERVER_KIND} {ROUTER_KIND}":

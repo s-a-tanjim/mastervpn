@@ -495,6 +495,7 @@ def main():
     if args.list:
         print("cases:", " ".join(CASES))
         return 0
+    smoke.require_vm(__file__)
     MSI = args.msi.resolve() if args.msi else None
     failures = 0
     for name in args.case or [name for name in CASES if not MSI or name.startswith("planted-")]:

@@ -22,7 +22,7 @@ It takes every command of remote-access-peer.sh, and for the CHR also:
     certificate server|other-name, sstp-tls only-1.2|only-1.3, mppe 128|none
 for OpenWrt:
     mss-clamping on|off, wan-mtu BYTES, udp-timeout SECONDS [STREAM], random-ports on|off, hairpin on|off, flows
-and `serving`, which says what is up. `up` ends with SKIP and status 3 when something is missing.
+and `serving`, which says what is up: `peer peer`, `chr openwrt` and so on, or `nothing`. `up` ends with SKIP and status 3 when something is missing.
 
 RA_MODE=vm: on the server VM of the Windows lab, beside VirtualBox VMs of ../windows/router-vms.py.
 There `up` configures the CHR, and `key` prints the SSH key to give to OpenWrt.
@@ -44,9 +44,12 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import independent_servers as servers  # noqa: E402
+import lab_machine  # noqa: E402
+import root_directory  # noqa: E402
 
 PEER, CACHE = Path("/var/tmp/ra-peer"), Path("/var/tmp/mastervpn-lab")
 STATE = PEER / "independent"
+NAMESPACE = Path("/run/netns/rasrv")
 # ssh binds it under a name 17 characters longer first; a Unix socket's path has 107 at most.
 CHR_SOCKET = PEER / "chr.mux"
 SCRIPT = Path(__file__).resolve().parent / "remote-access-peer.sh"
@@ -432,6 +435,7 @@ def up(server, router_kind):
     if missing := [program for program in needed if not shutil.which(program)]:
         raise servers.Unavailable(f"missing programs: {', '.join(missing)}")
     kinds = {"chr": server == "chr", "openwrt": router_kind == "openwrt"}
+    root_directory.claim(CACHE)
     images = {} if VM else {kind: servers.fetch_image(kind, CACHE) for kind, wanted in kinds.items() if wanted}
     base("up")
     try:
@@ -474,6 +478,9 @@ def down():
 
 
 def serving():
+    """The server and the router that are up. The folder outlives a reboot of the VM, its namespaces do not."""
+    if not PEER.exists() or not VM and not NAMESPACE.exists():
+        return "nothing"
     kinds = state()
     return f"{kinds['server']} {kinds['router']}"
 
@@ -486,8 +493,12 @@ def main():
     parser.add_argument("arguments", nargs="*")
     args = parser.parse_args()
     verb, argument = args.verb, " ".join(args.arguments)
+    lab_machine.require_vm(__file__)
     if os.geteuid():
         sys.exit("run as root")
+    # Any user can make names in /var/tmp.
+    for directory in (PEER, CACHE):
+        root_directory.claim(directory, create=False)
     kinds, answer = state(), ""
     try:
         if verb == "up":

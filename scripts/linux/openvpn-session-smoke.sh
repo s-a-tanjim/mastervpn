@@ -11,6 +11,7 @@ if [[ ${1:-} == --help ]]; then
     'Exercises mutual TLS, static/dynamic authentication, approved hostname bootstrap, retry, dual-stack full/split traffic, profile options, an HTTP proxy, web sign-in, DNS blocking, cancellation and recovery.'
   exit 0
 fi
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 [[ $(uname -s) == Linux && $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
 for tool in unshare mount umount readlink mktemp timeout python3 nft ip ping setpriv sysctl dbus-daemon busctl resolvectl openssl openvpn; do
   command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"

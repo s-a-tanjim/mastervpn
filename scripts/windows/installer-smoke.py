@@ -219,6 +219,7 @@ def main():
     parser.add_argument("--old", required=True, type=Path, help="an earlier release's MSI")
     parser.add_argument("--new", required=True, type=Path, help="the MSI under test")
     args = parser.parse_args()
+    smoke.require_vm(__file__)
     old, new = args.old.resolve(), args.new.resolve()
     later = LOGS.parent / "mastervpn-next-windows-x64.msi"
     old_version, new_version = msi_version(old), msi_version(new)

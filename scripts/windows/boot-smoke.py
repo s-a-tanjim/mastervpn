@@ -37,7 +37,7 @@ Failure, Skip, expect, powershell = smoke.Failure, smoke.Skip, smoke.expect, smo
 GUARD, LOCKDOWN, own_filters = smoke.GUARD_PROVIDER, smoke.LOCKDOWN_PROVIDER, smoke.own_filters
 
 STATE = Path(r"C:\py\boot-state.json")
-RECORD = "/tmp/ra-boot.txt"
+RECORD = "/run/ra-boot.txt"
 # Kernel-Boot's event 27 says how Windows started.
 BOOT_TYPES = {0: "full", 1: "fast"}
 
@@ -224,6 +224,7 @@ def main():
     parser.add_argument("--protocol", default="wireguard", choices=sorted(smoke.SUPPORTED))
     smoke.lab_arguments(parser)
     args = parser.parse_args()
+    smoke.require_vm(__file__)
     if (args.phase == "arm") != bool(args.how):
         parser.error("`arm` takes restart, fast or reset; the other phases take nothing")
     if args.phase in ("crash", "arm"):

@@ -18,6 +18,7 @@ if [[ ${1:-} == --help ]]; then
 fi
 
 [[ $(uname -s) == Linux ]] || fail 'This experiment requires Linux.'
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 [[ $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
 for tool in ip wg nft ping unshare mount readlink mktemp timeout python3 sysctl dbus-daemon busctl resolvectl; do
   command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"

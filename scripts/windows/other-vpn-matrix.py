@@ -292,6 +292,7 @@ def main():
     parser.add_argument("--probes", action="store_true")
     parser.add_argument("--only", action="append", help="first routing dns exit reachable")
     arguments = parser.parse_args()
+    smoke.require_vm(__file__)
     arguments.output.mkdir(parents=True, exist_ok=True)
     lab = json.loads(arguments.lab.read_text())
     expect("otherVpns" in smoke.request({"type": "status"})["supportedFeatures"], "The controller does not report otherVpns")

@@ -42,6 +42,7 @@ import threading
 import time
 import urllib.request
 
+import lab_machine
 import root_directory
 
 STATE = Path("/var/tmp/other-vpn-lab")
@@ -551,6 +552,7 @@ def main():
     if arguments not in (["up", "--firewall", "iptables"], ["up", "--firewall", "nftables"], ["down"],
                          ["dns", "split"], ["dns", "override"], ["dns", "doh"], ["serve", "ovnet"], ["serve", "ovpeer"]):
         sys.exit(__doc__)
+    lab_machine.require_vm(__file__)
     if os.geteuid():
         sys.exit("run as root")
     root_directory.claim(STATE, create=False)

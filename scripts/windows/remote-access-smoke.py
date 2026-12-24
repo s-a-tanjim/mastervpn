@@ -24,6 +24,7 @@ this file; RouterOS's log of each case is kept in the lab directory.
 """
 import argparse
 import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -363,7 +364,7 @@ def name_capture(state, direct=()):
         code, text = run_status("pktmon", "start", "--capture", "--comp", "nics", "--pkt-size", "200", "--file-name", CAPTURE)
         expect(code == 0, f"pktmon did not start: {text.strip()[:200]}")
         server("sudo systemctl stop ra-names 2>/dev/null; sudo systemd-run --quiet --unit=ra-names sh -c "
-               "\"timeout 90 tcpdump -nn -l -i enp0s8 'src host 172.31.1.1 and (port 53 or port 853 or port 5353 or port 5355)' > /tmp/ra-names.txt 2>/dev/null\"")
+               "\"timeout 90 tcpdump -nn -l -i enp0s8 'src host 172.31.1.1 and (port 53 or port 853 or port 5353 or port 5355)' > /run/ra-names.txt 2>/dev/null\"")
         time.sleep(2)
         return None
     run("pktmon", "stop")
@@ -372,7 +373,7 @@ def name_capture(state, direct=()):
     run("pktmon", "filter", "remove")
     # pktmon writes UTF-16.
     text = Path(text_file).read_text(encoding="utf-16", errors="replace")
-    wire = server("sudo systemctl stop ra-names 2>/dev/null; cat /tmp/ra-names.txt 2>/dev/null; true")
+    wire = server("sudo systemctl stop ra-names 2>/dev/null; cat /run/ra-names.txt 2>/dev/null; true")
     # A packet on a physical adapter carries that adapter's MAC address as its source; the tunnel
     # adapters log none (WireGuard) or a made-up one (RAS).
     physical = set(re.findall(r"(?:[0-9A-F]{2}-){5}[0-9A-F]{2}", powershell("(Get-NetAdapter -Physical).MacAddress").upper()))
@@ -841,11 +842,11 @@ def case_os_doh_tunnel(case):
     try:
         connected(case, everything_but_lan(), allow_lan=True)
         server("sudo systemctl stop ra-doh 2>/dev/null; sudo systemd-run --quiet --unit=ra-doh sh -c "
-               f"\"timeout 60 tcpdump -nn -l -i any 'dst host {RESOLVER} and tcp dst port 443' > /tmp/ra-doh.txt 2>/dev/null\"")
+               f"\"timeout 60 tcpdump -nn -l -i any 'dst host {RESOLVER} and tcp dst port 443' > /run/ra-doh.txt 2>/dev/null\"")
         time.sleep(2)
         answer = lookup("probe.mastervpn.test")
         time.sleep(2)
-        seen = server("sudo systemctl stop ra-doh 2>/dev/null; cat /tmp/ra-doh.txt; true")
+        seen = server("sudo systemctl stop ra-doh 2>/dev/null; cat /run/ra-doh.txt; true")
         expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
         if f"> {RESOLVER}.443" not in seen:
             raise Skip("Windows did not ask the tunnel's resolver over HTTPS")
@@ -1346,6 +1347,23 @@ def applies(protocol, case):
     return protocol in SUPPORTED
 
 
+def require_vm(script):
+    """Ends the program unless this computer's BIOS names a hypervisor, as `Win32_ComputerSystem` would.
+    (`HypervisorPresent` is no use: Windows' own protections make it true on real hardware.)"""
+    import winreg
+    if os.environ.get("MASTERVPN_LAB_ON_THIS_MACHINE") == "yes":
+        return
+    names = []
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS") as key:
+        for value in ("SystemManufacturer", "SystemProductName"):
+            with contextlib.suppress(FileNotFoundError):
+                names.append(str(winreg.QueryValueEx(key, value)[0]))
+    if not re.search(r"VirtualBox|VMware|QEMU|KVM|Xen|Parallels|Virtual Machine", " ".join(names), re.IGNORECASE):
+        sys.exit(f"{Path(script).name} changes the network, services and trusted certificates of the whole computer, so it runs in a "
+                 f"disposable virtual machine only. This is none ({' '.join(names) or 'no BIOS name'}). "
+                 "To run it here all the same, set MASTERVPN_LAB_ON_THIS_MACHINE=yes.")
+
+
 def lab_arguments(parser):
     parser.add_argument("--lab-dir", default=r"C:\py\lab")
     parser.add_argument("--ssh", default=r"ssh -i C:\py\labkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ConnectTimeout=8 -o BatchMode=yes lab@172.31.1.2")
@@ -1413,6 +1431,7 @@ def main():
         print("protocols:", *PROFILES)
         print("cases:", *CASES)
         return 0
+    require_vm(__file__)
     if args.nat and args.server != "peer":
         parser.error("--nat is a trick of our own servers: use --router openwrt with far-server")
     protocols = args.protocol or (list(SERVER_CONNECTION) if args.nat else list(PROFILES))

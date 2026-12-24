@@ -134,7 +134,7 @@ OpenVPN Core's own profile parser, the filter for pushed options and Core's read
 
 ## Privileged tests in a disposable VM
 
-The root harnesses change kernel networking. Run them only in a throwaway VM, never on a workstation. Setup and controller details: [Linux controller](linux-controller.md).
+The root harnesses change kernel networking. Run them only in a throwaway VM, never on a workstation: they refuse to start elsewhere (`systemd-detect-virt --vm`; on Windows the BIOS name) unless `MASTERVPN_LAB_ON_THIS_MACHINE=yes` is set. Setup and controller details: [Linux controller](linux-controller.md).
 
 Example VM: `multipass launch 24.04 --name mvpn-lab --cpus 8 --memory 12G --disk 40G`, then install the packages from the `linux-lab` job in `.github/workflows/check.yml`, plus `xvfb webkit2gtk-driver dbus-x11`, Rust and Node 24. Build inside the VM, not from a host `target/`.
 

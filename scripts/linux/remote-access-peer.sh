@@ -222,7 +222,9 @@ CONF
 up() {
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
   [[ -e $dir ]] && { echo "already up ($dir exists); run down first" >&2; exit 1; }
-  install -d -m 0755 "$dir" "$dir/swanctl/x509" "$dir/swanctl/x509ca" "$dir/swanctl/private" "$dir/www"
+  # Any user can make names in /var/tmp: this fails if there is one, even a dangling link.
+  mkdir -m 0755 -- "$dir"
+  install -d -m 0755 "$dir/swanctl/x509" "$dir/swanctl/x509ca" "$dir/swanctl/private" "$dir/www"
   modprobe ppp_mppe 2>/dev/null || true
   modprobe ppp_generic pppoe 2>/dev/null || true
   modprobe nf_conntrack_pptp nf_conntrack_proto_gre 2>/dev/null || true
@@ -881,6 +883,7 @@ down() {
   rm -rf "$dir"
 }
 
+[[ $# == 0 ]] || python3 "$here/lab_machine.py" "${BASH_SOURCE[0]}" "$dir"
 case ${1:-} in
 up) up ;;
 down) down ;;

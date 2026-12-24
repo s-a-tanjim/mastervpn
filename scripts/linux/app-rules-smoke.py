@@ -43,6 +43,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import app_leftovers  # noqa: E402
 import ipc_client  # noqa: E402
+import lab_machine  # noqa: E402
 import root_directory  # noqa: E402
 
 UNIT = "mastervpn.service"
@@ -1068,7 +1069,6 @@ class Exit:
 
 def preflight():
     expect(os.geteuid() == 0, "Run as root in a disposable VM.")
-    expect(subprocess.run(["systemd-detect-virt", "--vm", "--quiet"]).returncode == 0, "This is not a virtual machine.")
     missing = [name for name in ("nft", "ip", "wg", "systemd-run", "loginctl", "setpriv", "useradd") if not shutil.which(name)]
     expect(not missing, f"Missing: {', '.join(missing)}")
     now = ipc_client.request(0, {"type": "status"}).get("response", {}).get("Ok")
@@ -1087,7 +1087,7 @@ def set_up():
     global WIRES
     WORK.mkdir(mode=0o700)
     PROGRAM.mkdir(parents=True, exist_ok=True)
-    for name in ("app-rules-smoke.py", "app_leftovers.py", "ipc_client.py", "root_directory.py"):
+    for name in ("app-rules-smoke.py", "app_leftovers.py", "ipc_client.py", "lab_machine.py", "root_directory.py"):
         shutil.copyfile(HERE / name, PROGRAM / name)
         (PROGRAM / name).chmod(0o644)
     PROGRAM.chmod(0o755)
@@ -1202,6 +1202,7 @@ def main():
     if options.command == "list":
         print("\n".join(f"{name:<12} {case.__doc__}" for name, case in CASES.items()))
         return 0
+    lab_machine.require_vm(__file__)
     if options.command == "clean":
         expect(os.geteuid() == 0, "Run as root in a disposable VM.")
         clean()

@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+import root_directory
+
 DIRECTORY = Path("/var/tmp/mastervpn-lab/logs")
 LOOKS = [
     "ip -br addr", "ip -s -s neigh", "ip rule", "ip -6 rule", "ip route show table all", "ip -6 route show table all",
@@ -43,11 +45,19 @@ def interesting(counters):
     return "\n".join(line for line in counters.splitlines() if not re.match(r"\S+\s+0\s", line))
 
 
+def directory():
+    """DIRECTORY, made if it is missing. It lies where any user can make names."""
+    root_directory.claim(DIRECTORY.parent)
+    return root_directory.claim(DIRECTORY)
+
+
 def save(label, namespaces, probes, logs):
     """Writes everything into one file and returns its path. `namespaces`: which ones, None being
     this one. `probes`: commands to run while each namespace's packets are captured. `logs`: files."""
-    DIRECTORY.mkdir(parents=True, exist_ok=True)
-    path = DIRECTORY / f"{label}-{time.strftime('%m%d-%H%M%S')}.txt"
+    try:
+        path = directory() / f"{label}-{time.strftime('%m%d-%H%M%S')}.txt"
+    except SystemExit as error:  # `attempt` reports it, and the case goes on.
+        raise RuntimeError(str(error)) from error
     with path.open("w", encoding="utf-8") as report:
         def add(title, text):
             report.write(f"\n##### {title}\n{text.rstrip()}\n")

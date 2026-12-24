@@ -12,6 +12,7 @@ if [[ ${1:-} == --help ]]; then
     'Checks real socket approval after host policy verification, then joined cleanup; no VPN handshake.'
   exit 0
 fi
+python3 "$(dirname -- "${BASH_SOURCE[0]}")/lab_machine.py" "${BASH_SOURCE[0]}"
 [[ $EUID == 0 ]] || fail 'Run this test as root on a disposable Linux VM.'
 for tool in unshare mount readlink timeout python3 nft ip sysctl; do
   command -v "$tool" >/dev/null || fail "Missing prerequisite: $tool"

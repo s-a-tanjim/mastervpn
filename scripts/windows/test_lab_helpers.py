@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -84,6 +85,26 @@ class Boot(unittest.TestCase):
         before, after = boot.left(record, 1001)
         self.assertEqual((len(before), len(after)), (1, 1))
         self.assertIn("172.31.1.1.6", after[0])
+
+
+class Machine(unittest.TestCase):
+    def refused(self, manufacturer, product, override=""):
+        names = {"SystemManufacturer": manufacturer, "SystemProductName": product}
+        registry = mock.MagicMock(QueryValueEx=lambda _, value: (names[value], 1))
+        with mock.patch.dict(sys.modules, winreg=registry), mock.patch.dict("os.environ", MASTERVPN_LAB_ON_THIS_MACHINE=override):
+            try:
+                smoke.require_vm("C:/py/boot-smoke.py")
+            except SystemExit as refusal:
+                return str(refusal)
+        return ""
+
+    def test_only_a_virtual_machine_will_do(self):
+        for names in (("innotek GmbH", "VirtualBox"), ("VMware, Inc.", "VMware20,1"), ("QEMU", "Standard PC (Q35 + ICH9, 2009)"),
+                      ("Microsoft Corporation", "Virtual Machine")):
+            self.assertEqual(self.refused(*names), "", names)
+        for names in (("LENOVO", "20XW0026GE"), ("Microsoft Corporation", "Surface Laptop 5")):
+            self.assertRegex(self.refused(*names), f"^boot-smoke.py .*{names[1]}.*MASTERVPN_LAB_ON_THIS_MACHINE=yes")
+            self.assertEqual(self.refused(*names, override="yes"), "")
 
 
 class LocalAttacks(unittest.TestCase):

@@ -50,6 +50,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hostile_network  # noqa: E402
 import ipc_client  # noqa: E402
+import lab_machine  # noqa: E402
 import root_directory  # noqa: E402
 
 PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
@@ -657,6 +658,7 @@ def main():
     parser.add_argument("--local-network", action="store_true")
     parser.add_argument("--only", action="append", help="first routing dns exit reachable")
     arguments = parser.parse_args()
+    lab_machine.require_vm(__file__)
     if os.geteuid():
         sys.exit("run as root")
     output = root_directory.claim(arguments.output)
