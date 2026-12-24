@@ -1,0 +1,36 @@
+Subject: AnyConnect: refuse compression that the client did not offer
+
+What: a connection ends when the server's answer to CONNECT names a content
+encoding, for CSTP or DTLS, that the request did not offer. Reconnects send the
+same request and are not repeated after this.
+Why: upstream uses whatever encoding it knows from the answer, also when the
+caller switched compression off. Compressed traffic tells an observer about its
+content by its length.
+---
+ cstp.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/cstp.c b/cstp.c
+index b071174..5264f0c 100644
+--- a/cstp.c
++++ b/cstp.c
+@@ -642,6 +642,19 @@ static int start_cstp_connection(struct openconnect_info *vpninfo, int strap_rek
+ 		}
+ 	}
+ 
++	/* What the request above offered. */
++	int cstp_offered = vpninfo->req_compr;
++	int dtls_offered = vpninfo->dtls_state == DTLS_DISABLED ? 0 : vpninfo->req_compr & ~COMPR_DEFLATE;
++
++	if ((vpninfo->cstp_compr & ~cstp_offered) || (vpninfo->dtls_compr & ~dtls_offered)) {
++		vpn_progress(vpninfo, PRG_ERR,
++			     _("Server switched on compression that was not offered\n"));
++		vpninfo->cstp_compr = vpninfo->dtls_compr = 0;
++		/* Unlike other errors, this one ends a reconnect's attempts. */
++		ret = -EPERM;
++		goto err;
++	}
++
+ 	if (!mtu) {
+ 		vpn_progress(vpninfo, PRG_ERR,
+ 			     _("No MTU received. Aborting\n"));

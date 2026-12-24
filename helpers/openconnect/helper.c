@@ -124,6 +124,7 @@ static void refuse_known_failure(const char *format)
 		{ "Failed to listen on local port 29786", STATUS_SIGN_IN_PORT_BUSY },
 		{ "Loading certificate failed. Aborting.", STATUS_CREDENTIALS_UNUSABLE },
 		{ "Failed to read the CA certificates", STATUS_CREDENTIALS_UNUSABLE },
+		{ "Server switched on compression that was not offered", STATUS_COMPRESSION_FORCED },
 		{ "Failed to set the TLS version and ciphers", STATUS_INTERNAL },
 	};
 

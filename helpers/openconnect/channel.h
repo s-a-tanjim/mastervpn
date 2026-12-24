@@ -139,7 +139,9 @@
  * --------
  *   The statuses below. "retry" marks those after which another attempt sends
  *   nothing twice. After a tunnel report every end is a lost connection,
- *   whatever its status.
+ *   whatever its status, but for STATUS_COMPRESSION_FORCED: that one is final
+ *   then too. A new attempt would sign in again, and be refused only after the
+ *   password was sent.
  *
  * 6. States of the helper
  * -----------------------
@@ -239,6 +241,9 @@ enum status {
 	/* The tunnel was up and is over. [transport, retry as the sign-in
 	 * allows] */
 	STATUS_SESSION_ENDED = 18,
+	/* It switched on compression, which the helper never offers. Final, also
+	 * after a tunnel report. [unsupportedConfiguration] */
+	STATUS_COMPRESSION_FORCED = 19,
 };
 
 enum protocol {

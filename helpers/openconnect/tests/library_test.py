@@ -33,7 +33,7 @@ START, STOP, REACHED, REPORT, ENDED = 1, 2, 16, 17, 18
 STOPPED, BAD_MESSAGE, BAD_VERSION, UNREACHABLE, TLS_FAILED, CERTIFICATE_REJECTED, SIGN_IN_REFUSED = 0, 1, 2, 5, 6, 7, 8
 INTERNAL = 4
 FIELD_REFUSED, GROUP_REFUSED, SIGN_IN_ENDED, WEB_UNSUPPORTED, PORT_BUSY, HOST_SCAN, REDIRECTED = 9, 10, 11, 12, 13, 14, 15
-SETTINGS_REFUSED, CREDENTIALS_UNUSABLE, SESSION_ENDED = 16, 17, 18
+SETTINGS_REFUSED, CREDENTIALS_UNUSABLE, SESSION_ENDED, COMPRESSION_FORCED = 16, 17, 18, 19
 ANYCONNECT, GLOBALPROTECT, FORTINET = 1, 2, 3
 PASSWORD, PASSWORD_AND_CODE, CERTIFICATE, BROWSER = 1, 2, 3, 4
 SYSTEM, CA, PIN = 1, 2, 3
@@ -166,8 +166,8 @@ class Server:
             stream.sendall(answer)
 
     def carry(self, stream, reader):
-        stream.sendall("".join(["HTTP/1.1 200 CONNECTED\r\n", *(f"X-CSTP-{name}: {value}\r\n" for name, value in self.settings),
-                                "\r\n"]).encode())
+        lines = (f"{name if name.startswith('X-') else 'X-CSTP-' + name}: {value}\r\n" for name, value in self.settings)
+        stream.sendall("".join(["HTTP/1.1 200 CONNECTED\r\n", *lines, "\r\n"]).encode())
         self.stream = stream
         if self.tunnels <= self.drop_tunnels:
             return
@@ -442,6 +442,50 @@ def test_reconnect():
     assert helper.ended() == STOPPED and not helper.reports
 
 
+ENCODINGS = [(f"X-{channel}-Content-Encoding", encoding) for channel, encoding in
+             (("CSTP", "lzs"), ("CSTP", "deflate"), ("CSTP", "oc-lz4"), ("DTLS", "lzs"), ("DTLS", "oc-lz4"), ("DTLS12", "lzs"))]
+
+
+def test_forced_compression():
+    for header, encoding in ENCODINGS:
+        server = Server([LOGIN, SUCCESS], settings=(*SETTINGS, (header, encoding)))
+        helper = expect(COMPRESSION_FORCED, server, reached=True)
+        assert not helper.reports and server.tunnels == 1, f"{header}: {encoding} brought a tunnel up"
+
+
+def test_forced_compression_on_reconnect():
+    for header, encoding in ENCODINGS:
+        server = Server([LOGIN, SUCCESS], drop_tunnels=1)
+        carry = server.carry
+
+        def switch_on(stream, reader):
+            if server.tunnels == 2:
+                server.settings = (*SETTINGS, (header, encoding))
+            carry(stream, reader)
+        server.carry = switch_on
+        helper, _ = tunnel(server)
+        while server.tunnels < 2:
+            time.sleep(0.05)
+        # If it were accepted, this would go out compressed and come back.
+        helper.packets.settimeout(1)
+        try:
+            helper.packets.send(PACKET)
+            answer = helper.packets.recv(2000)
+        except OSError:  # the helper is gone, or silent
+            answer = b""
+        assert not answer, f"{header}: {encoding} was accepted on a reconnect"
+        assert helper.ended() == COMPRESSION_FORCED and server.tunnels == 2
+
+
+def test_compressed_packet_out_of_the_blue():
+    server = Server([LOGIN, SUCCESS])
+    helper, _ = tunnel(server)
+    helper.packets.send(PACKET)
+    helper.packets.recv(2000)
+    server.stream.sendall(STF + struct.pack(">HBB", 4, 8, 0) + b"\x22\x9d\xc6\x00")
+    assert helper.ended() == SESSION_ENDED
+
+
 def test_session_ended_by_the_server():
     server = Server([LOGIN, SUCCESS])
     helper, _ = tunnel(server)
@@ -477,6 +521,7 @@ def test_offer():
     ciphers = set(struct.unpack_from(f">{count // 2}H", hello, at + 2)) - {0x00FF}
     assert ciphers <= {0x1301, 0x1302, 0x1303, 0xC02B, 0xC02C, 0xC02F, 0xC030, 0xCCA8, 0xCCA9, 0xCCAA, 0x009E, 0x009F}, ciphers
     at += 2 + count
+    compression = hello[at + 1:at + 1 + hello[at]]
     at += 1 + hello[at] + 2
     extensions = {}
     while at < len(hello):
@@ -484,6 +529,7 @@ def test_offer():
         extensions[kind] = hello[at + 4:at + 4 + length]
         at += 4 + length
     assert HOST.encode() in extensions[0]
+    assert compression == b"\0", compression
     signatures = {value for (value,) in struct.iter_unpack(">H", extensions[13][2:])}
     assert signatures and not [value for value in signatures if value >> 8 in (1, 2, 3)], signatures
     assert {value for (value,) in struct.iter_unpack(">H", extensions[43][1:])} == {0x0303, 0x0304}
