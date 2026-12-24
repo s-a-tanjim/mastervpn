@@ -143,23 +143,29 @@ fn a_page_waits_for_the_user_and_a_refused_one_keeps_its_reason() {
 }
 
 #[test]
-fn what_the_helper_cannot_carry_is_refused_with_its_reason() {
-    let code = |section, browser| {
-        refusal(&request("AnyConnect", section, None).profile, browser).map(|(code, _)| code)
+fn a_browser_sign_in_is_refused_where_there_is_none() {
+    let check = |sign_in: &str, web_sign_in| {
+        let section = json!({ "port": 443, "signIn": sign_in });
+        check_sign_in(&request("AnyConnect", section, None).profile, web_sign_in)
     };
-    let password = json!({ "port": 443, "signIn": "password" });
-    let dtls = json!({ "port": 443, "signIn": "password", "dtls": true });
-    let browser = json!({ "port": 443, "signIn": "browser" });
-    assert_eq!(code(password, false), None);
+    assert_eq!(check("password", false), Ok(()));
+    assert_eq!(check("browser", true), Ok(()));
+    assert_eq!(check("browser", false), Err(FailureCode::SignInUnsupported));
+}
+
+#[test]
+fn a_profile_that_allows_dtls_connects_over_tls_alone() {
+    let section = json!({ "port": 443, "signIn": "password", "dtls": true });
+    let request = request("AnyConnect", section, None);
+    assert!(request.profile.openconnect().unwrap().dtls);
+    assert_eq!(check_sign_in(&request.profile, false), Ok(()));
+    // The helper is told exactly what it is told without the permission.
+    assert_eq!(message(&request), vector("start-password"));
+    // Nor may anything but the one TCP connection leave.
     assert_eq!(
-        code(dtls, true),
-        Some(FailureCode::UnsupportedConfiguration)
+        crate::remote_access_windows::server_transports(&request.profile),
+        [crate::remote_access_windows::Carrier::Tcp(443)]
     );
-    assert_eq!(
-        code(browser.clone(), false),
-        Some(FailureCode::SignInUnsupported)
-    );
-    assert_eq!(code(browser, true), None);
 }
 
 fn tunnel(lines: &str) -> TunnelReport {

@@ -1,5 +1,5 @@
 //! What the OpenConnect engines of Windows and macOS decide alike: which
-//! profiles they refuse, what an attempt is started with, what the tunnel's
+//! sign-ins they refuse, what an attempt is started with, what the tunnel's
 //! link gets of the server's settings, which packets cross it, and what a
 //! failure means. The helper's messages are [`crate::openconnect_channel`]'s.
 use crate::{
@@ -28,26 +28,23 @@ pub(crate) const MTU: u16 = 1400;
 /// The smallest link IPv6 works on.
 const IPV6_MTU: u16 = 1280;
 
-/// Why the bundled helper cannot carry the profile. `browser`: the platform
-/// offers a web sign-in.
-pub(crate) fn refusal(
+/// Refuses a profile whose user signs in at a web page where the platform does
+/// not offer that (`web_sign_in`).
+pub(crate) fn check_sign_in(
     profile: &RemoteAccessProfile,
-    browser: bool,
-) -> Option<(FailureCode, &'static str)> {
-    let section = profile.openconnect()?;
-    if section.dtls {
-        Some((
-            FailureCode::UnsupportedConfiguration,
-            "The profile asks for DTLS, which MasterVPN uses on Linux only.",
-        ))
-    } else if section.sign_in == OpenConnectSignIn::Browser && !browser {
-        Some((
-            FailureCode::SignInUnsupported,
-            "A browser sign-in is not available on this computer.",
-        ))
-    } else {
-        None
+    web_sign_in: bool,
+) -> Result<(), FailureCode> {
+    let needs_browser = profile
+        .openconnect()
+        .is_some_and(|section| section.sign_in == OpenConnectSignIn::Browser);
+    if needs_browser && !web_sign_in {
+        crate::log_warn!(
+            "engine",
+            "A browser sign-in is not available on this computer."
+        );
+        return Err(FailureCode::SignInUnsupported);
     }
+    Ok(())
 }
 
 /// The MTU asked of the server.
@@ -57,6 +54,9 @@ pub(crate) fn requested_mtu(profile: &RemoteAccessProfile) -> u16 {
 
 /// The START message of an attempt at the pinned address `server`, through
 /// the physical `interface`. An error names a field, never a value.
+///
+/// The helper has no DTLS, and START no field for it. A profile only allows
+/// DTLS, so it connects over TLS alone, which the log says.
 pub(crate) fn start_message(
     request: &Request,
     server: IpAddr,
@@ -64,6 +64,12 @@ pub(crate) fn start_message(
 ) -> Result<Zeroizing<Vec<u8>>, Refused> {
     let profile = &request.profile;
     let section = profile.openconnect().ok_or(Refused("sign-in"))?;
+    if section.dtls {
+        crate::log_info!(
+            "engine",
+            "The profile allows DTLS; on this system the VPN connects over TLS only."
+        );
+    }
     let texts = profile
         .client_certificate()
         .zip(profile.client_key())

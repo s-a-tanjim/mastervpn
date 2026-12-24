@@ -50,7 +50,7 @@ use crate::{
     executor::Depth,
     held_sign_in::{Attempt, Held},
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
-    openconnect_session::{refusal, sign_in_request},
+    openconnect_session::{check_sign_in, sign_in_request},
     other_vpns::Yield,
     remote_access::Request,
     remote_access_macos::{self as plan, Leftovers},
@@ -322,11 +322,10 @@ impl MacRemote {
             return Err(FailureCode::EngineFailed);
         }
         if config.protocol().is_openconnect() {
-            let browser = FEATURES.contains(&ControllerFeature::WebSignIn);
-            if let Some((code, reason)) = refusal(&config.profile, browser) {
-                crate::log_warn!("engine", "{reason}");
-                return Err(code);
-            }
+            check_sign_in(
+                &config.profile,
+                FEATURES.contains(&ControllerFeature::WebSignIn),
+            )?;
             openconnect::check()?;
         }
         if self.guard.is_none()

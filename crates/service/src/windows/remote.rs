@@ -53,7 +53,7 @@ use crate::{
     held_sign_in::{Attempt, Held},
     latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
-    openconnect_session::{refusal, sign_in_request},
+    openconnect_session::{check_sign_in, sign_in_request},
     other_vpns::Yield,
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
     session_config::FEATURES,
@@ -334,11 +334,10 @@ impl WindowsRemote {
     /// What a session of the OpenConnect helper needs, before anything of it
     /// exists.
     fn prepare_helper(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
-        let browser = FEATURES.contains(&ControllerFeature::WebSignIn);
-        if let Some((code, reason)) = refusal(&config.profile, browser) {
-            crate::log_warn!("engine", "{reason}");
-            return Err(code);
-        }
+        check_sign_in(
+            &config.profile,
+            FEATURES.contains(&ControllerFeature::WebSignIn),
+        )?;
         openconnect::check_installed().map_err(|unfit| {
             crate::log_error!("engine", "{unfit}");
             FailureCode::UnsupportedConfiguration
