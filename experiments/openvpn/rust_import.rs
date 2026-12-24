@@ -247,7 +247,8 @@ pub(super) fn check() {
                 unsafe {
                     mvp_ovpn_create(
                         profile.source().as_ptr(),
-                        profile.source().len(), 0,
+                        profile.source().len(),
+                        0,
                         &mut info,
                         &mut handle,
                     )
