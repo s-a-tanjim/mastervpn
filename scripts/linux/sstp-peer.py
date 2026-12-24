@@ -2,8 +2,9 @@
 """An SSTP server (MS-SSTP) for the lab: TLS from the standard library, PPP from pppd.
 Run by remote-access-peer.sh in its server VM, as root:
 
-    sstp-peer.py DIR PPP_OPTIONS
+    sstp-peer.py DIR PPP_OPTIONS [ADDRESS...]
 
+It listens on every address, or on those named; 127.0.0.1 must be among them for the relay.
 DIR holds the lab's certificates and chap-secrets. Five ports:
 
     443   server.pem       the server's own certificate
@@ -237,7 +238,7 @@ def read_passwords(directory):
     return {line[0]: line[2] for line in lines if len(line) >= 3}
 
 
-async def serve(port, directory, name, command, relay_to=None, hashes=SHA256):
+async def serve(addresses, port, directory, name, command, relay_to=None, hashes=SHA256):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(directory / f"{name}.pem", directory / f"{name}.key")
@@ -255,18 +256,19 @@ async def serve(port, directory, name, command, relay_to=None, hashes=SHA256):
             writer.close()
             log(f"{port}: call ended")
 
-    return await asyncio.start_server(handle, "0.0.0.0", port, ssl=context)
+    return await asyncio.start_server(handle, addresses, port, ssl=context)
 
 
 async def main():
     directory = Path(sys.argv[1])
     pppd = ["pppd", "notty", "nodetach", "noccp", "mtu", "1400", "file", sys.argv[2]]
+    addresses = sys.argv[3:] or "0.0.0.0"
     servers = [
-        await serve(443, directory, "server", pppd),
-        await serve(4431, directory, "other-name", pppd),
-        await serve(4432, directory, "relay", pppd, relay_to=443),
-        await serve(4433, directory, "revocation", pppd),
-        await serve(4434, directory, "server", pppd, hashes=SHA1),
+        await serve(addresses, 443, directory, "server", pppd),
+        await serve(addresses, 4431, directory, "other-name", pppd),
+        await serve(addresses, 4432, directory, "relay", pppd, relay_to=443),
+        await serve(addresses, 4433, directory, "revocation", pppd),
+        await serve(addresses, 4434, directory, "server", pppd, hashes=SHA1),
     ]
     log("ready")
     await asyncio.gather(*(server.serve_forever() for server in servers))

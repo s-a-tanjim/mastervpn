@@ -1,14 +1,18 @@
-"""Acting as another user from a LocalSystem process, for local-attacks-smoke.py.
+"""Acting as another user from a LocalSystem process, for local-attacks-smoke.py and sign_in_cases.py.
 
-The calling thread impersonates a token: Windows checks files and pipes against it, a file made
-under it belongs to that user, and a pipe server that identifies its client sees it. No process of
-that user is started. ctypes finds the Windows libraries only when a function is called."""
+`acting_as` lets the calling thread impersonate a token: Windows checks files and pipes against it, a
+file made under it belongs to that user, and a pipe server that identifies its client sees it. No
+process of that user is started. `run` starts one, for what only a program of theirs shows. ctypes
+finds the Windows libraries only when a function is called."""
 import contextlib
 import ctypes
 from ctypes import wintypes
+import subprocess
 
 INTERACTIVE, NETWORK = 2, 3  # LOGON32_LOGON_*
 MAXIMUM_ALLOWED, IMPERSONATION = 0x02000000, 2
+PRIMARY_TOKEN, IMPERSONATION_TOKEN = 1, 2  # TOKEN_TYPE
+WAIT_OBJECT, WAIT_TIMEOUT = 0, 0x102
 SESSION_ID, INTEGRITY_LEVEL = 12, 25  # TOKEN_INFORMATION_CLASS
 SE_GROUP_INTEGRITY = 0x20
 GENERIC_READ, WRITE_DATA, WRITE_ATTRIBUTES, OPEN_EXISTING = 0x80000000, 0x2, 0x100, 3
@@ -23,6 +27,17 @@ NO_SESSION = 0xFFFFFFFF
 
 class Label(ctypes.Structure):
     _fields_ = [("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD)]
+
+
+class StartupInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("reserved", wintypes.LPWSTR), ("desktop", wintypes.LPWSTR), ("title", wintypes.LPWSTR),
+                *((name, wintypes.DWORD) for name in ("x", "y", "width", "height", "columns", "rows", "fill", "flags")),
+                ("show", wintypes.WORD), ("more_size", wintypes.WORD), ("more", ctypes.c_void_p),
+                ("input", wintypes.HANDLE), ("output", wintypes.HANDLE), ("error", wintypes.HANDLE)]
+
+
+class ProcessInformation(ctypes.Structure):
+    _fields_ = [("process", wintypes.HANDLE), ("thread", wintypes.HANDLE), ("process_id", wintypes.DWORD), ("thread_id", wintypes.DWORD)]
 
 
 def library(name):
@@ -50,12 +65,12 @@ def owned(handle):
         close(handle)
 
 
-def duplicate(token):
-    """An impersonation token like `token`, which may then be changed."""
+def duplicate(token, kind=IMPERSONATION_TOKEN):
+    """A token like `token`, which may then be changed."""
     advapi, copy = library("advapi32"), wintypes.HANDLE()
     advapi.DuplicateTokenEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
                                         ctypes.POINTER(wintypes.HANDLE)]
-    check(advapi.DuplicateTokenEx(token, MAXIMUM_ALLOWED, None, IMPERSONATION, 2, ctypes.byref(copy)), "DuplicateTokenEx")
+    check(advapi.DuplicateTokenEx(token, MAXIMUM_ALLOWED, None, IMPERSONATION, kind, ctypes.byref(copy)), "DuplicateTokenEx")
     return copy
 
 
@@ -119,6 +134,35 @@ def acting_as(token):
         # Going on as the other user would make every later result wrong.
         if not advapi.RevertToSelf():
             raise SystemExit("RevertToSelf failed")
+
+
+def run(token, command, directory, timeout):
+    """Runs a program as `token`'s user in this session; its exit status, or None if it was stopped
+    after `timeout` seconds. Windows lets that user use this process's desktop, without which a program
+    does not start. The command line has 1024 characters at most."""
+    advapi, kernel = library("advapi32"), library("kernel32")
+    advapi.CreateProcessWithTokenW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+                                               ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(StartupInfo),
+                                               ctypes.POINTER(ProcessInformation)]
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    startup, started = StartupInfo(size=ctypes.sizeof(StartupInfo)), ProcessInformation()
+    line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+    with owned(duplicate(token, PRIMARY_TOKEN)) as primary:
+        check(advapi.CreateProcessWithTokenW(primary, 0, None, line, 0, None, str(directory), ctypes.byref(startup), ctypes.byref(started)),
+              f"starting {command[0]} as another user")
+    close(started.thread)
+    with owned(started.process) as process:
+        ended = kernel.WaitForSingleObject(process, int(timeout * 1000))
+        if ended == WAIT_TIMEOUT:
+            check(kernel.TerminateProcess(process, 1), "TerminateProcess")
+            return None
+        check(ended == WAIT_OBJECT, "WaitForSingleObject")
+        status = wintypes.DWORD()
+        check(kernel.GetExitCodeProcess(process, ctypes.byref(status)), "GetExitCodeProcess")
+        return status.value
 
 
 def open_file(path, access, share, flags):

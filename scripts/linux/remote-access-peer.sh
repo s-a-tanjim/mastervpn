@@ -14,6 +14,9 @@
 #   remote-access-peer.sh mppe 128|40|none   the encryption the PPTP server takes from now on
 #   remote-access-peer.sh ocserv NAME restart   an AnyConnect server starts again and forgets its sessions
 #   remote-access-peer.sh name ADDRESS    the servers' name leads to ADDRESS in the lab's DNS
+#   remote-access-peer.sh sign-in expect SECONDS|hold SECONDS|approve|refuse|state
+#                                         VM mode: what the OpenVPN server that asks for a web sign-in does
+#                                         with its client (openvpn-sign-in-peer.py)
 #   remote-access-peer.sh router on|off   namespace mode: the servers' far address and the
 #                                         "internet" lie behind a NAT router with two uplinks
 #   remote-access-peer.sh uplink a|b v4|v6|dual|none [HOST]   the client leaves by this uplink alone,
@@ -23,7 +26,9 @@
 # namespaces): RA_NIC (default enp0s8) is the lab network, address 172.31.1.2,
 # for a client VM at 172.31.1.1. "internet" 203.0.113.10 and "inside" 10.200.0.2
 # are addresses of the server itself, so a direct page shows exit=172.31.1.1
-# and a page through a tunnel shows the client's address in a tunnel pool.
+# and a page through a tunnel shows the client's address in a tunnel pool. A second OpenVPN
+# server there asks for a web sign-in; its page is on 203.0.113.20, and a site that no profile
+# lists on 203.0.113.21, both also addresses of the server.
 #
 # Topology (client is the VM's main namespace):
 #   main --ra0/ra1-- rasrv (VPN servers, 172.31.1.2; "inside": 10.200.0.2 HTTP+DNS)
@@ -59,6 +64,11 @@ wrong_password='not-the-password'
 challenge_user=bob
 challenge_prompt='Enter the lab code'
 challenge_code=246810
+# The web sign-in, as in openvpn-sign-in-peer.py.
+page_name=sign-in.lab.test
+page_ip=203.0.113.20
+other_name=elsewhere.lab.test
+other_ip=203.0.113.21
 
 mode=${RA_MODE:-ns}
 nic=${RA_NIC:-enp0s8}
@@ -71,6 +81,10 @@ l2tp_addrs="$server_ip $far_ip"
 # Inside a namespace the servers also listen on IPv6, and IKEv2 carries it.
 ike_ts=0.0.0.0/0
 v6_pool() { :; }
+# SSTP listens on every address of its namespace. In VM mode the pages need TCP 443 on theirs; the
+# relay among its servers reaches the first over loopback.
+sstp_addrs=()
+if [[ $mode != ns ]]; then sstp_addrs=(127.0.0.1 "$server_ip" "$far_ip"); fi
 if [[ $mode == ns ]]; then
   ike_addrs+=", $far_ip6"
   ike_ts+=", ::/0"
@@ -103,7 +117,7 @@ sstp_server() {
       -out "$dir/$name.pem" -days 30 -extfile "$dir/$name.ext" 2>/dev/null
     chmod 600 "$dir/$name.key"
   done
-  (in_srv python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
+  (in_srv python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" "${sstp_addrs[@]}" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
 }
 
 # AnyConnect: an ocserv for each thing a server can ask or push, on TCP 4440 to 4446. Clients get
@@ -219,6 +233,50 @@ CONF
   (in_net python3 "$here/anyconnect-sso-peer.py" "$dir" page > "$dir/sso-page.log" 2>&1 < /dev/null & echo $! > "$dir/sso-page.pid")
 }
 
+# An OpenVPN server on UDP 1195, pool 10.205.1.0/24, that holds each client until its user has
+# signed in at a page; any name and password will do. openvpn-sign-in-peer.py decides over its
+# management socket, and serves the pages. VM mode only: on Linux, openvpn-session-smoke.py has its own.
+sign_in_server() {
+  install -d -m 0700 "$dir/sign-in"
+  openssl req -newkey rsa:3072 -nodes -keyout "$dir/sign-in.key" -out "$dir/sign-in.csr" -subj "/CN=$page_name" 2>/dev/null
+  printf 'subjectAltName=DNS:%s,DNS:%s\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\nauthorityKeyIdentifier=keyid\n' \
+    "$page_name" "$other_name" > "$dir/sign-in.ext"
+  openssl x509 -req -in "$dir/sign-in.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" -CAcreateserial \
+    -out "$dir/sign-in.pem" -days 30 -extfile "$dir/sign-in.ext" 2>/dev/null
+  chmod 600 "$dir/sign-in.key"
+  cat > "$dir/openvpn-sign-in.conf" <<OVPN
+dev ovpn1
+dev-type tun
+proto udp
+local $server_ip
+port 1195
+topology subnet
+server 10.205.1.0 255.255.255.0
+dh none
+disable-dco
+data-ciphers AES-256-GCM
+auth SHA256
+tls-version-min 1.2
+verify-client-cert none
+username-as-common-name
+keepalive 5 30
+push "dhcp-option DNS 10.200.0.2"
+management $dir/sign-in/management.sock unix
+management-client-auth
+ca $dir/ca.pem
+cert $dir/server.pem
+key $dir/server.key
+writepid $dir/openvpn-sign-in.pid
+log $dir/openvpn-sign-in.log
+verb 3
+OVPN
+  openvpn --config "$dir/openvpn-sign-in.conf" --daemon
+  for _ in $(seq 30); do grep -q 'Initialization Sequence Completed' "$dir/openvpn-sign-in.log" 2>/dev/null && break; sleep 1; done
+  ip route replace 10.205.1.0/24 dev ovpn1 src 10.200.0.2
+  (python3 "$here/openvpn-sign-in-peer.py" "$dir" serve > "$dir/sign-in.log" 2>&1 < /dev/null & echo $! > "$dir/sign-in.pid")
+  sed 's/^\(remote .*\) 1194$/\1 1195/' "$dir/openvpn-client.ovpn" > "$dir/openvpn-sign-in.ovpn"
+}
+
 up() {
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
   [[ -e $dir ]] && { echo "already up ($dir exists); run down first" >&2; exit 1; }
@@ -235,6 +293,8 @@ up() {
     ip addr add 172.31.1.3/24 dev "$nic"
     ip addr add 10.200.0.2/32 dev lo
     ip addr add 203.0.113.10/32 dev lo
+    ip addr add "$page_ip/32" dev lo
+    ip addr add "$other_ip/32" dev lo
     ip addr add "$far_ip/32" dev lo
     sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0
     # As in the namespace lab: replies to IKEv2 virtual addresses carry the "inside" address.
@@ -639,6 +699,7 @@ OVPN
     # The client's profile: the password or the challenge user signs in with it.
     printf 'client\ndev tun\nproto udp\nremote %s 1194\nnobind\nremote-cert-tls server\ntls-version-min 1.2\ndata-ciphers AES-256-GCM\nauth SHA256\nauth-user-pass\n<ca>\n%s\n</ca>\n' \
       "$server_ip" "$(cat "$dir/ca.pem")" > "$dir/openvpn-client.ovpn"
+    if [[ $mode != ns ]]; then sign_in_server; fi
   fi
   pages_answer
   echo "peer up: server $server_ip ($server_name) user $user; state in $dir"
@@ -663,6 +724,7 @@ pages_answer() {
     fi
     # The page of the browser sign-in.
     if [[ -f $dir/sso-page.pid ]]; then echo in_net 203.0.113.10 443; fi
+    if [[ -f $dir/sign-in.pid ]]; then echo in_srv "$page_ip" 443; echo in_srv "$other_ip" 443; fi
   )
 }
 
@@ -793,6 +855,7 @@ NFT
 name() {
   # Replaced whole: the DNS servers read it at any time. The browser sign-in's page never moves.
   printf '%s %s\n' "$1" "$server_name" 203.0.113.10 login.lab.test > "$dir/hosts.new"
+  if [[ $mode != ns ]]; then printf '%s %s\n' "$page_ip" "$page_name" "$other_ip" "$other_name" >> "$dir/hosts.new"; fi
   mv "$dir/hosts.new" "$dir/hosts"
 }
 
@@ -840,7 +903,7 @@ down() {
   outage off 2>/dev/null || true
   in_srv nft delete table ip ranat 2>/dev/null || true
   [[ $mode != ns ]] || router off 2>/dev/null || true
-  for name in inside inside6 dns network-dns echo charon sstp sso-vpn sso-page; do
+  for name in inside inside6 dns network-dns echo charon sstp sso-vpn sso-page sign-in; do
     [[ -f $dir/$name.pid ]] && kill_tree "$(cat "$dir/$name.pid")"
   done
   if [[ $mode != ns ]]; then
@@ -848,6 +911,8 @@ down() {
     # directory in their command line or, for charon, its configuration.
     pkill -f "dns-fixture.py serve $dir/" 2>/dev/null || true
     pkill -f "$dir/echo.py" 2>/dev/null || true
+    pkill -f "openvpn-sign-in-peer.py $dir serve" 2>/dev/null || true
+    pkill -f "openvpn --config $dir/openvpn-sign-in.conf" 2>/dev/null || true
     pkill -f "http.server 8080 --bind 10.200.0.2 --directory $dir/www" 2>/dev/null || true
     for pid in $(pgrep -x charon-systemd); do
       tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "STRONGSWAN_CONF=$dir/strongswan.conf" && kill "$pid" || true
@@ -874,6 +939,8 @@ down() {
     ip route del 10.201.0.0/24 2>/dev/null || true
     ip addr del 10.200.0.2/32 dev lo 2>/dev/null || true
     ip addr del 203.0.113.10/32 dev lo 2>/dev/null || true
+    ip addr del "$page_ip/32" dev lo 2>/dev/null || true
+    ip addr del "$other_ip/32" dev lo 2>/dev/null || true
     ip addr del "$far_ip/32" dev lo 2>/dev/null || true
     ip addr del "$server_ip/24" dev "$nic" 2>/dev/null || true
     ip xfrm policy flush 2>/dev/null || true
@@ -906,10 +973,16 @@ name)
   [[ $EUID -eq 0 && ${2:-} =~ ^[0-9.]+$ ]] || { echo "usage (as root): $0 name ADDRESS" >&2; exit 2; }
   name "$2"
   ;;
+sign-in)
+  [[ $EUID -eq 0 && ${2:-} =~ ^(expect|hold|approve|refuse|state)$ && ${3:-0} =~ ^[0-9]+$ ]] ||
+    { echo "usage (as root): $0 sign-in expect SECONDS|hold SECONDS|approve|refuse|state" >&2; exit 2; }
+  [[ -f $dir/sign-in.pid ]] || { echo 'no web sign-in server runs: it needs RA_MODE=vm and openvpn' >&2; exit 1; }
+  python3 "$here/openvpn-sign-in-peer.py" "$dir" "${@:2}"
+  ;;
 wg-peer) wg_peer ;;
 mppe)
   [[ $EUID -eq 0 && ${2:-} =~ ^(128|40|none)$ ]] || { echo "usage (as root): $0 mppe 128|40|none" >&2; exit 2; }
   mppe "$2"
   ;;
-*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|name ADDRESS|ocserv NAME restart|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
+*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|name ADDRESS|sign-in ORDER|ocserv NAME restart|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
 esac

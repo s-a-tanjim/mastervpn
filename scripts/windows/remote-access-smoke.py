@@ -7,8 +7,8 @@ Run as LocalSystem (for example from a scheduled task) in the disposable Windows
     python remote-access-smoke.py --lab-dir C:\\py\\lab [--protocol l2tp] [--case connect]
     python remote-access-smoke.py --nat      # IKEv2 and L2TP again, as behind a NAT router
 
-The lab directory holds ca.pem, client.pem, client.key, wg-client.conf and
-openvpn-client.ovpn copied from the server's /var/tmp/ra-peer; --ssh is the command prefix that runs a shell command on the
+The lab directory holds ca.pem, client.pem, client.key, wg-client.conf, openvpn-client.ovpn and
+openvpn-sign-in.ovpn copied from the server's /var/tmp/ra-peer; --ssh is the command prefix that runs a shell command on the
 server (the harness appends the command) and --peer how the server runs
 remote-access-peer.sh. Windows trusts IKEv2 and SSTP servers by its own
 root store only, so the harness imports ca.pem into LocalMachine\\Root for the run
@@ -19,12 +19,16 @@ Prints one PASS or FAIL line per case, or SKIP with what the VM or the server la
     python remote-access-smoke.py --server chr --peer "sudo RA_MODE=vm python3 /home/lab/independent-peer.py"
 
 runs the cases against MikroTik CHR beside the lab server, and --router openwrt with OpenWrt as this
-VM's gateway (router-vms.py, ../linux/independent-peer.py). They need independent_servers.py beside
-this file; RouterOS's log of each case is kept in the lab directory.
+VM's gateway (router-vms.py, ../linux/independent-peer.py). RouterOS's log of
+each case is kept in the lab directory.
+
+Every run needs sign_in_cases.py (the web sign-in, --protocol openvpn-sign-in), tokens.py, browser.py and
+../linux/independent_servers.py beside this file.
 """
 import argparse
 import base64
 import contextlib
+import functools
 import hashlib
 import ipaddress
 import json
@@ -35,12 +39,15 @@ import struct
 import subprocess
 import sys
 import time
+import types
 import urllib.request
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "linux")]
 import independent_servers  # noqa: E402
+import sign_in_cases  # noqa: E402
 
 PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control"
 SERVER = "172.31.1.2"
@@ -73,7 +80,7 @@ FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
 CLIENT = "172.31.1.1"
 DIRECT_EXIT = f"exit={CLIENT}"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
-                 "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205.", "sstp": "exit=10.206."}
+                 "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205.", "openvpn-sign-in": "exit=10.205.", "sstp": "exit=10.206."}
 # SSTP servers a client must refuse (sstp-peer.py): a certificate for another name, a relay with its
 # own valid certificate, and a certificate whose revocation nobody can check.
 SSTP_OTHER_NAME, SSTP_RELAY, SSTP_REVOCATION = 4431, 4432, 4433
@@ -91,6 +98,7 @@ CAPTURE = r"C:\py\names.etl"
 UPLINK_CAPTURE = Path(r"C:\py\uplinks.etl")
 HOSTS = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/drivers/etc/hosts"
 HOSTS_BASELINE = ""
+LAB_USER = "mvpn-lab"
 
 
 def pem(name):
@@ -129,6 +137,8 @@ PROFILES = {
     "wireguard": lambda: ((LAB / "wg-client.conf").read_text(), "", ""),
     "openvpn": lambda: ((LAB / "openvpn-client.ovpn").read_text(), USER, PASSWORD),
     "openvpn-crv1": lambda: ((LAB / "openvpn-client.ovpn").read_text(), CHALLENGE_USER, PASSWORD),
+    # The server that holds each client until its user has signed in at a page.
+    "openvpn-sign-in": lambda: ((LAB / "openvpn-sign-in.ovpn").read_text(), USER, PASSWORD),
 }
 
 
@@ -160,6 +170,25 @@ def trust(state):
         return powershell(f"Import-Certificate -FilePath '{LAB / 'ca.pem'}' -CertStoreLocation Cert:\\LocalMachine\\Root | Out-Null")
     return powershell("Get-ChildItem Cert:\\LocalMachine\\Root | Where-Object { $_.Subject -like '*lab*' -or $_.Subject -like '*Lab*' } "
                       "| Remove-Item -Force")
+
+
+@contextlib.contextmanager
+def lab_user():
+    """An ordinary user of this computer; yields its password."""
+    password = f"Lab-{uuid.uuid4().hex[:6]}Aa1"
+    run("net", "user", LAB_USER, "/delete")
+    code, text = run_status("net", "user", LAB_USER, password, "/add")
+    expect(code == 0, f"could not add the user {LAB_USER}: {text.strip()[:200]}")
+    try:
+        yield password
+    finally:
+        run("net", "user", LAB_USER, "/delete")
+
+
+def service_pid():
+    pid = re.search(r"PID\s*:\s*(\d+)", run("sc", "queryex", "MasterVPN"))
+    expect(pid and pid.group(1) != "0", "the service is not running")
+    return int(pid.group(1))
 
 
 def exact(stream, size):
@@ -196,7 +225,9 @@ def phase():
         return None
 
 
-def connect(case, destinations, username=None, password=None, allow_lan=False, source=None, domains=None, dns=None):
+def connect(case, destinations, username=None, password=None, allow_lan=False, source=None, domains=None, dns=None,
+            sign_in_sites=None):
+    """`sign_in_sites` allows OpenVPN's web sign-in; None leaves it off."""
     source_json, user, secret = PROFILES[case]()
     if source is not None:
         source_json = source
@@ -211,6 +242,7 @@ def connect(case, destinations, username=None, password=None, allow_lan=False, s
         return request({"type": "connectOpenVpn", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f33", "profileRevision": 1,
                         "configuration": {"source": source_json, "remote": 0, "allowLan": allow_lan,
                                           "destinations": destinations, "domains": domains, "dns": dns,
+                                          **({} if sign_in_sites is None else {"webSignIn": {"sites": sign_in_sites}}),
                                           "username": user if username is None else username,
                                           "password": secret if password is None else password}})["connection"]
     return request({"type": "connectRemoteAccess", "profileId": "6f1c2a84-3b7e-4d55-9a10-0c5e8b2d7f31", "profileRevision": 1,
@@ -280,12 +312,18 @@ def filters(text):
     return counts
 
 
-def own_filters():
+def wfp_dump():
+    """Every filter of Windows' filtering engine, as `netsh` prints them."""
     code, text = run_status("netsh", "wfp", "show", "filters", f"file={WFP_DUMP}", timeout=120)
     expect(code == 0, f"netsh did not list the filters: {text.strip()[:200]}")
     data = WFP_DUMP.read_bytes()
     text = data.decode("utf-16" if data[:2] == b"\xff\xfe" else "utf-8", errors="replace")
     expect("<filterKey>" in text, "netsh listed no filters")
+    return text
+
+
+def own_filters():
+    text = wfp_dump()
     found = filters(text)
     missed = [provider for provider, count in found.items() if provider in text.lower() and not sum(count)]
     expect(not missed, f"filters of {missed} are there, but were not understood")
@@ -1110,8 +1148,7 @@ def case_service_crash(case):
     connected(case, everything_but_lan(), allow_lan=True)
     page = fetch(INTERNET)
     expect(page.startswith(TUNNEL_PREFIX[case]), f"not through the tunnel before the kill: {page!r}")
-    pid = [line.split(":")[1].strip() for line in run("sc", "queryex", "MasterVPN").splitlines() if "PID" in line][0]
-    run("taskkill", "/F", "/PID", pid)
+    run("taskkill", "/F", "/PID", str(service_pid()))
     seen, deadline = set(), time.time() + 20
     while time.time() < deadline:
         page = fetch(INTERNET, 3)
@@ -1296,6 +1333,11 @@ def case_rekey(case):
     expect(not leftovers(), f"left behind: {leftovers()}")
 
 
+def case_sign_in(name, _):
+    """The server holds the attempt until the user has signed in at a web page: see sign_in_cases.py."""
+    sign_in_cases.CASES[name](types.SimpleNamespace(**globals()))
+
+
 CASES = {
     "connect": case_connect,
     "full": case_full,
@@ -1325,6 +1367,7 @@ CASES = {
     "os-doh-split": case_os_doh_split,
     "os-doh-tunnel": case_os_doh_tunnel,
     "neighbour": case_neighbour,
+    **{name: functools.partial(case_sign_in, name) for name in sign_in_cases.CASES},
 }
 APPLIES = {
     "rekey": set(SERVER_CONNECTION),
@@ -1337,6 +1380,7 @@ APPLIES = {
     "permit": {"sstp"},
     "unsupported": {"ikev2-cert", "ikev2-psk"},
     "far-server-v6": {"wireguard", "openvpn"},
+    **dict.fromkeys(sign_in_cases.CASES, {sign_in_cases.PROTOCOL}),
 }
 SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "sstp", "wireguard", "openvpn"}
 

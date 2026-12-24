@@ -94,10 +94,7 @@ def blocked(what):
 
 
 def kill_service():
-    pid = smoke.run("sc", "queryex", "MasterVPN")
-    pid = re.search(r"PID\s*:\s*(\d+)", pid)
-    expect(pid and pid.group(1) != "0", "the service is not running")
-    smoke.run("taskkill", "/F", "/PID", pid.group(1))
+    smoke.run("taskkill", "/F", "/PID", str(smoke.service_pid()))
 
 
 def failed_session(protocol):

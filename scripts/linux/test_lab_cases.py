@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -40,6 +41,7 @@ def load(name, file):
 smoke = load("smoke", "remote-access-smoke.py")
 sso_peer = load("sso_peer", "anyconnect-sso-peer.py")
 independent_peer = load("independent_peer", "independent-peer.py")
+sign_in_peer = load("sign_in_peer", "openvpn-sign-in-peer.py")
 
 NETWORK = split_dns.NETWORK
 
@@ -778,6 +780,89 @@ class Evidence(unittest.TestCase):
 
     def test_counters_at_zero_are_left_out(self):
         self.assertEqual(lab_evidence.interesting("#kernel\nTcpExtArpFilter  3  0.0\nTcpExtOther  0  0.0"), "#kernel\nTcpExtArpFilter  3  0.0")
+
+
+class SignInPeer(unittest.TestCase):
+    """openvpn-sign-in-peer.py with a management socket that this test answers."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory, self.commands = Path(directory.name), []
+        (self.directory / "sign-in").mkdir()
+        server = socket.create_server(str(self.directory / "sign-in/management.sock"), family=socket.AF_UNIX)
+        self.addCleanup(server.close)
+        self.sign_ins = sign_in_peer.SignIns(sign_in_peer.Management(self.directory / "sign-in/management.sock"))
+        self.addCleanup(self.sign_ins.management.socket.close)
+        self.server = server.accept()[0]
+        self.addCleanup(self.server.close)
+        control = sign_in_peer.listen(self.directory / "sign-in/control")
+        self.addCleanup(control.close)
+        self.assertEqual((self.directory / "sign-in/control").stat().st_mode & 0o777, 0o600)
+
+        def attend():
+            with contextlib.suppress(ConnectionError), contextlib.redirect_stdout(io.StringIO()):
+                sign_in_peer.attend(self.sign_ins, control)
+
+        thread = threading.Thread(target=attend)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(self.server.shutdown, socket.SHUT_RDWR)
+
+    def takes(self, command, reply="SUCCESS: done"):
+        """The peer sends this command, and gets a reply with an event before and after it."""
+        self.server.settimeout(5)
+        self.assertEqual(self.server.recv(4096).decode(), command + "\n")
+        self.server.sendall(f">CLIENT:ENV,END\r\n{reply}\r\n>BYTECOUNT_CLI:4,1,1\r\n".encode())
+
+    def order(self, *words):
+        return sign_in_peer.ask(self.directory, words)
+
+    def ordered(self, command, *words):
+        """An order that makes the peer send this command."""
+        result = []
+        thread = threading.Thread(target=lambda: result.append(self.order(*words)))
+        thread.start()
+        self.takes(command)
+        thread.join(5)
+        return result[0]
+
+    def test_a_client_is_held_and_let_in_or_refused(self):
+        page = f'"WEB_AUTH::{sign_in_peer.URL}"'
+        for word, command in (("approve", "client-auth-nt 4 1"), ("refuse", 'client-deny 4 1 "synthetic refusal"')):
+            with self.subTest(word=word):
+                self.assertEqual(self.order("expect", "90"), {"waiting": False, "arrivals": []})
+                # In two pieces, as a stream may bring it.
+                self.server.sendall(b">INFO:ready\r\n>CLIENT:CON")
+                self.server.sendall(b"NECT,4,1\r\n>CLIENT:ENV,username=alice\r\n")
+                self.takes(f"client-pending-auth 4 1 {page} 90")
+                self.assertTrue(self.order("state")["waiting"])
+                self.assertTrue(self.ordered(f"client-pending-auth 4 1 {page} 290", "hold", "290")["waiting"])
+                self.assertFalse(self.ordered(command, word)["waiting"])
+                self.assertEqual(self.order(word), {"error": "no client waits for a sign-in"})
+
+    def test_a_client_that_left_waits_no_more(self):
+        self.server.sendall(b">CLIENT:CONNECT,4,1\r\n")
+        self.takes(f'client-pending-auth 4 1 "WEB_AUTH::{sign_in_peer.URL}" {sign_in_peer.SERVER_WAITS}')
+        self.server.sendall(b">CLIENT:DISCONNECT,3\r\n")
+        self.assertTrue(self.order("state")["waiting"])
+        self.server.sendall(b">CLIENT:DISCONNECT,4\r\n")
+        self.wait(lambda: not self.order("state")["waiting"])
+
+    def test_a_refusal_of_the_servers_ends_nothing(self):
+        self.server.sendall(b">CLIENT:CONNECT,4,1\r\n")
+        self.takes(f'client-pending-auth 4 1 "WEB_AUTH::{sign_in_peer.URL}" {sign_in_peer.SERVER_WAITS}', "ERROR: unknown command")
+        self.assertIn("waiting", self.order("state"))
+        for words in (("expect", "soon"), ("expect",), ("dance",), ()):
+            with self.subTest(words=words):
+                self.assertIn("error", self.order(*words))
+
+    def wait(self, true):
+        for _ in range(50):
+            if true():
+                return
+            time.sleep(0.1)
+        self.fail("timed out")
 
 
 if __name__ == "__main__":

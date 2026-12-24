@@ -24,7 +24,6 @@ import shutil
 import struct
 import sys
 import time
-import uuid
 from pathlib import Path
 
 import tokens
@@ -35,7 +34,7 @@ spec.loader.exec_module(installer)
 smoke = installer.smoke
 Failure, Skip, expect = smoke.Failure, smoke.Skip, smoke.expect
 
-LAB_USER = "mvpn-lab"
+LAB_USER = smoke.LAB_USER
 DATA = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN")
 SAVED = DATA.with_name("MasterVPN.lab-saved")
 TARGET = Path(r"C:\py\planted-target")
@@ -101,21 +100,8 @@ def callers(*rows):
 
 
 @contextlib.contextmanager
-def lab_user():
-    """An ordinary user of this computer; yields its password."""
-    password = f"Lab-{uuid.uuid4().hex[:6]}Aa1"
-    smoke.run("net", "user", LAB_USER, "/delete")
-    code, text = smoke.run_status("net", "user", LAB_USER, password, "/add")
-    expect(code == 0, f"could not add the user {LAB_USER}: {text.strip()[:200]}")
-    try:
-        yield password
-    finally:
-        smoke.run("net", "user", LAB_USER, "/delete")
-
-
-@contextlib.contextmanager
 def lab_token(kind=tokens.INTERACTIVE):
-    with lab_user() as password, tokens.owned(tokens.log_on(LAB_USER, password, kind)) as token:
+    with smoke.lab_user() as password, tokens.owned(tokens.log_on(LAB_USER, password, kind)) as token:
         yield token
 
 
