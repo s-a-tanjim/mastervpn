@@ -30,7 +30,8 @@ DELETE, WRITE_DAC, WRITE_OWNER = 0x10000, 0x40000, 0x80000
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 NO_SESSION = 0xFFFFFFFF
 PIPE_BUSY = 231
-PIPE_INSTANCES = 20  # As the service's own: every end of a pipe must name the same number.
+OVERLAPPED_IO, REQUEST_BATCH_OPLOCK, IO_PENDING = 0x40000000, 0x90008, 997  # FSCTL_REQUEST_BATCH_OPLOCK
+PIPE_INSTANCES = 22  # As the service's own: every end of a pipe must name the same number.
 
 
 class Busy(RuntimeError):
@@ -45,6 +46,10 @@ class Privilege(ctypes.Structure):
     """TOKEN_PRIVILEGES with its one entry."""
     _pack_ = 4
     _fields_ = [("count", wintypes.DWORD), ("luid", ctypes.c_int64), ("attributes", wintypes.DWORD)]
+
+
+class Overlapped(ctypes.Structure):
+    _fields_ = [("internal", ctypes.c_void_p), ("internal_high", ctypes.c_void_p), ("offset", ctypes.c_uint64), ("event", wintypes.HANDLE)]
 
 
 class StartupInfo(ctypes.Structure):
@@ -259,7 +264,7 @@ def open_file(path, access, share, flags):
 
 def ask_for(path, access):
     """Opens a file or directory for these rights alone, and closes it."""
-    close(open_file(path, access, SHARE_READ_WRITE | SHARE_DELETE, BACKUP_SEMANTICS))
+    close(open_sharing(path, access))
 
 
 def open_pipe(path, level=IDENTIFICATION):
@@ -287,6 +292,41 @@ def hold(directory):
     return open_file(directory, GENERIC_READ, SHARE_READ_WRITE, BACKUP_SEMANTICS)
 
 
+def open_sharing(path, access):
+    """A handle on a file or directory that hinders nobody else."""
+    return open_file(path, access, SHARE_READ_WRITE | SHARE_DELETE, BACKUP_SEMANTICS)
+
+
+@contextlib.contextmanager
+def oplock(token, path):
+    """`token`'s user holds a file with a batch oplock and never answers for it: whoever opens it to change or delete it
+    waits, unless they ask not to. This process must not open the file meanwhile."""
+    kernel, request = library("kernel32"), Overlapped()
+    kernel.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                                       wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(Overlapped)]
+    kernel.GetOverlappedResult.argtypes = [wintypes.HANDLE, ctypes.POINTER(Overlapped), ctypes.POINTER(wintypes.DWORD), wintypes.BOOL]
+    kernel.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(Overlapped)]
+    with acting_as(token):
+        handle = open_file(path, GENERIC_READ, SHARE_READ_WRITE | SHARE_DELETE, OVERLAPPED_IO)
+    with owned(handle):
+        done = kernel.DeviceIoControl(handle, REQUEST_BATCH_OPLOCK, None, 0, None, 0, None, ctypes.byref(request))
+        check(not done and ctypes.get_last_error() == IO_PENDING, f"an oplock on {path}")
+        try:
+            yield
+        finally:
+            # Windows writes to `request` until the request has ended.
+            kernel.CancelIoEx(handle, ctypes.byref(request))
+            kernel.GetOverlappedResult(handle, ctypes.byref(request), ctypes.byref(wintypes.DWORD()), True)
+
+
+def path_of(handle):
+    """Where the open object is by now."""
+    kernel, text = library("kernel32"), ctypes.create_unicode_buffer(1024)
+    kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    check(kernel.GetFinalPathNameByHandleW(handle, text, len(text), 0), "GetFinalPathNameByHandle")
+    return text.value
+
+
 def create_pipe(path, first=True, reject_remote=True):
     """A server end of a pipe with this name; raises OSError if Windows refuses it."""
     kernel = library("kernel32")
@@ -301,7 +341,7 @@ def create_pipe(path, first=True, reject_remote=True):
 def write(handle, data):
     kernel, done = library("kernel32"), wintypes.DWORD()
     kernel.WriteFile.argtypes = [wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
-    check(kernel.WriteFile(handle, data, len(data), ctypes.byref(done), None) and done.value == len(data), "writing to the pipe")
+    check(kernel.WriteFile(handle, data, len(data), ctypes.byref(done), None) and done.value == len(data), "writing")
 
 
 def read(handle, size):

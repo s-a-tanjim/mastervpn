@@ -151,6 +151,12 @@ export function Settings({
                 onCheckedChange={onLockdown}
               />
             </div>
+            {lockdown.settingLost && (
+              <p className="text-muted-foreground text-sm">
+                The saved setting was replaced or removed. Turn this off to
+                clear it.
+              </p>
+            )}
             {lockdown.enabled && (
               <div className="flex items-center justify-between gap-4 pl-4">
                 <Label htmlFor={lanId} className="font-normal">

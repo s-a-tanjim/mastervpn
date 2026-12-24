@@ -248,6 +248,7 @@ fn lockdown_offers_a_pause_after_the_profiles_and_names_its_state() {
         allow_lan: true,
         paused_seconds: None,
         enforced: true,
+        setting_lost: false,
     });
     let mut model = Model::default();
     let layout = model.layout(Some(&status), Some(std::slice::from_ref(&office)));

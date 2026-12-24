@@ -101,7 +101,8 @@
 
     <!-- Uninstall must never strand the machine behind retained filters. Runs
          as LocalSystem after the service has stopped and before its files are
-         removed; a major upgrade keeps the guard. Return="check" rolls the
+         removed, and takes the service's own registry key with it; a major upgrade
+         keeps the guard and the key. Return="check" rolls the
          uninstall back if the filters could not be released. -->
     <CustomAction Id="MasterVPNRestoreNetworking" FileKey="MasterVPNServiceExeFile"
                   ExeCommand="windows-restore-networking" Execute="deferred"

@@ -20,6 +20,8 @@ const SYSTEM: &str = "system";
 const UNKNOWN: &str = "unknown";
 const HEADER_DEADLINE: Duration = Duration::from_secs(1);
 const PANIC: &[u8; 4] = b"boom";
+/// Every instance that serves or listens.
+const IN_USE: usize = MAX_CLIENTS + LISTENING;
 
 type Client = (&'static str, DuplexStream);
 
@@ -29,6 +31,9 @@ struct Pipe {
     /// Existing instances, and the most there ever were.
     instances: Arc<(AtomicUsize, AtomicUsize)>,
     failures: Arc<AtomicUsize>,
+    /// Instances that fail as soon as they listen.
+    deaf: Arc<AtomicUsize>,
+    created: Arc<AtomicUsize>,
 }
 
 struct End {
@@ -45,6 +50,10 @@ impl Drop for End {
 
 impl Instance for End {
     async fn connected(&mut self) -> io::Result<()> {
+        if self.pipe.deaf.load(Ordering::SeqCst) > 0 {
+            self.pipe.deaf.fetch_sub(1, Ordering::SeqCst);
+            return Err(io::Error::other("on purpose"));
+        }
         let client = self.waiting.take().unwrap().await;
         self.client = Some(client.map_err(|_| io::ErrorKind::BrokenPipe)?);
         Ok(())
@@ -55,7 +64,7 @@ impl Instance for End {
             UNKNOWN => Err(io::ErrorKind::PermissionDenied.into()),
             user => Ok(Caller {
                 user: user.into(),
-                privileged: user == SYSTEM,
+                local_system: user == SYSTEM,
             }),
         }
     }
@@ -67,6 +76,7 @@ impl Pipe {
             self.failures.fetch_sub(1, Ordering::SeqCst);
             return Err(io::Error::other("on purpose"));
         }
+        self.created.fetch_add(1, Ordering::SeqCst);
         let (client, waiting) = oneshot::channel();
         self.listening.lock().unwrap().push_back(client);
         let exist = self.instances.0.fetch_add(1, Ordering::SeqCst) + 1;
@@ -81,7 +91,9 @@ impl Pipe {
     /// `None`: every instance is busy.
     fn open(&self, user: &'static str) -> Option<DuplexStream> {
         let (ours, theirs) = duplex(64);
-        let instance = self.listening.lock().unwrap().pop_front()?;
+        let mut listening = self.listening.lock().unwrap();
+        listening.retain(|instance| !instance.is_closed());
+        let instance = listening.pop_front()?;
         instance.send((user, theirs)).ok().map(|()| ours)
     }
 
@@ -207,8 +219,9 @@ async fn at_the_limit_local_system_is_served_and_the_pipe_still_listens() {
     }
     assert!(!answered(pipe.open_settled(SYSTEM).await).await);
     assert_eq!(pipe.listening.lock().unwrap().len(), LISTENING);
-    assert_eq!(pipe.instances.0.load(Ordering::SeqCst), MAX_INSTANCES);
-    assert_eq!(pipe.instances.1.load(Ordering::SeqCst), MAX_INSTANCES);
+    assert_eq!(pipe.instances.0.load(Ordering::SeqCst), IN_USE);
+    assert_eq!(pipe.instances.1.load(Ordering::SeqCst), IN_USE);
+    const { assert!(IN_USE < MAX_INSTANCES) };
 }
 
 #[tokio::test(start_paused = true)]
@@ -246,6 +259,54 @@ async fn a_failed_instance_is_created_later() {
     tokio::time::sleep(CREATE_RETRY * 4).await;
     settle().await;
     assert_eq!(pipe.listening.lock().unwrap().len(), LISTENING);
+}
+
+/// Without a pause this would spin, and starve what the thread serves.
+#[tokio::test(start_paused = true)]
+async fn instances_that_fail_to_listen_are_replaced_with_a_pause() {
+    let pipe = Pipe::default();
+    pipe.deaf.store(usize::MAX, Ordering::SeqCst);
+    let _server = pipe.start();
+    settle().await;
+    let at_once = pipe.created.load(Ordering::SeqCst);
+    assert!(at_once <= 2 * LISTENING, "{at_once}");
+    tokio::time::sleep(CREATE_RETRY * 10).await;
+    let later = pipe.created.load(Ordering::SeqCst) - at_once;
+    assert!((LISTENING..=11 * 2 * LISTENING).contains(&later), "{later}");
+    pipe.deaf.store(0, Ordering::SeqCst);
+    tokio::time::sleep(CREATE_RETRY * 2).await;
+    settle().await;
+    assert!(answered(pipe.open_settled("a").await).await);
+}
+
+/// One client that is gone before the server looks costs no pause.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_is_gone_again_costs_only_its_instance() {
+    let pipe = Pipe::default();
+    pipe.deaf.store(1, Ordering::SeqCst);
+    let _server = pipe.start();
+    settle().await;
+    for _ in 0..LISTENING {
+        assert!(answered(pipe.open_settled("a").await).await);
+    }
+}
+
+/// Finding: a service that a user makes open the pipe is LocalSystem's process.
+#[tokio::test(start_paused = true)]
+async fn silent_connections_of_local_systems_processes_leave_room_for_users() {
+    let pipe = Pipe::default();
+    let _server = pipe.start();
+    settle().await;
+    let mut silent = Vec::new();
+    for _ in 0..2 * MAX_CLIENTS {
+        silent.push(pipe.open_settled(SYSTEM).await);
+        assert!(answered(pipe.open_settled("a").await).await);
+    }
+    let mut held = 0;
+    for client in &mut silent {
+        held += usize::from(!closed(client).await);
+    }
+    assert_eq!(held, PER_USER);
 }
 
 #[tokio::test(start_paused = true)]

@@ -40,6 +40,12 @@ export type LockdownStatus = {
    * it is in place.
    */
   enforced: boolean;
+  /**
+   * The saved setting is gone though nobody turned lockdown off: it was
+   * replaced or removed. Everything is blocked, local networks too, until
+   * lockdown is turned off or on anew. Windows only.
+   */
+  settingLost: boolean;
 };
 
 export type AppMode = "direct" | "tunnelOnly";

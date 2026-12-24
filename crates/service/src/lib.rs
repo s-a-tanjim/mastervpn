@@ -7,6 +7,8 @@ use mastervpn_ipc::{
 pub mod logging;
 
 mod bootstrap;
+#[cfg(any(windows, test))]
+mod bounded;
 #[cfg(networked)]
 mod changes;
 #[cfg(networked)]
@@ -978,15 +980,30 @@ fn lockdown_status() -> Option<mastervpn_ipc::LockdownStatus> {
 
 #[cfg(windows)]
 async fn set_lockdown(enabled: bool, allow_lan: bool) -> Result<(), ErrorCode> {
-    windows::lockdown::set(enabled, allow_lan).map_err(|error| {
-        log_warn!("lockdown", "The setting could not be changed: {error}");
-        ErrorCode::NetworkingUnavailable
-    })
+    change_lockdown(move || windows::lockdown::set(enabled, allow_lan))
+        .await
+        .map_err(|error| {
+            log_warn!("lockdown", "The setting could not be changed: {error}");
+            ErrorCode::NetworkingUnavailable
+        })
 }
 
 #[cfg(windows)]
 async fn pause_lockdown(seconds: u32) -> Result<(), ErrorCode> {
-    windows::lockdown::pause(seconds).map_err(|_| ErrorCode::NetworkingUnavailable)
+    change_lockdown(move || windows::lockdown::pause(seconds))
+        .await
+        .map_err(|_| ErrorCode::NetworkingUnavailable)
+}
+
+/// Off the pipe's thread, which everybody's requests share: a change may wait
+/// for the filtering engine. Once begun it ends, also if the request does not.
+#[cfg(windows)]
+async fn change_lockdown(
+    change: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(change)
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 #[cfg(windows)]

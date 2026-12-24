@@ -95,6 +95,7 @@ async function networkFixture(
         allowLan: true,
         pausedSeconds: null as number | null,
         enforced: true,
+        settingLost: false,
       };
       // Each read of a measured session is a new sample at the same rates.
       let samples = 0;

@@ -96,6 +96,7 @@ function status(
       allowLan: true,
       pausedSeconds: null,
       enforced: lockdown,
+      settingLost: false,
     },
     connection: {
       session: null,

@@ -138,6 +138,11 @@ pub struct LockdownStatus {
     /// checked or removed; traffic is then still blocked wherever a part of
     /// it is in place.
     pub enforced: bool,
+    /// The saved setting is gone though nobody turned lockdown off: it was
+    /// replaced or removed. Everything is blocked, local networks too, until
+    /// lockdown is turned off or on anew. Windows only.
+    #[serde(default)]
+    pub setting_lost: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

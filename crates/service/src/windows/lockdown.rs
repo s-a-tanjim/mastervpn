@@ -10,6 +10,7 @@
 //! Windows needs no boot step.
 use super::{
     names,
+    record::{self, Fact},
     wfp::{
         self, Guard, GuardError, Persistence, Policy,
         standing::{StandingGuard, StandingPolicy},
@@ -17,7 +18,9 @@ use super::{
 };
 use crate::{
     clock::boot_time,
-    lockdown::{self as setting, Pause, Settings, next_check},
+    lockdown::{
+        self as setting, AtStart, Held, Pause, Publish, Published, Settings, Shared, next_check,
+    },
 };
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
@@ -25,7 +28,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     os::windows::io::AsRawSocket,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, MutexGuard, PoisonError},
+    sync::LazyLock,
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -34,9 +37,10 @@ use tokio::sync::Notify;
 /// servers read again.
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// WFP calls are short and synchronous, so a plain mutex; it is never held
-/// across an await.
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
+/// WFP calls are synchronous, so a plain mutex; it is never held across an
+/// await. A change may wait 5 s for another program's transaction, so Status
+/// reads the copy.
+static STATE: LazyLock<Shared<State>> = LazyLock::new(Shared::default);
 /// Wakes the maintenance task when a pause starts or ends early, and on resume
 /// from sleep.
 static WAKE: Notify = Notify::const_new();
@@ -52,25 +56,45 @@ struct State {
     session: bool,
     pause: Option<Pause>,
     enforced: bool,
+    /// Lockdown is on although its saved setting is gone.
+    setting_lost: bool,
 }
 
-fn state() -> MutexGuard<'static, State> {
-    // A panic while holding the lock leaves the guard as it was: blocking or
-    // open exactly as the last change put it, so carry on.
-    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+impl Publish for State {
+    fn published(&self) -> Option<Published> {
+        self.directory.as_ref()?;
+        Some(Published {
+            settings: self.settings,
+            pause: self.pause,
+            enforced: self.enforced,
+            setting_lost: self.setting_lost,
+        })
+    }
 }
 
-/// The saved setting. Only a missing file means lockdown was never turned
-/// on; a setting that cannot be read blocks.
-fn saved_settings(directory: &Path) -> Option<Settings> {
-    match setting::load(directory) {
-        Ok(settings) => settings,
-        Err(error) => {
+fn state() -> Held<'static, State> {
+    STATE.lock()
+}
+
+/// The saved setting and whether it was lost. A setting that is on and
+/// missing or unreadable blocks.
+fn saved_settings(directory: &Path) -> (Option<Settings>, bool) {
+    match setting::at_start(record::holds(Fact::Lockdown), || setting::load(directory)) {
+        AtStart::Off => (None, false),
+        AtStart::On(settings) => (Some(settings), false),
+        AtStart::Unreadable(error) => {
             crate::log_warn!(
                 "lockdown",
                 "The saved setting could not be read ({error}); blocking traffic without VPN."
             );
-            Some(Settings::FAIL_CLOSED)
+            (Some(Settings::FAIL_CLOSED), false)
+        }
+        AtStart::Lost => {
+            crate::log_warn!(
+                "lockdown",
+                "Lockdown is on, but its saved setting was replaced or removed; blocking traffic without VPN, local networks too. To clear this, turn it off or on anew (\"mastervpn-service lockdown off\"), or run \"mastervpn-service windows-restore-networking\" as an administrator with the service stopped."
+            );
+            (Some(Settings::FAIL_CLOSED), true)
         }
     }
 }
@@ -129,7 +153,7 @@ fn server_addresses() -> Vec<IpAddr> {
 /// after it has opened its data directory and before it serves requests.
 pub(super) fn start(directory: PathBuf) {
     let mut state = state();
-    state.settings = saved_settings(&directory);
+    (state.settings, state.setting_lost) = saved_settings(&directory);
     state.directory = Some(directory);
     match state.apply() {
         Err(error) => crate::log_error!(
@@ -205,21 +229,10 @@ async fn maintain() {
     }
 }
 
-/// The current setting and guard, `None` when this process does not enforce
-/// lockdown (tests, command-line use).
+/// The setting and guard as of the last change, `None` when this process does
+/// not enforce lockdown (tests, command-line use). Waits for no change.
 pub(crate) fn status() -> Option<LockdownStatus> {
-    let state = state();
-    state.directory.as_ref()?;
-    let paused_seconds = state
-        .settings
-        .and(state.pause)
-        .and_then(|pause| pause.seconds_left(boot_time()));
-    Some(LockdownStatus {
-        enabled: state.settings.is_some(),
-        allow_lan: state.settings.is_some_and(|settings| settings.allow_lan),
-        paused_seconds,
-        enforced: state.enforced,
-    })
+    Some(STATE.read()?.status(boot_time()))
 }
 
 /// Whether the setting is on: server names are then looked up by the
@@ -248,15 +261,22 @@ pub(crate) fn set(enabled: bool, allow_lan: bool) -> io::Result<()> {
         .directory
         .clone()
         .ok_or_else(|| io::Error::other("The service has not started lockdown."))?;
+    // The record decides, so it is written last and removed first: whatever
+    // fails or is cut off in between, a restart blocks or finds the old choice.
     if enabled {
         let settings = Settings { allow_lan };
         setting::save(&directory, settings)?;
+        record::set(Fact::Lockdown, true)?;
         state.settings = Some(settings);
     } else {
-        setting::clear(&directory)?;
+        record::set(Fact::Lockdown, false)?;
+        if let Err(error) = setting::clear(&directory) {
+            crate::log_warn!("lockdown", "The setting's file stays, unused: {error}");
+        }
         state.settings = None;
         state.pause = None;
     }
+    state.setting_lost = false;
     crate::log_info!(
         "lockdown",
         "Blocking traffic without VPN {}{}.",

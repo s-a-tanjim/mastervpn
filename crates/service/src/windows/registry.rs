@@ -9,8 +9,9 @@ use windows_sys::Win32::{
     System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ,
-        RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegEnumValueW,
-        RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+        RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
+        RegEnumKeyExW, RegEnumValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
     },
 };
 
@@ -164,6 +165,39 @@ impl Key {
             )
         };
         (read == ERROR_SUCCESS).then_some(value)
+    }
+
+    /// Whether the key has a value of this name, of any type.
+    pub(super) fn has(&self, name: &str) -> io::Result<bool> {
+        // SAFETY: a terminated name; every output is optional.
+        match unsafe {
+            RegQueryValueExW(
+                self.0,
+                wide(name).as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        } {
+            ERROR_FILE_NOT_FOUND => Ok(false),
+            code => check(code).map(|()| true),
+        }
+    }
+
+    /// Removing what is already gone is success.
+    pub(super) fn unset(&self, name: &str) -> io::Result<()> {
+        // SAFETY: a terminated name.
+        match unsafe { RegDeleteValueW(self.0, wide(name).as_ptr()) } {
+            ERROR_FILE_NOT_FOUND => Ok(()),
+            code => check(code),
+        }
+    }
+
+    /// Returns once the hive is on the disk.
+    pub(super) fn flush(&self) -> io::Result<()> {
+        // SAFETY: an open key.
+        check(unsafe { RegFlushKey(self.0) })
     }
 
     fn read(&self, subkey: &str, name: &str, kind: u32) -> io::Result<Option<String>> {

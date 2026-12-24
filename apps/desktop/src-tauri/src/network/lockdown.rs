@@ -98,6 +98,7 @@ mod tests {
                         allow_lan,
                         paused_seconds: None,
                         enforced: true,
+                        setting_lost: false,
                     });
                 }
                 Command::PauseLockdown { seconds } => {
@@ -129,6 +130,7 @@ mod tests {
             allow_lan: false,
             paused_seconds: None,
             enforced: true,
+            setting_lost: false,
         }
     }
 

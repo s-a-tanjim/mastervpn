@@ -9,7 +9,10 @@
 //!
 //! Linux keeps it in a root-only directory and checks ownership and mode
 //! itself. Windows keeps it in the service's data directory, which the
-//! service opens and protects before reading (`windows::store`).
+//! service opens and protects before reading (`windows::store`). There a
+//! value in the registry (`windows::record`) says whether lockdown is on, and
+//! the file only how: a file alone, whoever put it there, turns nothing on, and
+//! while the value stands a file that is gone blocks ([`at_start`]).
 #[cfg(unix)]
 use crate::private_file;
 use serde::{Deserialize, Serialize};
@@ -19,16 +22,19 @@ use std::{
     io::{Read, Write},
 };
 use std::{io, path::Path, time::Duration};
+#[cfg(any(windows, test))]
+use std::{
+    ops::{Deref, DerefMut},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 #[cfg(networked)]
-use tokio::time::Instant;
+use {mastervpn_core::model::LockdownStatus, tokio::time::Instant};
 
 /// Root-only state that must survive reboots (`StateDirectory=` in the unit).
 #[cfg(target_os = "linux")]
 pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";
 pub(crate) const FILE: &str = "lockdown.json";
-#[cfg(windows)]
-const TEMPORARY: &str = "lockdown.json.new";
-const MAX_BYTES: u64 = 1024;
+pub(crate) const MAX_BYTES: u64 = 1024;
 /// How often a pause is compared with the clock.
 #[cfg(networked)]
 const PAUSE_STEP: Duration = Duration::from_secs(1);
@@ -101,6 +107,123 @@ pub(crate) async fn next_check(
     }
 }
 
+/// What Status tells about lockdown, copied from the state of the guard so that
+/// nobody waits for a change of the guard to learn it.
+#[cfg(networked)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Published {
+    pub settings: Option<Settings>,
+    pub pause: Option<Pause>,
+    pub enforced: bool,
+    pub setting_lost: bool,
+}
+
+#[cfg(networked)]
+impl Published {
+    pub fn status(self, now: Option<Duration>) -> LockdownStatus {
+        LockdownStatus {
+            enabled: self.settings.is_some(),
+            allow_lan: self.settings.is_some_and(|settings| settings.allow_lan),
+            paused_seconds: self
+                .settings
+                .and(self.pause)
+                .and_then(|pause| pause.seconds_left(now)),
+            enforced: self.enforced,
+            setting_lost: self.setting_lost,
+        }
+    }
+}
+
+/// A state whose lock is held while the system changes, with the copy that
+/// Status reads meanwhile. `None` is published until lockdown has started.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct Shared<S> {
+    state: Mutex<S>,
+    copy: Mutex<Option<Published>>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) trait Publish {
+    fn published(&self) -> Option<Published>;
+}
+
+#[cfg(any(windows, test))]
+impl<S: Publish> Shared<S> {
+    pub fn lock(&self) -> Held<'_, S> {
+        // A panic while holding the lock leaves the guard as it was: blocking
+        // or open exactly as the last change put it, so carry on.
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Held {
+            state,
+            copy: &self.copy,
+        }
+    }
+
+    /// As of the last time the state was let go. Waits for no change.
+    pub fn read(&self) -> Option<Published> {
+        *self.copy.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The locked state. Letting it go publishes it, however that happens.
+#[cfg(any(windows, test))]
+pub(crate) struct Held<'a, S: Publish> {
+    state: MutexGuard<'a, S>,
+    copy: &'a Mutex<Option<Published>>,
+}
+
+#[cfg(any(windows, test))]
+impl<S: Publish> Deref for Held<'_, S> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        &self.state
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<S: Publish> DerefMut for Held<'_, S> {
+    fn deref_mut(&mut self) -> &mut S {
+        &mut self.state
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<S: Publish> Drop for Held<'_, S> {
+    fn drop(&mut self) {
+        let published = self.state.published();
+        *self.copy.lock().unwrap_or_else(PoisonError::into_inner) = published;
+    }
+}
+
+/// What a start of the Windows service finds.
+#[cfg(any(windows, test))]
+#[derive(Debug)]
+pub(crate) enum AtStart {
+    Off,
+    On(Settings),
+    /// On, and how cannot be read: blocks, local networks too.
+    Unreadable(io::Error),
+    /// On, and the file is gone: replaced by something that was moved aside, or
+    /// removed. Blocks like an unreadable one.
+    Lost,
+}
+
+/// `on`: whether lockdown was left on, from the registry. Only administrators
+/// write there, so a file alone turns nothing on.
+#[cfg(any(windows, test))]
+pub(crate) fn at_start(
+    on: io::Result<bool>,
+    file: impl FnOnce() -> io::Result<Option<Settings>>,
+) -> AtStart {
+    match on.and_then(|on| if on { file().map(Some) } else { Ok(None) }) {
+        Ok(None) => AtStart::Off,
+        Ok(Some(Some(settings))) => AtStart::On(settings),
+        Ok(Some(None)) => AtStart::Lost,
+        Err(error) => AtStart::Unreadable(error),
+    }
+}
+
 /// The saved setting, `None` when lockdown is off. `owner` is the user the
 /// directory and file must belong to: root, except in tests.
 #[cfg(unix)]
@@ -110,8 +233,8 @@ pub fn load(directory: &Path, owner: u32) -> io::Result<Option<Settings>> {
         .transpose()
 }
 
-/// The saved setting in the service's data directory, `None` when lockdown
-/// is off. The directory admits only LocalSystem and Administrators; a link
+/// The saved setting in the service's data directory, `None` without a file.
+/// The directory admits only LocalSystem and Administrators; a link
 /// in place of the file is refused all the same.
 #[cfg(windows)]
 pub fn load(directory: &Path) -> io::Result<Option<Settings>> {
@@ -152,17 +275,25 @@ pub fn save(directory: &Path, owner: u32, settings: Settings) -> io::Result<()> 
 /// one rename. The file inherits the directory's protected access list.
 #[cfg(windows)]
 pub fn save(directory: &Path, settings: Settings) -> io::Result<()> {
-    let temporary = directory.join(TEMPORARY);
-    remove_file(&temporary)?;
+    let contents = serde_json::to_vec(&settings).map_err(io::Error::other)?;
+    replace_file(&directory.join(FILE), &contents)
+}
+
+/// Makes a new file at `path`, in place of any there, in one rename.
+#[cfg(windows)]
+pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    let temporary = Path::new(&temporary);
+    remove_file(temporary)?;
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temporary)?;
-    let contents = serde_json::to_vec(&settings).map_err(io::Error::other)?;
-    file.write_all(&contents)?;
+        .open(temporary)?;
+    file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temporary, directory.join(FILE))
+    fs::rename(temporary, path)
 }
 
 /// Turns lockdown off for the next start: removes the setting file.
@@ -171,7 +302,7 @@ pub fn clear(directory: &Path, owner: u32) -> io::Result<()> {
     private_file::remove(directory, FILE, owner)
 }
 
-/// Turns lockdown off for the next start: removes the setting file.
+/// Removes the setting file.
 #[cfg(windows)]
 pub fn clear(directory: &Path) -> io::Result<()> {
     remove_file(&directory.join(FILE))
@@ -271,7 +402,7 @@ mod windows_tests {
         assert_eq!(load(&path).unwrap(), Some(settings));
         save(&path, Settings::FAIL_CLOSED).unwrap();
         assert_eq!(load(&path).unwrap(), Some(Settings::FAIL_CLOSED));
-        assert!(!path.join(TEMPORARY).exists());
+        assert!(!path.join("lockdown.json.new").exists());
         fs::write(path.join(FILE), "not json").unwrap();
         assert!(load(&path).is_err());
         fs::write(path.join(FILE), vec![b' '; MAX_BYTES as usize + 1]).unwrap();
@@ -355,5 +486,114 @@ mod pause_tests {
         assert_eq!(computer.started.elapsed(), Duration::from_secs(2));
         next_check(None, interval, || computer.clock()).await;
         assert_eq!(computer.started.elapsed(), Duration::from_secs(7));
+    }
+}
+
+#[cfg(all(test, networked))]
+mod start_and_status_tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+
+    #[test]
+    fn only_the_registry_turns_it_on_and_then_every_doubt_blocks() {
+        let lan = Settings { allow_lan: true };
+        let error = || io::Error::other("damaged");
+        let start = |on, file: io::Result<Option<Settings>>| at_start(on, move || file);
+        for file in [Ok(None), Ok(Some(lan)), Err(error())] {
+            assert!(matches!(start(Ok(false), file), AtStart::Off));
+        }
+        assert!(matches!(
+            start(Ok(true), Ok(Some(lan))),
+            AtStart::On(settings) if settings == lan
+        ));
+        assert!(matches!(start(Ok(true), Ok(None)), AtStart::Lost));
+        assert!(matches!(
+            start(Ok(true), Err(error())),
+            AtStart::Unreadable(error) if error.to_string() == "damaged"
+        ));
+        for file in [Ok(None), Ok(Some(lan))] {
+            assert!(matches!(start(Err(error()), file), AtStart::Unreadable(_)));
+        }
+    }
+
+    #[derive(Default)]
+    struct State(Option<Published>);
+
+    impl Publish for State {
+        fn published(&self) -> Option<Published> {
+            self.0
+        }
+    }
+
+    const ON: Published = Published {
+        settings: Some(Settings { allow_lan: true }),
+        pause: None,
+        enforced: true,
+        setting_lost: false,
+    };
+
+    #[test]
+    fn status_is_read_while_a_change_holds_the_state() {
+        static SHARED: Shared<State> = Shared {
+            state: Mutex::new(State(None)),
+            copy: Mutex::new(None),
+        };
+        assert!(SHARED.read().is_none());
+        SHARED.lock().0 = Some(ON);
+        let (began, begun) = mpsc::channel();
+        let (end, ended) = mpsc::channel::<()>();
+        let change = thread::spawn(move || {
+            let mut state = SHARED.lock();
+            state.0 = Some(Published {
+                enforced: false,
+                ..ON
+            });
+            began.send(()).unwrap();
+            ended.recv().unwrap();
+        });
+        begun.recv().unwrap();
+        assert!(SHARED.read().unwrap().enforced);
+        end.send(()).unwrap();
+        change.join().unwrap();
+        assert!(!SHARED.read().unwrap().enforced);
+    }
+
+    #[test]
+    fn a_change_that_panics_is_published_and_locks_nobody_out() {
+        let shared = Shared::<State>::default();
+        let change = thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    shared.lock().0 = Some(ON);
+                    let _held = shared.lock();
+                    panic!("on purpose");
+                })
+                .join()
+        });
+        assert!(change.is_err());
+        assert!(shared.read().unwrap().enforced);
+        assert!(shared.lock().0.is_some());
+    }
+
+    #[test]
+    fn a_pause_and_a_lost_setting_are_told_only_as_far_as_they_go() {
+        let now = Some(Duration::from_secs(100));
+        let pause = Pause::begin(60, now);
+        let status = Published { pause, ..ON }.status(now);
+        assert_eq!(status.paused_seconds, Some(60));
+        assert!(status.enabled && status.allow_lan && !status.setting_lost);
+        let off = Published {
+            settings: None,
+            pause,
+            ..ON
+        };
+        assert_eq!(off.status(now).paused_seconds, None);
+        let lost = Published {
+            settings: Some(Settings::FAIL_CLOSED),
+            setting_lost: true,
+            ..ON
+        };
+        let status = lost.status(now);
+        assert!(status.enabled && !status.allow_lan && status.setting_lost);
     }
 }

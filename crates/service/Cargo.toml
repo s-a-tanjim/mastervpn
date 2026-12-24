@@ -45,6 +45,8 @@ windows-service = "0.8"
 futures-util = "0.3"
 socket2 = { version = "0.6", features = ["all"] }
 windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -83,6 +85,10 @@ security-framework = "3"
 
 [target.'cfg(unix)'.dev-dependencies]
 mastervpn-sstp = { path = "../sstp", features = ["test-peer"] }
+
+# A program that holds an oplock, for the tests of `windows/store.rs`.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Ioctl"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

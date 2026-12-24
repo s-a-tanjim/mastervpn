@@ -10,10 +10,11 @@ lockdown off. No lab server is needed.
 
 The run makes an ordinary user, mvpn-lab, and removes it. tokens.py acts as that user, or as the one
 signed in, without starting programs of theirs. The planted-* cases put the service's data directory
-aside and back; with --msi they uninstall MasterVPN, plant, and install it. Of these, --msi skips
-planted-children, planted-restore and planted-unreadable-restore, which change or run an installed
-program, and planted-held-open, as no installation succeeds while the service cannot start; the two
-locked directories run both ways. Whatever a case ends in, the filters of lockdown are then deleted
+aside and back, and with it what the service remembers in the registry; with --msi they uninstall
+MasterVPN, plant, and install it. Of these, --msi skips planted-children, planted-restore,
+planted-unreadable-restore, planted-oplock, planted-old-handle and planted-taken-setting, which change
+or run an installed program, and planted-held-open, as no installation succeeds while the service
+cannot start; the two locked directories and planted-loosened run both ways. Whatever a case ends in, the filters of lockdown are then deleted
 from the filtering engine directly, so the VM stays reachable: run it as a scheduled task, which goes
 on when lockdown cuts SSH. pipe-console-user and pipe-low-integrity need somebody signed in at the
 VM's screen, pipe-rdp somebody signed in over Remote Desktop. Prints one PASS, FAIL or SKIP line per case, and what each refused caller got.
@@ -31,6 +32,7 @@ import sys
 import threading
 import time
 import uuid
+import winreg
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("installer", Path(__file__).with_name("installer-smoke.py"))
@@ -62,6 +64,9 @@ PLANTED = {
     "ras/session.pbk": "[planted]\r\n",
     "service.log": "planted\r\n",
 }
+LOOSE_SETTING, OTHER_SETTING = b'{"allowLan":true}', b'{"allowLan":false}'
+# The service gives a take-over 10 s, and "Restore networking" each step 30 s.
+START_LIMIT, RESTORE_LIMIT = 20, 60
 MSI = None
 
 
@@ -407,6 +412,17 @@ def make_junction():
     own(DATA)
 
 
+def remember(facts):
+    """Makes these, and no others, what the service remembers in the registry."""
+    if installer.service_record():
+        winreg.DeleteKeyEx(winreg.HKEY_LOCAL_MACHINE, installer.RECORD, winreg.KEY_WOW64_64KEY)
+    if facts:
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, installer.RECORD, 0,
+                                winreg.KEY_WRITE | winreg.KEY_WOW64_64KEY) as key:
+            for name in facts:
+                winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 1)
+
+
 def halt():
     if installer.service():
         stop_service()
@@ -438,10 +454,11 @@ def bring_back():
     expect(not now["lockdown"]["enabled"], "lockdown is on after the case")
 
 
-def tidy(planted, was):
+def tidy(planted, was, known):
     """Each step runs whatever became of the one before. Returns what went wrong."""
     problems = []
-    for step in (halt, lambda: put_back(planted(), was), unblock, bring_back):
+    # Without its record the service would move its own directory aside.
+    for step in (halt, lambda: put_back(planted(), was), lambda: remember(known), unblock, bring_back):
         try:
             step()
         except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
@@ -452,13 +469,13 @@ def tidy(planted, was):
 
 @contextlib.contextmanager
 def without_data():
-    """The service stopped (with --msi, uninstalled) and its data directory out of the way.
-    Afterwards everything planted is gone and the service runs with its own directory."""
+    """The service stopped (with --msi, uninstalled), its data directory out of the way and its record
+    gone, as before its first start. Afterwards everything planted is gone and the service runs with its own directory."""
     now = smoke.request(STATUS)
     expect(now["connection"]["phase"] == "disconnected" and not now["lockdown"]["enabled"],
            f"a session is {now['connection']['phase']}, or lockdown is on")
     expect(not SAVED.exists(), f"{SAVED} is left from an earlier run: rename it back")
-    before, cleared, was = aside(), False, None
+    before, cleared, was, known = aside(), False, None, installer.service_record()
     try:
         stop_service()
         if MSI:
@@ -467,9 +484,10 @@ def without_data():
             was = descriptor(DATA), sorted(os.listdir(DATA))
             DATA.rename(SAVED)
         cleared = True
+        remember([])
         yield
     finally:
-        problems = tidy(lambda: [*(aside() - before), TARGET, *([DATA] if cleared else [])], was)
+        problems = tidy(lambda: [*(aside() - before), TARGET, *([DATA] if cleared else [])], was, known)
         # The case's own failure is the one to report.
         if problems and sys.exc_info()[0] is None:
             raise Failure(f"cleaning up: {'; '.join(problems)}")
@@ -721,6 +739,138 @@ def case_planted_beside_lockdown():
         expect(state["enabled"] and state["allowLan"] and state["enforced"], f"lockdown was lost: {state}")
 
 
+def fails_to_start(within):
+    """Starts the service and requires that the start ends, and fails, within so many seconds."""
+    smoke.run("sc", "start", installer.SERVICE)
+    began = time.monotonic()
+    while "STOPPED" not in (state := smoke.run("sc", "query", installer.SERVICE)):
+        expect("RUNNING" not in state, "the service runs from a file it cannot take over")
+        expect(time.monotonic() - began < within, f"the start has not ended after {within} s: {state.strip()[:300]}")
+        time.sleep(0.1)
+    print(f"    the start failed after {time.monotonic() - began:.1f} s")
+
+
+def case_planted_oplock():
+    """An ordinary user holds what is at the directory's path with an oplock and never answers. A start
+    fails soon, "Restore networking" still removes lockdown's filters in time, and once the user lets go
+    the service runs."""
+    if MSI:
+        raise Skip("not with --msi: it needs the installed program")
+    with lab_token() as token, without_data():
+        before = aside()
+        begin()
+        lock_down()
+        stop_service()
+        # Only an administrator can make the path free again.
+        with tokens.past_access_lists():
+            delete(DATA)
+        with tokens.acting_as(token):
+            DATA.write_bytes(b"planted")
+        with tokens.oplock(token, DATA):
+            fails_to_start(START_LIMIT)
+            expect(aside() == before, "a directory for what was not moved is left")
+            program = re.match(r'"([^"]+)"', installer.service()["path"])[1]
+            began = time.monotonic()
+            code, text = smoke.run_status(program, "windows-restore-networking", timeout=120)
+            took = time.monotonic() - began
+            print(f"    windows-restore-networking: exit {code} after {took:.1f} s: {text.strip()[:300]}")
+            expect(took < RESTORE_LIMIT, f"windows-restore-networking took {took:.0f} s")
+            counts = smoke.own_filters()
+            expect(not sum(sum(count) for count in counts.values()), f"filters after windows-restore-networking: {counts}")
+            expect(code != 0, "windows-restore-networking claims success without a look at the data directory")
+        moved, = clean_start(before, token)
+        expect(moved.read_bytes() == b"planted", "the planted file was changed")
+
+
+def loosen(path):
+    """An administrator lets the ordinary user change `path` and everything in it, and rename it."""
+    rights = "(OI)(CI)M" if path.is_dir() else "M"
+    code, text = smoke.run_status("icacls", str(path), "/grant", f"{LAB_USER}:{rights}")
+    expect(code == 0, f"could not let {LAB_USER} into {path}: {text.strip()[:200]}")
+
+
+def case_planted_loosened():
+    """An administrator's directory that an ordinary user may change, with a lockdown setting in it, which
+    the user puts at the data directory's path before the first start: it turns nothing on."""
+    with lab_token() as token, without_data():
+        before = aside()
+        TARGET.mkdir()
+        (TARGET / "lockdown.json").write_bytes(LOOSE_SETTING)
+        for path in (TARGET, TARGET / "lockdown.json"):
+            code, text = smoke.run_status("icacls", str(path), "/setowner", "*S-1-5-32-544")
+            expect(code == 0, f"could not give {path} to Administrators: {text.strip()[:200]}")
+        loosen(TARGET)
+        with tokens.acting_as(token):
+            os.rename(TARGET, DATA)
+        moved, = clean_start(before, token)
+        expect(contents(moved) == {"lockdown.json": LOOSE_SETTING}, f"the planted files were changed: {sorted(contents(moved))}")
+
+
+def locked_down(what):
+    """Restarts the service and requires that lockdown is as lock_down() left it."""
+    stop_service()
+    state = start_service()["lockdown"]
+    print(f"    {what}: {state}")
+    expect(state["enabled"] and state["enforced"] and state["allowLan"] and not state["settingLost"],
+           f"lockdown is not as it was set, {what}: {state}")
+
+
+def case_planted_old_handle():
+    """An administrator had let an ordinary user into the setting, and then into the whole directory. What
+    the user still holds open after the next start changes the service's no more."""
+    if MSI:
+        raise Skip("not with --msi: it needs the installed program")
+    setting = DATA / "lockdown.json"
+    with lab_token() as token, without_data():
+        begin()
+        lock_down()
+        stop_service()
+        loosen(setting)
+        with tokens.acting_as(token):
+            old = tokens.open_sharing(setting, tokens.WRITE_DATA | tokens.DELETE)
+        with tokens.owned(old):
+            locked_down("with a handle on the old setting")
+            tokens.write(old, OTHER_SETTING)
+            locked_down("after a write through it")
+
+        before = aside()
+        stop_service()
+        loosen(DATA)
+        with tokens.acting_as(token):
+            old = tokens.open_sharing(DATA, tokens.DELETE | tokens.GENERIC_READ)
+        with tokens.owned(old):
+            locked_down("with a handle on the old directory")
+            where = tokens.path_of(old)
+            print(f"    the old directory is {where}")
+            expect("MasterVPN.untrusted-" in where, "the user's handle is still on the data directory")
+            expect([path.name for path in moved_since(before)] == ["MasterVPN"], "the old directory was not moved aside")
+        expect(closed(descriptor(DATA)), f"the data directory is open to others: {descriptor(DATA)}")
+
+
+def case_planted_taken_setting():
+    """The setting became an ordinary user's while lockdown was on: it is not read, everything is blocked,
+    Status says why, and turning lockdown off clears it for good."""
+    if MSI:
+        raise Skip("not with --msi: it needs the installed program")
+    with lab_token(), without_data():
+        before = aside()
+        begin()
+        lock_down()
+        stop_service()
+        give_away(["lockdown.json"])
+        state = start_service()["lockdown"]
+        print(f"    after the start: {state}")
+        expect(state["enabled"] and state["enforced"] and state["settingLost"] and not state["allowLan"],
+               f"a lost setting does not block: {state}")
+        expect([path.name for path in moved_since(before)] == ["lockdown.json"], "the setting was not moved aside")
+        smoke.request({"type": "setLockdown", "enabled": False, "allowLan": True})
+        state = smoke.request(STATUS)["lockdown"]
+        expect(not state["enabled"] and not state["settingLost"], f"lockdown after it was turned off: {state}")
+        stop_service()
+        state = start_service()["lockdown"]
+        expect(not state["enabled"] and not state["settingLost"], f"lockdown after a restart: {state}")
+
+
 CASES = {
     "pipe-second-user": case_pipe_second_user,
     "pipe-console-user": case_pipe_console_user,
@@ -740,6 +890,10 @@ CASES = {
     "planted-restore": case_planted_restore,
     "planted-unreadable-restore": case_planted_unreadable_restore,
     "planted-beside-lockdown": case_planted_beside_lockdown,
+    "planted-oplock": case_planted_oplock,
+    "planted-loosened": case_planted_loosened,
+    "planted-old-handle": case_planted_old_handle,
+    "planted-taken-setting": case_planted_taken_setting,
 }
 
 

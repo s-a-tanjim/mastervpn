@@ -432,7 +432,7 @@ class PipeFlood(unittest.TestCase):
         def number(name, text):
             return int(re.search(rf"const {name}: usize = (\d+);", text)[1])
         self.assertEqual(number("PER_USER", slots), attacks.USER_SHARE)
-        self.assertEqual(number("MAX_CLIENTS", slots) + number("LISTENING", pipe), attacks.tokens.PIPE_INSTANCES)
+        self.assertEqual(number("MAX_CLIENTS", slots) + number("LISTENING", pipe) + number("CLOSING", pipe), attacks.tokens.PIPE_INSTANCES)
 
 
 class AfterKill(unittest.TestCase):
@@ -790,9 +790,11 @@ class LocalAttacks(unittest.TestCase):
             stand_ins = {"DATA": data, "SAVED": Path(directory, "saved"), "TARGET": Path(directory, "target"),
                          "stop_service": lambda: asked.append("stop"), "unblock": lambda: asked.append("unblock"),
                          "start_service": lambda: asked.append("start") or off, "descriptor": lambda path: "O:SY",
+                         "remember": lambda facts: asked.append(f"remember {len(facts)}"),
                          "is_link": os.path.islink, **changed}
             with mock.patch.multiple(attacks, **stand_ins), mock.patch.object(attacks.smoke, "request", return_value=off), \
                     mock.patch.object(attacks.installer, "service", return_value={"running": True}), \
+                    mock.patch.object(attacks.installer, "service_record", return_value=["OwnDirectory"]), \
                     mock.patch.object(attacks.tokens, "past_access_lists", contextlib.nullcontext), \
                     mock.patch.object(attacks.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
                 yield data, asked
@@ -809,7 +811,7 @@ class LocalAttacks(unittest.TestCase):
                 raise attacks.Failure("the case")
             self.assertEqual([path.name for path in data.parent.iterdir()], ["MasterVPN"])
             self.assertEqual((data / "lockdown.json").read_text(), "ours")
-            self.assertEqual(asked, ["stop", "stop", "unblock", "start"])
+            self.assertEqual(asked, ["stop", "remember 0", "stop", "remember 1", "unblock", "start"])
 
     def test_the_network_opens_even_if_the_directory_cannot_be_put_back(self):
         def refuse(*_):
@@ -829,8 +831,49 @@ class LocalAttacks(unittest.TestCase):
                     skipped.append(name)
                 except InterruptedError:
                     pass
-        self.assertEqual(skipped, ["planted-children", "planted-held-open", "planted-restore", "planted-unreadable-restore"])
+        self.assertEqual(skipped, ["planted-children", "planted-held-open", "planted-restore", "planted-unreadable-restore",
+                                   "planted-oplock", "planted-old-handle", "planted-taken-setting"])
         self.assertLessEqual({"planted-empty-locked", "planted-locked-directory"}, set(planted) - set(skipped))
+
+    def test_the_record_is_replaced_as_a_whole(self):
+        values = {"Lockdown": 1}
+        registry = mock.MagicMock()
+        registry.DeleteKeyEx.side_effect = lambda *_: values.clear()
+        registry.SetValueEx.side_effect = lambda _key, name, _reserved, _kind, value: values.update({name: value})
+        with mock.patch.object(attacks, "winreg", registry), \
+                mock.patch.object(attacks.installer, "service_record", lambda: sorted(values)):
+            attacks.remember(["OwnDirectory"])
+            self.assertEqual(values, {"OwnDirectory": 1})
+            attacks.remember([])
+            self.assertEqual(values, {})
+            registry.reset_mock()
+            attacks.remember([])
+            registry.DeleteKeyEx.assert_not_called()
+
+    def test_the_service_agrees_about_its_record_and_limits(self):
+        source = HERE.parents[1] / "crates/service/src/windows"
+        record, store, restore = ((source / name).read_text() for name in ("record.rs", "store.rs", "mod.rs"))
+        self.assertIn(f'const KEY: &str = r"{attacks.installer.RECORD}";', record)
+        limit = int(re.search(r"const LIMIT: Duration = Duration::from_secs\((\d+)\);", store)[1])
+        self.assertLess(limit, attacks.START_LIMIT)
+        step = int(re.search(r"const RESTORE_STEP_LIMIT: Duration = Duration::from_secs\((\d+)\);", restore)[1])
+        self.assertLess(step, attacks.RESTORE_LIMIT)
+
+    def test_a_start_that_must_fail(self):
+        clock = [0.0]
+
+        def start(*states):
+            states = iter(states)
+            answers = lambda *command: next(states) if command[1] == "query" else ""  # noqa: E731
+            with mock.patch.object(attacks.smoke, "run", answers), contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(attacks, "time", types.SimpleNamespace(
+                        monotonic=lambda: clock[0], sleep=lambda _: clock.__setitem__(0, clock[0] + 5))):
+                attacks.fails_to_start(20)
+        start("START_PENDING", "START_PENDING", "STOPPED")
+        with self.assertRaisesRegex(attacks.Failure, "the service runs"):
+            start("START_PENDING", "RUNNING")
+        with self.assertRaisesRegex(attacks.Failure, "has not ended"):
+            start(*["START_PENDING"] * 9)
 
     def test_a_refusal_must_be_for_want_of_access(self):
         def missing():

@@ -8,6 +8,13 @@
 //! object is judged and moved through the same handle, never by its path
 //! twice.
 //!
+//! Before the service has a directory of its own, nothing at the path counts,
+//! however closed it looks: a user can move an administrator's directory there,
+//! and one who may change its access list can close it and keep a handle that
+//! still changes it. Whether the service has one is remembered where only
+//! administrators write (`windows/record.rs`). From then on only they can
+//! remove or change it.
+//!
 //! Compiled on every platform so its tests run on Linux.
 #![cfg_attr(not(windows), allow(dead_code))]
 use std::{
@@ -51,17 +58,26 @@ enum Standing {
     /// Plain, owned by LocalSystem or Administrators, and nobody else may
     /// change it.
     Ours,
-    /// The same, but somebody else may change it. Only an administrator can
-    /// have allowed that.
+    /// The same, but somebody else may change it.
     Loosened,
     /// A link of any kind, or somebody else's.
     Foreign,
 }
 
+impl Description {
+    /// One name, and leads nowhere else.
+    fn plain(&self) -> bool {
+        !self.reparse_point && (self.directory || self.links == 1)
+    }
+
+    fn plain_file(&self) -> bool {
+        self.plain() && !self.directory
+    }
+}
+
 fn standing(object: &Description) -> Standing {
-    let linked = object.reparse_point || (!object.directory && object.links != 1);
     match owner(&object.descriptor) {
-        Some(owner) if !linked && trusted(owner) => {}
+        Some(owner) if object.plain() && trusted(owner) => {}
         _ => return Standing::Foreign,
     }
     if only_trusted_may_change(&object.descriptor) == Some(true) {
@@ -127,32 +143,99 @@ fn only_trusted_may_change(descriptor: &[u8]) -> Option<bool> {
     Some(true)
 }
 
-/// Where an object was found.
+/// The direct host routes a session made, in the data directory.
+pub(crate) const LEARNED_ROUTES: &str = "learned-routes";
+/// Far more than the routes of one session need.
+const LEARNED_ROUTES_LIMIT: u64 = 1024 * 1024;
+
+/// Where an object was found in the service's directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Place {
-    /// At the data directory's own path.
-    Store,
-    /// The lockdown setting in it.
+    /// The lockdown setting.
     LockdownSetting,
+    /// The record of routes to remove.
+    LearnedRoutes,
     /// Anything else in it, at any depth.
     Inside,
 }
 
-/// Whether the service keeps the object, and closes it to others, rather than
-/// moving it aside.
-///
-/// A loosened directory is kept because everything in it is judged too. A
-/// loosened lockdown setting is kept because its presence is the setting:
-/// without it traffic would be open.
-fn kept(place: Place, object: &Description) -> bool {
+impl Place {
+    fn of(directory: &Path, store: &Path, name: &OsStr) -> Self {
+        // Windows finds a file whatever the case of its name.
+        if directory != store {
+            Self::Inside
+        } else if name.eq_ignore_ascii_case(crate::lockdown::FILE) {
+            Self::LockdownSetting
+        } else if name.eq_ignore_ascii_case(LEARNED_ROUTES) {
+            Self::LearnedRoutes
+        } else {
+            Self::Inside
+        }
+    }
+
+    /// How much of the file is read. One byte more than its reader accepts, so
+    /// that a setting which is too long stays one that cannot be read.
+    fn limit(self) -> u64 {
+        match self {
+            Self::LockdownSetting => crate::lockdown::MAX_BYTES + 1,
+            _ => LEARNED_ROUTES_LIMIT,
+        }
+    }
+
+    /// Whether the content still counts although the file does not stay.
+    ///
+    /// The lockdown setting counts while an administrator owns it: without it
+    /// lockdown would lose the user's choice about local networks. The routes
+    /// count whoever owns the file: their reader is strict, and the worst they
+    /// can do is delete host routes.
+    fn content_counts(self, object: &Description) -> bool {
+        match self {
+            Self::LockdownSetting => object.plain_file() && standing(object) != Standing::Foreign,
+            Self::LearnedRoutes => object.plain_file(),
+            Self::Inside => false,
+        }
+    }
+}
+
+/// What becomes of an object in the service's own directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Keep,
+    /// Its content goes into a new file: a handle opened while others had
+    /// access would still change the old one, whatever its access list says.
+    Renew,
+    MoveAside,
+}
+
+fn fate(place: Place, object: &Description) -> Fate {
+    if standing(object) == Standing::Ours {
+        Fate::Keep
+    } else if place.content_counts(object) {
+        Fate::Renew
+    } else {
+        Fate::MoveAside
+    }
+}
+
+/// What becomes of the object at the data directory's own path at a start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreFate {
+    Keep,
+    /// Moved aside; the content of these files goes into a new directory.
+    Replace(&'static [&'static str]),
+}
+
+/// `known`: the service has had a directory of its own at this path.
+fn store_fate(known: bool, object: &Description) -> StoreFate {
+    if !known || !object.directory || !object.plain() {
+        return StoreFate::Replace(&[]);
+    }
     match standing(object) {
-        Standing::Ours => place != Place::Store || object.directory,
-        Standing::Loosened => match place {
-            Place::Store => object.directory,
-            Place::LockdownSetting => !object.directory,
-            Place::Inside => false,
-        },
-        Standing::Foreign => false,
+        Standing::Ours => StoreFate::Keep,
+        // An administrator let others in.
+        Standing::Loosened => StoreFate::Replace(&[crate::lockdown::FILE, LEARNED_ROUTES]),
+        // An administrator took it, or removed it and somebody else came first.
+        Standing::Foreign => StoreFate::Replace(&[LEARNED_ROUTES]),
     }
 }
 
@@ -161,6 +244,8 @@ fn kept(place: Place, object: &Description) -> bool {
 pub(crate) enum Purpose {
     /// To judge it and close it to others.
     Judge,
+    /// To judge it and read it.
+    Read,
     /// To judge it and rename it. This fails while another program holds it
     /// open without sharing that.
     Move,
@@ -173,7 +258,8 @@ pub(crate) trait Files {
     /// Makes a directory that only LocalSystem and Administrators may enter;
     /// `AlreadyExists` if anything has the name.
     fn create(&self, path: &Path) -> io::Result<()>;
-    /// Opens the object itself, never what a link leads to.
+    /// Opens the object itself, never what a link leads to. An error, not a
+    /// wait, if a program must first answer for an oplock.
     fn open(&self, path: &Path, purpose: Purpose) -> io::Result<Self::Object>;
     fn describe(&self, object: &Self::Object) -> io::Result<Description>;
     /// Leaves access to LocalSystem and Administrators alone. Changes this one
@@ -181,6 +267,11 @@ pub(crate) trait Files {
     fn close_to_others(&self, object: &Self::Object, directory: bool) -> io::Result<()>;
     /// Renames the open object, whatever its path names by now.
     fn rename(&self, object: &Self::Object, to: &Path) -> io::Result<()>;
+    /// At most the first `limit` bytes of the open file.
+    fn read(&self, object: &Self::Object, limit: u64) -> io::Result<Vec<u8>>;
+    /// Makes a new file with this content, in place of any at `path`, in one
+    /// step. Only in the service's own directory.
+    fn replace(&self, path: &Path, content: &[u8]) -> io::Result<()>;
     fn names(&self, directory: &Path) -> io::Result<Vec<OsString>>;
     fn remove_empty(&self, directory: &Path) -> io::Result<()>;
 }
@@ -194,37 +285,76 @@ fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// What was found at one path.
-enum Found {
-    Nothing,
-    KeptDirectory,
-    KeptFile,
-    /// Moved aside, or gone or replaced before it could be.
-    Untrusted,
-}
-
 /// Takes the service's data directory at `store` over, creating it if needed:
 /// afterwards the directory and everything in it is the service's own, and
 /// `moved` lists where anything else went. Fails when the path is replaced
 /// again after [`ATTEMPTS`] moves, or an object cannot be moved.
+///
+/// `known`: the service has had a directory of its own at this path. A foreign
+/// one is moved as a whole, without a look at how much is in it.
 pub(crate) fn take_over(
     files: &impl Files,
+    mut known: bool,
     store: &Path,
     moved: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
+    let mut contents: Vec<(&str, Vec<u8>)> = Vec::new();
     for _ in 0..ATTEMPTS {
         match files.create(store) {
-            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-            _ => {}
+            Ok(()) => {
+                for (name, content) in contents {
+                    files.replace(&store.join(name), &content)?;
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
-        if let Found::KeptDirectory = settle(files, store, store, Place::Store, moved)? {
+        let Some(object) = present(files.open(store, Purpose::Judge))? else {
+            continue;
+        };
+        let fate = store_fate(known, &files.describe(&object)?);
+        let StoreFate::Replace(names) = fate else {
+            files.close_to_others(&object, true)?;
             return settle_contents(files, store, store, moved);
+        };
+        // Two handles: asking for the right to rename at once would fail on the
+        // service's own files while a program reads them.
+        drop(object);
+        if known {
+            contents.clear();
+            for name in names {
+                contents.extend(content(files, store, name)?.map(|content| (*name, content)));
+            }
         }
+        let aside = move_aside(files, store, store, |object| {
+            store_fate(known, object) != StoreFate::Keep
+        })?;
+        // Whatever is there next is somebody else's.
+        known &= aside.is_none();
+        moved.extend(aside);
     }
-    Err(io::Error::new(
+    Err(replaced_again())
+}
+
+fn replaced_again() -> io::Error {
+    io::Error::new(
         io::ErrorKind::PermissionDenied,
         "The MasterVPN data directory keeps being replaced by an untrusted object.",
-    ))
+    )
+}
+
+/// The content of the file `name` in `store`, if there is one that counts.
+fn content(files: &impl Files, store: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let Some(object) = present(files.open(&store.join(name), Purpose::Read))? else {
+        return Ok(None);
+    };
+    let place = Place::of(store, store, name.as_ref());
+    if place.content_counts(&files.describe(&object)?) {
+        files.read(&object, place.limit()).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// What "Restore networking" may clean up at `store`.
@@ -233,49 +363,81 @@ pub(crate) enum Remains {
     /// The service's directory. An error if something in it is not the
     /// service's and could not be moved aside.
     Ours(io::Result<()>),
-    /// Nothing of the service's: the path is free, or held something foreign.
-    /// An error if that is still there.
-    Nothing(io::Result<()>),
+    /// No directory of the service's: the path is free, or held something
+    /// foreign.
+    Nothing {
+        /// An error if that is still there.
+        moved: io::Result<()>,
+        /// The routes recorded in a directory the service once had. An error if
+        /// they could not be read; it is then still there.
+        routes: io::Result<Option<Vec<u8>>>,
+    },
 }
 
-/// The same for "Restore networking": creates nothing, and always answers.
-pub(crate) fn inspect(files: &impl Files, store: &Path, moved: &mut Vec<PathBuf>) -> Remains {
-    match settle(files, store, store, Place::Store, moved) {
-        Ok(Found::KeptDirectory) => Remains::Ours(settle_contents(files, store, store, moved)),
-        Ok(_) => Remains::Nothing(Ok(())),
-        // Only something foreign keeps LocalSystem and administrators out.
-        Err(error) => Remains::Nothing(Err(error)),
-    }
-}
-
-/// Closes the object at `path` to others if it is the service's; otherwise
-/// moves it aside.
-fn settle(
+/// The same for "Restore networking": creates no directory. One that an
+/// administrator let others into stays, as its files are only removed.
+pub(crate) fn inspect(
     files: &impl Files,
+    known: bool,
     store: &Path,
-    path: &Path,
-    place: Place,
     moved: &mut Vec<PathBuf>,
-) -> io::Result<Found> {
-    let Some(object) = present(files.open(path, Purpose::Judge))? else {
-        return Ok(Found::Nothing);
+) -> Remains {
+    let ours = |object: &Description| {
+        object.directory
+            && match standing(object) {
+                Standing::Ours => true,
+                Standing::Loosened => known,
+                Standing::Foreign => false,
+            }
     };
-    let description = files.describe(&object)?;
-    if kept(place, &description) {
-        files.close_to_others(&object, description.directory)?;
-        return Ok(if description.directory {
-            Found::KeptDirectory
-        } else {
-            Found::KeptFile
-        });
+    let nothing = |moved| Remains::Nothing {
+        moved,
+        routes: Ok(None),
+    };
+    let judged = present(files.open(store, Purpose::Judge)).and_then(|object| {
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        let description = files.describe(&object)?;
+        if ours(&description) {
+            files.close_to_others(&object, true)?;
+        }
+        Ok(Some(description))
+    });
+    let description = match judged {
+        Ok(Some(description)) => description,
+        Ok(None) => return nothing(Ok(())),
+        // Something foreign, or a program that holds it with an oplock. The
+        // service's own directory may be behind it if there was one.
+        Err(error) if known => {
+            return Remains::Nothing {
+                moved: Ok(()),
+                routes: Err(error),
+            };
+        }
+        Err(error) => return nothing(Err(error)),
+    };
+    if ours(&description) {
+        return Remains::Ours(settle_contents(files, store, store, moved));
     }
-    // Two handles: asking for the right to rename at once would fail on the
-    // service's own files while a program reads them.
-    drop(object);
-    moved.extend(move_aside(files, store, path, place)?);
-    Ok(Found::Untrusted)
+    let routes = match store_fate(known, &description) {
+        StoreFate::Replace([]) | StoreFate::Keep => Ok(None),
+        StoreFate::Replace(_) => content(files, store, LEARNED_ROUTES),
+    };
+    if routes.is_err() {
+        return Remains::Nothing {
+            moved: Ok(()),
+            routes,
+        };
+    }
+    let aside = move_aside(files, store, store, |object| !ours(object));
+    Remains::Nothing {
+        moved: aside.map(|aside| moved.extend(aside)),
+        routes,
+    }
 }
 
+/// Makes everything in a directory of the service's own the service's.
 fn settle_contents(
     files: &impl Files,
     store: &Path,
@@ -283,22 +445,58 @@ fn settle_contents(
     moved: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
     for name in files.names(directory)? {
-        let path = directory.join(&name);
-        let place = if directory == store && is_lockdown_setting(&name) {
-            Place::LockdownSetting
-        } else {
-            Place::Inside
-        };
-        if let Found::KeptDirectory = settle(files, store, &path, place, moved)? {
-            settle_contents(files, store, &path, moved)?;
-        }
+        let place = Place::of(directory, store, &name);
+        settle(files, store, &directory.join(name), place, moved)?;
     }
     Ok(())
 }
 
-/// Windows finds the file whatever the case of its name.
-fn is_lockdown_setting(name: &OsStr) -> bool {
-    name.eq_ignore_ascii_case(crate::lockdown::FILE)
+fn settle(
+    files: &impl Files,
+    store: &Path,
+    path: &Path,
+    place: Place,
+    moved: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    for _ in 0..ATTEMPTS {
+        let Some(object) = present(files.open(path, Purpose::Judge))? else {
+            return Ok(());
+        };
+        let description = files.describe(&object)?;
+        match fate(place, &description) {
+            Fate::Keep => {
+                files.close_to_others(&object, description.directory)?;
+                return if description.directory {
+                    settle_contents(files, store, path, moved)
+                } else {
+                    Ok(())
+                };
+            }
+            Fate::Renew => {
+                drop(object);
+                let Some(object) = present(files.open(path, Purpose::Read))? else {
+                    return Ok(());
+                };
+                // Judged again: the path may name another object by now.
+                if place.content_counts(&files.describe(&object)?) {
+                    let content = files.read(&object, place.limit())?;
+                    drop(object);
+                    return files.replace(path, &content);
+                }
+            }
+            Fate::MoveAside => {
+                drop(object);
+                let aside = move_aside(files, store, path, |object| {
+                    fate(place, object) == Fate::MoveAside
+                })?;
+                if aside.is_some() {
+                    moved.extend(aside);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(replaced_again())
 }
 
 /// Moves the object at `path` into a new directory beside `store` that only
@@ -309,13 +507,13 @@ fn move_aside(
     files: &impl Files,
     store: &Path,
     path: &Path,
-    place: Place,
+    goes: impl Fn(&Description) -> bool,
 ) -> io::Result<Option<PathBuf>> {
     let Some(object) = present(files.open(path, Purpose::Move))? else {
         return Ok(None);
     };
     // Judged again: the path may name another object by now.
-    if kept(place, &files.describe(&object)?) {
+    if !goes(&files.describe(&object)?) {
         return Ok(None);
     }
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
@@ -327,23 +525,6 @@ fn move_aside(
         return Err(error);
     }
     Ok(Some(target))
-}
-
-/// One step of "Restore networking", with its name for an error.
-pub(crate) type Step<'a> = (&'static str, Box<dyn FnOnce() -> io::Result<()> + 'a>);
-
-/// Runs every step, also after one failed: no state of one thing may keep
-/// another from being released. Names each step that failed.
-pub(crate) fn run_all(steps: Vec<Step<'_>>) -> io::Result<()> {
-    let failed: Vec<String> = steps
-        .into_iter()
-        .filter_map(|(name, step)| step().err().map(|error| format!("{name}: {error}")))
-        .collect();
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(io::Error::other(failed.join("; ")))
-    }
 }
 
 #[cfg(test)]

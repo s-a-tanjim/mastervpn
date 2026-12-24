@@ -25,7 +25,10 @@ mod startup;
 pub const MAINTENANCE_PROTOCOL: u32 = startup::MAINTENANCE_PROTOCOL;
 
 pub use crate::unix_socket::require_root;
-use crate::{slots::Slots, unix_socket::validate_directory};
+use crate::{
+    slots::{Rank, Slots},
+    unix_socket::validate_directory,
+};
 
 pub async fn serve(controller: Controller) -> io::Result<()> {
     Runtime::new()?.serve(controller).await
@@ -90,7 +93,7 @@ async fn serve_locked(controller: Controller) -> io::Result<()> {
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
+                let Some(slot) = slots.take(peer.uid, Rank::of_user(peer.uid)) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;

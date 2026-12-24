@@ -169,18 +169,70 @@ fn a_descriptor_cut_short_anywhere_is_never_trusted() {
     }
 }
 
+fn junction() -> Description {
+    Description {
+        reparse_point: true,
+        ..directory(closed())
+    }
+}
+
 #[test]
-fn a_loosened_lockdown_setting_is_kept_and_other_files_are_not() {
-    assert!(kept(Place::LockdownSetting, &file(loosened())));
-    assert!(!kept(Place::LockdownSetting, &directory(loosened())));
-    assert!(!kept(Place::LockdownSetting, &file(locked())));
-    assert!(!kept(Place::Inside, &file(loosened())));
-    assert!(!kept(Place::Inside, &directory(loosened())));
-    // Everything in it is judged too.
-    assert!(kept(Place::Store, &directory(loosened())));
-    // A file where the directory belongs, whoever's it is.
-    assert!(!kept(Place::Store, &file(closed())));
-    assert!(!kept(Place::Store, &directory(locked())));
+fn what_becomes_of_each_object_in_the_store() {
+    use Fate::{Keep, MoveAside, Renew};
+    use Place::{Inside, LearnedRoutes, LockdownSetting};
+    let hard_link = || Description {
+        links: 2,
+        ..file(closed())
+    };
+    for (object, setting, routes, other) in [
+        (file(closed()), Keep, Keep, Keep),
+        (directory(closed()), Keep, Keep, Keep),
+        (file(loosened()), Renew, Renew, MoveAside),
+        (directory(loosened()), MoveAside, MoveAside, MoveAside),
+        // The routes count whoever owns the file.
+        (file(locked()), MoveAside, Renew, MoveAside),
+        (directory(locked()), MoveAside, MoveAside, MoveAside),
+        (hard_link(), MoveAside, MoveAside, MoveAside),
+        (junction(), MoveAside, MoveAside, MoveAside),
+    ] {
+        assert_eq!(fate(LockdownSetting, &object), setting);
+        assert_eq!(fate(LearnedRoutes, &object), routes);
+        assert_eq!(fate(Inside, &object), other);
+    }
+}
+
+#[test]
+fn what_becomes_of_the_store_before_and_after_it_is_known() {
+    use StoreFate::{Keep, Replace};
+    let nothing = Replace(&[]);
+    for (object, known) in [
+        (directory(closed()), Keep),
+        (
+            directory(loosened()),
+            Replace(&["lockdown.json", LEARNED_ROUTES]),
+        ),
+        (directory(locked()), Replace(&[LEARNED_ROUTES])),
+        // A file where the directory belongs, whoever's it is, and a link.
+        (file(closed()), nothing),
+        (file(locked()), nothing),
+        (junction(), nothing),
+    ] {
+        assert_eq!(store_fate(true, &object), known);
+        // Before the first start, and after an upgrade from a release that
+        // remembered nothing: not even a closed one, which whoever closed it
+        // may still hold open.
+        assert_eq!(store_fate(false, &object), nothing);
+    }
+}
+
+#[test]
+fn the_names_with_a_place_of_their_own_are_found_in_any_case_at_the_top_alone() {
+    let store = store();
+    let place = |directory: &Path, name: &str| Place::of(directory, &store, name.as_ref());
+    assert_eq!(place(&store, "Lockdown.JSON"), Place::LockdownSetting);
+    assert_eq!(place(&store, "Learned-Routes"), Place::LearnedRoutes);
+    assert_eq!(place(&store, "session.json"), Place::Inside);
+    assert_eq!(place(&store.join("ras"), "lockdown.json"), Place::Inside);
 }
 
 struct Node {
@@ -203,6 +255,8 @@ struct Disk {
     swap: RefCell<Option<(PathBuf, Node)>>,
     /// Somebody plants a directory whenever the store's path is free.
     replanted: bool,
+    /// The directories whose entries were asked for.
+    listed: RefCell<Vec<PathBuf>>,
 }
 
 fn store() -> PathBuf {
@@ -362,8 +416,27 @@ impl Files for Disk {
         Ok(())
     }
 
+    fn read(&self, object: &usize, limit: u64) -> io::Result<Vec<u8>> {
+        self.call()?;
+        let nodes = self.nodes.borrow();
+        assert!(!nodes[*object].description.reparse_point);
+        let text = nodes[*object].text.as_bytes();
+        Ok(text[..text.len().min(limit as usize)].to_vec())
+    }
+
+    fn replace(&self, path: &Path, content: &[u8]) -> io::Result<()> {
+        self.call()?;
+        let holder = self.paths.borrow()[&store()];
+        let holder = standing(&self.nodes.borrow()[holder].description);
+        assert_eq!(holder, Standing::Ours, "wrote into a foreign directory");
+        let text = String::from_utf8(content.to_vec()).unwrap().leak();
+        self.put(path, plain(file(closed()), text));
+        Ok(())
+    }
+
     fn names(&self, directory: &Path) -> io::Result<Vec<OsString>> {
         self.call()?;
+        self.listed.borrow_mut().push(directory.to_owned());
         Ok(self
             .paths
             .borrow()
@@ -379,9 +452,14 @@ impl Files for Disk {
     }
 }
 
+/// A start after the service has had a directory of its own.
 fn taken_over(disk: &Disk) -> io::Result<Vec<PathBuf>> {
+    start(disk, true)
+}
+
+fn start(disk: &Disk, known: bool) -> io::Result<Vec<PathBuf>> {
     let mut moved = Vec::new();
-    take_over(disk, &store(), &mut moved).map(|()| moved)
+    take_over(disk, known, &store(), &mut moved).map(|()| moved)
 }
 
 /// What an ordinary user can plant before the service ever ran.
@@ -418,7 +496,7 @@ fn used() -> Disk {
 #[test]
 fn a_first_start_creates_the_directory_and_later_ones_leave_it() {
     let disk = Disk::default();
-    assert!(taken_over(&disk).unwrap().is_empty());
+    assert!(start(&disk, false).unwrap().is_empty());
     assert!(disk.is_ours());
     let disk = used();
     let before = disk.texts(Path::new("/"));
@@ -446,23 +524,36 @@ fn an_empty_locked_directory_is_moved_into_one_only_administrators_enter() {
 
 #[test]
 fn nothing_of_a_planted_store_is_kept() {
-    let files_and_links = [
-        file(locked()),
-        file(closed()),
-        Description {
-            reparse_point: true,
-            ..directory(closed())
-        },
-    ];
-    for object in files_and_links {
-        let disk = Disk::with([("", object, "planted")]);
-        assert_eq!(taken_over(&disk).unwrap().len(), 1);
+    for known in [false, true] {
+        for object in [file(locked()), file(closed()), junction()] {
+            let disk = Disk::with([("", object, "planted")]);
+            assert_eq!(start(&disk, known).unwrap().len(), 1);
+            assert!(disk.is_ours() && disk.texts(&store()).is_empty());
+        }
+        let disk = planted();
+        assert_eq!(start(&disk, known).unwrap().len(), 1);
         assert!(disk.is_ours() && disk.texts(&store()).is_empty());
+        assert_eq!(disk.all_texts(), ["planted phonebook", "planted setting"]);
+        // Moved as a whole, however much is in it.
+        assert!(disk.listed.borrow().is_empty());
     }
-    let disk = planted();
-    assert_eq!(taken_over(&disk).unwrap().len(), 1);
-    assert!(disk.is_ours() && disk.texts(&store()).is_empty());
-    assert_eq!(disk.all_texts(), ["planted phonebook", "planted setting"]);
+}
+
+/// An administrator's directory that a user may rename, with files they may
+/// write; or one they could close as well, and hold open.
+#[test]
+fn before_the_first_start_an_administrators_directory_counts_for_nothing() {
+    for access in [loosened, closed] {
+        let disk = Disk::with([
+            ("", directory(access()), ""),
+            ("lockdown.json", file(access()), "planted setting"),
+            ("learned-routes", file(access()), "planted routes"),
+        ]);
+        let moved = start(&disk, false).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(disk.is_ours() && disk.texts(&store()).is_empty());
+        assert_eq!(disk.texts(&moved[0]).len(), 2);
+    }
 }
 
 #[test]
@@ -489,20 +580,156 @@ fn a_foreign_phonebook_deep_inside_is_found() {
     assert!(disk.is_ours());
 }
 
-/// An administrator let a user in: traffic must not open for it.
-#[test]
-fn a_loosened_store_keeps_its_lockdown_setting() {
-    let disk = Disk::with([
+/// Finding: an administrator let a user in, who still has the old objects open.
+fn let_in() -> Disk {
+    Disk::with([
         ("", directory(loosened()), ""),
-        ("Lockdown.json", file(loosened()), "our setting"),
+        ("lockdown.json", file(loosened()), "our setting"),
+        ("learned-routes", file(locked()), "our routes"),
         ("session.json", file(loosened()), "perhaps changed"),
+    ])
+}
+
+#[test]
+fn a_loosened_store_becomes_a_new_one_with_the_setting_and_the_routes() {
+    let disk = let_in();
+    let old = disk.paths.borrow().clone();
+    let moved = taken_over(&disk).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert!(disk.is_ours());
+    let kept = disk.texts(&store());
+    assert_eq!(
+        kept,
+        [
+            ("learned-routes".to_owned(), "our routes"),
+            ("lockdown.json".to_owned(), "our setting"),
+        ]
+    );
+    // What the old objects are changed to through open handles, nobody reads.
+    for node in old.values() {
+        disk.nodes.borrow_mut()[*node].text = "changed later";
+    }
+    assert!(taken_over(&disk).unwrap().is_empty());
+    assert_eq!(disk.texts(&store()), kept);
+}
+
+/// The store's own access list is as it should be; the files' are not.
+#[test]
+fn a_loosened_file_that_counts_becomes_a_new_one() {
+    let disk = Disk::with([
+        ("", directory(closed()), ""),
+        ("Lockdown.json", file(loosened()), "our setting"),
+        ("learned-routes", file(loosened()), "our routes"),
     ]);
-    assert_eq!(taken_over(&disk).unwrap().len(), 1);
+    let old = disk.paths.borrow().clone();
+    assert!(taken_over(&disk).unwrap().is_empty());
+    for path in [
+        store().join("Lockdown.json"),
+        store().join("learned-routes"),
+    ] {
+        let new = disk.paths.borrow()[&path];
+        assert_ne!(new, old[&path]);
+        disk.nodes.borrow_mut()[old[&path]].text = "changed later";
+    }
     assert!(disk.is_ours());
     assert_eq!(
         disk.texts(&store()),
-        [("Lockdown.json".to_owned(), "our setting")]
+        [
+            ("Lockdown.json".to_owned(), "our setting"),
+            ("learned-routes".to_owned(), "our routes"),
+        ]
     );
+}
+
+/// Then the registry says on, and there is no setting: that blocks
+/// (`lockdown::at_start`).
+#[test]
+fn a_setting_or_store_that_somebody_else_owns_is_moved_and_its_routes_stay() {
+    let taken_setting = Disk::with([
+        ("", directory(closed()), ""),
+        ("lockdown.json", file(locked()), "taken setting"),
+        ("learned-routes", file(locked()), "our routes"),
+    ]);
+    let taken_store = Disk::with([
+        ("", directory(locked()), ""),
+        ("lockdown.json", file(locked()), "taken setting"),
+        ("learned-routes", file(locked()), "our routes"),
+    ]);
+    // A user who was let in replaced it.
+    let planted_setting = Disk::with([
+        ("", directory(loosened()), ""),
+        ("lockdown.json", file(locked()), "taken setting"),
+        ("learned-routes", file(loosened()), "our routes"),
+    ]);
+    for disk in [taken_setting, taken_store, planted_setting] {
+        assert_eq!(taken_over(&disk).unwrap().len(), 1);
+        assert!(disk.is_ours());
+        assert_eq!(
+            disk.texts(&store()),
+            [("learned-routes".to_owned(), "our routes")]
+        );
+    }
+}
+
+/// A setting that is too long to be one must not become one by being cut.
+#[test]
+fn a_setting_that_is_too_long_stays_too_long() {
+    let long = " ".repeat(2 * crate::lockdown::MAX_BYTES as usize).leak();
+    let disk = Disk::with([
+        ("", directory(loosened()), ""),
+        ("lockdown.json", file(loosened()), long),
+    ]);
+    taken_over(&disk).unwrap();
+    let length = disk.texts(&store())[0].1.len() as u64;
+    assert_eq!(length, crate::lockdown::MAX_BYTES + 1);
+}
+
+/// Each start that fails leaves the old setting where it was or none, which
+/// blocks while the registry says on; never another one. A next start ends well.
+#[test]
+fn a_failure_at_every_step_of_a_renewal_never_leaves_another_setting() {
+    let one_file = || {
+        Disk::with([
+            ("", directory(closed()), ""),
+            ("lockdown.json", file(loosened()), "our setting"),
+            ("learned-routes", file(loosened()), "our routes"),
+        ])
+    };
+    for make in [let_in, one_file] {
+        let mut lost = 0;
+        for call in 0.. {
+            let mut disk = make();
+            disk.fails = Some(call);
+            if taken_over(&disk).is_ok() {
+                assert!(call > 5, "{call}");
+                break;
+            }
+            // Nowhere on the disk is it gone.
+            assert!(disk.all_texts().contains(&"our setting"), "call {call}");
+            disk.fails = None;
+            taken_over(&disk).unwrap();
+            assert!(disk.is_ours(), "call {call}");
+            let texts = disk.texts(&store());
+            let setting = texts.iter().find(|(name, _)| name == "lockdown.json");
+            match setting {
+                Some((_, text)) => assert_eq!(*text, "our setting"),
+                None => lost += 1,
+            }
+        }
+        // Only when the new directory was made and could not be written to, or
+        // the old one was moved and the new one could not be made.
+        assert!(lost <= 3, "{lost}");
+    }
+}
+
+/// The old directory went, and a user was faster than the service.
+#[test]
+fn what_is_planted_during_a_renewal_is_not_read() {
+    let mut disk = let_in();
+    disk.replanted = true;
+    // Planted again each time: given up, with nothing of the planted one kept.
+    assert!(taken_over(&disk).is_err());
+    assert!(disk.listed.borrow().is_empty());
 }
 
 /// What an ordinary user can add to a closed store is nothing; whatever they
@@ -609,15 +836,29 @@ fn an_open_file_of_ours_does_not_stop_a_start() {
 }
 
 fn inspected(disk: &Disk) -> (Remains, usize) {
+    inspected_as(disk, true)
+}
+
+fn inspected_as(disk: &Disk, known: bool) -> (Remains, usize) {
     let mut moved = Vec::new();
-    let remains = inspect(disk, &store(), &mut moved);
+    let remains = inspect(disk, known, &store(), &mut moved);
     (remains, moved.len())
+}
+
+fn holds_nothing(remains: &Remains) -> bool {
+    matches!(
+        remains,
+        Remains::Nothing {
+            moved: Ok(()),
+            routes: Ok(None)
+        }
+    )
 }
 
 #[test]
 fn restore_answers_for_every_state_of_the_store() {
     let (remains, moved) = inspected(&Disk::default());
-    assert!(matches!(remains, Remains::Nothing(Ok(()))) && moved == 0);
+    assert!(holds_nothing(&remains) && moved == 0);
 
     let disk = used();
     let (remains, moved) = inspected(&disk);
@@ -634,17 +875,13 @@ fn restore_answers_for_every_state_of_the_store() {
     assert!(matches!(remains, Remains::Ours(Ok(()))) && moved == 0);
     assert!(disk.is_ours());
 
-    let junction = Description {
-        reparse_point: true,
-        ..directory(locked())
-    };
     for disk in [
         planted(),
         Disk::with([("", file(locked()), "a file")]),
-        Disk::with([("", junction, "a junction")]),
+        Disk::with([("", junction(), "a junction")]),
     ] {
         let (remains, moved) = inspected(&disk);
-        assert!(matches!(remains, Remains::Nothing(Ok(()))) && moved == 1);
+        assert!(holds_nothing(&remains) && moved == 1);
         assert!(!disk.paths.borrow().contains_key(&store()));
     }
 
@@ -656,7 +893,7 @@ fn restore_answers_for_every_state_of_the_store() {
     let disk = planted();
     disk.nodes.borrow_mut()[0].held = true;
     let (remains, _) = inspected(&disk);
-    assert!(matches!(remains, Remains::Nothing(Err(_))));
+    assert!(matches!(remains, Remains::Nothing { moved: Err(_), .. }));
     let disk = accepted_with_planted_children();
     disk.nodes.borrow_mut()[1].held = true;
     let (remains, _) = inspected(&disk);
@@ -664,29 +901,45 @@ fn restore_answers_for_every_state_of_the_store() {
 }
 
 #[test]
-fn restore_runs_every_step_and_names_those_that_failed() {
-    let ran = Cell::new(0);
-    let step = |name, works: bool| -> Step<'_> {
-        let ran = &ran;
-        (
-            name,
-            Box::new(move || {
-                ran.set(ran.get() + 1);
-                if works {
-                    Ok(())
-                } else {
-                    Err(io::Error::other("refused"))
-                }
-            }),
-        )
+fn restore_finds_the_routes_of_a_store_that_others_were_let_into_or_took() {
+    let disk = let_in();
+    let (remains, _) = inspected(&disk);
+    assert!(matches!(remains, Remains::Ours(Ok(()))));
+    assert!(disk.is_ours());
+    let kept = disk.texts(&store());
+    assert!(kept.contains(&("learned-routes".to_owned(), "our routes")));
+
+    let taken = || {
+        Disk::with([
+            ("", directory(locked()), ""),
+            ("learned-routes", file(locked()), "our routes"),
+        ])
     };
-    let error = run_all(vec![
-        step("first", false),
-        step("second", true),
-        step("third", false),
-    ])
-    .unwrap_err();
-    assert_eq!(ran.get(), 3);
-    assert_eq!(error.to_string(), "first: refused; third: refused");
-    run_all(vec![step("only", true)]).unwrap();
+    let (remains, moved) = inspected(&taken());
+    assert!(matches!(
+        remains,
+        Remains::Nothing { moved: Ok(()), routes: Ok(Some(routes)) } if routes == b"our routes"
+    ));
+    assert_eq!(moved, 1);
+    // Never the service's: planted.
+    for disk in [taken(), let_in()] {
+        let (remains, moved) = inspected_as(&disk, false);
+        assert!(holds_nothing(&remains) && moved == 1);
+    }
+    // Not read: it stays for another try, and that is no success.
+    let mut disk = taken();
+    disk.fails = Some(3);
+    let (remains, moved) = inspected(&disk);
+    assert!(matches!(remains, Remains::Nothing { routes: Err(_), .. }) && moved == 0);
+}
+
+#[test]
+fn restore_always_answers_whichever_call_fails() {
+    for make in [planted, accepted_with_planted_children, used, let_in] {
+        for call in 0..60 {
+            let mut disk = make();
+            disk.fails = Some(call);
+            inspected(&disk);
+        }
+    }
 }

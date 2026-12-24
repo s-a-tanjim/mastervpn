@@ -30,6 +30,7 @@ PRODUCT = "MasterVPN"
 REFUSAL = "Disconnect MasterVPN before installing or updating it."
 NEXT_VERSION = "0.2.99"
 LOGS = Path(r"C:\py\msi-logs")
+RECORD = r"SOFTWARE\MasterVPN Service"
 
 
 def load_smoke():
@@ -78,6 +79,15 @@ def session_flag():
             return True
     except OSError:
         return False
+
+
+def service_record():
+    """What the service remembers beside its data directory: the names of the facts that hold."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RECORD, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            return sorted(winreg.EnumValue(key, index)[0] for index in range(winreg.QueryInfoKey(key)[1]))
+    except FileNotFoundError:
+        return []
 
 
 def event_source():
@@ -168,6 +178,7 @@ def removed():
     expect(service() is None, f"the service remains: {service()}")
     expect(not session_flag(), "SessionActive remains")
     expect(event_source() is None, "the Event Log source remains")
+    expect(not service_record(), f"the service's record remains: {service_record()}")
     left = smoke.leftovers() + openconnect_left()
     adapter = smoke.powershell("Get-NetAdapter -IncludeHidden -Name 'MasterVPN' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
     if adapter:

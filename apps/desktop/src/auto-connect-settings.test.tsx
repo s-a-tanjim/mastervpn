@@ -69,6 +69,7 @@ const on = {
   allowLan: true,
   pausedSeconds: null,
   enforced: true,
+  settingLost: false,
 };
 
 describe("auto-connect settings", () => {

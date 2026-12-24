@@ -24,6 +24,7 @@ use crate::names::{
     host_routes::{Step, plan},
     state::{DirectServer, DomainState, GuardSets},
 };
+use crate::store_windows::LEARNED_ROUTES;
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
@@ -48,9 +49,6 @@ use windows_sys::Win32::{
 /// The forwarder's address, inside
 /// [`FORWARDER_RANGE`](crate::names::state::FORWARDER_RANGE), as on macOS.
 pub(super) const LISTEN: Ipv4Addr = Ipv4Addr::new(127, 77, 77, 53);
-
-/// Direct host routes, recorded so a restarted service removes them.
-const LEARNED_ROUTES: &str = "learned-routes";
 
 /// At most this many of this computer's own DNS servers, as on Linux.
 const MAX_SERVERS: usize = 16;
@@ -724,9 +722,17 @@ fn record(directory: &Path, routes: &[HostRoute]) -> io::Result<()> {
 }
 
 fn recorded(directory: &Path) -> Vec<HostRoute> {
-    std::fs::read_to_string(directory.join(LEARNED_ROUTES))
-        .map(|text| text.lines().filter_map(parse_route).collect())
+    std::fs::read(directory.join(LEARNED_ROUTES))
+        .map(|record| parse_routes(&record))
         .unwrap_or_default()
+}
+
+/// Lines that are not understood are left out.
+fn parse_routes(record: &[u8]) -> Vec<HostRoute> {
+    String::from_utf8_lossy(record)
+        .lines()
+        .filter_map(parse_route)
+        .collect()
 }
 
 fn parse_route(line: &str) -> Option<HostRoute> {
@@ -744,10 +750,17 @@ fn parse_route(line: &str) -> Option<HostRoute> {
 /// Removing what is already gone is success.
 pub(super) fn remove_owned(directory: &Path) -> io::Result<()> {
     super::name_rules::remove()?;
-    for route in recorded(directory) {
-        net::delete_host_route(&route)?;
-    }
+    delete_routes(&recorded(directory))?;
     record(directory, &[])
+}
+
+/// Removes the direct routes that the content of a record lists.
+pub(super) fn remove_recorded(record: &[u8]) -> io::Result<()> {
+    delete_routes(&parse_routes(record))
+}
+
+fn delete_routes(routes: &[HostRoute]) -> io::Result<()> {
+    routes.iter().try_for_each(net::delete_host_route)
 }
 
 #[cfg(test)]

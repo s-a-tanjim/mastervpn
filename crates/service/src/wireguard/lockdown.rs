@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     clock::boot_time,
-    lockdown::{self as setting, Pause, Settings, next_check},
+    lockdown::{self as setting, Pause, Published, Settings, next_check},
 };
 use mastervpn_core::model::{LockdownStatus, MAX_LOCKDOWN_PAUSE_SECONDS};
 use std::{
@@ -52,13 +52,6 @@ struct State {
     /// The policy could not be built, so everything is blocked: no pause or
     /// session passes, whatever was asked.
     blocking_all: bool,
-}
-
-#[derive(Clone, Copy)]
-struct Published {
-    settings: Option<Settings>,
-    pause: Option<Pause>,
-    enforced: bool,
 }
 
 fn guard() -> StandingGuard<LinuxNft> {
@@ -185,6 +178,7 @@ impl State {
                 // A pause the fallback does not let through is not reported.
                 pause: self.pause.filter(|_| !self.blocking_all),
                 enforced: self.enforced,
+                setting_lost: false,
             });
         }
     }
@@ -268,19 +262,7 @@ async fn maintain() {
 /// The current setting and guard, `None` when lockdown is not enforced by
 /// this controller (lab controllers).
 pub(crate) fn status() -> Option<LockdownStatus> {
-    let published = (*PUBLISHED.lock().ok()?)?;
-    let paused_seconds = published
-        .settings
-        .and(published.pause)
-        .and_then(|pause| pause.seconds_left(boot_time()));
-    Some(LockdownStatus {
-        enabled: published.settings.is_some(),
-        allow_lan: published
-            .settings
-            .is_some_and(|settings| settings.allow_lan),
-        paused_seconds,
-        enforced: published.enforced,
-    })
+    Some((*PUBLISHED.lock().ok()?)?.status(boot_time()))
 }
 
 /// Whether the setting is on: server names are then looked up by the

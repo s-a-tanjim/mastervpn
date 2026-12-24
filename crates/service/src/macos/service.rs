@@ -12,7 +12,7 @@ use crate::{
     Controller, SHARED_OWNER,
     executor::Executor,
     session_journal::{Journal, Record, Startup},
-    slots::Slots,
+    slots::{Rank, Slots},
     unix_socket::{bind, require_root, validate_directory},
 };
 use mastervpn_core::{connection::ConnectionManager, model::Protocol};
@@ -128,7 +128,7 @@ async fn serve(controller: Controller, listener: UnixListener) -> io::Result<()>
                     pid: credentials.pid().and_then(|pid| u32::try_from(pid).ok()),
                 };
                 if !controller.permits(peer.uid) { continue; }
-                let Some(slot) = slots.take(peer.uid, peer.uid == 0) else { continue };
+                let Some(slot) = slots.take(peer.uid, Rank::of_user(peer.uid)) else { continue };
                 let controller = controller.clone();
                 tasks.spawn(async move {
                     let _slot = slot;

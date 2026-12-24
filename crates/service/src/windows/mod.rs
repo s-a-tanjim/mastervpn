@@ -55,6 +55,7 @@ mod openvpn_engine;
 mod other_vpns;
 mod pipe;
 mod ras;
+mod record;
 mod registry;
 mod remote;
 pub mod service;
@@ -66,9 +67,10 @@ mod wintun;
 mod wireguard_nt;
 
 use crate::{
-    log_warn,
-    store_windows::{Remains, Step, run_all},
+    restore_windows::{self, Computer, Trace},
+    store_windows::Remains,
 };
+use std::{io, thread::JoinHandle, time::Duration};
 
 pub(crate) use names::bind_to_index;
 pub use openvpn::OpenVpnConfiguration;
@@ -79,85 +81,76 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
     net::interface_addresses(&[tunnel::ADAPTER_GUID, openvpn::ADAPTER_GUID])
 }
 
+/// The longest one step of "Restore networking" may take. Hanging up and the
+/// filtering engine have shorter limits of their own; this one is for calls on
+/// files that another user can delay.
+const RESTORE_STEP_LIMIT: Duration = Duration::from_secs(30);
+
 /// "Restore networking": hangs up MasterVPN's IKEv2, L2TP, PPTP or SSTP
 /// connection, removes its phonebook and hosts pin, every MasterVPN filter and
-/// name rule, the journal and the lockdown setting. For administrators and the
-/// uninstaller, with the service stopped; touches nothing else.
+/// name rule, the journal, the lockdown setting and what the service
+/// remembers. For administrators and the uninstaller, with the service stopped;
+/// touches nothing else.
 ///
-/// The filters go whatever the state of the data directory, and every step is
-/// tried even after one failed.
-pub fn restore_networking() -> std::io::Result<()> {
-    // First: a connection keeps its phonebook open. It ends after its permits,
-    // and if those stay, they go with the rest of the filters below.
-    if let Err(error) = or_no_engine(wfp::revoke_left()) {
-        log_warn!(
-            "service",
-            "The permits on tunnels could not be withdrawn first: {error}"
-        );
+/// The filters go before anything touches the data directory, and every step
+/// is tried even after one failed ([`restore_windows`]).
+pub fn restore_networking() -> io::Result<()> {
+    restore_windows::restore(ThisComputer, RESTORE_STEP_LIMIT)
+}
+
+struct ThisComputer;
+
+impl Computer for ThisComputer {
+    fn withdraw_permits(&self) -> io::Result<()> {
+        or_no_engine(wfp::revoke_left())
     }
-    let hung_up = remote::hang_up();
-    // Only what is certainly the service's is cleaned up. Something foreign
-    // that cannot be moved holds nothing of ours, so it is no failure here.
-    let (ours, settled) = match store::inspect() {
-        Ok(Remains::Ours(settled)) => (true, settled),
-        Ok(Remains::Nothing(settled)) => {
-            if let Err(error) = settled {
-                log_warn!(
-                    "service",
-                    "The data directory is not the service's and stays: {error}"
-                );
-            }
-            (false, Ok(()))
+
+    fn hang_up(&self) -> io::Result<()> {
+        remote::hang_up()
+    }
+
+    fn inspect_store(&self) -> io::Result<Remains> {
+        store::inspect()
+    }
+
+    fn remove(&self, trace: Trace) -> io::Result<()> {
+        let directory = store::directory_path();
+        match trace {
+            Trace::Filters => remove_filters(),
+            Trace::NameRules => name_rules::remove(),
+            Trace::HostsPin => ras::unpin_hosts(),
+            Trace::Lockdown => record::set(record::Fact::Lockdown, false),
+            Trace::LockdownSetting => crate::lockdown::clear(&directory),
+            Trace::Journal => store::Journal::in_directory(&directory).clear(),
+            Trace::Phonebook => ras::delete_phonebook(&ras::phonebook()),
+            Trace::LearnedRoutes => names::remove_owned(&directory),
+            Trace::SessionFlag => store::set_session_flag(false),
+            Trace::Record => record::forget(),
         }
-        Err(error) => (false, Err(error)),
-    };
-    // Something foreign may lead anywhere; what follows links keeps out then.
-    let all_ours = ours && settled.is_ok();
-    let directory = store::directory_path();
-    let mut steps: Vec<Step<'_>> = vec![
-        ("remote access connection", Box::new(|| hung_up)),
-        ("traffic filters", Box::new(remove_filters)),
-        ("name rules", Box::new(name_rules::remove)),
-        ("hosts file", Box::new(ras::unpin_hosts)),
-        ("data directory", Box::new(|| settled)),
-    ];
-    if ours {
-        steps.push((
-            "lockdown setting",
-            Box::new(|| crate::lockdown::clear(&directory)),
-        ));
-        steps.push((
-            "session journal",
-            Box::new(|| store::Journal::in_directory(&directory).clear()),
-        ));
     }
-    if all_ours {
-        steps.push((
-            "phonebook",
-            Box::new(|| ras::delete_phonebook(&ras::phonebook())),
-        ));
-        steps.push((
-            "learned routes",
-            Box::new(|| names::remove_owned(&directory)),
-        ));
+
+    fn remove_routes(&self, record: &[u8]) -> io::Result<()> {
+        names::remove_recorded(record)
     }
-    steps.push(("session flag", Box::new(|| store::set_session_flag(false))));
-    run_all(steps)
+
+    fn interrupt(&self, thread: &JoinHandle<()>) {
+        store::interrupt(thread);
+    }
 }
 
 /// Lockdown's filters are persistent: the engine loads them again when it
 /// starts, so they must really be gone, or the uninstall fails.
-fn remove_filters() -> std::io::Result<()> {
+fn remove_filters() -> io::Result<()> {
     let removed = [
         ("the session's", or_no_engine(wfp::remove_owned())),
         ("lockdown's", wfp::standing::remove_standing()),
     ];
-    crate::restore_windows::filters(removed, wfp::left())
+    restore_windows::filters(removed, wfp::left())
 }
 
 /// RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base
 /// Filtering Engine no session filter exists; they never persist.
-fn or_no_engine(removed: std::io::Result<()>) -> std::io::Result<()> {
+fn or_no_engine(removed: io::Result<()>) -> io::Result<()> {
     match removed {
         Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => Ok(()),
         result => result,

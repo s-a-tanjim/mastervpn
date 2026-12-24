@@ -8,8 +8,10 @@
 //! kept for LocalSystem, see [`crate::slots`]), one second for the length
 //! header and a five second deadline per connection.
 //!
-//! The pipe has a thread and a runtime of its own, so nothing the executors do
-//! keeps a client waiting for a listening instance.
+//! The pipe has a thread and a runtime of its own, so the executors' work does
+//! not keep a client waiting for a listening instance. Nothing on that thread
+//! waits for them: Status reads copies, lockdown's too, and a change of
+//! lockdown runs on another thread.
 //!
 //! Pipe security:
 //!
@@ -43,7 +45,7 @@ use super::{
 use crate::{
     Controller, Peer,
     pipe_windows::{self, Instance, MAX_INSTANCES},
-    slots::{MAX_CLIENTS, Slot},
+    slots::{MAX_CLIENTS, Rank, Slot},
 };
 use mastervpn_ipc::{Request, frame};
 use std::{
@@ -159,7 +161,7 @@ impl Instance for NamedPipeServer {
     fn caller(&self) -> io::Result<pipe_windows::Caller> {
         let user = identity::connecting_user(self)?;
         Ok(pipe_windows::Caller {
-            privileged: user == LOCAL_SYSTEM_SID,
+            local_system: user == LOCAL_SYSTEM_SID,
             user,
         })
     }
@@ -278,13 +280,17 @@ async fn handle(
     // is dropped, like a Linux peer without credentials.
     let caller = identity::identify(&pipe)?;
     let user = caller.facts.user_sid.clone();
-    let privileged = user == LOCAL_SYSTEM_SID;
     // The token decides whose connection this is, if a program opened the pipe
     // while it impersonated somebody.
-    if !slot.hand_over(user, privileged) {
+    let rank = if user == LOCAL_SYSTEM_SID {
+        Rank::Privileged
+    } else {
+        Rank::Ordinary
+    };
+    if !slot.hand_over(user, rank) {
         return Ok(());
     }
-    let console = if privileged {
+    let console = if rank == Rank::Privileged {
         None // Not asked about LocalSystem.
     } else {
         console().await

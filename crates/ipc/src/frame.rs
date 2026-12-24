@@ -223,6 +223,7 @@ mod tests {
                     allow_lan: true,
                     paused_seconds: Some(300),
                     enforced: true,
+                    setting_lost: false,
                 }),
             }))),
         };

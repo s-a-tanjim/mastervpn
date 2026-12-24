@@ -7,23 +7,27 @@
 //!
 //! A connection takes nothing that users share before its caller is known. One
 //! over its user's share is closed at once, before anything is read from it.
-use crate::slots::{MAX_CLIENTS, Slot, Slots};
+use crate::slots::{MAX_CLIENTS, Rank, Slot, Slots};
 use std::{future::Future, io, time::Duration};
 use tokio::{sync::watch, task::JoinSet};
 
 /// Instances that wait for a client: as many can connect at the same moment, or
 /// while the thread that serves the pipe is held up.
 pub(crate) const LISTENING: usize = 4;
-/// Every instance there can be: those served, and those that listen.
-pub(crate) const MAX_INSTANCES: usize = MAX_CLIENTS + LISTENING;
-/// Between attempts to create a missing listening instance.
+/// An instance that was dropped exists until Windows has ended its last read.
+const CLOSING: usize = 2;
+/// Every instance there can be: those served, those that listen, and those on
+/// their way out.
+pub(crate) const MAX_INSTANCES: usize = MAX_CLIENTS + LISTENING + CLOSING;
+/// Between attempts to replace a listening instance after a failure.
 const CREATE_RETRY: Duration = Duration::from_millis(250);
 
 /// Whose connection it is, as far as Windows tells before anything was read.
 pub(crate) struct Caller {
     pub(crate) user: String,
-    /// LocalSystem.
-    pub(crate) privileged: bool,
+    /// The process that opened it is LocalSystem's. Whom it acts for, its token
+    /// tells after the first read.
+    pub(crate) local_system: bool,
 }
 
 /// One end of the pipe. A client may connect from its creation on.
@@ -51,10 +55,12 @@ pub(crate) async fn serve<I, F>(
     let mut listening = JoinSet::new();
     listening.spawn(listen(first));
     let mut failing = false;
+    // Since the last client that connected.
+    let mut failed_to_listen = 0;
     loop {
         // No await between taking a connection and this: the next instance
         // listens before the connection is served.
-        while listening.len() < LISTENING {
+        while listening.len() < LISTENING && failed_to_listen < LISTENING {
             match create() {
                 Ok(instance) => {
                     listening.spawn(listen(instance));
@@ -76,11 +82,22 @@ pub(crate) async fn serve<I, F>(
         tokio::select! {
             _ = shutdown.changed() => break,
             Some(_) = requests.join_next() => {}
-            () = tokio::time::sleep(CREATE_RETRY), if failing => {}
+            () = tokio::time::sleep(CREATE_RETRY), if failing || failed_to_listen >= LISTENING => {
+                failed_to_listen = 0;
+            }
             Some(taken) = listening.join_next() => {
-                // A client that is gone again (such as ERROR_NO_DATA) only
-                // costs the instance.
-                let Ok((instance, Ok(()))) = taken else { continue };
+                let Ok((instance, connected)) = taken else { continue };
+                if let Err(error) = connected {
+                    // A client that is gone again (such as ERROR_NO_DATA) only
+                    // costs the instance. As many failures in a row as listen
+                    // are something else.
+                    failed_to_listen += 1;
+                    if failed_to_listen == LISTENING {
+                        slots.log_refusal(format_args!("the pipe fails to listen: {error}"));
+                    }
+                    continue;
+                }
+                failed_to_listen = 0;
                 if let Some(slot) = admit(&instance, &slots) {
                     requests.spawn(handle(instance, slot));
                 }
@@ -98,7 +115,14 @@ async fn listen<I: Instance>(mut instance: I) -> (I, io::Result<()>) {
 
 fn admit(instance: &impl Instance, slots: &Slots<String>) -> Option<Slot<String>> {
     match instance.caller() {
-        Ok(caller) => slots.take(caller.user, caller.privileged),
+        Ok(caller) => {
+            let rank = if caller.local_system {
+                Rank::Expected
+            } else {
+                Rank::Ordinary
+            };
+            slots.take(caller.user, rank)
+        }
         Err(error) => {
             slots.log_refusal(format_args!("its caller could not be identified: {error}"));
             None
