@@ -25,7 +25,9 @@ status="$(sudo -n "$bin" status)" || fail "status failed"
 echo "$status" | grep -q '"phase": "disconnected"' || fail "unexpected status: $status"
 sudo -n "$bin" macos-session-active || fail "the installer check reports a session while idle"
 for protocol in ${MASTERVPN_EXPECT_PROTOCOLS:-}; do
-  echo "$status" | grep -q "\"$protocol\"" || fail "the controller does not offer $protocol: $status"
+  # Status also names a protocol it does not offer, among unavailableProtocols.
+  echo "$status" | python3 -c 'import json, sys; sys.exit(sys.argv[1] not in json.load(sys.stdin)["supportedProtocols"])' "$protocol" ||
+    fail "the controller does not offer $protocol: $status"
 done
 echo "[ok] installed; launchd runs the controller and it answers"
 
