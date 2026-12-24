@@ -71,6 +71,8 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
         "protocol=anyconnect",
         "non-inter",
         "no-proxy",
+        "compression=none",
+        "http-auth=,",
         "local-hostname=localhost",
         "script-tun",
         "script=exec /usr/lib/mastervpn/openconnect-report",
@@ -115,6 +117,8 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
     assert!(!has(&lines, "no-dtls") && has(&lines, "external-browser"));
     assert!(!has(&lines, "no-external-auth") && !has(&lines, "passwd-on-stdin"));
     assert!(!has(&lines, "resolve"));
+    assert!(lines.contains(&"compression=none".to_owned()));
+    assert!(lines.contains(&"http-auth=,".to_owned()));
 
     // Neither uses UDP.
     for (protocol, name, address) in [
@@ -130,6 +134,8 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
         let lines = options(&other);
         assert!(lines.contains(&format!("protocol={name}")) && has(&lines, "no-dtls"));
         assert!(lines.contains(&"local-hostname=localhost".to_owned()));
+        assert!(lines.contains(&"compression=none".to_owned()));
+        assert!(lines.contains(&"http-auth=,".to_owned()));
     }
 }
 

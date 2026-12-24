@@ -209,6 +209,8 @@ impl Attempt {
 
     /// The options, a line each. Everything that is a choice of the profile's
     /// or the user's has been checked to be one line.
+    /// `http-auth` lists no method: a server signs its users in with forms, and
+    /// no HTTP challenge of its is answered.
     fn options(&self, server: IpAddr, files: &mut Files) -> io::Result<Zeroizing<String>> {
         let section = self
             .profile
@@ -223,6 +225,8 @@ impl Attempt {
             "protocol={protocol}\n\
              non-inter\n\
              no-proxy\n\
+             compression=none\n\
+             http-auth=,\n\
              local-hostname={LOCAL_NAME}\n\
              gnutls-priority={PRIORITY}\n\
              force-dpd=30\n\
