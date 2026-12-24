@@ -208,7 +208,7 @@ fn run_service() -> Result<(), Box<dyn Error>> {
         for path in moved {
             crate::log_warn!(
                 "service",
-                "Moved an untrusted object at the data directory's path to {}.",
+                "Moved an untrusted object to {}.",
                 path.display()
             );
         }

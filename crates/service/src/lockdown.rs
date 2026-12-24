@@ -25,7 +25,7 @@ use tokio::time::Instant;
 /// Root-only state that must survive reboots (`StateDirectory=` in the unit).
 #[cfg(target_os = "linux")]
 pub const STATE_DIRECTORY: &str = "/var/lib/mastervpn";
-const FILE: &str = "lockdown.json";
+pub(crate) const FILE: &str = "lockdown.json";
 #[cfg(windows)]
 const TEMPORARY: &str = "lockdown.json.new";
 const MAX_BYTES: u64 = 1024;

@@ -1,50 +1,70 @@
 //! The service's private data directory and its session journal.
 //!
-//! `%ProgramData%\MasterVPN` holds the session journal and the service log. It
-//! is created with a protected DACL that grants only LocalSystem and
-//! Administrators. Any user may create folders, junctions and files under
-//! `%ProgramData%`, so on every start the service opens whatever sits at that
-//! path without following reparse points, moves it aside when it is a reparse
-//! point, not a directory, or owned by somebody else, and re-applies the DACL
-//! through the same handle.
+//! `%ProgramData%\MasterVPN` holds the session journal, the lockdown setting
+//! and the service log. It is created with a protected DACL that grants only
+//! LocalSystem and Administrators. Any user may create folders, junctions and
+//! files under `%ProgramData%`, so on every start the service takes over
+//! whatever sits at that path: [`crate::store_windows`] decides, this module
+//! makes the Windows calls, each on an open handle.
+//!
+//! A planted object may let nobody but its owner in. LocalSystem then lacks
+//! even the right to rename it: from the parent directory Windows grants
+//! `DELETE`, but not the `SYNCHRONIZE` that a rename also asks for. The
+//! take-over therefore uses the backup and restore privileges, with which an
+//! object opens whatever its access list says, on the calling thread alone and
+//! for no longer than it lasts.
 //!
 //! The journal is the Windows counterpart of the Linux ownership journal, but
 //! much smaller: the WFP filters are the retained state, and the journal only
 //! remembers which session they belong to, so a restarted service can offer
 //! the same session ID to the desktop's Disconnect. It holds no secrets.
-use std::{io, path::PathBuf, ptr};
+use super::{
+    identity::{Handle, Impersonation},
+    pipe::Descriptor,
+};
+use crate::store_windows::{self, Description, Files, Purpose, Remains};
+use std::{
+    ffi::OsString,
+    io,
+    mem::{offset_of, size_of},
+    path::{Path, PathBuf},
+    ptr,
+};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-        ERROR_PATH_NOT_FOUND, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR,
+        ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LUID,
+        NO_ERROR,
     },
-    Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
     Security::{
-        ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetSecurityDescriptorDacl,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SECURITY_ATTRIBUTES, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
-        WinLocalSystemSid,
+        AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetKernelObjectSecurity, ImpersonateSelf,
+        LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME,
+        SECURITY_ATTRIBUTES, SecurityImpersonation, SetKernelObjectSecurity,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
-        MoveFileExW, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileRenameInfo, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+        SetFileInformationByHandle, WRITE_DAC,
     },
-    System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_VOLATILE, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+    System::{
+        Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_VOLATILE, RegCloseKey,
+            RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+        },
+        Threading::{GetCurrentThread, OpenThreadToken},
     },
 };
 
 /// Full control for LocalSystem and Administrators, inherited, nothing else.
-const DIRECTORY_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+/// The owner counts only for a new directory: an administrator who runs
+/// "Restore networking" would otherwise own it alone.
+const DIRECTORY_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+const FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
-/// Objects moved aside before giving up: each one means somebody recreated
-/// the path between our create and open.
-const ATTEMPTS: usize = 3;
-
-fn wide(path: &std::path::Path) -> Vec<u16> {
+fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(Some(0)).collect()
 }
@@ -57,59 +77,118 @@ pub fn directory_path() -> PathBuf {
         .join("MasterVPN")
 }
 
-fn well_known(kind: WELL_KNOWN_SID_TYPE) -> io::Result<Vec<u8>> {
-    let mut size = 0u32;
-    // SAFETY: a null buffer asks for the required size.
-    unsafe { CreateWellKnownSid(kind, ptr::null_mut(), ptr::null_mut(), &mut size) };
-    let mut sid = vec![0u8; size as usize];
-    // SAFETY: `sid` holds `size` bytes.
-    if unsafe { CreateWellKnownSid(kind, ptr::null_mut(), sid.as_mut_ptr().cast(), &mut size) } == 0
+/// Runs `action` with the backup and restore privileges on this thread. Only
+/// an object that keeps the service out needs them, so without them the action
+/// still runs.
+fn privileged<T>(action: impl FnOnce() -> T) -> T {
+    let _privileges = enable_privileges().inspect_err(|error| {
+        crate::log_warn!(
+            "service",
+            "The privileges to take over a locked data directory are missing: {error}"
+        );
+    });
+    action()
+}
+
+/// Gives this thread a copy of the process's token with both privileges on,
+/// until the result is dropped. The process's own token is not changed.
+fn enable_privileges() -> io::Result<Impersonation> {
+    // SAFETY: plain call on the current thread.
+    if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let reverted_on_drop = Impersonation;
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the out-pointer is valid; the thread has a token.
+    if unsafe {
+        OpenThreadToken(
+            GetCurrentThread(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            1,
+            &mut token,
+        )
+    } == 0
     {
         return Err(io::Error::last_os_error());
     }
-    Ok(sid)
+    let token = Handle(token);
+    for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+        let mut luid = LUID::default();
+        // SAFETY: `name` is a NUL-terminated constant; the out-pointer is valid.
+        if unsafe { LookupPrivilegeValueW(ptr::null(), name, &mut luid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let wanted = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: a live token and one complete entry; no previous state is
+        // asked for.
+        let adjusted = unsafe {
+            AdjustTokenPrivileges(token.0, 0, &wanted, 0, ptr::null_mut(), ptr::null_mut())
+        };
+        // It succeeds even when the token does not hold the privilege, and
+        // then says so here.
+        // SAFETY: reads this thread's last error, set by the call above.
+        let code = unsafe { GetLastError() };
+        if adjusted == 0 || code != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+    }
+    Ok(reverted_on_drop)
 }
 
-/// What to do with the object found at the data directory's path.
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    Use,
-    MoveAside,
+/// The computer's file system, as [`store_windows`] uses it.
+struct Disk {
+    directory: Descriptor,
+    file: Descriptor,
 }
 
-/// Only a plain directory owned by LocalSystem or Administrators is used. A
-/// junction or symbolic link would redirect our files; a file or a folder a
-/// user owns would keep that user's access.
-fn verdict(attributes: u32, owner_trusted: bool) -> Verdict {
-    let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-    let reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    if directory && !reparse && owner_trusted {
-        Verdict::Use
-    } else {
-        Verdict::MoveAside
+impl Disk {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            directory: Descriptor::from_sddl(DIRECTORY_SDDL)?,
+            file: Descriptor::from_sddl(FILE_SDDL)?,
+        })
     }
 }
 
-/// Owned file handle.
-struct Handle(HANDLE);
+impl Files for Disk {
+    type Object = Handle;
 
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle came from CreateFileW and is closed once.
-        unsafe { CloseHandle(self.0) };
+    fn create(&self, path: &Path) -> io::Result<()> {
+        let name = wide(path);
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.directory.raw(),
+            bInheritHandle: 0,
+        };
+        // SAFETY: `name` is NUL-terminated and the attributes outlive the call.
+        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
-}
 
-impl Handle {
-    /// Opens the object at `name` itself, never a reparse point's target, for
-    /// reading its owner and writing its DACL. `None` when LocalSystem may not
-    /// do that: such an object is not ours.
-    fn open(name: &[u16]) -> io::Result<Option<Self>> {
+    fn open(&self, path: &Path, purpose: Purpose) -> io::Result<Handle> {
+        let name = wide(path);
+        // None of the rights to judge collides with how another program
+        // shares the object; the right to rename it does.
+        let access = READ_CONTROL
+            | match purpose {
+                Purpose::Judge => WRITE_DAC,
+                Purpose::Move => DELETE,
+            };
+        // With the backup and restore privileges, FILE_FLAG_BACKUP_SEMANTICS
+        // grants these whatever the access list says.
         // SAFETY: `name` is NUL-terminated; no security attributes or template.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                READ_CONTROL | WRITE_DAC,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -118,156 +197,147 @@ impl Handle {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            // SAFETY: reads this thread's last error, set by CreateFileW.
-            return match unsafe { GetLastError() } {
-                ERROR_ACCESS_DENIED => Ok(None),
-                code => Err(io::Error::from_raw_os_error(code as i32)),
-            };
+            return Err(io::Error::last_os_error());
         }
-        Ok(Some(Self(handle)))
+        Ok(Handle(handle))
     }
 
-    fn attributes(&self) -> io::Result<u32> {
+    fn describe(&self, object: &Handle) -> io::Result<Description> {
         let mut information = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the handle is open; `information` is the struct the call fills.
-        if unsafe { GetFileInformationByHandle(self.0, &mut information) } == 0 {
+        if unsafe { GetFileInformationByHandle(object.0, &mut information) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(information.dwFileAttributes)
+        Ok(Description {
+            directory: information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+            reparse_point: information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            links: information.nNumberOfLinks,
+            descriptor: descriptor(object)?,
+        })
     }
 
-    fn owner_trusted(&self) -> io::Result<bool> {
-        let mut owner: PSID = ptr::null_mut();
-        let mut found: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: the handle is open with READ_CONTROL; the OS allocates the
-        // descriptor that `owner` points into.
-        let code = unsafe {
-            GetSecurityInfo(
-                self.0,
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                &mut owner,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut found,
-            )
+    /// Unlike `SetSecurityInfo`, the call passes nothing on to what a directory
+    /// holds: that is judged first, and through a hard link it would change
+    /// a file elsewhere.
+    fn close_to_others(&self, object: &Handle, directory: bool) -> io::Result<()> {
+        let wanted = if directory {
+            &self.directory
+        } else {
+            &self.file
         };
-        if code != NO_ERROR {
-            return Err(io::Error::from_raw_os_error(code as i32));
-        }
-        let trusted = [WinLocalSystemSid, WinBuiltinAdministratorsSid]
-            .into_iter()
-            .any(|kind| {
-                // SAFETY: `owner` points into `found`, freed below; `sid` is a
-                // complete SID from CreateWellKnownSid.
-                well_known(kind)
-                    .is_ok_and(|mut sid| unsafe { EqualSid(owner, sid.as_mut_ptr().cast()) } != 0)
-            });
-        // SAFETY: allocated by GetSecurityInfo.
-        unsafe { LocalFree(found) };
-        Ok(trusted)
-    }
-
-    /// Replaces the DACL with `descriptor`'s, protected from inheritance.
-    fn protect(&self, descriptor: &super::pipe::Descriptor) -> io::Result<()> {
-        let mut present = 0;
-        let mut defaulted = 0;
-        let mut dacl: *mut ACL = ptr::null_mut();
-        // SAFETY: the descriptor is valid for the lifetime of `descriptor`.
+        // SAFETY: the handle is open with WRITE_DAC and the descriptor is live.
         if unsafe {
-            GetSecurityDescriptorDacl(descriptor.raw(), &mut present, &mut dacl, &mut defaulted)
+            SetKernelObjectSecurity(
+                object.0,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                wanted.raw(),
+            )
         } == 0
-            || present == 0
         {
             return Err(io::Error::last_os_error());
-        }
-        // SAFETY: the handle is open with WRITE_DAC; `dacl` points into
-        // `descriptor`, which is still alive.
-        let code = unsafe {
-            SetSecurityInfo(
-                self.0,
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                dacl,
-                ptr::null(),
-            )
-        };
-        if code != NO_ERROR {
-            return Err(io::Error::from_raw_os_error(code as i32));
         }
         Ok(())
     }
+
+    /// Of a junction or symbolic link, moves the link.
+    fn rename(&self, object: &Handle, to: &Path) -> io::Result<()> {
+        let name = wide(to);
+        let bytes = size_of_val(&name[..]);
+        let size =
+            size_of::<FILE_RENAME_INFO>().max(offset_of!(FILE_RENAME_INFO, FileName) + bytes);
+        // Zeroes: an existing target is not replaced, and the name is a full
+        // path. The length leaves out the closing NUL.
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let information = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: `buffer` is aligned for the structure and holds it with the
+        // whole name; the handle is open with DELETE.
+        let renamed = unsafe {
+            (*information).FileNameLength = (bytes - size_of::<u16>()) as u32;
+            ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                (&raw mut (*information).FileName).cast::<u16>(),
+                name.len(),
+            );
+            SetFileInformationByHandle(
+                object.0,
+                FileRenameInfo,
+                information.cast_const().cast(),
+                size as u32,
+            )
+        };
+        if renamed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn names(&self, directory: &Path) -> io::Result<Vec<OsString>> {
+        std::fs::read_dir(directory)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect()
+    }
+
+    fn remove_empty(&self, directory: &Path) -> io::Result<()> {
+        std::fs::remove_dir(directory)
+    }
 }
 
-/// Creates the directory if needed and returns its path, with the paths any
-/// untrusted object found there was moved to. Fails when the path is
-/// replaced again after [`ATTEMPTS`] moves, or an object cannot be moved.
+/// The object's owner and DACL as a self-relative security descriptor.
+fn descriptor(object: &Handle) -> io::Result<Vec<u8>> {
+    let wanted = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut size = 0u32;
+    // SAFETY: a null buffer asks for the required size.
+    unsafe { GetKernelObjectSecurity(object.0, wanted, ptr::null_mut(), 0, &mut size) };
+    if size == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut descriptor = vec![0u8; size as usize];
+    // SAFETY: `descriptor` holds `size` bytes; the handle is open with
+    // READ_CONTROL.
+    if unsafe {
+        GetKernelObjectSecurity(
+            object.0,
+            wanted,
+            descriptor.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(descriptor)
+}
+
+/// Takes the data directory over ([`store_windows::take_over`]) and returns
+/// its path, with the paths untrusted objects were moved to.
 pub fn ensure_directory() -> io::Result<(PathBuf, Vec<PathBuf>)> {
     let path = directory_path();
-    let name = wide(&path);
-    let descriptor = super::pipe::Descriptor::from_sddl(DIRECTORY_SDDL)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.raw(),
-        bInheritHandle: 0,
-    };
+    let disk = Disk::new()?;
     let mut moved = Vec::new();
-    for _ in 0..ATTEMPTS {
-        // SAFETY: `name` is NUL-terminated and the attributes outlive the call.
-        if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0
-            && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if let Some(handle) = Handle::open(&name)?
-            && verdict(handle.attributes()?, handle.owner_trusted()?) == Verdict::Use
-        {
-            // Re-apply the protected DACL, in case an older install or an
-            // administrator loosened it.
-            handle.protect(&descriptor)?;
-            return Ok((path, moved));
-        }
-        // Any handle is closed by now. Renaming a junction or symbolic link
-        // moves the link, not its target. LocalSystem may rename any
-        // child of %ProgramData% (FILE_DELETE_CHILD on the parent), whatever
-        // the object's own DACL says (API inference).
-        let aside = path.with_file_name(format!("MasterVPN.untrusted-{}", uuid::Uuid::new_v4()));
-        let target = wide(&aside);
-        // SAFETY: both names are NUL-terminated; no flags, so never a copy.
-        if unsafe { MoveFileExW(name.as_ptr(), target.as_ptr(), 0) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        moved.push(aside);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        "The MasterVPN data directory keeps being replaced by an untrusted object.",
-    ))
+    privileged(|| store_windows::take_over(&disk, &path, &mut moved)).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Taking over {} failed: {error}", path.display()),
+        )
+    })?;
+    Ok((path, moved))
 }
 
-/// Whether the data directory exists as a plain directory owned by
-/// LocalSystem or Administrators, without creating or changing it. Cleanup
-/// outside the service checks this so it never deletes through a planted
-/// junction.
-pub fn directory_trusted() -> io::Result<bool> {
-    match Handle::open(&wide(&directory_path())) {
-        Ok(Some(handle)) => {
-            Ok(verdict(handle.attributes()?, handle.owner_trusted()?) == Verdict::Use)
-        }
-        Ok(None) => Ok(false),
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(code) if code == ERROR_FILE_NOT_FOUND as i32 || code == ERROR_PATH_NOT_FOUND as i32
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
+/// Moves whatever at or in the data directory is not the service's aside, for
+/// "Restore networking", without creating the directory.
+pub(super) fn inspect() -> io::Result<Remains> {
+    let disk = Disk::new()?;
+    let mut moved = Vec::new();
+    let remains = privileged(|| store_windows::inspect(&disk, &directory_path(), &mut moved));
+    for path in moved {
+        crate::log_warn!(
+            "service",
+            "Moved an untrusted object to {}.",
+            path.display()
+        );
     }
+    Ok(remains)
 }
 
 /// Publishes whether a session (or its retained protection) exists, so the
@@ -323,15 +393,43 @@ pub use crate::session_journal::{Journal, Record, Startup};
 mod tests {
     use super::*;
 
+    /// Runs as whoever runs the tests: only calls on objects of its own.
     #[test]
-    fn only_a_plain_trusted_directory_is_used() {
-        let directory = FILE_ATTRIBUTE_DIRECTORY;
-        assert_eq!(verdict(directory, true), Verdict::Use);
-        assert_eq!(verdict(directory, false), Verdict::MoveAside);
-        // A junction or a directory symbolic link.
-        let link = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
-        assert_eq!(verdict(link, true), Verdict::MoveAside);
-        // FILE_ATTRIBUTE_NORMAL: a file named MasterVPN.
-        assert_eq!(verdict(0x80, true), Verdict::MoveAside);
+    fn the_calls_on_handles_agree_with_the_decisions() {
+        let place = std::env::temp_dir().join(format!("mastervpn-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&place).unwrap();
+        let disk = Disk::new().unwrap();
+        let (from, to) = (place.join("from"), place.join("to"));
+        std::fs::write(&from, "").unwrap();
+
+        let object = disk.open(&from, Purpose::Judge).unwrap();
+        let description = disk.describe(&object).unwrap();
+        assert!(!description.directory && !description.reparse_point);
+        assert_eq!(description.links, 1);
+        // SE_DACL_PROTECTED: nothing is inherited any more.
+        let protected = |object: &Handle| descriptor(object).unwrap()[3] & 0x10 != 0;
+        assert!(!protected(&object));
+        disk.close_to_others(&object, false).unwrap();
+        assert!(protected(&object));
+        drop(object);
+
+        let object = disk.open(&from, Purpose::Move).unwrap();
+        disk.rename(&object, &to).unwrap();
+        drop(object);
+        assert_eq!(disk.names(&place).unwrap(), ["to"]);
+        assert_eq!(
+            disk.open(&from, Purpose::Judge).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        // An existing name is not replaced.
+        std::fs::write(&from, "").unwrap();
+        let object = disk.open(&from, Purpose::Move).unwrap();
+        assert!(disk.rename(&object, &to).is_err());
+        drop(object);
+
+        let directory = disk.open(&place, Purpose::Judge).unwrap();
+        assert!(disk.describe(&directory).unwrap().directory);
+        drop(directory);
+        std::fs::remove_dir_all(&place).unwrap();
     }
 }

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Offline checks of what the Windows harnesses conclude from evidence; runs on any system."""
 import base64
+import contextlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -142,6 +145,70 @@ class LocalAttacks(unittest.TestCase):
                 " rdp-tcp#4         bob                       3  Active\n"
                 " rdp-tcp                                 65536  Listen\n")
         self.assertEqual(attacks.rdp_sessions(text), [("bob", 3)])
+
+    def test_without_qwinsta_the_case_is_skipped(self):
+        with mock.patch.object(attacks.shutil, "which", return_value=None), self.assertRaisesRegex(attacks.Skip, "no qwinsta"):
+            attacks.case_pipe_rdp()
+
+    def test_only_our_own_filters_are_deleted(self):
+        def one(provider, number):
+            return (f"<item><filterKey>{{1}}</filterKey><providerKey>{{{provider}}}</providerKey>"
+                    f"<filterCondition><item><fieldKey>x</fieldKey></item></filterCondition><filterId>{number}</filterId></item>")
+        text = one(smoke.GUARD_PROVIDER, 7) + one("00000000-0000-0000-0000-000000000000", 8) + one(smoke.LOCKDOWN_PROVIDER.upper(), 9)
+        self.assertEqual(attacks.filter_ids(text), [7, 9])
+
+    @contextlib.contextmanager
+    def lab(self, **changed):
+        """The data directory in a directory of this test's, and a service that only notes what is asked of it."""
+        off = {"connection": {"phase": "disconnected"}, "lockdown": {"enabled": False}}
+        with tempfile.TemporaryDirectory() as directory:
+            data = Path(directory, "MasterVPN")
+            data.mkdir()
+            (data / "lockdown.json").write_text("ours")
+            asked = []
+            stand_ins = {"DATA": data, "SAVED": Path(directory, "saved"), "TARGET": Path(directory, "target"),
+                         "stop_service": lambda: asked.append("stop"), "unblock": lambda: asked.append("unblock"),
+                         "start_service": lambda: asked.append("start") or off, "descriptor": lambda path: "O:SY",
+                         "is_link": os.path.islink, **changed}
+            with mock.patch.multiple(attacks, **stand_ins), mock.patch.object(attacks.smoke, "request", return_value=off), \
+                    mock.patch.object(attacks.installer, "service", return_value={"running": True}), \
+                    mock.patch.object(attacks.tokens, "past_access_lists", contextlib.nullcontext), \
+                    mock.patch.object(attacks.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+                yield data, asked
+
+    def test_after_a_failed_case_the_directory_is_back_and_the_network_open(self):
+        with self.lab() as (data, asked):
+            with self.assertRaisesRegex(attacks.Failure, "the case"), attacks.without_data():
+                self.assertFalse(data.exists())
+                data.mkdir()
+                attacks.fill(data)
+                aside = data.with_name("MasterVPN.untrusted-1")
+                aside.mkdir()
+                (aside / "MasterVPN").write_text("planted")
+                raise attacks.Failure("the case")
+            self.assertEqual([path.name for path in data.parent.iterdir()], ["MasterVPN"])
+            self.assertEqual((data / "lockdown.json").read_text(), "ours")
+            self.assertEqual(asked, ["stop", "stop", "unblock", "start"])
+
+    def test_the_network_opens_even_if_the_directory_cannot_be_put_back(self):
+        def refuse(*_):
+            raise PermissionError("held")
+        with self.lab(rename=refuse) as (_, asked):
+            with self.assertRaisesRegex(attacks.Failure, "cleaning up: held"), attacks.without_data():
+                pass
+            self.assertEqual(asked[-2:], ["unblock", "start"])
+
+    def test_a_refusal_must_be_for_want_of_access(self):
+        def missing():
+            raise FileNotFoundError("gone")
+
+        def denied():
+            raise PermissionError("denied")
+        with mock.patch.object(attacks.tokens, "acting_as", contextlib.nullcontext), contextlib.redirect_stdout(io.StringIO()):
+            attacks.refused_to(None, "delete it", denied)
+            for action, said in ((missing, "another reason"), (lambda: None, "could delete it")):
+                with self.assertRaisesRegex(attacks.Failure, said):
+                    attacks.refused_to(None, "delete it", action)
 
 
 class SignIn(unittest.TestCase):

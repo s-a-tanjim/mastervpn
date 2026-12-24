@@ -10,13 +10,16 @@ lockdown off. No lab server is needed.
 
 The run makes an ordinary user, mvpn-lab, and removes it. tokens.py acts as that user, or as the one
 signed in, without starting programs of theirs. The planted-* cases put the service's data directory
-aside and back; with --msi they uninstall MasterVPN, plant, and install it. pipe-console-user and
+aside and back; with --msi they uninstall MasterVPN, plant, and install it. Whatever a case ends in,
+the filters of lockdown are then deleted from the filtering engine directly, so the VM stays
+reachable: run it as a scheduled task, which goes on when lockdown cuts SSH. pipe-console-user and
 pipe-low-integrity need somebody signed in at the VM's screen, pipe-rdp somebody signed in over
 Remote Desktop. Prints one PASS, FAIL or SKIP line per case, and what each refused caller got.
 Needs installer-smoke.py, remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
 import contextlib
+import ctypes
 import importlib.util
 import json
 import os
@@ -25,6 +28,7 @@ import shutil
 import struct
 import sys
 import time
+import uuid
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("installer", Path(__file__).with_name("installer-smoke.py"))
@@ -159,6 +163,8 @@ def rdp_sessions(text):
 
 def case_pipe_rdp():
     """A user signed in over Remote Desktop may read the status and nothing else."""
+    if not shutil.which("qwinsta"):
+        raise Skip("this Windows has no qwinsta, which lists the Remote Desktop sessions")
     found = rdp_sessions(smoke.run("qwinsta"))
     if not found:
         raise Skip("nobody is signed in over Remote Desktop: sign in from the host, then run this case")
@@ -283,20 +289,27 @@ def is_link(path):
     return bool(os.lstat(path).st_file_attributes & REPARSE_POINT)
 
 
-def remove(path):
-    """Deletes what a case planted; of a junction, only the junction."""
-    if not os.path.lexists(path):
-        return
+def delete(path):
+    """Deletes a file or a tree; of a junction, only the junction. Changes no access list."""
     if is_link(path):
         os.rmdir(path)
-        return
-    smoke.run("takeown", "/F", str(path), "/A")
-    smoke.run("icacls", str(path), "/reset")
-    if path.is_dir():
-        smoke.run("icacls", str(path), "/reset", "/T", "/C")
-        shutil.rmtree(path)
+    elif path.is_dir():
+        for child in list(path.iterdir()):
+            delete(child)
+        path.rmdir()
     else:
         path.unlink()
+
+
+def rename(path, to):
+    """Tries for a while: the service may be on its way down."""
+    for attempt in range(10):
+        try:
+            return path.rename(to)
+        except OSError:
+            if attempt == 9:
+                raise
+            time.sleep(1)
 
 
 def own(path):
@@ -305,10 +318,105 @@ def own(path):
     expect(code == 0, f"could not give {path} away: {text.strip()[:200]}")
 
 
+def shut(path):
+    """Takes LocalSystem and Administrators off the access list of `path`, inherited entries too."""
+    smoke.run("icacls", str(path), "/inheritance:r")
+    # Refused if every entry was inherited; what counts is whether it can still be read.
+    smoke.run("icacls", str(path), "/remove:g", "*S-1-5-18", "*S-1-5-32-544")
+    try:
+        os.listdir(path) if path.is_dir() else path.read_bytes()
+    except PermissionError:
+        return
+    raise Failure(f"LocalSystem can still read {path}")
+
+
+def users_alone(path):
+    """Only the ordinary user may enter or read `path`."""
+    rights = "(OI)(CI)F" if path.is_dir() else "F"
+    code, text = smoke.run_status("icacls", str(path), "/grant:r", f"{LAB_USER}:{rights}")
+    expect(code == 0, f"could not let {LAB_USER} into {path}: {text.strip()[:200]}")
+    shut(path)
+
+
 def make_junction():
     smoke.run("cmd", "/c", "mklink", "/J", str(DATA), str(TARGET))
     expect(is_link(DATA), "could not make the junction")
     own(DATA)
+
+
+def filter_ids(text):
+    """The numbers of MasterVPN's own filters in `netsh wfp show filters`."""
+    found = []
+    for block in re.split(r"<filterkey>", text.lower())[1:]:
+        provider = re.search(r"<providerkey>\{([0-9a-f-]+)\}", block)
+        number = re.search(r"<filterid>(\d+)</filterid>", block)
+        if provider and number and provider.group(1) in (smoke.GUARD_PROVIDER, smoke.LOCKDOWN_PROVIDER):
+            found.append(int(number.group(1)))
+    return found
+
+
+def unblock():
+    """Deletes MasterVPN's filters from the filtering engine itself. Neither the service nor its data
+    directory takes part, so this opens the network whatever a case made of them."""
+    ids = filter_ids(smoke.wfp_dump())
+    if not ids:
+        return
+    engine, wfp = ctypes.c_void_p(), ctypes.WinDLL("fwpuclnt")
+    for call in (wfp.FwpmEngineOpen0, wfp.FwpmFilterDeleteById0):
+        call.restype = ctypes.c_uint32
+    wfp.FwpmFilterDeleteById0.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    wfp.FwpmEngineClose0.argtypes = [ctypes.c_void_p]
+    code = wfp.FwpmEngineOpen0(None, 10, None, None, ctypes.byref(engine))  # RPC_C_AUTHN_WINNT
+    expect(code == 0, f"the filtering engine did not open: {code:#x}")
+    try:
+        failed = [code for code in (wfp.FwpmFilterDeleteById0(engine, number) for number in ids) if code]
+    finally:
+        wfp.FwpmEngineClose0(engine)
+    print(f"    deleted {len(ids) - len(failed)} filters directly", flush=True)
+    expect(not failed, f"filters that stay: {[hex(code) for code in failed]}")
+
+
+def halt():
+    if installer.service():
+        stop_service()
+
+
+def put_back(planted, was):
+    """Puts the service's own directory back as it was, and only then deletes what was planted. That is
+    renamed and deleted with its access lists as they are: a directory that this run had taken over
+    but not emptied would pass for the service's own."""
+    with tokens.past_access_lists():
+        parked = []
+        for path in planted:
+            if os.path.lexists(path):
+                parked.append(path.with_name(f"lab-planted-{uuid.uuid4()}"))
+                rename(path, parked[-1])
+        if SAVED.exists():
+            rename(SAVED, DATA)
+        for path in parked:
+            delete(path)
+    if was:
+        now = descriptor(DATA), sorted(os.listdir(DATA))
+        expect(now == was, f"the data directory was {was} and is {now}")
+
+
+def bring_back():
+    if not installer.service():
+        installer.install(MSI, "after-planted")
+    now = start_service()
+    expect(not now["lockdown"]["enabled"], "lockdown is on after the case")
+
+
+def tidy(planted, was):
+    """Each step runs whatever became of the one before. Returns what went wrong."""
+    problems = []
+    for step in (halt, lambda: put_back(planted(), was), unblock, bring_back):
+        try:
+            step()
+        except (Failure, RuntimeError, OSError, LookupError, ValueError) as error:
+            problems.append(str(error))
+            print(f"    cleaning up: {error}", flush=True)
+    return problems
 
 
 @contextlib.contextmanager
@@ -319,26 +427,21 @@ def without_data():
     expect(now["connection"]["phase"] == "disconnected" and not now["lockdown"]["enabled"],
            f"a session is {now['connection']['phase']}, or lockdown is on")
     expect(not SAVED.exists(), f"{SAVED} is left from an earlier run: rename it back")
-    before, cleared = aside(), False
-    stop_service()
+    before, cleared, was = aside(), False, None
     try:
+        stop_service()
         if MSI:
             installer.uninstall("planted")
         if DATA.exists():
+            was = descriptor(DATA), sorted(os.listdir(DATA))
             DATA.rename(SAVED)
         cleared = True
         yield
     finally:
-        if installer.service():
-            stop_service()
-        for path in (aside() - before) | ({DATA} if cleared else set()):
-            remove(path)
-        remove(TARGET)
-        if SAVED.exists():
-            SAVED.rename(DATA)
-        if not installer.service():
-            installer.install(MSI, "after-planted")
-        start_service()
+        problems = tidy(lambda: [*(aside() - before), TARGET, *([DATA] if cleared else [])], was)
+        # The case's own failure is the one to report.
+        if problems and sys.exc_info()[0] is None:
+            raise Failure(f"cleaning up: {'; '.join(problems)}")
 
 
 def begin():
@@ -347,9 +450,21 @@ def begin():
     return start_service()
 
 
-def clean_start(before, token):
+def moved_since(before):
+    """What the service moved aside: each object alone in a directory for administrators."""
+    found = []
+    for folder in sorted(aside() - before):
+        sddl = descriptor(folder)
+        expect(closed(sddl), f"{folder} is open to others: {sddl}")
+        inside = list(folder.iterdir())
+        expect(len(inside) == 1, f"{folder} holds {[path.name for path in inside]}")
+        found += inside
+    return found
+
+
+def clean_start(before, token, names=("MasterVPN",)):
     """The service runs from a directory of its own, and did nothing the planted one said.
-    Returns where it put that one."""
+    Returns where it put the objects with these names, which are all it moved."""
     now = begin()
     expect(not now["lockdown"]["enabled"], "the planted setting turned lockdown on")
     expect(now["connection"]["phase"] == "disconnected", f"the planted journal gave a session: {now['connection']['phase']}")
@@ -366,11 +481,12 @@ def clean_start(before, token):
         pass
     else:
         raise Failure("the ordinary user can list the data directory")
-    moved = aside() - before
-    expect(len(moved) == 1, f"moved aside: {sorted(path.name for path in moved)}")
+    moved = {path.name: path for path in moved_since(before)}
+    print(f"    moved aside: {sorted(moved)}")
+    expect(sorted(moved) == sorted(names), f"moved aside {sorted(moved)}, expected {sorted(names)}")
     expect("Moved an untrusted object" in (DATA / "service.log").read_text(encoding="utf-8", errors="replace"),
            "service.log does not say that something was moved")
-    return moved.pop()
+    return [moved[name] for name in names]
 
 
 def case_planted_directory():
@@ -382,20 +498,53 @@ def case_planted_directory():
             DATA.mkdir()
             fill(DATA)
         smoke.run("icacls", str(DATA), "/grant", "*S-1-1-0:(OI)(CI)F")
-        moved = clean_start(before, token)
+        moved, = clean_start(before, token)
         expect(contents(moved) == PLANTED_BYTES, f"the planted files were changed: {sorted(contents(moved))}")
 
 
+def case_planted_empty_locked():
+    """An empty directory that only its owner, an ordinary user, may enter."""
+    with lab_token() as token, without_data():
+        before = aside()
+        with tokens.acting_as(token):
+            DATA.mkdir()
+        users_alone(DATA)
+        clean_start(before, token)
+
+
 def case_planted_locked_directory():
-    """The same, but only that user may enter it: LocalSystem is not on its list."""
+    """The same with everything in it that a start could act on."""
     with lab_token() as token, without_data():
         before = aside()
         with tokens.acting_as(token):
             DATA.mkdir()
             fill(DATA)
-        smoke.run("icacls", str(DATA), "/inheritance:r", "/grant:r", f"{LAB_USER}:(OI)(CI)F")
-        expect("SY)" not in descriptor(DATA), "LocalSystem is still on the planted directory's list")
-        clean_start(before, token)
+        users_alone(DATA)
+        moved, = clean_start(before, token)
+        with tokens.acting_as(token):
+            found = contents(moved)
+        expect(found == PLANTED_BYTES, f"the planted files were changed: {sorted(found)}")
+
+
+def give_away(names):
+    """Files of the service's own directory become the ordinary user's, for that user alone."""
+    for name in names:
+        own(DATA / name)
+        users_alone(DATA / name)
+
+
+def case_planted_children():
+    """The service's own directory, with things of an ordinary user's in it that LocalSystem cannot
+    read. An administrator leaves this behind by taking over the top directory of a planted one."""
+    if MSI:
+        raise Skip("not with --msi: it needs the installed program")
+    with lab_token() as token, without_data():
+        before = aside()
+        begin()
+        stop_service()
+        fill(DATA)
+        give_away(["lockdown.json", "session.json", "service.log", "ras/session.pbk", "ras"])
+        clean_start(before, token, ["lockdown.json", "session.json", "service.log", "ras"])
 
 
 def case_planted_junction():
@@ -407,7 +556,7 @@ def case_planted_junction():
         smoke.run("icacls", str(TARGET), "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX")
         was = descriptor(TARGET)
         make_junction()
-        moved = clean_start(before, token)
+        moved, = clean_start(before, token)
         expect(is_link(moved), "what was moved aside is not the junction")
         expect(contents(TARGET) == PLANTED_BYTES, f"the junction's target was changed: {sorted(contents(TARGET))}")
         expect(descriptor(TARGET) == was, f"the target's permissions were changed: {descriptor(TARGET)}")
@@ -419,7 +568,7 @@ def case_planted_file():
         before = aside()
         with tokens.acting_as(token):
             DATA.write_bytes(b"planted")
-        moved = clean_start(before, token)
+        moved, = clean_start(before, token)
         expect(moved.read_bytes() == b"planted", "the planted file was changed")
 
 
@@ -437,22 +586,108 @@ def case_planted_held_open():
         with tokens.owned(held):
             stays_down("from a directory it cannot take over")
             expect(contents(DATA) == PLANTED_BYTES, "the service used the planted directory")
+            expect(aside() == before, "a directory for what was not moved is left")
         clean_start(before, token)
 
 
-def case_planted_restore():
-    """The uninstaller's `windows-restore-networking` deletes nothing through a planted junction."""
+def restore():
+    """Runs the uninstaller's `windows-restore-networking`; it has to succeed and leave no filter."""
     path = re.match(r'"([^"]+)"', installer.service()["path"])
     expect(path, f"the service's path is not quoted: {installer.service()['path']}")
+    code, text = smoke.run_status(path.group(1), "windows-restore-networking", timeout=120)
+    print(f"    windows-restore-networking: exit {code}: {text.strip()[:300]}")
+    expect(code == 0, "windows-restore-networking failed")
+    counts = smoke.own_filters()
+    expect(not sum(sum(count) for count in counts.values()), f"filters after windows-restore-networking: {counts}")
+
+
+def case_planted_restore():
+    """`windows-restore-networking` deletes nothing through a planted junction."""
     if MSI:
         raise Skip("not with --msi: it needs the installed program")
     with lab_token(), without_data():
         TARGET.mkdir()
         fill(TARGET)
         make_junction()
-        code, text = smoke.run_status(path.group(1), "windows-restore-networking", timeout=120)
-        expect(code == 0, f"windows-restore-networking failed with {code}: {text.strip()[:200]}")
+        restore()
         expect(contents(TARGET) == PLANTED_BYTES, f"deleted through the junction, left: {sorted(contents(TARGET))}")
+
+
+def lock_down():
+    """Lockdown on, with local networks reachable, so that the host still reaches the VM."""
+    state = smoke.request({"type": "setLockdown", "enabled": True, "allowLan": True})["lockdown"]
+    expect(state["enabled"] and state["enforced"], f"lockdown was not turned on: {state}")
+
+
+def case_planted_unreadable_restore():
+    """With lockdown on and the service stopped, `windows-restore-networking` ends lockdown although it
+    cannot read the store: its files are a user's, all of it is, or its own access lists are empty."""
+    if MSI:
+        raise Skip("not with --msi: it needs the installed program")
+
+    def everything_given_away():
+        give_away(["lockdown.json", "ras/session.pbk", "ras", "service.log", ""])
+
+    def closed_to_all():
+        for name in ("lockdown.json", "service.log", ""):
+            shut(DATA / name)
+
+    with lab_token(), without_data():
+        for what, change in (("files of a user's", lambda: give_away(["lockdown.json", "ras/session.pbk", "ras"])),
+                             ("a user's altogether", everything_given_away), ("nobody on the list", closed_to_all)):
+            begin()
+            lock_down()
+            stop_service()
+            expect(smoke.own_filters()[smoke.LOCKDOWN_PROVIDER][0], "lockdown left no filters to remove")
+            (DATA / "ras").mkdir(exist_ok=True)
+            (DATA / "ras/session.pbk").write_bytes(PLANTED_BYTES["ras/session.pbk"])
+            change()
+            print(f"    {what}:")
+            restore()
+            now = begin()
+            expect(not now["lockdown"]["enabled"], f"lockdown is on again after windows-restore-networking ({what})")
+            stop_service()
+
+
+def refused_to(token, what, action):
+    try:
+        with tokens.acting_as(token):
+            action()
+    except OSError as error:
+        expect(isinstance(error, PermissionError) or getattr(error, "winerror", None) == ACCESS_DENIED,
+               f"{what} was refused for another reason: {error}")
+        print(f"    {what}: refused")
+        return
+    raise Failure(f"an ordinary user could {what}")
+
+
+def case_planted_beside_lockdown():
+    """With lockdown on, an ordinary user cannot make the service lose the setting: not by changing
+    the store, and not by what they put beside it."""
+    setting = DATA / "lockdown.json"
+    with lab_token() as token, without_data():
+        begin()
+        lock_down()
+        for what, action in (
+            ("rename the store", lambda: os.rename(DATA, DATA.with_name("MasterVPN.untrusted-renamed"))),
+            ("delete the store", lambda: os.rmdir(DATA)),
+            ("take the store", lambda: tokens.ask_for(DATA, tokens.WRITE_OWNER)),
+            ("open the store's access list", lambda: tokens.ask_for(DATA, tokens.WRITE_DAC)),
+            ("add to the store", lambda: (DATA / "planted").write_bytes(b"planted")),
+            ("delete the setting", setting.unlink),
+            ("write to the setting", lambda: setting.write_bytes(b"planted")),
+            ("take the setting", lambda: tokens.ask_for(setting, tokens.WRITE_OWNER)),
+            ("give the setting another name", lambda: os.link(setting, DATA.with_name("MasterVPN.untrusted-link"))),
+        ):
+            refused_to(token, what, action)
+        with tokens.acting_as(token):
+            beside = DATA.with_name("MasterVPN.untrusted-beside")
+            beside.mkdir()
+            fill(beside)
+        stop_service()
+        state = start_service()["lockdown"]
+        print(f"    after a restart: {state}")
+        expect(state["enabled"] and state["allowLan"] and state["enforced"], f"lockdown was lost: {state}")
 
 
 CASES = {
@@ -464,11 +699,15 @@ CASES = {
     "pipe-remote": case_pipe_remote,
     "pipe-squat": case_pipe_squat,
     "planted-directory": case_planted_directory,
+    "planted-empty-locked": case_planted_empty_locked,
     "planted-locked-directory": case_planted_locked_directory,
+    "planted-children": case_planted_children,
     "planted-junction": case_planted_junction,
     "planted-file": case_planted_file,
     "planted-held-open": case_planted_held_open,
     "planted-restore": case_planted_restore,
+    "planted-unreadable-restore": case_planted_unreadable_restore,
+    "planted-beside-lockdown": case_planted_beside_lockdown,
 }
 
 

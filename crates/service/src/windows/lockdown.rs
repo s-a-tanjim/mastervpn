@@ -332,16 +332,6 @@ pub(super) fn release_session(guard: Option<Guard>) -> io::Result<()> {
     }
 }
 
-/// For the uninstaller and administrators with the service stopped: forgets
-/// the setting, when the data directory can be trusted, and removes the
-/// standing guard.
-pub(super) fn turn_off(directory: Option<&Path>) -> io::Result<()> {
-    if let Some(directory) = directory {
-        setting::clear(directory)?;
-    }
-    wfp::standing::remove_standing()
-}
-
 /// Under lockdown, the service's own lookup of a server's name: the hosts
 /// file first, as the system resolver would; otherwise this computer's DNS
 /// servers, asked in turn from sockets bound to their adapter. The standing guard lets these out and no one else's.

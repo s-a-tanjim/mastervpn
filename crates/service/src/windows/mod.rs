@@ -65,6 +65,11 @@ mod wfp;
 mod wintun;
 mod wireguard_nt;
 
+use crate::{
+    log_warn,
+    store_windows::{Remains, Step, run_all},
+};
+
 pub(crate) use names::bind_to_index;
 pub use openvpn::OpenVpnConfiguration;
 pub use tunnel::Configuration;
@@ -78,31 +83,71 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 /// connection, removes its phonebook and hosts pin, every MasterVPN filter and
 /// name rule, the journal and the lockdown setting. For administrators and the
 /// uninstaller, with the service stopped; touches nothing else.
+///
+/// The filters go whatever the state of the data directory, and every step is
+/// tried even after one failed.
 pub fn restore_networking() -> std::io::Result<()> {
-    // A missing or untrusted data directory holds nothing of ours: only the
-    // hosts pin, filters and flag are cleared then.
-    let trusted = store::directory_trusted()?;
-    if trusted {
-        remote::remove_leftovers()?;
-    } else {
-        ras::unpin_hosts()?;
+    // First: a connection keeps its phonebook open.
+    let hung_up = remote::hang_up();
+    // Only what is certainly the service's is cleaned up. Something foreign
+    // that cannot be moved holds nothing of ours, so it is no failure here.
+    let (ours, settled) = match store::inspect() {
+        Ok(Remains::Ours(settled)) => (true, settled),
+        Ok(Remains::Nothing(settled)) => {
+            if let Err(error) = settled {
+                log_warn!(
+                    "service",
+                    "The data directory is not the service's and stays: {error}"
+                );
+            }
+            (false, Ok(()))
+        }
+        Err(error) => (false, Err(error)),
+    };
+    // Something foreign may lead anywhere; what follows links keeps out then.
+    let all_ours = ours && settled.is_ok();
+    let directory = store::directory_path();
+    let mut steps: Vec<Step<'_>> = vec![
+        ("remote access connection", Box::new(|| hung_up)),
+        ("traffic filters", Box::new(remove_session_filters)),
+        // Persistent: the engine loads them again when it starts, so they must
+        // really be removed, or the uninstall fails.
+        ("lockdown filters", Box::new(wfp::standing::remove_standing)),
+        ("name rules", Box::new(name_rules::remove)),
+        ("hosts file", Box::new(ras::unpin_hosts)),
+        ("data directory", Box::new(|| settled)),
+    ];
+    if ours {
+        steps.push((
+            "lockdown setting",
+            Box::new(|| crate::lockdown::clear(&directory)),
+        ));
+        steps.push((
+            "session journal",
+            Box::new(|| store::Journal::in_directory(&directory).clear()),
+        ));
     }
-    name_rules::remove()?;
+    if all_ours {
+        steps.push((
+            "phonebook",
+            Box::new(|| ras::delete_phonebook(&ras::phonebook())),
+        ));
+        steps.push((
+            "learned routes",
+            Box::new(|| names::remove_owned(&directory)),
+        ));
+    }
+    steps.push(("session flag", Box::new(|| store::set_session_flag(false))));
+    run_all(steps)
+}
+
+fn remove_session_filters() -> std::io::Result<()> {
     match wfp::remove_owned() {
-        Ok(()) => {}
         // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base
         // Filtering Engine no session filter exists; they never persist.
-        Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => {}
-        Err(error) => return Err(error),
+        Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => Ok(()),
+        result => result,
     }
-    // Lockdown's filters are persistent: the engine loads them again when it
-    // starts, so they must really be removed, or the uninstall fails.
-    lockdown::turn_off(trusted.then(store::directory_path).as_deref())?;
-    if trusted {
-        names::remove_owned(&store::directory_path())?;
-        store::Journal::in_directory(&store::directory_path()).clear()?;
-    }
-    store::set_session_flag(false)
 }
 
 /// The control pipe. Only Administrators and LocalSystem can create a pipe

@@ -84,8 +84,8 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Never ru
 - **Sessions:** each engine arms its guard, then opens the standing guard (`lockdown::arm_session`); on release it closes it first (`lockdown::release_session`). A pass whose session guard is gone is dropped at the next check.
 - **Checks:** every 5 s the service re-reads local networks and DNS servers and replaces all standing filters in one transaction if they or the setting changed, or a filter is missing.
 - **Server names:** with lockdown on, endpoint names are looked up in the hosts file first (skipping MasterVPN's own session pin), then asked of this computer's DNS servers directly, from sockets bound to each server's adapter (`lockdown::lookup`), not through the DNS Client service, whose queries stay blocked.
-- **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. The service starts lockdown before it recovers any session.
-- **Off:** `SetLockdown` off; with the service stopped, `windows-restore-networking` (and so uninstall) removes the setting and the standing guard. A major upgrade keeps both.
+- **Setting:** `%ProgramData%\MasterVPN\lockdown.json`, inside the protected data directory, opened without following reparse points. Unreadable or invalid counts as on without local networks. One that is not the service's own is moved aside with the rest of a [planted store](#lifetime-and-recovery) and counts for nothing. The service starts lockdown before it recovers any session.
+- **Off:** `SetLockdown` off; with the service stopped, `windows-restore-networking` (and so uninstall) removes the setting and the standing guard. The guard goes whatever the state of the data directory. A major upgrade keeps both.
 
 ## Names
 
@@ -104,6 +104,9 @@ The Linux forwarder runs unchanged ([ARCHITECTURE.md](ARCHITECTURE.md#7-dns-and-
 - **Install and upgrade** are refused while a session exists: each engine sets the volatile `HKLM\SOFTWARE\MasterVPN\Runtime\SessionActive` when it journals a session, and the MSI reads it.
 - **Uninstall** runs `mastervpn-service.exe windows-restore-networking`; failure rolls it back. Administrators can run it any time.
 - **Data directory** (SYSTEM and Administrators only) is opened without following reparse points. A planted or foreign-owned object is renamed `MasterVPN.untrusted-<uuid>`; after three, the service refuses to start.
+- **What is the service's own**, the directory and everything in it, at every start: a plain directory or file with one name, owned by SYSTEM or Administrators, that nobody else may change. Anything else is moved by its handle into a new `MasterVPN.untrusted-<uuid>` directory for SYSTEM and Administrators only, itself unchanged; in a directory of the service's own, only the foreign parts go. If an administrator has let others change the directory or `lockdown.json`, it is closed again and kept, so traffic does not open.
+- **Locked objects:** the take-over and `windows-restore-networking` open them with `SeBackupPrivilege` and `SeRestorePrivilege`, enabled on one thread for that time. The service is registered without a list of required privileges, so LocalSystem's token has both. While its owner holds a planted object open, it cannot be renamed and the service does not start; it is tried again every 5 s.
+- **`windows-restore-networking`** needs nothing from the data directory: it moves what is foreign aside, removes the filters even if that fails, and runs every step after a failed one. It fails if something of MasterVPN's own is left, not if a planted directory could not be moved.
 
 ## Event Log
 
@@ -155,7 +158,7 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 3. Names: learned routes across network changes (`gateway-change`, not yet run).
 4. DNS: OS DoH (`os-doh*`, not yet run with the block on the DNS Client service): whether its HTTPS sockets carry the service SID, and whether names always resolve while its lookups at the network's resolver are blocked. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
 5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting ([`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), not yet run; it does not cover the lock screen).
-6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting (`local-attacks-smoke.py`, not yet run).
+6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting (`planted-*` in `local-attacks-smoke.py`): taking over locked directories by handle and `windows-restore-networking` with an unreadable store are not yet run.
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.
 8. OpenVPN against a 2.6 server of our own, and over IPv6.
 9. Other VPN software: every row of [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py); whether `ipconfig /flushdns` makes the DNS Client reread NRPT rules.

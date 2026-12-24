@@ -46,7 +46,7 @@ pub struct Caller {
 }
 
 /// Owned kernel handle.
-struct Handle(HANDLE);
+pub(super) struct Handle(pub(super) HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -58,7 +58,7 @@ impl Drop for Handle {
 /// Reverts the current thread to the service's own token when dropped. If
 /// that fails the thread keeps the client's identity: abort rather than run
 /// further service code as the client, as Microsoft's guidance requires.
-struct Impersonation;
+pub(super) struct Impersonation;
 
 impl Drop for Impersonation {
     fn drop(&mut self) {

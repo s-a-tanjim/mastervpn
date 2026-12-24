@@ -1001,11 +1001,18 @@ pub fn dialled() -> bool {
 }
 
 /// Hangs up the service's connections and removes the phonebook, its key
-/// and the hosts pin. For startup without a session, and for "Restore
-/// networking"; blocks for at most a few seconds.
+/// and the hosts pin. For startup without a session; blocks for at most a few
+/// seconds.
 pub fn remove_leftovers() -> std::io::Result<()> {
-    let phonebook = ras::phonebook();
-    let handles = ras::owned_connections(&phonebook).unwrap_or_default();
+    hang_up()?;
+    ras::delete_phonebook(&ras::phonebook())?;
+    ras::unpin_hosts()
+}
+
+/// Hangs up the service's connections, found by the phonebook's path, without
+/// reading it.
+pub fn hang_up() -> std::io::Result<()> {
+    let handles = ras::owned_connections(&ras::phonebook()).unwrap_or_default();
     for handle in &handles {
         ras::hang_up(*handle);
     }
@@ -1019,8 +1026,7 @@ pub fn remove_leftovers() -> std::io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    ras::delete_phonebook(&phonebook)?;
-    ras::unpin_hosts()
+    Ok(())
 }
 
 #[cfg(test)]

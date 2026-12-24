@@ -16,6 +16,7 @@ PRIMARY_TOKEN, IMPERSONATION_TOKEN = 1, 2  # TOKEN_TYPE
 WAIT_OBJECT, WAIT_TIMEOUT = 0, 0x102
 TOKEN_USER, SESSION_ID, INTEGRITY_LEVEL = 1, 12, 25  # TOKEN_INFORMATION_CLASS
 QUERY_LIMITED_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY = 0x1000, 0x2, 0x8
+ADJUST_PRIVILEGES, PRIVILEGE_ENABLED = 0x20, 0x2
 DETACHED_PROCESS = 0x8
 SE_GROUP_INTEGRITY = 0x20
 GENERIC_READ, WRITE_DATA, WRITE_ATTRIBUTES, OPEN_EXISTING = 0x80000000, 0x2, 0x100, 3
@@ -23,13 +24,20 @@ SQOS_PRESENT = 0x00100000
 # What a client lets a server do with its identity: SECURITY_IMPERSONATION_LEVEL << 16.
 ANONYMOUS, IDENTIFICATION = 0, 1 << 16
 DUPLEX, FIRST_INSTANCE, REJECT_REMOTE = 3, 0x00080000, 8
-SHARE_READ_WRITE, BACKUP_SEMANTICS = 3, 0x02000000
+SHARE_READ_WRITE, SHARE_DELETE, BACKUP_SEMANTICS = 3, 4, 0x02000000
+DELETE, WRITE_DAC, WRITE_OWNER = 0x10000, 0x40000, 0x80000
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 NO_SESSION = 0xFFFFFFFF
 
 
 class Label(ctypes.Structure):
     _fields_ = [("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD)]
+
+
+class Privilege(ctypes.Structure):
+    """TOKEN_PRIVILEGES with its one entry."""
+    _pack_ = 4
+    _fields_ = [("count", wintypes.DWORD), ("luid", ctypes.c_int64), ("attributes", wintypes.DWORD)]
 
 
 class StartupInfo(ctypes.Structure):
@@ -166,6 +174,34 @@ def acting_as(token):
             raise SystemExit("RevertToSelf failed")
 
 
+@contextlib.contextmanager
+def past_access_lists():
+    """The calling thread may list, rename and delete files whatever their access lists say. Programs
+    started meanwhile do not get this."""
+    advapi, kernel, token = library("advapi32"), library("kernel32"), wintypes.HANDLE()
+    kernel.GetCurrentThread.restype = wintypes.HANDLE
+    advapi.OpenThreadToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+    advapi.AdjustTokenPrivileges.argtypes = [wintypes.HANDLE, wintypes.BOOL, ctypes.POINTER(Privilege), wintypes.DWORD,
+                                             ctypes.c_void_p, ctypes.c_void_p]
+    check(advapi.ImpersonateSelf(IMPERSONATION), "ImpersonateSelf")
+    try:
+        check(advapi.OpenThreadToken(kernel.GetCurrentThread(), ADJUST_PRIVILEGES | TOKEN_QUERY, True, ctypes.byref(token)),
+              "OpenThreadToken")
+        with owned(token):
+            for name in ("SeBackupPrivilege", "SeRestorePrivilege"):
+                luid = ctypes.c_int64()
+                check(advapi.LookupPrivilegeValueW(None, name, ctypes.byref(luid)), name)
+                wanted = Privilege(1, luid.value, PRIVILEGE_ENABLED)
+                done = advapi.AdjustTokenPrivileges(token, False, ctypes.byref(wanted), 0, None, None)
+                # It succeeds without a privilege the token lacks, and says so in the last error.
+                check(done and not ctypes.get_last_error(), name)
+        yield
+    finally:
+        if not advapi.RevertToSelf():
+            raise SystemExit("RevertToSelf failed")
+
+
 def run(token, command, directory, timeout, restricted=False):
     """Runs a program as `token`'s user in this session; its exit status, or None if it was stopped
     after `timeout` seconds. Windows lets that user use this process's desktop, without which a program
@@ -212,6 +248,11 @@ def open_file(path, access, share, flags):
     handle = kernel.CreateFileW(str(path), access, share, None, OPEN_EXISTING, flags, None)
     check(handle != INVALID_HANDLE, f"opening {path}")
     return handle
+
+
+def ask_for(path, access):
+    """Opens a file or directory for these rights alone, and closes it."""
+    close(open_file(path, access, SHARE_READ_WRITE | SHARE_DELETE, BACKUP_SEMANTICS))
 
 
 def open_pipe(path, level=IDENTIFICATION):
