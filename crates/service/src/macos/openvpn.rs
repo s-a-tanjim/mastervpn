@@ -37,7 +37,7 @@
 //! A web sign-in (`AUTH_PENDING`), as on Linux: the server holds the attempt,
 //! Status shows the page's host, and only the user's own request opens a
 //! window in the guard for its sites ([`super::sign_in`]). What happens next is
-//! decided in [`crate::web_sign_in_step`]. The window is closed and the
+//! carried out by [`crate::held_sign_in`]. The window is closed and the
 //! ordinary guard verified before the tunnel's settings are looked at, and
 //! before a failure is reported.
 //!
@@ -53,17 +53,17 @@ use super::{
     net,
     openvpn_engine::{self, Engine, Library},
     other_vpns,
-    sign_in::Window,
+    sign_in::{self, Window},
     utun::Utun,
 };
 use crate::{
     executor::Depth,
+    held_sign_in::{Attempt, Held},
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
     openvpn_server::attempt_limit,
     other_vpns::Yield,
     session_journal::{Journal, Record},
     sign_in::SignIn,
-    web_sign_in_step::{self, Standing, Step, step},
 };
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -84,23 +84,13 @@ use mastervpn_core::{
     },
     policy::{PolicyError, RoutePlan},
 };
-use std::{
-    net::IpAddr,
-    num::NonZeroU32,
-    os::fd::AsFd,
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{net::IpAddr, num::NonZeroU32, os::fd::AsFd, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::watch, task::JoinHandle};
 
 pub type OpenVpnConfiguration = crate::openvpn_session_config::OpenVpnSession;
 
 /// How often the engine is polled while connecting.
 const POLL: Duration = Duration::from_millis(20);
-/// How often the guard and other VPNs are checked while the server holds the
-/// attempt for a web sign-in.
-const HELD_CHECK: Duration = Duration::from_secs(1);
 
 /// The engine, loaded once by the service. Without it the service offers no
 /// OpenVPN.
@@ -200,10 +190,8 @@ pub struct MacOpenVpn {
     guard: Option<Guard>,
     /// A web sign-in's, from before it opens until it is closed.
     window: Option<Window>,
-    /// When the server first held this attempt for a web sign-in.
-    held: Option<Instant>,
-    /// When the held attempt's guard was last checked.
-    held_check: Option<Instant>,
+    /// The web sign-in of this attempt.
+    held: Held,
     target: Option<TransportTarget>,
     library: Arc<Library>,
     directory: PathBuf,
@@ -220,8 +208,7 @@ impl MacOpenVpn {
             bound: None,
             guard: None,
             window: None,
-            held: None,
-            held_check: None,
+            held: Held::default(),
             target: None,
             library,
             directory,
@@ -330,10 +317,7 @@ impl MacOpenVpn {
     /// Every rule we loaded is still there. After a controller restart the
     /// guard object is gone, so only the presence of our rules can be read.
     async fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify().await,
-            None => guard::retained().await.unwrap_or(false),
-        }
+        guard::intact(self.guard.as_ref()).await
     }
 
     /// One poll of the engine: reviews whatever it proposes and reports its
@@ -374,13 +358,12 @@ impl MacOpenVpn {
                 return Err(FailureCode::PolicyVerificationFailed);
             }
             _ => {
-                self.follow(config, web_sign_in_step::Event::Released)
-                    .await?;
+                self.attempt(config).leave().await?;
             }
         }
         match raw.event {
             // The latest event can still be the request the user has met.
-            2 if self.held.is_none() => return Err(FailureCode::UnsupportedConfiguration),
+            2 if !self.held.ever() => return Err(FailureCode::UnsupportedConfiguration),
             3 => return Err(FailureCode::AuthenticationRejected),
             event @ 4..=6 => {
                 crate::log_error!("engine", "The engine raised policy event {event}.");
@@ -423,14 +406,6 @@ impl MacOpenVpn {
             crate::log_warn!("engine", "The server asked for a sign-in after the tunnel.");
             return Err(FailureCode::SignInUnsupported);
         }
-        self.held.get_or_insert_with(Instant::now);
-        if self
-            .held_check
-            .is_none_or(|checked| checked.elapsed() >= HELD_CHECK)
-        {
-            self.check_held(config).await?;
-            self.held_check = Some(Instant::now());
-        }
         let engine = self.engine.as_mut().ok_or(FailureCode::EngineFailed)?;
         let raw = engine
             .sign_in_offer()
@@ -442,98 +417,23 @@ impl MacOpenVpn {
             );
             FailureCode::PolicyVerificationFailed
         })?;
-        if let SignInRequest::Refused(reason) = &request {
-            crate::log_warn!("engine", "The server's sign-in page was refused: {reason}.");
-        }
-        self.follow(config, web_sign_in_step::Event::Held(&request))
-            .await?;
-        self.follow(config, web_sign_in_step::Event::Asked).await
+        self.attempt(config).wait(request).await
     }
 
-    /// What ends a held attempt besides its server: a changed guard or DNS
-    /// entry, and another VPN that would refuse Connect.
-    async fn check_held(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
-        if !self.guard_intact().await {
-            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
-            return Err(FailureCode::ProtectionLost);
+    /// The current attempt, as its web sign-in sees it.
+    fn attempt<'a>(
+        &'a mut self,
+        config: &'a OpenVpnConfiguration,
+    ) -> Attempt<'a, sign_in::Gate<'a>> {
+        Attempt {
+            sign_in: config.sign_in().map(AsRef::as_ref),
+            held: &mut self.held,
+            gate: sign_in::Gate {
+                window: &mut self.window,
+                guard: &mut self.guard,
+                others: &config.other_vpns,
+            },
         }
-        if self.window.as_ref().is_some_and(|open| !open.published()) {
-            crate::log_error!("dns", "The sign-in's DNS entry differs from the window's.");
-            return Err(FailureCode::PolicyVerificationFailed);
-        }
-        other_vpns::check(&config.other_vpns, &[], self.guard.as_mut()).await
-    }
-
-    /// Carries out what [`step`] decides for `event`. A failure ends the
-    /// attempt, and [`Self::verify`] then closes the window.
-    async fn follow(
-        &mut self,
-        config: &OpenVpnConfiguration,
-        event: web_sign_in_step::Event<'_>,
-    ) -> Result<(), FailureCode> {
-        let sign_in = config.sign_in();
-        let held = self.held.map(|since| since.elapsed());
-        let asked = matches!(event, web_sign_in_step::Event::Asked);
-        let request = match sign_in {
-            Some(sign_in) if asked => sign_in.requested(),
-            _ => None,
-        };
-        if asked && request.is_none() {
-            return Ok(());
-        }
-        let decided = step(Standing::of(sign_in.map(AsRef::as_ref), held), event);
-        match (decided, sign_in, event, request) {
-            (Step::Wait | Step::Proceed, ..) => Ok(()),
-            (
-                Step::Show,
-                Some(sign_in),
-                web_sign_in_step::Event::Held(SignInRequest::Page { page, timeout }),
-                _,
-            ) => sign_in
-                .begin(page.clone(), *timeout)
-                .ok_or(FailureCode::Transport),
-            (Step::Open, Some(sign_in), _, Some(request)) => {
-                let others = config.other_vpns.clone();
-                let window = Window::new(request.sites, request.ends, others)?;
-                let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
-                self.window.insert(window).open(guard).await?;
-                // Opening takes time, and no page is handed out late.
-                if sign_in.expired() {
-                    return Err(FailureCode::SignInTimedOut);
-                }
-                sign_in.opened(request.reply);
-                Ok(())
-            }
-            (Step::Answer, Some(sign_in), _, Some(request)) => {
-                sign_in.opened(request.reply);
-                Ok(())
-            }
-            (Step::Close, ..) => self.close_sign_in(config).await,
-            (Step::End(code), ..) => Err(code),
-            // No other step comes without what it needs.
-            _ => Err(FailureCode::PolicyVerificationFailed),
-        }
-    }
-
-    /// Ends the sign-in and its window. The guard is the ordinary one,
-    /// verified, before anything of the tunnel is made.
-    async fn close_sign_in(&mut self, config: &OpenVpnConfiguration) -> Result<(), FailureCode> {
-        if let Some(sign_in) = config.sign_in() {
-            sign_in.end();
-        }
-        self.close_window().await.map_err(|_| {
-            crate::log_error!("guard", "The sign-in window could not be closed.");
-            FailureCode::PolicyVerificationFailed
-        })
-    }
-
-    async fn close_window(&mut self) -> Result<(), FailureCode> {
-        if let Some(window) = self.window.as_mut() {
-            let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
-            window.close(guard).await?;
-            self.window = None;
-        }
-        Ok(())
     }
 
     /// Bind a pending transport socket to the interface that reaches the
@@ -767,18 +667,7 @@ impl MacOpenVpn {
         cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
         let result = self.connect(config, cancel).await;
-        let held = self.held.take().map(|since| since.elapsed());
-        self.held_check = None;
-        let standing = Standing::of(config.sign_in().map(AsRef::as_ref), held);
-        let result =
-            result.map_err(
-                |code| match step(standing, web_sign_in_step::Event::Ended(code)) {
-                    Step::End(code) => code,
-                    _ => code,
-                },
-            );
-        self.close_sign_in(config).await?;
-        result
+        self.attempt(config).end(result).await
     }
 
     async fn connect(
@@ -966,7 +855,10 @@ impl MacOpenVpn {
         if release_protection {
             // The whole anchor goes below, its tables with it.
             self.window = None;
-        } else if self.close_window().await.is_err() {
+        } else if sign_in::close_window(&mut self.window, &mut self.guard)
+            .await
+            .is_err()
+        {
             return Err(std::io::Error::other("the sign-in window is still open"));
         }
         net::remove_dns()?;

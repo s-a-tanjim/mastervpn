@@ -13,31 +13,110 @@
 use super::{
     name_rules,
     names::{self, LISTEN},
-    wfp::{self, SignInPasses},
+    other_vpns,
+    wfp::{self, Guard, SignInPasses},
 };
 use crate::{
+    clock::boot_time,
+    held_sign_in,
     names::{
         forwarder::{Apply, Host, RawSock, Upstream, Work},
         sign_in::{Names, Resolver},
     },
     other_vpns::OtherVpns,
     sign_in::Sites,
-    sign_in_windows::{Door, Keeper, Machine},
+    sign_in_windows::{Door, Health, Keeper, Machine},
 };
-use std::{io, net::IpAddr, sync::Arc};
+use mastervpn_core::connection::model::FailureCode;
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 pub(super) type Window = crate::sign_in_windows::Window<Computer>;
 
+/// A session's guard and the window beside it.
+pub(super) struct Gate<'a> {
+    pub window: &'a mut Option<Window>,
+    pub guard: Option<&'a Guard>,
+    pub others: &'a Arc<OtherVpns>,
+}
+
+impl Gate<'_> {
+    fn guarded(&self) -> Result<(), FailureCode> {
+        if wfp::intact(self.guard) {
+            Ok(())
+        } else {
+            Err(FailureCode::ProtectionLost)
+        }
+    }
+}
+
+impl held_sign_in::Gate for Gate<'_> {
+    async fn check(&mut self) -> Result<(), FailureCode> {
+        self.guarded()?;
+        other_vpns::pin_found(self.others)?;
+        let Some(window) = self.window else {
+            return Ok(());
+        };
+        match window.check().await {
+            Ok(Health::Intact) => Ok(()),
+            // Its thread ends it at the sign-in's deadline.
+            Ok(Health::Over) => Err(FailureCode::SignInTimedOut),
+            Ok(Health::Changed) => {
+                crate::log_error!("dns", "Something else changed the sign-in window.");
+                Err(FailureCode::PolicyVerificationFailed)
+            }
+            Err(error) => {
+                crate::log_error!("dns", "The sign-in window could not be read: {error}");
+                Err(FailureCode::PolicyVerificationFailed)
+            }
+        }
+    }
+
+    async fn open(&mut self, sites: Sites, ends: Duration) -> Result<(), FailureCode> {
+        self.guarded()?;
+        let window = Window::new(Computer {
+            others: self.others.clone(),
+        });
+        let opened = self
+            .window
+            .insert(window)
+            .open(sites, ends, boot_time)
+            .await;
+        opened.map_err(|code| {
+            // Time that ran out meanwhile is no fault of the window.
+            if boot_time().is_none_or(|now| now >= ends) {
+                FailureCode::SignInTimedOut
+            } else {
+                code
+            }
+        })?;
+        self.guarded()
+    }
+
+    async fn close(&mut self) -> Result<(), FailureCode> {
+        if self.window.is_none() {
+            return Ok(());
+        }
+        close_window(self.window).await.map_err(|error| {
+            crate::log_error!("dns", "The sign-in window could not be closed: {error}");
+            FailureCode::PolicyVerificationFailed
+        })?;
+        self.guarded()
+    }
+}
+
+/// Kept after an error, so that cleanup tries again.
+pub(super) async fn close_window(window: &mut Option<Window>) -> io::Result<()> {
+    if let Some(open) = window {
+        open.close().await?;
+        *window = None;
+    }
+    Ok(())
+}
+
 /// This computer, for a session beside `others`.
 pub(super) struct Computer {
     others: Arc<OtherVpns>,
-}
-
-impl Computer {
-    pub fn new(others: Arc<OtherVpns>) -> Self {
-        Self { others }
-    }
 }
 
 /// Removes the name rule of a window whose service ended before it closed it;

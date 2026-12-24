@@ -44,17 +44,19 @@ use super::{
     guard::{self, Guard, GuardError, Names, Policy, Scope},
     names::{self, MacHost},
     net, other_vpns,
-    sign_in::Window,
+    sign_in::{self, Window},
 };
 use crate::{
     executor::Depth,
+    held_sign_in::{Attempt, Held},
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
+    openconnect_session::{refusal, sign_in_request},
     other_vpns::Yield,
     remote_access::Request,
     remote_access_macos::{self as plan, Leftovers},
+    session_config::FEATURES,
     session_journal::{Journal, Record},
     sign_in::SignIn,
-    web_sign_in_step::{self, Standing, Step, step},
 };
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -64,14 +66,14 @@ use mastervpn_core::{
     },
     domain::Carriable,
     model::Protocol,
-    openvpn::web_sign_in::SignInRequest,
     remote_access::RemoteProtocol,
 };
+use mastervpn_ipc::ControllerFeature;
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -84,8 +86,6 @@ mod sstp;
 /// How long a link may take to come up.
 const NEGOTIATION: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(250);
-/// How often the guard and other VPNs are checked during a web sign-in.
-const HELD_CHECK: Duration = Duration::from_secs(1);
 
 /// The protocols this Mac can run: IKEv2 only when the bundled charon and
 /// its hook are installed, the OpenConnect protocols only with their helper; L2TP (System Configuration), PPTP and SSTP (built
@@ -255,9 +255,8 @@ pub struct MacRemote {
     domains: Option<Arc<DomainState>>,
     /// The window of a web sign-in, until the ordinary guard is back.
     window: Option<Window>,
-    /// When this attempt's sign-in page came, and when it was last checked.
-    held: Option<Instant>,
-    held_check: Option<Instant>,
+    /// The web sign-in of this attempt.
+    held: Held,
 }
 
 impl MacRemote {
@@ -272,8 +271,7 @@ impl MacRemote {
             link: None,
             domains: None,
             window: None,
-            held: None,
-            held_check: None,
+            held: Held::default(),
         }
     }
 
@@ -324,6 +322,11 @@ impl MacRemote {
             return Err(FailureCode::EngineFailed);
         }
         if config.protocol().is_openconnect() {
+            let browser = FEATURES.contains(&ControllerFeature::WebSignIn);
+            if let Some((code, reason)) = refusal(&config.profile, browser) {
+                crate::log_warn!("engine", "{reason}");
+                return Err(code);
+            }
             openconnect::check()?;
         }
         if self.guard.is_none()
@@ -719,18 +722,11 @@ impl MacRemote {
         cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
         let result = self.connect(config, cancel).await;
-        let held = self.held.take().map(|since| since.elapsed());
-        self.held_check = None;
-        let standing = Standing::of(config.sign_in.as_deref(), held);
-        let result =
-            result.map_err(
-                |code| match step(standing, web_sign_in_step::Event::Ended(code)) {
-                    Step::End(code) => code,
-                    _ => code,
-                },
-            );
-        self.close_sign_in(config).await?;
-        result
+        let result = match &self.engine {
+            Some(Engine::OpenConnect(client)) => result.map_err(|code| client.settled(code)),
+            _ => result,
+        };
+        self.attempt(config).end(result).await
     }
 
     async fn connect(
@@ -754,10 +750,7 @@ impl MacRemote {
                 deadline = tokio::time::Instant::now() + NEGOTIATION;
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(match &self.engine {
-                    Some(Engine::OpenConnect(client)) => client.too_late(),
-                    _ => FailureCode::PeerUnreachable,
-                });
+                return Err(FailureCode::PeerUnreachable);
             }
             tokio::select! {
                 _ = cancel.changed() => return Err(FailureCode::ControllerStopped),
@@ -786,123 +779,29 @@ impl MacRemote {
             return Ok(());
         };
         if client.assigned()? {
-            return self.follow(config, web_sign_in_step::Event::Released).await;
+            return self.attempt(config).leave().await;
         }
-        let request = match client.page() {
-            None => return Ok(()),
-            Some(Ok(page)) => SignInRequest::Page {
-                page,
-                timeout: None,
+        match client.page() {
+            None => Ok(()),
+            Some(page) => self.attempt(config).wait(sign_in_request(page)).await,
+        }
+    }
+
+    /// The current attempt, as its web sign-in sees it.
+    fn attempt<'a>(&'a mut self, config: &'a Request) -> Attempt<'a, sign_in::Gate<'a>> {
+        Attempt {
+            sign_in: config.sign_in.as_deref(),
+            held: &mut self.held,
+            gate: sign_in::Gate {
+                window: &mut self.window,
+                guard: &mut self.guard,
+                others: &config.other_vpns,
             },
-            Some(Err(reason)) => {
-                crate::log_warn!("engine", "The server's sign-in page was refused: {reason}.");
-                SignInRequest::Refused(reason)
-            }
-        };
-        self.held.get_or_insert_with(Instant::now);
-        if self
-            .held_check
-            .is_none_or(|checked| checked.elapsed() >= HELD_CHECK)
-        {
-            self.check_held(config).await?;
-            self.held_check = Some(Instant::now());
         }
-        self.follow(config, web_sign_in_step::Event::Held(&request))
-            .await?;
-        self.follow(config, web_sign_in_step::Event::Asked).await
-    }
-
-    /// What ends a sign-in besides its server: a changed guard or DNS entry,
-    /// and another VPN that would refuse Connect.
-    async fn check_held(&mut self, config: &Request) -> Result<(), FailureCode> {
-        if !self.guard_intact().await {
-            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
-            return Err(FailureCode::ProtectionLost);
-        }
-        if self.window.as_ref().is_some_and(|open| !open.published()) {
-            crate::log_error!("dns", "The sign-in's DNS entry differs from the window's.");
-            return Err(FailureCode::PolicyVerificationFailed);
-        }
-        other_vpns::check(&config.other_vpns, &[], self.guard.as_mut()).await
-    }
-
-    /// Carries out what [`step`] decides for `event`. A failure ends the
-    /// attempt, and [`Self::verify`] then closes the window.
-    async fn follow(
-        &mut self,
-        config: &Request,
-        event: web_sign_in_step::Event<'_>,
-    ) -> Result<(), FailureCode> {
-        let sign_in = config.sign_in.as_deref();
-        let held = self.held.map(|since| since.elapsed());
-        let asked = matches!(event, web_sign_in_step::Event::Asked);
-        let request = match sign_in {
-            Some(sign_in) if asked => sign_in.requested(),
-            _ => None,
-        };
-        if asked && request.is_none() {
-            return Ok(());
-        }
-        let decided = step(Standing::of(sign_in, held), event);
-        match (decided, sign_in, event, request) {
-            (Step::Wait | Step::Proceed, ..) => Ok(()),
-            (
-                Step::Show,
-                Some(sign_in),
-                web_sign_in_step::Event::Held(SignInRequest::Page { page, timeout }),
-                _,
-            ) => sign_in
-                .begin(page.clone(), *timeout)
-                .ok_or(FailureCode::Transport),
-            (Step::Open, Some(sign_in), _, Some(request)) => {
-                let others = config.other_vpns.clone();
-                let window = Window::new(request.sites, request.ends, others)?;
-                let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
-                self.window.insert(window).open(guard).await?;
-                // Opening takes time, and no page is handed out late.
-                if sign_in.expired() {
-                    return Err(FailureCode::SignInTimedOut);
-                }
-                sign_in.opened(request.reply);
-                Ok(())
-            }
-            (Step::Answer, Some(sign_in), _, Some(request)) => {
-                sign_in.opened(request.reply);
-                Ok(())
-            }
-            (Step::Close, ..) => self.close_sign_in(config).await,
-            (Step::End(code), ..) => Err(code),
-            // No other step comes without what it needs.
-            _ => Err(FailureCode::PolicyVerificationFailed),
-        }
-    }
-
-    /// Ends the sign-in and its window. The guard is the ordinary one,
-    /// verified, before anything of the tunnel is set up.
-    async fn close_sign_in(&mut self, config: &Request) -> Result<(), FailureCode> {
-        if let Some(sign_in) = &config.sign_in {
-            sign_in.end();
-        }
-        self.close_window().await.map_err(|_| {
-            crate::log_error!("guard", "The sign-in window could not be closed.");
-            FailureCode::PolicyVerificationFailed
-        })
-    }
-
-    async fn close_window(&mut self) -> Result<(), FailureCode> {
-        if let Some(window) = self.window.as_mut() {
-            let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
-            window.close(guard).await?;
-            self.window = None;
-        }
-        Ok(())
     }
 
     async fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify().await,
-            None => guard::retained().await.unwrap_or(false),
-        }
+        guard::intact(self.guard.as_ref()).await
     }
 
     /// Guard, link, routes and DNS, as asked of the live session.
@@ -1059,7 +958,10 @@ impl MacRemote {
         if release_protection {
             // The whole anchor goes below, its tables with it.
             self.window = None;
-        } else if self.close_window().await.is_err() {
+        } else if sign_in::close_window(&mut self.window, &mut self.guard)
+            .await
+            .is_err()
+        {
             return Err(std::io::Error::other("the sign-in window is still open"));
         }
         // Includes what a killed controller recorded before this one started.

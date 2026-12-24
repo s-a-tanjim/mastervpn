@@ -1,32 +1,29 @@
 //! The macOS OpenConnect engine without the Mac: the user its helper runs as,
-//! how the helper is started, what it is told, and the thread that reads its
-//! messages and carries the tunnel's packets. `macos::remote::openconnect`
-//! adds the utun and the process list.
+//! how the helper is started, and the thread that reads its messages and
+//! carries the tunnel's packets. `macos::remote::openconnect` adds the utun
+//! and the process list; what Windows decides alike is in
+//! [`crate::openconnect_session`].
 //!
 //! The helper (`helpers/openconnect`, whose `channel.h` is the specification)
 //! parses everything the server sends, as a user of its own. So nothing it
-//! says or carries is trusted: [`Reader`] checks its messages, and [`Relay`]
+//! says or carries is trusted: [`Reader`] checks its messages, and [`Link`]
 //! every packet, both ways.
 use crate::{
-    openconnect_channel::{Identity, Message, Reader, STOP, SignIn, Start, Status, Trust},
-    remote_access::Request,
+    openconnect_channel::{Message, Reader, STOP, STOP_WAIT},
+    openconnect_session::{
+        Link, MTU, log_replaced_settings, requested_mtu, settled, unexplained_end,
+    },
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use mastervpn_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
-    remote_access::{
-        RemoteAccessProfile,
-        openconnect::{OpenConnectSignIn, TunnelReport},
-        pem,
-    },
+    remote_access::{RemoteAccessProfile, openconnect::OpenConnectSignIn},
 };
 use socket2::{Domain, Socket, Type};
 use std::{
     fs::File,
     io,
-    net::{IpAddr, Shutdown},
-    num::{NonZeroU16, NonZeroU32},
+    net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
@@ -42,12 +39,6 @@ use zeroize::Zeroizing;
 
 /// The user, and its group, that the package creates for the helper alone.
 pub(crate) const USER: &str = "_mastervpnoc";
-/// `STOP_SECONDS` of `channel.h`: how long the helper may take to log out.
-pub(crate) const STOP_WAIT: Duration = Duration::from_secs(3);
-/// The most a link carries, whatever the profile or server says, as on Linux.
-const MTU: u16 = 1400;
-/// The least a link with IPv6 carries.
-const MTU_IPV6: u16 = 1280;
 
 /// Where the package numbers its user.
 const NUMBERS: std::ops::RangeInclusive<u32> = 401..=499;
@@ -251,214 +242,16 @@ fn descriptors() -> RawFd {
     }
 }
 
-/// The first message, from a checked request. DTLS is not built here, so a
-/// profile that allows it connects over TLS alone.
-pub(crate) fn start_message(
-    request: &Request,
-    server: IpAddr,
-    interface: NonZeroU32,
-) -> Result<Zeroizing<Vec<u8>>, FailureCode> {
-    let profile = &request.profile;
-    let refused = FailureCode::UnsupportedConfiguration;
-    let section = profile.openconnect().ok_or(refused)?;
-    let port = profile.tls_port().and_then(NonZeroU16::new);
-    let host = profile.server().host();
-    let texts = profile
-        .client_certificate()
-        .zip(profile.client_key())
-        .map(|(certificate, key)| (pem::certificate_text(certificate), key.text()));
-    let identity = texts
-        .as_ref()
-        .map(|(certificate, key)| Identity { certificate, key });
-    let authorities: String = profile
-        .ca_certificates()
-        .iter()
-        .map(|der| pem::certificate_text(der).to_string())
-        .collect();
-    let pin = match &section.public_key_pin {
-        Some(text) => Some(pin(text).ok_or(refused)?),
-        None => None,
-    };
-    let password = |code| SignIn::Password {
-        username: &request.username,
-        password: &request.password,
-        code,
-        identity,
-    };
-    Start {
-        protocol: profile.protocol(),
-        host: &host,
-        port: port.ok_or(refused)?,
-        path: section.path.as_deref(),
-        address: server,
-        interface,
-        mtu: most(profile),
-        sign_in: match section.sign_in {
-            OpenConnectSignIn::Password => password(None),
-            OpenConnectSignIn::PasswordAndCode => password(Some(&request.code)),
-            OpenConnectSignIn::Certificate => SignIn::Certificate(identity.ok_or(refused)?),
-            OpenConnectSignIn::Browser => SignIn::Browser,
-        },
-        group: section.auth_group.as_deref(),
-        trust: match &pin {
-            Some(pin) => Trust::Pin(pin),
-            None if authorities.is_empty() => Trust::System,
-            None => Trust::Authorities(&authorities),
-        },
-    }
-    .encode()
-    .map_err(|error| {
-        crate::log_error!("engine", "{error}");
-        refused
-    })
-}
-
-/// The largest packet the session's link may carry.
-fn most(profile: &RemoteAccessProfile) -> u16 {
-    profile.mtu().unwrap_or(MTU).min(MTU)
-}
-
-/// The hash in a profile's checked `pin-sha256:` text.
-fn pin(text: &str) -> Option<[u8; 32]> {
-    let encoded = text.strip_prefix("pin-sha256:")?;
-    STANDARD.decode(encoded).ok()?.try_into().ok()
-}
-
-/// What the utun gets of the server's report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Link {
-    /// At most one per family.
-    pub addresses: Vec<IpAddr>,
-    pub dns: Vec<IpAddr>,
-    /// Domains the server names as its own, unchecked.
-    pub domains: Vec<String>,
-    pub mtu: u16,
-}
-
-impl Link {
-    /// A family the server gave no route for is not carried.
-    fn new(tunnel: TunnelReport, most: u16) -> Self {
-        let mtu = tunnel.mtu.min(most);
-        let addresses = tunnel.addresses.iter().map(|address| address.addr());
-        Self {
-            addresses: addresses
-                .filter(|address| {
-                    tunnel.carries(address.is_ipv4()) && (address.is_ipv4() || mtu >= MTU_IPV6)
-                })
-                .collect(),
-            dns: tunnel.dns,
-            domains: tunnel.domains,
-            mtu,
-        }
-    }
-}
-
-/// Logs what the server asked for that the user's own choices replace.
-fn describe(tunnel: &TunnelReport) {
-    let [included, excluded] = [tunnel.included, tunnel.excluded].map(|[v4, v6]| v4 + v6);
-    if included + excluded > 0 {
-        crate::log_info!(
-            "engine",
-            "The server routes {included} networks and leaves out {excluded}; the connection's own choice applies."
-        );
-    }
-    if tunnel.proxy_script {
-        crate::log_warn!(
-            "engine",
-            "The server's proxy script was ignored: MasterVPN does not change this computer's proxy."
-        );
-    }
-    if tunnel.banner > 0 {
-        crate::log_info!(
-            "engine",
-            "The server sent a banner of {} bytes, which is not shown.",
-            tunnel.banner
-        );
-    }
-}
-
-/// Why the helper ended, for the log. None of it is the server's text.
-fn reason(status: Status) -> &'static str {
-    match status {
-        Status::Stopped => "it was stopped",
-        Status::BadMessage | Status::BadVersion => "it does not understand this service",
-        Status::NotConfined => "it was started with too many privileges",
-        Status::Internal => "it failed",
-        Status::Unreachable => "the server cannot be reached",
-        Status::TlsFailed => "the TLS connection failed",
-        Status::CertificateRejected => "the server's certificate is not trusted",
-        Status::SignInRefused => "the server refused the sign-in or asked for more",
-        Status::FieldRefused => "the server's form has an unknown field",
-        Status::GroupRefused => "the server does not offer the profile's group, or wants one",
-        Status::SignInEnded => "the server ended the sign-in",
-        Status::WebSignInUnsupported => "the server asks for a web sign-in",
-        Status::SignInPortBusy => "another program uses the port of the browser sign-in",
-        Status::HostScan => "the server wants to run a program that inspects this computer",
-        Status::Redirected => "the server sends its users on to another server",
-        Status::SettingsRefused => "the server's settings do not fit a report",
-        Status::CredentialsUnusable => "the profile's certificates or key cannot be used",
-        Status::SessionEnded => "the session is over",
-        Status::CompressionForced => "the server switched on compression",
-    }
-}
-
 /// What a utun puts before each packet: the address family, in network byte
 /// order. macOS's numbers, whatever system compiles this.
 const FAMILY_SIZE: usize = 4;
 const IPV4: [u8; FAMILY_SIZE] = [0, 0, 0, 2];
 const IPV6: [u8; FAMILY_SIZE] = [0, 0, 0, 30];
 
-/// The source and destination of a packet and its family, which must agree.
-fn addresses(framed: &[u8]) -> Option<(IpAddr, IpAddr)> {
+/// The packet behind its family, which must agree with its version.
+fn unframed(framed: &[u8]) -> Option<&[u8]> {
     let (family, packet) = framed.split_first_chunk::<FAMILY_SIZE>()?;
-    let version = packet.first()? >> 4;
-    match (*family, version) {
-        (IPV4, 4) if packet.len() >= 20 => {
-            let at = |start| IpAddr::from(*packet[start..].first_chunk::<4>().unwrap());
-            Some((at(12), at(16)))
-        }
-        (IPV6, 6) if packet.len() >= 40 => {
-            let at = |start| IpAddr::from(*packet[start..].first_chunk::<16>().unwrap());
-            Some((at(8), at(24)))
-        }
-        _ => None,
-    }
-}
-
-/// Which packets cross, once the tunnel is up.
-struct Relay {
-    addresses: Vec<IpAddr>,
-    mtu: usize,
-}
-
-impl Relay {
-    fn of(link: &Link) -> Self {
-        Self {
-            addresses: link.addresses.clone(),
-            mtu: usize::from(link.mtu),
-        }
-    }
-
-    fn ends(&self, framed: &[u8]) -> Option<(bool, bool)> {
-        if framed.len() > FAMILY_SIZE + self.mtu {
-            return None;
-        }
-        let (source, destination) = addresses(framed)?;
-        Some((
-            self.addresses.contains(&source),
-            self.addresses.contains(&destination),
-        ))
-    }
-
-    /// To the server: from the tunnel's own address only.
-    fn leaves(&self, framed: &[u8]) -> bool {
-        matches!(self.ends(framed), Some((true, _)))
-    }
-
-    /// From the server: for the tunnel's own address, and never from it.
-    fn enters(&self, framed: &[u8]) -> bool {
-        self.ends(framed) == Some((false, true))
-    }
+    matches!((*family, packet.first()? >> 4), (IPV4, 4) | (IPV6, 6)).then_some(packet)
 }
 
 /// What the helper has told so far, and what crossed.
@@ -509,8 +302,8 @@ impl Client {
             reader: Reader::new(browser),
             outgoing: message,
             written: 0,
-            most: most(profile),
-            relay: None,
+            requested_mtu: requested_mtu(profile),
+            carried: None,
             packets_open: true,
             stopping: None,
             told: told.clone(),
@@ -542,14 +335,10 @@ impl Client {
         lock(&self.told).page.clone()
     }
 
-    /// Why the link was not up in time. A server that takes the password and
-    /// then says nothing gets no second one.
-    pub fn too_late(&self) -> FailureCode {
-        if lock(&self.told).reached {
-            FailureCode::AuthenticationRejected
-        } else {
-            FailureCode::PeerUnreachable
-        }
+    /// What `code` means for an attempt that got this far.
+    pub fn settled(&self, code: FailureCode) -> FailureCode {
+        let told = lock(&self.told);
+        settled(code, told.reached, told.link.is_some())
     }
 
     /// Bytes received and sent.
@@ -587,9 +376,9 @@ struct Carrier {
     /// What the helper is still to be sent, and how much of it was.
     outgoing: Zeroizing<Vec<u8>>,
     written: usize,
-    most: u16,
+    requested_mtu: u16,
     /// Set from the tunnel's report until the stop.
-    relay: Option<Relay>,
+    carried: Option<Link>,
     /// The helper's end of the packets is there.
     packets_open: bool,
     /// When a helper that was asked to stop has had its time.
@@ -616,11 +405,7 @@ impl Carrier {
 
     /// What an end without a status stands for.
     fn broken(&self) -> FailureCode {
-        if lock(&self.told).link.is_some() {
-            FailureCode::Transport
-        } else {
-            FailureCode::EngineFailed
-        }
+        unexplained_end(lock(&self.told).link.is_some())
     }
 
     fn turn(&mut self) -> io::Result<Option<FailureCode>> {
@@ -642,7 +427,7 @@ impl Carrier {
         } else {
             libc::POLLIN | libc::POLLOUT
         };
-        let carrying = self.relay.is_some();
+        let carrying = self.carried.is_some();
         let mut polled = [
             wanted(self.channel.control.as_raw_fd(), control, true),
             wanted(
@@ -670,12 +455,12 @@ impl Carrier {
         {
             return Ok(Some(code));
         }
-        let Some(relay) = &self.relay else {
+        let Some(link) = &self.carried else {
             return Ok(None);
         };
         if device != 0 {
-            let (moved, open) = carry(&self.device, &self.channel.packets, |packet| {
-                relay.leaves(packet)
+            let (moved, open) = carry(&self.device, &self.channel.packets, |framed| {
+                unframed(framed).is_some_and(|packet| link.sends(packet))
             });
             lock(&self.told).sent += moved;
             if !open {
@@ -683,8 +468,8 @@ impl Carrier {
             }
         }
         if packets != 0 {
-            let (moved, open) = carry(&self.channel.packets, &self.device, |packet| {
-                relay.enters(packet)
+            let (moved, open) = carry(&self.channel.packets, &self.device, |framed| {
+                unframed(framed).is_some_and(|packet| link.takes(packet))
             });
             lock(&self.told).received += moved;
             // The control stream tells why.
@@ -695,7 +480,7 @@ impl Carrier {
 
     /// Closing the channel is enough for a helper that has no START yet.
     fn begin_stop(&mut self) -> Option<FailureCode> {
-        self.relay = None;
+        self.carried = None;
         if !self.outgoing.is_empty() {
             return Some(FailureCode::ControllerStopped);
         }
@@ -758,10 +543,10 @@ impl Carrier {
                 Message::Reached => lock(&self.told).reached = true,
                 Message::SignIn(page) => lock(&self.told).page = Some(page),
                 Message::Tunnel(tunnel) => {
-                    describe(&tunnel);
-                    let link = Link::new(tunnel, self.most);
+                    log_replaced_settings(&tunnel);
+                    let link = Link::new(tunnel, self.requested_mtu);
                     if self.stopping.is_none() {
-                        self.relay = Some(Relay::of(&link));
+                        self.carried = Some(link.clone());
                     }
                     lock(&self.told).link = Some(link);
                 }
@@ -770,7 +555,7 @@ impl Carrier {
                         crate::log_error!(
                             "engine",
                             "The OpenConnect helper ended: {}.",
-                            reason(status)
+                            status.reason()
                         );
                     }
                     return Ok(Some(failure));

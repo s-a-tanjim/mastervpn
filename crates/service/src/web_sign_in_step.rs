@@ -1,19 +1,16 @@
 //! What an attempt does next while its server may hold it for a web sign-in:
-//! decided here for the engines of Windows (OpenVPN) and macOS (OpenVPN and
-//! OpenConnect), which carry it out. Linux decides the same in `wireguard/openvpn/session/web_sign_in.rs`.
+//! decided here for the OpenVPN and OpenConnect engines of Windows and macOS,
+//! and carried out by [`crate::held_sign_in`]. Linux decides the same in
+//! `wireguard/openvpn/session/web_sign_in.rs`.
 //!
-//! The engine asks [`step`] on every look at an attempt that is not up yet,
-//! with a [`Standing`] read just before: time passes while a step is carried
-//! out, and nothing may open late. Two things stay with the engine:
+//! [`step`] is asked on every look at an attempt that is not up yet, with a
+//! [`Standing`] read just before: time passes while a step is carried out, and
+//! nothing may open late. Two things stay with the engine:
 //!
 //! - While [`SignIn::waiting`], the attempt's own time limit does not run; it
 //!   starts anew when the sign-in ends.
 //! - Once the server has held the attempt, the engine's latest event can still
 //!   be the request for this sign-in, which is then no failure.
-#![cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "Linux decides this in its own engine")
-)]
 use crate::sign_in::{PAGE_WAIT, SignIn, late};
 use mastervpn_core::{
     connection::model::FailureCode,

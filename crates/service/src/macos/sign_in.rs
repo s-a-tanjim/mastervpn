@@ -12,13 +12,14 @@
 use super::{
     commands::{self, PFCTL, run},
     guard::{self, ANCHOR, Guard},
-    names, net,
+    names, net, other_vpns,
 };
 use crate::{
     guard_macos::{
         SIGN_IN_TABLE,
         sign_in::{Door, Ending, Keeper, Opening, Passes, Table, close, end, open},
     },
+    held_sign_in,
     names::{
         darwin::{DNS_TABLE, LISTEN, TableVerb, table_commands},
         sign_in::{Names, Resolver},
@@ -94,11 +95,7 @@ pub(super) struct Window {
 
 impl Window {
     /// Changes nothing yet. The window ends at `ends` whatever happens to it.
-    pub(super) fn new(
-        sites: Sites,
-        ends: Duration,
-        others: Arc<OtherVpns>,
-    ) -> Result<Self, FailureCode> {
+    fn new(sites: Sites, ends: Duration, others: Arc<OtherVpns>) -> Result<Self, FailureCode> {
         let refused = FailureCode::PolicyVerificationFailed;
         let (servers, mut advertised) = names::ordinary()
             .map_err(|error| failed("this Mac's DNS servers could not be read", &error, refused))?;
@@ -139,7 +136,7 @@ impl Window {
     }
 
     /// After a failure the window is closed like an open one.
-    pub(super) async fn open(&mut self, guard: &mut Guard) -> Result<(), FailureCode> {
+    async fn open(&mut self, guard: &mut Guard) -> Result<(), FailureCode> {
         open(&mut Change {
             window: self,
             guard,
@@ -149,7 +146,7 @@ impl Window {
 
     /// The ordinary guard is back, verified, and [`LISTEN`] is free for the
     /// tunnel's own forwarder. After a failure it can be tried again.
-    pub(super) async fn close(&mut self, guard: &mut Guard) -> Result<(), FailureCode> {
+    async fn close(&mut self, guard: &mut Guard) -> Result<(), FailureCode> {
         close(&mut Change {
             window: self,
             guard,
@@ -160,9 +157,56 @@ impl Window {
     }
 
     /// The system still sends the sites' names here, and only those.
-    pub(super) fn published(&self) -> bool {
+    fn published(&self) -> bool {
         net::sign_in_dns_published(LISTEN.into(), &self.domains).unwrap_or(false)
     }
+}
+
+/// A session's guard and the window in it.
+pub(super) struct Gate<'a> {
+    pub window: &'a mut Option<Window>,
+    pub guard: &'a mut Option<Guard>,
+    pub others: &'a Arc<OtherVpns>,
+}
+
+impl held_sign_in::Gate for Gate<'_> {
+    async fn check(&mut self) -> Result<(), FailureCode> {
+        if !guard::intact(self.guard.as_ref()).await {
+            crate::log_error!("guard", "The pf guard no longer matches what was loaded.");
+            return Err(FailureCode::ProtectionLost);
+        }
+        if self.window.as_ref().is_some_and(|open| !open.published()) {
+            crate::log_error!("dns", "The sign-in's DNS entry differs from the window's.");
+            return Err(FailureCode::PolicyVerificationFailed);
+        }
+        other_vpns::check(self.others, &[], self.guard.as_mut()).await
+    }
+
+    async fn open(&mut self, sites: Sites, ends: Duration) -> Result<(), FailureCode> {
+        let window = Window::new(sites, ends, self.others.clone())?;
+        let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
+        self.window.insert(window).open(guard).await
+    }
+
+    async fn close(&mut self) -> Result<(), FailureCode> {
+        close_window(self.window, self.guard).await.map_err(|_| {
+            crate::log_error!("guard", "The sign-in window could not be closed.");
+            FailureCode::PolicyVerificationFailed
+        })
+    }
+}
+
+/// Kept after an error, so that cleanup tries again.
+pub(super) async fn close_window(
+    window: &mut Option<Window>,
+    guard: &mut Option<Guard>,
+) -> Result<(), FailureCode> {
+    if let Some(open) = window {
+        let guard = guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
+        open.close(guard).await?;
+        *window = None;
+    }
+    Ok(())
 }
 
 /// Waits until nothing of the window's resolver holds its address.

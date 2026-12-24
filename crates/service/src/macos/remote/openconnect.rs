@@ -10,10 +10,10 @@
 use super::Up;
 use crate::{
     macos::{net, utun::Utun},
+    openconnect_channel::STOP_WAIT,
+    openconnect_session::start_message,
     remote_access::Request,
-    remote_access_macos::openconnect::{
-        self as plan, Account, AccountError, Client, Found, STOP_WAIT, USER,
-    },
+    remote_access_macos::openconnect::{self as plan, Account, AccountError, Client, Found, USER},
 };
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -260,7 +260,10 @@ impl OpenConnect {
             .filter(|interface| !net::carried_by_tunnel(interface))
             .ok_or(FailureCode::PeerUnreachable)?;
         let outside = net::interface_index(&outside).map_err(failed)?;
-        let message = plan::start_message(config, server, outside)?;
+        let message = start_message(config, server, outside).map_err(|refused| {
+            crate::log_error!("engine", "{refused}");
+            FailureCode::UnsupportedConfiguration
+        })?;
         let utun = Utun::create().map_err(failed)?;
         let device = utun.fd().try_clone().map_err(failed)?;
         let (channel, ends) = plan::channel().map_err(failed)?;
@@ -279,8 +282,9 @@ impl OpenConnect {
         self.client.page()
     }
 
-    pub fn too_late(&self) -> FailureCode {
-        self.client.too_late()
+    /// What `code` means for an attempt that got this far.
+    pub fn settled(&self, code: FailureCode) -> FailureCode {
+        self.client.settled(code)
     }
 
     /// Whether the server assigned the tunnel's addresses.

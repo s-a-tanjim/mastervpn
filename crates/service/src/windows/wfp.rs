@@ -1384,6 +1384,15 @@ pub fn remove_owned() -> io::Result<()> {
     remove_all(&Engine::open(Persistence::UntilReboot)?, &SESSION)
 }
 
+/// The guard as armed; without a guard object (a restarted service), that
+/// filters remain.
+pub fn intact(guard: Option<&Guard>) -> bool {
+    match guard {
+        Some(guard) => guard.verify(),
+        None => retained().unwrap_or(false),
+    }
+}
+
 /// Whether filters from an earlier session are installed (startup recovery).
 pub fn retained() -> io::Result<bool> {
     Ok(!Engine::open(Persistence::Dynamic)?.owned()?.is_empty())

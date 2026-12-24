@@ -5,10 +5,6 @@
 //! it says is trusted: [`Reader`] takes each message only in its turn and
 //! within its limit, and after the first error nothing more. The engines own
 //! the pipes and sockets, the time limits and the packets.
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Windows and macOS engines will use it")
-)]
 use mastervpn_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
@@ -21,6 +17,7 @@ use std::{
     net::{IpAddr, Ipv6Addr},
     num::{NonZeroU16, NonZeroU32},
     ops::RangeInclusive,
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -59,6 +56,10 @@ const _: () = assert!(
 
 /// Asks the helper to log out and end.
 pub(crate) const STOP: [u8; HEADER_SIZE] = header(STOP_TYPE, 0);
+
+/// `STOP_SECONDS` of `channel.h`: the helper has logged out and is gone by
+/// then, or it is killed.
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(3);
 
 const fn header(kind: u16, length: u32) -> [u8; HEADER_SIZE] {
     let ([k0, k1], [l0, l1, l2, l3]) = (kind.to_be_bytes(), length.to_be_bytes());
@@ -119,7 +120,7 @@ pub(crate) enum Trust<'a> {
 /// Names the field, never its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("The helper would refuse the {0}.")]
-pub(crate) struct Refused(&'static str);
+pub(crate) struct Refused(pub &'static str);
 
 /// The fields so far, in ascending order of their ids.
 struct Fields<'a>(Vec<(u16, &'a [u8])>);
@@ -337,6 +338,31 @@ impl Status {
         Self::ALL.get(usize::from(number)).copied()
     }
 
+    /// Why the helper ended, for the log. None of it is the server's text.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Stopped => "it was stopped",
+            Self::BadMessage | Self::BadVersion => "it does not understand this service",
+            Self::NotConfined => "it was started with too many privileges",
+            Self::Internal => "it failed",
+            Self::Unreachable => "the server cannot be reached",
+            Self::TlsFailed => "the TLS connection failed",
+            Self::CertificateRejected => "the server's certificate is not trusted",
+            Self::SignInRefused => "the server refused the sign-in or asked for more",
+            Self::FieldRefused => "the server's form has an unknown field",
+            Self::GroupRefused => "the server does not offer the profile's group, or wants one",
+            Self::SignInEnded => "the server ended the sign-in",
+            Self::WebSignInUnsupported => "the server asks for a web sign-in",
+            Self::SignInPortBusy => "another program uses the port of the browser sign-in",
+            Self::HostScan => "the server wants to run a program that inspects this computer",
+            Self::Redirected => "the server sends its users on to another server",
+            Self::SettingsRefused => "the server's settings do not fit a report",
+            Self::CredentialsUnusable => "the profile's certificates or key cannot be used",
+            Self::SessionEnded => "the session is over",
+            Self::CompressionForced => "the server switched on compression",
+        }
+    }
+
     fn failure(self, stage: Stage) -> FailureCode {
         match (stage, self) {
             // Final even then: another attempt would send the password again,
@@ -544,4 +570,4 @@ impl Reader {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

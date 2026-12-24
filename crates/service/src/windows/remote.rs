@@ -40,17 +40,20 @@
 use super::{
     names::{self, WinHost},
     net,
-    openconnect::{self, Assigned, Browser, Connection},
+    openconnect::{self, Assigned, Connection},
     other_vpns,
     ras::{self, PublishedDns},
+    sign_in::{self, Window},
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
     wintun,
 };
 use crate::{
     executor::Depth,
+    held_sign_in::{Attempt, Held},
     latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
+    openconnect_session::{refusal, sign_in_request},
     other_vpns::Yield,
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
     session_config::FEATURES,
@@ -189,8 +192,11 @@ pub struct WindowsRemote {
     link: Option<Link>,
     /// The attempt of a protocol the OpenConnect helper connects.
     connection: Option<Connection>,
-    /// Its browser sign-in.
-    browser: Browser,
+    /// Its web sign-in, whose browser returns to the helper on loopback, which
+    /// the guard always permits.
+    held: Held,
+    /// Lets the sign-in's sites out; never beside a tunnel.
+    window: Option<Window>,
     /// Loaded by the first such session.
     wintun: Option<Arc<wintun::Library>>,
     guard: Option<Guard>,
@@ -218,7 +224,8 @@ impl WindowsRemote {
             dial: None,
             link: None,
             connection: None,
-            browser: Browser::default(),
+            held: Held::default(),
+            window: None,
             wintun: None,
             guard: None,
             dns: None,
@@ -328,7 +335,7 @@ impl WindowsRemote {
     /// exists.
     fn prepare_helper(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
         let browser = FEATURES.contains(&ControllerFeature::WebSignIn);
-        if let Some((code, reason)) = plan::openconnect::refusal(config, browser) {
+        if let Some((code, reason)) = refusal(&config.profile, browser) {
             crate::log_warn!("engine", "{reason}");
             return Err(code);
         }
@@ -436,7 +443,7 @@ impl WindowsRemote {
     }
 
     fn guard_intact(&self) -> bool {
-        intact(self.guard.as_ref())
+        wfp::intact(self.guard.as_ref())
     }
 
     /// One poll of the dial or the helper: `Ok(true)` once connected. Errors
@@ -738,8 +745,7 @@ impl WindowsRemote {
         let mut deadline = tokio::time::Instant::now() + ATTEMPT;
         loop {
             if self.progress()? {
-                let guard = self.guard.as_ref();
-                self.browser.leave(config, || intact(guard)).await?;
+                self.attempt(config).leave().await?;
                 self.configure(config).await?;
                 self.verify_host()?;
                 self.check_names().await?;
@@ -756,8 +762,7 @@ impl WindowsRemote {
                 }));
             }
             if let Some(page) = self.connection.as_ref().and_then(Connection::page) {
-                let guard = self.guard.as_ref();
-                self.browser.wait(config, page, || intact(guard)).await?;
+                self.attempt(config).wait(sign_in_request(page)).await?;
             }
             if config.sign_in.as_ref().is_some_and(|it| it.waiting()) {
                 // It has its own limit; what follows starts anew.
@@ -784,8 +789,23 @@ impl WindowsRemote {
             return result;
         };
         let result = result.map_err(|code| connection.settled(code));
-        let guard = self.guard.as_ref();
-        self.browser.end(config, result, || intact(guard)).await
+        self.attempt(config).end(result).await
+    }
+
+    /// The current attempt, as its web sign-in sees it.
+    fn attempt<'a>(
+        &'a mut self,
+        config: &'a RemoteAccessConfiguration,
+    ) -> Attempt<'a, sign_in::Gate<'a>> {
+        Attempt {
+            sign_in: config.sign_in.as_deref(),
+            held: &mut self.held,
+            gate: sign_in::Gate {
+                window: &mut self.window,
+                guard: self.guard.as_ref(),
+                others: &config.other_vpns,
+            },
+        }
     }
 
     /// Ends the helper and removes its adapter; hangs up this session's
@@ -829,7 +849,7 @@ impl WindowsRemote {
     /// Remove owned connection resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
         // Before the guard its filters are beside.
-        self.browser.close_window().await?;
+        sign_in::close_window(&mut self.window).await?;
         // Before anything that can fail: Windows may give the interface's
         // LUID to the next connection.
         if let Some(guard) = self.guard.as_mut() {
@@ -972,15 +992,6 @@ impl crate::executor::Platform for WindowsRemote {
             self.check_names().await?;
         }
         self.sample().map(Some)
-    }
-}
-
-/// The guard as armed; without a guard object (a restarted service), that
-/// filters remain.
-fn intact(guard: Option<&Guard>) -> bool {
-    match guard {
-        Some(guard) => guard.verify(),
-        None => wfp::retained().unwrap_or(false),
     }
 }
 

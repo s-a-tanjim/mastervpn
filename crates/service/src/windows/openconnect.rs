@@ -14,26 +14,20 @@
 //! Threads: one reads the helper's messages; two carry packets once the guard
 //! permits the adapter. They end with their pipes, and are joined before the
 //! adapter goes.
-use super::{
-    dll::beside_executable,
-    net,
-    pipe::Descriptor,
-    sign_in::{Computer, Window},
-    wintun,
-};
+use super::{dll::beside_executable, net, pipe::Descriptor, wintun};
 use crate::{
-    clock::boot_time,
-    openconnect_channel::{Message, Reader},
+    openconnect_channel::{Message, Reader, STOP_WAIT},
+    openconnect_session::{
+        self, Link, log_replaced_settings, requested_mtu, start_message, unexplained_end,
+    },
     remote_access::Request,
     remote_access_windows::openconnect::{
-        self as plan, Helper as _, Installed, Link, NotStarted, SERVICE, Unfit,
+        self as plan, Helper as _, Installed, NotStarted, SERVICE, Unfit,
     },
-    sign_in_windows::Health,
-    web_sign_in_step::{Event as Turn, Standing, Step, step},
 };
 use mastervpn_core::{
     connection::model::FailureCode,
-    openvpn::web_sign_in::{PageRefusal, SignInPage, SignInRequest},
+    openvpn::web_sign_in::{PageRefusal, SignInPage},
     remote_access::openconnect::TunnelReport,
 };
 use std::{
@@ -103,7 +97,7 @@ const ADAPTER_NAME: &str = "MasterVPN OpenConnect";
 const START_WAIT: Duration = Duration::from_secs(10);
 /// How long the service may take to stop before it is killed, and then again
 /// until it is seen stopped.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+const SERVICE_STOP_WAIT: Duration = Duration::from_secs(5);
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 /// Between looks at whether the start was given up.
 const WAIT_SLICE: Duration = Duration::from_millis(200);
@@ -112,8 +106,6 @@ const PIPE_BUFFER: u32 = 256 * 1024;
 const LONGEST_PACKET: usize = 65_536;
 /// How long the helper's last message may come after its packets ended.
 const LAST_WORD: Duration = Duration::from_secs(1);
-/// How often other VPNs and an open window are checked during a sign-in.
-const HELD_CHECK: Duration = Duration::from_secs(1);
 
 /// The installed helper.
 pub fn program() -> io::Result<PathBuf> {
@@ -234,7 +226,7 @@ pub fn stop_service() -> io::Result<()> {
         if status.current_state == ServiceState::Stopped {
             return Ok(());
         }
-        if started.elapsed() >= 2 * STOP_WAIT {
+        if started.elapsed() >= 2 * SERVICE_STOP_WAIT {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the helper's service did not stop",
@@ -242,7 +234,7 @@ pub fn stop_service() -> io::Result<()> {
         }
         // Refused while it starts, so it is asked again.
         let _ = service.stop();
-        if started.elapsed() >= STOP_WAIT
+        if started.elapsed() >= SERVICE_STOP_WAIT
             && let Some(id) = status.process_id
             && let Ok(process) = open_process(id)
         {
@@ -486,7 +478,11 @@ fn listen(pipe: &Pipe, halt: &Event, told: &Mutex<Told>, browser: bool) {
                     Ok(Some(Message::SignIn(page))) => lock(told).page = Some(page),
                     Ok(Some(Message::Tunnel(tunnel))) => lock(told).tunnel = Some(tunnel),
                     Ok(Some(Message::Ended { status, failure })) => {
-                        crate::log_info!("engine", "The OpenConnect helper ended: {status:?}.");
+                        crate::log_info!(
+                            "engine",
+                            "The OpenConnect helper ended: {}.",
+                            status.reason()
+                        );
                         lock(told).failed = Some(failure);
                         return;
                     }
@@ -499,11 +495,7 @@ fn listen(pipe: &Pipe, halt: &Event, told: &Mutex<Told>, browser: bool) {
         crate::log_error!("engine", "{malformed}");
     }
     let mut told = lock(told);
-    told.failed = Some(if told.tunnel.is_some() {
-        FailureCode::Transport
-    } else {
-        FailureCode::EngineFailed
-    });
+    told.failed = Some(unexplained_end(told.tunnel.is_some()));
 }
 
 /// The helper of one attempt.
@@ -693,7 +685,7 @@ impl plan::Helper for Process {
         let [control, _] = self.pipes()?;
         let until = Until {
             halt: &self.halt,
-            limit: Some(plan::LOGOUT),
+            limit: Some(STOP_WAIT),
         };
         control.write(message, &self.done, &until)
     }
@@ -873,8 +865,8 @@ impl Connection {
         )
         .map_err(|_| FailureCode::Transport)?;
         let interface = NonZeroU32::new(bound.0).ok_or(FailureCode::Transport)?;
-        let message = plan::start_message(config, server, interface).map_err(|reason| {
-            crate::log_error!("engine", "{reason}");
+        let message = start_message(config, server, interface).map_err(|refused| {
+            crate::log_error!("engine", "{refused}");
             FailureCode::UnsupportedConfiguration
         })?;
         let told = Arc::new(Mutex::new(Told::default()));
@@ -915,7 +907,7 @@ impl Connection {
         let told = lock(&self.told);
         let carried = told.tunnel.is_some();
         if let Some(code) = told.failed {
-            return Err(plan::settled(code, told.reached, carried));
+            return Err(code);
         }
         let relay = self
             .tunnel
@@ -938,7 +930,7 @@ impl Connection {
     /// What `code` means for an attempt that got this far.
     pub fn settled(&self, code: FailureCode) -> FailureCode {
         let told = lock(&self.told);
-        plan::settled(code, told.reached, told.tunnel.is_some())
+        openconnect_session::settled(code, told.reached, told.tunnel.is_some())
     }
 
     pub fn page(&self) -> Option<Result<SignInPage, PageRefusal>> {
@@ -956,11 +948,14 @@ impl Connection {
             .tunnel
             .clone()
             .ok_or(FailureCode::EngineFailed)?;
-        describe(&report);
-        let link = Link::new(config, &report);
+        log_replaced_settings(&report);
+        let link = Link::new(report, requested_mtu(&config.profile));
         if link.addresses.is_empty() {
-            crate::log_error!("engine", "The server assigned no usable address.");
-            return Err(FailureCode::PolicyVerificationFailed);
+            crate::log_error!(
+                "engine",
+                "The server assigned no address the tunnel can use."
+            );
+            return Err(FailureCode::UnsupportedConfiguration);
         }
         let failed = |error: io::Error| {
             crate::log_error!("engine", "Configuring the tunnel adapter failed: {error}");
@@ -992,20 +987,20 @@ impl Connection {
             crate::log_error!("engine", "The tunnel session could not start: {error}");
             FailureCode::EngineFailed
         })?;
-        let addresses = link.addresses.clone();
+        let assigned = Assigned {
+            luid,
+            index,
+            addresses: link.addresses.clone(),
+            dns: link.dns.clone(),
+            domains: link.domains.clone(),
+        };
         self.tunnel = Some(Tunnel {
             relay: None,
             session: Arc::new(session),
             _adapter: adapter,
             link,
         });
-        Ok(Assigned {
-            luid,
-            index,
-            addresses,
-            dns: report.dns,
-            domains: report.domains,
-        })
+        Ok(assigned)
     }
 
     /// Carries packets. Called once the guard permits the adapter.
@@ -1057,216 +1052,5 @@ impl Connection {
         }
         self.tunnel = None;
         Ok(())
-    }
-}
-
-/// Logs what the server asked for that the user's own choices replace.
-fn describe(tunnel: &TunnelReport) {
-    let [included, excluded] = [tunnel.included, tunnel.excluded].map(|[v4, v6]| v4 + v6);
-    if included + excluded > 0 {
-        crate::log_info!(
-            "engine",
-            "The server routes {included} networks and leaves out {excluded}; the connection's own choice applies."
-        );
-    }
-    if tunnel.proxy_script {
-        crate::log_warn!(
-            "engine",
-            "The server's proxy script was ignored: MasterVPN does not change this computer's proxy."
-        );
-    }
-    if tunnel.banner > 0 {
-        crate::log_info!(
-            "engine",
-            "The server sent a banner of {} bytes, which is not shown.",
-            tunnel.banner
-        );
-    }
-}
-
-/// A browser sign-in of one attempt: the page the helper reported and the
-/// window that lets its sites out, as for OpenVPN's web sign-in. The browser
-/// then returns to the helper on loopback, which the guard always permits.
-#[derive(Default)]
-pub struct Browser {
-    /// Since when the server waits for the user.
-    held: Option<Instant>,
-    checked: Option<Instant>,
-    /// Never beside a tunnel.
-    window: Option<Window>,
-}
-
-impl Browser {
-    fn standing(&self, config: &Request) -> Standing {
-        let held = self.held.map(|since| since.elapsed());
-        Standing::of(config.sign_in.as_deref(), held)
-    }
-
-    /// One look at an attempt whose page waits for the user. `guarded` is
-    /// whether the ordinary guard is whole.
-    pub async fn wait(
-        &mut self,
-        config: &Request,
-        page: Result<SignInPage, PageRefusal>,
-        guarded: impl Fn() -> bool,
-    ) -> Result<(), FailureCode> {
-        self.held.get_or_insert_with(Instant::now);
-        self.check(config).await?;
-        let request = match page {
-            Ok(page) => SignInRequest::Page {
-                page,
-                timeout: None,
-            },
-            Err(reason) => {
-                crate::log_warn!("engine", "The server's sign-in page was refused: {reason}.");
-                SignInRequest::Refused(reason)
-            }
-        };
-        match step(self.standing(config), Turn::Held(&request)) {
-            Step::End(code) => return Err(code),
-            Step::Show => {
-                if let (Some(sign_in), SignInRequest::Page { page, timeout }) =
-                    (&config.sign_in, request)
-                {
-                    sign_in.begin(page, timeout).ok_or(FailureCode::Transport)?;
-                }
-            }
-            _ => {}
-        }
-        self.open(config, guarded).await
-    }
-
-    /// Another VPN that takes every name ends a sign-in as it refuses Connect,
-    /// and an open window is as it was made.
-    async fn check(&mut self, config: &Request) -> Result<(), FailureCode> {
-        if self
-            .checked
-            .is_some_and(|checked| checked.elapsed() < HELD_CHECK)
-        {
-            return Ok(());
-        }
-        super::other_vpns::pin_found(&config.other_vpns)?;
-        if let Some(window) = &mut self.window {
-            match window.check().await {
-                Ok(Health::Intact) => {}
-                // Its thread ends it at the sign-in's deadline.
-                Ok(Health::Over) => return Err(FailureCode::SignInTimedOut),
-                Ok(Health::Changed) => {
-                    crate::log_error!("dns", "Something else changed the sign-in window.");
-                    return Err(FailureCode::PolicyVerificationFailed);
-                }
-                Err(error) => {
-                    crate::log_error!("dns", "The sign-in window could not be read: {error}");
-                    return Err(FailureCode::PolicyVerificationFailed);
-                }
-            }
-        }
-        self.checked = Some(Instant::now());
-        Ok(())
-    }
-
-    /// Opens the window once the user asks for the page, and hands it out.
-    async fn open(
-        &mut self,
-        config: &Request,
-        guarded: impl Fn() -> bool,
-    ) -> Result<(), FailureCode> {
-        let Some(sign_in) = &config.sign_in else {
-            return Ok(());
-        };
-        let Some(request) = sign_in.requested() else {
-            return Ok(());
-        };
-        match step(self.standing(config), Turn::Asked) {
-            Step::Open => {
-                if !guarded() {
-                    return Err(FailureCode::ProtectionLost);
-                }
-                self.window
-                    .insert(Window::new(Computer::new(config.other_vpns.clone())))
-                    .open(request.sites, request.ends, boot_time)
-                    .await
-                    // Time that ran out meanwhile is no fault of the window.
-                    .map_err(|code| {
-                        if sign_in.expired() {
-                            FailureCode::SignInTimedOut
-                        } else {
-                            code
-                        }
-                    })?;
-                if !guarded() {
-                    return Err(FailureCode::ProtectionLost);
-                }
-            }
-            Step::Answer => {}
-            Step::End(code) => return Err(code),
-            _ => return Ok(()),
-        }
-        sign_in.opened(request.reply);
-        Ok(())
-    }
-
-    /// The server goes on to the tunnel: the sign-in and its window end first.
-    pub async fn leave(
-        &mut self,
-        config: &Request,
-        guarded: impl Fn() -> bool,
-    ) -> Result<(), FailureCode> {
-        match step(self.standing(config), Turn::Released) {
-            Step::Close => self.close(config, guarded).await,
-            Step::End(code) => Err(code),
-            _ => Ok(()),
-        }
-    }
-
-    /// The guard is the ordinary one, verified, once this returns.
-    async fn close(
-        &mut self,
-        config: &Request,
-        guarded: impl Fn() -> bool,
-    ) -> Result<(), FailureCode> {
-        if let Some(sign_in) = &config.sign_in {
-            sign_in.end();
-        }
-        if self.window.is_none() {
-            return Ok(());
-        }
-        self.close_window().await.map_err(|error| {
-            crate::log_error!("dns", "The sign-in window could not be closed: {error}");
-            FailureCode::PolicyVerificationFailed
-        })?;
-        if guarded() {
-            Ok(())
-        } else {
-            Err(FailureCode::ProtectionLost)
-        }
-    }
-
-    /// Kept after an error, so that cleanup tries again.
-    pub async fn close_window(&mut self) -> io::Result<()> {
-        if let Some(window) = &mut self.window {
-            window.close().await?;
-            self.window = None;
-        }
-        Ok(())
-    }
-
-    /// However the attempt ended, its sign-in ends too.
-    pub async fn end<T>(
-        &mut self,
-        config: &Request,
-        result: Result<T, FailureCode>,
-        guarded: impl Fn() -> bool,
-    ) -> Result<T, FailureCode> {
-        let result = result.map_err(
-            |code| match step(self.standing(config), Turn::Ended(code)) {
-                Step::End(code) => code,
-                _ => code,
-            },
-        );
-        self.held = None;
-        self.checked = None;
-        self.close(config, guarded).await?;
-        result
     }
 }

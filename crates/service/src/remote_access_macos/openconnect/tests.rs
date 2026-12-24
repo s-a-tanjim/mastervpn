@@ -1,54 +1,21 @@
 use super::*;
-use mastervpn_core::remote_access::Platform;
-use mastervpn_ipc::RemoteAccessInput;
+use crate::{
+    openconnect_channel::tests::vector,
+    openconnect_session::{
+        self,
+        tests::{ipv4, ipv6},
+    },
+    remote_access::Request,
+};
+use mastervpn_core::remote_access::{Platform, openconnect::TunnelReport};
 use serde_json::json;
 use std::io::{Read, Write};
 
-const VECTORS: &str = include_str!("../../../../../tests/fixtures/openconnect-channel.txt");
 const OWN: [&str; 2] = ["198.51.100.7", "2001:db8:1::7"];
 
-fn vector(name: &str) -> Vec<u8> {
-    let line = VECTORS
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-        .unwrap();
-    (0..line.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&line[at..at + 2], 16).unwrap())
-        .collect()
-}
-
-fn ip(text: &str) -> IpAddr {
-    text.parse().unwrap()
-}
-
 fn request(protocol: &str, section: serde_json::Value) -> Request {
-    let (username, password, code) = match section["signIn"].as_str() {
-        Some("password") => ("alice", "secret", ""),
-        Some("passwordAndCode") => ("alice", "secret", "123456"),
-        _ => ("", "", ""),
-    };
-    let secret = |text: &str| Zeroizing::new(text.to_owned());
-    let source = json!({
-        "format": "mastervpn-remote-access", "version": 1,
-        "protocol": protocol, "server": "vpn.example.com", "openconnect": section,
-    });
-    let input = RemoteAccessInput {
-        source: secret(&source.to_string()),
-        allow_bootstrap_dns: true,
-        allow_legacy_crypto: false,
-        allow_lan: false,
-        other_vpns: Vec::new(),
-        app_rules: None,
-        destinations: vec!["0.0.0.0/0".into()],
-        domains: None,
-        dns: None,
-        username: secret(username),
-        password: secret(password),
-        code: secret(code),
-    };
     // Refused for macOS until the engine is switched on.
-    Request::parse(input, &[], Platform::Linux).unwrap()
+    openconnect_session::tests::request(protocol, section, None)
 }
 
 #[test]
@@ -80,66 +47,6 @@ fn only_an_unprivileged_user_of_the_packages_own_runs_the_helper() {
     }
 }
 
-#[test]
-fn the_start_says_what_the_profile_does() {
-    let start = |request: &Request| {
-        let interface = NonZeroU32::new(4).unwrap();
-        start_message(request, ip("192.0.2.1"), interface).unwrap()
-    };
-    let expected = |protocol, sign_in, trust, path, group| {
-        Start {
-            protocol,
-            host: "vpn.example.com",
-            port: NonZeroU16::new(8443).unwrap(),
-            path,
-            address: ip("192.0.2.1"),
-            interface: NonZeroU32::new(4).unwrap(),
-            mtu: MTU,
-            sign_in,
-            group,
-            trust,
-        }
-        .encode()
-        .unwrap()
-    };
-    let password = |code| SignIn::Password {
-        username: "alice",
-        password: "secret",
-        code,
-        identity: None,
-    };
-    use mastervpn_core::remote_access::RemoteProtocol::*;
-    assert_eq!(
-        start(&request(
-            "AnyConnect",
-            json!({ "port": 8443, "path": "staff", "authGroup": "Remote users",
-                    "signIn": "passwordAndCode", "dtls": false }),
-        )),
-        expected(
-            AnyConnect,
-            password(Some("123456")),
-            Trust::System,
-            Some("staff"),
-            Some("Remote users"),
-        )
-    );
-    let pin = format!("pin-sha256:{}", STANDARD.encode([7; 32]));
-    assert_eq!(
-        start(&request(
-            "Fortinet",
-            json!({ "port": 8443, "signIn": "password", "publicKeyPin": pin }),
-        )),
-        expected(Fortinet, password(None), Trust::Pin(&[7; 32]), None, None,)
-    );
-    assert_eq!(
-        start(&request(
-            "AnyConnect",
-            json!({ "port": 8443, "signIn": "browser" }),
-        )),
-        expected(AnyConnect, SignIn::Browser, Trust::System, None, None)
-    );
-}
-
 /// The tunnel of the shared vector.
 fn report() -> TunnelReport {
     let whole = [vector("reached"), vector("report-tunnel")].concat();
@@ -152,80 +59,33 @@ fn report() -> TunnelReport {
     }
 }
 
-#[test]
-fn the_link_is_no_larger_than_any_of_the_three_say() {
-    let own = OWN.map(ip).to_vec();
-    let link = Link::new(report(), MTU);
-    assert_eq!((link.mtu, &link.addresses), (1400, &own));
-    assert_eq!(link.dns, [ip("192.0.2.53"), ip("2001:db8::53")]);
-    assert_eq!(link.domains, report().domains);
-    // Too small for IPv6.
-    let link = Link::new(report(), 1279);
-    assert_eq!((link.mtu, &link.addresses[..]), (1279, &own[..1]));
-    let small = TunnelReport {
-        mtu: 1300,
-        ..report()
-    };
-    assert_eq!(Link::new(small, MTU).mtu, 1300);
-}
-
 /// As a utun gives it: the family's number, then the packet.
 fn packet(source: &str, destination: &str, length: usize) -> Vec<u8> {
-    let mut packet = vec![0; length];
-    match (ip(source), ip(destination)) {
-        (IpAddr::V4(source), IpAddr::V4(destination)) => {
-            packet[0] = 0x45;
-            packet[12..16].copy_from_slice(&source.octets());
-            packet[16..20].copy_from_slice(&destination.octets());
-            [&IPV4[..], &packet].concat()
-        }
-        (IpAddr::V6(source), IpAddr::V6(destination)) => {
-            packet[0] = 0x60;
-            packet[8..24].copy_from_slice(&source.octets());
-            packet[24..40].copy_from_slice(&destination.octets());
-            [&IPV6[..], &packet].concat()
-        }
-        _ => unreachable!(),
+    if source.contains(':') {
+        [&IPV6[..], &ipv6(source, destination, length)].concat()
+    } else {
+        [&IPV4[..], &ipv4(source, destination, length)].concat()
     }
 }
 
 #[test]
-fn only_the_tunnels_own_packets_cross() {
-    let relay = Relay::of(&Link::new(report(), MTU));
-    let peers = ["203.0.113.9", "2001:db8:2::9"];
-    for (own, peer) in OWN.into_iter().zip(peers) {
-        let out = packet(own, peer, 100);
-        let back = packet(peer, own, 100);
-        assert!(relay.leaves(&out) && !relay.enters(&out), "{own}");
-        assert!(relay.enters(&back) && !relay.leaves(&back), "{own}");
-        // Neither side may speak for others, nor the server for this Mac.
-        let foreign = packet(peer, peer, 100);
-        assert!(!relay.leaves(&foreign) && !relay.enters(&foreign));
-        assert!(!relay.enters(&packet(own, own, 100)));
-
-        let largest = packet(own, peer, 1400);
-        assert!(relay.leaves(&largest));
-        assert!(!relay.leaves(&packet(own, peer, 1401)));
-        assert!(!relay.enters(&packet(peer, own, 1401)));
-
+fn a_packet_crosses_only_behind_its_own_family() {
+    for (own, peer) in OWN.into_iter().zip(["203.0.113.9", "2001:db8:2::9"]) {
+        let framed = packet(own, peer, 100);
+        assert_eq!(unframed(&framed), Some(&framed[FAMILY_SIZE..]));
         // A family that differs from the packet's version, or none.
         for family in [[0; 4], [0, 0, 0, 24], [30, 0, 0, 0], [1, 0, 0, 2]] {
-            let mut wrong = back.clone();
+            let mut wrong = framed.clone();
             wrong[..4].copy_from_slice(&family);
-            assert!(!relay.enters(&wrong), "{family:?}");
+            assert_eq!(unframed(&wrong), None, "{family:?}");
         }
-        let mut wrong = back.clone();
+        let mut wrong = framed.clone();
         wrong[4] ^= 0x20;
-        assert!(!relay.enters(&wrong));
-        let header = if own.contains(':') { 44 } else { 24 };
-        for length in 0..header {
-            assert!(!relay.enters(&back[..length]), "{length}");
+        assert_eq!(unframed(&wrong), None);
+        for length in 0..=FAMILY_SIZE {
+            assert_eq!(unframed(&framed[..length]), None, "{length}");
         }
-        assert!(relay.enters(&back[..header]));
     }
-    // A family the link does not carry.
-    let ipv4 = Relay::of(&Link::new(report(), 1279));
-    assert!(!ipv4.enters(&packet(peers[1], OWN[1], 100)));
 }
 
 #[tokio::test]
@@ -372,10 +232,16 @@ fn take(from: &OwnedFd) -> Vec<u8> {
 async fn a_session_carries_its_packets_until_it_is_stopped() {
     let mut session = session("password");
     session.hears(START);
-    assert_eq!(session.client.too_late(), FailureCode::PeerUnreachable);
+    assert_eq!(
+        session.client.settled(FailureCode::PeerUnreachable),
+        FailureCode::PeerUnreachable
+    );
     session.tell(&["reached"]);
     session
-        .until(|client| (client.too_late() == FailureCode::AuthenticationRejected).then_some(()))
+        .until(|client| {
+            let code = client.settled(FailureCode::PeerUnreachable);
+            (code == FailureCode::AuthenticationRejected).then_some(())
+        })
         .await;
     assert_eq!(session.client.link(), Ok(None));
     session.tell(&["report-tunnel"]);

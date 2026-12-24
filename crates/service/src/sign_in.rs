@@ -1,7 +1,6 @@
 //! One connection's web sign-in, shared by its engine, which learns the page
 //! and opens the window, and the executor, which shows it and passes on that
-//! the user wants it opened. The macOS engine refuses the sign-in.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
+//! the user wants it opened.
 use crate::{Account, clock::boot_time, executor::Error};
 use mastervpn_core::{
     connection::{
@@ -75,8 +74,8 @@ impl Sites {
 
 /// The user wants the page opened.
 pub(crate) struct Request {
-    /// It is open already.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// It is open already. Windows and macOS read [`SignIn::status`] for that.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub open: bool,
     pub sites: Sites,
     pub ends: Duration,

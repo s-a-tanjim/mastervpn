@@ -1,26 +1,10 @@
 //! Decisions of the Windows AnyConnect, GlobalProtect and Fortinet engine
 //! (`windows/openconnect.rs`) that need no Windows call: what the helper's
-//! service must be, its pipes, what an attempt is started with, the order of
-//! a start and of an end, which packets pass, and what a failure means.
-use crate::{
-    openconnect_channel::{Identity, SignIn, Start, Trust},
-    remote_access::Request,
-};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use mastervpn_core::{
-    connection::model::FailureCode,
-    remote_access::{
-        openconnect::{OpenConnectSignIn, TunnelReport},
-        pem,
-    },
-};
-use std::{
-    io,
-    net::IpAddr,
-    num::{NonZeroU16, NonZeroU32},
-    time::Duration,
-};
-use zeroize::Zeroizing;
+//! service must be, its pipes, and the order of a start and of an end. What
+//! macOS decides alike is in [`crate::openconnect_session`].
+use crate::openconnect_channel::{STOP, STOP_WAIT};
+use mastervpn_core::connection::model::FailureCode;
+use std::{io, time::Duration};
 
 /// The helper's Windows service, which the installer creates
 /// (`packaging/windows/openconnect-fragment.wxs`).
@@ -32,13 +16,6 @@ pub const ACCOUNT_SID: &str = "S-1-5-80-1166542482-2928118301-2801507826-6953462
 const PRIVILEGE: &str = "SeChangeNotifyPrivilege";
 /// The helper, from the directory of `mastervpn-service.exe`.
 pub const PROGRAM: &str = r"openconnect\openconnect-helper.exe";
-/// `STOP_SECONDS` of `channel.h`: the helper logs out and is gone by then.
-pub const LOGOUT: Duration = Duration::from_secs(3);
-/// The most a tunnel carries, whatever the profile or the server says; the
-/// Linux engine's limit.
-const MTU: u16 = 1400;
-/// The smallest link IPv6 works on.
-const IPV6_MTU: u16 = 1280;
 
 /// How Windows has the helper's service, as its configuration says.
 pub struct Installed {
@@ -90,169 +67,6 @@ pub fn pipe_names(id: &str) -> [String; 2] {
 /// only one.
 pub fn pipe_sddl() -> String {
     format!("D:P(A;;GA;;;SY)(A;;0x12019f;;;{ACCOUNT_SID})")
-}
-
-/// Why this platform cannot carry the profile. `browser`: a window for a
-/// sign-in page can be opened.
-pub fn refusal(config: &Request, browser: bool) -> Option<(FailureCode, &'static str)> {
-    let section = config.profile.openconnect()?;
-    if section.dtls {
-        Some((
-            FailureCode::UnsupportedConfiguration,
-            "The profile asks for DTLS, which MasterVPN uses on Linux only.",
-        ))
-    } else if section.sign_in == OpenConnectSignIn::Browser && !browser {
-        Some((
-            FailureCode::SignInUnsupported,
-            "A browser sign-in is not available on this computer.",
-        ))
-    } else {
-        None
-    }
-}
-
-/// The MTU asked of the server.
-fn requested_mtu(config: &Request) -> u16 {
-    config.profile.mtu().unwrap_or(MTU).min(MTU)
-}
-
-/// The START message of an attempt. An error names a field, never a value.
-pub fn start_message(
-    config: &Request,
-    server: IpAddr,
-    interface: NonZeroU32,
-) -> Result<Zeroizing<Vec<u8>>, String> {
-    let profile = &config.profile;
-    let missing = |what: &str| format!("The profile has no {what}.");
-    let section = profile
-        .openconnect()
-        .ok_or_else(|| missing("sign-in settings"))?;
-    let texts = profile
-        .client_certificate()
-        .zip(profile.client_key())
-        .map(|(certificate, key)| (pem::certificate_text(certificate), key.text()));
-    let identity = texts
-        .as_ref()
-        .map(|(certificate, key)| Identity { certificate, key });
-    let sign_in = match section.sign_in {
-        OpenConnectSignIn::Password | OpenConnectSignIn::PasswordAndCode => SignIn::Password {
-            username: &config.username,
-            password: &config.password,
-            code: (section.sign_in == OpenConnectSignIn::PasswordAndCode)
-                .then_some(config.code.as_str()),
-            identity,
-        },
-        OpenConnectSignIn::Certificate => {
-            SignIn::Certificate(identity.ok_or_else(|| missing("client certificate"))?)
-        }
-        OpenConnectSignIn::Browser => SignIn::Browser,
-    };
-    let pin = section.public_key_pin.as_deref().map(key_pin).transpose()?;
-    let authorities: String = profile
-        .ca_certificates()
-        .iter()
-        .map(|der| pem::certificate_text(der).to_string())
-        .collect();
-    let trust = match &pin {
-        Some(pin) => Trust::Pin(pin),
-        None if authorities.is_empty() => Trust::System,
-        None => Trust::Authorities(&authorities),
-    };
-    Start {
-        protocol: profile.protocol(),
-        host: &profile.server().host(),
-        port: profile
-            .tls_port()
-            .and_then(NonZeroU16::new)
-            .ok_or_else(|| missing("port"))?,
-        path: section.path.as_deref(),
-        address: server,
-        interface,
-        mtu: requested_mtu(config),
-        sign_in,
-        group: section.auth_group.as_deref(),
-        trust,
-    }
-    .encode()
-    .map_err(|refused| refused.to_string())
-}
-
-/// The SHA-256 of `pin-sha256:` and its base64 form.
-fn key_pin(text: &str) -> Result<[u8; 32], String> {
-    text.strip_prefix("pin-sha256:")
-        .and_then(|pin| STANDARD.decode(pin).ok())
-        .and_then(|pin| pin.try_into().ok())
-        .ok_or_else(|| "The profile's key pin is not valid.".to_owned())
-}
-
-/// What the adapter gets of the server's settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Link {
-    pub mtu: u16,
-    pub addresses: Vec<IpAddr>,
-}
-
-impl Link {
-    /// A family the server gave no route for is not carried. The server may
-    /// assign more than it was asked for; the adapter keeps to the request.
-    pub fn new(config: &Request, tunnel: &TunnelReport) -> Self {
-        let mtu = requested_mtu(config).min(tunnel.mtu);
-        let addresses = tunnel
-            .addresses
-            .iter()
-            .map(|address| address.addr())
-            .filter(|address| {
-                tunnel.carries(address.is_ipv4()) && (address.is_ipv4() || mtu >= IPV6_MTU)
-            })
-            .collect();
-        Self { mtu, addresses }
-    }
-
-    /// Whether `packet` goes to the helper: one from the tunnel's own address
-    /// that fits. A longer one would end the helper.
-    pub fn sends(&self, packet: &[u8]) -> bool {
-        self.fits(packet)
-            .is_some_and(|(source, _)| self.addresses.contains(&source))
-    }
-
-    /// Whether a packet of the helper's goes to this computer: one that fits,
-    /// to the tunnel's own address and not from one.
-    pub fn takes(&self, packet: &[u8]) -> bool {
-        self.fits(packet).is_some_and(|(source, destination)| {
-            !self.addresses.contains(&source) && self.addresses.contains(&destination)
-        })
-    }
-
-    /// The source and destination of a whole IP packet within the MTU.
-    fn fits(&self, packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
-        if packet.len() > usize::from(self.mtu) {
-            return None;
-        }
-        let word = |at: usize| {
-            Some(usize::from(u16::from_be_bytes(
-                *packet[at..].first_chunk()?,
-            )))
-        };
-        let v4 = |at: usize| Some(IpAddr::from(*packet[at..].first_chunk::<4>()?));
-        let v6 = |at: usize| Some(IpAddr::from(*packet[at..].first_chunk::<16>()?));
-        let (ends, length) = match packet.first()? >> 4 {
-            4 if packet.len() >= 20 && packet[0] & 0xF >= 5 => ((v4(12)?, v4(16)?), word(2)?),
-            6 if packet.len() >= 40 => ((v6(8)?, v6(24)?), 40 + word(4)?),
-            _ => return None,
-        };
-        (length == packet.len()).then_some(ends)
-    }
-}
-
-/// What an attempt failed of. A server that was reached may have the user's
-/// password, so until a tunnel is up nothing is tried again by itself.
-pub fn settled(code: FailureCode, reached: bool, carried: bool) -> FailureCode {
-    match code {
-        FailureCode::Transport | FailureCode::PeerUnreachable if reached && !carried => {
-            FailureCode::AuthenticationRejected
-        }
-        code => code,
-    }
 }
 
 /// Why the helper's service cannot be used.
@@ -351,8 +165,8 @@ fn start_steps(helper: &mut impl Helper, message: &[u8]) -> Result<(), NotStarte
 /// seen stopped.
 pub fn end(helper: &mut impl Helper) -> io::Result<()> {
     // It may have ended already, with its pipes.
-    if helper.send(&crate::openconnect_channel::STOP).is_ok() {
-        helper.wait_exit(LOGOUT);
+    if helper.send(&STOP).is_ok() {
+        helper.wait_exit(STOP_WAIT);
     }
     helper.close();
     helper.stop_service()

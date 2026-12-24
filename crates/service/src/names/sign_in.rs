@@ -3,7 +3,6 @@
 //! servers, and their addresses pass the guard before the answer is given.
 //! Every other name fails, as it does without this. The guard, the sockets and
 //! what makes the system ask here are the platform's.
-#![cfg_attr(target_os = "macos", allow(dead_code))]
 use super::forwarder::{Answers, Host, Listener, Upstream, Work, directly, hedged};
 use crate::{other_vpns::OtherVpns, sign_in::Sites};
 use mastervpn_core::{

@@ -19,6 +19,9 @@ mod executor;
 /// The macOS guard's pure parts, tested on every host.
 #[cfg(any(target_os = "macos", test))]
 mod guard_macos;
+/// How the Windows and macOS engines carry out a web sign-in.
+#[cfg(any(windows, target_os = "macos", test))]
+mod held_sign_in;
 #[cfg(target_os = "linux")]
 mod host_network;
 /// Tunnel latency, on the platforms that report it.
@@ -38,6 +41,9 @@ mod network_changes;
 mod openconnect_channel;
 #[cfg(target_os = "linux")]
 pub mod openconnect_report;
+/// What the Windows and macOS OpenConnect engines decide alike.
+#[cfg(any(windows, target_os = "macos", test))]
+mod openconnect_session;
 #[cfg(any(networked, test))]
 #[cfg_attr(
     all(target_os = "linux", not(feature = "openvpn-native")),
@@ -75,8 +81,7 @@ mod sstp;
 mod strongswan_vici;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_socket;
-/// How the Windows and macOS OpenVPN engines take a web sign-in, tested on
-/// every host.
+/// What the Windows and macOS engines do next in a web sign-in.
 #[cfg(any(windows, target_os = "macos", test))]
 mod web_sign_in_step;
 #[cfg(target_os = "linux")]

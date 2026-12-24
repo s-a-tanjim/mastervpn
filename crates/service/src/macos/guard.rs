@@ -59,6 +59,15 @@ impl From<io::Error> for GuardError {
     }
 }
 
+/// The guard as armed; without a guard object (a restarted daemon), that its
+/// rules remain.
+pub(super) async fn intact(guard: Option<&Guard>) -> bool {
+    match guard {
+        Some(guard) => guard.verify().await,
+        None => retained().await.unwrap_or(false),
+    }
+}
+
 /// pf is armed for us when the anchor holds rules.
 pub(super) async fn retained() -> io::Result<bool> {
     let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
