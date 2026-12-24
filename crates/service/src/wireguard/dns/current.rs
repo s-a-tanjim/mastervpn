@@ -9,9 +9,9 @@ use mastervpn_core::policy::DnsPlan;
 use std::{net::IpAddr, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
-/// How long a session waits for a resolver that went away, and for its
-/// settings to be back in the new one. Lookups fail meanwhile: the guard does
-/// not depend on the resolver.
+/// How long a session waits for a resolver that went away or does not answer,
+/// and for its settings to be back in a new one. Lookups fail meanwhile: the
+/// guard does not depend on the resolver.
 pub(in crate::wireguard) const RESTART_GRACE: Duration = Duration::from_secs(30);
 
 /// Finds the resolver, with every check of who it is.
@@ -41,6 +41,8 @@ struct Link {
     index: u32,
     /// Read back from the resolver in `found`, not from one before it.
     confirmed: bool,
+    /// The session is connected, so a check may wait.
+    settled: bool,
     lost: Option<Instant>,
 }
 
@@ -115,9 +117,18 @@ impl<S: Source> CurrentResolver<S> {
         self.link = Some(Link {
             index,
             confirmed: true,
+            settled: false,
             lost: None,
         });
         Ok(())
+    }
+
+    /// The session is connected. Before, a check never passes without the
+    /// settings read back.
+    pub fn settled(&mut self) {
+        if let Some(link) = &mut self.link {
+            link.settled = true;
+        }
     }
 
     pub async fn apply_names(
@@ -130,9 +141,10 @@ impl<S: Source> CurrentResolver<S> {
         apply_names(self.guarded().await?, index, server, names, cancellation).await
     }
 
-    /// Checks the tunnel link's settings. A restarted resolver gets them again;
-    /// until they are read back from it the check passes for `RESTART_GRACE`.
-    /// Any other difference fails at once.
+    /// Checks the tunnel link's settings. A restarted resolver gets them again.
+    /// Once `settled`, the check passes for `RESTART_GRACE` until they are read
+    /// back from it, or from one that does not answer. Any other difference
+    /// fails at once.
     pub async fn verify(
         &mut self,
         index: u32,
@@ -142,12 +154,11 @@ impl<S: Source> CurrentResolver<S> {
         cancellation: &watch::Receiver<bool>,
     ) -> Result<(), EngineError> {
         let result = self.check(index, lan, plan, extra, cancellation).await;
-        let restarting = match &result {
-            Err(
-                EngineError::DnsUnavailable
-                | EngineError::DnsVerification
-                | EngineError::DnsUncertain,
-            ) => self.restarting().await,
+        let away = match &result {
+            Err(EngineError::DnsUnavailable) => true,
+            Err(EngineError::DnsVerification | EngineError::DnsUncertain) => {
+                self.restarting().await
+            }
             _ => false,
         };
         let Some(link) = self.link.as_mut().filter(|link| link.index == index) else {
@@ -159,14 +170,16 @@ impl<S: Source> CurrentResolver<S> {
                     "dns",
                     "systemd-resolved restarted and has the tunnel's DNS settings."
                 );
+            } else if link.lost.is_some() {
+                crate::log_info!("dns", "systemd-resolved answers again.");
             }
             link.confirmed = true;
             link.lost = None;
-        } else if restarting {
+        } else if away && link.settled {
             if link.lost.is_none() {
                 crate::log_warn!(
                     "dns",
-                    "systemd-resolved went away. Lookups fail until it is back."
+                    "systemd-resolved is gone or does not answer. Lookups fail until it does."
                 );
             }
             if link.lost.get_or_insert_with(Instant::now).elapsed() < RESTART_GRACE {

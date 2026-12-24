@@ -1122,6 +1122,7 @@ impl<F: Factory, B: LinkBackend> Platform for RemotePlatform<F, B> {
                         };
                         let negotiated = host.negotiate().await.map_err(failure);
                         if negotiated.map_err(refusal)? {
+                            host.backend.dns_settled();
                             let statistics = host.sample().await.ok();
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true,

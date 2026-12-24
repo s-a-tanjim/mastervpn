@@ -1115,7 +1115,10 @@ async fn a_recorded_helper_is_ended_only_while_it_runs_its_program() {
 
 mod sign_in {
     use super::*;
-    use crate::wireguard::tests::no_window_outlives_its_attempt;
+    use crate::wireguard::{
+        dns::current::{CurrentResolver, tests::Machine},
+        tests::no_window_outlives_its_attempt,
+    };
     use mastervpn_core::connection::model::{ConnectionPhase, ProtectionMode};
     use std::sync::Arc;
 
@@ -1369,7 +1372,9 @@ mod sign_in {
             }));
             let sign_in = sites();
             config.sign_in = Some(sign_in.clone());
-            let backend = FakeBackend::default();
+            let machine = Machine::new();
+            let mut backend = FakeBackend::default();
+            backend.resolver = Some(CurrentResolver::new(machine.clone()));
             let window = backend.sign_in.clone();
             let (up, refuses) = <(Rc<Cell<bool>>, Rc<Cell<bool>>)>::default();
             let (platform, manager) = RemotePlatform::new(
@@ -1428,6 +1433,12 @@ mod sign_in {
                     .wait_for(|snapshot| snapshot.phase == phase)
                     .await
                     .unwrap();
+                if phase == ConnectionPhase::Connected {
+                    // Connected, it waits for a resolver that does not answer.
+                    machine.hang();
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    assert_eq!(snapshots.borrow().phase, phase);
+                }
                 drop(handle);
             };
             tokio::time::timeout(Duration::from_secs(60), async {
@@ -1476,6 +1487,7 @@ async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
     assert!(host.negotiate().await.unwrap());
     let servers = machine.servers();
     assert!(!servers.is_empty());
+    host.backend.dns_settled();
     machine.restart();
     host.verify().await.unwrap();
     assert_eq!(machine.servers(), servers);

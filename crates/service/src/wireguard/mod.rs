@@ -120,7 +120,7 @@ pub enum EngineError {
     #[error("The nftables helper is missing or fails ownership/permissions checks.")]
     FirewallHelperUnavailable,
     #[error(
-        "The traffic guard needs the arp family and fib matches of nftables, which this kernel or nft lacks. Check its modules nf_tables, nft_fib_inet, nft_fib_ipv4 and nft_fib_ipv6."
+        "The traffic guard needs the arp family and the fib and ct matches of nftables, which this kernel or nft lacks. Check its modules nf_tables, nft_ct, nft_fib_inet, nft_fib_ipv4 and nft_fib_ipv6."
     )]
     FirewallUnsupported,
     #[error("The existing firewall state conflicts with the requested traffic guard.")]
@@ -253,6 +253,9 @@ trait Backend {
     /// Reverts the link's settings, as far as the resolver lets it. The link is
     /// deleted next, and they go with it.
     async fn clear_dns(&mut self, index: u32, plan: &DnsPlan);
+    /// The session is reported connected: `verify_dns` read the settings back.
+    /// From now on it waits for a resolver that restarts or does not answer.
+    fn dns_settled(&mut self) {}
     /// Waits, for a bounded time, until the resolver knows the deleted link no
     /// more.
     async fn dns_removed(&mut self, index: u32);

@@ -15,7 +15,7 @@ fn policy() -> GuardPolicy {
         accounting: true,
         remote: None,
         other_vpns: Vec::new(),
-        sign_in: false,
+        sign_in: None,
         app_rules: None,
         tunnel_addresses: vec!["10.8.0.2".parse().unwrap()],
         uncarried: Vec::new(),
@@ -329,7 +329,9 @@ async fn a_kernel_without_the_guards_matches_is_told_from_a_failed_guard() {
     let id = Uuid::new_v4();
     firewall.supported(id).await.unwrap();
     let asked = firewall.nft.checked.borrow()[0].to_string();
-    assert!(asked.contains(r#""family":"arp""#) && asked.contains(r#""fib""#));
+    for needed in [r#""family":"arp""#, r#""fib""#, r#""ct""#] {
+        assert!(asked.contains(needed), "{needed}");
+    }
     for (answer, reported) in [
         (
             EngineError::FirewallVerification,
@@ -1381,7 +1383,7 @@ fn every_state_resets_dns_over_tcp_and_answers_the_rest_with_icmp() {
     let dns: DnsPlan = serde_json::from_value(json!({"servers": ["10.8.0.1"]})).unwrap();
     let policy = policy().with_dns(dns).unwrap();
     let mut window = policy.clone();
-    window.sign_in = true;
+    window.sign_in = Some(window_resolver());
     for (policy, index) in [
         (&policy, None),
         (&policy, Some(42)),
@@ -2743,6 +2745,11 @@ fn a_tunnel_resolver_inside_another_vpn_gets_lookups_and_nothing_else() {
     assert!(sent(&closed, "198.51.100.7", 0, 443));
 }
 
+/// Where a sign-in window's own resolver listens in these tests.
+fn window_resolver() -> IpAddr {
+    "127.77.3.4".parse().unwrap()
+}
+
 /// As nft prints it: its JSON has a space after every colon and comma, and
 /// each object a handle.
 fn listed_bytes(objects: &[Value]) -> usize {
@@ -2842,7 +2849,7 @@ fn a_sign_in_window_opens_https_to_its_sites_and_lookups_for_its_own_sockets() {
     let id = Uuid::new_v4();
     let mark = routing::table_id(id).get();
     let ordinary = beside(true, false, &["0.0.0.0/0", "::/0"]);
-    let window = ordinary.signing_in();
+    let window = ordinary.signing_in(window_resolver());
     // The evaluator reads the window's sites from `tunnel`.
     let sets = DomainElements {
         tunnel: vec![
@@ -2913,7 +2920,7 @@ async fn a_sign_in_window_holds_only_its_own_ending_passes_and_leaves_the_guard_
     let id = Uuid::new_v4();
     let policy = beside(false, false, &["0.0.0.0/0", "::/0"]);
     let window = Duration::from_millis(90_500);
-    let passes = sign_in::Passes::new(vec!["192.0.2.53".parse().unwrap()]);
+    let passes = sign_in::Passes::new(window_resolver(), vec!["192.0.2.53".parse().unwrap()]);
     // Only a verified blocking guard is ever opened.
     assert!(
         firewall
@@ -2996,6 +3003,12 @@ async fn a_sign_in_window_holds_only_its_own_ending_passes_and_leaves_the_guard_
     firewall.end_left_sign_in(id, &policy).await.unwrap();
     firewall.verify(id, &policy, None).await.unwrap();
     assert!(plain(&firewall));
+    // One that also holds what no guard does, which could hide a window.
+    let foreign = json!({"map": {"family": INET, "table": table_name(id), "name": "added",
+        "type": "ipv4_addr", "map": "verdict"}});
+    firewall.nft.objects.borrow_mut().push(foreign);
+    firewall.end_left_sign_in(id, &policy).await.unwrap();
+    firewall.verify(id, &policy, None).await.unwrap();
     // A connected session's guard is not this function's business.
     firewall.permit(id, &policy, 42).await.unwrap();
     firewall.end_left_sign_in(id, &policy).await.unwrap();
@@ -3162,7 +3175,7 @@ async fn a_sign_in_window_opens_nothing_more_to_apps_set_apart() {
         (AppMode::TunnelOnly, TUNNEL_ONLY_MARK, false),
     ] {
         let policy = set_apart(mode, &[], &["0.0.0.0/0", "::/0"]);
-        let window = policy.signing_in();
+        let window = policy.signing_in(window_resolver());
         let passes = |packet| allowed_with(&window, id, None, packet, &sets);
         let app = |destination, tcp_port, udp_port| Packet {
             tcp_port,
@@ -3186,7 +3199,7 @@ async fn a_sign_in_window_opens_nothing_more_to_apps_set_apart() {
         let journaled: GuardPolicy =
             serde_json::from_value(serde_json::to_value(&window).unwrap()).unwrap();
         assert_eq!(journaled, policy);
-        let lookups = sign_in::Passes::new(vec!["192.0.2.53".parse().unwrap()]);
+        let lookups = sign_in::Passes::new(window_resolver(), vec!["192.0.2.53".parse().unwrap()]);
         firewall.arm(id, &policy).await.unwrap();
         firewall
             .open_sign_in(id, &policy, &lookups, Duration::from_secs(90))
@@ -3417,6 +3430,7 @@ fn refused_to(
         uid: Some(1000),
         reqid: None,
         forwarded: false,
+        published: false,
         from: SENDS_FROM,
     };
     verdict(policy, id, index, SOURCE_CHAIN, &packet, interface)?
@@ -3448,6 +3462,8 @@ struct Sent {
     /// The security association that will encrypt it.
     reqid: Option<u32>,
     forwarded: bool,
+    /// An answer whose source NAT has restored.
+    published: bool,
     /// Its source port, where it has ports.
     from: u16,
 }
@@ -3502,6 +3518,16 @@ fn verdict(
                 "nfproto" => right == if packet.source.is_ipv4() { 2 } else { 10 },
                 _ => panic!("Unexpected meta match {key}"),
             }
+        } else if let Some(key) = left["ct"]["key"].as_str() {
+            // Every other packet here begins its connection.
+            match key {
+                "direction" => right == u8::from(packet.published),
+                "status" => {
+                    assert_eq!((&condition["op"], right), (&json!("in"), &json!(32)));
+                    return packet.published;
+                }
+                _ => panic!("Unexpected ct match {key}"),
+            }
         } else if left.get("ipsec").is_some() {
             packet.reqid.is_some_and(|reqid| right == reqid)
         } else if let Some(lookup) = left.get("fib") {
@@ -3509,6 +3535,7 @@ fn verdict(
             assert_eq!(*right, 2);
             OWN_ADDRESSES.contains(&packet.source.to_string().as_str())
                 || policy.tunnel_addresses.contains(&packet.source)
+                || packet.source.is_loopback()
         } else {
             match field() {
                 (family, "saddr") => {
@@ -3571,6 +3598,7 @@ fn nothing_is_refused_to_an_address_that_is_not_this_computers() {
                     uid: Some(1000),
                     reqid: None,
                     forwarded: false,
+                    published: false,
                     from: SENDS_FROM,
                 };
                 let what = format!("{engine} {source} {protocol}/{port}");
@@ -3635,6 +3663,7 @@ fn asks(user: u32, server: &str, protocol: u8, port: u16, interface: u32) -> Sen
         uid: Some(user),
         reqid: None,
         forwarded: false,
+        published: false,
         from: SENDS_FROM,
     }
 }
@@ -3679,6 +3708,79 @@ fn systemd_resolved_asks_only_the_tunnels_resolvers() {
                     assert!(leaves(&policy, id, &query, 42, 42), "{engine} {server}");
                     let query = asks(RESOLVER, server, protocol, 53, 2);
                     assert!(!leaves(&policy, id, &query, 2, 2), "{engine} {server}");
+                }
+            }
+        }
+    }
+}
+
+/// A network can name an address of this computer as its resolver: on loopback
+/// systemd-resolved asks the forwarder, or a sign-in window's resolver, alone.
+#[test]
+fn systemd_resolved_asks_no_other_resolver_of_this_computer() {
+    const UDP: u8 = 17;
+    let id = Uuid::new_v4();
+    let selected =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    let rules = DomainRules::compile(&["corp.example".into()], &[], &[]).unwrap();
+    let forwarder: IpAddr = "127.77.1.2".parse().unwrap();
+    for (engine, policy, _) in with_resolver(id, &selected) {
+        let forwarding = policy
+            .clone()
+            .with_domains(rules.clone(), forwarder)
+            .unwrap();
+        let window = policy.signing_in(window_resolver());
+        for (policy, index, asked) in [
+            (&policy, Some(42), None),
+            (&policy, None, None),
+            (&forwarding, Some(42), Some(forwarder)),
+            // resolved is pointed at the forwarder before the tunnel is let through.
+            (&forwarding, None, Some(forwarder)),
+            (&window, None, Some(window_resolver())),
+        ] {
+            for server in [
+                "127.0.0.1",
+                "127.77.1.2",
+                "127.77.3.4",
+                "198.51.100.20",
+                "10.8.0.2",
+                "::1",
+                "2001:db8::20",
+            ] {
+                for (protocol, port) in [(UDP, 53), (TCP, 53), (UDP, 853), (TCP, 443)] {
+                    let ends = |uid, from| {
+                        let packet = Sent {
+                            source: server.parse().unwrap(),
+                            from,
+                            ..asks(uid, server, protocol, port, 1)
+                        };
+                        [LOCAL_CHAIN, CHAIN]
+                            .map(|chain| verdict(policy, id, index, chain, &packet, 1).unwrap())
+                    };
+                    let what = format!("{engine} {index:?} {server} {protocol}/{port}");
+                    let [refused, dropped] = ends(RESOLVER, SENDS_FROM);
+                    if port == 53 && asked == Some(server.parse().unwrap()) {
+                        assert!(refused.get("accept").is_some(), "{what}");
+                        assert!(dropped.get("accept").is_some(), "{what}");
+                    } else {
+                        assert_eq!(
+                            refused,
+                            refusal(if protocol == TCP { "tcp" } else { "udp" }, 53),
+                            "{what}"
+                        );
+                        assert!(dropped.get("drop").is_some(), "{what}");
+                    }
+                    // Its stub answers, and every other program has loopback.
+                    for ends in [
+                        ends(RESOLVER, 53),
+                        ends(1000, SENDS_FROM),
+                        ends(0, SENDS_FROM),
+                    ] {
+                        for end in ends {
+                            assert!(end.get("accept").is_some(), "{what}");
+                        }
+                    }
                 }
             }
         }
@@ -3803,6 +3905,7 @@ fn engines(id: Uuid, selected: &RoutePlan) -> Vec<(&'static str, GuardPolicy, Ve
         uid,
         reqid: None,
         forwarded: false,
+        published: false,
         from: SENDS_FROM,
     };
     let root = Some(0);
@@ -3982,6 +4085,7 @@ fn the_tunnels_addresses_and_its_link_keep_to_each_other() {
                 from: SENDS_FROM,
                 reqid: None,
                 forwarded,
+                published: false,
             };
             let end = |interface| verdict(&policy, id, Some(42), LEAVING_CHAIN, &packet, interface);
             let expected = if passes { "accept" } else { "drop" };
@@ -4015,6 +4119,7 @@ fn the_tunnels_addresses_and_its_link_keep_to_each_other() {
             uid: Some(1000),
             reqid: Some(routing::table_id(id).get()),
             forwarded: true,
+            published: false,
             from: SENDS_FROM,
         };
         assert_eq!(
@@ -4030,6 +4135,62 @@ fn the_tunnels_addresses_and_its_link_keep_to_each_other() {
         // After source NAT (100).
         assert_eq!(chain["chain"]["hook"], "postrouting");
         assert_eq!(chain["chain"]["prio"], 300);
+    }
+}
+
+/// NAT gives a published container's answer the address it was asked at, also
+/// one that this computer has lost since.
+#[test]
+fn a_published_containers_answer_enters_the_tunnel_only_from_its_address() {
+    let id = Uuid::new_v4();
+    let selected =
+        RoutePlan::from_destinations(&["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()])
+            .unwrap();
+    for (engine, policy, _) in engines(id, &selected) {
+        let policy = addressed(policy, &["10.8.0.2/32", "2001:db8:8::2/128"]);
+        for (source, published, passes) in [
+            // Asked through the tunnel.
+            ("10.8.0.2", true, true),
+            ("2001:db8:8::2", true, true),
+            // At the uplink's address, and at one it had.
+            ("198.51.100.20", true, false),
+            ("2001:db8::20", true, false),
+            ("198.51.100.99", true, false),
+            ("2001:db8::99", true, false),
+            // What containers and routed networks begin themselves.
+            ("172.16.0.9", false, true),
+            ("2001:db8:9::9", false, true),
+        ] {
+            let source: IpAddr = source.parse().unwrap();
+            let peer = if source.is_ipv4() {
+                "203.0.113.7"
+            } else {
+                "2001:db8:7::7"
+            };
+            let packet = Sent {
+                source,
+                destination: Some(peer.parse().unwrap()),
+                protocol: TCP,
+                port: 41000,
+                mark: 0,
+                uid: None,
+                reqid: None,
+                forwarded: true,
+                published,
+                from: 443,
+            };
+            let end = verdict(&policy, id, Some(42), LEAVING_CHAIN, &packet, 42).unwrap();
+            let expected = if passes { "accept" } else { "drop" };
+            assert!(end.get(expected).is_some(), "{engine} {source}");
+            // Around the tunnel it answers as before.
+            if !policy.tunnel_addresses.contains(&source) {
+                assert_eq!(
+                    verdict(&policy, id, Some(42), LEAVING_CHAIN, &packet, 2),
+                    None,
+                    "{engine} {source}"
+                );
+            }
+        }
     }
 }
 
@@ -4362,7 +4523,7 @@ async fn the_tunnels_index_on_another_link_is_a_change() {
 #[test]
 fn a_sign_in_window_protects_only_its_own_links_address() {
     let id = Uuid::new_v4();
-    let window = policy().signing_in();
+    let window = policy().signing_in(window_resolver());
     assert!(delivered(&window, id, None, "192.0.0.8", 1));
     assert!(!delivered(&window, id, None, "192.0.0.8", 2));
     assert!(delivered(&window, id, None, "10.8.0.2", 2));

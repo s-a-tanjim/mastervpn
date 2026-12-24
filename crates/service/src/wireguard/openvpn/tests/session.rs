@@ -24,6 +24,47 @@ pub(super) async fn phase(handle: &Handle<Configuration>, desired: ConnectionPha
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_connected_session_waits_for_its_resolver() {
+    use crate::wireguard::dns::current::{CurrentResolver, tests::Machine};
+    let directory = Directory::new();
+    let machine = Machine::new();
+    let (mut host, observed, _cancel) = fixture(&directory);
+    host.backend.resolver = Some(CurrentResolver::new(machine.clone()));
+    observed.borrow_mut().tun_offer = tun_offer(&host.target);
+    observed.borrow_mut().connect_on_tun = true;
+    let platform = super::super::session::Session::new(host, 1000, |_: &Configuration| {
+        panic!("the session must not need another engine")
+    });
+    let (handle, executor) = Executor::new(1000, platform).unwrap();
+    let controls = async {
+        handle
+            .connect(
+                1000,
+                profile_ref(),
+                ProtectionMode::WhileActive,
+                configuration(),
+            )
+            .await
+            .unwrap();
+        phase(&handle, ConnectionPhase::Connected).await;
+        machine.hang();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(handle.snapshots.borrow().phase, ConnectionPhase::Connected);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let ended = handle.snapshots.borrow().clone();
+        assert_eq!(ended.phase, ConnectionPhase::Failed);
+        assert_eq!(ended.protection, ProtectionState::Blocking);
+        handle
+            .disconnect(1000, ended.session.unwrap().id)
+            .await
+            .unwrap();
+        phase(&handle, ConnectionPhase::Disconnected).await;
+        drop(handle);
+    };
+    tokio::join!(controls, executor.run());
+}
+
 #[tokio::test]
 async fn shared_executor_reconnects_with_fresh_engine_under_retained_guard() {
     for reported_first in [true, false] {

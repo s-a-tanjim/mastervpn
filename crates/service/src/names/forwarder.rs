@@ -2204,6 +2204,38 @@ mod tests {
                 .is_empty()
         );
 
+        // A direct name below it is asked elsewhere when it is wired so.
+        for (resolver, completes) in [("blocked", false), ("home", false), ("network", true)] {
+            use mastervpn_core::model::{DnsAssignment, DnsChoice, DnsResolver};
+            let lookup = LookupPolicy::from_choice(&DnsChoice {
+                split: true,
+                resolvers: vec![DnsResolver {
+                    id: "home".into(),
+                    addresses: vec![HOME_DNS.into()],
+                    exit: DomainExit::Direct,
+                }],
+                assignments: vec![DnsAssignment {
+                    resolver: resolver.into(),
+                    patterns: vec!["nas.home.test".into()],
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+            let split = split_state(&["10.8.0.0/24"], true);
+            let state = DomainState::with_lookup(
+                DomainRules::compile(&[], &["nas.home.test".into()], &[]).unwrap(),
+                split.routes().clone(),
+                None,
+                lookup,
+            );
+            assert_eq!(
+                !completing(&state, &["home.test"]).await.is_empty(),
+                completes,
+                "{resolver}"
+            );
+            assert_eq!(completing(&state, &["work.test"]).await, ["work.test"]);
+        }
+
         let state = split_state(&["10.8.0.0/24"], true);
         let others = crate::other_vpns::OtherVpns::new(vec!["wg0".into()]).unwrap();
         others.pin(vec![crate::other_vpns::OtherVpn {

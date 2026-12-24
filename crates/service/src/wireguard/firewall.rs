@@ -114,10 +114,11 @@ pub(super) struct GuardPolicy {
     /// tunnel, if anything. Absent in older journals.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     other_vpns: Vec<OtherVpn>,
-    /// The guard of an open sign-in window (see `sign_in`). Never journaled:
-    /// recovery always installs the guard without it.
+    /// The guard of an open sign-in window (see `sign_in`): the loopback
+    /// address its resolver listens on. Never journaled: recovery always
+    /// installs the guard without it.
     #[serde(skip)]
-    sign_in: bool,
+    sign_in: Option<IpAddr>,
     /// The user's apps set apart. Absent in older journals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     app_rules: Option<AppRules>,
@@ -362,7 +363,7 @@ impl GuardPolicy {
             accounting: true,
             remote: None,
             other_vpns: Vec::new(),
-            sign_in: false,
+            sign_in: None,
             app_rules: None,
             tunnel_addresses: Vec::new(),
             uncarried: routing::uncarried_ipv4(plan),
@@ -386,7 +387,7 @@ impl GuardPolicy {
             accounting: true,
             remote: None,
             other_vpns: Vec::new(),
-            sign_in: false,
+            sign_in: None,
             app_rules: None,
             tunnel_addresses: Vec::new(),
             uncarried: Vec::new(),
@@ -419,7 +420,7 @@ impl GuardPolicy {
             accounting: true,
             remote: Some(remote),
             other_vpns: Vec::new(),
-            sign_in: false,
+            sign_in: None,
             app_rules: None,
             tunnel_addresses: Vec::new(),
             uncarried: Vec::new(),
@@ -705,7 +706,7 @@ impl GuardPolicy {
                 "elem": prefixes.iter().map(|prefix| element(*prefix)).collect::<Vec<_>>()}}),
             );
         }
-        if self.sign_in {
+        if self.sign_in.is_some() {
             objects.extend(sign_in::sets(&table));
         }
         if index.is_some() && !self.uncarried.is_empty() {
@@ -728,10 +729,6 @@ impl GuardPolicy {
                 "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
             }}))
         };
-        rule(
-            "loopback",
-            vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
-        );
         // Never use a general established/related or mark-only bypass.
         for mut packets in self.transports(id) {
             packets.push(json!({"accept": null}));
@@ -772,6 +769,10 @@ impl GuardPolicy {
             });
             rule("resolver", expressions);
         }
+        rule(
+            "loopback",
+            vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
+        );
         if let Some(index) = index {
             if self.app_mode() == Some(AppMode::Direct) {
                 rule(
@@ -817,7 +818,7 @@ impl GuardPolicy {
             for expressions in self.other_vpn_dns_rules(id) {
                 rule("other-vpn-dns", expressions);
             }
-            if self.sign_in {
+            if self.sign_in.is_some() {
                 for expressions in sign_in::lookups(id) {
                     rule("sign-in-dns", expressions);
                 }
@@ -854,7 +855,7 @@ impl GuardPolicy {
             rule(tag, expressions);
         }
         // After the apps' rules: a tunnel-only app does not use the window.
-        if self.sign_in {
+        if self.sign_in.is_some() {
             for expressions in sign_in::pages() {
                 rule("sign-in", expressions);
             }
@@ -1105,7 +1106,7 @@ impl GuardPolicy {
     /// own addresses.
     fn tunnel_address(&self, objects: &mut Vec<Value>, id: Uuid, index: Option<u32>) {
         let sign_in = [IpAddr::V4(sign_in::LINK_ADDRESS)];
-        let addresses: &[IpAddr] = if self.sign_in {
+        let addresses: &[IpAddr] = if self.sign_in.is_some() {
             &sign_in[..]
         } else if index.is_some() {
             &self.tunnel_addresses
@@ -1257,8 +1258,8 @@ impl GuardPolicy {
     ///
     /// Then nothing of this computer's own leaves by the tunnel from another
     /// address: a packet rerouted after `tunnel_source` saw it is caught here.
-    /// Nor does a published container's answer, forwarded but given the
-    /// uplink's address again by NAT.
+    /// Nor does a published container's answer, forwarded but given back by NAT
+    /// the address it was asked at, which this computer may have lost since.
     ///
     /// No transport of the session's needs a pass: each leaves by the uplink,
     /// from the uplink's address.
@@ -1298,6 +1299,10 @@ impl GuardPolicy {
             rule("tunnel-address", expr);
         }
         let mut expr = vec![on_tunnel(), local_source()];
+        expr.extend(dropped(SOURCES_DROPPED));
+        rule("tunnel-sent", expr);
+        let mut expr = vec![on_tunnel()];
+        expr.extend(published_answer());
         expr.extend(dropped(SOURCES_DROPPED));
         rule("tunnel-sent", expr);
         // Forwarded packets, which alone have an input interface, may keep
@@ -1659,9 +1664,11 @@ impl GuardPolicy {
     /// configuration name, and over TCP it lets the routes choose the link: a
     /// local network could name one that is reached through the tunnel, learn
     /// what is looked up and answer first. So its lookups pass only to the
-    /// tunnel's resolvers, and to none while the forwarder, on loopback, is the
-    /// only one its link has. Whatever the port, which a network can choose
-    /// too (RFC 9463).
+    /// tunnel's resolvers, or only to the forwarder on loopback when that is
+    /// the one its link has. Whatever the port, which a network can choose
+    /// too (RFC 9463), and before loopback is let through: an address of this
+    /// computer can be named as well, and a program there might pass lookups
+    /// on.
     ///
     /// Matches for the rules of the egress chain and of `local_dns`: without a
     /// protocol what passes, then with one what does not. The transports pass
@@ -1672,6 +1679,19 @@ impl GuardPolicy {
         };
         let resolver = || equal(meta("skuid"), json!(user));
         let mut rules = Vec::new();
+        let forwarder = self.domains.as_ref().map(GuardDomains::listen);
+        for listen in forwarder.into_iter().chain(self.sign_in) {
+            let family = if listen.is_ipv4() { "ip" } else { "ip6" };
+            for protocol in ["udp", "tcp"] {
+                let lookup = vec![
+                    resolver(),
+                    equal(meta("oifname"), json!("lo")),
+                    equal(payload(family, "daddr"), json!(listen.to_string())),
+                    equal(payload(protocol, "dport"), json!(53)),
+                ];
+                rules.push((None, lookup));
+            }
+        }
         if let (Some(index), Some(dns), None) = (index, &self.dns, &self.domains) {
             for server in dns.servers() {
                 let family = if server.is_ipv4() { "ip" } else { "ip6" };
@@ -1711,10 +1731,6 @@ impl GuardPolicy {
                 "comment": format!("mastervpn:{id}:{tag}"), "expr": expr
             }}))
         };
-        rule(
-            "loopback",
-            vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
-        );
         if self.resolver_user.is_some() {
             let l2tp = self.l2tp().map(|helper| helper.packets(id));
             for mut packets in self.transports(id).chain(l2tp) {
@@ -1732,6 +1748,10 @@ impl GuardPolicy {
             }
             rule("resolver", expressions);
         }
+        rule(
+            "loopback",
+            vec![equal(meta("oifname"), json!("lo")), json!({"accept": null})],
+        );
         let endpoints = self.endpoints.iter().map(|endpoint| {
             let mark = equal(meta("mark"), json!(routing::table_id(id).get()));
             (mark, endpoint.ip(), endpoint.port())
@@ -1769,7 +1789,7 @@ impl GuardPolicy {
         for expressions in self.other_vpn_dns_rules(id) {
             rule("other-vpn-dns", expressions);
         }
-        if self.sign_in {
+        if self.sign_in.is_some() {
             for expressions in sign_in::lookups(id) {
                 rule("sign-in-dns", expressions);
             }
@@ -1843,6 +1863,17 @@ fn local_source() -> Value {
         json!({"fib": {"result": "type", "flags": ["saddr"]}}),
         json!(libc::RTN_LOCAL),
     )
+}
+
+/// Matches an answer from behind a published port, whose source NAT restores.
+/// By number, as nft lists both with `-n`.
+fn published_answer() -> [Value; 2] {
+    const REPLY: u8 = 1;
+    const DESTINATION_NAT: u32 = 1 << 5;
+    [
+        equal(json!({"ct": {"key": "direction"}}), json!(REPLY)),
+        json!({"match": {"op": "in", "left": {"ct": {"key": "status"}}, "right": DESTINATION_NAT}}),
+    ]
 }
 
 /// Matches on IPv4 sent into the tunnel that does not carry it.
@@ -2178,17 +2209,18 @@ impl<N: Nft> Firewall<N> {
     }
 
     /// Whether the kernel and nft have what not every system has and some
-    /// guards use only once the tunnel is up: the `arp` family and `fib`
-    /// matches. The kernel checks one rule and discards it.
+    /// guards use only once the tunnel is up: the `arp` family, and `fib` and
+    /// `ct` matches. The kernel checks one rule and discards it.
     pub async fn supported(&self, id: Uuid) -> Result<(), EngineError> {
         let table = table_name(id);
+        let [direction, status] = published_answer();
         let commands = [
             json!({"create": {"table": {"family": ARP, "name": table}}}),
             json!({"create": {"table": {"family": INET, "name": table}}}),
             json!({"add": {"chain": {"family": INET, "table": table, "name": LEAVING_CHAIN,
                 "type": "filter", "hook": "postrouting", "prio": 300, "policy": "accept"}}}),
             json!({"add": {"rule": {"family": INET, "table": table, "chain": LEAVING_CHAIN,
-                "expr": [local_source(), {"drop": null}]}}}),
+                "expr": [local_source(), direction, status, {"drop": null}]}}}),
         ];
         self.nft
             .check(json!({"nftables": commands}))

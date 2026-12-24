@@ -161,6 +161,7 @@ impl Session {
         assert_eq!(session.resolver.user().await, Ok(989));
         session.apply().await.unwrap();
         session.verify().await.unwrap();
+        session.resolver.settled();
         session
     }
     async fn apply(&mut self) -> Result<(), EngineError> {
@@ -215,9 +216,28 @@ async fn settings_that_change_without_a_restart_still_fail_at_once() {
     session.machine.state().link.as_mut().unwrap().servers = vec![foreign];
     assert_eq!(session.verify().await, Err(EngineError::DnsConflict));
     assert_eq!(session.machine.servers(), [foreign]);
-    // One that runs but does not answer is no restart.
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resolver_that_does_not_answer_gets_the_same_time_as_one_that_is_gone() {
     let mut session = Session::connected().await;
-    session.machine.state().answers = false;
+    session.machine.hang();
+    session.verify().await.unwrap();
+    tokio::time::advance(RESTART_GRACE - Duration::from_secs(1)).await;
+    session.verify().await.unwrap();
+    // Slow, not gone: its settings are read again, not written.
+    let changes = session.machine.state().changes;
+    session.machine.state().answers = true;
+    session.verify().await.unwrap();
+    assert_eq!(session.machine.state().changes, changes);
+    // The next wait starts anew, and what it finds then counts.
+    session.machine.hang();
+    session.verify().await.unwrap();
+    session.machine.take_over();
+    session.machine.state().answers = true;
+    assert_eq!(session.verify().await, Err(EngineError::DnsVerification));
+    session.machine.hang();
+    tokio::time::advance(RESTART_GRACE).await;
     assert_eq!(session.verify().await, Err(EngineError::DnsUnavailable));
 }
 
@@ -250,6 +270,22 @@ async fn a_connection_being_set_up_does_not_wait() {
     session.machine.stop();
     assert_eq!(session.apply().await, Err(EngineError::DnsUnavailable));
     assert_eq!(session.verify().await, Err(EngineError::DnsUnavailable));
+    // Nor after its settings were made: until it is connected, a check passes
+    // only when they are read back.
+    for goes in [Machine::stop, Machine::hang] {
+        let mut session = Session::connected().await;
+        session.cleanup().await.unwrap();
+        session.machine.link_added();
+        session.apply().await.unwrap();
+        session.verify().await.unwrap();
+        goes(&session.machine);
+        assert_eq!(session.verify().await, Err(EngineError::DnsUnavailable));
+        // From the one that replaced it too, which gets them again.
+        session.machine.state().answers = true;
+        session.machine.restart();
+        session.verify().await.unwrap();
+        assert!(session.settled());
+    }
 }
 
 #[tokio::test(start_paused = true)]

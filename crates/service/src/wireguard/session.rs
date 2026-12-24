@@ -337,6 +337,7 @@ impl Platform for LinuxPlatform {
                             self.liveness = Default::default();
                             self.handshake = handshake;
                             let statistics = self.sample().await?;
+                            self.device.backend.dns_settled();
                             return Ok(Event::Verified(Verification {
                                 tunnel_established: true, routes_verified: true, dns_verified: true,
                                 ipv6_verified: true, protection: ProtectionState::Enforcing,

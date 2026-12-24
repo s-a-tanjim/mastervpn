@@ -480,8 +480,8 @@ impl DomainState {
 
     /// Whether every name under `domain`, one of this computer's search
     /// domains, is asked of this computer's own DNS servers: nothing in it is
-    /// the VPN's, another VPN's or ruled into the tunnel, and it is no
-    /// registry's.
+    /// the VPN's, another VPN's, ruled into the tunnel or wired to another
+    /// resolver, and it is no registry's.
     async fn left_to_the_network(&self, domain: &str) -> bool {
         // No hostname has this label, so no pattern names it.
         let any_name = format!("_.{domain}");
@@ -500,13 +500,18 @@ impl DomainState {
             .automatic
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut tunneled = self.rules.tunnel().iter().chain(automatic.vpn());
+        let mut elsewhere = self
+            .rules
+            .tunnel()
+            .iter()
+            .chain(automatic.vpn())
+            .chain(self.lookup.routes.wired_elsewhere());
         let mut others = self
             .other_vpns
             .get()
             .into_iter()
             .flat_map(|others| others.link_domains());
-        !tunneled.any(|pattern| within(pattern.name())) && !others.any(|name| within(name))
+        !elsewhere.any(|pattern| within(pattern.name())) && !others.any(|name| within(name))
     }
 
     /// This computer's own search domains; their names go direct. Ignored

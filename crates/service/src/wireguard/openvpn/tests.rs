@@ -1003,6 +1003,7 @@ async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
     host.negotiate().await.unwrap();
     let servers = machine.servers();
     assert!(!servers.is_empty());
+    host.backend.dns_settled();
     machine.restart();
     host.verify().await.unwrap();
     assert_eq!(machine.servers(), servers);

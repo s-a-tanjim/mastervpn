@@ -603,6 +603,9 @@ impl Backend for LinuxBackend {
             .verify(index, &lan, plan, &extra, &cancelled)
             .await
     }
+    fn dns_settled(&mut self) {
+        self.resolver.settled();
+    }
     async fn clear_dns(&mut self, index: u32, plan: &mastervpn_core::policy::DnsPlan) {
         self.resolver.clear(index, plan).await
     }

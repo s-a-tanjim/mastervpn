@@ -149,7 +149,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                                 ProtectionState::Off
                             },
                         },
-                        Err(_) => Event::Failed(FailureCode::CleanupIncomplete),
+                        Err(error) => Event::Failed(super::super::session::cleanup_failure(error)),
                     }
                 } else {
                     Event::Failed(FailureCode::PolicyVerificationFailed)

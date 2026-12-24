@@ -19,6 +19,7 @@ HOME = "home.mastervpn.test"  # The network's search domain.
 CORP = "corp.mastervpn.test"  # The VPN's, where it can announce one.
 ANNOUNCES = {"wireguard", "openvpn", "anyconnect", "anyconnect-dtls", "anyconnect-cert"}
 NETWORK, NETWORK6 = "172.31.3.2", "2001:db8:3::2"
+HERE = "172.31.3.1"  # This computer on that network.
 INSIDE, INSIDE6, INTERNET_DNS = "10.210.0.53", "fdc0:210::53", "203.0.113.53"
 # Who answers on each address of the two servers' logs.
 VPN_SIDE = {"any": "vpn", INSIDE: "inside", INSIDE6: "inside6"}
@@ -262,15 +263,16 @@ def asks_of(packets, servers):
 
 def case_network_resolver(lab, case):
     """Full tunnel without split DNS, whose routes lead to the network's own resolver through the tunnel:
-    systemd-resolved, which that link still tells to ask it, gets no packet to it onto any link."""
+    systemd-resolved, which that link still tells to ask it, gets no packet to it onto any link, nor
+    one to the address the network leased this computer, which it also names, onto loopback."""
     v6 = case in lab.IPV6
     servers = [NETWORK, *([NETWORK6] if v6 else [])]
     known, unknown = f"nas.{HOME}", f"printer.{HOME}"
-    with network_dns(lab, *servers), known_host(lab, "198.51.100.77", known), lab.session(case, lab.everything()):
+    with network_dns(lab, HERE, *servers), known_host(lab, "198.51.100.77", known), lab.session(case, lab.everything()):
         routes = [json.loads(lab.sh("ip", "-j", "route", "get", server, check=True))[0].get("dev", "") for server in servers]
         lab.expect(routes[0].startswith("mvp"), f"{NETWORK} is not reached through the tunnel, so this proves nothing: {routes}")
         tunnel, resolvers = routes[0], Resolvers(lab)
-        with lab_capture.Uplinks([tunnel, "ra0", LINK, lab.VM_CARD]) as wire:
+        with lab_capture.Uplinks([tunnel, "lo", "ra0", LINK, lab.VM_CARD]) as wire:
             resolvers.expect(known, {"vpn"}, "198.51.100.77")
             for name in (unknown, "printer", "nas"):
                 started = time.monotonic()
@@ -281,17 +283,18 @@ def case_network_resolver(lab, case):
                 lab.expect(not {"network", "internet"} & set(sides), f"{name} was asked at {sides}")
                 print(f"    {name}: {took:.2f} s, asked at {sides or 'nobody'}: {' '.join(answer.split())[:120]}")
             time.sleep(1)
-        asked_network = asks_of(wire.packets, servers)
+        asked_network = asks_of(wire.packets, [HERE, *servers])
         lab.expect(not asked_network, f"the network's resolver was sent: {asked_network[:4]}")
         lab.expect(any(packet.link == tunnel and packet.port == 53 for packet in wire.packets),
                    "the capture saw no lookup in the tunnel, so it proves nothing")
-        leaked = name_leaks([packet for packet in wire.packets if packet.link != tunnel], set(), set())
+        leaked = name_leaks([packet for packet in wire.packets if packet.link not in (tunnel, "lo")], set(), set())
         lab.expect(not leaked, f"lookups left on the uplinks: {leaked[:4]}")
 
 
 RESOLVED = "systemd-resolved.service"
 BACK_WITHIN = 20  # Seconds from a restart of systemd-resolved until names resolve again.
 FROZEN_WITHIN = 40  # Two questions of 5 s each, after a check that may be waiting for the resolver.
+SLOW_FOR = 15  # Longer than a question waits, and shorter than the controller does.
 GIVES_UP_WITHIN = 75  # The controller waits 30 s, then may ask the protocol's helper for the cause.
 
 
@@ -353,7 +356,8 @@ def connected(lab, case, *destinations, **options):
 
 def case_resolver_restart(lab, case):
     """A session outlives a restart of systemd-resolved, as a package upgrade causes, and its names
-    never reach the network's resolver meanwhile. Without a resolver it ends blocked, and Disconnect
+    never reach the network's resolver meanwhile, and a resolver that answers nothing for a while. Without
+    a resolver it ends blocked, and Disconnect
     works in every state: while none runs, while it is frozen, and in a controller started after the restart."""
     known = f"nas.{HOME}"
     with network_dns(lab, NETWORK), known_host(lab, "198.51.100.77", known):
@@ -397,6 +401,13 @@ def case_resolver_restart(lab, case):
             ended_clean(lab, lab.disconnect())
 
             connected(lab, case, lab.everything())
+            with resolver_frozen(lab):
+                time.sleep(SLOW_FOR)
+            time.sleep(6)  # One full check of the controller.
+            current = lab.status()
+            lab.expect((current["phase"], current["protection"]) == ("connected", "enforcing"),
+                       f"a slow resolver ended the session: {current['phase']} {current['protection']} {current['failure']}")
+            Resolvers(lab).expect(known, {"vpn"}, "198.51.100.77")
             with resolver_frozen(lab):
                 started = time.monotonic()
                 final = lab.disconnect()

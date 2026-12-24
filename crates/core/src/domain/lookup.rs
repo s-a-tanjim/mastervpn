@@ -184,6 +184,14 @@ impl LookupRoutes {
         }
     }
 
+    /// The names wired to any resolver but this network's.
+    pub fn wired_elsewhere(&self) -> impl Iterator<Item = &DomainPattern> {
+        self.assigned
+            .iter()
+            .filter(|(target, _)| *target != LookupTarget::Network)
+            .flat_map(|(_, names)| names)
+    }
+
     /// Every lookup follows its traffic.
     pub fn is_empty(&self) -> bool {
         self.fallback.is_none() && self.assigned.iter().all(|(_, names)| names.is_empty())

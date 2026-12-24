@@ -73,15 +73,18 @@ pub(super) fn pages() -> Vec<Vec<Value>> {
 }
 
 /// What the open window lets through; the guard may hold no more.
-#[derive(Default)]
 pub(in crate::wireguard) struct Passes {
+    listen: IpAddr,
     lookups: Vec<IpAddr>,
     pages: Mutex<BTreeSet<IpAddr>>,
 }
 
 impl Passes {
-    pub fn new(lookups: Vec<IpAddr>) -> Self {
+    /// `listen` is where the window's resolver answers systemd-resolved, and
+    /// `lookups` are the servers it asks.
+    pub fn new(listen: IpAddr, lookups: Vec<IpAddr>) -> Self {
         Self {
+            listen,
             lookups,
             pages: Mutex::default(),
         }
@@ -132,10 +135,10 @@ fn add_commands(
 }
 
 impl GuardPolicy {
-    /// This guard with an open sign-in window.
-    pub(super) fn signing_in(&self) -> Self {
+    /// This guard with an open sign-in window whose resolver is at `listen`.
+    pub(super) fn signing_in(&self, listen: IpAddr) -> Self {
         Self {
-            sign_in: true,
+            sign_in: Some(listen),
             ..self.clone()
         }
     }
@@ -154,7 +157,7 @@ impl<N: Nft> Firewall<N> {
             self.snapshot(id, true)
                 .await?
                 .verify(id, policy, None, self.elements.as_ref())?;
-        self.install(id, &policy.signing_in(), None, &ordinary, true)
+        self.install(id, &policy.signing_in(passes.listen), None, &ordinary, true)
             .await?;
         let lookups =
             add_commands(id, LOOKUPS, &passes.lookups, remaining).ok_or(EngineError::Timeout)?;
@@ -188,7 +191,12 @@ impl<N: Nft> Firewall<N> {
         passes: &Passes,
     ) -> Result<(), EngineError> {
         let snapshot = self.snapshot(id, true).await?;
-        snapshot.verify(id, &policy.signing_in(), None, self.elements.as_ref())?;
+        snapshot.verify(
+            id,
+            &policy.signing_in(passes.listen),
+            None,
+            self.elements.as_ref(),
+        )?;
         if snapshot.passes(id)?.iter().all(|(set, address, ends)| {
             *ends && address.is_some_and(|address| passes.allows(set, address))
         }) {
@@ -199,19 +207,23 @@ impl<N: Nft> Firewall<N> {
     }
 
     /// Ends a window a stopped controller left: its guard becomes the
-    /// journaled one again. Any other guard is left for recovery.
+    /// journaled one again, and so does a table that holds what no guard does,
+    /// which could hide one. Any other guard is left for recovery.
     pub async fn end_left_sign_in(
         &self,
         id: Uuid,
         policy: &GuardPolicy,
     ) -> Result<(), EngineError> {
-        let left = self
-            .snapshot(id, false)
-            .await?
-            .owned(id)
-            .unwrap_or_default()
-            .iter()
-            .any(|object| is_set(&object["set"]["name"]));
+        let left = match self.snapshot(id, false).await?.owned(id) {
+            Ok(objects) => objects.iter().any(|object| is_set(&object["set"]["name"])),
+            Err(_) => {
+                crate::log_warn!(
+                    "firewall",
+                    "The guard of the last session was changed by other software. It is replaced."
+                );
+                true
+            }
+        };
         if left {
             self.block(id, policy, None).await
         } else {

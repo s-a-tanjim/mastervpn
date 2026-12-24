@@ -374,6 +374,12 @@ impl Backend for FakeBackend {
             Err(EngineError::DnsVerification)
         }
     }
+    fn dns_settled(&mut self) {
+        self.history.push("dns_settled");
+        if let Some(resolver) = &mut self.resolver {
+            resolver.settled();
+        }
+    }
     async fn clear_dns(&mut self, index: u32, plan: &DnsPlan) {
         assert_eq!(index, 42);
         self.history.push("clear_dns");
@@ -1186,6 +1192,7 @@ async fn a_session_survives_a_resolver_restart_and_cleans_up_without_one() {
     device.verify(&config, &routes).await.unwrap();
     let servers = machine.servers();
     assert!(!servers.is_empty());
+    device.backend.dns_settled();
     machine.restart();
     device.verify(&config, &routes).await.unwrap();
     assert_eq!(machine.servers(), servers);

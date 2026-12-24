@@ -75,13 +75,14 @@ impl LinuxBackend {
             .iter()
             .map(|server| (server.address, server.index))
             .collect();
+        let listen = super::domains::forwarder_address();
         let passes = Arc::new(Passes::new(
+            listen,
             servers.iter().map(|(address, _)| *address).collect(),
         ));
         let (link, index) = self.create_named_tun(&link_name(id), 1280).await?;
         self.address(index, LINK_ADDRESS.into(), 32).await?;
         self.activate(index).await?;
-        let listen = super::domains::forwarder_address();
         let names = sites.domains(&advertised);
         let resolver = Resolver::start(
             Names {

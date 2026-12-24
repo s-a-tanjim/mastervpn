@@ -266,6 +266,7 @@ impl<S: ObservedEngine, B: TunBackend, F: FnMut(&Configuration) -> Result<S, Eng
                         if observation.connected() {
                             // Report Connected only after a fresh host check.
                             self.host.verify().await.map_err(failure)?;
+                            self.host.backend.dns_settled();
                             let mut statistics = observation.statistics();
                             if let Some(sample) = &mut statistics {
                                 sample.direct = self.host.backend.direct_counters(self.host.id).await;
