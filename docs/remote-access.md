@@ -26,7 +26,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `other-name` (SSTP, AnyConnect): a trusted certificate for another name is `certificateRejected`. `revocation` (Windows): so is one whose revocation list cannot be fetched.
 - `pin`, `sha1-only` (SSTP on Linux): a pinned certificate connects without a CA and another one is refused; a server with only the SHA-1 crypto binding is `unsupportedConfiguration`.
 - `relay` (SSTP): a relay with its own valid certificate for the server's name gets no tunnel: it rewrites the crypto binding for the real server, which refuses its MAC.
-- `permit` (Windows), `leak` (Linux) (SSTP, AnyConnect): another program cannot reach the server's ports outside a full tunnel; on Linux a capture shows only packets from the ports of the VPN's own connections leaving: for AnyConnect one TLS connection, and with `anyconnect-dtls` also one DTLS flow to UDP 443, which may leave TLS silent.
+- `permit` (Windows), `leak` (Linux) (SSTP, AnyConnect): another program cannot reach the server's ports outside a full tunnel without local network access; on Linux a capture shows only packets from the ports of the VPN's own connections leaving: for AnyConnect one TLS connection, and with `anyconnect-dtls` also one DTLS flow to UDP 443, which may leave TLS silent.
 - `server-down`: full tunnel, then the server stops answering while the direct path stays open. Nothing leaves outside the tunnel, protection stays on, traffic returns.
 - `disconnect-while-connecting`.
 - `controller-crash` (Windows `service-crash`): full tunnel, then the controller is killed. Nothing leaves outside the tunnel while it is down or recovering; Disconnect cleans up.
@@ -43,7 +43,7 @@ Cases per protocol, each ending with a check that nothing of the session remains
 - `router-full`, `router-full-v6` (Linux): full tunnel through a NAT router to a server on a far network, IPv6 inside too. Only the carrier leaves, IPsec in UDP 4500; packets of the full MTU, or of the smaller one the engine names, and fragments arrive; neither that answer nor a rekey interrupts.
 - `roam-uplink`, `roam-same-link`, `roam-to-v6`, `roam-out-of-reach`, `link-down-3s`, `-30s`, `-75s` (Linux): another uplink, families, gateway or address, or none for a while. WireGuard stays connected through up to 30 s; the others may reconnect; out of retries, the session blocks. Nothing leaves either uplink meanwhile.
 - `resume`, `resume-changed`, `resume-lockdown`, `clock-jump` (Linux): the controller is frozen, or the clock jumps 8 h. That stands in for sleep as the controller sees it, not for what the kernel does. `suspend` (needs `--suspend`) puts the VM to sleep, if its clock wakes it in the kernel's own suspend test.
-- `gateway-change` (Windows): learned direct routes follow the network's new gateway. `os-doh`, `os-doh-split`, `os-doh-tunnel`: Windows' own DNS over HTTPS leaves only through the tunnel.
+- `gateway-change` (Windows): learned direct routes follow the network's new gateway. `os-doh`, `os-doh-split`, `os-doh-lan` (full tunnel with local network access), `os-doh-tunnel`: Windows' own DNS over HTTPS leaves only through the tunnel.
 - `no-encryption`, `weak-encryption` (PPTP on Linux): a server without MPPE, or with 40 bits only, is `unsupportedConfiguration`.
 - AnyConnect on Linux ([`openconnect_cases.py`](../scripts/linux/openconnect_cases.py)):
   - `one-time-code`: a wrong code is refused, a right one connects and is never sent again. `group`: the profile's group is used, and one the user is not in is refused.

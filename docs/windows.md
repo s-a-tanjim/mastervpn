@@ -38,7 +38,7 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 13 | permit | server: WireGuard UDP endpoints and RAS carriers (UDP 500, 4500, 1701, ESP, IKEv2's IP in IP, TCP 1723, GRE), any program; SSTP's TCP port, `svchost.exe` only; OpenVPN server, `mastervpn-service.exe` only |
 | 13 | permit | under split DNS, this computer's DNS servers, and the map's direct resolvers, on port 53, `mastervpn-service.exe` only |
 | 13 | permit | a reachable VPN's DNS servers on its interface, port 53, `mastervpn-service.exe` only; Tailscale's networks on its interface, port 53, `tailscaled.exe` as LocalSystem only |
-| 12 | block | outbound port 53, 853, 5353, 5355; learned tunnel-ruled addresses |
+| 12 | block | outbound port 53, 853, 5353, 5355; everything outbound of the DNS Client service, by its service SID; learned tunnel-ruled addresses |
 | 11 | permit | DHCPv4, DHCPv6 (ports only), ICMPv6 133–137 |
 | 11 | permit | a reachable VPN's interface, to the networks pinned at Connect |
 | 10 | block | the interface of every other VPN found |
@@ -48,6 +48,8 @@ Provider `d12e9fa5-9bd8-42c8-b567-4ee9fbb11994`, sublayer `a987ce89-b0f7-49af-bc
 | 0 | block | everything (full tunnel) |
 
 The guard is armed before the adapter exists and released only by Disconnect; retries swap the tunnel permit in one transaction. Leftover filters make Connect fail (`cleanupIncomplete`). Filters use `Persistence::UntilReboot`, so they survive a service stop, crash or upgrade; `Persistence::Dynamic` is the alternative. `wfp::remove_owned` is the restore primitive.
+
+Windows' own DNS over HTTPS may use any port and a server the resolver names, so the guard blocks the service that sends it, in split mode and on allowed local networks too. Windows' DoH settings are not changed. Where Windows runs the DNS Client in one process with other Network Service services (under 3.5 GB of memory), those are blocked outside the tunnel too. An app's own DoH is not covered.
 
 The periodic check enumerates our provider's filters and looks for every ID. WFP cannot change an added filter, only delete it, so an ID stands for its content.
 
@@ -151,7 +153,7 @@ In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](rem
 1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
 2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters ([`boot-smoke.py`](../scripts/windows/boot-smoke.py), not yet run).
 3. Names: learned routes across network changes (`gateway-change`, not yet run).
-4. DNS: OS DoH (`os-doh*`, not yet run). The lab captures ports 53, 853, 5353 and 5355 on every adapter.
+4. DNS: OS DoH (`os-doh*`, not yet run with the block on the DNS Client service): whether its HTTPS sockets carry the service SID, and whether names always resolve while its lookups at the network's resolver are blocked. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
 5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting ([`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), not yet run; it does not cover the lock screen).
 6. Service lifecycle, sleep and resume (Modern Standby too), data-directory planting (`local-attacks-smoke.py`, not yet run).
 7. Installer: signed packages, SmartScreen, the desktop app's own install and update paths.

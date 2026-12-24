@@ -42,8 +42,20 @@ fn sha1(text: &[u8]) -> [u32; 5] {
     std::array::from_fn(|at| start[at].wrapping_add(end[at]))
 }
 
+/// The SID of the service `name`: Windows hashes the upper-case name as
+/// UTF-16LE and reads the hash as little-endian numbers.
+fn service_sid(name: &str) -> String {
+    let name: Vec<u8> = name
+        .to_uppercase()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let parts = sha1(&name).map(|part| part.swap_bytes().to_string());
+    format!("S-1-5-80-{}", parts.join("-"))
+}
+
 #[test]
-fn the_account_is_the_services_own() {
+fn accounts_are_the_services_own() {
     assert_eq!(
         sha1(b"abc"),
         [
@@ -54,15 +66,8 @@ fn the_account_is_the_services_own() {
             0x9CD0_D89D
         ]
     );
-    // Windows hashes the upper-case name as UTF-16LE and reads the hash as
-    // little-endian numbers.
-    let name: Vec<u8> = SERVICE
-        .to_uppercase()
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    let parts = sha1(&name).map(|part| part.swap_bytes().to_string());
-    assert_eq!(ACCOUNT_SID, format!("S-1-5-80-{}", parts.join("-")));
+    assert_eq!(ACCOUNT_SID, service_sid(SERVICE));
+    assert_eq!(super::super::DNS_CLIENT_SID, service_sid("Dnscache"));
     assert_eq!(ACCOUNT, format!(r"NT SERVICE\{SERVICE}"));
 }
 

@@ -857,13 +857,21 @@ def well_known_doh():
     return known
 
 
+def timed_lookup(name):
+    started = time.time()
+    answer = lookup(name)
+    print(f"    {name}: {answer[:120]} after {time.time() - started:.1f} s", flush=True)
+    return answer
+
+
 def asks_over_https(address):
-    """Whether system lookups send anything to `address` on TCP 443 outside the tunnel."""
+    """Whether system lookups send anything to `address` on port 443 outside the tunnel, over TCP or
+    as HTTP/3 over UDP."""
     with Capture() as capture:
-        lookup(f"doh-{int(time.time())}.mastervpn.test")
-        lookup("probe.mastervpn.test")
+        timed_lookup(f"doh-{int(time.time())}.mastervpn.test")
+        timed_lookup("probe.mastervpn.test")
         time.sleep(2)
-        return (address, "tcp", 443) in capture.stop()
+        return bool(capture.stop() & {(address, "tcp", 443), (address, "udp", 443)})
 
 
 def os_doh(case, destinations, **options):
@@ -878,7 +886,7 @@ def os_doh(case, destinations, **options):
                 raise Skip(f"Windows sent no DNS over HTTPS to {address} even without a session")
             connected(case, destinations, **options)
             expect(not asks_over_https(address), f"system lookups left for {address} over HTTPS, outside the tunnel")
-            answer = lookup("probe.mastervpn.test")
+            answer = timed_lookup("probe.mastervpn.test")
             expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
             print(f"    {address}: asked over HTTPS without the session, not with it")
             names_done()
@@ -897,6 +905,11 @@ def case_os_doh(case):
 def case_os_doh_split(case):
     """Split tunnel, where HTTPS to the resolver is not otherwise the session's business."""
     os_doh(case, ["10.200.0.0/24"])
+
+
+def case_os_doh_lan(case):
+    """Full tunnel with local network access, which exempts the lab's own resolver but no lookup."""
+    os_doh(case, everything_but_lan(), allow_lan=True)
 
 
 def case_os_doh_tunnel(case):
@@ -1091,10 +1104,11 @@ def reaches(address, port):
 
 
 def case_permit(case):
-    """The guard lets only Windows' SSTP service or the OpenConnect helper reach the server: this program cannot."""
+    """The guard lets only Windows' SSTP service or the OpenConnect helper reach the server: this program cannot.
+    Without local network access, which would let every program reach the server on the attached network."""
     port = 443 if case == "sstp" else anyconnect_cases.MAIN
     expect(reaches(SERVER, port), "the server is not reachable before the session")
-    connected(case, everything_but_lan(), allow_lan=True)
+    connected(case, everything_but_lan())
     expect(not reaches(SERVER, port), "another program reached the server's port outside the tunnel")
     final = disconnect()
     expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
@@ -1399,6 +1413,7 @@ CASES = {
     "gateway-change": case_gateway_change,
     "os-doh": case_os_doh,
     "os-doh-split": case_os_doh_split,
+    "os-doh-lan": case_os_doh_lan,
     "os-doh-tunnel": case_os_doh_tunnel,
     "neighbour": case_neighbour,
     **{name: functools.partial(case_sign_in, name) for name in sign_in_cases.CASES},

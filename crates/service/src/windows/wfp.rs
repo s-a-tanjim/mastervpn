@@ -33,6 +33,7 @@
 //! | 13 | permit | a reachable VPN's LUID, its DNS servers, port 53, UDP or TCP, the service only | all four |
 //! | 13 | permit | Tailscale's LUID and networks, port 53, UDP or TCP, `tailscaled.exe` as LocalSystem | connect v4/v6 |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
+//! | 12 | block | everything of Windows' DNS Client service, whose lookups over HTTPS use neither a fixed port nor always the resolver's own address | connect v4/v6 |
 //! | 12 | block | name sets: learned tunnel-ruled addresses | all four |
 //! | 13 | permit | sign-in window: this network's DNS servers, port 53, UDP or TCP, the service as LocalSystem only | all four |
 //! | 11 | permit | DHCPv4 (UDP 68→67), DHCPv6 (UDP 546→547), NDP (ICMPv6 133–137) | connect + recv |
@@ -83,6 +84,7 @@
 use super::net;
 use crate::{
     other_vpns::Reachable,
+    remote_access_windows::DNS_CLIENT_SID,
     sign_in_windows::{self, Pass},
 };
 use ipnet::IpNet;
@@ -826,7 +828,8 @@ fn arrival_rules(index: u32, addresses: &[IpAddr]) -> Vec<Rule> {
 }
 
 /// The rules installed when protection is armed, before any adapter exists.
-fn base_rules(policy: &Policy) -> Vec<Rule> {
+/// `dns_client` is the security descriptor only [`DNS_CLIENT_SID`] passes.
+fn base_rules(policy: &Policy, dns_client: &[u8]) -> Vec<Rule> {
     let mut rules = Vec::new();
     for layer in LAYERS {
         let v6 = layer.v6;
@@ -883,6 +886,13 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
                     .into_iter()
                     .map(Condition::RemotePort)
                     .collect(),
+            });
+            rules.push(Rule {
+                name: "MasterVPN block Windows' lookups outside the tunnel",
+                layer,
+                weight: 12,
+                action: FWP_ACTION_BLOCK,
+                conditions: vec![Condition::User(dns_client.to_vec())],
             });
         }
         rules.extend(link_rules(layer));
@@ -1060,9 +1070,10 @@ impl Guard {
         if !engine.owned()?.is_empty() {
             return Err(GuardError::Retained);
         }
+        let dns_client = standing::account(DNS_CLIENT_SID)?;
         let base = engine.transaction(|engine| {
             engine.ensure_provider_and_sublayer(&SESSION)?;
-            base_rules(policy)
+            base_rules(policy, &dns_client)
                 .iter()
                 .map(|rule| engine.add(rule))
                 .collect::<io::Result<Vec<_>>>()
@@ -1402,8 +1413,11 @@ pub fn retained() -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    /// Stands for the security descriptor only Windows' DNS Client passes.
+    const DNS_CLIENT_ONLY: [u8; 1] = [9];
+
     fn endpoint_rules(policy: &Policy) -> Vec<(bool, bool, Vec<Condition>)> {
-        base_rules(policy)
+        base_rules(policy, &DNS_CLIENT_ONLY)
             .into_iter()
             .filter(|rule| rule.weight == 13)
             .map(|rule| (rule.layer.v6, rule.layer.connect, rule.conditions))
@@ -1483,11 +1497,12 @@ mod tests {
         };
         let split = Scope::Protected(vec!["198.51.100.0/24".parse().unwrap()]);
         for scope in [Scope::Full, split] {
-            let rules = base_rules(&Policy {
+            let policy = Policy {
                 scope,
                 local: vec!["203.0.113.0/24".parse().unwrap()],
                 ..policy(vec![endpoint.clone()])
-            });
+            };
+            let rules = base_rules(&policy, &DNS_CLIENT_ONLY);
             let (above, below): (Vec<_>, Vec<_>) = rules
                 .iter()
                 .filter(|rule| rule.conditions.contains(&Condition::User(user.clone())))
@@ -1552,15 +1567,65 @@ mod tests {
 
     #[test]
     fn the_endpoint_permit_outranks_the_dns_block() {
-        let rules = base_rules(&policy(vec![Endpoint::wireguard(
-            "192.0.2.10:53".parse().unwrap(),
-        )]));
+        let policy = policy(vec![Endpoint::wireguard("192.0.2.10:53".parse().unwrap())]);
+        let rules = base_rules(&policy, &DNS_CLIENT_ONLY);
         let permit = rules.iter().find(|rule| rule.weight == 13).unwrap();
         let block = rules
             .iter()
             .find(|rule| rule.name == "MasterVPN block off-tunnel DNS")
             .unwrap();
         assert!(permit.weight > block.weight);
+    }
+
+    #[test]
+    fn windows_own_lookups_leave_through_the_tunnel_alone() {
+        let resolver: IpAddr = "192.0.2.53".parse().unwrap();
+        let split = Scope::Protected(vec!["198.51.100.0/24".parse().unwrap()]);
+        for scope in [Scope::Full, split] {
+            let policy = Policy {
+                scope,
+                // The resolver's own network is left off the tunnel.
+                local: vec!["192.0.2.0/24".parse().unwrap()],
+                others: others(Some(vec![7]), true),
+                ..policy(Vec::new())
+            };
+            let rules = base_rules(&policy, &DNS_CLIENT_ONLY);
+            let blocks: Vec<&Rule> = rules
+                .iter()
+                .filter(|rule| {
+                    rule.conditions
+                        .contains(&Condition::User(DNS_CLIENT_ONLY.to_vec()))
+                })
+                .collect();
+            // Both families, whatever the address and port.
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks[0].layer.v6 != blocks[1].layer.v6);
+            for block in blocks {
+                assert!(block.layer.connect && block.action == FWP_ACTION_BLOCK);
+                assert_eq!(block.conditions.len(), 1);
+                // Loopback, where the forwarder listens, and the tunnel
+                // outrank it. Of the other permits only those for one
+                // program do.
+                assert!(loopback_rule(block.layer).weight > block.weight);
+                assert!(tunnel_rules(3, &[])[0].weight > block.weight);
+                assert!(rules.iter().all(|rule| {
+                    rule.action != FWP_ACTION_PERMIT
+                        || rule.weight < block.weight
+                        || rule.conditions.iter().any(|condition| {
+                            matches!(condition, Condition::Loopback | Condition::Application(_))
+                        })
+                }));
+            }
+            // Neither do addresses learned for direct names or a sign-in's pages.
+            let sets = crate::names::state::GuardSets {
+                direct: vec![resolver],
+                ..Default::default()
+            };
+            assert!(name_rules(&sets, &[1]).iter().all(|rule| rule.weight < 12));
+            assert!(sign_in_windows::pages(&[resolver]).weight < 12);
+        }
+        // WFP takes the descriptor made for it.
+        assert!(!standing::account(DNS_CLIENT_SID).unwrap().is_empty());
     }
 
     #[test]
@@ -1641,7 +1706,7 @@ mod tests {
         // the final block does not hold it; a lookup passes the DNS block.
         let mut full = policy(Vec::new());
         full.others = others(None, false);
-        for rule in base_rules(&full) {
+        for rule in base_rules(&full, &DNS_CLIENT_ONLY) {
             if rule.action == FWP_ACTION_BLOCK {
                 assert_eq!(rule.weight > pages[0].weight, rule.weight > 1);
                 assert!(rule.weight < lookups[0].weight);

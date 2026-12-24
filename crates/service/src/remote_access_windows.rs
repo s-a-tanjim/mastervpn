@@ -27,6 +27,9 @@ pub const EAP_MSCHAPV2: u32 = 26;
 /// Interface metric RAS gives the link, below any automatic metric, so the
 /// tunnel's routes win over equally long routes elsewhere.
 pub const METRIC: u32 = 1;
+/// The SID of Windows' own resolver (`NT SERVICE\Dnscache`), which a guard
+/// keeps in the tunnel: `S-1-5-80` and the SHA-1 of the service's name.
+pub const DNS_CLIENT_SID: &str = "S-1-5-80-859482183-879914841-863379149-1145462774-2388618682";
 /// Ends every line MasterVPN adds to the hosts file.
 pub const HOSTS_MARKER: &str = "# MasterVPN session";
 
