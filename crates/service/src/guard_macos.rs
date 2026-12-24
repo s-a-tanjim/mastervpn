@@ -98,7 +98,8 @@ impl Tunnel {
 pub(crate) struct Anchor<'a> {
     pub policy: &'a Policy,
     /// The only user whose connections reach `tcp_endpoints`: the one an
-    /// engine's unprivileged helper runs as. `None` lets any process.
+    /// engine's unprivileged helper runs as. It reaches nothing else but
+    /// loopback. `None` lets any process.
     pub user: Option<&'a str>,
     pub tunnels: &'a [Tunnel],
     /// A web sign-in's window is open.
@@ -145,9 +146,35 @@ fn write_other_vpn_rules(rules: &mut String, others: &[OtherVpn]) {
 /// How each pass on the session's own links ends, and no other.
 const TUNNEL_STATE: &str = "keep state (if-bound)";
 
+const LOOPBACK: &str = "pass quick on lo0 all no state";
+
 /// Loopback, DHCP and IPv6 neighbour discovery: always allowed.
 pub(crate) fn write_basic_rules(rules: &mut String) {
-    let _ = writeln!(rules, "pass quick on lo0 all no state");
+    let _ = writeln!(rules, "{LOOPBACK}");
+    write_link_rules(rules);
+}
+
+/// The TCP servers, and for `user` that nothing else of its leaves, whatever
+/// is routed into the tunnel. pf knows the user of TCP and UDP only, so its
+/// pings are like anyone's.
+fn write_tcp_endpoints(rules: &mut String, endpoints: &[SocketAddr], user: Option<&str>) {
+    // pfctl refuses the anchor when there is no such user.
+    let of = user.map(|user| format!(" user {user}")).unwrap_or_default();
+    for endpoint in endpoints {
+        let _ = writeln!(
+            rules,
+            "pass out quick {} proto tcp to {} port {}{of}",
+            family_of(endpoint.ip()),
+            endpoint.ip(),
+            endpoint.port()
+        );
+    }
+    if user.is_some() {
+        let _ = writeln!(rules, "block drop out quick proto {{ udp tcp }} all{of}");
+    }
+}
+
+fn write_link_rules(rules: &mut String) {
     // Without DHCP the lease lapses and the physical link is lost.
     let _ = writeln!(
         rules,
@@ -260,7 +287,12 @@ pub(crate) fn render(anchor: Anchor<'_>) -> String {
         sign_in,
     } = anchor;
     let mut rules = String::new();
-    write_basic_rules(&mut rules);
+    let _ = writeln!(rules, "{LOOPBACK}");
+    if user.is_some() {
+        // Before the DHCP passes, which name ports and no user.
+        write_tcp_endpoints(&mut rules, &policy.tcp_endpoints, user);
+    }
+    write_link_rules(&mut rules);
     for endpoint in &policy.endpoints {
         let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
         let _ = writeln!(
@@ -270,19 +302,8 @@ pub(crate) fn render(anchor: Anchor<'_>) -> String {
             endpoint.port()
         );
     }
-    for endpoint in &policy.tcp_endpoints {
-        let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
-        let _ = write!(
-            rules,
-            "pass out quick {family} proto tcp to {} port {}",
-            endpoint.ip(),
-            endpoint.port()
-        );
-        // pfctl refuses the anchor when there is no such user.
-        let _ = match user {
-            Some(user) => writeln!(rules, " user {user}"),
-            None => writeln!(rules),
-        };
+    if user.is_none() {
+        write_tcp_endpoints(&mut rules, &policy.tcp_endpoints, user);
     }
     for (protocol, hosts) in [("esp", &policy.esp), ("gre", &policy.gre)] {
         for host in hosts {
@@ -894,30 +915,62 @@ mod tests {
     }
 
     #[test]
-    fn a_helpers_server_passes_for_the_helpers_user_alone() {
-        let mut policy = policy(Scope::Full);
-        policy.tcp_endpoints = vec![
-            "192.0.2.1:443".parse().unwrap(),
-            "[2001:db8::1]:443".parse().unwrap(),
-        ];
-        let anyone = render(&policy, &[]);
-        let helper = super::render(Anchor {
-            policy: &policy,
-            user: Some("_helper"),
-            tunnels: &[],
-            sign_in: false,
-        });
+    fn a_helpers_user_reaches_loopback_and_its_server_alone() {
+        const LINK: &str = "pass quick on lo0 all no state\n";
         let passes = [
             "pass out quick inet proto tcp to 192.0.2.1 port 443",
             "pass out quick inet6 proto tcp to 2001:db8::1 port 443",
         ];
-        let mut expected = anyone.clone();
-        for pass in passes {
-            assert_eq!(anyone.matches(&format!("{pass}\n")).count(), 1);
-            expected = expected.replace(pass, &format!("{pass} user _helper"));
+        let own = format!(
+            "{} user _helper\n{} user _helper\n\
+             block drop out quick proto {{ udp tcp }} all user _helper\n",
+            passes[0], passes[1]
+        );
+        let split = Scope::Protected(vec!["10.8.0.0/24".parse().unwrap()]);
+        for scope in [Scope::Full, split] {
+            for sign_in in [false, true] {
+                let mut policy = policy(scope.clone());
+                policy.names = Some(Names { split: true });
+                policy.tcp_endpoints = vec![
+                    "192.0.2.1:443".parse().unwrap(),
+                    "[2001:db8::1]:443".parse().unwrap(),
+                ];
+                let tunnels = [tunnel("utun4", &["10.8.0.2"])];
+                let of = |user| {
+                    super::render(Anchor {
+                        policy: &policy,
+                        user,
+                        tunnels: &tunnels,
+                        sign_in,
+                    })
+                };
+                let (anyone, helper) = (of(None), of(Some("_helper")));
+                // Directly after loopback, so above every pass that names no
+                // user: DHCP, the tunnel, local networks, a sign-in's sites.
+                assert!(helper.starts_with(&format!("{LINK}{own}")), "{helper}");
+                // For everyone else it is the same guard without the server.
+                let mut others = anyone.clone();
+                for pass in passes {
+                    let line = format!("{pass}\n");
+                    assert_eq!(anyone.matches(&line).count(), 1);
+                    others = others.replace(&line, "");
+                }
+                assert_eq!(helper.replacen(&own, "", 1), others);
+                assert_eq!(hosts_with_state(&helper), hosts_with_state(&anyone));
+                // What a restarted daemon loads still holds the user.
+                assert!(without_tunnel(&helper).0.contains(&own));
+            }
         }
-        // Those two passes, and nothing else, name the user.
-        assert_eq!(helper, expected);
-        assert_eq!(hosts_with_state(&helper), hosts_with_state(&anyone));
+    }
+
+    #[test]
+    fn a_listing_without_the_users_block_differs() {
+        let listing = "pass out quick inet proto tcp from any to 192.0.2.1 port = 443 user = 450 flags S/SA keep state\n\
+             block drop out quick proto udp all user = 450\n\
+             block drop out quick proto tcp all user = 450\n";
+        for line in listing.lines().skip(1) {
+            let without = listing.replace(line, "");
+            assert_ne!(normalise(&without), normalise(listing));
+        }
     }
 }

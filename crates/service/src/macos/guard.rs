@@ -106,7 +106,8 @@ impl Guard {
     }
 
     /// [`Self::arm`] for an engine whose unprivileged helper runs as `user`
-    /// and alone connects to the policy's TCP servers.
+    /// and alone connects to the policy's TCP servers, and to nothing else
+    /// outside loopback.
     pub(super) async fn arm_for_user(
         policy: &Policy,
         user: &'static str,

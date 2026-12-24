@@ -239,8 +239,8 @@ async fn the_helper_starts_with_the_channel_and_nothing_else() {
          for fd in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n\
            if (: <&$fd) 2>/dev/null; then printf '%s ' $fd >&3; fi\n\
          done\n\
-         printf '/ %s / %s / %s\\n' \"$(pwd)\" \"$HOME$USER$LANG\" \"$(ps -o pgid= -p $$ | tr -d ' ')\" >&3\n\
          printf packet >&4\n\
+         printf '/ %s / %s / %s\\n' \"$(pwd)\" \"$HOME$USER$LANG\" \"$(ps -o pgid= -p $$ | tr -d ' ')\" >&3\n\
          cat <&3 >&3\n",
     )
     .unwrap();
