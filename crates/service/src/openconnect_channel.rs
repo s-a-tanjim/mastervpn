@@ -306,10 +306,11 @@ pub(crate) enum Status {
     SettingsRefused,
     CredentialsUnusable,
     SessionEnded,
+    CompressionForced,
 }
 
 impl Status {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Stopped,
         Self::BadMessage,
         Self::BadVersion,
@@ -329,6 +330,7 @@ impl Status {
         Self::SettingsRefused,
         Self::CredentialsUnusable,
         Self::SessionEnded,
+        Self::CompressionForced,
     ];
 
     fn read(number: u16) -> Option<Self> {
@@ -337,7 +339,10 @@ impl Status {
 
     fn failure(self, stage: Stage) -> FailureCode {
         match (stage, self) {
-            // Whatever it says, a tunnel was up and is lost.
+            // Final even then: another attempt would send the password again,
+            // only to be refused.
+            (_, Self::CompressionForced) => FailureCode::UnsupportedConfiguration,
+            // Whatever else it says, a tunnel was up and is lost.
             (Stage::Carrying, _) => FailureCode::Transport,
             // Both codes start another attempt, and this one may have sent
             // the password.

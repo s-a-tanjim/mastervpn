@@ -334,6 +334,15 @@ fn the_helpers_messages_are_read_from_pieces_of_any_size() {
             failure: FailureCode::AuthenticationRejected,
         }
     );
+    let forced = vector("ended-compression-forced");
+    let compressed = [vector("reached"), vector("report-tunnel"), forced].concat();
+    assert_eq!(
+        read(&mut Reader::new(false), &compressed, 3).unwrap()[2],
+        Message::Ended {
+            status: Status::CompressionForced,
+            failure: FailureCode::UnsupportedConfiguration,
+        }
+    );
 }
 
 #[test]
@@ -530,14 +539,24 @@ fn every_status_has_the_failure_the_specification_names() {
             UnsupportedConfiguration,
         ),
         (Status::SessionEnded, EngineFailed, EngineFailed),
+        (
+            Status::CompressionForced,
+            UnsupportedConfiguration,
+            UnsupportedConfiguration,
+        ),
     ];
     let (reached, tunnel) = (vector("reached"), vector("report-tunnel"));
     for (number, (status, unreached, signing_in)) in (0u16..).zip(table) {
         assert_eq!(status as u16, number);
+        // Once a tunnel was up, all but one are a lost connection.
+        let carrying = match status {
+            Status::CompressionForced => UnsupportedConfiguration,
+            _ => Transport,
+        };
         for (before, failure) in [
             (vec![], unreached),
             (vec![&reached[..]], signing_in),
-            (vec![&reached[..], &tunnel[..]], Transport),
+            (vec![&reached[..], &tunnel[..]], carrying),
         ] {
             let end = ended(number);
             let messages = [&before[..], &[&end[..]]].concat();
