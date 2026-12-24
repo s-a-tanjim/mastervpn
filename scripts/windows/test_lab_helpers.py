@@ -1193,6 +1193,43 @@ class SignIn(unittest.TestCase):
         self.assertNotIn("webSignIn", sent[0]["configuration"])
         self.assertEqual(sent[1]["configuration"]["webSignIn"], {"sites": [sign_in.PAGE_HOST]})
 
+    def test_a_query_asks_for_its_name(self):
+        for name in (sign_in.PAGE_HOST, sign_in.OTHER_HOST, smoke.OTHER):
+            asked, query = [], smoke.query(name)
+            reply = dns_fixture.response(query, names=asked.append, hosts=lambda _: {1: sign_in.PAGE_ADDRESS})
+            self.assertEqual(asked, [name])
+            self.assertEqual(query[12:], dns_fixture.question(1, name))
+            self.assertEqual(reply[:2] + reply[12:len(query)], query[:2] + query[12:])
+
+    def other_sites(self, before, during, system="ERR timeout"):
+        """The case, with the names the network's resolver answers directly before and during the window."""
+        page, opened = (sign_in.PAGE_ADDRESS, "tcp", 443), []
+        capture = mock.MagicMock()
+        capture.return_value.__enter__.return_value.stop.return_value = {page}
+        lab = self.lab([], Capture=capture, reaches=lambda *_: False, fetch=lambda _: "ERR", lookup=lambda _: system,
+                       replied=lambda server, name: server == smoke.OWN_DNS and name in (during if opened else before))
+        this = sign_in.Attempt(lab, None)
+        with mock.patch.multiple(this, create=True, waiting=mock.Mock(), open_page=lambda: opened.append(True), disconnect=mock.Mock(),
+                                 queries=lambda: [], reached=lambda: [f"{sign_in.PAGE_ADDRESS}:443"],
+                                 visit=lambda host=sign_in.PAGE_HOST, address=None: "loaded" if host == sign_in.PAGE_HOST else "nothing"), \
+                mock.patch.object(sign_in.socket, "socket"), mock.patch("builtins.print"):
+            try:
+                sign_in.case_other_sites(this)
+            finally:
+                self.assertEqual(this.waiting.called, len(before) == 2)
+
+    def test_the_networks_resolver_answers_before_the_window_and_not_during_it(self):
+        both = [sign_in.PAGE_HOST, sign_in.OTHER_HOST]
+        self.other_sites(both, [])
+        for before in ([], both[:1], both[1:]):
+            with self.subTest(before=before), self.assertRaisesRegex(smoke.Failure, "nothing is proven"):
+                self.other_sites(before, [])
+        for name in both:
+            with self.subTest(during=name), self.assertRaisesRegex(smoke.Failure, f"answered this program itself for .*{name}"):
+                self.other_sites(both, [name])
+        with self.assertRaisesRegex(smoke.Failure, "answered by system DNS"):
+            self.other_sites(both, [], system=smoke.OTHER_ADDRESS)
+
     def test_a_leftover_of_the_window_is_found(self):
         passes = wfp.parse(wfp_state(wfp_filter(action="FWP_ACTION_PERMIT", matches=sign_in.PAGE_ADDRESS)))
         for rules, filters, count in (("", [], 0), (f"{sign_in.PAGE_HOST}|{smoke.FORWARDER}", [], 1), ("", passes, 1)):

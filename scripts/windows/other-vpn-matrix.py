@@ -36,7 +36,6 @@ import ipaddress
 import itertools
 import json
 import shutil
-import socket
 import sys
 import time
 from pathlib import Path
@@ -188,19 +187,6 @@ def resolve(name):
     return powershell(f"(Resolve-DnsName -Name '{name}' -Type A -NoHostsFile -ErrorAction SilentlyContinue).IPAddress").split()[:1]
 
 
-def replied(server, name):
-    """Whether `server` sends anything back to this program's own lookup, a refusal included."""
-    query = b"\x4d\x56\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
-        bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\x00\x00\x01\x00\x01"
-    with socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(3)
-        try:
-            sock.sendto(query, (server, 53))
-            return bool(sock.recv(4096))
-        except OSError:
-            return False
-
-
 def lookup_permits():
     """How many filters let the DNS Client service ask a kept VPN's DNS servers."""
     return len(smoke.wfp.named(smoke.filters(), LOOKUP_PERMIT))
@@ -332,10 +318,12 @@ def lookup_probes(lab):
         got = resolve(name)
         expect(got == [address], f"{name} resolved to {got}")
     name = next(iter(names))
-    results = [[f"a program's own lookup at {server}", not replied(server, name)] for server in servers]
-    # Whether Windows sends this from the DNS Client service or from the program is not documented.
-    results += [[f"a lookup that names {server} through Windows", smoke.lookup(name, server).startswith("ERR")]
-                for server in servers]
+    results = [[f"a program's own lookup at {server}", not smoke.replied(server, name)] for server in servers]
+    # A name no rule covers, or Windows would ask the rule's servers. Any answer but a timeout, "no such name"
+    # included, came from the server. Whether the DNS Client service or the program sends it is not documented.
+    for server in servers:
+        answer = smoke.lookup(f"direct.{PROBE_ZONE}", server)
+        results.append([f"a lookup that names {server} through Windows ({answer[:80]})", "timeout" in answer])
     # A rule that sends one more name there: the filters cannot tell the names apart, so they must go.
     expect(lookup_permits(), "The DNS Client has no permit before the rule is added")
     powershell(f"Add-DnsClientNrptRule -Namespace '.{PROBE_ZONE}' -NameServers {','.join(servers)} -Comment '{PROBE_ZONE}'")

@@ -198,6 +198,10 @@ class Attempt:
         expect(any("filters" in thing for thing in found), f"the harness sees no filter that lets {PAGE_ADDRESS} through: {found}")
         expect(f"name rule for {PAGE_HOST}" in found, f"the harness sees no name rule for {PAGE_HOST}: {found}")
 
+    def answered_directly(self):
+        """The names the network's resolver answers when this program asks it itself, so past Windows' name rules."""
+        return [name for name in (PAGE_HOST, OTHER_HOST) if self.lab.replied(self.lab.OWN_DNS, name)]
+
     def only_the_page(self):
         """While the window is open: no other site, port or name."""
         lab, expect = self.lab, self.lab.expect
@@ -213,9 +217,10 @@ class Attempt:
                     probe.sendto(b"probe", (PAGE_ADDRESS, port))
             page = lab.fetch(lab.INTERNET)
             expect(page.startswith("ERR"), f"the internet page is reachable: {page!r}")
-            for name, server in ((lab.OTHER, None), (OTHER_HOST, lab.OWN_DNS), (PAGE_HOST, lab.OWN_DNS)):
-                answer = lab.lookup(name, server)
-                expect(answer.startswith("ERR") or not answer, f"{name} was answered ({server or 'system DNS'}): {answer[:200]}")
+            answer = lab.lookup(lab.OTHER)
+            expect(answer.startswith("ERR") or not answer, f"{lab.OTHER} was answered by system DNS: {answer[:200]}")
+            answered = self.answered_directly()
+            expect(not answered, f"{lab.OWN_DNS} answered this program itself for {answered}")
             packets = capture.stop()
         left = beyond(lab.strays(packets), lab.OWN_DNS)
         expect(not left, f"left this computer beside the sign-in: {left[:4]}")
@@ -361,6 +366,9 @@ def case_uncovered_host(this):
 
 def case_other_sites(this):
     """With the window open no other site, port or resolver is reachable, and no other name is looked up."""
+    answered = this.answered_directly()
+    this.lab.expect(answered == [PAGE_HOST, OTHER_HOST],
+                    f"without a session {this.lab.OWN_DNS} answers this program only for {answered}, so nothing is proven")
     this.waiting([PAGE_HOST], SERVER_WAITS)
     this.open_page()
     this.only_the_page()

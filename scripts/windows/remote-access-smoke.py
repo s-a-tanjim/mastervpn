@@ -1008,11 +1008,29 @@ def case_os_doh_tunnel(case):
 
 
 def lookup(name, server=None):
-    """The A records system DNS (or `server`, asked directly) answers for `name`, or ERR and why."""
+    """The A records system DNS (or `server`, for a name that no name rule covers) answers for `name`,
+    or ERR and why. Windows asks a rule's servers even if another is named: replied() asks one itself."""
     target = f" -Server {server}" if server else ""
     return powershell(f"Clear-DnsClientCache; try {{ (Resolve-DnsName {name} -Type A -DnsOnly -QuickTimeout{target} -ErrorAction Stop "
                       "| Where-Object { $_.IPAddress } | ForEach-Object { $_.IPAddress }) -join ' ' } "
                       "catch { 'ERR ' + $_.Exception.Message }", 60).strip()
+
+
+def query(name):
+    """A DNS query for the A records of `name`."""
+    return b"\x4d\x56\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
+        bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\x00\x00\x01\x00\x01"
+
+
+def replied(server, name):
+    """Whether `server` sends anything back to this program's own lookup over UDP, a refusal included."""
+    with socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        try:
+            sock.sendto(query(name), (server, 53))
+            return bool(sock.recv(4096))
+        except OSError:
+            return False
 
 
 def own_dns(server=None, suffix=""):
