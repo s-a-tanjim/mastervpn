@@ -20,6 +20,8 @@ TOKEN_USER, TOKEN_GROUPS, RESTRICTED_SIDS, SESSION_ID, ELEVATION, INTEGRITY_LEVE
 QUERY_LIMITED_INFORMATION, TOKEN_DUPLICATE, TOKEN_QUERY = 0x1000, 0x2, 0x8
 ADJUST_PRIVILEGES, PRIVILEGE_ENABLED = 0x20, 0x2
 CREATE_SUSPENDED, DETACHED_PROCESS = 0x4, 0x8
+# Windows takes no other length for these classes, and tells that of the others.
+FIXED_SIZES, INSUFFICIENT_BUFFER = {SESSION_ID: 4, ELEVATION: 4}, 122
 GROUP_ENABLED, SE_GROUP_INTEGRITY = 0x4, 0x20
 SYSTEM_ACCOUNTS, ADMINISTRATORS = {"S-1-5-18", "S-1-5-19", "S-1-5-20"}, "S-1-5-32-544"
 GENERIC_READ, WRITE_DATA, WRITE_ATTRIBUTES, OPEN_EXISTING = 0x80000000, 0x2, 0x100, 3
@@ -162,10 +164,19 @@ def sid_text(sid):
 
 def information(token, kind):
     """A buffer with what Windows says of a token; the SIDs in it are pointers into the buffer."""
-    advapi, buffer, size = library("advapi32"), ctypes.create_string_buffer(16384), wintypes.DWORD()
+    advapi, size = library("advapi32"), wintypes.DWORD(FIXED_SIZES.get(kind, 0))
     advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
-    check(advapi.GetTokenInformation(token, kind, buffer, len(buffer), ctypes.byref(size)), "GetTokenInformation")
+    if kind not in FIXED_SIZES:
+        done = advapi.GetTokenInformation(token, kind, None, 0, ctypes.byref(size))
+        check(not done and ctypes.get_last_error() == INSUFFICIENT_BUFFER and size.value, f"the length of GetTokenInformation {kind}")
+    buffer = ctypes.create_string_buffer(size.value)
+    check(advapi.GetTokenInformation(token, kind, buffer, len(buffer), ctypes.byref(size)), f"GetTokenInformation {kind}")
     return buffer
+
+
+def number(token, kind):
+    """What a class of 32 bits says."""
+    return ctypes.c_uint32.from_buffer(information(token, kind)).value
 
 
 def user_sid(token):
@@ -177,8 +188,9 @@ def user_sid(token):
 def identity(token):
     def listed(kind):
         buffer = information(token, kind)
-        # TOKEN_GROUPS: a count, then the entries at the alignment of a pointer.
-        entries = (Label * wintypes.DWORD.from_buffer(buffer).value).from_buffer(buffer, ctypes.sizeof(ctypes.c_void_p))
+        # TOKEN_GROUPS: a count, then the entries, if any, at the alignment of a pointer.
+        count = ctypes.c_uint32.from_buffer(buffer).value
+        entries = (Label * count).from_buffer(buffer, ctypes.sizeof(ctypes.c_void_p)) if count else []
         return sorted((sid_text(entry.sid), entry.attributes) for entry in entries)
 
     # The integrity level is listed among the groups. No access check compares it with an account.
@@ -262,7 +274,7 @@ def check_identity(process, token, name):
     """The process has the identity of `token`, and that is nobody privileged."""
     with token_of(process) as own:
         found, wanted = identity(own), identity(token)
-        elevated = bool(wintypes.DWORD.from_buffer(information(own, ELEVATION)).value)
+        elevated = bool(number(own, ELEVATION))
     if found != wanted:
         raise RuntimeError(f"{name} got another identity: {found}, not {wanted}")
     if why := privileged(found, elevated):

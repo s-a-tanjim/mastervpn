@@ -2,6 +2,7 @@
 """Offline checks of what the Windows harnesses conclude from evidence; runs on any system."""
 import base64
 import contextlib
+import ctypes
 import importlib.util
 import io
 import json
@@ -348,6 +349,151 @@ class Installer(unittest.TestCase):
         service = (HERE.parents[1] / "crates/service/src/windows/service.rs").read_text()
         offered = set(re.findall(r"Protocol::(\w+)", re.search(r"available: vec!\[(.*?)\]", service, re.DOTALL)[1]))
         self.assertEqual(offered | {"WireGuard", "OpenVPN"}, installer.OFFERED)
+
+
+class Call:
+    """A function of a Windows library. Without its argument types ctypes would cut a handle to 32 bits."""
+
+    def __init__(self, answer):
+        self.answer, self.argtypes, self.restype = answer, None, None
+
+    def __call__(self, *arguments):
+        if self.argtypes is None or len(self.argtypes) != len(arguments):
+            raise AssertionError(f"{self.answer.__name__} was called without its argument types")
+        return self.answer(*(argument.value if isinstance(argument, (ctypes.c_void_p, ctypes.c_uint32)) else argument for argument in arguments))
+
+
+class Windows:
+    """The calls of tokens.run, as strict about lengths as Windows. `token` is what the program is to run with, `own` what
+    its process has: {class: what GetTokenInformation says}, a list being groups."""
+
+    def __init__(self, token, own, status=0):
+        self.tokens, self.status = {0x1_0000_0001: token}, status
+        self.own, self.error, self.kept, self.steps, self.open = own, 0, [], [], []
+        self.calls = {name: Call(getattr(self, name)) for name in vars(Windows) if name[0].isupper()}
+
+    def library(self, _):
+        return types.SimpleNamespace(**self.calls)
+
+    def handle(self, where, token=None):
+        where._obj.value = number = 0x1_0000_0100 + len(self.kept)
+        self.kept.append(number)
+        self.open.append(number)
+        self.tokens[number] = token
+        return 1
+
+    def fail(self, code):
+        self.error = code
+        return 0
+
+    def sid(self, text):
+        _, revision, authority, *numbers = text.split("-")
+        data = bytes([int(revision), len(numbers)]) + int(authority).to_bytes(6, "big") + b"".join(int(part).to_bytes(4, "little") for part in numbers)
+        self.kept.append(ctypes.create_string_buffer(data, len(data)))
+        return ctypes.addressof(self.kept[-1])
+
+    def GetTokenInformation(self, token, kind, buffer, length, size):
+        said = self.tokens[token][kind]
+        if isinstance(said, int):
+            data = said.to_bytes(4, "little")
+            size._obj.value = len(data)
+            if length != len(data):
+                return self.fail(24)  # ERROR_BAD_LENGTH
+        else:
+            entries = [(said, 0)] if isinstance(said, str) else said
+            data = b"" if isinstance(said, str) else len(said).to_bytes(8 if said else 4, "little")
+            data += b"".join(self.sid(sid).to_bytes(8, "little") + attributes.to_bytes(8, "little") for sid, attributes in entries)
+            size._obj.value = len(data)
+            if length < len(data):
+                return self.fail(122)
+            if length > len(data):
+                raise AssertionError(f"class {kind}: a buffer of {length} bytes was guessed, not asked for")
+        ctypes.memmove(buffer, data, len(data))
+        return 1
+
+    def ConvertSidToStringSidW(self, sid, text):
+        head = ctypes.string_at(sid, 8)
+        parts = [ctypes.string_at(sid + 8 + 4 * at, 4) for at in range(head[1])]
+        self.kept.append(ctypes.create_unicode_buffer("-".join(["S", str(head[0]), str(int.from_bytes(head[2:], "big")),
+                                                                *(str(int.from_bytes(part, "little")) for part in parts)])))
+        text._obj.value = ctypes.addressof(self.kept[-1])
+        return 1
+
+    def LocalFree(self, _):
+        return None
+
+    def DuplicateTokenEx(self, token, _access, _attributes, _level, _kind, copy):
+        return self.handle(copy, self.tokens[token])
+
+    def OpenProcessToken(self, _process, _access, token):
+        return self.handle(token, self.own)
+
+    def CreateProcessAsUserW(self, _token, _program, line, _process, _thread, inherits, flags, _environment, _directory, startup, started):
+        self.steps.append(("create", line.value, inherits, flags, startup._obj.desktop, startup._obj.size))
+        for name in ("process", "thread"):
+            handle = ctypes.c_void_p()
+            self.handle(ctypes.byref(handle))
+            setattr(started._obj, name, handle.value)
+        return 1
+
+    def ResumeThread(self, _):
+        self.steps.append("resume")
+        return 1
+
+    def TerminateProcess(self, _process, _status):
+        self.steps.append("terminate")
+        return 1
+
+    def WaitForSingleObject(self, _process, _milliseconds):
+        return 0x102 if self.status is None else 0
+
+    def GetExitCodeProcess(self, _process, status):
+        status._obj.value = self.status
+        return 1
+
+    def CloseHandle(self, handle):
+        self.open.remove(handle)
+        return 1
+
+
+class Run(unittest.TestCase):
+    """tokens.run and what it looks at in a token, on Windows as above."""
+    USER = {1: "S-1-5-21-1-2-3-1001", 2: [("S-1-5-32-545", 7), ("S-1-16-8192", 0x60)], 11: [], 12: 0, 20: 0}
+    HELPER = {**USER, 1: anyconnect.HELPER_SID, 11: [("S-1-1-0", 7), (anyconnect.HELPER_SID, 7), (anyconnect.WRITE_RESTRICTED, 7)]}
+
+    def on(self, windows, call):
+        with mock.patch.object(smoke.tokens, "library", windows.library), \
+                mock.patch.object(ctypes, "get_last_error", lambda: windows.error, create=True), \
+                mock.patch.object(ctypes, "FormatError", lambda code: f"error {code}", create=True):
+            return call(ctypes.c_void_p(0x1_0000_0001))
+
+    def start(self, windows):
+        return self.on(windows, lambda token: smoke.tokens.run(token, ["reach.exe", "a b"], Path("."), 5))
+
+    def test_what_a_token_says(self):
+        self.assertEqual(self.on(Windows(self.USER, None), smoke.tokens.identity), ("S-1-5-21-1-2-3-1001", [("S-1-5-32-545", 7)], []))
+        found = self.on(Windows(self.HELPER, None), smoke.tokens.identity)
+        self.assertEqual((found.user, set(found.restricting)), (anyconnect.HELPER_SID, {"S-1-1-0", anyconnect.HELPER_SID, anyconnect.WRITE_RESTRICTED}))
+        for kind, value in ((12, 3), (20, 1)):
+            self.assertEqual(self.on(Windows({kind: value}, None), lambda token, kind=kind: smoke.tokens.number(token, kind)), value)
+
+    def test_a_program_runs_as_its_token_says(self):
+        for token in (self.USER, self.HELPER):
+            windows = Windows(token, token, 0x103)
+            self.assertEqual(self.start(windows), 0x103)
+            self.assertEqual(windows.steps, [("create", 'reach.exe "a b"', False, 0xC, "", ctypes.sizeof(smoke.tokens.StartupInfo)), "resume"])
+            self.assertEqual(windows.open, [])
+        windows = Windows(self.USER, self.USER, None)
+        self.assertIsNone(self.start(windows))
+        self.assertEqual((windows.steps[1:], windows.open), (["resume", "terminate"], []))
+
+    def test_another_identity_never_runs(self):
+        for token, own, why in ((self.HELPER, {**self.HELPER, 11: []}, "another identity"), (self.USER, {**self.USER, 20: 1}, "elevated"),
+                                (self.USER, self.HELPER, "another identity"), ({**self.USER, 1: "S-1-5-18"},) * 2 + ("S-1-5-18",)):
+            windows = Windows(token, own)
+            with self.subTest(why), self.assertRaisesRegex(RuntimeError, why):
+                self.start(windows)
+            self.assertEqual((windows.steps[1:], windows.open), (["terminate"], []))
 
 
 class Pipe(unittest.TestCase):
