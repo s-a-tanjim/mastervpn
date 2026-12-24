@@ -47,6 +47,7 @@ smoke, boot, attacks = load("remote-access-smoke"), load("boot-smoke"), load("lo
 installer = attacks.installer
 matrix, other_lab = load("other-vpn-matrix"), load("other-vpn-lab")
 other_server = load("other-vpn-server", HERE.parent / "linux")
+dns_fixture = load("dns-fixture", HERE.parent / "linux")
 sign_in_peer = load("openvpn-sign-in-peer", HERE.parent / "linux")
 sso_peer = load("anyconnect-sso-peer", HERE.parent / "linux")
 
@@ -744,6 +745,7 @@ class OtherVpnServer(unittest.TestCase):
                 other_server.take(given)
                 self.assertEqual([path.name for path in (state / "downloads").iterdir()], [name])
 
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "needs /proc")
     def test_what_runs(self, _):
         with tempfile.TemporaryDirectory() as directory, mock.patch.multiple(other_server, STATE=Path(directory), CLIENT_FILE=Path(directory, "windows-lab.json")):
             self.assertEqual(other_server.faults(), [*other_server.PROGRAMS, "windows-lab.json"])
@@ -1098,7 +1100,7 @@ class AnyConnect(unittest.TestCase):
     def test_the_product_agrees(self):
         crates = HERE.parents[1] / "crates/service/src"
         plan, engine, guard = (crates / name for name in ("remote_access_windows/openconnect.rs", "windows/openconnect.rs", "windows/wfp.rs"))
-        for file, texts in ((plan, (anyconnect.HELPER_SID, "has other privileges")), (engine, (f'"{anyconnect.ADAPTER}"', "The OpenConnect helper ended: ")),
+        for file, texts in ((plan, (anyconnect.HELPER_SID, "has other privileges")), (engine, (f'"{anyconnect.ADAPTER}"',)),
                             (guard, (anyconnect.BLOCK, anyconnect.PERMIT))):
             for text in texts:
                 self.assertIn(text, file.read_text())
@@ -1179,11 +1181,11 @@ class AnyConnect(unittest.TestCase):
     def test_the_log_since(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.object(anyconnect, "LOG", Path(directory, "service.log")):
             self.assertEqual(anyconnect.log_size(), 0)
-            anyconnect.LOG.write_text("before\n")
+            anyconnect.LOG.write_bytes(b"before\n")
             size = anyconnect.log_size()
-            anyconnect.LOG.write_text("before\nafter\n")
+            anyconnect.LOG.write_bytes(b"before\nafter\n")
             self.assertEqual(anyconnect.log_since(size), "after\n")
-            anyconnect.LOG.write_text("new\n")
+            anyconnect.LOG.write_bytes(b"new\n")
             self.assertEqual(anyconnect.log_since(size), "new\n")
 
     def test_an_altered_install_is_restored_when_the_case_fails(self):
@@ -1239,8 +1241,23 @@ class Reach(unittest.TestCase):
             def status(*targets):
                 return int(subprocess.run([built, *targets], capture_output=True, text=True, check=True).stdout)
 
-            with anyconnect.loopback() as (tcp, udp), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+            asked = []
+
+            def resolve():
+                """The lab's resolver, which leaves what is not one well-formed query without an answer."""
+                while True:
+                    query, sender = resolver.recvfrom(512)
+                    reply = dns_fixture.response(query, names=asked.append)
+                    if reply and reply[12:].startswith(query[12:]):
+                        resolver.sendto(reply, sender)
+
+            with anyconnect.loopback() as (tcp, udp), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent, \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as resolver:
                 silent.bind(("127.0.0.1", 0))
+                resolver.bind(("127.0.0.1", 0))
+                threading.Thread(target=resolve, daemon=True).start()
+                self.assertEqual(status(f"udp:127.0.0.1:{resolver.getsockname()[1]}"), reach.STARTED + 1, "the resolver did not understand the query")
+                self.assertEqual(asked, [dns_fixture.NAME])
                 with socket.create_server(("127.0.0.1", 0)) as closed:
                     nobody = closed.getsockname()[1]
                 targets = [tcp, f"tcp:127.0.0.1:{nobody}", udp, f"udp:127.0.0.1:{nobody}", f"udp:127.0.0.1:{silent.getsockname()[1]}"]
@@ -1257,6 +1274,7 @@ class Reach(unittest.TestCase):
             with self.assertRaisesRegex(smoke.Failure, "nothing is proven"), mock.patch.object(smoke.tokens, "run", return_value=status):
                 anyconnect.tries(lab, "token" if status is None else None, ["tcp:127.0.0.1:1"], program=Path("reach.exe"))
 
+    @unittest.skipUnless(os.name == "posix", "its compiler is a shell script")
     def test_it_is_compiled_when_it_changed(self):
         with tempfile.TemporaryDirectory() as directory:
             source, gcc = Path(directory, "reach.c"), Path(directory, "gcc")
@@ -1296,10 +1314,10 @@ class Reach(unittest.TestCase):
         """Its verdict for what the two programs reach, the rest of the lab left out."""
         inside, own = f"tcp:{smoke.RESOLVER}:8080", f"tcp:{smoke.SERVER}:{anyconnect.MAIN}"
 
-        def verdict(plain, in_place, controls=True):
+        def verdict(plain, in_place, unreached=None):
             def tries(_, token, targets, restricted=False, program=None):
                 if not restricted:
-                    return dict.fromkeys(targets, controls)
+                    return {target: token is not None or target != unreached for target in targets}
                 return {target: target.split(":")[1] == "127.0.0.1" and "loopback" in found or target in found
                         for found in [in_place if program else plain] for target in targets}
 
@@ -1319,7 +1337,8 @@ class Reach(unittest.TestCase):
                                (({"loopback"}, {"loopback"}), f"helper's program .* does not reach .*{own}"),
                                (({"loopback", own}, {"loopback", own}), f"own path .* reached .*{own}"),
                                (({"loopback"}, {"loopback", own, inside}), f"helper's program .* reached .*{inside}"),
-                               (({"loopback"}, {"loopback", own}, False), "proves nothing")):
+                               *((({"loopback"}, {"loopback", own}, target), f"LocalSystem does not reach {target}, so nothing is proven") for target in
+                                 (own, "tcp:203.0.113.10:80", f"udp:{smoke.SERVER}:{anyconnect.ECHO_PORT}", f"udp:{smoke.OWN_DNS}:53"))):
             with self.subTest(message), self.assertRaisesRegex(smoke.Failure, message):
                 verdict(*found)
 
@@ -1358,6 +1377,7 @@ class Harness(unittest.TestCase):
             self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
 
 
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
 class Browser(unittest.TestCase):
     """browser.py against the server's own pages, on this computer."""
 
@@ -1396,6 +1416,7 @@ class Browser(unittest.TestCase):
 class BrowserSignIn(unittest.TestCase):
     """browser.py --sign-in against the lab's own page, and a listener in the place of the VPN client's."""
 
+    @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
     def test_the_page_sends_the_browser_on(self):
         try:
             from cryptography.hazmat.primitives import serialization

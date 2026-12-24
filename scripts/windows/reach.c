@@ -18,8 +18,33 @@
 
 enum { MISUSED = 2, NO_SOCKETS = 3, STARTED = 0x100, MOST = 8, SECONDS = 4 };
 
-static const char query[] = "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
-			    "\x05probe\x0amastervpn\x04test\x00\x00\x01\x00\x01";
+#define NAME "probe.mastervpn.test"
+
+/* A DNS query's parts: an id with one recursive question, and after the name its
+ * type A and class IN. Each label of the name is preceded by its length, which
+ * with the empty one at the end takes two bytes more than the text. */
+static const char head[] = { 0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+static const char kind[] = { 0, 1, 0, 1 };
+
+enum { QUERY = sizeof(head) + sizeof(NAME) + 1 + sizeof(kind) };
+
+static void ask(char query[QUERY])
+{
+	const char *label = NAME;
+	char *at = query + sizeof(head);
+
+	memcpy(query, head, sizeof(head));
+	while (*label) {
+		size_t length = strcspn(label, ".");
+
+		*at++ = (char)length;
+		memcpy(at, label, length);
+		at += length;
+		label += length + (label[length] == '.');
+	}
+	*at++ = 0;
+	memcpy(at, kind, sizeof(kind));
+}
 
 /* The address in `text`, which is cut apart; NULL if it is not a target. */
 static struct addrinfo *target(char *text)
@@ -70,10 +95,10 @@ static bool connects(SOCKET probe, const struct addrinfo *to)
 
 static bool answers(SOCKET probe)
 {
-	const int length = sizeof(query) - 1;
-	char answer[512];
+	char query[QUERY], answer[512];
 
-	return send(probe, query, length, 0) == length && ready(probe, true) && recv(probe, answer, sizeof(answer), 0) >= 2 &&
+	ask(query);
+	return send(probe, query, QUERY, 0) == QUERY && ready(probe, true) && recv(probe, answer, sizeof(answer), 0) >= 2 &&
 	       memcmp(answer, query, 2) == 0;
 }
 

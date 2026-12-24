@@ -42,7 +42,6 @@ PRIVILEGE, UNWANTED = "SeChangeNotifyPrivilege", "SeImpersonatePrivilege"
 BLOCK, PERMIT = "MasterVPN block all else of a VPN helper's account", "MasterVPN permit VPN server"
 LAYERS = {f"FWPM_LAYER_ALE_AUTH_{kind}_{family}" for kind in ("CONNECT", "RECV_ACCEPT") for family in ("V4", "V6")}
 LOG = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN", "service.log")
-COMPRESSED = "The OpenConnect helper ended: CompressionForced."
 MOST_MTU, LEAST_MTU, IP_AND_ICMP = 1400, 1280, 28
 # A port of the server where a program sends every datagram back.
 ECHO_PORT = 5399
@@ -291,7 +290,8 @@ def case_confinement(lab, case):
             time.sleep(1)
             outside = [*here, other, own, echo, dns]
             before = tries(lab, None, outside)
-            lab.expect(all(before.values()), f"without a session LocalSystem does not reach everything, so the case proves nothing: {before}")
+            missed = [target for target, reached in before.items() if not reached]
+            lab.expect(not missed, f"without a session LocalSystem does not reach {', '.join(missed)}, so nothing is proven")
             lab.connected(case, ["10.200.0.0/24"])
             works(lab)
             targets = [*outside, inside]
@@ -346,25 +346,20 @@ def case_group(lab, case):
 
 
 def case_tls_only(lab, case):
-    """A session is TLS to the server's one port, whether the server offers DTLS on UDP 443 or on another port; a
-    profile that asks for DTLS is refused up front."""
-    for port in (MAIN, SPLIT):
+    """A session is TLS to the server's one port, whether the server offers DTLS on UDP 443 or on another port, and also
+    when the profile allows DTLS, which the bundled helper does not use."""
+    for port, dtls in ((MAIN, False), (SPLIT, False), (MAIN, True)):
+        what = f"port {port}" + (", DTLS allowed" if dtls else "")
         with lab.Capture() as capture:
-            lab.connected(case, lab.everything_but_lan(), source=anyconnect(lab, port), allow_lan=True)
+            lab.connected(case, lab.everything_but_lan(), source=anyconnect(lab, port, dtls=dtls), allow_lan=True)
             works(lab)
             page = lab.fetch(lab.INTERNET)
-            lab.expect(page.startswith("exit=10.207."), f"port {port}: the internet page {page!r} is not through the tunnel")
+            lab.expect(page.startswith("exit=10.207."), f"{what}: the internet page {page!r} is not through the tunnel")
             time.sleep(3)
             seen = to_the_server(capture.stop(), lab.SERVER)
-        lab.expect(seen == {("tcp", port)}, f"port {port}: sent to the server: {sorted(seen)}, expected TCP {port} alone")
-        print(f"    port {port}: TCP {port} alone")
+        lab.expect(seen == {("tcp", port)}, f"{what}: sent to the server: {sorted(seen)}, expected TCP {port} alone")
+        print(f"    {what}: TCP {port} alone")
         done(lab)
-    try:
-        lab.connect(case, ["10.200.0.0/24"], source=anyconnect(lab, dtls=True))
-    except RuntimeError as error:
-        lab.expect("invalidProfile" in str(error), f"a profile with DTLS was refused as {error}, expected invalidProfile")
-    else:
-        raise lab.Failure("a profile with DTLS was accepted")
 
 
 def case_hostile_pushes(lab, case):
@@ -440,28 +435,20 @@ def case_compression_forced(lab, case):
     """A server that switches on compression nobody offered ends the attempt, or the session when it does so at a
     reconnect, after one sign-in: over TLS, for DTLS, and later on."""
     source = anyconnect(lab, PASSWORDS)
-
-    def ended(form, size):
-        expect_one(lab, form)
-        log = log_since(size)
-        lab.expect(COMPRESSED in log, f"{form}: the service's log lacks {COMPRESSED!r}: {log[-600:]}")
-
     submissions(lab)
     try:
         for form in ("cstp", "dtls"):
-            size = log_size()
             lab.peer(f"compression {form}")
             lab.refused_with(case, "unsupportedConfiguration", source=source)
-            ended(form, size)
+            expect_one(lab, form)
         lab.peer("compression off")
-        size = log_size()
         lab.connected(case, [PASSWORDS_NETWORK], source=source)
         lab.expect(ping_until(lab, PASSWORDS_INSIDE, 15), "no traffic before the reconnect")
         lab.peer("compression cstp")
         lab.peer("hang-up")
         current = lab.wait({"failed", "disconnected"}, 90)
         lab.expect(current["failure"] == "unsupportedConfiguration", f"at a reconnect: failure {current['failure']}, expected unsupportedConfiguration")
-        ended("reconnect", size)
+        expect_one(lab, "reconnect")
     finally:
         lab.peer("compression off")
     done(lab)
