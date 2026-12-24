@@ -165,6 +165,9 @@ pub(super) fn valid_alias(name: &str) -> bool {
         && !name.to_ascii_lowercase().starts_with("mastervpn")
 }
 
+/// Between the entries of a rule's `GenericDNSServers`.
+const SERVER_SEPARATORS: [char; 4] = ['\0', ';', ',', ' '];
+
 /// A rule of the NRPT that names DNS servers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NameRule {
@@ -178,7 +181,7 @@ impl NameRule {
     /// and `GenericDNSServers`. `None` when it names no server.
     pub fn parse(names: &str, servers: &str) -> Option<Self> {
         let servers: Vec<IpAddr> = servers
-            .split(['\0', ';', ',', ' '])
+            .split(SERVER_SEPARATORS)
             .filter_map(|server| server.parse().ok())
             .collect();
         (!servers.is_empty()).then(|| Self {
@@ -204,6 +207,86 @@ impl NameRule {
                     .iter()
                     .any(|network| network.contains(server))
         })
+    }
+}
+
+/// The rules of other programs, and the registry keys of those that are not
+/// understood in full. Such a rule can send any name to any server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameRules {
+    pub read: Vec<NameRule>,
+    pub unclear: Vec<String>,
+}
+
+impl NameRules {
+    /// Adds the rule at `key`. What can be read of an unclear one counts too.
+    pub fn add(&mut self, key: &str, stored: &StoredRule) {
+        if !stored.understood() {
+            self.unclear.push(key.to_owned());
+        }
+        if let (Some(names), Some(servers)) = (&stored.names, &stored.servers) {
+            self.read.extend(NameRule::parse(names, servers));
+        }
+    }
+}
+
+/// A rule as the registry holds it. A value is `None` when it is missing or of
+/// another type than Windows' own tools write.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoredRule {
+    pub version: Option<u32>,
+    /// Entries separated by NUL.
+    pub names: Option<String>,
+    pub servers: Option<String>,
+    pub options: Option<u32>,
+    pub restriction: Option<String>,
+    /// The names of all its values.
+    pub values: Vec<String>,
+}
+
+impl StoredRule {
+    /// Whether it says "ask these servers for these names" and nothing else.
+    fn understood(&self) -> bool {
+        /// `ConfigOptions` of a rule that only names DNS servers.
+        const SERVERS_ONLY: u32 = 8;
+        /// The last two are remarks.
+        const KNOWN: [&str; 7] = [
+            "Version",
+            "Name",
+            "GenericDNSServers",
+            "ConfigOptions",
+            RESTRICTION,
+            "Comment",
+            "DisplayName",
+        ];
+        const RESTRICTION: &str = "IPSECCARestriction";
+        let is = |value: &String, name: &str| value.eq_ignore_ascii_case(name);
+        let names = self.names.as_ref().is_some_and(|names| {
+            names.split('\0').all(|name| {
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            })
+        });
+        let servers = self.servers.as_ref().is_some_and(|servers| {
+            let mut entries = servers
+                .split(SERVER_SEPARATORS)
+                .filter(|entry| !entry.is_empty())
+                .peekable();
+            entries.peek().is_some() && entries.all(|entry| entry.parse::<IpAddr>().is_ok())
+        });
+        let restricted = self.values.iter().any(|value| is(value, RESTRICTION))
+            && self.restriction.as_deref() != Some("");
+        matches!(self.version, Some(1 | 2))
+            && self.options == Some(SERVERS_ONLY)
+            && names
+            && servers
+            && !restricted
+            && self
+                .values
+                .iter()
+                .all(|value| KNOWN.iter().any(|name| is(value, name)))
     }
 }
 
@@ -695,6 +778,149 @@ mod tests {
             assert_eq!(judge(path, "LocalSystem"), None, "{path}");
         }
         assert_eq!(tailscaled(real, "LocalSystem", ""), None);
+    }
+
+    /// Hand-made shapes, not captured from Windows.
+    #[test]
+    fn only_a_rule_that_is_understood_in_full_counts_as_read() {
+        let text = |text: &str| Some(text.to_owned());
+        let plain = StoredRule {
+            version: Some(2),
+            names: text(".corp.example.com\0host.example.com"),
+            servers: text("198.51.100.53; 2001:db8::53"),
+            options: Some(8),
+            restriction: None,
+            values: ["Version", "Name", "GenericDNSServers", "ConfigOptions"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+        let with = |name: &str| {
+            let mut values = plain.values.clone();
+            values.push(name.to_owned());
+            values
+        };
+        let mut rules = NameRules::default();
+        for rule in [
+            plain.clone(),
+            StoredRule {
+                version: Some(1),
+                names: text("."),
+                ..plain.clone()
+            },
+            StoredRule {
+                values: with("comment"),
+                ..plain.clone()
+            },
+            StoredRule {
+                restriction: text(""),
+                values: with("IPSECCARestriction"),
+                ..plain.clone()
+            },
+        ] {
+            rules.add("a", &rule);
+        }
+        assert_eq!((rules.read.len(), rules.unclear.len()), (4, 0));
+        for (what, rule) in [
+            ("nothing in it", StoredRule::default()),
+            (
+                "names of another type or none",
+                StoredRule {
+                    names: None,
+                    ..plain.clone()
+                },
+            ),
+            (
+                "an empty name",
+                StoredRule {
+                    names: text(""),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "a name of another kind",
+                StoredRule {
+                    names: text("*.corp.example.com"),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "no server list",
+                StoredRule {
+                    servers: None,
+                    ..plain.clone()
+                },
+            ),
+            (
+                "no server",
+                StoredRule {
+                    servers: text("; "),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "a server that is no address",
+                StoredRule {
+                    servers: text("198.51.100.53;dns.example.com"),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "other options too, as with DirectAccess",
+                StoredRule {
+                    options: Some(12),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "no options",
+                StoredRule {
+                    options: None,
+                    ..plain.clone()
+                },
+            ),
+            (
+                "a later version",
+                StoredRule {
+                    version: Some(3),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "another server value",
+                StoredRule {
+                    values: with("DirectAccessDNSServers"),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "a restriction",
+                StoredRule {
+                    restriction: text("CN=example"),
+                    values: with("IPSECCARestriction"),
+                    ..plain.clone()
+                },
+            ),
+            (
+                "a restriction of another type",
+                StoredRule {
+                    values: with("IPSECCARestriction"),
+                    ..plain.clone()
+                },
+            ),
+        ] {
+            let mut rules = NameRules::default();
+            rules.add(what, &rule);
+            assert_eq!(rules.unclear, [what]);
+        }
+        // What an unclear rule does say still finds a VPN and a conflict.
+        let mut rules = NameRules::default();
+        let partly = StoredRule {
+            version: Some(3),
+            names: text("."),
+            ..plain
+        };
+        rules.add("a", &partly);
+        assert!(rules.read[0].answers_all());
     }
 
     #[test]

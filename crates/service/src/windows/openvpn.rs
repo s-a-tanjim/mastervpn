@@ -711,7 +711,11 @@ impl WindowsOpenVpn {
     ) -> Result<Event, FailureCode> {
         let limit = attempt_limit(config.profile());
         let mut deadline = tokio::time::Instant::now() + limit;
+        let mut looks = crate::other_vpns::Pace::start();
         loop {
+            if looks.due() {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             let observation = match self.progress(config).await? {
                 Progress::Observed(observation) => observation,
                 Progress::Challenged => return self.suspend_authentication(&mut cancel).await,
@@ -928,6 +932,14 @@ impl interface_end::Engine for WindowsOpenVpn {
 
 impl crate::executor::Platform for WindowsOpenVpn {
     type Configuration = OpenVpnConfiguration;
+
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        wfp::withdraw_permits(self.guard.as_mut()).await
+    }
 
     fn routing(config: &OpenVpnConfiguration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {

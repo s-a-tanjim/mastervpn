@@ -220,6 +220,11 @@ impl StandingGuard {
     }
 }
 
+/// How many filters of the standing guard there are.
+pub(super) fn count(engine: &Engine) -> io::Result<usize> {
+    Ok(engine.owned_by(&LOCKDOWN, |_| true)?.len())
+}
+
 /// For the uninstaller and administrators: removes the standing guard with
 /// no service running.
 pub fn remove_standing() -> io::Result<()> {

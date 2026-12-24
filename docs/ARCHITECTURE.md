@@ -257,7 +257,7 @@ stateDiagram-v2
 | AwaitingAuthentication | (OpenVPN only) | The server asked for a code. The engine is stopped, the guard kept, and the UI shows the prompt until its two-minute deadline (at most five prompts per session). The deadline uses a clock that keeps running while the computer sleeps (`CLOCK_BOOTTIME`), so an answer typed after wake-up is still rejected if it is too late. |
 | Cleaning | `disconnecting` or `reconnecting` | Runs `CancelAndReconcile`: stop the running operation, wait for it to finish, then remove what the session created. After a failure the guard is kept (`release_protection: false`); after Disconnect it is removed. If cleanup fails, the session goes to Failed with `cleanupIncomplete`. |
 | WaitingRetry | `reconnecting` | Protection `blocking`. Sleeps through the back-off and checks every second (`GUARD_CHECK`) that the guard is still there. A missing guard is `protectionLost`. |
-| Failed | `failed` | Protection stays `blocking`: the guard is kept so nothing leaks. Disconnect removes it. Connect with the same profile starts again from Prepare, but only if cleanup finished and the session allows retries. |
+| Failed | `failed` | Protection stays `blocking`: the guard is kept so nothing leaks. Disconnect removes it. Connect with the same profile starts again from Prepare, but only if cleanup finished and the session allows retries. The guard is read every 5 s. If it is damaged, Linux cleans up again, which restores it; elsewhere protection becomes `degraded` and only Disconnect is left. While it is `degraded`, Windows and macOS keep withdrawing the permits on interfaces until none is left. |
 
 ## 6. When the server stops answering
 

@@ -185,12 +185,13 @@ async fn recover(
             Ok((Protocol::WireGuard, ConnectionManager::default()))
         }
         startup => {
-            if let Err(error) = guard::revoke_left(directory).await {
-                crate::log_error!(
-                    "firewall",
+            // Nothing here would try it again, so the start fails: launchd
+            // starts the daemon anew, and the rest of the guard stays loaded.
+            guard::revoke_left(directory).await.map_err(|error| {
+                format!(
                     "The last session's tunnels could not be taken out of the traffic guard: {error}"
-                );
-            }
+                )
+            })?;
             let record = match startup {
                 Startup::Recover(record) => record,
                 _ => {

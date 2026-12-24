@@ -84,6 +84,7 @@
 
 use super::net;
 use crate::{
+    left_permits,
     other_vpns::{Reachable, SystemLookups},
     remote_access_windows::DNS_CLIENT_SID,
     sign_in_windows::{self, Pass},
@@ -346,6 +347,9 @@ const TUNNEL_MARK: u8 = b'T';
 /// Provider data that marks a sign-in window's filter.
 const WINDOW_MARK: u8 = b'W';
 
+/// The permit for what Tailscale's service sends outside the tunnel.
+const TAILSCALE_PACKETS: &str = "MasterVPN permit Tailscale's own packets";
+
 impl Engine {
     fn open(persistence: Persistence) -> io::Result<Self> {
         // SAFETY: an all-zero session is valid; only flags are set.
@@ -418,9 +422,10 @@ impl Engine {
         }
     }
 
-    /// Adds a session guard's filter, with `mark` if it permits an interface.
+    /// Adds a session guard's filter, with `mark` if it is a permit that may
+    /// not outlive who watches it.
     fn add(&self, rule: &Rule, mark: u8) -> io::Result<u64> {
-        let mark = rule.permitted_interface().map(|_| mark);
+        let mark = rule.watched().then_some(mark);
         self.add_filter(&SESSION, rule, mark, false)
     }
 
@@ -953,6 +958,12 @@ fn hosts(addresses: &[IpAddr]) -> Vec<IpNet> {
 }
 
 impl Rule {
+    /// Whether it is a permit that is only right while its session is looked
+    /// after: one on an interface, or Tailscale's outside the tunnel.
+    fn watched(&self) -> bool {
+        self.permitted_interface().is_some() || self.name == TAILSCALE_PACKETS
+    }
+
     /// The LUID of the interface it lets packets through, if it names one.
     fn permitted_interface(&self) -> Option<u64> {
         if self.action != FWP_ACTION_PERMIT {
@@ -1033,7 +1044,7 @@ fn other_vpn_rules(layer: Layer, others: &Others) -> Vec<Rule> {
         && layer.connect
     {
         rules.push(Rule {
-            name: "MasterVPN permit Tailscale's own packets",
+            name: TAILSCALE_PACKETS,
             layer,
             weight: 9,
             action: FWP_ACTION_PERMIT,
@@ -1120,6 +1131,9 @@ pub struct Guard {
     /// The LUID of a kept VPN and the filter that permits something on it.
     /// These are in `base` too.
     kept: Vec<(u64, u64)>,
+    /// The permits for Tailscale's packets outside the tunnel. These are in
+    /// `base` too.
+    tailscale_packets: BTreeSet<u64>,
     /// What Windows' DNS Client may ask kept VPNs; `None` until a full check
     /// of this attempt has decided it.
     lookups: Option<Vec<SystemLookups>>,
@@ -1153,9 +1167,16 @@ impl Guard {
             .zip(&base)
             .filter_map(|(rule, id)| Some((rule.permitted_interface()?, *id)))
             .collect();
+        let tailscale_packets = rules
+            .iter()
+            .zip(&base)
+            .filter(|(rule, _)| rule.name == TAILSCALE_PACKETS)
+            .map(|(_, id)| *id)
+            .collect();
         Ok(Self {
             engine,
             base,
+            tailscale_packets,
             tunnel: Vec::new(),
             tunnel_permits: BTreeSet::new(),
             kept,
@@ -1249,14 +1270,38 @@ impl Guard {
 
     /// Withdraws what [`permit_lookups`](Self::permit_lookups) let through.
     pub fn withdraw_lookups(&mut self) -> io::Result<()> {
-        if !self.lookup_permits.is_empty() {
-            self.engine.withdraw(&self.lookup_permits)?;
-            let withdrawn = mem::take(&mut self.lookup_permits);
-            self.kept.retain(|(_, id)| !withdrawn.contains(id));
-            self.base.retain(|id| !withdrawn.contains(id));
-        }
+        self.delete(self.lookup_permits.clone())?;
         self.lookups = None;
         Ok(())
+    }
+
+    /// Deletes our filters `ids`, reads back that they are gone and forgets
+    /// them. After an error the next call tries again.
+    fn delete(&mut self, ids: BTreeSet<u64>) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.engine.withdraw(&ids)?;
+        self.base.retain(|id| !ids.contains(id));
+        self.tunnel.retain(|id| !ids.contains(id));
+        self.kept.retain(|(_, id)| !ids.contains(id));
+        for permits in [
+            &mut self.tunnel_permits,
+            &mut self.tailscale_packets,
+            &mut self.lookup_permits,
+        ] {
+            permits.retain(|id| !ids.contains(id));
+        }
+        Ok(())
+    }
+
+    /// The permits on the kept VPNs' interfaces `luids`.
+    fn permits_on(&self, luids: &[u64]) -> BTreeSet<u64> {
+        self.kept
+            .iter()
+            .filter(|(luid, _)| luids.contains(luid))
+            .map(|(_, id)| *id)
+            .collect()
     }
 
     /// Whether anything is permitted on a kept VPN's interface.
@@ -1268,19 +1313,11 @@ impl Guard {
     /// the session, and reads back that they are gone and the rest is there.
     /// The block on each stays, so nothing passes on an adapter that gets one.
     pub fn withdraw(&mut self, luids: &[u64]) -> io::Result<()> {
-        let (lost, kept): (Vec<_>, Vec<_>) = self
-            .kept
-            .iter()
-            .copied()
-            .partition(|(luid, _)| luids.contains(luid));
+        let lost = self.permits_on(luids);
         if lost.is_empty() {
             return Ok(());
         }
-        let lost: BTreeSet<u64> = lost.into_iter().map(|(_, id)| id).collect();
-        self.engine.withdraw(&lost)?;
-        self.kept = kept;
-        self.base.retain(|id| !lost.contains(id));
-        self.lookup_permits.retain(|id| !lost.contains(id));
+        self.delete(lost)?;
         if !self.verify() {
             return Err(io::Error::other("the guard differs after the change"));
         }
@@ -1291,13 +1328,7 @@ impl Guard {
     /// blocks that guard its addresses stay until the next adapter's replace
     /// them, or the release: the adapter still has those addresses.
     pub fn revoke_tunnel(&mut self) -> io::Result<()> {
-        if self.tunnel_permits.is_empty() {
-            return Ok(());
-        }
-        self.engine.withdraw(&self.tunnel_permits)?;
-        let withdrawn = std::mem::take(&mut self.tunnel_permits);
-        self.tunnel.retain(|id| !withdrawn.contains(id));
-        Ok(())
+        self.delete(self.tunnel_permits.clone())
     }
 
     /// Every filter we added is still present and ours. An added filter
@@ -1316,6 +1347,44 @@ impl Guard {
     /// Explicit release after safe cleanup (user Disconnect).
     pub fn release(self) -> io::Result<()> {
         remove_all(&self.engine, &SESSION)
+    }
+}
+
+/// What [`left_permits::withdraw`] takes out of a guard in one transaction.
+pub enum Part {
+    Tunnel,
+    Lookups,
+    /// A kept VPN's interface.
+    Kept(u64),
+    TailscalePackets,
+}
+
+impl left_permits::Permits for Guard {
+    type Part = Part;
+
+    fn parts(&self) -> Vec<Part> {
+        let luids: BTreeSet<u64> = self.kept.iter().map(|(luid, _)| *luid).collect();
+        let mut parts = Vec::new();
+        if !self.tunnel_permits.is_empty() {
+            parts.push(Part::Tunnel);
+        }
+        if !self.lookup_permits.is_empty() {
+            parts.push(Part::Lookups);
+        }
+        parts.extend(luids.into_iter().map(Part::Kept));
+        if !self.tailscale_packets.is_empty() {
+            parts.push(Part::TailscalePackets);
+        }
+        parts
+    }
+
+    async fn take_out(&mut self, part: Part) -> io::Result<()> {
+        match part {
+            Part::Tunnel => self.revoke_tunnel(),
+            Part::Lookups => self.withdraw_lookups(),
+            Part::Kept(luid) => self.delete(self.permits_on(&[luid])),
+            Part::TailscalePackets => self.delete(self.tailscale_packets.clone()),
+        }
     }
 }
 
@@ -1548,15 +1617,34 @@ pub fn remove_owned() -> io::Result<()> {
     remove_all(&Engine::open(Persistence::UntilReboot)?, &SESSION)
 }
 
-/// Takes the permits on interfaces, the session's own and other VPNs', out of
-/// a guard that an ended service left: nobody watches those interfaces, and
-/// Windows gives their LUIDs out again.
+/// Takes the permits on interfaces, the session's own and other VPNs', and
+/// those for Tailscale's packets out of a guard that an ended service left:
+/// nobody watches those interfaces, and Windows gives their LUIDs out again.
 pub fn revoke_left() -> io::Result<()> {
     // Not dynamic, as in `remove_owned`.
     let engine = Engine::open(Persistence::UntilReboot)?;
     let mut left = engine.marked(OTHER_VPN_MARK)?;
     left.extend(engine.marked(TUNNEL_MARK)?);
     engine.withdraw(&left.into_iter().collect())
+}
+
+/// Takes the same out of the guard of a session that nobody watches any more.
+/// If that fails, or without a guard object (a restarted service), out of
+/// whatever filters there are, over a connection of its own.
+pub async fn withdraw_permits(guard: Option<&mut Guard>) -> io::Result<()> {
+    let Some(guard) = guard else {
+        return revoke_left();
+    };
+    let Err(error) = left_permits::withdraw(guard).await else {
+        return Ok(());
+    };
+    revoke_left().map_err(|again| io::Error::other(format!("{error}; then {again}")))
+}
+
+/// How many filters of ours there are, of a session's guard and lockdown's.
+pub fn left() -> io::Result<usize> {
+    let engine = Engine::open(Persistence::Dynamic)?;
+    Ok(engine.owned()?.len() + standing::count(&engine)?)
 }
 
 /// The guard as armed; without a guard object (a restarted service), that
@@ -1946,6 +2034,10 @@ mod tests {
             let interface = rule.conditions.contains(&Condition::LocalInterface(5));
             let expected = (rule.action == FWP_ACTION_PERMIT && interface).then_some(5);
             assert_eq!(rule.permitted_interface(), expected);
+        }
+        // A guard nobody looks after keeps no permit of another VPN.
+        for rule in &rules {
+            assert_eq!(rule.watched(), rule.action == FWP_ACTION_PERMIT);
         }
         // Nothing opens a blocked one.
         let blocked = other_rules(&others(None, false));

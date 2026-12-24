@@ -18,7 +18,7 @@ use mastervpn_core::{
     connection::model::FailureCode,
     other_vpn::{
         OtherVpnProgram,
-        windows::{self, Adapter, Device, Found, NameRule, Origin},
+        windows::{self, Adapter, Device, Found, NameRules, Origin},
     },
 };
 use mastervpn_ipc::network_devices;
@@ -30,7 +30,7 @@ const TAILSCALE_SERVICE: &str = r"SYSTEM\CurrentControlSet\Services\Tailscale";
 
 struct Snapshot {
     found: Vec<Found>,
-    rules: Vec<NameRule>,
+    rules: NameRules,
     /// Each adapter's LUID value and GUID by interface index.
     adapters: BTreeMap<u32, (u64, String)>,
     /// What was seen of each adapter that should have a device and has none.
@@ -188,7 +188,7 @@ fn read(seen: Seen, link: Option<u64>) -> io::Result<Snapshot> {
         .collect();
     let rules = name_rules::foreign()?;
     Ok(Snapshot {
-        found: windows::find(&adapters, &routes, &rules),
+        found: windows::find(&adapters, &routes, &rules.read),
         rules,
         adapters: known,
         unidentified,
@@ -212,7 +212,7 @@ pub(super) fn pin_found(
     let seen = Seen::read().map_err(unread)?;
     withdraw(others, &seen.present(), guard)?;
     let snapshot = read(seen, None).map_err(unread)?;
-    if let Some(conflict) = windows::conflict(&snapshot.found, &snapshot.rules) {
+    if let Some(conflict) = windows::conflict(&snapshot.found, &snapshot.rules.read) {
         return Err(conflict.into());
     }
     if others.pinned().is_some() {
@@ -339,7 +339,7 @@ pub(super) fn check(
     let listed = seen.servers();
     // SAFETY: reading the integer view of the LUID union.
     let snapshot = read(seen, Some(unsafe { link.Value })).map_err(unread)?;
-    let conflict = windows::conflict(&snapshot.found, &snapshot.rules);
+    let conflict = windows::conflict(&snapshot.found, &snapshot.rules.read);
     if let Some(guard) = guard.as_deref_mut() {
         let lookups = match state {
             Some(state) if conflict.is_none() => {
@@ -347,7 +347,7 @@ pub(super) fn check(
             }
             _ => Vec::new(),
         };
-        permit_lookups(pinned, guard, lookups)?;
+        permit_lookups(pinned, guard, lookups, &snapshot.rules.unclear)?;
     }
     let found: Vec<_> = snapshot.found.into_iter().map(|found| found.vpn).collect();
     let mut different = changed(pinned, &found);
@@ -379,11 +379,12 @@ pub(super) fn check(
 }
 
 /// Lets Windows' own resolver ask kept VPNs exactly `lookups`, and logs what
-/// it may not ask when that is new.
+/// it may not ask when that is new, with the name rules nobody understood.
 fn permit_lookups(
     pinned: &[OtherVpn],
     guard: &mut Guard,
     lookups: Vec<SystemLookups>,
+    unclear: &[String],
 ) -> Result<(), FailureCode> {
     let open: Vec<u64> = lookups.iter().map(|vpn| vpn.luid).collect();
     if !guard.permit_lookups(lookups).map_err(unguarded)? {
@@ -401,6 +402,9 @@ fn permit_lookups(
                 vpn.interface
             );
         }
+    }
+    for rule in unclear {
+        crate::log_warn!("dns", "A name rule is not understood: {rule}.");
     }
     Ok(())
 }

@@ -403,6 +403,28 @@ impl Guard {
         revoked
     }
 
+    /// Takes the passes on every link out in one load: the session's own and
+    /// other VPNs', for good. After a failure the next call tries again: pf
+    /// listed them last.
+    async fn close_links(&mut self) -> io::Result<()> {
+        if passed_links(&self.loaded).is_empty() {
+            return Ok(());
+        }
+        let hosts = hosts_with_state(&render(self.ordinary()));
+        self.tunnels.clear();
+        for vpn in &mut self.policy.others {
+            vpn.reachable = None;
+        }
+        self.load().await?;
+        if !passed_links(&self.loaded).is_empty() {
+            return Err(io::Error::other("a tunnel is still passed"));
+        }
+        let kept = hosts_with_state(&render(self.ordinary()));
+        end_link_states(&self.used).await;
+        end_host_states(hosts.difference(&kept)).await;
+        Ok(())
+    }
+
     /// The anchor still lists exactly what pf reported when we loaded it, pf
     /// is enforcing it, and the main ruleset still reaches it.
     pub(super) async fn verify(&self) -> bool {
@@ -480,7 +502,12 @@ pub(super) async fn revoke_left(directory: &Path) -> io::Result<()> {
     let path = directory.join(RULES_FILE);
     let left = std::fs::read_to_string(&path)?;
     let (rules, links) = without_tunnels(&left);
-    if !passed_links(&left).is_empty() {
+    // The file can be ahead of pf: it is written first, and loading can fail.
+    let listed = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
+    if !listed.success {
+        return Err(commands::failed("pfctl -sr", &listed));
+    }
+    if !passed_links(&left).is_empty() || !passed_links(&listed.stdout).is_empty() {
         replace_file(&path, &rules)?;
         load_file(&path).await?;
         let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
@@ -494,6 +521,29 @@ pub(super) async fn revoke_left(directory: &Path) -> io::Result<()> {
         end_host_states(hosts_with_state(&left).difference(&hosts_with_state(&rules))).await;
     }
     window
+}
+
+/// Takes the passes on every link out of the guard of a session that nobody
+/// watches any more. If that fails, or without a guard object (a restarted
+/// daemon), out of whatever rules pf holds.
+pub(super) async fn withdraw_permits(
+    guard: Option<&mut Guard>,
+    directory: &Path,
+) -> io::Result<()> {
+    let first = match guard {
+        Some(guard) => match guard.close_links().await {
+            Ok(()) => return Ok(()),
+            Err(error) => Some(error),
+        },
+        None => None,
+    };
+    if !retained().await? {
+        return Ok(());
+    }
+    revoke_left(directory).await.map_err(|error| match first {
+        Some(first) => io::Error::other(format!("{first}; then {error}")),
+        None => error,
+    })
 }
 
 /// Ends the states bound to the session's own links. `pfctl -F states` does

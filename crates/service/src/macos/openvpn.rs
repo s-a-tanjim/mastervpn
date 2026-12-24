@@ -61,7 +61,7 @@ use crate::{
     held_sign_in::{Attempt, Held},
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
     openvpn_server::attempt_limit,
-    other_vpns::{OtherVpn, Yield},
+    other_vpns::{OtherVpn, Pace, Yield},
     session_journal::{Journal, Record},
     sign_in::SignIn,
 };
@@ -679,7 +679,11 @@ impl MacOpenVpn {
     ) -> Result<Event, FailureCode> {
         let limit = attempt_limit(config.profile());
         let mut deadline = tokio::time::Instant::now() + limit;
+        let mut looks = Pace::start();
         loop {
+            if looks.due() {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await?;
+            }
             let observation = match self.progress(config).await? {
                 Progress::Observed(observation) => observation,
                 Progress::Challenged => return self.suspend_authentication(&mut cancel).await,
@@ -959,6 +963,14 @@ fn carried_routes(config: &OpenVpnConfiguration, plan: &TunPlan) -> Result<Route
 
 impl crate::executor::Platform for MacOpenVpn {
     type Configuration = OpenVpnConfiguration;
+
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        guard::withdraw_permits(self.guard.as_mut(), &self.directory).await
+    }
 
     fn routing(config: &OpenVpnConfiguration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {

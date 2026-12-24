@@ -130,7 +130,10 @@ mod tests {
         let (_, recovery) = service.split_once("\nfn recover(").unwrap();
         let (recovery, _) = recovery.split_once("\n}\n").unwrap();
         // A statement of its own, whether or not a connection is still up.
-        assert!(recovery.contains("\n    match wfp::revoke_left() {\n"));
+        // Its error ends the start.
+        let (_, statement) = recovery.split_once("\n    wfp::revoke_left()").unwrap();
+        let (statement, _) = statement.split_once(";\n").unwrap();
+        assert!(statement.ends_with('?'));
         let wfp = WFP.replace("\r\n", "\n");
         let (_, revocation) = wfp.split_once("\npub fn revoke_left()").unwrap();
         let (revocation, _) = revocation.split_once("\n}\n").unwrap();

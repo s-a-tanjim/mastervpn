@@ -543,6 +543,7 @@ mod tests {
                 "guard::retained().await?",
                 "startup => {",
                 "guard::revoke_left(directory).await",
+                "})?;",
             ],
         );
         let (_, run) = SERVICE.split_once("pub fn run()").unwrap();

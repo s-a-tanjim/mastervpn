@@ -9,12 +9,12 @@ use windows_sys::Win32::{
     System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_MULTI_SZ,
         REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_MULTI_SZ,
-        RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegGetValueW,
-        RegOpenKeyExW, RegSetValueExW,
+        RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegEnumValueW,
+        RegGetValueW, RegOpenKeyExW, RegSetValueExW,
     },
 };
 
-/// Subkeys read before giving up on a damaged key.
+/// Subkeys or values read before giving up on a damaged key.
 const MAX_SUBKEYS: u32 = 4096;
 
 fn check(code: WIN32_ERROR) -> io::Result<()> {
@@ -101,6 +101,41 @@ impl Key {
             found.push(String::from_utf16_lossy(&name[..length as usize]));
         }
         Err(io::Error::other("the registry key has too many entries"))
+    }
+
+    /// The names of the subkey's values; none when there is no such subkey.
+    pub(super) fn values(&self, subkey: &str) -> io::Result<Vec<String>> {
+        let mut key = ptr::null_mut();
+        // SAFETY: a terminated path; `key` receives a handle that Drop closes.
+        let key =
+            match unsafe { RegOpenKeyExW(self.0, wide(subkey).as_ptr(), 0, KEY_READ, &mut key) } {
+                ERROR_FILE_NOT_FOUND => return Ok(Vec::new()),
+                code => check(code).map(|()| Self(key))?,
+            };
+        // The longest value name is 16,383 characters.
+        let mut name = vec![0u16; 16 * 1024];
+        let mut found = Vec::new();
+        for index in 0..MAX_SUBKEYS {
+            let mut length = name.len() as u32;
+            // SAFETY: `name` holds `length` units; the other outputs are optional.
+            match unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut length,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } {
+                ERROR_NO_MORE_ITEMS => return Ok(found),
+                code => check(code)?,
+            }
+            found.push(String::from_utf16_lossy(&name[..length as usize]));
+        }
+        Err(io::Error::other("the registry key has too many values"))
     }
 
     /// `None` when the subkey lacks the value or it is of another type.

@@ -29,6 +29,8 @@ mod interface_end;
 /// Tunnel latency, on the platforms that report it.
 #[cfg(any(target_os = "linux", windows))]
 mod latency;
+#[cfg(any(windows, test))]
+mod left_permits;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(networked)]
@@ -67,6 +69,8 @@ mod remote_access_macos;
 /// The Windows remote-access engine's pure parts, tested on every host.
 #[cfg(any(windows, test))]
 mod remote_access_windows;
+#[cfg(any(windows, test))]
+mod restore_windows;
 #[cfg(any(windows, target_os = "macos", test))]
 mod session_config;
 #[cfg(any(windows, target_os = "macos", test))]

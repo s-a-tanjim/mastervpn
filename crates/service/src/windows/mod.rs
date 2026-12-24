@@ -87,10 +87,15 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 /// The filters go whatever the state of the data directory, and every step is
 /// tried even after one failed.
 pub fn restore_networking() -> std::io::Result<()> {
-    // First: a connection keeps its phonebook open. It ends in any case, but
-    // after its permits.
-    let withdrawn = or_no_engine(wfp::revoke_left());
-    let hung_up = withdrawn.and(remote::hang_up());
+    // First: a connection keeps its phonebook open. It ends after its permits,
+    // and if those stay, they go with the rest of the filters below.
+    if let Err(error) = or_no_engine(wfp::revoke_left()) {
+        log_warn!(
+            "service",
+            "The permits on tunnels could not be withdrawn first: {error}"
+        );
+    }
+    let hung_up = remote::hang_up();
     // Only what is certainly the service's is cleaned up. Something foreign
     // that cannot be moved holds nothing of ours, so it is no failure here.
     let (ours, settled) = match store::inspect() {
@@ -111,10 +116,7 @@ pub fn restore_networking() -> std::io::Result<()> {
     let directory = store::directory_path();
     let mut steps: Vec<Step<'_>> = vec![
         ("remote access connection", Box::new(|| hung_up)),
-        ("traffic filters", Box::new(remove_session_filters)),
-        // Persistent: the engine loads them again when it starts, so they must
-        // really be removed, or the uninstall fails.
-        ("lockdown filters", Box::new(wfp::standing::remove_standing)),
+        ("traffic filters", Box::new(remove_filters)),
         ("name rules", Box::new(name_rules::remove)),
         ("hosts file", Box::new(ras::unpin_hosts)),
         ("data directory", Box::new(|| settled)),
@@ -143,8 +145,14 @@ pub fn restore_networking() -> std::io::Result<()> {
     run_all(steps)
 }
 
-fn remove_session_filters() -> std::io::Result<()> {
-    or_no_engine(wfp::remove_owned())
+/// Lockdown's filters are persistent: the engine loads them again when it
+/// starts, so they must really be gone, or the uninstall fails.
+fn remove_filters() -> std::io::Result<()> {
+    let removed = [
+        ("the session's", or_no_engine(wfp::remove_owned())),
+        ("lockdown's", wfp::standing::remove_standing()),
+    ];
+    crate::restore_windows::filters(removed, wfp::left())
 }
 
 /// RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base

@@ -15,6 +15,11 @@ struct Log {
     fail_start: u32,
     fail_cleanup: bool,
     lose_guard: bool,
+    /// As on Windows and macOS.
+    cleanup_leaves_guard: bool,
+    fail_withdrawal: bool,
+    /// Whether each withdrawal succeeded.
+    withdrawals: Vec<bool>,
     statistics: Option<CounterSample>,
     inspection_gate: Option<Arc<Semaphore>>,
     // Like the Linux adapters, report a cancelled guard read as lost protection.
@@ -41,6 +46,19 @@ impl Platform for Fake {
             destination_count: *config,
             local_networks_excluded: false,
         })
+    }
+    fn cleanup_restores_guard(&self) -> bool {
+        !self.log.lock().unwrap().cleanup_leaves_guard
+    }
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        let mut log = self.log.lock().unwrap();
+        let failed = log.fail_withdrawal;
+        log.withdrawals.push(!failed);
+        if failed {
+            Err(std::io::Error::other("refused"))
+        } else {
+            Ok(())
+        }
     }
     async fn execute(
         &mut self,
@@ -424,7 +442,155 @@ async fn stopping_a_recovery_controller_preserves_unverified_state_without_mutat
     let worker = tokio::spawn(executor.run());
     drop(handle);
     assert_eq!(worker.await.unwrap(), saved);
+    let log = log.lock().unwrap();
+    assert!(log.events.is_empty());
+    // Only what may not outlive the controller.
+    assert_eq!(log.withdrawals, [true]);
+}
+
+#[test]
+fn what_is_looked_at_follows_from_the_state() {
+    use ConnectionPhase::{Connected, Disconnected, Failed, Preparing};
+    use ProtectionState::{Blocking, Degraded, Enforcing, Off};
+    for (phase, protection, cleanup_required, look) in [
+        (Failed, Blocking, false, Some(Look::Guard)),
+        (Failed, Blocking, true, Some(Look::Leftovers)),
+        (Failed, Degraded, false, Some(Look::Leftovers)),
+        (Failed, Degraded, true, Some(Look::Leftovers)),
+        (Failed, Off, false, None),
+        (Connected, Enforcing, false, Some(Look::Connection)),
+        (Preparing, Blocking, false, None),
+        (Disconnected, Off, false, None),
+    ] {
+        let snapshot = ConnectionSnapshot {
+            phase,
+            protection,
+            cleanup_required,
+            ..ConnectionManager::default().snapshot()
+        };
+        assert_eq!(Look::at(&snapshot), look, "{phase:?} {protection:?}");
+    }
+}
+
+/// A session whose guard was lost while it was connected.
+async fn failed_session(log: &Arc<Mutex<Log>>) -> (Handle<u32>, Worker) {
+    let (handle, worker) = start(log.clone(), None);
+    handle
+        .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+        .await
+        .unwrap();
+    phase(&handle, ConnectionPhase::Connected).await;
+    log.lock().unwrap().lose_guard = true;
+    tokio::time::advance(HEARTBEAT).await;
+    phase(&handle, ConnectionPhase::Failed).await;
+    (handle, worker)
+}
+
+type Worker = tokio::task::JoinHandle<ConnectionSnapshot>;
+
+async fn heartbeats(count: u32) {
+    for _ in 0..count {
+        tokio::time::advance(HEARTBEAT).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+fn cleanups(log: &Mutex<Log>) -> usize {
+    let log = log.lock().unwrap();
+    log.events.iter().filter(|name| **name == "cleanup").count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_failed_cleanup_permits_go_and_are_retried_without_another_cleanup() {
+    let log = Arc::new(Mutex::new(Log {
+        fail_cleanup: true,
+        fail_withdrawal: true,
+        cleanup_leaves_guard: true,
+        ..Log::default()
+    }));
+    let (handle, worker) = failed_session(&log).await;
+    let failed = handle.snapshots.borrow().clone();
+    assert_eq!(failed.protection, ProtectionState::Degraded);
+    assert!(failed.cleanup_required);
+    // At once, not at the next look.
+    assert_eq!(log.lock().unwrap().withdrawals, [false]);
+    heartbeats(3).await;
+    log.lock().unwrap().fail_withdrawal = false;
+    heartbeats(3).await;
+    let withdrawals = log.lock().unwrap().withdrawals.clone();
+    assert!(withdrawals.len() >= 6, "{withdrawals:?}");
+    assert!(!withdrawals[1] && *withdrawals.last().unwrap());
+    assert_eq!(cleanups(&log), 1);
+    assert_eq!(*handle.snapshots.borrow(), failed);
+    // Disconnect still ends it.
+    log.lock().unwrap().fail_cleanup = false;
+    let session = failed.session.unwrap().id;
+    handle.disconnect(1000, session).await.unwrap();
+    let off = phase(&handle, ConnectionPhase::Disconnected).await;
+    assert_eq!(off.protection, ProtectionState::Off);
+    drop(handle);
+    worker.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guard_a_cleanup_does_not_restore_is_cleaned_up_after_once() {
+    for leaves_guard in [true, false] {
+        let log = Arc::new(Mutex::new(Log {
+            cleanup_leaves_guard: leaves_guard,
+            ..Log::default()
+        }));
+        let (handle, worker) = failed_session(&log).await;
+        heartbeats(4).await;
+        let state = handle.snapshots.borrow().clone();
+        assert_eq!(state.phase, ConnectionPhase::Failed);
+        assert_eq!(state.failure, Some(FailureCode::ProtectionLost));
+        if leaves_guard {
+            assert_eq!(cleanups(&log), 1);
+            assert_eq!(state.protection, ProtectionState::Degraded);
+            assert!(state.cleanup_required);
+            assert!(!log.lock().unwrap().withdrawals.is_empty());
+        } else {
+            // As on Linux, where each puts the guard back.
+            assert!(cleanups(&log) > 1);
+        }
+        drop(handle);
+        worker.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_session_is_tidied_without_an_attempt() {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let manager = ConnectionManager::recover(1000, uuid::Uuid::new_v4(), profile()).unwrap();
+    let fake = Fake {
+        log: log.clone(),
+        gate: None,
+    };
+    let (handle, executor) = Executor::with_manager(1000, fake, manager).unwrap();
+    let worker = tokio::spawn(executor.run());
+    heartbeats(2).await;
+    assert!(!log.lock().unwrap().withdrawals.is_empty());
     assert!(log.lock().unwrap().events.is_empty());
+    drop(handle);
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_controller_that_stops_leaves_no_permit() {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let (handle, worker) = start(log.clone(), None);
+    handle
+        .connect(1000, profile(), ProtectionMode::WhileActive, 1)
+        .await
+        .unwrap();
+    phase(&handle, ConnectionPhase::Connected).await;
+    drop(handle);
+    assert_eq!(worker.await.unwrap().protection, ProtectionState::Blocking);
+    let log = log.lock().unwrap();
+    assert_eq!(log.withdrawals, [true]);
+    assert!(!log.events.contains(&"release"));
 }
 
 fn start(

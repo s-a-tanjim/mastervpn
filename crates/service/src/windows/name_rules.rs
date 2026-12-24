@@ -20,7 +20,7 @@ use super::{
     registry::{self, Key, Value},
 };
 use crate::sign_in_windows::{RULE as SIGN_IN, Stored, rule_values};
-use mastervpn_core::other_vpn::windows::{NAME_RULES, NameRule, POLICY_NAME_RULES};
+use mastervpn_core::other_vpn::windows::{NAME_RULES, NameRules, POLICY_NAME_RULES, StoredRule};
 use std::io;
 
 /// Our rules' keys, and how many names Windows takes in one rule.
@@ -107,22 +107,27 @@ pub(super) fn remove_sign_in() -> io::Result<()> {
     registry::delete(&format!(r"{NAME_RULES}\{SIGN_IN}"))
 }
 
-/// Every rule of other programs that names DNS servers. Windows ignores the
-/// first table while a group policy has rules, but a policy can go at any
-/// time, so both count.
-pub(super) fn foreign() -> io::Result<Vec<NameRule>> {
-    let mut rules = Vec::new();
+/// Every rule of other programs. Windows ignores the first table while a group
+/// policy has rules, but a policy can go at any time, so both count.
+pub(super) fn foreign() -> io::Result<NameRules> {
+    let mut rules = NameRules::default();
     for path in [NAME_RULES, POLICY_NAME_RULES] {
         let Some(table) = Key::open(path)? else {
             continue;
         };
         for rule in table.subkeys()? {
-            if !is_own(&rule)
-                && let Some(names) = table.list(&rule, "Name")?
-                && let Some(servers) = table.text(&rule, "GenericDNSServers")?
-            {
-                rules.extend(NameRule::parse(&names, &servers));
+            if is_own(&rule) {
+                continue;
             }
+            let stored = StoredRule {
+                version: table.number(&rule, "Version"),
+                names: table.list(&rule, "Name")?,
+                servers: table.text(&rule, "GenericDNSServers")?,
+                options: table.number(&rule, "ConfigOptions"),
+                restriction: table.text(&rule, "IPSECCARestriction")?,
+                values: table.values(&rule)?,
+            };
+            rules.add(&format!(r"{path}\{rule}"), &stored);
         }
     }
     Ok(rules)

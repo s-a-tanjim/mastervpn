@@ -36,7 +36,7 @@ use crate::names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState};
 use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
-    other_vpns::{OtherVpn, Yield},
+    other_vpns::{OtherVpn, Pace, Yield},
     session_config::{Session, key},
     session_journal::{Journal, Record},
 };
@@ -372,7 +372,14 @@ impl MacTunnel {
 
     async fn verify(&mut self, config: &Configuration, mut cancel: watch::Receiver<bool>) -> Event {
         let deadline = tokio::time::Instant::now() + HANDSHAKE_WAIT;
+        let mut looks = Pace::start();
         let sample = loop {
+            if looks.due()
+                && let Err(code) =
+                    other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await
+            {
+                return Event::Failed(code);
+            }
             match self.sample(config).await {
                 Ok(sample) if sample.handshake.is_some_and(|h| h.handshaken_peers > 0) => {
                     break sample;
@@ -575,6 +582,14 @@ impl MacTunnel {
 impl crate::executor::Platform for MacTunnel {
     type Configuration = Configuration;
 
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        guard::withdraw_permits(self.guard.as_mut(), &self.directory).await
+    }
+
     fn routing(config: &Configuration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {
             return Some(SessionRouting {
@@ -611,7 +626,10 @@ impl crate::executor::Platform for MacTunnel {
                     resources_removed: true,
                     protection,
                 },
-                Err(_) => Event::Failed(FailureCode::CleanupIncomplete),
+                Err(error) => {
+                    crate::log_error!("tunnel", "Cleaning up the session failed: {error}");
+                    Event::Failed(FailureCode::CleanupIncomplete)
+                }
             };
         }
         let Some(config) = config else {

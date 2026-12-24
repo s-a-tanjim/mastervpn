@@ -174,6 +174,9 @@ pub enum Event {
     Observed(CounterSample),
     StatisticsUnavailable,
     Failed(FailureCode),
+    /// A failed session's guard is not as it should be, and another cleanup
+    /// would not put it back.
+    GuardDegraded(FailureCode),
     Reconciled {
         resources_removed: bool,
         protection: ProtectionState,
@@ -550,6 +553,13 @@ impl ConnectionManager {
                     code @ (FailureCode::ProtectionLost | FailureCode::ControllerStopped),
                 ),
             ) => self.fail(code, now),
+            (Stage::Failed, Event::GuardDegraded(code)) => {
+                self.snapshot.protection = ProtectionState::Degraded;
+                self.snapshot.cleanup_required = true;
+                self.snapshot.failure = Some(code);
+                self.changed();
+                None
+            }
             (Stage::Cleaning { .. }, Event::Failed(_)) => {
                 self.stage = Stage::Failed;
                 self.snapshot.phase = ConnectionPhase::Failed;

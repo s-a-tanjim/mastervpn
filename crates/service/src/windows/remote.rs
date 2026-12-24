@@ -55,7 +55,7 @@ use crate::{
     latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
     openconnect_session::{check_sign_in, sign_in_request},
-    other_vpns::Yield,
+    other_vpns::{Pace, Yield},
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
     session_config::FEATURES,
     sign_in::SignIn,
@@ -761,7 +761,11 @@ impl WindowsRemote {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
         let mut deadline = tokio::time::Instant::now() + ATTEMPT;
+        let mut looks = Pace::start();
         loop {
+            if looks.due() {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut())?;
+            }
             if self.progress()? {
                 self.attempt(config).leave().await?;
                 self.configure(config).await?;
@@ -914,6 +918,14 @@ impl interface_end::Engine for WindowsRemote {
 
 impl crate::executor::Platform for WindowsRemote {
     type Configuration = RemoteAccessConfiguration;
+
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        wfp::withdraw_permits(self.guard.as_mut()).await
+    }
 
     fn routing(config: &RemoteAccessConfiguration) -> Option<SessionRouting> {
         let mut routing = config.routes.summary();

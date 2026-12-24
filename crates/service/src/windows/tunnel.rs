@@ -42,7 +42,7 @@ use crate::{
     latency::Probe,
     liveness::{Counters, Liveness},
     names::{forwarder::Forwarder, state::DomainState},
-    other_vpns::Yield,
+    other_vpns::{Pace, Yield},
 };
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
@@ -336,7 +336,13 @@ impl WindowsTunnel {
 
     async fn verify(&mut self, config: &Configuration, mut cancel: watch::Receiver<bool>) -> Event {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut looks = Pace::start();
         loop {
+            if looks.due()
+                && let Err(code) = other_vpns::recheck(&config.other_vpns, self.guard.as_mut())
+            {
+                return Event::Failed(code);
+            }
             match self.check(config) {
                 Ok(Some(statistics)) => {
                     if let Some(state) = &config.domains
@@ -485,6 +491,14 @@ impl interface_end::Engine for WindowsTunnel {
 impl crate::executor::Platform for WindowsTunnel {
     type Configuration = Configuration;
 
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        wfp::withdraw_permits(self.guard.as_mut()).await
+    }
+
     fn routing(config: &Configuration) -> Option<SessionRouting> {
         if let Some(state) = &config.domains {
             return Some(SessionRouting {
@@ -521,7 +535,10 @@ impl crate::executor::Platform for WindowsTunnel {
                     resources_removed: true,
                     protection,
                 },
-                Err(_) => Event::Failed(FailureCode::CleanupIncomplete),
+                Err(error) => {
+                    crate::log_error!("tunnel", "Cleaning up the session failed: {error}");
+                    Event::Failed(FailureCode::CleanupIncomplete)
+                }
             };
         }
         let Some(config) = config else {

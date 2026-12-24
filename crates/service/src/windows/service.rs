@@ -111,16 +111,16 @@ fn recover(journal: &Journal) -> Result<Option<(Owner, ConnectionManager)>, Box<
     store::set_session_flag(true)?;
     // Also of a connection of Windows' that is still up: the session counts as
     // failed, so nothing would notice its interface going. Disconnect hangs up.
-    match wfp::revoke_left() {
-        Ok(()) if dialled => crate::log_warn!(
+    // Nothing here would try it again, so the start fails: Windows starts the
+    // service anew, and what the filters block stays blocked meanwhile.
+    wfp::revoke_left().map_err(|error| {
+        format!("The permits an earlier run left could not be withdrawn: {error}")
+    })?;
+    if dialled {
+        crate::log_warn!(
             "guard",
             "The earlier run's IKEv2, L2TP, PPTP or SSTP connection is still up. Its traffic is blocked until Disconnect ends it."
-        ),
-        Ok(()) => {}
-        Err(error) => crate::log_error!(
-            "guard",
-            "The permits an earlier run left could not be withdrawn: {error}"
-        ),
+        );
     }
     let owner = match record.protocol() {
         _ if dialled => Owner::Remote,

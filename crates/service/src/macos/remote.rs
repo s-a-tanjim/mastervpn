@@ -51,7 +51,7 @@ use crate::{
     held_sign_in::{Attempt, Held},
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
     openconnect_session::{check_sign_in, sign_in_request},
-    other_vpns::Yield,
+    other_vpns::{Pace, Yield},
     remote_access::Request,
     remote_access_macos::{self as plan, Leftovers},
     session_config::FEATURES,
@@ -734,7 +734,11 @@ impl MacRemote {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
         let mut deadline = tokio::time::Instant::now() + NEGOTIATION;
+        let mut looks = Pace::start();
         loop {
+            if looks.due() {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await?;
+            }
             self.review_sign_in(config).await?;
             if let Some(up) = self.poll().await? {
                 self.configure(config, up).await?;
@@ -994,6 +998,14 @@ impl MacRemote {
 
 impl crate::executor::Platform for MacRemote {
     type Configuration = Request;
+
+    fn cleanup_restores_guard(&self) -> bool {
+        false
+    }
+
+    async fn withdraw_every_permit(&mut self) -> std::io::Result<()> {
+        guard::withdraw_permits(self.guard.as_mut(), &self.directory).await
+    }
 
     fn routing(config: &Request) -> Option<SessionRouting> {
         let mut routing = config.routes.summary();

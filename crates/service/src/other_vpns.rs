@@ -7,7 +7,7 @@ use ipnet::IpNet;
 #[cfg(any(windows, target_os = "macos", test))]
 use mastervpn_core::connection::model::FailureCode;
 #[cfg(any(windows, test))]
-use mastervpn_core::other_vpn::windows::NameRule;
+use mastervpn_core::other_vpn::windows::NameRules;
 use mastervpn_core::{
     connection::model::SessionOtherVpn,
     domain::DomainPattern,
@@ -248,20 +248,24 @@ pub(crate) struct SystemLookups {
 /// A filter sees the server, not the name. So a server is left out unless the
 /// rules are all that sends it names, and send it only names the forwarder
 /// would ask of that VPN alone. One that any adapter lists (`listed`) may be
-/// asked every name.
+/// asked every name. While a rule is not understood, no server is asked.
 #[cfg(any(windows, test))]
 pub(crate) fn system_lookups(
     pinned: &[OtherVpn],
-    rules: &[NameRule],
+    rules: &NameRules,
     listed: &[IpAddr],
     state: &DomainState,
 ) -> Vec<SystemLookups> {
+    if !rules.unclear.is_empty() {
+        return Vec::new();
+    }
     pinned
         .iter()
         .filter_map(|vpn| {
             let mut servers = vpn.reachable.as_ref()?.resolvers.clone();
             servers.retain(|server| {
                 let mut names = rules
+                    .read
                     .iter()
                     .filter(|rule| rule.servers.contains(server))
                     .flat_map(|rule| &rule.names)
@@ -279,6 +283,27 @@ pub(crate) fn system_lookups(
             })
         })
         .collect()
+}
+
+/// When an attempt that waits for its link looks at the kept VPNs again: as
+/// often as the guard is read between attempts.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) struct Pace(tokio::time::Instant);
+
+#[cfg(any(windows, target_os = "macos", test))]
+impl Pace {
+    /// The attempt looked at them when it was prepared.
+    pub(crate) fn start() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+
+    pub(crate) fn due(&mut self) -> bool {
+        let due = self.0.elapsed() >= crate::executor::GUARD_CHECK;
+        if due {
+            *self = Self::start();
+        }
+        due
+    }
 }
 
 /// A tunnel interface as macOS lists it now, with routes or without.
@@ -674,12 +699,16 @@ mod tests {
     #[test]
     fn windows_asks_a_kept_vpn_only_where_no_other_name_can_go() {
         use crate::names::state::LookupPolicy;
-        use mastervpn_core::domain::DomainRules;
+        use mastervpn_core::{domain::DomainRules, other_vpn::windows::NameRule};
         const LUID: u64 = 0x35_0001_0000_0000;
         let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
         let rule = |names: &[&str], server: &str| NameRule {
             names: names.iter().map(|name| (*name).to_owned()).collect(),
             servers: vec![ip(server)],
+        };
+        let table = |read: &[NameRule]| NameRules {
+            read: read.to_vec(),
+            unclear: Vec::new(),
         };
         let kept = |domains: &[&str]| OtherVpn {
             luid: LUID,
@@ -710,7 +739,7 @@ mod tests {
             rule(&[".Corp.example.com"], "2001:db8::53"),
         ];
         assert_eq!(
-            system_lookups(&one, &both, &[], &plain),
+            system_lookups(&one, &table(&both), &[], &plain),
             [SystemLookups {
                 luid: LUID,
                 servers: vec![ip("198.51.100.53"), ip("2001:db8::53")],
@@ -718,13 +747,19 @@ mod tests {
         );
         // Windows asks a server an adapter lists for any name.
         assert_eq!(
-            system_lookups(&one, &both, &[ip("198.51.100.53")], &plain)[0].servers,
+            system_lookups(&one, &table(&both), &[ip("198.51.100.53")], &plain)[0].servers,
             [ip("2001:db8::53")]
         );
         let first = &both[..1];
         let none = |pinned: &[OtherVpn], rules: &[NameRule], state: &DomainState| {
-            system_lookups(pinned, rules, &[], state).is_empty()
+            system_lookups(pinned, &table(rules), &[], state).is_empty()
         };
+        // Any rule that is not understood could send them more.
+        let unclear = NameRules {
+            unclear: vec!["a rule".into()],
+            ..table(&both)
+        };
+        assert!(system_lookups(&one, &unclear, &[], &plain).is_empty());
         // Tailscale's rule claims its reverse zones too.
         let zones = [
             "corp.example.com",
@@ -769,6 +804,36 @@ mod tests {
         assert!(none(&silent, first, &state(&[], silent.to_vec())));
         silent[0].reachable = None;
         assert!(none(&silent, first, &state(&[], silent.to_vec())));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_attempt_looks_at_kept_vpns_every_second() {
+        let mut pace = Pace::start();
+        let mut looks = Vec::new();
+        for poll in 0..=12 {
+            if pace.due() {
+                looks.push(poll);
+            }
+            tokio::time::advance(std::time::Duration::from_millis(250)).await;
+        }
+        assert_eq!(looks, [4, 8, 12]);
+    }
+
+    #[test]
+    fn every_wait_for_a_link_looks_at_kept_vpns() {
+        for source in [
+            include_str!("windows/tunnel.rs"),
+            include_str!("windows/openvpn.rs"),
+            include_str!("windows/remote.rs"),
+            include_str!("macos/tunnel.rs"),
+            include_str!("macos/openvpn.rs"),
+            include_str!("macos/remote.rs"),
+        ] {
+            let (_, waiting) = source.split_once("Pace::start();").unwrap();
+            let (_, look) = waiting.split_once("if looks.due()").unwrap();
+            let (look, _) = look.split_once('}').unwrap();
+            assert!(look.contains("other_vpns::recheck("));
+        }
     }
 
     #[test]
