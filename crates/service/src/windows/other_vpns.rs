@@ -12,9 +12,10 @@ use mastervpn_core::{
     connection::model::FailureCode,
     other_vpn::{
         OtherVpnProgram,
-        windows::{self, Adapter, DEVICE_CLASS, Found, NameRule},
+        windows::{self, Adapter, Found, NameRule, Origin},
     },
 };
+use mastervpn_ipc::network_devices;
 use std::{collections::BTreeMap, io, path::Path};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
@@ -26,52 +27,61 @@ struct Snapshot {
     rules: Vec<NameRule>,
     /// LUID values by interface index.
     luids: BTreeMap<u32, u64>,
+    /// What was seen of each adapter that should have a device and has none.
+    unidentified: Vec<String>,
 }
 
-/// The driver of every installed network device, by its adapter's GUID in
-/// lower case.
-fn drivers() -> io::Result<BTreeMap<String, String>> {
-    let Some(class) = Key::open(DEVICE_CLASS)? else {
-        return Ok(BTreeMap::new());
-    };
-    let mut drivers = BTreeMap::new();
-    for device in class.subkeys()? {
-        // The key's `Properties` is the system's alone.
-        if !device.bytes().all(|digit| digit.is_ascii_digit()) {
-            continue;
-        }
-        let mut driver = class.text(&device, "ComponentId")?;
-        if driver.is_none() {
-            driver = class.text(&device, "MatchingDeviceId")?;
-        }
-        if let Some(guid) = class.text(&device, "NetCfgInstanceId")?
-            && let Some(driver) = driver.filter(|driver| !driver.is_empty())
-        {
-            drivers.insert(guid.to_ascii_lowercase(), driver);
-        }
-    }
-    Ok(drivers)
-}
-
-/// `own` are the LUID values of MasterVPN's interfaces.
-fn read(own: &[u64]) -> io::Result<Snapshot> {
-    let drivers = drivers()?;
+/// `link` is the LUID value of the session's own interface. Another of
+/// MasterVPN's is left out by its GUID, but only with its device: a dialled
+/// connection can name any GUID.
+fn read(link: Option<u64>) -> io::Result<Snapshot> {
+    let own = names::own_adapters();
+    let devices = network_devices::read()?;
     let mut luids = BTreeMap::new();
     let adapters: Vec<Adapter> = ras::adapters()?
         .into_iter()
-        .filter(|adapter| adapter.view.up && !own.contains(&adapter.view.luid))
-        .map(|adapter| {
-            luids.insert(adapter.index, adapter.view.luid);
-            Adapter {
+        .filter(|adapter| adapter.view.up && Some(adapter.view.luid) != link)
+        .filter_map(|adapter| {
+            let luid = adapter.view.luid;
+            let origin = Origin::of(adapter.kind, &adapter.guid, luid, &devices);
+            if origin.installed() && own.contains(&luid) {
+                return None;
+            }
+            luids.insert(adapter.index, luid);
+            Some(Adapter {
                 index: adapter.index,
                 name: adapter.view.name,
-                driver: drivers.get(&adapter.guid.to_ascii_lowercase()).cloned(),
+                origin,
                 guid: adapter.guid,
                 kind: adapter.kind,
                 addresses: adapter.view.addresses,
                 dns: adapter.dns,
                 suffix: adapter.suffix,
-            }
+            })
+        })
+        .collect();
+    let unidentified = adapters
+        .iter()
+        .filter(|adapter| adapter.lacks_device())
+        .map(|adapter| {
+            // Those that name it, or whose own names could not be read.
+            let near: Vec<_> = devices
+                .iter()
+                .filter(|device| {
+                    device
+                        .adapter
+                        .as_deref()
+                        .is_none_or(|guid| guid.eq_ignore_ascii_case(&adapter.guid))
+                })
+                .collect();
+            format!(
+                "{:?}, type {}, {}, LUID {:#x}, of {} devices {near:?}",
+                adapter.name,
+                adapter.kind,
+                adapter.guid,
+                luids.get(&adapter.index).copied().unwrap_or_default(),
+                devices.len(),
+            )
         })
         .collect();
     let routes: Vec<(u32, IpNet)> = net::routes()?
@@ -83,6 +93,7 @@ fn read(own: &[u64]) -> io::Result<Snapshot> {
         found: windows::find(&adapters, &routes, &rules),
         rules,
         luids,
+        unidentified,
     })
 }
 
@@ -95,19 +106,28 @@ fn unread(error: io::Error) -> FailureCode {
 /// answers every name, before its server is looked up, and pins the other
 /// VPNs once per connection.
 pub(super) fn pin_found(others: &OtherVpns) -> Result<(), FailureCode> {
-    let snapshot = read(&names::own_adapters()).map_err(unread)?;
+    let snapshot = read(None).map_err(unread)?;
     if let Some(conflict) = windows::conflict(&snapshot.found, &snapshot.rules) {
         return Err(conflict.into());
     }
     if others.pinned().is_some() {
         return Ok(());
     }
-    // Anyone may dial such a connection, so no request opens it.
-    if snapshot
+    for seen in &snapshot.unidentified {
+        crate::log_warn!("routing", "No device was found for an adapter: {seen}.");
+    }
+    // Such a tunnel may be any user's, so no request opens it.
+    if let Some(found) = snapshot
         .found
         .iter()
-        .any(|found| found.dialled && others.allowed().contains(&found.vpn.interface))
+        .find(|found| !found.keepable() && others.allowed().contains(&found.vpn.interface))
     {
+        crate::log_warn!(
+            "routing",
+            "Another VPN on {} cannot stay reachable: {:?}.",
+            found.vpn.interface,
+            found.origin
+        );
         return Err(Refused::Changed.into());
     }
     let links: Vec<LinkNames> = snapshot
@@ -202,10 +222,8 @@ pub(super) fn check(
     let Some(pinned) = others.pinned() else {
         return Ok(());
     };
-    let mut own = names::own_adapters();
     // SAFETY: reading the integer view of the LUID union.
-    own.push(unsafe { link.Value });
-    let snapshot = read(&own).map_err(unread)?;
+    let snapshot = read(Some(unsafe { link.Value })).map_err(unread)?;
     let conflict = windows::conflict(&snapshot.found, &snapshot.rules);
     let found: Vec<_> = snapshot.found.into_iter().map(|found| found.vpn).collect();
     let mut different = changed(pinned, &found);
@@ -229,4 +247,25 @@ pub(super) fn check(
         })?;
     }
     conflict.map_or(Ok(()), |conflict| Err(conflict.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads this computer only.
+    #[test]
+    fn this_computers_ethernet_has_its_device() {
+        let devices = network_devices::read().unwrap();
+        let ethernet: Vec<_> = ras::adapters()
+            .unwrap()
+            .into_iter()
+            .filter(|adapter| adapter.view.up && adapter.kind == 6)
+            .map(|adapter| Origin::of(6, &adapter.guid, adapter.view.luid, &devices))
+            .collect();
+        assert!(
+            ethernet.iter().any(Origin::installed),
+            "{ethernet:?} of {devices:?}"
+        );
+    }
 }

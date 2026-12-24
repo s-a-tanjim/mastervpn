@@ -62,7 +62,7 @@ fn claim(vpn: &Detected) -> (String, HostOwner) {
     (vpn.interface.clone(), owner)
 }
 
-/// A dialled connection is left out: the controller never keeps one reachable.
+/// Only what the controller would keep reachable is listed.
 #[cfg(any(windows, test))]
 pub(super) fn windows(
     adapters: &[windows::Adapter],
@@ -78,12 +78,12 @@ pub(super) fn windows(
             Some(claim(&owner.vpn))
         })
         .collect();
-    let installed = found
+    let keepable = found
         .into_iter()
-        .filter(|found| !found.dialled)
+        .filter(windows::Found::keepable)
         .map(|found| found.vpn)
         .collect();
-    let (vpns, whole) = listed(installed);
+    let (vpns, whole) = listed(keepable);
     Seen {
         vpns,
         conflict,
@@ -136,18 +136,30 @@ mod tests {
 
     #[test]
     fn windows_lists_installed_tunnels_and_what_refuses() {
-        let adapter = |index, name: &str, kind, driver: Option<&str>| windows::Adapter {
+        let adapter = |index, name: &str, kind, origin| windows::Adapter {
             index,
             name: name.into(),
             kind,
-            driver: driver.map(Into::into),
+            origin,
             ..Default::default()
         };
         let adapters = [
-            adapter(2, "Office", 53, Some("wireguard")),
-            adapter(3, "Dialled", 23, None),
+            adapter(
+                2,
+                "Office",
+                53,
+                windows::Origin::Installed {
+                    driver: "wireguard".into(),
+                },
+            ),
+            adapter(3, "Dialled", 23, windows::Origin::Dialled),
+            adapter(4, "Unknown", 53, windows::Origin::Unidentified),
         ];
-        let routes = [(2, net("198.51.100.0/24")), (3, net("203.0.113.0/24"))];
+        let routes = [
+            (2, net("198.51.100.0/24")),
+            (3, net("203.0.113.0/24")),
+            (4, net("192.0.2.128/25")),
+        ];
         let rule = |names: &str, server: &str| windows::NameRule::parse(names, server).unwrap();
         let rules = [
             rule(".corp.example.com", "198.51.100.53"),

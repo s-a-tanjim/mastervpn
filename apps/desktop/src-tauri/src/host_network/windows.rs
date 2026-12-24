@@ -5,9 +5,10 @@ use mastervpn_core::{
     model::{HostNetwork, HostOwner, HostResolver, HostRoute, HostRouteKind, HostRouteOrigin},
     other_vpn::{
         IpNet,
-        windows::{self as other_vpn, NameRule},
+        windows::{self as other_vpn, NameRule, Origin},
     },
 };
+use mastervpn_ipc::network_devices;
 use std::{collections::HashMap, net::IpAddr, ptr};
 use windows_sys::Win32::{
     Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, NO_ERROR},
@@ -80,39 +81,18 @@ pub(super) fn read() -> Option<HostNetwork> {
 /// What the controller's detection needs of the adapters that are up and not
 /// MasterVPN's.
 fn tunnels(adapters: &HashMap<u64, Adapter>) -> Vec<other_vpn::Adapter> {
-    let drivers = drivers();
+    // Without the devices no VPN is listed: the controller would keep none.
+    let devices = network_devices::read().unwrap_or_default();
     adapters
-        .values()
-        .filter(|adapter| {
+        .iter()
+        .filter(|(_, adapter)| {
             adapter.up
                 && owner::windows::interface(&adapter.name, &adapter.description)
                     != Some(HostOwner::MasterVpn)
         })
-        .map(|adapter| other_vpn::Adapter {
-            driver: drivers
-                .get(&adapter.about.guid.to_ascii_lowercase())
-                .cloned(),
+        .map(|(luid, adapter)| other_vpn::Adapter {
+            origin: Origin::of(adapter.about.kind, &adapter.about.guid, *luid, &devices),
             ..adapter.about.clone()
-        })
-        .collect()
-}
-
-/// The driver of every installed network device, by its adapter's GUID in
-/// lower case.
-fn drivers() -> HashMap<String, String> {
-    let Some(class) = Key::open(HKEY_LOCAL_MACHINE, &wide(other_vpn::DEVICE_CLASS)) else {
-        return HashMap::new();
-    };
-    class
-        .subkeys()
-        .iter()
-        .filter_map(|device| {
-            let guid = class.text(device, "NetCfgInstanceId", RRF_RT_REG_SZ)?;
-            let driver = class
-                .text(device, "ComponentId", RRF_RT_REG_SZ)
-                .or_else(|| class.text(device, "MatchingDeviceId", RRF_RT_REG_SZ))
-                .filter(|driver| !driver.is_empty())?;
-            Some((guid.to_ascii_lowercase(), driver))
         })
         .collect()
 }
@@ -152,7 +132,7 @@ struct Adapter {
     metrics: [u32; 2],
     up: bool,
     dns: Option<HostResolver>,
-    /// As the controller sees it, without its driver.
+    /// As the controller sees it, without its origin.
     about: other_vpn::Adapter,
 }
 
@@ -282,7 +262,7 @@ unsafe fn listed(mut next: *const IP_ADAPTER_ADDRESSES_LH) -> HashMap<u64, Adapt
                 name: name.clone(),
                 guid: ansi_text(adapter.AdapterName),
                 kind: adapter.IfType,
-                driver: None,
+                origin: Origin::default(),
                 addresses,
                 dns: servers.clone(),
                 suffix: suffix.clone(),

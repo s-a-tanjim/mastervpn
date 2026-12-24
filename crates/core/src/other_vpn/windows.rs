@@ -1,10 +1,12 @@
 //! Other VPN software on Windows, told from what the system lists: adapters,
-//! their driver, routes and the name resolution policy table (NRPT). Pure, so
-//! both the controller and the desktop use it and it is tested anywhere.
+//! the devices behind them, routes and the name resolution policy table
+//! (NRPT). Pure, so both the controller and the desktop use it and it is
+//! tested anywhere.
 //!
-//! What counts as another VPN's tunnel is an adapter whose driver
-//! an administrator installed. A connection dialled through Windows' own VPN
-//! client (RAS) needs no such rights, so it is found but never reachable.
+//! Only a tunnel whose device an administrator installed can be kept
+//! reachable. A connection dialled through Windows' own VPN client (RAS) needs
+//! no such rights, and one without a known device may be anyone's: both are
+//! found, but never reachable.
 use super::{
     Conflict, Detected, Link, LinkRoute, MAIN_TABLE, MAX_INTERFACE, OtherVpnProgram,
     TAILSCALE_TABLE, detect_named,
@@ -21,20 +23,88 @@ const TAILSCALE_RESOLVER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(100, 100, 
 const PPP: u32 = 23;
 /// `IF_TYPE_PROP_VIRTUAL`: what Wintun and WireGuardNT adapters report.
 const VIRTUAL: u32 = 53;
+/// `IF_TYPE_ETHERNET_CSMACD`.
+const ETHERNET: u32 = 6;
+/// The devices of RAS itself, its WAN miniports.
+const RAS_DEVICES: &str = r"SWD\MSRRAS\";
 /// Tunnel drivers whose adapters report themselves as Ethernet: TAP-Windows
 /// and OpenVPN's data channel offload.
 const TUNNEL_DRIVERS: [&str; 3] = ["tap0901", r"root\tap0901", "ovpn-dco"];
 
-/// The registry class of network devices. An adapter's instance under it
-/// names its GUID (`NetCfgInstanceId`) and its driver (`ComponentId`).
-pub const DEVICE_CLASS: &str =
-    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
 /// The NRPT of this computer, and that of a group policy, whose presence
 /// makes Windows ignore the first.
 pub const NAME_RULES: &str =
     r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig";
 pub const POLICY_NAME_RULES: &str =
     r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DnsPolicyConfig";
+
+/// A present network device, with what Windows keeps in its driver's key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Device {
+    /// Its device instance ID.
+    pub instance: String,
+    /// The GUID of its adapter in braces (`NetCfgInstanceId`).
+    pub adapter: Option<String>,
+    /// The LUID of its adapter (`*IfType` and `NetLuidIndex`).
+    pub luid: Option<u64>,
+    /// Its driver (`ComponentId`, else `MatchingDeviceId`).
+    pub driver: Option<String>,
+}
+
+/// A LUID value from its two parts, as `NET_LUID` lays them out.
+pub fn luid(kind: u32, index: u32) -> Option<u64> {
+    (kind <= 0xffff && index <= 0x00ff_ffff)
+        .then(|| (u64::from(kind) << 48) | (u64::from(index) << 24))
+}
+
+/// Who made an adapter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// An administrator: the one device that is this adapter's has a driver.
+    Installed { driver: String },
+    /// RAS, for any user.
+    Dialled,
+    /// Not known, so possibly any user.
+    #[default]
+    Unidentified,
+}
+
+impl Origin {
+    pub fn installed(&self) -> bool {
+        matches!(self, Self::Installed { .. })
+    }
+
+    /// The origin of the adapter with this `IfType`, GUID and LUID. The GUID
+    /// alone proves nothing: a user's phonebook names that of a RAS connection.
+    pub fn of(kind: u32, guid: &str, luid: u64, devices: &[Device]) -> Self {
+        if kind == PPP {
+            return Self::Dialled;
+        }
+        let mut own = devices.iter().filter(|device| {
+            device.luid == Some(luid)
+                && device
+                    .adapter
+                    .as_deref()
+                    .is_some_and(|adapter| adapter.eq_ignore_ascii_case(guid))
+        });
+        let (Some(device), None) = (own.next(), own.next()) else {
+            return Self::Unidentified;
+        };
+        if device
+            .instance
+            .to_ascii_uppercase()
+            .starts_with(RAS_DEVICES)
+        {
+            return Self::Dialled;
+        }
+        match device.driver.as_deref() {
+            None | Some("") => Self::Unidentified,
+            Some(driver) => Self::Installed {
+                driver: driver.to_owned(),
+            },
+        }
+    }
+}
 
 /// An adapter that is up and not MasterVPN's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,8 +116,7 @@ pub struct Adapter {
     pub guid: String,
     /// Its `IfType`.
     pub kind: u32,
-    /// The driver of its device, when [`DEVICE_CLASS`] lists one.
-    pub driver: Option<String>,
+    pub origin: Origin,
     pub addresses: Vec<IpAddr>,
     pub dns: Vec<IpAddr>,
     /// Its connection-specific DNS suffix.
@@ -56,23 +125,24 @@ pub struct Adapter {
 
 impl Adapter {
     fn tunnel(&self) -> bool {
-        self.dialled()
-            || self.kind == VIRTUAL
-            || self.driver.as_deref().is_some_and(|driver| {
-                TUNNEL_DRIVERS
+        self.kind == VIRTUAL
+            || match &self.origin {
+                Origin::Dialled => true,
+                Origin::Installed { driver } => TUNNEL_DRIVERS
                     .iter()
-                    .any(|known| driver.eq_ignore_ascii_case(known))
-            })
-    }
-
-    /// Whether anyone but an administrator may have made it: it belongs to
-    /// Windows' VPN client, or no installed device stands behind it.
-    fn dialled(&self) -> bool {
-        self.kind == PPP || (self.kind == VIRTUAL && self.driver.is_none())
+                    .any(|known| driver.eq_ignore_ascii_case(known)),
+                Origin::Unidentified => false,
+            }
     }
 
     fn is_tailscale(&self) -> bool {
-        !self.dialled() && self.guid.eq_ignore_ascii_case(TAILSCALE_ADAPTER)
+        self.origin.installed() && self.guid.eq_ignore_ascii_case(TAILSCALE_ADAPTER)
+    }
+
+    /// Whether it should have had a device: a tunnel, or an Ethernet adapter,
+    /// which may be a TAP.
+    pub fn lacks_device(&self) -> bool {
+        self.origin == Origin::Unidentified && matches!(self.kind, VIRTUAL | ETHERNET)
     }
 
     /// The name it goes by here: Windows', unless that cannot be sent.
@@ -140,10 +210,17 @@ impl NameRule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub vpn: Detected,
-    /// Not made by an administrator: nothing may leave through it.
-    pub dialled: bool,
+    pub origin: Origin,
     pub servers: Vec<IpAddr>,
     pub domains: Vec<String>,
+}
+
+impl Found {
+    /// Whether the user may keep it reachable: only what an administrator
+    /// made. Nothing leaves through any other.
+    pub fn keepable(&self) -> bool {
+        self.origin.installed()
+    }
 }
 
 /// The other VPNs among `adapters`, by their `routes` (an adapter's index and
@@ -193,7 +270,7 @@ pub fn find(adapters: &[Adapter], routes: &[(u32, IpNet)], rules: &[NameRule]) -
             servers.sort_unstable();
             servers.dedup();
             Some(Found {
-                dialled: adapter.dialled(),
+                origin: adapter.origin.clone(),
                 vpn,
                 servers,
                 domains,
@@ -270,13 +347,23 @@ mod tests {
         text.parse().unwrap()
     }
 
+    fn installed(driver: &str) -> Origin {
+        Origin::Installed {
+            driver: driver.into(),
+        }
+    }
+
     fn adapter(index: u32, name: &str, kind: u32, driver: Option<&str>) -> Adapter {
         Adapter {
             index,
             name: name.into(),
             guid: format!("{{00000000-0000-0000-0000-0000000000{index:02}}}"),
             kind,
-            driver: driver.map(Into::into),
+            origin: match driver {
+                Some(driver) => installed(driver),
+                None if kind == PPP => Origin::Dialled,
+                None => Origin::Unidentified,
+            },
             ..Default::default()
         }
     }
@@ -291,7 +378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tunnel_is_told_by_its_driver_and_a_dialled_one_is_marked() {
+    fn only_an_installed_tunnel_is_keepable() {
         let adapters = [
             adapter(1, "Ethernet", 6, Some(r"pci\ven_0000")),
             adapter(2, "Office", VIRTUAL, Some("wireguard")),
@@ -308,15 +395,182 @@ mod tests {
         assert_eq!(
             found
                 .iter()
-                .map(|found| (found.vpn.interface.as_str(), found.dialled))
+                .map(|found| (found.vpn.interface.as_str(), found.keepable()))
                 .collect::<Vec<_>>(),
             [
-                ("Dialled", true),
-                ("Lab TAP", false),
-                ("Office", false),
-                ("Store app", true)
+                ("Dialled", false),
+                ("Lab TAP", true),
+                ("Office", true),
+                ("Store app", false)
             ]
         );
+    }
+
+    const OFFICE: &str = "{0D1C2B3A-0000-4000-8000-000000000001}";
+    const OPENVPN: &str = "{0D1C2B3A-0000-4000-8000-000000000002}";
+    const TAP: &str = "{0D1C2B3A-0000-4000-8000-000000000003}";
+    const NIC: &str = "{0D1C2B3A-0000-4000-8000-000000000004}";
+    const HYPER_V: &str = "{0D1C2B3A-0000-4000-8000-000000000005}";
+    const MINIPORT: &str = "{0D1C2B3A-0000-4000-8000-000000000006}";
+
+    /// Devices of one computer. WireGuard, Tailscale's Wintun and the network
+    /// card have the instance IDs and drivers a Windows 11 lab listed; the
+    /// other devices, and every LUID and other GUID, are made up.
+    fn devices() -> Vec<Device> {
+        [
+            (
+                r"SWD\WireGuard\{0D1C2B3A-0000-4000-8000-000000000001}",
+                OFFICE,
+                VIRTUAL,
+                1,
+                "WireGuard",
+            ),
+            (
+                r"SWD\Wintun\{37217669-42DA-4657-A55B-0D995D328250}",
+                TAILSCALE_ADAPTER,
+                VIRTUAL,
+                2,
+                "Wintun",
+            ),
+            (
+                r"SWD\Wintun\{0D1C2B3A-0000-4000-8000-000000000002}",
+                OPENVPN,
+                VIRTUAL,
+                3,
+                "Wintun",
+            ),
+            (r"ROOT\NET\0000", TAP, ETHERNET, 4, r"root\tap0901"),
+            (
+                r"PCI\VEN_8086&DEV_100E&SUBSYS_001E8086&REV_02\3&0&0&18",
+                NIC,
+                ETHERNET,
+                5,
+                r"PCI\VEN_8086&DEV_100E&SUBSYS_001E8086",
+            ),
+            (r"ROOT\VMS_MP\0000", HYPER_V, ETHERNET, 6, "vms_mp"),
+            (
+                r"SWD\MSRRAS\MS_NDISWANIP",
+                MINIPORT,
+                ETHERNET,
+                7,
+                "ms_ndiswanip",
+            ),
+        ]
+        .map(|(instance, adapter, kind, index, driver)| Device {
+            instance: instance.into(),
+            adapter: Some(adapter.into()),
+            luid: luid(kind, index),
+            driver: Some(driver.into()),
+        })
+        .into()
+    }
+
+    fn origin(kind: u32, guid: &str, index: u32, devices: &[Device]) -> Origin {
+        Origin::of(kind, guid, luid(kind, index).unwrap(), devices)
+    }
+
+    #[test]
+    fn an_adapters_origin_is_its_own_device() {
+        let devices = devices();
+        for (kind, guid, index, expected) in [
+            (VIRTUAL, OFFICE, 1, installed("WireGuard")),
+            (VIRTUAL, TAILSCALE_ADAPTER, 2, installed("Wintun")),
+            (VIRTUAL, OPENVPN, 3, installed("Wintun")),
+            (ETHERNET, TAP, 4, installed(r"root\tap0901")),
+            (
+                ETHERNET,
+                NIC,
+                5,
+                installed(r"PCI\VEN_8086&DEV_100E&SUBSYS_001E8086"),
+            ),
+            (ETHERNET, HYPER_V, 6, installed("vms_mp")),
+            (ETHERNET, MINIPORT, 7, Origin::Dialled),
+            // A RAS connection has no device, whatever GUID its entry names.
+            (
+                PPP,
+                "{0D1C2B3A-0000-4000-8000-000000000009}",
+                1,
+                Origin::Dialled,
+            ),
+            (PPP, OFFICE, 1, Origin::Dialled),
+            // No device, or another adapter's GUID or LUID.
+            (
+                VIRTUAL,
+                "{0D1C2B3A-0000-4000-8000-000000000009}",
+                9,
+                Origin::Unidentified,
+            ),
+            (VIRTUAL, OFFICE, 9, Origin::Unidentified),
+            (VIRTUAL, OPENVPN, 1, Origin::Unidentified),
+            (VIRTUAL, "", 1, Origin::Unidentified),
+        ] {
+            assert_eq!(
+                origin(kind, &guid.to_ascii_lowercase(), index, &devices),
+                expected,
+                "{kind} {guid} {index}"
+            );
+        }
+        assert_eq!(luid(VIRTUAL, 1), Some(0x0035_0000_0100_0000));
+        assert_eq!(luid(0x1_0000, 1), None);
+        assert_eq!(luid(VIRTUAL, 0x100_0000), None);
+    }
+
+    #[test]
+    fn a_missing_identity_is_neither_dialled_nor_keepable() {
+        let office = &devices()[0];
+        let judge = |devices: &[Device]| origin(VIRTUAL, OFFICE, 1, devices);
+        assert_eq!(judge(&[]), Origin::Unidentified);
+        for lacking in [
+            Device {
+                adapter: None,
+                ..office.clone()
+            },
+            Device {
+                luid: None,
+                ..office.clone()
+            },
+            Device {
+                driver: None,
+                ..office.clone()
+            },
+            Device {
+                driver: Some(String::new()),
+                ..office.clone()
+            },
+        ] {
+            assert_eq!(judge(&[lacking]), Origin::Unidentified);
+        }
+        // MasterVPN's own tunnel is a WireGuard device too: which of the two an
+        // adapter is, only its GUID and LUID say.
+        let ours = Device {
+            instance: r"SWD\WireGuard\{0D1C2B3A-0000-4000-8000-000000000008}".into(),
+            adapter: Some("{0D1C2B3A-0000-4000-8000-000000000008}".into()),
+            luid: luid(VIRTUAL, 8),
+            ..office.clone()
+        };
+        let both = [ours, office.clone()];
+        assert_eq!(judge(&both), installed("WireGuard"));
+        assert_eq!(judge(&both[..1]), Origin::Unidentified);
+        // Two devices with one adapter: neither is believed. One that has
+        // only its GUID takes nothing from the real one.
+        let mut other = Device {
+            instance: r"SWD\Wintun\{OTHER}".into(),
+            driver: Some("Wintun".into()),
+            ..office.clone()
+        };
+        assert_eq!(
+            judge(&[office.clone(), other.clone()]),
+            Origin::Unidentified
+        );
+        other.luid = luid(VIRTUAL, 9);
+        assert_eq!(judge(&[office.clone(), other]), installed("WireGuard"));
+
+        for kind in [VIRTUAL, ETHERNET, 71, 24, 131] {
+            assert_eq!(origin(kind, OFFICE, 8, &[]), Origin::Unidentified);
+            let unknown = adapter(2, "Unknown", kind, None);
+            assert_eq!(unknown.tunnel(), kind == VIRTUAL);
+            assert_eq!(unknown.lacks_device(), [VIRTUAL, ETHERNET].contains(&kind));
+        }
     }
 
     #[test]
@@ -338,13 +592,15 @@ mod tests {
         assert_eq!(found[1].vpn.program, OtherVpnProgram::Unknown);
 
         // The same GUID without an installed device proves nothing.
-        let forged = Adapter {
-            driver: None,
-            ..tailscale()
-        };
-        let found = find(&[forged], &routes, &[]);
-        assert_eq!(found[0].vpn.program, OtherVpnProgram::Unknown);
-        assert!(found[0].dialled);
+        for origin in [Origin::Dialled, Origin::Unidentified] {
+            let forged = Adapter {
+                origin,
+                ..tailscale()
+            };
+            let found = find(&[forged], &routes, &[]);
+            assert_eq!(found[0].vpn.program, OtherVpnProgram::Unknown);
+            assert!(!found[0].keepable());
+        }
     }
 
     #[test]

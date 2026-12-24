@@ -256,7 +256,7 @@ fn macos_vpns(links: &[Link], routes: &[LinkRoute], text: &str) -> bool {
     !found.is_empty() || resolver.is_some()
 }
 
-/// The links as adapters: every kind of tunnel, with or without a driver.
+/// The links as adapters: tunnels of every origin.
 fn windows_vpns(links: &[Link], routes: &[LinkRoute], text: &str, tailscale: bool) -> bool {
     let (servers, names) = text.split_once('\n').unwrap_or((text, ""));
     let rule = windows::NameRule::parse(&names.replace('\n', "\0"), servers);
@@ -275,7 +275,13 @@ fn windows_vpns(links: &[Link], routes: &[LinkRoute], text: &str, tailscale: boo
             },
             // IF_TYPE_PROP_VIRTUAL, or IF_TYPE_PPP.
             kind: if link.tunnel { 53 } else { 23 },
-            driver: (link.index % 2 == 0).then(|| "wintun".into()),
+            origin: match (link.tunnel, link.index % 2) {
+                (false, _) => windows::Origin::Dialled,
+                (true, 0) => windows::Origin::Installed {
+                    driver: "wintun".into(),
+                },
+                (true, _) => windows::Origin::Unidentified,
+            },
             addresses: routes
                 .first()
                 .map(|route| route.destination.addr())
@@ -294,8 +300,8 @@ fn windows_vpns(links: &[Link], routes: &[LinkRoute], text: &str, tailscale: boo
         let name = &other.vpn.interface;
         assert!((1..=MAX_INTERFACE).contains(&name.len()) && !name.contains(char::is_control));
         assert!(!name.to_ascii_lowercase().starts_with("mastervpn"));
-        // Anyone may dial a connection, so none is taken for Tailscale's.
-        assert!(!other.dialled || other.vpn.program != OtherVpnProgram::Tailscale);
+        // One that may be anyone's is never taken for Tailscale's.
+        assert!(other.keepable() || other.vpn.program != OtherVpnProgram::Tailscale);
         for domain in &other.domains {
             assert!(!domain.is_empty() && domain.trim_matches('.') == domain);
         }
