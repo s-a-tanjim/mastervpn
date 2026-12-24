@@ -17,11 +17,12 @@ use super::{
     commands::{self, PFCTL, run},
     store::write_private,
 };
-pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
 use crate::guard_macos::{
-    evaluates_anchor, family, hosts_with_state, normalise, render, without_tunnel,
-    write_basic_rules, write_bonjour_rules,
+    Anchor, evaluates_anchor, family, hosts_with_state, normalise, render,
+    sign_in::{Passes, SIGN_IN_TABLE},
+    without_tunnel, write_basic_rules, write_bonjour_rules,
 };
+pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
 use crate::names::{
     darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE, parse_table, table_file},
     state::{DomainState, GuardSets, guard_sets},
@@ -39,7 +40,11 @@ pub(super) mod standing;
 
 /// Evaluated by the stock `anchor "com.apple/*"` rule in `/etc/pf.conf`.
 pub(super) const ANCHOR: &str = "com.apple/250.mastervpn";
+/// The session's ordinary anchor, also while a web sign-in's is loaded.
 const RULES_FILE: &str = "guard.rules";
+/// The anchor of a sign-in window. It is there from before the window opens
+/// until nothing of it is left, its DNS entry included.
+const SIGN_IN_FILE: &str = "sign-in.rules";
 const TOKEN_FILE: &str = "pf-token";
 
 #[derive(Debug)]
@@ -80,6 +85,8 @@ async fn pf_enabled() -> io::Result<bool> {
 pub(super) struct Guard {
     directory: PathBuf,
     policy: Policy,
+    /// The only user who reaches the policy's TCP servers, if not everyone.
+    user: Option<&'static str>,
     /// The links permitted.
     tunnels: Vec<Tunnel>,
     /// Every link this session was permitted, for the states left on them.
@@ -90,20 +97,43 @@ pub(super) struct Guard {
     loaded: String,
     /// The session's learned addresses, which the tables must hold.
     domains: Option<Arc<DomainState>>,
+    /// What an open sign-in window lets through.
+    sign_in: Option<Arc<Passes>>,
 }
 
 impl Guard {
     pub(super) async fn arm(policy: &Policy, directory: &Path) -> Result<Self, GuardError> {
+        Self::arm_with(policy, None, directory).await
+    }
+
+    /// [`Self::arm`] for an engine whose unprivileged helper runs as `user`
+    /// and alone connects to the policy's TCP servers.
+    #[allow(dead_code, reason = "the OpenConnect engine will arm with it")]
+    pub(super) async fn arm_for_user(
+        policy: &Policy,
+        user: &'static str,
+        directory: &Path,
+    ) -> Result<Self, GuardError> {
+        Self::arm_with(policy, Some(user), directory).await
+    }
+
+    async fn arm_with(
+        policy: &Policy,
+        user: Option<&'static str>,
+        directory: &Path,
+    ) -> Result<Self, GuardError> {
         if retained().await? {
             return Err(GuardError::Retained);
         }
         let mut guard = Self {
             directory: directory.to_path_buf(),
             policy: policy.clone(),
+            user,
             tunnels: Vec::new(),
             used: BTreeSet::new(),
             loaded: String::new(),
             domains: None,
+            sign_in: None,
         };
         if !anchor_evaluated().await? {
             return Err(GuardError::Platform(io::Error::other(
@@ -119,12 +149,24 @@ impl Guard {
     }
 
     async fn load(&mut self) -> io::Result<()> {
-        let path = self.directory.join(RULES_FILE);
-        write_private(&path, &render(&self.policy, &self.tunnels))?;
-        let path = path.to_string_lossy().into_owned();
-        let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path]).await?;
-        if !loaded.success {
-            return Err(commands::failed("pfctl -f", &loaded));
+        let ordinary = Anchor {
+            policy: &self.policy,
+            user: self.user,
+            tunnels: &self.tunnels,
+            sign_in: false,
+        };
+        let rules = self.directory.join(RULES_FILE);
+        replace_file(&rules, &render(ordinary))?;
+        if self.sign_in.is_some() {
+            let open = Anchor {
+                sign_in: true,
+                ..ordinary
+            };
+            let window = self.directory.join(SIGN_IN_FILE);
+            replace_file(&window, &render(open))?;
+            load_file(&window).await?;
+        } else {
+            load_file(&rules).await?;
         }
         let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
         if !shown.success || shown.stdout.trim().is_empty() {
@@ -147,38 +189,104 @@ impl Guard {
     /// settled lock so no answer changes them meanwhile.
     async fn reassert(&self) -> io::Result<()> {
         let Some(state) = &self.domains else {
+            if self.sign_in.is_some() {
+                self.replace_table(DNS_TABLE, &self.lookup_servers(&[]))
+                    .await?;
+            }
             return Ok(());
         };
         let learned = state.lock().await;
-        let sets = guard_sets(&learned, state);
+        let mut sets = guard_sets(&learned, state);
+        sets.resolvers = self.lookup_servers(&sets.resolvers);
         for (table, addresses) in tables(&sets) {
-            let path = self.directory.join(format!("table-{table}"));
-            write_private(&path, &table_file(addresses))?;
-            let file = path.to_string_lossy().into_owned();
-            let replaced = run(
-                PFCTL,
-                &["-a", ANCHOR, "-t", table, "-T", "replace", "-f", &file],
-            )
-            .await;
-            let _ = std::fs::remove_file(&path);
-            let replaced = replaced?;
-            if !replaced.success {
-                return Err(commands::failed("pfctl -T replace", &replaced));
-            }
+            self.replace_table(table, addresses).await?;
         }
         Ok(())
+    }
+
+    async fn replace_table(&self, table: &str, addresses: &[IpAddr]) -> io::Result<()> {
+        let path = self.directory.join(format!("table-{table}"));
+        write_private(&path, &table_file(addresses))?;
+        let file = path.to_string_lossy().into_owned();
+        let replaced = run(
+            PFCTL,
+            &["-a", ANCHOR, "-t", table, "-T", "replace", "-f", &file],
+        )
+        .await;
+        let _ = std::fs::remove_file(&path);
+        let replaced = replaced?;
+        if replaced.success {
+            Ok(())
+        } else {
+            Err(commands::failed("pfctl -T replace", &replaced))
+        }
+    }
+
+    /// The DNS servers root may ask outside the tunnel: the session's, and
+    /// those of an open sign-in window.
+    fn lookup_servers(&self, session: &[IpAddr]) -> Vec<IpAddr> {
+        let window = self.sign_in.iter().flat_map(|passes| passes.servers());
+        let servers: BTreeSet<IpAddr> = session.iter().chain(window).copied().collect();
+        servers.into_iter().collect()
+    }
+
+    /// Loads the anchor of a sign-in window, which admits no address yet.
+    /// After a failure [`Self::close_sign_in`] ends what there is of it.
+    pub(super) async fn open_sign_in(&mut self, passes: Arc<Passes>) -> io::Result<()> {
+        // pf keeps a table's entries when no rule names it any more.
+        self.replace_table(SIGN_IN_TABLE, &[]).await?;
+        self.sign_in = Some(passes);
+        self.load().await
+    }
+
+    /// Loads the ordinary anchor again. After a failure the next call tries
+    /// again.
+    pub(super) async fn close_sign_in(&mut self) -> io::Result<()> {
+        let Some(passes) = self.sign_in.take() else {
+            return Ok(());
+        };
+        let closed = match self.load().await {
+            // Without names no rule and no check looks at this table.
+            Ok(()) if self.domains.is_none() => self.replace_table(DNS_TABLE, &[]).await,
+            loaded => loaded,
+        };
+        if closed.is_err() {
+            self.sign_in = Some(passes);
+        }
+        closed
+    }
+
+    /// The window is closed and its DNS entry gone.
+    pub(super) fn forget_sign_in(&self) -> io::Result<()> {
+        forget_window(&self.directory)
+    }
+
+    /// The tables of an open sign-in window hold nothing it did not admit.
+    async fn window_matches(&self) -> bool {
+        let Some(passes) = &self.sign_in else {
+            return true;
+        };
+        let lookups = match &self.domains {
+            // Compared with the session's own.
+            Some(_) => true,
+            None => shown(DNS_TABLE).await == Some(passes.servers().iter().copied().collect()),
+        };
+        lookups
+            && shown(SIGN_IN_TABLE)
+                .await
+                .is_some_and(|addresses| passes.cover(&addresses))
     }
 
     /// Each table holds exactly the learned sets.
     async fn tables_match(&self, state: &DomainState) -> bool {
         state
             .read_consistent(|learned| {
-                let sets = guard_sets(&learned, state);
+                let mut sets = guard_sets(&learned, state);
+                sets.resolvers = self.lookup_servers(&sets.resolvers);
                 async move {
                     for (table, addresses) in tables(&sets) {
-                        let shown = run(PFCTL, &["-a", ANCHOR, "-t", table, "-T", "show"]).await?;
                         let wanted: BTreeSet<IpAddr> = addresses.iter().copied().collect();
-                        if !shown.success || parse_table(&shown.stdout) != Some(wanted) {
+                        if shown(table).await != Some(wanted) {
                             return Ok(false);
                         }
                     }
@@ -262,6 +370,7 @@ impl Guard {
                 Some(state) => self.tables_match(state).await,
                 None => true,
             }
+            && self.window_matches().await
     }
 
     pub(super) async fn release(self) -> io::Result<()> {
@@ -271,21 +380,63 @@ impl Guard {
     }
 }
 
-/// Takes the tunnel's passes out of a guard that a stopped daemon left. Its
-/// utun went with it, and the number is free for another VPN.
+/// A table's addresses; `None` if pf does not list it, or lists anything else.
+async fn shown(table: &str) -> Option<BTreeSet<IpAddr>> {
+    let listed = run(PFCTL, &["-a", ANCHOR, "-t", table, "-T", "show"])
+        .await
+        .ok()?;
+    listed
+        .success
+        .then(|| parse_table(&listed.stdout))
+        .flatten()
+}
+
+async fn load_file(path: &Path) -> io::Result<()> {
+    let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path.to_string_lossy()]).await?;
+    if loaded.success {
+        Ok(())
+    } else {
+        Err(commands::failed("pfctl -f", &loaded))
+    }
+}
+
+/// Whole or not at all: a daemon that starts may load what a killed one wrote.
+fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+    let new = path.with_extension("new");
+    write_private(&new, text)?;
+    std::fs::rename(new, path)
+}
+
+/// Nothing is left of a sign-in window.
+pub(super) fn forget_window(directory: &Path) -> io::Result<()> {
+    match std::fs::remove_file(directory.join(SIGN_IN_FILE)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Loads the ordinary anchor of a session whose daemon was killed.
+pub(super) async fn reload_ordinary(directory: &Path) -> io::Result<()> {
+    load_file(&directory.join(RULES_FILE)).await
+}
+
+/// Takes what a stopped daemon let through out of the guard it left: an open
+/// sign-in window, and the tunnel's passes. Its utun went with it, and the
+/// number is free for another VPN.
 pub(super) async fn revoke_left_tunnel(directory: &Path) -> io::Result<()> {
+    let window = if directory.join(SIGN_IN_FILE).try_exists().unwrap_or(true) {
+        super::sign_in::end_left(directory).await
+    } else {
+        Ok(())
+    };
     let path = directory.join(RULES_FILE);
     let (rules, links) = without_tunnel(&std::fs::read_to_string(&path)?);
-    if links.is_empty() {
-        return Ok(());
+    if !links.is_empty() {
+        replace_file(&path, &rules)?;
+        load_file(&path).await?;
+        end_link_states(&links).await;
     }
-    write_private(&path, &rules)?;
-    let loaded = run(PFCTL, &["-a", ANCHOR, "-f", &path.to_string_lossy()]).await?;
-    if !loaded.success {
-        return Err(commands::failed("pfctl -f", &loaded));
-    }
-    end_link_states(&links).await;
-    Ok(())
+    window
 }
 
 /// Ends the states bound to the session's own links. `pfctl -F states` does
@@ -370,7 +521,8 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     }
     return_pf_reference(&directory.join(TOKEN_FILE)).await;
     let _ = std::fs::remove_file(rules);
-    for table in [TUNNEL_TABLE, DIRECT_TABLE, DNS_TABLE] {
+    let _ = std::fs::remove_file(directory.join(SIGN_IN_FILE));
+    for table in [TUNNEL_TABLE, DIRECT_TABLE, DNS_TABLE, SIGN_IN_TABLE] {
         let _ = std::fs::remove_file(directory.join(format!("table-{table}")));
     }
     Ok(())

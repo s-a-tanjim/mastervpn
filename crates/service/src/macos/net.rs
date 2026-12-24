@@ -552,6 +552,43 @@ pub(super) fn set_dns(
     dynamic_store::set(&dns_key(), &entry)
 }
 
+/// The DNS entry of a web sign-in: `server` is asked for `domains` and what
+/// is under them, and for no other name. They are no search domains.
+fn sign_in_entry(server: IpAddr, domains: &[String]) -> io::Result<BTreeMap<String, Value>> {
+    let domains: Vec<String> = domains
+        .iter()
+        .filter(|name| plain_name(name))
+        .cloned()
+        .collect();
+    if domains.is_empty() {
+        return Err(io::Error::other("no site to look up"));
+    }
+    Ok(BTreeMap::from([
+        ("ServerAddresses".to_owned(), texts([server.to_string()])),
+        (
+            "SupplementalMatchOrders".to_owned(),
+            Value::List(vec![Value::Number(MATCH_ORDER); domains.len()]),
+        ),
+        ("SupplementalMatchDomains".to_owned(), texts(domains)),
+        (
+            "SupplementalMatchDomainsNoSearch".to_owned(),
+            Value::Number(1),
+        ),
+    ]))
+}
+
+/// Publishes a web sign-in's entry under the tunnel's key, so whatever removes
+/// the one removes the other.
+pub(super) fn set_sign_in_dns(server: IpAddr, domains: &[String]) -> io::Result<()> {
+    dynamic_store::set(&dns_key(), &sign_in_entry(server, domains)?)
+}
+
+/// Whether our key holds exactly this sign-in's entry.
+pub(super) fn sign_in_dns_published(server: IpAddr, domains: &[String]) -> io::Result<bool> {
+    let wanted = Value::Map(sign_in_entry(server, domains)?);
+    Ok(dynamic_store::get(&dns_key())? == Some(wanted))
+}
+
 /// Search names come from a profile; only plain DNS labels are published.
 fn plain_name(name: &str) -> bool {
     !name.is_empty()
@@ -688,6 +725,29 @@ mod tests {
         );
         assert!(same_dns(Some(&entry), &servers, &claims));
         assert!(!same_dns(Some(&entry), &servers, &[]));
+    }
+
+    #[test]
+    fn a_sign_ins_entry_takes_its_sites_and_never_every_name() {
+        let server = "127.77.77.53".parse().unwrap();
+        let entry = sign_in_entry(
+            server,
+            &[
+                "login.example.com".into(),
+                String::new(),
+                "bad name".into(),
+                "idp.example".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            entry["SupplementalMatchDomains"],
+            texts(["login.example.com".to_owned(), "idp.example".to_owned()])
+        );
+        assert_eq!(entry["SupplementalMatchOrders"].items().len(), 2);
+        assert_eq!(entry["ServerAddresses"], texts(["127.77.77.53".to_owned()]));
+        assert!(!entry.contains_key("SearchDomains"));
+        assert!(sign_in_entry(server, &[String::new()]).is_err());
     }
 
     #[test]

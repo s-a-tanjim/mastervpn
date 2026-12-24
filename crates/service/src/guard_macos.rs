@@ -10,11 +10,14 @@
 use crate::names::darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE};
 use crate::other_vpns::OtherVpn;
 use ipnet::IpNet;
+use sign_in::SIGN_IN_TABLE;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
     net::{IpAddr, SocketAddr},
 };
+
+pub(crate) mod sign_in;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -84,6 +87,18 @@ impl Tunnel {
         }
         tunnels
     }
+}
+
+/// Everything the anchor is made of at one moment.
+#[derive(Clone, Copy)]
+pub(crate) struct Anchor<'a> {
+    pub policy: &'a Policy,
+    /// The only user whose connections reach `tcp_endpoints`: the one an
+    /// engine's unprivileged helper runs as. `None` lets any process.
+    pub user: Option<&'a str>,
+    pub tunnels: &'a [Tunnel],
+    /// A web sign-in's window is open.
+    pub sign_in: bool,
 }
 
 /// Classic DNS, DNS over TLS, multicast DNS and LLMNR, as on Linux and
@@ -233,7 +248,13 @@ pub(crate) fn hosts_with_state(text: &str) -> BTreeSet<IpAddr> {
 /// a connection would outlive the session and lockdown would close around it.
 /// Replies need no pass: nothing here blocks what arrives but for the tunnel's
 /// addresses.
-pub(crate) fn render(policy: &Policy, tunnels: &[Tunnel]) -> String {
+pub(crate) fn render(anchor: Anchor<'_>) -> String {
+    let Anchor {
+        policy,
+        user,
+        tunnels,
+        sign_in,
+    } = anchor;
     let mut rules = String::new();
     write_basic_rules(&mut rules);
     for endpoint in &policy.endpoints {
@@ -247,12 +268,17 @@ pub(crate) fn render(policy: &Policy, tunnels: &[Tunnel]) -> String {
     }
     for endpoint in &policy.tcp_endpoints {
         let family = if endpoint.is_ipv4() { "inet" } else { "inet6" };
-        let _ = writeln!(
+        let _ = write!(
             rules,
             "pass out quick {family} proto tcp to {} port {}",
             endpoint.ip(),
             endpoint.port()
         );
+        // pfctl refuses the anchor when there is no such user.
+        let _ = match user {
+            Some(user) => writeln!(rules, " user {user}"),
+            None => writeln!(rules),
+        };
     }
     for (protocol, hosts) in [("esp", &policy.esp), ("gre", &policy.gre)] {
         for host in hosts {
@@ -275,8 +301,9 @@ pub(crate) fn render(policy: &Policy, tunnels: &[Tunnel]) -> String {
     // Tables are not declared: pf creates them when a rule names them, and a
     // reload must not empty them. [`Guard`] re-asserts their contents.
     // The forwarder's own queries come first: a name rule may protect a DNS
-    // server's address for everything else.
-    if policy.names.is_some_and(|names| names.split) {
+    // server's address for everything else. A sign-in window asks this
+    // network's servers the same way.
+    if sign_in || policy.names.is_some_and(|names| names.split) {
         let _ = writeln!(
             rules,
             "pass out quick proto {{ udp tcp }} to <{DNS_TABLE}> port 53 user 0"
@@ -291,6 +318,14 @@ pub(crate) fn render(policy: &Policy, tunnels: &[Tunnel]) -> String {
         let _ = writeln!(
             rules,
             "block drop out quick proto {{ udp tcp }} to any port {DNS_PORTS}"
+        );
+    }
+    // For any program: pf cannot tell a browser. Without a state, an open
+    // connection ends with the window.
+    if sign_in {
+        let _ = writeln!(
+            rules,
+            "pass out quick proto tcp to <{SIGN_IN_TABLE}> port 443 no state"
         );
     }
     if policy.names.is_some() {
@@ -345,6 +380,24 @@ pub(crate) fn normalise(listing: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(policy: &Policy, tunnels: &[Tunnel]) -> String {
+        super::render(Anchor {
+            policy,
+            user: None,
+            tunnels,
+            sign_in: false,
+        })
+    }
+
+    fn signing_in(policy: &Policy) -> String {
+        super::render(Anchor {
+            policy,
+            user: None,
+            tunnels: &[],
+            sign_in: true,
+        })
+    }
 
     fn policy(scope: Scope) -> Policy {
         Policy {
@@ -663,6 +716,58 @@ mod tests {
         assert!(passes.iter().all(|l| l.ends_with("keep state (if-bound)")));
     }
 
+    #[test]
+    fn an_open_sign_in_window_adds_two_passes_and_moves_no_block() {
+        let lookups = "pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0";
+        let pages = "pass out quick proto tcp to <mvpn_sign_in> port 443 no state";
+        let mut plain = policy(Scope::Full);
+        plain.local.clear();
+        plain.endpoints = vec!["192.0.2.2:1194".parse().unwrap()];
+        let open = signing_in(&plain);
+        println!("{open}");
+        assert_eq!(
+            open,
+            "pass quick on lo0 all no state\n\
+             pass out quick inet proto udp from any port 68 to any port 67 no state\n\
+             pass out quick inet6 proto udp from any port 546 to any port 547 no state\n\
+             pass out quick inet6 proto icmp6 icmp6-type { routersol, neighbrsol, neighbradv } no state\n\
+             pass out quick inet proto udp to 192.0.2.2 port 1194\n\
+             pass out quick proto { udp tcp } to <mvpn_dns> port 53 user 0\n\
+             block drop out quick proto { udp tcp } to any port { 53 853 5353 5355 }\n\
+             pass out quick proto tcp to <mvpn_sign_in> port 443 no state\n\
+             block drop out quick all\n"
+        );
+        let mut split = plain.clone();
+        split.names = Some(Names { split: true });
+        for policy in [plain, split, everything()] {
+            let (open, closed) = (signing_in(&policy), render(&policy, &[]));
+            // Without the window's own lines it is the ordinary anchor.
+            let had_lookups = closed.contains(lookups);
+            let rest: String = open
+                .lines()
+                .filter(|line| *line != pages && (had_lookups || *line != lookups))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert_eq!(rest, closed);
+            assert!(!closed.contains("mvpn_sign_in"));
+            assert_eq!(open.matches(lookups).count(), 1);
+            assert_eq!(open.matches(pages).count(), 1);
+            let at = |text: &str| open.find(text).unwrap();
+            // The first match decides: every block that must win stands above.
+            for block in [
+                "block drop out quick to <mvpn_tunnel>",
+                "block drop out quick on utun6 all",
+                "block drop out quick proto { udp tcp } to any port { 53",
+            ] {
+                assert!(!open.contains(block) || at(block) < at(pages), "{block}");
+            }
+            let last = open.rfind("block drop out quick").unwrap();
+            assert!(at(pages) < last);
+            // No connection of a browser's outlives the window.
+            assert_eq!(hosts_with_state(&open), hosts_with_state(&closed));
+        }
+    }
+
     /// A session with every kind of pass.
     fn everything() -> Policy {
         let mut policy = policy(Scope::Protected(vec!["10.0.0.0/8".parse().unwrap()]));
@@ -782,5 +887,33 @@ mod tests {
 
         let plain = render(&super::tests::policy(Scope::Full), &[]);
         assert!(!plain.contains("proto tcp to") && !plain.contains("proto gre"));
+    }
+
+    #[test]
+    fn a_helpers_server_passes_for_the_helpers_user_alone() {
+        let mut policy = policy(Scope::Full);
+        policy.tcp_endpoints = vec![
+            "192.0.2.1:443".parse().unwrap(),
+            "[2001:db8::1]:443".parse().unwrap(),
+        ];
+        let anyone = render(&policy, &[]);
+        let helper = super::render(Anchor {
+            policy: &policy,
+            user: Some("_helper"),
+            tunnels: &[],
+            sign_in: false,
+        });
+        let passes = [
+            "pass out quick inet proto tcp to 192.0.2.1 port 443",
+            "pass out quick inet6 proto tcp to 2001:db8::1 port 443",
+        ];
+        let mut expected = anyone.clone();
+        for pass in passes {
+            assert_eq!(anyone.matches(&format!("{pass}\n")).count(), 1);
+            expected = expected.replace(pass, &format!("{pass} user _helper"));
+        }
+        // Those two passes, and nothing else, name the user.
+        assert_eq!(helper, expected);
+        assert_eq!(hosts_with_state(&helper), hosts_with_state(&anyone));
     }
 }

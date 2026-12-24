@@ -473,7 +473,7 @@ pub(super) async fn refresh_direct(state: &DomainState) -> io::Result<()> {
 
 /// Drops cached answers, so names looked up before the session are resolved
 /// again under its rules.
-async fn flush_caches() -> io::Result<()> {
+pub(super) async fn flush_caches() -> io::Result<()> {
     let flushed = run(DSCACHEUTIL, &["-flushcache"]).await?;
     if !flushed.success {
         return Err(commands::failed("dscacheutil", &flushed));
