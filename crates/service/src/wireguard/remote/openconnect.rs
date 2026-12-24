@@ -210,7 +210,8 @@ impl Attempt {
     /// The options, a line each. Everything that is a choice of the profile's
     /// or the user's has been checked to be one line.
     /// `http-auth` lists no method: a server signs its users in with forms, and
-    /// no HTTP challenge of its is answered.
+    /// no HTTP challenge of its is answered. `verbose` makes openconnect say
+    /// what the server set for the tunnel ([`COMPRESSED`]).
     fn options(&self, server: IpAddr, files: &mut Files) -> io::Result<Zeroizing<String>> {
         let section = self
             .profile
@@ -224,6 +225,7 @@ impl Attempt {
         let mut text = Zeroizing::new(format!(
             "protocol={protocol}\n\
              non-inter\n\
+             verbose\n\
              no-proxy\n\
              compression=none\n\
              http-auth=,\n\
@@ -442,6 +444,18 @@ const ENDED: Cause = (
     "The server ended the sign-in.",
 );
 
+/// How openconnect says that a channel is compressed: the server's headers,
+/// which it repeats each time it connects the tunnel, and its own summaries.
+/// It takes compression from a server that was asked for none.
+const COMPRESSED: [&str; 6] = [
+    "X-CSTP-Content-Encoding: ",
+    "X-DTLS-Content-Encoding: ",
+    "X-DTLS12-Content-Encoding: ",
+    ", with SSL + ",
+    " and DTLS + ",
+    "DTLS connection compression using ",
+];
+
 fn find(causes: &[(&str, FailureCode, &'static str)], line: &str) -> Option<Cause> {
     causes
         .iter()
@@ -516,6 +530,8 @@ struct Output {
     connected: String,
     /// A TLS server proved itself, so what follows may be its words.
     reached: bool,
+    /// The server switched compression on, now or at a reconnect.
+    compressed: bool,
     /// The first of each stands: what follows it is its consequence.
     refusal: Option<Cause>,
     unreached: Option<Cause>,
@@ -525,7 +541,12 @@ impl Output {
     /// What openconnect may report before it has reached a server. Anything
     /// else counts as reached, so a message this program does not know can
     /// only prevent another attempt.
-    const BEFORE: [&str; 7] = [
+    const BEFORE: [&str; 12] = [
+        "Attempting to connect to server ",
+        "Using certificate file ",
+        "Using private key file ",
+        "Adding supporting CA ",
+        "GnuTLS non-fatal return during handshake: ",
         "POST https://",
         "GET https://",
         "SSL negotiation with ",
@@ -541,6 +562,7 @@ impl Output {
             errors: Lines::new(errors)?,
             connected: format!("Connected to {server}:"),
             reached: false,
+            compressed: false,
             refusal: None,
             unreached: None,
         })
@@ -550,6 +572,7 @@ impl Output {
         self.progress.drain(last, |line| {
             self.reached |= !line.starts_with(&self.connected)
                 && !Self::BEFORE.iter().any(|known| line.starts_with(known));
+            self.compressed |= COMPRESSED.iter().any(|phrase| line.contains(phrase));
         });
         self.errors.drain(last, |line| {
             self.refusal = self.refusal.or_else(|| find(&REFUSALS, line));
@@ -688,10 +711,18 @@ impl OpenConnect {
     pub async fn poll(&mut self) -> Result<Option<Report>, EngineError> {
         let mtu = self.mtu;
         let running = self.running.as_mut().ok_or(EngineError::NotRunning)?;
-        running.output.drain(false);
         let failed = |code| Err(EngineError::RemoteFailure(code));
-        if running.helper.exited().is_some() {
-            if lock(&running.told).tunnel.is_some() {
+        // In this order: what openconnect said before it reported the tunnel,
+        // or ended, has been read when either is seen.
+        let told = lock(&running.told);
+        let exited = running.helper.exited().is_some();
+        running.output.drain(exited);
+        if running.output.compressed {
+            crate::log_error!("engine", "The server switched on compression.");
+            return failed(FailureCode::UnsupportedConfiguration);
+        }
+        if exited {
+            if told.tunnel.is_some() {
                 crate::log_error!("engine", "openconnect ended: The session is over.");
                 return failed(FailureCode::Transport);
             }
@@ -699,7 +730,6 @@ impl OpenConnect {
             crate::log_error!("engine", "openconnect ended: {message}");
             return failed(code);
         }
-        let told = lock(&running.told);
         if told.malformed {
             crate::log_error!("engine", "openconnect sent a report that is not valid.");
             return failed(FailureCode::EngineFailed);

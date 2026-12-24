@@ -70,6 +70,7 @@ fn openconnect_never_asks_trusts_or_configures_by_itself() {
     for line in [
         "protocol=anyconnect",
         "non-inter",
+        "verbose",
         "no-proxy",
         "compression=none",
         "http-auth=,",
@@ -190,6 +191,7 @@ fn only_a_new_enough_gnutls_build_is_used() {
 
 /// What openconnect reports up to the TLS handshake.
 const CONNECTING: &str = "POST https://vpn.example.com/\n\
+                          Attempting to connect to server 192.0.2.1:443\n\
                           Connected to 192.0.2.1:443\n\
                           SSL negotiation with vpn.example.com\n";
 /// The same, and that the server proved itself.
@@ -284,6 +286,47 @@ fn nothing_a_reached_server_says_is_tried_again() {
         cause(&unknown, b"SSL connection failure: x\n"),
         FailureCode::AuthenticationRejected
     );
+}
+
+/// openconnect 9.12 and 9.21 with `verbose`, as they connect the tunnel.
+const TUNNEL: &str = "Got CONNECT response: HTTP/1.1 200 CONNECTED\n\
+                      X-CSTP-Address: 10.77.0.2\n\
+                      X-CSTP-MTU: 1390\n\
+                      CSTP connected. DPD 30, Keepalive 20\n";
+
+#[test]
+fn a_compressed_channel_is_seen_however_it_is_said() {
+    let said = |progress: &str| {
+        let (stdout, mut writer) = io::pipe().unwrap();
+        let (stderr, _) = io::pipe().unwrap();
+        let mut output = Output::new(stdout, stderr, "192.0.2.1".parse().unwrap()).unwrap();
+        writer.write_all(progress.as_bytes()).unwrap();
+        output.drain(false);
+        output.compressed
+    };
+    let plain = format!(
+        "{REACHED}Content-Encoding: identity\n{TUNNEL}\
+         Configured as 192.0.2.10, with SSL connected and DTLS disabled\n\
+         Configured as 10.77.0.2 + fd77::2/64, with SSL connected and DTLS in progress\n\
+         Established DTLS connection (using GnuTLS). Ciphersuite \
+         (DTLS1.2)-(ECDHE-RSA)-(AES-256-GCM).\n"
+    );
+    assert!(!said(&plain));
+    for line in [
+        "X-CSTP-Content-Encoding: lzs",
+        "X-CSTP-Content-Encoding: oc-lz4",
+        "X-CSTP-Content-Encoding: deflate",
+        "X-DTLS-Content-Encoding: lzs",
+        "X-DTLS12-Content-Encoding: oc-lz4",
+        "Configured as 192.0.2.10, with SSL + LZS connected and DTLS disabled",
+        "Configured as 192.0.2.10, with SSL + LZ4 connected and DTLS disabled",
+        "Configured as 192.0.2.10, with SSL + Deflate connected and DTLS disabled",
+        "Configured as 192.0.2.10, with SSL connected and DTLS + LZS disabled",
+        "Configured as 10.77.0.2 + fd77::2/64, with SSL + LZS connected and DTLS + LZS disabled",
+        "DTLS connection compression using LZS.",
+    ] {
+        assert!(said(&format!("{plain}{line}\n")), "{line}");
+    }
 }
 
 #[test]
@@ -420,6 +463,51 @@ async fn an_attempt_reports_the_tunnel_carries_packets_and_ends_with_its_program
     assert!(engine.start(&session).await.is_err());
     engine.stop().await;
     assert_eq!(helpers::start_time(children[0].pid), None);
+}
+
+#[tokio::test]
+async fn compression_the_server_switches_on_ends_the_attempt_and_the_session() {
+    let report =
+        "printf 'tunnel\\nINTERNAL_IP4_ADDRESS=10.77.0.2\\nINTERNAL_IP4_MTU=1390\\n' | tell\n";
+    let header = "echo 'X-CSTP-Content-Encoding: lzs'\n";
+    let reconnect = "while [ ! -e \"$here/reconnect\" ]; do sleep 0.01; done\n";
+    for (then, connects) in [
+        (format!("{header}{report}exec sleep 60\n"), false),
+        // Not taken for a lost connection, which would be tried again.
+        (format!("{header}{report}"), false),
+        (format!("{report}{reconnect}{header}exec sleep 60\n"), true),
+    ] {
+        let directory = Directory::new();
+        let mut engine = engine(&directory, &then, password());
+        let (_network, device) = Socket::pair(Domain::UNIX, Type::DGRAM, None).unwrap();
+        device.set_nonblocking(true).unwrap();
+        let session = Session {
+            dir: &directory.path,
+            link: "mvpp0123456789a",
+            server: "192.0.2.1".parse().unwrap(),
+            mark: 1,
+            device: Some(device.into()),
+        };
+        engine.start(&session).await.unwrap();
+        if connects {
+            finished(&mut engine).await.unwrap();
+            std::fs::write(directory.path.join("reconnect"), "").unwrap();
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Err(error) = finished(&mut engine).await {
+                    return error;
+                }
+                assert!(connects, "the tunnel was reported");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(
+            ended.await.unwrap(),
+            EngineError::RemoteFailure(FailureCode::UnsupportedConfiguration)
+        );
+        engine.stop().await;
+    }
 }
 
 #[tokio::test]
