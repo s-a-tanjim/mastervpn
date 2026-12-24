@@ -368,6 +368,31 @@ pub fn without_host(routes: &[IpNet], host: IpAddr) -> Vec<IpNet> {
     kept
 }
 
+/// `routes` so that none gives the tunnel a host route for one of this
+/// computer's `own` addresses. Windows adds one for the last address of every
+/// IPv4 route, a /31 included, and where it wins, what a driver sends from
+/// that address (ESP, GRE) never leaves. IPv6 has no broadcast address, so
+/// only a route for exactly the address counts there: a wider one loses to
+/// the address's own /128. Must be applied before any route exists: removing
+/// one later does not bring the carrier back.
+pub fn without_own_addresses(routes: &[IpNet], own: &[IpAddr]) -> Vec<IpNet> {
+    let mut kept = Vec::new();
+    for route in routes {
+        let host = match route {
+            IpNet::V4(route) => Some(IpAddr::V4(route.broadcast())),
+            IpNet::V6(route) => {
+                (route.prefix_len() == route.max_prefix_len()).then_some(IpAddr::V6(route.addr()))
+            }
+        };
+        match host.filter(|host| own.contains(host)) {
+            // The parts may end at another own address.
+            Some(host) => kept.extend(without_own_addresses(&without_host(&[*route], host), own)),
+            None => kept.push(*route),
+        }
+    }
+    kept
+}
+
 /// One interface as `GetAdaptersAddresses` lists it.
 #[derive(Debug, Clone)]
 pub struct AdapterView {
@@ -845,6 +870,77 @@ mod tests {
         assert_eq!(without_host(&split, server), split);
         let v6 = without_host(&routes, address("2001:db8::1"));
         assert_eq!(v6.len(), 1 + 128);
+    }
+
+    /// The host routes Windows makes of IPv4 `routes`, and theirs of IPv6.
+    fn host_routes(routes: &[IpNet]) -> Vec<IpAddr> {
+        routes
+            .iter()
+            .filter(|route| matches!(route, IpNet::V4(_)) || route.prefix_len() == 128)
+            .map(IpNet::broadcast)
+            .collect()
+    }
+
+    #[test]
+    fn no_route_ends_at_an_address_of_this_computer() {
+        let lan: Vec<IpNet> = vec!["192.0.2.0/24".parse().unwrap()];
+        let server = address("192.0.2.2");
+        let carved = without_host(&lan, server);
+        // The end of a /31, a /32 beside the server, the end of a wider block.
+        for own in ["192.0.2.1", "192.0.2.3", "192.0.2.127"].map(address) {
+            assert!(host_routes(&carved).contains(&own), "{own}");
+            let kept = without_own_addresses(&carved, &[own]);
+            assert!(!host_routes(&kept).contains(&own), "{own}");
+            for last in 0..=255 {
+                let other = IpAddr::from([192, 0, 2, last]);
+                let covering = kept.iter().filter(|route| route.contains(&other)).count();
+                assert_eq!(covering, usize::from(other != server && other != own));
+            }
+        }
+        // Inside a block: its own host route wins over the block.
+        assert_eq!(
+            without_own_addresses(&carved, &[address("192.0.2.10")]),
+            carved
+        );
+    }
+
+    #[test]
+    fn a_split_does_not_end_at_another_own_address() {
+        let lan: Vec<IpNet> = vec!["192.0.2.0/25".parse().unwrap()];
+        // Without .127, a part ends at .63; without that, one at .31.
+        let own = ["192.0.2.31", "192.0.2.63", "192.0.2.127"].map(address);
+        let kept = without_own_addresses(&lan, &own);
+        assert!(!host_routes(&kept).iter().any(|host| own.contains(host)));
+        assert_eq!(
+            kept.iter()
+                .map(|route| 1 << (32 - route.prefix_len()))
+                .sum::<u32>(),
+            128 - 3
+        );
+    }
+
+    #[test]
+    fn routes_that_end_elsewhere_stay_whole() {
+        // The server is behind the gateway: the attached network is not split.
+        let selected: Vec<IpNet> = vec!["192.0.2.0/24".parse().unwrap(), "::/0".parse().unwrap()];
+        let routes = without_host(&selected, address("198.51.100.7"));
+        let own = ["192.0.2.1", "2001:db8::1"].map(address);
+        assert_eq!(without_own_addresses(&routes, &own), selected);
+    }
+
+    #[test]
+    fn an_own_ipv6_address_is_left_out_only_as_a_route_of_its_own() {
+        let network: Vec<IpNet> = vec!["2001:db8::/64".parse().unwrap()];
+        let carved = without_host(&network, address("2001:db8::2"));
+        // Beside the server: a /128. At the end of a block: nothing special.
+        let beside = address("2001:db8::3");
+        let kept = without_own_addresses(&carved, &[beside, address("2001:db8::1")]);
+        assert_eq!(kept.len(), carved.len() - 1);
+        assert!(!kept.iter().any(|route| route.contains(&beside)));
+        assert!(
+            kept.iter()
+                .any(|route| route.contains(&address("2001:db8::1")))
+        );
     }
 
     #[test]

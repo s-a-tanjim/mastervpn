@@ -9,7 +9,7 @@ The Windows service runs the shared `Controller` with the same protocol and prot
 | WireGuard | WireGuardNT (`wireguard.dll`) |
 | OpenVPN | OpenVPN 3 Core as `mastervpn_openvpn.dll` over Wintun; offered only when both DLLs load; otherwise status reports `engineNotLoaded` and the app asks for a reinstall |
 | IKEv2, L2TP, PPTP, SSTP | RAS; see [remote access](remote-access.md#windows) |
-| Routes, DNS | IP Helper routes on the tunnel LUID (metric 0); `SetInterfaceDnsSettings` |
+| Routes, DNS | IP Helper routes on the tunnel LUID (metric 0), split so that none ends at an address of this computer: Windows makes a host route of a route's last address, and IKEv2 and PPTP then send nothing; `SetInterfaceDnsSettings` |
 | Guard | Owned WFP provider and sublayer |
 | Name rules, split DNS, Block app DNS | The shared forwarder (`crates/service/src/names`) on `127.77.77.53`; see [Names](#names) |
 | State, log | `%ProgramData%\MasterVPN`: `session.json`, `service.log` (rotated at 4 MiB); a copy in the [Event Log](#event-log) |

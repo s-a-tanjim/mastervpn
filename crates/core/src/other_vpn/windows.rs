@@ -373,7 +373,7 @@ fn own_address(adapter: &Adapter, destination: &IpNet, routes: &[(u32, IpNet)]) 
         || address == IpAddr::from([255; 4])
         || routes.iter().any(|(index, network)| {
             *index == adapter.index
-                && matches!(network, IpNet::V4(v4) if v4.prefix_len() < 31 && v4.broadcast() == address)
+                && matches!(network, IpNet::V4(v4) if v4.prefix_len() < 32 && v4.broadcast() == address)
         })
 }
 
@@ -698,11 +698,16 @@ mod tests {
         assert!(find(&[wg.clone()], &idle, &[]).is_empty());
         let mut routes = idle.to_vec();
         routes.extend([(2, net("192.0.2.0/25")), (2, net("192.0.2.127/32"))]);
+        routes.extend([(2, net("192.0.2.200/31")), (2, net("192.0.2.201/32"))]);
         // A peer's own address stays.
         routes.push((2, net("203.0.113.7/32")));
         assert_eq!(
             find(&[wg], &routes, &[])[0].vpn.destinations,
-            [net("192.0.2.0/25"), net("203.0.113.7/32")]
+            [
+                net("192.0.2.0/25"),
+                net("192.0.2.200/31"),
+                net("203.0.113.7/32")
+            ]
         );
     }
 

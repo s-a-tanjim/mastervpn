@@ -593,10 +593,7 @@ impl WindowsOpenVpn {
             plan.dns().servers(),
             config.domains.as_deref(),
         );
-        let destinations = yielded.destinations(&routes);
-        for destination in &destinations {
-            net::add_route(luid, *destination).map_err(failed)?;
-        }
+        let routes = net::add_routes(luid, &yielded.destinations(&routes)).map_err(failed)?;
         let mut forwarder = None;
         let mut published = plan.dns().servers().to_vec();
         if let Some(state) = &config.domains {
@@ -651,7 +648,7 @@ impl WindowsOpenVpn {
             session,
             adapter,
             generation: plan.generation(),
-            routes: destinations,
+            routes,
             latency: net::index_of(luid)
                 .ok()
                 .and_then(|index| Probe::start(index, plan.dns().servers())),

@@ -44,6 +44,7 @@ use crate::{
     names::{forwarder::Forwarder, state::DomainState},
     other_vpns::{Pace, Yield},
 };
+use ipnet::IpNet;
 use mastervpn_core::connection::{
     Action, CounterSample, Effect, Event, HandshakeSample, ProfileRef, Verification,
     model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
@@ -138,6 +139,8 @@ pub struct WindowsTunnel {
     persistence: Persistence,
     library: Option<Arc<Library>>,
     adapter: Option<Adapter>,
+    /// The routes made on `adapter`.
+    routes: Vec<IpNet>,
     guard: Option<Guard>,
     /// The DNS servers set on the tunnel's interface, until they are gone.
     dns: Option<PublishedDns>,
@@ -163,6 +166,7 @@ impl WindowsTunnel {
             persistence: Persistence::UntilReboot,
             library: None,
             adapter: None,
+            routes: Vec::new(),
             guard: None,
             dns: None,
             journal,
@@ -279,9 +283,8 @@ impl WindowsTunnel {
             net::set_interface_metric(luid, AF_INET6, 0).map_err(failed)?;
         }
         let yielded = config.yielded();
-        for destination in yielded.destinations(&config.routes) {
-            net::add_route(luid, destination).map_err(failed)?;
-        }
+        self.routes =
+            net::add_routes(luid, &yielded.destinations(&config.routes)).map_err(failed)?;
         if let Some(state) = &config.domains {
             let logged = |error: std::io::Error| {
                 crate::log_error!("tunnel", "The DNS forwarder could not start: {error}");
@@ -398,22 +401,24 @@ impl WindowsTunnel {
         )
     }
 
+    /// The routes made for the session are still on its adapter.
+    fn check_routes(&self, adapter: &Adapter) -> Result<(), FailureCode> {
+        let present =
+            net::routes_on(adapter.luid()).map_err(|_| FailureCode::PolicyVerificationFailed)?;
+        if self.routes.iter().all(|route| present.contains(route)) {
+            Ok(())
+        } else {
+            Err(FailureCode::PolicyVerificationFailed)
+        }
+    }
+
     /// `Ok(None)` until the first handshake.
     fn check(&self, config: &Configuration) -> Result<Option<CounterSample>, FailureCode> {
         let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
-        let routes =
-            net::routes_on(adapter.luid()).map_err(|_| FailureCode::PolicyVerificationFailed)?;
-        if !config
-            .yielded()
-            .destinations(&config.routes)
-            .iter()
-            .all(|destination| routes.contains(destination))
-        {
-            return Err(FailureCode::PolicyVerificationFailed);
-        }
+        self.check_routes(adapter)?;
         let sample = self.sample(config)?;
         Ok(sample
             .handshake
@@ -595,17 +600,7 @@ impl crate::executor::Platform for WindowsTunnel {
         }
         // First: a conflict explains whatever else it breaks.
         self.check_others(config)?;
-        let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let routes =
-            net::routes_on(adapter.luid()).map_err(|_| FailureCode::PolicyVerificationFailed)?;
-        if !config
-            .yielded()
-            .destinations(&config.routes)
-            .iter()
-            .all(|destination| routes.contains(destination))
-        {
-            return Err(FailureCode::PolicyVerificationFailed);
-        }
+        self.check_routes(self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?)?;
         if let Some(state) = &config.domains {
             names::check(state, self.forwarder.as_ref()).await?;
         }

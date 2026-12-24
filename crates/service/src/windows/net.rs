@@ -9,6 +9,7 @@
 //! ordering, mirroring the Linux design where systemd-resolved routing domains
 //! are not treated as a leak barrier.
 
+use crate::remote_access_windows::without_own_addresses;
 use ipnet::IpNet;
 use std::{io, mem, net::IpAddr};
 use windows_sys::{
@@ -115,6 +116,28 @@ pub fn add_route(luid: NET_LUID_LH, destination: IpNet) -> io::Result<()> {
         ERROR_OBJECT_ALREADY_EXISTS => Ok(()),
         code => check(code),
     }
+}
+
+/// Routes `destinations` through the tunnel, but for this computer's own
+/// addresses ([`without_own_addresses`]). Returns the routes made, which a
+/// check compares with the table.
+pub fn add_routes(luid: NET_LUID_LH, destinations: &[IpNet]) -> io::Result<Vec<IpNet>> {
+    let routes = without_own_addresses(destinations, &addresses_beside(luid)?);
+    for route in &routes {
+        add_route(luid, *route)?;
+    }
+    Ok(routes)
+}
+
+/// This computer's addresses on every interface but the tunnel's.
+pub fn addresses_beside(tunnel: NET_LUID_LH) -> io::Result<Vec<IpAddr>> {
+    // SAFETY: reading the integer view of the LUID union.
+    let tunnel = unsafe { tunnel.Value };
+    Ok(unicast_addresses()?
+        .into_iter()
+        .filter(|(luid, ..)| *luid != tunnel)
+        .map(|(_, address, _)| address)
+        .collect())
 }
 
 #[allow(dead_code)] // Closing the adapter removes routes; kept for repair tooling.
@@ -431,25 +454,31 @@ pub fn interface_addresses(own: &[GUID]) -> Vec<(IpAddr, u8)> {
                 .then_some(unsafe { mine.Value })
         })
         .collect();
+    unicast_addresses()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(luid, ..)| !own_luids.contains(luid))
+        .map(|(_, address, prefix)| (address, prefix))
+        .collect()
+}
+
+/// Every interface's addresses: the interface's LUID value, the address and
+/// its prefix length.
+fn unicast_addresses() -> io::Result<Vec<(u64, IpAddr, u8)>> {
     let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = std::ptr::null_mut();
     // SAFETY: the OS allocates `table`; freed below.
-    if unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) } != NO_ERROR {
-        return Vec::new();
-    }
+    check(unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut table) })?;
     let mut addresses = Vec::new();
     // SAFETY: `NumEntries` rows follow the header.
     unsafe {
         let rows =
             std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
         for row in rows {
-            if own_luids.contains(&row.InterfaceLuid.Value) {
-                continue;
-            }
             if let Some(address) = from_sockaddr(&row.Address) {
-                addresses.push((address, row.OnLinkPrefixLength));
+                addresses.push((row.InterfaceLuid.Value, address, row.OnLinkPrefixLength));
             }
         }
         FreeMibTable(table.cast());
     }
-    addresses
+    Ok(addresses)
 }

@@ -92,6 +92,8 @@ pub(super) struct WinHost {
     /// Direct host routes this session made; one of another program's that
     /// leads the same way is not among them.
     routes: Mutex<Vec<HostRoute>>,
+    /// Tunnel-ruled addresses without a route: they were this computer's own.
+    unrouted: Mutex<BTreeSet<IpAddr>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -125,6 +127,7 @@ impl WinHost {
             directory: directory.to_path_buf(),
             sets: Mutex::new((NameSets::open(persistence, application)?, Sets::default())),
             routes: Mutex::default(),
+            unrouted: Mutex::default(),
         })
     }
 
@@ -162,6 +165,7 @@ impl WinHost {
             }
         })?;
         let tunnel = NET_LUID_LH { Value: self.luid };
+        let own = net::addresses_beside(tunnel)?;
         for (address, placement) in add {
             if *placement == Placement::Tunnel {
                 // A family the tunnel lacks is never placed in it (it is
@@ -169,7 +173,13 @@ impl WinHost {
                 if !self.carries(*address) {
                     return Err(io::Error::other("the tunnel does not carry this family"));
                 }
+                // As in `net::add_routes`: any server can name this address.
+                if own.contains(address) {
+                    lock(&self.unrouted).insert(*address);
+                    continue;
+                }
                 net::add_route(tunnel, IpNet::from(*address))?;
+                lock(&self.unrouted).remove(address);
             }
         }
         if planned.is_empty() {
@@ -304,7 +314,8 @@ impl WinHost {
     }
 
     /// The name sets are intact and learned routes leave where they should:
-    /// tunnel-ruled ones by the tunnel, direct ones by anything else.
+    /// tunnel-ruled ones by the tunnel unless they were this computer's own,
+    /// direct ones by anything else.
     fn routes_match(&self, learned: &Learned) -> io::Result<bool> {
         if !lock(&self.sets).0.verify() {
             return Ok(false);
@@ -315,7 +326,11 @@ impl WinHost {
                 route.destination == *address && (route.interface == self.luid) == tunnel
             })
         };
-        Ok(learned.tunnel().iter().all(|address| on(address, true))
+        let unrouted = lock(&self.unrouted);
+        Ok(learned
+            .tunnel()
+            .iter()
+            .all(|address| on(address, true) || unrouted.contains(address))
             && learned.direct().iter().all(|address| on(address, false)))
     }
 }

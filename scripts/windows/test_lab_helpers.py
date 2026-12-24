@@ -65,6 +65,38 @@ class Strays(unittest.TestCase):
                          ["udp 172.31.1.3:53", "tcp 203.0.113.10:853"])
 
 
+class AttachedServer(unittest.TestCase):
+    """The case with what Windows says: the cards that route this computer's address, and what the capture saw."""
+    CARRIER = (smoke.SERVER, "other", 0)
+
+    def run_case(self, cards=smoke.LAB_CARD, page="hello through remote access", answer="10.200.0.2", seen=(CARRIER,)):
+        capture = mock.MagicMock()
+        capture.return_value.__enter__.return_value.stop.return_value = set(seen)
+        connected = mock.Mock()
+        with mock.patch.multiple(smoke, leftovers=list, connected=connected, Capture=capture, names_done=mock.Mock(),
+                                 powershell=lambda *_: cards + "\n", lookup=lambda *_: answer,
+                                 fetch=lambda url, *_: page if url == smoke.INSIDE else "exit=10.203.0.1"):
+            smoke.case_attached_server("pptp")
+        self.assertNotIn("allow_lan", connected.call_args.kwargs)
+
+    def test_only_the_carrier_and_the_management_network_may_be_seen(self):
+        self.run_case(seen=[self.CARRIER, ("10.0.2.2", "tcp", 445), ("2001:db8::1", "tcp", 443)])
+
+    def test_what_fails(self):
+        for options, said in (
+                ({"cards": f"MasterVPN\n{smoke.LAB_CARD}"}, "is routed on"),
+                ({"page": "ERR timed out"}, "inside page"),
+                ({"answer": "ERR timed out"}, "names do not resolve"),
+                ({"seen": []}, "proves nothing"),
+                ({"seen": [self.CARRIER, (smoke.LAB_GATEWAY, "tcp", 80)]}, "left outside the tunnel"),
+                ({"seen": [self.CARRIER, (smoke.SERVER, "udp", 53)]}, "left outside the tunnel")):
+            with self.subTest(said=said), self.assertRaisesRegex(smoke.Failure, said):
+                self.run_case(**options)
+
+    def test_which_protocols_get_it(self):
+        self.assertEqual({protocol for protocol in smoke.PROFILES if smoke.applies(protocol, "attached-server")}, smoke.SUPPORTED)
+
+
 class Neighbour(unittest.TestCase):
     def test_an_interface_that_takes_others_packets_is_named(self):
         listing = "Ethernet 2|IPv4|Disabled|Enabled\r\nmvpn|IPv4|Disabled|Disabled\r\n"

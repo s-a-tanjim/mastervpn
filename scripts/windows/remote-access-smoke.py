@@ -588,10 +588,10 @@ def parse(line, physical):
         raise Failure(f"pktmon line not understood: {line.strip()[:160]}") from None
 
 
-def strays(seen, direct=()):
-    """What a full tunnel should have kept in, of what Capture saw. The attached networks are left
+def strays(seen, direct=(), attached=(LAB_LAN, LAB_NETWORK)):
+    """What a full tunnel should have kept in, of what Capture saw. The `attached` networks are left
     off the tunnel, and so are the addresses in `direct`; no lookup is."""
-    attached = [ipaddress.ip_network(network) for network in (LAB_LAN, LAB_NETWORK)]
+    attached = [ipaddress.ip_network(network) for network in attached]
     found = []
     for address, protocol, port in sorted(seen):
         ip = ipaddress.ip_address(address)
@@ -1450,6 +1450,29 @@ def case_far_server(case):
     far_session(case, FAR, everything_but_lan())
 
 
+def case_attached_server(case):
+    """Everything through the tunnel, the network the server is on too: only the carrier leaves on it.
+    Split around the server, that network's routes would end at this computer's own address too."""
+    expect(not leftovers(), f"dirty before start: {leftovers()}")
+    connected(case, everything_but_lan())
+    with Capture() as capture:
+        cards = powershell(f"Get-NetRoute -DestinationPrefix {CLIENT}/32 -ErrorAction SilentlyContinue | "
+                           "ForEach-Object { $_.InterfaceAlias }").splitlines()
+        expect([card.strip() for card in cards if card.strip()] == [LAB_CARD], f"{CLIENT} is routed on {cards}")
+        page = fetch(INSIDE)
+        expect(page == "hello through remote access", f"inside page: {page}")
+        page = fetch(INTERNET)
+        expect(page.startswith(TUNNEL_PREFIX[case]), f"internet page {page!r}, expected {TUNNEL_PREFIX[case]}*")
+        answer = lookup("probe.mastervpn.test")
+        expect("10.200.0.2" in answer, f"names do not resolve through the tunnel: {answer[:200]}")
+        # Only IPv4 is selected.
+        seen = {packet for packet in capture.stop() if ":" not in packet[0]}
+    expect(any(address == SERVER for address, *_ in seen), "the capture saw no packet to the server, so it proves nothing")
+    outside = strays(seen, direct=(SERVER,), attached=(LAB_LAN,))
+    expect(not outside, f"left outside the tunnel: {outside[:4]}")
+    names_done()
+
+
 def case_far_server_v6(case):
     """The same over IPv6, with all of IPv6 selected: the carrier's IPv6 server is excepted, and
     nothing else leaves on IPv6."""
@@ -1521,6 +1544,7 @@ CASES = {
     "split-dns": case_split_dns,
     "split-dns-full": case_split_dns_full,
     "block-app-dns": case_block_app_dns,
+    "attached-server": case_attached_server,
     "far-server": case_far_server,
     "far-server-v6": case_far_server_v6,
     "gateway-change": case_gateway_change,

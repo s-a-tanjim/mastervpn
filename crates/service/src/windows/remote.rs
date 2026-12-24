@@ -28,8 +28,8 @@
 //! 4. `VerifyPolicy`: poll the dial. Once connected, read the negotiated
 //!    addresses, find the connection's interface, choose DNS (the profile's
 //!    servers, else the server's; none reachable fails as `dnsMissing`),
-//!    route the user's selection over it with the server's own address
-//!    carved out, permit the interface in the guard, and check.
+//!    route the user's selection over it with the server's address and this
+//!    computer's own carved out, permit the interface in the guard, and check.
 //! 5. `CancelAndReconcile`: withdraw the tunnel permit, hang up, wait for RAS
 //!    to release the connection, delete the phonebook and its key, remove the
 //!    hosts pin, and release the guard only on an explicit Disconnect.
@@ -602,9 +602,7 @@ impl WindowsRemote {
             crate::log_error!("engine", "Configuring the connection failed: {error}");
             FailureCode::PolicyVerificationFailed
         };
-        for destination in &routes {
-            net::add_route(luid, *destination).map_err(failed)?;
-        }
+        let routes = net::add_routes(luid, &routes).map_err(failed)?;
         let mut forwarder = None;
         if let Some(state) = &self.domains {
             let logged = |error: std::io::Error| {
