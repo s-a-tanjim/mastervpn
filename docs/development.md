@@ -183,7 +183,7 @@ sudo scripts/linux/other-vpn-matrix.py /var/tmp/other-vpn-lab/tailscale.json --p
 sudo scripts/linux/lab-headscale.py down
 ```
 
-On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. `--probes` tries a copy of a program named `tailscaled.exe` and a dialled RAS connection.
+On Windows, [`other-vpn-matrix.py`](../scripts/windows/other-vpn-matrix.py) runs the same rows as LocalSystem in the VM; its docstring says what the lab file holds. `--probes` tries a copy of a program named `tailscaled.exe`, a dialled RAS connection and ways to a kept VPN's DNS servers.
 
 The `suspend` case sleeps for a minute only after the kernel's suspend test (`/sys/power/pm_test`) showed that the clock's alarm wakes the VM; elsewhere it prints SKIP.
 

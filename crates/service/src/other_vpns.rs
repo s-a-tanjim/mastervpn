@@ -6,6 +6,8 @@ use crate::names::state::DomainState;
 use ipnet::IpNet;
 #[cfg(any(windows, target_os = "macos", test))]
 use mastervpn_core::connection::model::FailureCode;
+#[cfg(any(windows, test))]
+use mastervpn_core::other_vpn::windows::NameRule;
 use mastervpn_core::{
     connection::model::SessionOtherVpn,
     domain::DomainPattern,
@@ -231,6 +233,54 @@ pub(crate) fn lost(pinned: &[OtherVpn], present: &[Present]) -> Vec<u64> {
         .collect()
 }
 
+/// The DNS servers of a kept VPN that Windows' own resolver may ask, on that
+/// VPN's interface.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SystemLookups {
+    pub luid: u64,
+    pub servers: Vec<IpAddr>,
+}
+
+/// What Windows' own resolver may ask kept VPNs directly, as it does where a
+/// VPN's rule (`rules`, all but ours) wins over ours for the same name.
+///
+/// A filter sees the server, not the name. So a server is left out unless the
+/// rules are all that sends it names, and send it only names the forwarder
+/// would ask of that VPN alone. One that any adapter lists (`listed`) may be
+/// asked every name.
+#[cfg(any(windows, test))]
+pub(crate) fn system_lookups(
+    pinned: &[OtherVpn],
+    rules: &[NameRule],
+    listed: &[IpAddr],
+    state: &DomainState,
+) -> Vec<SystemLookups> {
+    pinned
+        .iter()
+        .filter_map(|vpn| {
+            let mut servers = vpn.reachable.as_ref()?.resolvers.clone();
+            servers.retain(|server| {
+                let mut names = rules
+                    .iter()
+                    .filter(|rule| rule.servers.contains(server))
+                    .flat_map(|rule| &rule.names)
+                    .peekable();
+                !listed.contains(server)
+                    && names.peek().is_some()
+                    && names.all(|name| {
+                        let domain = name.trim_matches('.').to_ascii_lowercase();
+                        state.left_to_other_vpn(&domain, vpn.index)
+                    })
+            });
+            (!servers.is_empty()).then_some(SystemLookups {
+                luid: vpn.luid,
+                servers,
+            })
+        })
+        .collect()
+}
+
 /// A tunnel interface as macOS lists it now, with routes or without.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,6 +486,18 @@ impl OtherVpns {
             .map(|(_, names)| (names.index, names.resolvers.as_slice()))
     }
 
+    /// Whether another VPN than the one on `index` claims a name `within`.
+    #[cfg(any(windows, test))]
+    pub fn claimed_beside(&self, index: u32, within: impl Fn(&str) -> bool) -> bool {
+        self.names
+            .get()
+            .into_iter()
+            .flatten()
+            .filter(|names| names.index != index)
+            .flat_map(|names| &names.patterns)
+            .any(|pattern| within(pattern.name()))
+    }
+
     /// Every domain another VPN's link claims, those of reachable ones first.
     /// The tunnel link takes them as well, so the system resolver also asks
     /// the forwarder, which decides whose a name is: the claim may be refused,
@@ -607,6 +669,106 @@ mod tests {
             FailureCode::from(mastervpn_core::other_vpn::Conflict::ExitNode),
             FailureCode::TailscaleExitNode
         );
+    }
+
+    #[test]
+    fn windows_asks_a_kept_vpn_only_where_no_other_name_can_go() {
+        use crate::names::state::LookupPolicy;
+        use mastervpn_core::domain::DomainRules;
+        const LUID: u64 = 0x35_0001_0000_0000;
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let rule = |names: &[&str], server: &str| NameRule {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            servers: vec![ip(server)],
+        };
+        let kept = |domains: &[&str]| OtherVpn {
+            luid: LUID,
+            domains: domains.iter().map(|name| (*name).to_owned()).collect(),
+            ..vpn(
+                "wg0",
+                &["198.51.100.0/24", "2001:db8::/64"],
+                &["198.51.100.53", "2001:db8::53"],
+            )
+        };
+        let state = |tunnel: &[&str], pinned: Vec<OtherVpn>| {
+            let others = OtherVpns::new(vec!["wg0".into()]).unwrap();
+            others.pin(pinned);
+            let names: Vec<String> = tunnel.iter().map(|name| (*name).to_owned()).collect();
+            let state = DomainState::with_lookup(
+                DomainRules::compile(&names, &[], &["203.0.113.0/24".into()]).unwrap(),
+                RoutePlan::from_destinations(&["203.0.113.0/24".parse().unwrap()]).unwrap(),
+                None,
+                LookupPolicy::default(),
+            );
+            state.set_other_vpns(others);
+            state
+        };
+        let one = [kept(&["corp.example.com"])];
+        let plain = state(&[], one.to_vec());
+        let both = [
+            rule(&[".corp.example.com"], "198.51.100.53"),
+            rule(&[".Corp.example.com"], "2001:db8::53"),
+        ];
+        assert_eq!(
+            system_lookups(&one, &both, &[], &plain),
+            [SystemLookups {
+                luid: LUID,
+                servers: vec![ip("198.51.100.53"), ip("2001:db8::53")],
+            }]
+        );
+        // Windows asks a server an adapter lists for any name.
+        assert_eq!(
+            system_lookups(&one, &both, &[ip("198.51.100.53")], &plain)[0].servers,
+            [ip("2001:db8::53")]
+        );
+        let first = &both[..1];
+        let none = |pinned: &[OtherVpn], rules: &[NameRule], state: &DomainState| {
+            system_lookups(pinned, rules, &[], state).is_empty()
+        };
+        // Tailscale's rule claims its reverse zones too.
+        let zones = [
+            "corp.example.com",
+            "64.100.in-addr.arpa",
+            "0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa",
+        ];
+        let tailnet = [kept(&zones)];
+        let claims = zones.map(|zone| rule(&[&format!(".{zone}")], "198.51.100.53"));
+        assert!(!none(&tailnet, &claims, &state(&[], tailnet.to_vec())));
+        // No rule sends it anything, or one sends more than was pinned.
+        assert!(none(&one, &[], &plain));
+        for wider in [".", ".example.com", ".example.org", ".co.uk", "corp"] {
+            let more = [first[0].clone(), rule(&[wider], "198.51.100.53")];
+            assert!(none(&one, &more, &plain), "{wider}");
+        }
+        // A registry name is not the VPN's, though its rule claims it.
+        let registry = [kept(&["co.uk"])];
+        let claimed = [rule(&[".co.uk"], "198.51.100.53")];
+        assert!(none(&registry, &claimed, &state(&[], registry.to_vec())));
+        // The map holds the domain, a name in it or one above it.
+        for ours in ["corp.example.com", "db.corp.example.com", "example.com"] {
+            assert!(none(&one, first, &state(&[ours], one.to_vec())), "{ours}");
+        }
+        assert!(!none(&one, first, &state(&["example.org"], one.to_vec())));
+        // The session's own names, once the server assigned them.
+        let assigned = state(&[], one.to_vec());
+        assigned.set_profile_names(vec!["db.corp.example.com".into()]);
+        assert!(none(&one, first, &assigned));
+        // A third VPN claims a name in it.
+        let third = OtherVpn {
+            index: 8,
+            interface: "wg1".into(),
+            reachable: None,
+            domains: vec!["lab.corp.example.com".into()],
+            ..vpn("wg1", &[], &[])
+        };
+        let two = [one[0].clone(), third];
+        assert!(none(&two, first, &state(&[], two.to_vec())));
+        // Blocked, or without DNS servers of its own.
+        let mut silent = one.clone();
+        silent[0].reachable.as_mut().unwrap().resolvers.clear();
+        assert!(none(&silent, first, &state(&[], silent.to_vec())));
+        silent[0].reachable = None;
+        assert!(none(&silent, first, &state(&[], silent.to_vec())));
     }
 
     #[test]

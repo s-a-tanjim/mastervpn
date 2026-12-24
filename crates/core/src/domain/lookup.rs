@@ -192,6 +192,11 @@ impl LookupRoutes {
             .flat_map(|(_, names)| names)
     }
 
+    /// Every name wired to a resolver, this network's included.
+    pub fn wired_names(&self) -> impl Iterator<Item = &DomainPattern> {
+        self.assigned.iter().flat_map(|(_, names)| names)
+    }
+
     /// Every lookup follows its traffic.
     pub fn is_empty(&self) -> bool {
         self.fallback.is_none() && self.assigned.iter().all(|(_, names)| names.is_empty())

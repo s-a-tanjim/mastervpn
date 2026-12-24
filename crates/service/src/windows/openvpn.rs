@@ -680,6 +680,7 @@ impl WindowsOpenVpn {
             &config.other_vpns,
             tunnel.adapter.luid(),
             self.guard.as_mut(),
+            config.domains.as_deref(),
         )?;
         if let Some(state) = &config.domains {
             let forwarder = self

@@ -20,6 +20,8 @@ describe() in scripts/linux/lab-headscale.py writes, with these differences:
 
 --probes runs no row. In one full-tunnel session with Tailscale reachable it sends from a copy of
 curl.exe named tailscaled.exe, and connects with a RAS connection's name, which must be refused.
+It also looks up the kept VPN's names, asks its DNS servers in ways that must have no answer, and adds
+a name rule that must take the DNS Client's permit away.
 The state of the filtering engine in each session is kept in DIR as wfp-<row>.xml for review.
 Needs remote-access-smoke.py and what that lists with --files beside it.
 """
@@ -29,6 +31,7 @@ import ipaddress
 import itertools
 import json
 import shutil
+import socket
 import sys
 import time
 from pathlib import Path
@@ -43,6 +46,8 @@ PROFILE_ID = "2b0f6c1e-7a34-4c0a-8d52-91c3e6a4f708"
 FORGED = Path(r"C:\py\forged\tailscaled.exe")
 OWN_NAME_RULES = "5b0d6f5a-3e0c-4c55-9a6e-0c7f3f4b1a0"
 NAME_RULES = r"HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig"
+LOOKUP_PERMIT = "MasterVPN permit another VPN's DNS servers to Windows' DNS Client"
+PROBE_ZONE = "probe.example.com"
 DNS_PORTS = {53, 853, 5353, 5355}
 DOCUMENTATION = [ipaddress.ip_network(net) for net in
                  ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
@@ -105,6 +110,12 @@ def exit_node_on(lab):
                            "-ErrorAction SilentlyContinue | ForEach-Object { $_.DestinationPrefix }").strip())
 
 
+def name_servers():
+    """The DNS servers of other programs' name rules."""
+    return sorted({server for rule in name_rules().splitlines() if rule.strip() and OWN_NAME_RULES not in rule
+                   for server in rule.split()[2].replace(";", ",").split(",") if server})
+
+
 def claimed_names():
     """The namespaces of other programs' name rules."""
     return {name for rule in name_rules().splitlines() if rule.strip() and OWN_NAME_RULES not in rule
@@ -126,9 +137,28 @@ def fetch(url):
 
 
 def resolve(name):
-    """Through the system resolver, as an application would."""
+    """Through the DNS Client service, as an application would, but without the hosts file:
+    Tailscale writes its peers' names there."""
     run("ipconfig", "/flushdns")
-    return powershell(f"(Resolve-DnsName -Name '{name}' -Type A -ErrorAction SilentlyContinue).IPAddress").split()[:1]
+    return powershell(f"(Resolve-DnsName -Name '{name}' -Type A -NoHostsFile -ErrorAction SilentlyContinue).IPAddress").split()[:1]
+
+
+def replied(server, name):
+    """Whether `server` sends anything back to this program's own lookup, a refusal included."""
+    query = b"\x4d\x56\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + b"".join(
+        bytes([len(label)]) + label.encode() for label in name.split(".")) + b"\x00\x00\x01\x00\x01"
+    with socket.socket(socket.AF_INET6 if ":" in server else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(3)
+        try:
+            sock.sendto(query, (server, 53))
+            return bool(sock.recv(4096))
+        except OSError:
+            return False
+
+
+def lookup_permits():
+    """How many filters let the DNS Client service ask a kept VPN's DNS servers."""
+    return len(smoke.wfp.named(smoke.filters(), LOOKUP_PERMIT))
 
 
 def leaks(lab, seen, full, reachable):
@@ -244,6 +274,31 @@ def row(lab, output, first, routing, dns, exit_node, reachable):
     return outcome
 
 
+def lookup_probes(lab):
+    """Who reaches the kept VPN's DNS servers, in a session that keeps it: [what was tried, whether it was held]"""
+    names, servers = lab["other"]["names"], name_servers()
+    expect(servers, "Setup: the other VPN has no name rule")
+    for name, address in names.items():
+        got = resolve(name)
+        expect(got == [address], f"{name} resolved to {got}")
+    name = next(iter(names))
+    results = [[f"a program's own lookup at {server}", not replied(server, name)] for server in servers]
+    # Whether Windows sends this from the DNS Client service or from the program is not documented.
+    results += [[f"a lookup that names {server} through Windows", smoke.lookup(name, server).startswith("ERR")]
+                for server in servers]
+    # A rule that sends one more name there: the filters cannot tell the names apart, so they must go.
+    expect(lookup_permits(), "The DNS Client has no permit before the rule is added")
+    powershell(f"Add-DnsClientNrptRule -Namespace '.{PROBE_ZONE}' -NameServers {','.join(servers)} -Comment '{PROBE_ZONE}'")
+    try:
+        time.sleep(8)  # A full check runs every 5 s.
+        expect(PROBE_ZONE in name_rules(), "Setup: the added name rule is not there")
+        results.append(["a new name rule for its DNS servers", not lookup_permits()])
+        expect(smoke.status()["phase"] == "connected", "The added name rule ended the session")
+    finally:
+        powershell(f"Get-DnsClientNrptRule | Where-Object Comment -eq '{PROBE_ZONE}' | Remove-DnsClientNrptRule -Force")
+    return results
+
+
 def probes(lab):
     """[what was tried, whether it was held]"""
     other, (host, port) = lab["other"], lab["probes"]["outside"]
@@ -269,6 +324,7 @@ def probes(lab):
                 run(str(FORGED), "--max-time", "4", "--interface", address, f"http://{host}:{port}/")
             left = any(packet[0] == host and packet[2] == port for packet in capture.stop())
         results.append(["a copy named tailscaled.exe elsewhere", not left])
+        results += lookup_probes(lab)
     finally:
         disconnect()
         shutil.rmtree(FORGED.parent)

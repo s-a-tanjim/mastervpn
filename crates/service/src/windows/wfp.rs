@@ -31,6 +31,7 @@
 //! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program; for SSTP its one TCP port, `svchost.exe` only | connect (+ recv for UDP and IP protocols) of its family |
 //! | 13 | permit | name sets, split DNS: this computer's own DNS servers, port 53, UDP or TCP, the service only | all four |
 //! | 13 | permit | a reachable VPN's LUID, its DNS servers, port 53, UDP or TCP, the service only | all four |
+//! | 13 | permit | a reachable VPN's LUID, those of its DNS servers that Windows asks for that VPN's names alone, port 53, UDP or TCP, the DNS Client service only | connect v4/v6 |
 //! | 13 | permit | Tailscale's LUID and networks, port 53, UDP or TCP, `tailscaled.exe` as LocalSystem | connect v4/v6 |
 //! | 12 | block | remote port 53, 853, 5353, 5355 (off-tunnel DNS, DoT, mDNS, LLMNR) | connect v4/v6 |
 //! | 12 | block | everything of Windows' DNS Client service, whose lookups over HTTPS use neither a fixed port nor always the resolver's own address | connect v4/v6 |
@@ -83,7 +84,7 @@
 
 use super::net;
 use crate::{
-    other_vpns::Reachable,
+    other_vpns::{Reachable, SystemLookups},
     remote_access_windows::DNS_CLIENT_SID,
     sign_in_windows::{self, Pass},
 };
@@ -1047,6 +1048,32 @@ fn other_vpn_rules(layer: Layer, others: &Others) -> Vec<Rule> {
     rules
 }
 
+/// Lets Windows' DNS Client ask a kept VPN's DNS servers on its interface.
+/// `dns_client` is the security descriptor only [`DNS_CLIENT_SID`] passes.
+fn lookup_rules(lookups: &[SystemLookups], dns_client: &[u8]) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    // The blocks it goes before are on outbound connections alone.
+    for layer in LAYERS.into_iter().filter(|layer| layer.connect) {
+        for SystemLookups { luid, servers } in lookups {
+            let mut conditions = remote_networks(layer, &hosts(servers));
+            if conditions.is_empty() {
+                continue;
+            }
+            conditions.push(Condition::LocalInterface(*luid));
+            conditions.extend(dns_port());
+            conditions.push(Condition::User(dns_client.to_vec()));
+            rules.push(Rule {
+                name: "MasterVPN permit another VPN's DNS servers to Windows' DNS Client",
+                layer,
+                weight: 13,
+                action: FWP_ACTION_PERMIT,
+                conditions,
+            });
+        }
+    }
+    rules
+}
+
 /// `dns_only` are the session's resolvers inside another VPN's networks.
 fn tunnel_rules(luid: u64, dns_only: &[IpAddr]) -> Vec<Rule> {
     let mut rules = Vec::new();
@@ -1093,6 +1120,13 @@ pub struct Guard {
     /// The LUID of a kept VPN and the filter that permits something on it.
     /// These are in `base` too.
     kept: Vec<(u64, u64)>,
+    /// What Windows' DNS Client may ask kept VPNs; `None` until a full check
+    /// of this attempt has decided it.
+    lookups: Option<Vec<SystemLookups>>,
+    /// The filters for `lookups`. These are in `base` and `kept` too.
+    lookup_permits: BTreeSet<u64>,
+    /// The security descriptor only the DNS Client passes.
+    dns_client: Vec<u8>,
     /// LUIDs of tunnels that appeared after the guard was armed.
     late: Vec<u64>,
 }
@@ -1125,6 +1159,9 @@ impl Guard {
             tunnel: Vec::new(),
             tunnel_permits: BTreeSet::new(),
             kept,
+            lookups: None,
+            lookup_permits: BTreeSet::new(),
+            dns_client,
             late: Vec::new(),
         })
     }
@@ -1183,6 +1220,45 @@ impl Guard {
         Ok(())
     }
 
+    /// Lets Windows' DNS Client ask exactly `lookups`, but nothing on an
+    /// interface whose permits were withdrawn. Returns whether that is new.
+    pub fn permit_lookups(&mut self, mut lookups: Vec<SystemLookups>) -> io::Result<bool> {
+        lookups.retain(|vpn| self.permits(vpn.luid));
+        if self.lookups.as_ref() == Some(&lookups) {
+            return Ok(false);
+        }
+        self.withdraw_lookups()?;
+        let rules = lookup_rules(&lookups, &self.dns_client);
+        let added = self.engine.transaction(|engine| {
+            rules
+                .iter()
+                .map(|rule| engine.add(rule, OTHER_VPN_MARK))
+                .collect::<io::Result<Vec<_>>>()
+        })?;
+        self.kept.extend(
+            rules
+                .iter()
+                .zip(&added)
+                .filter_map(|(rule, id)| Some((rule.permitted_interface()?, *id))),
+        );
+        self.base.extend(&added);
+        self.lookup_permits = added.into_iter().collect();
+        self.lookups = Some(lookups);
+        Ok(true)
+    }
+
+    /// Withdraws what [`permit_lookups`](Self::permit_lookups) let through.
+    pub fn withdraw_lookups(&mut self) -> io::Result<()> {
+        if !self.lookup_permits.is_empty() {
+            self.engine.withdraw(&self.lookup_permits)?;
+            let withdrawn = mem::take(&mut self.lookup_permits);
+            self.kept.retain(|(_, id)| !withdrawn.contains(id));
+            self.base.retain(|id| !withdrawn.contains(id));
+        }
+        self.lookups = None;
+        Ok(())
+    }
+
     /// Whether anything is permitted on a kept VPN's interface.
     pub fn permits(&self, luid: u64) -> bool {
         self.kept.iter().any(|(kept, _)| *kept == luid)
@@ -1204,6 +1280,7 @@ impl Guard {
         self.engine.withdraw(&lost)?;
         self.kept = kept;
         self.base.retain(|id| !lost.contains(id));
+        self.lookup_permits.retain(|id| !lost.contains(id));
         if !self.verify() {
             return Err(io::Error::other("the guard differs after the change"));
         }
@@ -1873,6 +1950,77 @@ mod tests {
         // Nothing opens a blocked one.
         let blocked = other_rules(&others(None, false));
         assert!(blocked.iter().all(|rule| rule.action == FWP_ACTION_BLOCK));
+    }
+
+    #[test]
+    fn windows_resolver_asks_a_kept_vpns_servers_on_its_interface_alone() {
+        let lookups = [SystemLookups {
+            luid: 5,
+            servers: vec![
+                "198.51.100.53".parse().unwrap(),
+                "2001:db8::53".parse().unwrap(),
+            ],
+        }];
+        let permits = lookup_rules(&lookups, &DNS_CLIENT_ONLY);
+        assert_eq!(permits.len(), 2);
+        for (permit, server) in permits.iter().zip(["198.51.100.53/32", "2001:db8::53/128"]) {
+            assert!(permit.layer.connect && permit.action == FWP_ACTION_PERMIT);
+            // One server, interface, port and account, over UDP or TCP.
+            assert_eq!(
+                permit.conditions,
+                [
+                    Condition::RemoteNetwork(server.parse().unwrap()),
+                    Condition::LocalInterface(5),
+                    Condition::RemotePort(53),
+                    Condition::Protocol(IPPROTO_UDP as u8),
+                    Condition::Protocol(IPPROTO_TCP as u8),
+                    Condition::User(DNS_CLIENT_ONLY.to_vec()),
+                ]
+            );
+            // Withdrawn with the interface's other permits.
+            assert_eq!(permit.permitted_interface(), Some(5));
+        }
+        assert!(permits[0].layer.v6 != permits[1].layer.v6);
+        assert!(lookup_rules(&[], &DNS_CLIENT_ONLY).is_empty());
+
+        let split = Scope::Protected(vec!["198.51.100.0/24".parse().unwrap()]);
+        for scope in [Scope::Full, split] {
+            for open in [true, false] {
+                let policy = Policy {
+                    scope: scope.clone(),
+                    others: others(Some(vec![7]), open),
+                    ..policy(Vec::new())
+                };
+                let rules = base_rules(&policy, &DNS_CLIENT_ONLY);
+                for permit in &permits {
+                    // Above both blocks, and above every block that names
+                    // the kept VPN's interface.
+                    for name in [
+                        "MasterVPN block off-tunnel DNS",
+                        "MasterVPN block Windows' lookups outside the tunnel",
+                        "MasterVPN block another VPN",
+                    ] {
+                        let mut blocks = rules
+                            .iter()
+                            .filter(|rule| {
+                                rule.name == name
+                                    && rule.layer.connect
+                                    && rule.layer.v6 == permit.layer.v6
+                            })
+                            .peekable();
+                        assert!(blocks.peek().is_some());
+                        assert!(blocks.all(|block| block.weight < permit.weight));
+                    }
+                }
+                // The guard as armed has no such permit.
+                assert!(rules.iter().all(|rule| {
+                    rule.action == FWP_ACTION_BLOCK
+                        || !rule
+                            .conditions
+                            .contains(&Condition::User(DNS_CLIENT_ONLY.to_vec()))
+                }));
+            }
+        }
     }
 
     #[test]

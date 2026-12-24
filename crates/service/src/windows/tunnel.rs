@@ -384,7 +384,12 @@ impl WindowsTunnel {
 
     fn check_others(&mut self, config: &Configuration) -> Result<(), FailureCode> {
         let adapter = self.adapter.as_ref().ok_or(FailureCode::EngineFailed)?;
-        other_vpns::check(&config.other_vpns, adapter.luid(), self.guard.as_mut())
+        other_vpns::check(
+            &config.other_vpns,
+            adapter.luid(),
+            self.guard.as_mut(),
+            config.domains.as_deref(),
+        )
     }
 
     /// `Ok(None)` until the first handshake.

@@ -6,7 +6,9 @@
 //! A more specific rule wins. Two for the same name have no documented
 //! winner, and each outcome is safe: with ours the forwarder answers; with
 //! neither the tunnel's DNS server does, which is the forwarder; with theirs
-//! the guard blocks the query, since it is not the service's.
+//! Windows asks the other VPN's servers itself, which the guard permits only
+//! while no name but that VPN's goes there
+//! ([`system_lookups`](crate::other_vpns::system_lookups)).
 //!
 //! A web sign-in's window has a rule of its own, for its sites alone, before
 //! the tunnel exists.

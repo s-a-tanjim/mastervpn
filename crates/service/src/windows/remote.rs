@@ -655,7 +655,12 @@ impl WindowsRemote {
 
     fn check_others(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
         let link = self.link.as_ref().ok_or(FailureCode::EngineFailed)?;
-        other_vpns::check(&config.other_vpns, link.luid, self.guard.as_mut())
+        other_vpns::check(
+            &config.other_vpns,
+            link.luid,
+            self.guard.as_mut(),
+            self.domains.as_deref(),
+        )
     }
 
     /// The guard, and the routes on the connection's interface.

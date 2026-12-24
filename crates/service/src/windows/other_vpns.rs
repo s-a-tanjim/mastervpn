@@ -6,7 +6,13 @@ use super::{
     registry::Key,
     wfp::{self, Guard, OtherTunnel, Others},
 };
-use crate::other_vpns::{LinkNames, OtherVpn, OtherVpns, Present, Refused, changed, lost, pin};
+use crate::{
+    names::state::DomainState,
+    other_vpns::{
+        LinkNames, OtherVpn, OtherVpns, Present, Refused, SystemLookups, changed, lost, pin,
+        system_lookups,
+    },
+};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
@@ -16,7 +22,7 @@ use mastervpn_core::{
     },
 };
 use mastervpn_ipc::network_devices;
-use std::{collections::BTreeMap, io, path::Path};
+use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
 /// Tailscale's service.
@@ -61,6 +67,14 @@ impl Seen {
             })
             .collect()
     }
+
+    /// Every DNS server an adapter lists.
+    fn servers(&self) -> Vec<IpAddr> {
+        self.adapters
+            .iter()
+            .flat_map(|(adapter, _)| adapter.dns.iter().copied())
+            .collect()
+    }
 }
 
 /// Takes the permits of kept VPNs whose adapter is not among `present` out of
@@ -83,12 +97,32 @@ fn withdraw(
     })
 }
 
-/// While only the guard is held: withdraws what [`check`] would. Adapters that
-/// cannot be read count as gone.
-pub(super) fn recheck(others: &OtherVpns, guard: Option<&mut Guard>) -> Result<(), FailureCode> {
+/// Without a session that [`check`] watches, Windows' own resolver asks kept
+/// VPNs nothing.
+fn withdraw_lookups(guard: Option<&mut Guard>) -> Result<(), FailureCode> {
+    guard
+        .map_or(Ok(()), Guard::withdraw_lookups)
+        .map_err(unguarded)
+}
+
+fn unguarded(error: io::Error) -> FailureCode {
+    crate::log_error!(
+        "guard",
+        "What Windows' resolver may ask other VPNs could not be changed: {error}"
+    );
+    FailureCode::ProtectionLost
+}
+
+/// While only the guard is held: withdraws what [`check`] would, and what only
+/// it permits. Adapters that cannot be read count as gone.
+pub(super) fn recheck(
+    others: &OtherVpns,
+    mut guard: Option<&mut Guard>,
+) -> Result<(), FailureCode> {
     if guard.is_none() || others.pinned().is_none() {
         return Ok(());
     }
+    withdraw_lookups(guard.as_deref_mut())?;
     let present = Seen::read().map(|seen| seen.present());
     let present = present.unwrap_or_else(|error| {
         unread(error);
@@ -169,8 +203,12 @@ fn unread(error: io::Error) -> FailureCode {
 /// Refuses an attempt beside a VPN that takes everything or software that
 /// answers every name, before its server is looked up, and pins the other
 /// VPNs once per connection. On a retry, permits of `guard` whose VPN is gone
-/// are withdrawn first.
-pub(super) fn pin_found(others: &OtherVpns, guard: Option<&mut Guard>) -> Result<(), FailureCode> {
+/// are withdrawn first, and those only [`check`] gives.
+pub(super) fn pin_found(
+    others: &OtherVpns,
+    mut guard: Option<&mut Guard>,
+) -> Result<(), FailureCode> {
+    withdraw_lookups(guard.as_deref_mut())?;
     let seen = Seen::read().map_err(unread)?;
     withdraw(others, &seen.present(), guard)?;
     let snapshot = read(seen, None).map_err(unread)?;
@@ -285,20 +323,32 @@ fn tailscaled() -> io::Result<Option<Vec<u8>>> {
 /// anything else. Then reports what differs from the pinned VPNs, and blocks
 /// tunnels that were not there: nothing new is reachable until the next connection. A conflict
 /// that would refuse Connect fails the session. `link` is
-/// the session's own interface.
+/// the session's own interface, `state` its names: Windows' own resolver may
+/// ask a kept VPN directly only while no other name can go that way.
 pub(super) fn check(
     others: &OtherVpns,
     link: NET_LUID_LH,
     mut guard: Option<&mut Guard>,
+    state: Option<&DomainState>,
 ) -> Result<(), FailureCode> {
     let Some(pinned) = others.pinned() else {
         return Ok(());
     };
     let seen = Seen::read().map_err(unread)?;
     withdraw(others, &seen.present(), guard.as_deref_mut())?;
+    let listed = seen.servers();
     // SAFETY: reading the integer view of the LUID union.
     let snapshot = read(seen, Some(unsafe { link.Value })).map_err(unread)?;
     let conflict = windows::conflict(&snapshot.found, &snapshot.rules);
+    if let Some(guard) = guard.as_deref_mut() {
+        let lookups = match state {
+            Some(state) if conflict.is_none() => {
+                system_lookups(pinned, &snapshot.rules, &listed, state)
+            }
+            _ => Vec::new(),
+        };
+        permit_lookups(pinned, guard, lookups)?;
+    }
     let found: Vec<_> = snapshot.found.into_iter().map(|found| found.vpn).collect();
     let mut different = changed(pinned, &found);
     // An index can be given to another interface, and a permit once withdrawn
@@ -326,6 +376,33 @@ pub(super) fn check(
         })?;
     }
     conflict.map_or(Ok(()), |conflict| Err(conflict.into()))
+}
+
+/// Lets Windows' own resolver ask kept VPNs exactly `lookups`, and logs what
+/// it may not ask when that is new.
+fn permit_lookups(
+    pinned: &[OtherVpn],
+    guard: &mut Guard,
+    lookups: Vec<SystemLookups>,
+) -> Result<(), FailureCode> {
+    let open: Vec<u64> = lookups.iter().map(|vpn| vpn.luid).collect();
+    if !guard.permit_lookups(lookups).map_err(unguarded)? {
+        return Ok(());
+    }
+    for vpn in pinned {
+        let asked = vpn
+            .reachable
+            .as_ref()
+            .is_some_and(|kept| !kept.resolvers.is_empty());
+        if asked && !open.contains(&vpn.luid) {
+            crate::log_info!(
+                "dns",
+                "Windows may not ask the DNS servers of {} itself: other names could reach them.",
+                vpn.interface
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

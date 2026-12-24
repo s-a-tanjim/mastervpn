@@ -231,6 +231,13 @@ pub(crate) struct LearnedRoutes {
     pub direct: Vec<IpAddr>,
 }
 
+/// Whether `name` is `domain`, which is in lower case, or below it.
+fn lies_in(name: &str, domain: &str) -> bool {
+    name.to_ascii_lowercase()
+        .strip_suffix(domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
 impl DomainState {
     /// `carriable` is known up front for WireGuard; OpenVPN sets it once the
     /// server assigns tunnel addresses.
@@ -491,11 +498,7 @@ impl DomainState {
         {
             return false;
         }
-        let within = |name: &str| {
-            let name = name.to_ascii_lowercase();
-            name.strip_suffix(domain)
-                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
-        };
+        let within = |name: &str| lies_in(name, domain);
         let automatic = self
             .automatic
             .read()
@@ -790,6 +793,34 @@ impl DomainState {
             return None;
         }
         self.other_vpns.get()?.resolvers_for(name)
+    }
+
+    /// Whether every name under `domain` (normalized) is asked of the reachable
+    /// VPN on `index` alone: none is on the user's map, the session's own or
+    /// claimed by a third VPN.
+    #[cfg(any(windows, test))]
+    pub fn left_to_other_vpn(&self, domain: &str, index: u32) -> bool {
+        let within = |name: &str| lies_in(name, domain);
+        // No hostname has this label, so no pattern names it.
+        self.other_vpn_servers(&format!("_.{domain}"))
+            .is_some_and(|(owner, servers)| owner == index && !servers.is_empty())
+            && !self
+                .rules
+                .tunnel()
+                .iter()
+                .chain(self.rules.direct())
+                .chain(self.lookup.routes.wired_names())
+                .chain(
+                    self.automatic
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .vpn(),
+                )
+                .any(|pattern| within(pattern.name()))
+            && !self
+                .other_vpns
+                .get()
+                .is_some_and(|others| others.claimed_beside(index, within))
     }
 
     /// Until the tunnel's addresses are known nothing can be carried, so
