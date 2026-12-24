@@ -243,6 +243,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // First: pf forgot every rule at a reboot, and a pass left by a
         // crashed run must not outlive it.
         super::lockdown::start(directory.clone()).await;
+        // Before anything is answered. Each OpenConnect attempt does it again
+        // and refuses to start if it fails, so here the service goes on.
+        if let Err(error) = remote::end_left_helpers().await {
+            crate::log_error!("service", "An OpenConnect helper could not be ended: {error}");
+        }
         let journal = Journal::in_directory(&directory);
         let (protocol, manager) = recover(&journal, &directory).await?;
         // OpenVPN is offered only when its engine loads; the controller and
@@ -338,7 +343,7 @@ controller.networks.changes = Some(crate::changes::NetworkCounter::start());
     })
 }
 
-/// "Restore networking": stops a charon and removes the L2TP service a
+/// "Restore networking": stops a charon and an OpenConnect helper, and removes the L2TP service a
 /// session left, then removes the MasterVPN pf anchors, the endpoint routes
 /// and DNS entry, the journal and the lockdown setting. For administrators
 /// and the uninstaller, with the daemon stopped; touches nothing else.

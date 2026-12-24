@@ -27,6 +27,12 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub(crate) mod openconnect;
+
+/// Whether AnyConnect, GlobalProtect and Fortinet are offered here. A profile
+/// is refused on its own account too, by `unsupported_on` in the core crate.
+pub(crate) const OPENCONNECT: bool = false;
+
 /// The bundled charon (strongSwan, GPLv2, a separate program).
 pub(crate) const CHARON: &str = "/Library/PrivilegedHelperTools/mastervpn-charon";
 /// The updown hook that reports the virtual addresses and DNS servers.
@@ -84,8 +90,8 @@ pub(crate) struct Transport {
     pub gre: Vec<IpAddr>,
 }
 
-/// The guard's transport to the server. `port` is SSTP's; the others have
-/// fixed ones.
+/// The guard's transport to the server. `port` is that of a protocol over TLS;
+/// the others have fixed ones.
 pub(crate) fn transport(
     protocol: RemoteProtocol,
     server: IpAddr,
@@ -121,16 +127,17 @@ pub(crate) fn transport(
                 ..Default::default()
             }
         }
-        RemoteProtocol::Sstp => Transport {
+        // OpenConnect without DTLS, which the bundled helper does not build.
+        RemoteProtocol::Sstp
+        | RemoteProtocol::AnyConnect
+        | RemoteProtocol::GlobalProtect
+        | RemoteProtocol::Fortinet => Transport {
             tcp: vec![SocketAddr::new(
                 ipv4()?,
                 port.ok_or(FailureCode::UnsupportedConfiguration)?,
             )],
             ..Default::default()
         },
-        RemoteProtocol::AnyConnect | RemoteProtocol::GlobalProtect | RemoteProtocol::Fortinet => {
-            return Err(FailureCode::UnsupportedConfiguration);
-        }
     })
 }
 
@@ -839,19 +846,23 @@ mod tests {
                 ..Default::default()
             }
         );
-        assert_eq!(
-            transport(RemoteProtocol::Sstp, server, Some(8443)).unwrap(),
-            Transport {
-                tcp: vec!["192.0.2.1:8443".parse().unwrap()],
-                ..Default::default()
-            }
-        );
-        assert!(transport(RemoteProtocol::Sstp, server, None).is_err());
         for protocol in [
-            RemoteProtocol::L2tp,
-            RemoteProtocol::Pptp,
             RemoteProtocol::Sstp,
+            RemoteProtocol::AnyConnect,
+            RemoteProtocol::GlobalProtect,
+            RemoteProtocol::Fortinet,
         ] {
+            assert_eq!(
+                transport(protocol, server, Some(8443)).unwrap(),
+                Transport {
+                    tcp: vec!["192.0.2.1:8443".parse().unwrap()],
+                    ..Default::default()
+                }
+            );
+            assert!(transport(protocol, server, None).is_err());
+            assert!(transport(protocol, "2001:db8::1".parse().unwrap(), Some(443)).is_err());
+        }
+        for protocol in [RemoteProtocol::L2tp, RemoteProtocol::Pptp] {
             assert!(transport(protocol, "2001:db8::1".parse().unwrap(), Some(443)).is_err());
         }
         assert!(transport(RemoteProtocol::Ikev2, "2001:db8::1".parse().unwrap(), None).is_ok());

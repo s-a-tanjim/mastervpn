@@ -107,7 +107,6 @@ impl Guard {
 
     /// [`Self::arm`] for an engine whose unprivileged helper runs as `user`
     /// and alone connects to the policy's TCP servers.
-    #[allow(dead_code, reason = "the OpenConnect engine will arm with it")]
     pub(super) async fn arm_for_user(
         policy: &Policy,
         user: &'static str,
