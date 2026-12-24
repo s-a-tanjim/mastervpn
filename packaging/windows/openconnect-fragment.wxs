@@ -97,7 +97,10 @@
                   ExeCommand="&quot;[System64Folder]sc.exe&quot; sdset $(var.Service) $(var.ServiceSddl)" />
 
     <!-- The first start gives the account a user profile, which Windows keeps
-         when the service goes. It holds nothing of ours. -->
+         when the service goes. It holds nothing of ours. Once the helper has
+         run, Windows keeps the profile loaded until it restarts: this step then
+         fails and the profile stays. It is removed if the helper has not run
+         since Windows started. -->
     <CustomAction Id="OpenConnectRemoveProfile" Directory="OpenConnectDir" Execute="deferred" Impersonate="no" Return="ignore"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -NonInteractive -Command &quot;Get-CimInstance Win32_UserProfile -Filter 'SID=''$(var.ServiceSid)''' | Remove-CimInstance&quot;" />
 

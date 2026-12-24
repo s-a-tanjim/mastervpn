@@ -320,6 +320,18 @@ class Installer(unittest.TestCase):
         self.assertRegex(installer.offer_fault(status(installer.OFFERED), True), r"with the .* lacks AnyConnect \(no reason given\), Fortinet")
         self.assertRegex(installer.offer_fault(status(everything), False), "without the .* lacks nothing, and offers besides AnyConnect, Fortinet")
 
+    def test_a_profile_may_stay_only_while_loaded_and_closed_to_others(self):
+        closed = f"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{installer.HELPER_SID})(A;OICI;0x1200a9;;;S-1-15-3-1)"
+        self.assertIsNone(installer.profile_fault(f"True\r\n{closed}\r\n"))
+        for state in (f"False\r\n{closed}", f"\r\n{closed}", "Get-CimInstance : Access denied", ""):
+            with self.subTest(state=state):
+                self.assertIn("not loaded", installer.profile_fault(state))
+        for other in ("BU", "WD", "S-1-5-80-1", *(installer.WRITERS - {"SY", "BA"})):
+            with self.subTest(other=other):
+                self.assertIn(f"changed by ['{other}']", installer.profile_fault(f"True\n{closed}(A;OICI;0x1301bf;;;{other})"))
+        with self.assertRaises(installer.Failure):
+            installer.profile_fault("True\nGet-Acl : Cannot find path")
+
     def test_the_service_agrees(self):
         service = (HERE.parents[1] / "crates/service/src/windows/service.rs").read_text()
         offered = set(re.findall(r"Protocol::(\w+)", re.search(r"available: vec!\[(.*?)\]", service, re.DOTALL)[1]))

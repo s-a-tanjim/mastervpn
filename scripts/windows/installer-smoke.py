@@ -9,6 +9,8 @@ up and its lab files in place, and two MSIs of different versions:
 Every installed MasterVPN is uninstalled first. The steps run in order and stop at the first
 failure; the run ends with --new installed. A third package, --new with a higher version and its
 own product and package codes, stands in for the next release. Prints one PASS or FAIL per step.
+Whether an uninstall removes the OpenConnect helper's user profile shows only in clean-start of a run
+right after a restart of Windows, with --new still installed: this script does not restart it.
 Needs remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
@@ -173,7 +175,7 @@ def installed_as(version):
 
 
 def removed():
-    """Nothing of MasterVPN is left, and the network is as before."""
+    """Nothing of MasterVPN is left, and the network is as before. Returns a note on what Windows itself keeps, or None."""
     expect(not products(), f"still installed: {products()}")
     expect(service() is None, f"the service remains: {service()}")
     expect(not session_flag(), "SessionActive remains")
@@ -188,6 +190,7 @@ def removed():
     data = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN")
     if data.exists():
         print(f"    kept: {sorted(path.name for path in data.iterdir())}")
+    return "helper's profile left: loaded until restart" if helper_profile() else None
 
 
 # What every build offers, and what one with the OpenConnect helper adds.
@@ -204,6 +207,8 @@ QUERY_CONFIG, CHANGE_CONFIG, QUERY_STATUS, START, STOP, WRITE_DAC = 0x1, 0x2, 0x
 # SYSTEM, Administrators, TrustedInstaller; and who may have which rights besides them.
 WRITERS = {"SY", "BA", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
 READING = {"0x1200a9", "GXGR", "GRGX", "FRFX", "FXFR", "FR", "FX", "GR", "GX"}
+# Who may write to the user profile of the helper's account.
+PROFILE_WRITERS = {"SY", "BA", HELPER_SID}
 
 
 def allowed(sddl):
@@ -220,10 +225,10 @@ def service_access(sddl):
     return {trustee: set(re.findall("..", rights)) for trustee, _, rights in allowed(sddl)}
 
 
-def other_writers(sddl):
-    """Trustees that may do more than read and run a file or directory, without WRITERS. CREATOR OWNER counts only for
+def other_writers(sddl, writers=WRITERS):
+    """Trustees that may do more than read and run a file or directory, without `writers`. CREATOR OWNER counts only for
     what is made inside."""
-    return sorted({trustee for trustee, flags, rights in allowed(sddl) if trustee not in WRITERS and rights not in READING
+    return sorted({trustee for trustee, flags, rights in allowed(sddl) if trustee not in writers and rights not in READING
                    and not (trustee == "CO" and "IO" in flags)})
 
 
@@ -235,6 +240,16 @@ def helper_profile():
             return True
     except OSError:
         return False
+
+
+def profile_fault(state):
+    """What is wrong with a helper's profile that an uninstall left, or None. `state`: whether it is loaded, then its
+    folder's SDDL. Once the helper has run, Windows keeps the profile loaded, and so in place, until it restarts."""
+    loaded, _, sddl = state.strip().partition("\n")
+    if loaded.strip() != "True":
+        return "its account's user profile, which is not loaded"
+    writers = other_writers(sddl, PROFILE_WRITERS)
+    return f"its account's user profile, which can be changed by {writers}" if writers else None
 
 
 def helper_directory():
@@ -337,7 +352,10 @@ def openconnect_left():
     """What an uninstall left of the helper."""
     left = [] if "1060" in smoke.run("sc", "query", HELPER) else [f"the service {HELPER}"]
     if helper_profile():
-        left.append("its account's user profile")
+        fault = profile_fault(smoke.powershell(f"""$p = Get-CimInstance Win32_UserProfile -Filter "SID='{HELPER_SID}'"
+"$($p.Loaded)"
+(Get-Acl -LiteralPath $p.LocalPath).Sddl"""))
+        left += [fault] if fault else []
     files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"), PRODUCT, "service", "openconnect")
     return left + ([str(files)] if files.exists() else [])
 
@@ -401,7 +419,7 @@ def main():
         except RuntimeError as error:
             print(f"    the installed service did not disconnect: {error}")
         uninstall("clean-start")
-        removed()
+        return removed()
 
     def fresh_install():
         install(old, "install-old")
@@ -451,7 +469,7 @@ def main():
                 answering()
             connected_full(protocol)
             uninstall(f"uninstall-{protocol}")
-            removed()
+            return removed()
         return step
 
     def final_install():
@@ -471,8 +489,8 @@ def main():
     for label, step in steps:
         print(f"== {label}", flush=True)
         try:
-            step()
-            print(f"PASS {label}", flush=True)
+            note = step()
+            print(f"PASS {label}" + (f" ({note})" if note else ""), flush=True)
         except (Failure, RuntimeError, OSError, KeyError, ValueError) as error:
             print(f"FAIL {label}: {error}", flush=True)
             failed = label
