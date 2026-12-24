@@ -2481,6 +2481,7 @@ fn other_vpn(
         index,
         luid: 0,
         guid: String::new(),
+        generation: None,
         interface: interface.into(),
         program,
         reachable: reachable.map(|(networks, resolvers)| crate::other_vpns::Reachable {
@@ -2812,6 +2813,7 @@ fn the_largest_guard_can_be_listed_and_released() {
             index: u32::MAX - n,
             luid: 0,
             guid: String::new(),
+            generation: None,
             interface: format!("interface-{n:05}"),
             program: OtherVpnProgram::Tailscale,
             reachable: (n < MAX_ALLOWED as u32).then(|| Reachable {

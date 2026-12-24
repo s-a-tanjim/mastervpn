@@ -87,8 +87,10 @@ pub(crate) fn interface_addresses() -> Vec<(std::net::IpAddr, u8)> {
 /// The filters go whatever the state of the data directory, and every step is
 /// tried even after one failed.
 pub fn restore_networking() -> std::io::Result<()> {
-    // First: a connection keeps its phonebook open.
-    let hung_up = remote::hang_up();
+    // First: a connection keeps its phonebook open. It ends in any case, but
+    // after its permits.
+    let withdrawn = or_no_engine(wfp::revoke_left(true));
+    let hung_up = withdrawn.and(remote::hang_up());
     // Only what is certainly the service's is cleaned up. Something foreign
     // that cannot be moved holds nothing of ours, so it is no failure here.
     let (ours, settled) = match store::inspect() {
@@ -142,9 +144,13 @@ pub fn restore_networking() -> std::io::Result<()> {
 }
 
 fn remove_session_filters() -> std::io::Result<()> {
-    match wfp::remove_owned() {
-        // RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base
-        // Filtering Engine no session filter exists; they never persist.
+    or_no_engine(wfp::remove_owned())
+}
+
+/// RPC_S_SERVER_UNAVAILABLE / ERROR_SERVICE_NOT_ACTIVE: without the Base
+/// Filtering Engine no session filter exists; they never persist.
+fn or_no_engine(removed: std::io::Result<()>) -> std::io::Result<()> {
+    match removed {
         Err(error) if matches!(error.raw_os_error(), Some(1722 | 1062)) => Ok(()),
         result => result,
     }

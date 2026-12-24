@@ -8,7 +8,7 @@ use super::{
     guard::Guard,
     net,
 };
-use crate::other_vpns::{LinkNames, OtherVpn, OtherVpns, changed, pin};
+use crate::other_vpns::{LinkNames, OtherVpn, OtherVpns, Tunnel, changed, lost_tunnels, pin};
 use mastervpn_core::{
     connection::model::FailureCode,
     other_vpn::{
@@ -118,10 +118,52 @@ fn unread(error: io::Error) -> FailureCode {
     FailureCode::PolicyVerificationFailed
 }
 
+/// Takes the passes of kept VPNs whose interface is not among `present` out of
+/// the guard. One that comes back is reachable from the next Connect.
+async fn withdraw(
+    others: &OtherVpns,
+    present: &[Tunnel],
+    guard: Option<&mut Guard>,
+) -> Result<(), FailureCode> {
+    let (Some(pinned), Some(guard)) = (others.pinned(), guard) else {
+        return Ok(());
+    };
+    let lost = lost_tunnels(pinned, present);
+    guard.withdraw(&lost).await.map_err(|error| {
+        crate::log_error!(
+            "guard",
+            "A VPN that is gone could not be taken out of the guard: {error}"
+        );
+        FailureCode::ProtectionLost
+    })
+}
+
+/// While only the guard is held: withdraws what [`check`] would. Interfaces
+/// that cannot be read count as gone.
+pub(super) async fn recheck(
+    others: &OtherVpns,
+    guard: Option<&mut Guard>,
+) -> Result<(), FailureCode> {
+    if guard.is_none() || others.pinned().is_none() {
+        return Ok(());
+    }
+    let present = net::tunnels().unwrap_or_else(|error| {
+        unread(error);
+        Vec::new()
+    });
+    withdraw(others, &present, guard).await
+}
+
 /// Refuses an attempt beside a VPN that takes the Internet or answers every
 /// name, before its server is looked up, and pins the other VPNs once per
-/// connection.
-pub(super) async fn pin_found(others: &OtherVpns) -> Result<(), FailureCode> {
+/// connection. On a retry, passes of `guard` whose VPN is gone are withdrawn
+/// first.
+pub(super) async fn pin_found(
+    others: &OtherVpns,
+    guard: Option<&mut Guard>,
+) -> Result<(), FailureCode> {
+    let present = net::tunnels().map_err(unread)?;
+    withdraw(others, &present, guard).await?;
     let found = detect(&[]).await.map_err(unread)?;
     let resolvers = resolvers(&[]).map_err(unread)?;
     if let Some(conflict) = macos::conflict(&found, &resolvers) {
@@ -141,32 +183,68 @@ pub(super) async fn pin_found(others: &OtherVpns) -> Result<(), FailureCode> {
             }
         })
         .collect();
-    others.pin(pin(others.allowed(), found, &names)?);
+    let mut pinned = pin(others.allowed(), found, &names)?;
+    for vpn in &mut pinned {
+        // Read before the routes: an interface made since is not pinned with
+        // another's networks, but lost at the next check.
+        let tunnel = present.iter().find(|now| now.interface == vpn.interface);
+        vpn.generation = tunnel.and_then(|tunnel| tunnel.generation);
+    }
+    others.pin(pinned);
     others.log_pinned();
     Ok(())
 }
 
-/// What the guard holds for the pinned VPNs.
-pub(super) fn guarded(others: &OtherVpns) -> Vec<OtherVpn> {
-    others.pinned().unwrap_or_default().to_vec()
+/// What the guard holds for the pinned VPNs. One that went away since it was
+/// pinned is only blocked.
+pub(super) fn guarded(others: &OtherVpns) -> Result<Vec<OtherVpn>, FailureCode> {
+    let mut pinned = others.pinned().unwrap_or_default().to_vec();
+    if pinned.is_empty() {
+        return Ok(pinned);
+    }
+    let lost = lost_tunnels(&pinned, &net::tunnels().map_err(unread)?);
+    for vpn in &mut pinned {
+        if lost.contains(&vpn.interface) {
+            vpn.reachable = None;
+        }
+    }
+    Ok(pinned)
 }
 
-/// Reports what differs from the pinned VPNs, and blocks tunnels that were
-/// not there: nothing new is reachable until the next connection. A conflict
-/// that would refuse Connect fails the session. `links` are
-/// the session's own interfaces.
+/// Withdraws the passes of kept VPNs whose interface is gone or another, before
+/// anything else. Then reports what differs from the pinned VPNs, and blocks
+/// tunnels that were not there: nothing new is reachable until the next
+/// connection. A conflict that would refuse Connect fails the session. `links`
+/// are the session's own interfaces.
 pub(super) async fn check(
     others: &OtherVpns,
     links: &[String],
-    guard: Option<&mut Guard>,
+    mut guard: Option<&mut Guard>,
 ) -> Result<(), FailureCode> {
     let Some(pinned) = others.pinned() else {
         return Ok(());
     };
+    let present = net::tunnels().map_err(unread)?;
+    withdraw(others, &present, guard.as_deref_mut()).await?;
     let found = detect(links).await.map_err(unread)?;
     let conflict = macos::conflict(&found, &resolvers(links).map_err(unread)?);
-    others.set_changed(changed(pinned, &found));
+    let mut different = changed(pinned, &found);
+    // A pass once withdrawn stays so.
+    different.extend(
+        pinned
+            .iter()
+            .filter(|vpn| {
+                vpn.reachable.is_some()
+                    && guard
+                        .as_ref()
+                        .is_some_and(|guard| !guard.permits(&vpn.interface))
+            })
+            .map(|vpn| vpn.interface.clone()),
+    );
+    others.set_changed(different);
     if let Some(guard) = guard {
+        // One with the name of a pinned VPN is blocked already: the rules match
+        // the name, and that VPN's passes are gone.
         let new = found
             .into_iter()
             .filter(|vpn| !pinned.iter().any(|known| known.interface == vpn.interface))
@@ -174,6 +252,7 @@ pub(super) async fn check(
                 index: vpn.index,
                 luid: 0,
                 guid: String::new(),
+                generation: None,
                 interface: vpn.interface,
                 program: vpn.program,
                 reachable: None,

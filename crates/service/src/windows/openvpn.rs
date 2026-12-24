@@ -24,9 +24,9 @@
 //!    module creates and configures the Wintun adapter (addresses, MTU,
 //!    metric, routes, DNS), permits it in the guard and lends the started
 //!    session to the engine. Connected is reported only after a fresh check.
-//! 5. `CancelAndReconcile`: join the engine, end the session, close the
-//!    adapter (Windows removes its addresses and routes), withdraw the tunnel
-//!    permit, and release the guard only on an explicit Disconnect.
+//! 5. `CancelAndReconcile`: withdraw the tunnel permit, join the engine, end
+//!    the session, close the adapter (Windows removes its addresses and
+//!    routes), and release the guard only on an explicit Disconnect.
 //!
 //! A dynamic (CRV1) challenge, as on Linux and macOS: the asking handle is
 //! joined with its challenge kept, the tunnel is removed under the retained
@@ -55,6 +55,7 @@ use super::{
 use crate::{
     executor::Depth,
     held_sign_in::{Attempt, Held},
+    interface_end,
     latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
     openvpn_server::attempt_limit,
@@ -878,10 +879,9 @@ impl WindowsOpenVpn {
         // A kept challenge goes with any cleanup.
         self.pending = None;
         // Before the guard its filters are beside.
-        sign_in::close_window(&mut self.window).await?;
-        // Join the engine before its session ends and its adapter closes.
-        self.engine = None;
-        self.tunnel = None;
+        let closed = sign_in::close_window(&mut self.window).await;
+        interface_end::end(self).await?;
+        closed?;
         if let Some(dns) = &self.dns {
             dns.confirm_gone()?;
             self.dns = None;
@@ -889,9 +889,6 @@ impl WindowsOpenVpn {
         // Learned direct routes are on the physical interface.
         names::remove_owned(&self.directory)?;
         self.bound = None;
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel()?;
-        }
         if release_protection {
             // Without a guard object (a restarted service), only filters remain.
             super::lockdown::release_session(self.guard.take())?;
@@ -912,6 +909,19 @@ impl WindowsOpenVpn {
             journal.clear()?;
         }
         super::store::set_session_flag(false)
+    }
+}
+
+impl interface_end::Engine for WindowsOpenVpn {
+    fn withdraw_permits(&mut self) -> std::io::Result<()> {
+        self.guard.as_mut().map_or(Ok(()), Guard::revoke_tunnel)
+    }
+
+    async fn remove_interface(&mut self) -> std::io::Result<()> {
+        // Join the engine before its session ends and its adapter closes.
+        self.engine = None;
+        self.tunnel = None;
+        Ok(())
     }
 }
 

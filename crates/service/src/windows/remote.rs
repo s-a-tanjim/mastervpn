@@ -30,9 +30,9 @@
 //!    servers, else the server's; none reachable fails as `dnsMissing`),
 //!    route the user's selection over it with the server's own address
 //!    carved out, permit the interface in the guard, and check.
-//! 5. `CancelAndReconcile`: hang up, wait for RAS to release the connection,
-//!    delete the phonebook and its key, remove the hosts pin, withdraw the
-//!    tunnel permit, and release the guard only on an explicit Disconnect.
+//! 5. `CancelAndReconcile`: withdraw the tunnel permit, hang up, wait for RAS
+//!    to release the connection, delete the phonebook and its key, remove the
+//!    hosts pin, and release the guard only on an explicit Disconnect.
 //!
 //! A connection found at service start (`RasEnumConnectionsW`, by this
 //! service's phonebook) is recovered like retained filters: Disconnect hangs
@@ -51,6 +51,7 @@ use super::{
 use crate::{
     executor::Depth,
     held_sign_in::{Attempt, Held},
+    interface_end,
     latency::Probe,
     names::{forwarder::Forwarder, state::DomainState},
     openconnect_session::{check_sign_in, sign_in_request},
@@ -397,7 +398,7 @@ impl WindowsRemote {
             return Err(FailureCode::ProtectionLost);
         }
         // Every attempt dials from a fresh phonebook.
-        self.remove_connection().await.map_err(|error| {
+        interface_end::end(self).await.map_err(|error| {
             crate::log_error!("engine", "Removing the previous attempt failed: {error}");
             FailureCode::CleanupIncomplete
         })?;
@@ -696,7 +697,12 @@ impl WindowsRemote {
     /// and unlike a changed route table it is retried. So a failed route
     /// check waits briefly for RAS's own answer; otherwise it stands. A guard
     /// that fails its check is reported at once.
-    async fn verify_connected(&self, cancel: &watch::Receiver<bool>) -> Result<(), FailureCode> {
+    ///
+    /// The session ends either way, so the permits on the interface go first.
+    async fn verify_connected(
+        &mut self,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<(), FailureCode> {
         const GRACE: Duration = Duration::from_secs(6);
         let Err(error) = self.verify_host() else {
             return Ok(());
@@ -704,6 +710,14 @@ impl WindowsRemote {
         if error != FailureCode::PolicyVerificationFailed {
             return Err(error);
         }
+        let guard = self.guard.as_mut().ok_or(FailureCode::ProtectionLost)?;
+        guard.revoke_tunnel().map_err(|error| {
+            crate::log_error!(
+                "guard",
+                "The tunnel's permits could not be withdrawn: {error}"
+            );
+            FailureCode::ProtectionLost
+        })?;
         let deadline = tokio::time::Instant::now() + GRACE;
         while tokio::time::Instant::now() < deadline && !*cancel.borrow() {
             if !self.progress()? {
@@ -807,10 +821,56 @@ impl WindowsRemote {
         }
     }
 
+    /// Remove owned connection resources; keep the guard unless told to release.
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        // Before the guard its filters are beside.
+        let closed = sign_in::close_window(&mut self.window).await;
+        interface_end::end(self).await?;
+        closed?;
+        if let Some(dns) = &self.dns {
+            dns.confirm_gone()?;
+            self.dns = None;
+        }
+        // Learned direct routes are on the physical interface.
+        names::remove_owned(&self.directory)?;
+        if release_protection {
+            // Without a guard object (a restarted service), only filters remain.
+            super::lockdown::release_session(self.guard.take())?;
+            self.forget_session()?;
+            return Ok(ProtectionState::Off);
+        }
+        if self.guard.is_some() || wfp::retained().unwrap_or(true) {
+            return Ok(ProtectionState::Blocking);
+        }
+        self.forget_session()?;
+        Ok(ProtectionState::Off)
+    }
+
+    fn forget_session(&mut self) -> std::io::Result<()> {
+        self.domains = None;
+        self.server = None;
+        self.target = None;
+        if let Some(journal) = &self.journal {
+            journal.clear()?;
+        }
+        super::store::set_session_flag(false)
+    }
+}
+
+impl interface_end::Engine for WindowsRemote {
+    fn withdraw_permits(&mut self) -> std::io::Result<()> {
+        match self.guard.as_mut() {
+            Some(guard) => guard.revoke_tunnel(),
+            // Windows' own connection outlived an earlier run, with its permit.
+            None if dialled() => wfp::revoke_left(true),
+            None => Ok(()),
+        }
+    }
+
     /// Ends the helper and removes its adapter; hangs up this session's
     /// connection and any other from the private phonebook, waits until RAS has released them, then deletes the
     /// phonebook, its pre-shared key and the hosts pin.
-    async fn remove_connection(&mut self) -> std::io::Result<()> {
+    async fn remove_interface(&mut self) -> std::io::Result<()> {
         self.link = None;
         // Kept after an error, so that cleanup tries again.
         if let Some(connection) = &mut self.connection {
@@ -843,45 +903,6 @@ impl WindowsRemote {
         }
         ras::delete_phonebook(&self.phonebook)?;
         ras::unpin_hosts()
-    }
-
-    /// Remove owned connection resources; keep the guard unless told to release.
-    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
-        // Before the guard its filters are beside.
-        sign_in::close_window(&mut self.window).await?;
-        // Before anything that can fail: Windows may give the interface's
-        // LUID to the next connection.
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel()?;
-        }
-        self.remove_connection().await?;
-        if let Some(dns) = &self.dns {
-            dns.confirm_gone()?;
-            self.dns = None;
-        }
-        // Learned direct routes are on the physical interface.
-        names::remove_owned(&self.directory)?;
-        if release_protection {
-            // Without a guard object (a restarted service), only filters remain.
-            super::lockdown::release_session(self.guard.take())?;
-            self.forget_session()?;
-            return Ok(ProtectionState::Off);
-        }
-        if self.guard.is_some() || wfp::retained().unwrap_or(true) {
-            return Ok(ProtectionState::Blocking);
-        }
-        self.forget_session()?;
-        Ok(ProtectionState::Off)
-    }
-
-    fn forget_session(&mut self) -> std::io::Result<()> {
-        self.domains = None;
-        self.server = None;
-        self.target = None;
-        if let Some(journal) = &self.journal {
-            journal.clear()?;
-        }
-        super::store::set_session_flag(false)
     }
 }
 

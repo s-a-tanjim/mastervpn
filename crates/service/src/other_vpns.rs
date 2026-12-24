@@ -38,6 +38,10 @@ pub(crate) struct OtherVpn {
     /// elsewhere.
     #[serde(skip)]
     pub guid: String,
+    /// What macOS counted when it made the interface: a later one can get both
+    /// its name and its index. `None` before macOS 14, and elsewhere.
+    #[serde(skip)]
+    pub generation: Option<u64>,
     pub interface: String,
     pub program: OtherVpnProgram,
     /// `None`: nothing leaves through it.
@@ -169,6 +173,7 @@ pub(crate) fn pin(
                 index: vpn.index,
                 luid: 0,
                 guid: String::new(),
+                generation: None,
                 interface: vpn.interface,
                 program: vpn.program,
                 reachable,
@@ -223,6 +228,34 @@ pub(crate) fn lost(pinned: &[OtherVpn], present: &[Present]) -> Vec<u64> {
                 })
         })
         .map(|vpn| vpn.luid)
+        .collect()
+}
+
+/// A tunnel interface as macOS lists it now, with routes or without.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tunnel {
+    pub interface: String,
+    pub index: u32,
+    pub generation: Option<u64>,
+}
+
+/// The names of kept VPNs whose interface is not among `present` as it was
+/// pinned. pf knows an interface by its name, which another may have by now,
+/// so nothing may stay passed on it.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn lost_tunnels(pinned: &[OtherVpn], present: &[Tunnel]) -> BTreeSet<String> {
+    pinned
+        .iter()
+        .filter(|vpn| {
+            vpn.reachable.is_some()
+                && !present.iter().any(|now| {
+                    now.interface == vpn.interface
+                        && now.index == vpn.index
+                        && now.generation == vpn.generation
+                })
+        })
+        .map(|vpn| vpn.interface.clone())
         .collect()
 }
 
@@ -489,6 +522,7 @@ mod tests {
             index: 7,
             luid: 0,
             guid: String::new(),
+            generation: None,
             interface: interface.into(),
             program: OtherVpnProgram::Unknown,
             reachable: Some(Reachable {
@@ -762,5 +796,70 @@ mod tests {
             ..kept
         };
         assert!(lost(&[blocked], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_kept_vpn_is_lost_unless_its_own_interface_has_its_name() {
+        let kept = OtherVpn {
+            generation: Some(40),
+            ..vpn("utun6", &["198.51.100.0/24"], &[])
+        };
+        let tunnel = |interface: &str, index, generation| Tunnel {
+            interface: interface.into(),
+            index,
+            generation,
+        };
+        let own = tunnel("utun6", 7, Some(40));
+        for (what, present, gone) in [
+            ("present", vec![own.clone()], false),
+            (
+                "present beside a new one",
+                vec![tunnel("utun7", 8, Some(41)), own.clone()],
+                false,
+            ),
+            ("gone", vec![], true),
+            (
+                "gone beside a new one",
+                vec![tunnel("utun7", 8, Some(41))],
+                true,
+            ),
+            (
+                "its name on another",
+                vec![tunnel("utun6", 8, Some(41))],
+                true,
+            ),
+            (
+                "its name and index on another",
+                vec![tunnel("utun6", 7, Some(42))],
+                true,
+            ),
+            (
+                "its index under another name",
+                vec![tunnel("utun7", 7, Some(40))],
+                true,
+            ),
+            (
+                "its generation unread",
+                vec![tunnel("utun6", 7, None)],
+                true,
+            ),
+        ] {
+            let lost = lost_tunnels(std::slice::from_ref(&kept), &present);
+            assert_eq!(lost.contains("utun6"), gone, "{what}");
+            assert_eq!(lost.len(), usize::from(gone), "{what}");
+        }
+        // Before macOS 14 name and index are all there is.
+        let old = OtherVpn {
+            generation: None,
+            ..kept.clone()
+        };
+        assert!(lost_tunnels(std::slice::from_ref(&old), &[tunnel("utun6", 7, None)]).is_empty());
+        assert!(!lost_tunnels(&[old], &[tunnel("utun6", 8, None)]).is_empty());
+        // A blocked one has no pass to lose.
+        let blocked = OtherVpn {
+            reachable: None,
+            ..kept
+        };
+        assert!(lost_tunnels(&[blocked], &[]).is_empty());
     }
 }

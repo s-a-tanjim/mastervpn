@@ -18,8 +18,8 @@ use super::{
     store::write_private,
 };
 use crate::guard_macos::{
-    Anchor, SIGN_IN_TABLE, evaluates_anchor, family, hosts_with_state, normalise, render,
-    sign_in::Passes, without_tunnel, write_basic_rules, write_bonjour_rules,
+    Anchor, SIGN_IN_TABLE, evaluates_anchor, family, hosts_with_state, normalise, passed_links,
+    render, sign_in::Passes, without_tunnels, write_basic_rules, write_bonjour_rules,
 };
 pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
 use crate::names::{
@@ -156,13 +156,18 @@ impl Guard {
         Ok(guard)
     }
 
-    async fn load(&mut self) -> io::Result<()> {
-        let ordinary = Anchor {
+    /// The session's anchor without a sign-in window.
+    fn ordinary(&self) -> Anchor<'_> {
+        Anchor {
             policy: &self.policy,
             user: self.user,
             tunnels: &self.tunnels,
             sign_in: false,
-        };
+        }
+    }
+
+    async fn load(&mut self) -> io::Result<()> {
+        let ordinary = self.ordinary();
         let rules = self.directory.join(RULES_FILE);
         replace_file(&rules, &render(ordinary))?;
         if self.sign_in.is_some() {
@@ -348,6 +353,41 @@ impl Guard {
         self.load().await
     }
 
+    /// Whether anything passes on another VPN's link.
+    pub(super) fn permits(&self, interface: &str) -> bool {
+        self.policy
+            .others
+            .iter()
+            .any(|vpn| vpn.interface == interface && vpn.reachable.is_some())
+    }
+
+    /// Takes the passes on other VPNs' `links` out for the rest of the session
+    /// and reads back that they are gone. The links stay blocked, so nothing
+    /// passes on one that gets such a name. After a failure the next call tries
+    /// again.
+    pub(super) async fn withdraw(&mut self, links: &BTreeSet<String>) -> io::Result<()> {
+        let others = self.policy.others.clone();
+        let hosts = hosts_with_state(&render(self.ordinary()));
+        if !self.policy.close(links) {
+            return Ok(());
+        }
+        let closed = match self.load().await {
+            Ok(()) if passed_links(&self.loaded).is_disjoint(links) && self.verify().await => {
+                Ok(())
+            }
+            Ok(()) => Err(io::Error::other("the guard differs after the change")),
+            Err(error) => Err(error),
+        };
+        if closed.is_err() {
+            self.policy.others = others;
+            return closed;
+        }
+        // Root's lookups of those VPNs' DNS servers kept a state on any link.
+        let kept = hosts_with_state(&render(self.ordinary()));
+        end_host_states(hosts.difference(&kept)).await;
+        Ok(())
+    }
+
     /// Before a link is closed: pf matches it by name, and the next program
     /// that asks for a tunnel may be given the same one. After a failure the
     /// link is still permitted, and the next call tries again.
@@ -429,20 +469,29 @@ pub(super) async fn reload_ordinary(directory: &Path) -> io::Result<()> {
 }
 
 /// Takes what a stopped daemon let through out of the guard it left: an open
-/// sign-in window, and the tunnel's passes. Its utun went with it, and the
-/// number is free for another VPN.
-pub(super) async fn revoke_left_tunnel(directory: &Path) -> io::Result<()> {
+/// sign-in window, and the passes on the tunnel and on other VPNs' links. Its
+/// utun went with it and nobody watched theirs: each number may be another's.
+pub(super) async fn revoke_left(directory: &Path) -> io::Result<()> {
     let window = if directory.join(SIGN_IN_FILE).try_exists().unwrap_or(true) {
         super::sign_in::end_left(directory).await
     } else {
         Ok(())
     };
     let path = directory.join(RULES_FILE);
-    let (rules, links) = without_tunnel(&std::fs::read_to_string(&path)?);
-    if !links.is_empty() {
+    let left = std::fs::read_to_string(&path)?;
+    let (rules, links) = without_tunnels(&left);
+    if !passed_links(&left).is_empty() {
         replace_file(&path, &rules)?;
         load_file(&path).await?;
+        let shown = run(PFCTL, &["-a", ANCHOR, "-sr"]).await?;
+        if !shown.success
+            || shown.stdout.trim().is_empty()
+            || !passed_links(&shown.stdout).is_empty()
+        {
+            return Err(io::Error::other("the guard differs after the change"));
+        }
         end_link_states(&links).await;
+        end_host_states(hosts_with_state(&left).difference(&hosts_with_state(&rules))).await;
     }
     window
 }
@@ -455,10 +504,10 @@ async fn end_link_states(links: &BTreeSet<String>) {
     }
 }
 
-/// Ends the states to the servers that `rules` let out, whichever rule made
-/// them: pf on a Mac ends states by address only.
-async fn end_host_states(rules: &str) {
-    for host in hosts_with_state(rules) {
+/// Ends the states to `hosts`, whichever rule made them: pf on a Mac ends
+/// states by address only.
+async fn end_host_states(hosts: impl IntoIterator<Item = &IpAddr>) {
+    for host in hosts {
         let anywhere = if host.is_ipv4() { "0.0.0.0/0" } else { "::/0" };
         log_left_states(run(PFCTL, &["-k", anywhere, "-k", &host.to_string()]).await);
     }
@@ -525,7 +574,7 @@ pub(super) async fn remove_owned(directory: &Path) -> io::Result<()> {
     }
     let rules = directory.join(RULES_FILE);
     if let Ok(rules) = std::fs::read_to_string(&rules) {
-        end_host_states(&rules).await;
+        end_host_states(&hosts_with_state(&rules)).await;
     }
     return_pf_reference(&directory.join(TOKEN_FILE)).await;
     let _ = std::fs::remove_file(rules);

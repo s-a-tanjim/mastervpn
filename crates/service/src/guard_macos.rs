@@ -4,7 +4,7 @@
 //!
 //! NOT YET RUN on a Mac: the tunnel address rules and the state bound to the
 //! tunnel, see [`write_tunnel_rules`]; the stateless passes outside it, see
-//! [`render`]; and what is taken from a saved anchor, see [`without_tunnel`]
+//! [`render`]; and what is taken from a saved anchor, see [`without_tunnels`]
 //! and [`hosts_with_state`].
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use crate::names::darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE};
@@ -56,6 +56,20 @@ pub(crate) struct Policy {
     /// The session's resolvers inside another VPN's networks, known once the
     /// tunnel is up: only DNS reaches them through it.
     pub dns_only: Vec<IpAddr>,
+}
+
+impl Policy {
+    /// Takes the passes of other VPNs' `links` away for good; what blocks them
+    /// stays. Whether there were any.
+    pub(crate) fn close(&mut self, links: &BTreeSet<String>) -> bool {
+        let mut closed = false;
+        for vpn in &mut self.others {
+            if links.contains(&vpn.interface) {
+                closed |= vpn.reachable.take().is_some();
+            }
+        }
+        closed
+    }
 }
 
 /// The forwarder's tables: tunnel-ruled addresses are blocked off the tunnel,
@@ -241,23 +255,40 @@ fn write_tunnel_rules(rules: &mut String, tunnels: &[Tunnel], dns_only: &[IpAddr
     }
 }
 
-/// An anchor's text without the passes on the session's own links, and those
-/// links: for a guard that a stopped daemon left, whose utun is gone while its
-/// number may already be another VPN's.
-pub(crate) fn without_tunnel(text: &str) -> (String, BTreeSet<String>) {
-    let mut links = BTreeSet::new();
+/// An anchor's text without the passes on any tunnel, and the session's own
+/// links among those: for a guard that a stopped daemon left. Its utun is gone,
+/// nobody watched the other VPNs' links, and each number may already be
+/// another's.
+pub(crate) fn without_tunnels(text: &str) -> (String, BTreeSet<String>) {
+    let mut own = BTreeSet::new();
     let mut rest = String::new();
     for line in text.lines() {
-        let link = line
-            .strip_suffix(TUNNEL_STATE)
-            .and_then(|pass| pass.strip_prefix("pass out quick on "))
-            .and_then(|pass| pass.split(' ').next());
-        match link {
-            Some(link) => _ = links.insert(link.to_owned()),
+        match passed_link(line) {
+            Some(link) if line.ends_with(TUNNEL_STATE) => _ = own.insert(link.to_owned()),
+            Some(_) => {}
             None => _ = writeln!(rest, "{line}"),
         }
     }
-    (rest, links)
+    (rest, own)
+}
+
+/// The tunnel a rule passes something on, in our text and in pf's listing.
+fn passed_link(rule: &str) -> Option<&str> {
+    let mut words = rule.split_whitespace();
+    if words.next() != Some("pass") {
+        return None;
+    }
+    words.find(|word| *word == "on")?;
+    words.next().filter(|link| *link != "lo0")
+}
+
+/// The tunnels on which the listed rules pass something.
+pub(crate) fn passed_links(listing: &str) -> BTreeSet<String> {
+    listing
+        .lines()
+        .filter_map(passed_link)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The hosts an anchor's text lets out with a state on any link: servers of
@@ -486,6 +517,7 @@ mod tests {
             index: 7,
             luid: 0,
             guid: String::new(),
+            generation: None,
             interface: interface.into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: open.then(|| crate::other_vpns::Reachable {
@@ -807,6 +839,7 @@ mod tests {
             index: 7,
             luid: 0,
             guid: String::new(),
+            generation: None,
             interface: "utun6".into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(crate::other_vpns::Reachable {
@@ -850,7 +883,7 @@ mod tests {
             "2001:db8::2",
         ];
         // The tunnel is closed before a release, so none of its hosts is left.
-        let (blocking, _) = without_tunnel(&text);
+        let blocking = render(&everything(), &[]);
         assert_eq!(
             hosts_with_state(&blocking).into_iter().collect::<Vec<_>>(),
             expected.map(|host| host.parse::<IpAddr>().unwrap())
@@ -858,24 +891,85 @@ mod tests {
     }
 
     #[test]
-    fn a_left_guard_loses_its_own_tunnels_passes_and_nothing_else() {
+    fn a_left_guard_loses_the_passes_on_every_tunnel_and_nothing_else() {
         let links = [
             tunnel("utun4", &["10.8.0.2"]),
             tunnel("ppp0", &["2001:db8:8::2"]),
         ];
         let before = render(&everything(), &links);
-        let (after, closed) = without_tunnel(&before);
-        assert_eq!(closed, ["ppp0", "utun4"].map(String::from).into());
-        assert!(!after.contains("pass out quick on utun4") && !after.contains("on ppp0 all"));
-        // The other VPN's pass and every block stay, in order.
+        let (after, own) = without_tunnels(&before);
+        assert_eq!(own, ["ppp0", "utun4"].map(String::from).into());
+        assert_eq!(
+            passed_links(&before),
+            ["ppp0", "utun4", "utun6"].map(String::from).into()
+        );
+        assert!(passed_links(&after).is_empty());
+        // Every block and every other pass stay, in order.
         let kept: Vec<_> = before
             .lines()
-            .filter(|line| !line.ends_with(TUNNEL_STATE))
+            .filter(|line| !line.starts_with("pass out quick on "))
             .collect();
         assert_eq!(after.lines().collect::<Vec<_>>(), kept);
-        assert!(after.contains("pass out quick on utun6 inet to 203.0.113.0/24"));
+        assert!(after.contains("block drop out quick on utun6 all"));
+        // The states to the other VPN's DNS server are the ones to end.
+        let (before, left) = (hosts_with_state(&before), hosts_with_state(&after));
+        assert!(before.contains(&"203.0.113.53".parse().unwrap()));
+        assert!(!left.contains(&"203.0.113.53".parse().unwrap()));
         // A guard without a tunnel is as it was.
-        assert_eq!(without_tunnel(&after), (after.clone(), BTreeSet::new()));
+        assert_eq!(without_tunnels(&after), (after.clone(), BTreeSet::new()));
+    }
+
+    #[test]
+    fn a_lost_vpn_loses_its_passes_and_no_block() {
+        let lost = BTreeSet::from(["utun6".to_owned()]);
+        for user in [None, Some("_helper")] {
+            for sign_in in [false, true] {
+                for tunnels in [&[][..], &[tunnel("utun4", &["10.8.0.2"])]] {
+                    let mut policy = everything();
+                    let mut kept = policy.others[0].clone();
+                    kept.interface = "utun7".into();
+                    kept.reachable.as_mut().unwrap().resolvers.clear();
+                    policy.others.push(kept);
+                    let text = |policy: &Policy| {
+                        super::render(Anchor {
+                            policy,
+                            user,
+                            tunnels,
+                            sign_in,
+                        })
+                    };
+                    let before = text(&policy);
+                    assert!(passed_links(&before).contains("utun6"));
+                    assert!(policy.close(&lost));
+                    let after = text(&policy);
+                    let expected: Vec<_> = before
+                        .lines()
+                        .filter(|line| !line.starts_with("pass out quick on utun6 "))
+                        .collect();
+                    assert_eq!(after.lines().collect::<Vec<_>>(), expected);
+                    assert_eq!(before.lines().count(), expected.len() + 2);
+                    assert!(after.contains("block drop out quick on utun6 all"));
+                    assert!(passed_links(&after).contains("utun7"));
+                    assert!(!hosts_with_state(&after).contains(&"203.0.113.53".parse().unwrap()));
+                    // Nothing is left to close.
+                    assert!(!policy.close(&lost));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pass_on_a_tunnel_is_found_in_pfs_listing() {
+        let listing = "pass quick on lo0 all no state\n\
+             pass out quick inet proto udp from any to 192.0.2.2 port = 51820 keep state\n\
+             pass out quick on utun6 inet from any to 203.0.113.0/24 no state\n\
+             pass out quick on ppp0 all flags S/SA keep state (if-bound)\n\
+             block drop in quick on ! utun4 inet from any to 10.8.0.2\n\
+             block drop out quick on utun7 all\n";
+        assert_eq!(
+            passed_links(listing),
+            ["ppp0", "utun6"].map(String::from).into()
+        );
     }
 
     #[test]
@@ -960,7 +1054,7 @@ mod tests {
                 assert_eq!(helper.replacen(&own, "", 1), others);
                 assert_eq!(hosts_with_state(&helper), hosts_with_state(&anyone));
                 // What a restarted daemon loads still holds the user.
-                assert!(without_tunnel(&helper).0.contains(&own));
+                assert!(without_tunnels(&helper).0.contains(&own));
             }
         }
     }

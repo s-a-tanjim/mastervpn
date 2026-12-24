@@ -177,7 +177,7 @@ fn policy(config: &Request, server: IpAddr) -> Result<Policy, FailureCode> {
         names: config.domains.as_ref().map(|_| Names {
             split: config.lookup.asks_direct(),
         }),
-        others: other_vpns::guarded(&config.other_vpns),
+        others: other_vpns::guarded(&config.other_vpns)?,
         dns_only: Vec::new(),
     })
 }
@@ -337,7 +337,7 @@ impl MacRemote {
             // Disconnect (or "restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
         }
-        other_vpns::pin_found(&config.other_vpns).await?;
+        other_vpns::pin_found(&config.other_vpns, self.guard.as_mut()).await?;
         let server = self.resolve(config, cancel).await?;
         plan::transport(config.protocol(), server, config.profile.tls_port())?;
         if let Some(journal) = &self.journal {
@@ -1073,6 +1073,9 @@ impl crate::executor::Platform for MacRemote {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await?;
+            }
             return Ok(None);
         }
         self.alive()?;

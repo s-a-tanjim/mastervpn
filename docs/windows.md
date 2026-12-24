@@ -53,6 +53,8 @@ Windows' own DNS over HTTPS may use any port and a server the resolver names, so
 
 The periodic check enumerates our provider's filters and looks for every ID. WFP cannot change an added filter, only delete it, so an ID stands for its content.
 
+Windows gives a LUID out again, so the permits on the tunnel's interface are deleted, and read back as gone, before the adapter is closed or the connection hung up (`interface_end.rs`). The blocks for the tunnel's addresses stay until the next tunnel's replace them or the guard is released.
+
 The tunnel's DNS servers are read back from the interface list when they are set, and after its interface is closed no interface with its LUID may still list them; otherwise Connect or the cleanup fails. Not yet run.
 
 ## Other VPN software
@@ -155,7 +157,7 @@ CC_x86_64_pc_windows_gnu=/tmp/fakecc AR_x86_64_pc_windows_gnu=/bin/true \
 In a Windows 11 VM, WireGuard, IKEv2, L2TP and PPTP pass the [qualification](remote-access.md#qualification): leak, name-lookup, outage, `taskkill /f`, IPv6, large-download and rekey checks, IKEv2 and L2TP also behind NAT. WireGuardNT installed its driver on first use. OpenVPN connected to public servers over UDP and TCP with a clean capture. Unproven, by risk:
 
 1. Endpoint routing loop: full tunnel assumes WireGuardNT keeps its socket on the physical route; otherwise add endpoint host routes. The lab server is on the client's own network, which does not show it.
-2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters ([`boot-smoke.py`](../scripts/windows/boot-smoke.py), not yet run).
+2. WFP: full packet captures (the lab checks an echo page and the name-lookup ports); `UntilReboot` or `Dynamic`; Fast Startup keeping filters ([`boot-smoke.py`](../scripts/windows/boot-smoke.py), not yet run); the tunnel's permits gone before its adapter, with each engine.
 3. Names: learned routes across network changes (`gateway-change`, not yet run).
 4. DNS: OS DoH (`os-doh*`, not yet run with the block on the DNS Client service): whether its HTTPS sockets carry the service SID, and whether names always resolve while its lookups at the network's resolver are blocked. The lab captures ports 53, 853, 5353 and 5355 on every adapter.
 5. Pipe identity under Fast User Switching, Remote Desktop and lock screen; squatting ([`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), not yet run; it does not cover the lock screen).

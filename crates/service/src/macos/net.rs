@@ -6,9 +6,17 @@ use super::{
     store::write_private,
 };
 use crate::names::host_routes::{Listed, Step, already_gone, listed, plan};
+use crate::other_vpns::Tunnel;
 use ipnet::IpNet;
 use mastervpn_core::other_vpn::macos::{self, Uplinks, is_tunnel};
-use std::{collections::BTreeMap, io, net::IpAddr, path::Path};
+use std::{
+    collections::BTreeMap,
+    ffi::{CStr, CString},
+    io,
+    net::{IpAddr, Ipv4Addr, UdpSocket},
+    os::fd::AsRawFd,
+    path::Path,
+};
 
 /// The service ID under which DNS is published. A fixed name means a restart
 /// or "restore networking" removes exactly our entry and no one else's.
@@ -298,10 +306,81 @@ pub(super) async fn delete_host_routes(hosts: Vec<IpAddr>) -> (Vec<IpAddr>, io::
 
 /// The kernel's index for an interface name, for `IP_BOUND_IF`.
 pub(super) fn interface_index(name: &str) -> io::Result<std::num::NonZeroU32> {
-    let text = std::ffi::CString::new(name).map_err(|_| io::Error::other("bad interface name"))?;
+    let text = CString::new(name).map_err(|_| io::Error::other("bad interface name"))?;
     // SAFETY: NUL-terminated name; the call only reads it.
     let index = unsafe { libc::if_nametoindex(text.as_ptr()) };
     std::num::NonZeroU32::new(index).ok_or_else(io::Error::last_os_error)
+}
+
+/// `SIOCGIFGENERATIONID` of `bsd/sys/sockio_private.h`, since macOS 14:
+/// `_IOWR('i', 217, struct ifreq)`.
+const GENERATION: libc::c_ulong = 0xc000_0000
+    | (size_of::<libc::ifreq>() as libc::c_ulong) << 16
+    | (b'i' as libc::c_ulong) << 8
+    | 217;
+
+/// Every tunnel interface there is. The kernel gives a new one the name, and
+/// often also the index, of one that is gone, but never its generation.
+pub(super) fn tunnels() -> io::Result<Vec<Tunnel>> {
+    // Any socket will do.
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut found = Vec::new();
+    for (interface, index) in interfaces()? {
+        if !is_tunnel(&interface) {
+            continue;
+        }
+        let generation = match generation(&socket, &interface) {
+            Ok(generation) => Some(generation),
+            // It went meanwhile.
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => continue,
+            Err(_) => None,
+        };
+        found.push(Tunnel {
+            interface,
+            index,
+            generation,
+        });
+    }
+    Ok(found)
+}
+
+fn interfaces() -> io::Result<Vec<(String, u32)>> {
+    // SAFETY: no arguments; the list is checked, and freed below.
+    let list = unsafe { libc::if_nameindex() };
+    if list.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut found = Vec::new();
+    let mut entry = list;
+    // SAFETY: an entry with index 0 and no name ends the list, and every
+    // other name is NUL-terminated.
+    unsafe {
+        while (*entry).if_index != 0 && !(*entry).if_name.is_null() {
+            let name = CStr::from_ptr((*entry).if_name);
+            found.push((name.to_string_lossy().into_owned(), (*entry).if_index));
+            entry = entry.add(1);
+        }
+        libc::if_freenameindex(list);
+    }
+    Ok(found)
+}
+
+fn generation(socket: &UdpSocket, interface: &str) -> io::Result<u64> {
+    // SAFETY: a zeroed plain C struct.
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    if interface.len() >= request.ifr_name.len() {
+        return Err(io::Error::other("bad interface name"));
+    }
+    for (slot, byte) in request.ifr_name.iter_mut().zip(interface.bytes()) {
+        *slot = byte as libc::c_char;
+    }
+    // SAFETY: a live socket and the record this request reads and fills in.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), GENERATION, &mut request) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel wrote a 64-bit count at the start of the union, which
+    // is longer; it need not be aligned for one.
+    Ok(unsafe { (&raw const request.ifr_ifru).cast::<u64>().read_unaligned() })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

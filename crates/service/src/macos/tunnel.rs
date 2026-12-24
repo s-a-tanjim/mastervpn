@@ -36,7 +36,7 @@ use crate::names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState};
 use crate::{
     executor::Depth,
     liveness::{Counters, Liveness},
-    other_vpns::Yield,
+    other_vpns::{OtherVpn, Yield},
     session_config::{Session, key},
     session_journal::{Journal, Record},
 };
@@ -67,7 +67,7 @@ const HANDSHAKE_WAIT: Duration = Duration::from_secs(45);
 const HANDSHAKE_POLL: Duration = Duration::from_millis(500);
 
 impl Configuration {
-    fn policy(&self) -> Policy {
+    fn policy(&self, others: Vec<OtherVpn>) -> Policy {
         Policy {
             scope: if self.routes.is_full_tunnel() {
                 Scope::Full
@@ -90,7 +90,7 @@ impl Configuration {
             names: self.domains.as_ref().map(|state| Names {
                 split: state.lookup().asks_direct(),
             }),
-            others: other_vpns::guarded(&self.other_vpns),
+            others,
             dns_only: Vec::new(),
         }
     }
@@ -225,15 +225,17 @@ impl MacTunnel {
 
     async fn arm(&mut self, config: &Configuration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
-            let guard = Guard::arm(&config.policy(), &self.directory)
-                .await
-                .map_err(|error| match error {
-                    GuardError::Retained => FailureCode::CleanupIncomplete,
-                    GuardError::Platform(error) => {
-                        crate::log_error!("guard", "The pf guard could not be loaded: {error}");
-                        FailureCode::ProtectionLost
-                    }
-                })?;
+            let policy = config.policy(other_vpns::guarded(&config.other_vpns)?);
+            let guard =
+                Guard::arm(&policy, &self.directory)
+                    .await
+                    .map_err(|error| match error {
+                        GuardError::Retained => FailureCode::CleanupIncomplete,
+                        GuardError::Platform(error) => {
+                            crate::log_error!("guard", "The pf guard could not be loaded: {error}");
+                            FailureCode::ProtectionLost
+                        }
+                    })?;
             let guard = self.guard.insert(guard);
             if let Some(state) = &config.domains {
                 guard.attach_domains(state.clone()).await.map_err(|error| {
@@ -619,7 +621,7 @@ impl crate::executor::Platform for MacTunnel {
             Action::Prepare { profile } => {
                 async {
                     // Before any lookup: beside a conflict nothing is asked.
-                    other_vpns::pin_found(&config.other_vpns).await?;
+                    other_vpns::pin_found(&config.other_vpns, self.guard.as_mut()).await?;
                     self.resolve(config, &cancel).await?;
                     self.prepare(effect.attempt.session_id(), profile).await
                 }
@@ -652,6 +654,9 @@ impl crate::executor::Platform for MacTunnel {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await?;
+            }
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;
@@ -701,7 +706,7 @@ mod tests {
             Configuration::parse_excluding(source("192.0.2.2"), false, None, &[], None, None)
                 .unwrap();
         assert_eq!(
-            full.policy().scope == Scope::Full,
+            full.policy(Vec::new()).scope == Scope::Full,
             full.routes.is_full_tunnel()
         );
         let split = Configuration::parse_excluding(
@@ -713,8 +718,11 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(matches!(split.policy().scope, Scope::Protected(_)));
-        assert_eq!(split.policy().endpoints.len(), 1);
+        assert!(matches!(
+            split.policy(Vec::new()).scope,
+            Scope::Protected(_)
+        ));
+        assert_eq!(split.policy(Vec::new()).endpoints.len(), 1);
     }
 
     #[test]

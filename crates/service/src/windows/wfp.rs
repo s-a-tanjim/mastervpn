@@ -493,6 +493,16 @@ impl Engine {
         }
     }
 
+    /// Deletes the session guard's filters `ids` together and reads back that
+    /// they are gone.
+    fn withdraw(&self, ids: &BTreeSet<u64>) -> io::Result<()> {
+        self.transaction(|engine| ids.iter().try_for_each(|id| engine.delete(*id)))?;
+        if self.owned()?.iter().any(|id| ids.contains(id)) {
+            return Err(io::Error::other("a withdrawn permit is still there"));
+        }
+        Ok(())
+    }
+
     /// IDs of every filter of a session's guard, in every layer.
     fn owned(&self) -> io::Result<Vec<u64>> {
         self.owned_by(&SESSION, |_| true)
@@ -1078,6 +1088,8 @@ pub struct Guard {
     engine: Engine,
     base: Vec<u64>,
     tunnel: Vec<u64>,
+    /// The permits among `tunnel`.
+    tunnel_permits: BTreeSet<u64>,
     /// The LUID of a kept VPN and the filter that permits something on it.
     /// These are in `base` too.
     kept: Vec<(u64, u64)>,
@@ -1111,6 +1123,7 @@ impl Guard {
             engine,
             base,
             tunnel: Vec::new(),
+            tunnel_permits: BTreeSet::new(),
             kept,
             late: Vec::new(),
         })
@@ -1128,12 +1141,12 @@ impl Guard {
     ) -> io::Result<()> {
         // SAFETY: reading the integer view of the LUID union.
         let value = unsafe { luid.Value };
-        let arrival = arrival_rules(net::index_of(luid)?, addresses);
+        let mut rules = tunnel_rules(value, dns_only);
+        rules.extend(arrival_rules(net::index_of(luid)?, addresses));
         let old = self.tunnel.clone();
         self.tunnel = self.engine.transaction(|engine| {
-            let added = tunnel_rules(value, dns_only)
+            let added = rules
                 .iter()
-                .chain(&arrival)
                 .map(|rule| engine.add(rule, TUNNEL_MARK))
                 .collect::<io::Result<Vec<_>>>()?;
             for id in &old {
@@ -1141,6 +1154,11 @@ impl Guard {
             }
             Ok(added)
         })?;
+        self.tunnel_permits = rules
+            .iter()
+            .zip(&self.tunnel)
+            .filter_map(|(rule, id)| rule.permitted_interface().map(|_| *id))
+            .collect();
         Ok(())
     }
 
@@ -1183,25 +1201,25 @@ impl Guard {
             return Ok(());
         }
         let lost: BTreeSet<u64> = lost.into_iter().map(|(_, id)| id).collect();
-        self.engine
-            .transaction(|engine| lost.iter().try_for_each(|id| engine.delete(*id)))?;
+        self.engine.withdraw(&lost)?;
         self.kept = kept;
         self.base.retain(|id| !lost.contains(id));
-        if self.engine.owned()?.iter().any(|id| lost.contains(id)) || !self.verify() {
+        if !self.verify() {
             return Err(io::Error::other("the guard differs after the change"));
         }
         Ok(())
     }
 
-    /// Withdraw the tunnel permit (adapter gone) while keeping the blocks.
+    /// Withdraws the permits on the session's own adapter, before it goes. The
+    /// blocks that guard its addresses stay until the next adapter's replace
+    /// them, or the release: the adapter still has those addresses.
     pub fn revoke_tunnel(&mut self) -> io::Result<()> {
-        self.engine.transaction(|engine| {
-            for id in &self.tunnel {
-                engine.delete(*id)?;
-            }
-            Ok(())
-        })?;
-        self.tunnel.clear();
+        if self.tunnel_permits.is_empty() {
+            return Ok(());
+        }
+        self.engine.withdraw(&self.tunnel_permits)?;
+        let withdrawn = std::mem::take(&mut self.tunnel_permits);
+        self.tunnel.retain(|id| !withdrawn.contains(id));
         Ok(())
     }
 
@@ -1455,17 +1473,16 @@ pub fn remove_owned() -> io::Result<()> {
 
 /// Takes the permits on interfaces out of a guard that an ended service left:
 /// nobody watches those interfaces, and Windows gives their LUIDs out again.
-/// `tunnel` also takes the session's own, whose adapter went with the service.
+/// `tunnel` also takes the session's own, whose adapter went with the service
+/// or is about to go.
 pub fn revoke_left(tunnel: bool) -> io::Result<()> {
     // Not dynamic, as in `remove_owned`.
     let engine = Engine::open(Persistence::UntilReboot)?;
-    engine.transaction(|engine| {
-        let mut left = engine.marked(OTHER_VPN_MARK)?;
-        if tunnel {
-            left.extend(engine.marked(TUNNEL_MARK)?);
-        }
-        left.into_iter().try_for_each(|id| engine.delete(id))
-    })
+    let mut left = engine.marked(OTHER_VPN_MARK)?;
+    if tunnel {
+        left.extend(engine.marked(TUNNEL_MARK)?);
+    }
+    engine.withdraw(&left.into_iter().collect())
 }
 
 /// The guard as armed; without a guard object (a restarted service), that

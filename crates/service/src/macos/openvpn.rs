@@ -61,7 +61,7 @@ use crate::{
     held_sign_in::{Attempt, Held},
     names::{darwin::LISTEN, forwarder::Forwarder, state::DomainState},
     openvpn_server::attempt_limit,
-    other_vpns::Yield,
+    other_vpns::{OtherVpn, Yield},
     session_journal::{Journal, Record},
     sign_in::SignIn,
 };
@@ -101,7 +101,7 @@ pub fn load_engine() -> std::io::Result<Arc<Library>> {
 /// The guard for one session: everything off the tunnel is blocked (full
 /// tunnel) or the selected destinations are (split), except the pinned server
 /// over its own protocol.
-fn policy(config: &OpenVpnConfiguration, target: TransportTarget) -> Policy {
+fn policy(config: &OpenVpnConfiguration, target: TransportTarget, others: Vec<OtherVpn>) -> Policy {
     let server = vec![target.address()];
     let tcp = target.protocol() == TransportProtocol::Tcp;
     Policy {
@@ -130,7 +130,7 @@ fn policy(config: &OpenVpnConfiguration, target: TransportTarget) -> Policy {
         names: config.domains.as_ref().map(|state| Names {
             split: state.lookup().asks_direct(),
         }),
-        others: other_vpns::guarded(&config.other_vpns),
+        others,
         dns_only: Vec::new(),
     }
 }
@@ -241,7 +241,7 @@ impl MacOpenVpn {
             self.authentication_seen = false;
             self.pending = None;
         }
-        other_vpns::pin_found(&config.other_vpns).await?;
+        other_vpns::pin_found(&config.other_vpns, self.guard.as_mut()).await?;
         let target = config.prepare_target(clean, cancel).await?;
         if self.target.is_some_and(|pinned| pinned != target) {
             return Err(FailureCode::CleanupIncomplete);
@@ -275,15 +275,17 @@ impl MacOpenVpn {
     async fn arm(&mut self, config: &OpenVpnConfiguration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
             let target = self.target.ok_or(FailureCode::CleanupIncomplete)?;
-            let guard = Guard::arm(&policy(config, target), &self.directory)
-                .await
-                .map_err(|error| match error {
-                    GuardError::Retained => FailureCode::CleanupIncomplete,
-                    GuardError::Platform(error) => {
-                        crate::log_error!("guard", "The pf guard could not be loaded: {error}");
-                        FailureCode::ProtectionLost
-                    }
-                })?;
+            let policy = policy(config, target, other_vpns::guarded(&config.other_vpns)?);
+            let guard =
+                Guard::arm(&policy, &self.directory)
+                    .await
+                    .map_err(|error| match error {
+                        GuardError::Retained => FailureCode::CleanupIncomplete,
+                        GuardError::Platform(error) => {
+                            crate::log_error!("guard", "The pf guard could not be loaded: {error}");
+                            FailureCode::ProtectionLost
+                        }
+                    })?;
             let guard = self.guard.insert(guard);
             if let Some(state) = &config.domains {
                 guard.attach_domains(state.clone()).await.map_err(|error| {
@@ -1055,6 +1057,9 @@ impl crate::executor::Platform for MacOpenVpn {
             return Err(FailureCode::ProtectionLost);
         }
         if !connected {
+            if let Some(config) = config {
+                other_vpns::recheck(&config.other_vpns, self.guard.as_mut()).await?;
+            }
             return Ok(None);
         }
         let config = config.ok_or(FailureCode::CleanupIncomplete)?;
@@ -1180,7 +1185,7 @@ mod tests {
     fn the_guard_passes_only_the_pinned_server_over_its_protocol() {
         let full = config(&["0.0.0.0/0", "::/0"], false);
         let target = full.target().unwrap();
-        let policy = policy(&full, target);
+        let policy = policy(&full, target, Vec::new());
         assert_eq!(policy.scope, Scope::Full);
         assert!(policy.local.is_empty() && policy.block_dns);
         assert_eq!(policy.endpoints, vec![target.address()]);
@@ -1189,7 +1194,7 @@ mod tests {
         // Leaving the attached network off the tunnel carves it out of the
         // protected set, which the local permit then admits.
         let lan = config(&["0.0.0.0/0", "::/0"], true);
-        let lan_policy = super::policy(&lan, lan.target().unwrap());
+        let lan_policy = super::policy(&lan, lan.target().unwrap(), Vec::new());
         assert!(matches!(lan_policy.scope, Scope::Protected(ref protected)
             if !protected.contains(&"192.0.2.0/24".parse().unwrap())));
         assert_eq!(
@@ -1198,7 +1203,7 @@ mod tests {
         );
 
         let split = config(&["10.8.0.0/24"], false);
-        let policy = super::policy(&split, split.target().unwrap());
+        let policy = super::policy(&split, split.target().unwrap(), Vec::new());
         assert!(matches!(policy.scope, Scope::Protected(ref protected)
             if protected.contains(&"10.8.0.0/24".parse().unwrap())));
     }
@@ -1214,7 +1219,7 @@ mod tests {
         .unwrap();
         let target = tcp.target().unwrap();
         assert_eq!(target.protocol(), TransportProtocol::Tcp);
-        let policy = policy(&tcp, target);
+        let policy = policy(&tcp, target, Vec::new());
         assert!(policy.endpoints.is_empty());
         assert_eq!(policy.tcp_endpoints, vec![target.address()]);
     }

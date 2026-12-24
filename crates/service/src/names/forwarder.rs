@@ -1373,6 +1373,7 @@ mod tests {
             index: 7,
             luid: 0,
             guid: String::new(),
+            generation: None,
             interface: "wg0".into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: Some(Reachable {
@@ -2243,6 +2244,7 @@ mod tests {
             index: 7,
             luid: 0,
             guid: String::new(),
+            generation: None,
             interface: "wg0".into(),
             program: mastervpn_core::other_vpn::OtherVpnProgram::Unknown,
             reachable: None,

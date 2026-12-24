@@ -542,7 +542,7 @@ mod tests {
             &[
                 "guard::retained().await?",
                 "startup => {",
-                "guard::revoke_left_tunnel(directory).await",
+                "guard::revoke_left(directory).await",
             ],
         );
         let (_, run) = SERVICE.split_once("pub fn run()").unwrap();
@@ -555,7 +555,7 @@ mod tests {
                 "serve(controller, listener)",
             ],
         );
-        let (_, revoke) = GUARD.split_once("async fn revoke_left_tunnel(").unwrap();
+        let (_, revoke) = GUARD.split_once("async fn revoke_left(").unwrap();
         in_order(revoke, &["sign_in::end_left(directory).await"]);
     }
 }

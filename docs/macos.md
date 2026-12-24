@@ -75,7 +75,7 @@ As on [Linux](linux-controller.md#other-vpn-software) unless said here. Never ru
 - **Names:** resolver entries of its network service and `/etc/resolver` files whose servers lie in its networks. Our DNS entry claims the same names with `SupplementalMatchOrders` 1, so they reach the forwarder; mDNSResponder is not root, so its own queries to another VPN's servers are dropped.
 - **Refused at Prepare:** a link that carries the Internet (`otherVpnInternet`), and one that is the primary service or claims every name (`otherDns`). Either one appearing while connected ends the session with the same code at the next full check, guard kept.
 - **IKEv2:** the selectors leave out a reachable VPN's networks. If nothing is left, Connect is refused.
-- **While connected:** each full check blocks a link that was not there.
+- **While connected:** each full check, every 5 s and on `AF_ROUTE` messages, first takes the passes of a kept VPN whose own interface is gone out of the anchor, and verifies it. The interface is the same with the same name, index and, since macOS 14, creation count (`SIOCGIFGENERATIONID`, a private request): XNU gives a new utun the lowest free number and often the index of the one before. The name stays blocked and the session goes on, with the VPN reported as changed; it is reachable again from the next Connect. Changed networks alone are only reported. Then links that were not there are blocked. The same withdrawal runs when a retry starts, each second while one waits, and while a failed session holds the guard; a daemon that finds a killed one's guard takes out the passes on every tunnel.
 
 ## Lockdown
 
@@ -129,7 +129,7 @@ Everything so far ran only on CI runners.
 7. Split routing with protection; the mDNS passes.
 8. Names: that learned routes follow network changes. CI shows mDNSResponder using the forwarder and pf's `user 0` passing only the controller's direct queries.
 9. IKEv2, L2TP, PPTP and SSTP: see [IKEv2, L2TP, PPTP and SSTP](remote-access.md#macos).
-10. Other VPN software: detection, the pf rules and the order of DNS entries, beside Tailscale, the WireGuard app and macOS' own IKEv2 and L2TP. A PPPoE uplink: Connect with every engine, the server's route through it, an L2TP VPN over it, and no `ppp` network under **Allow local network**.
+10. Other VPN software: detection, the pf rules and the order of DNS entries, beside Tailscale, the WireGuard app and macOS' own IKEv2 and L2TP; stopping a kept one and starting another under its number. A PPPoE uplink: Connect with every engine, the server's route through it, an L2TP VPN over it, and no `ppp` network under **Allow local network**.
     Host routes: `route get` flags for a route of another program's, and what `route delete` says for a missing one.
 11. The tunnel address rule: from a second host on the LAN, packets for the tunnel's address (IPv4 and IPv6, a TCP connection open through the tunnel among them) and ARP for it get no answer, with Internet Sharing on too. The Mac still reaches its own tunnel address as it does without the guard. Open connections survive a reconnect that keeps the same `utun` number.
     No connection to a local network, a direct name or another VPN's network outlives Disconnect under lockdown, and they work without state.

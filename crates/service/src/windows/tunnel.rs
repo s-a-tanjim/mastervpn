@@ -15,9 +15,9 @@
 //! 3. `StartTunnel`: create the adapter, set keys/peers, addresses, metric,
 //!    routes and DNS, bring it up, then permit its LUID in the guard.
 //! 4. `VerifyPolicy`: wait for a handshake and check routes and the guard.
-//! 5. `CancelAndReconcile`: close the adapter (Windows removes its addresses
-//!    and routes), withdraw the tunnel permit, and release the guard only when
-//!    the state machine asks (explicit Disconnect).
+//! 5. `CancelAndReconcile`: withdraw the tunnel permit, close the adapter
+//!    (Windows removes its addresses and routes), and release the guard only
+//!    when the state machine asks (explicit Disconnect).
 //!
 //! With name rules, split DNS or blocking app DNS the forwarder
 //! ([`crate::names::forwarder`], host [`super::names`]) is the only published
@@ -38,6 +38,7 @@ use super::{
 };
 use crate::{
     executor::Depth,
+    interface_end,
     latency::Probe,
     liveness::{Counters, Liveness},
     names::{forwarder::Forwarder, state::DomainState},
@@ -253,9 +254,9 @@ impl WindowsTunnel {
         }
         let library = self.library.clone().ok_or(FailureCode::EngineFailed)?;
         // A retained adapter from a failed attempt is replaced, never reused.
-        self.stop_names();
-        self.latency = None;
-        self.adapter = None;
+        interface_end::end(self)
+            .await
+            .map_err(|_| FailureCode::CleanupIncomplete)?;
         self.liveness = Liveness::default();
         self.handshake = None;
         let adapter = Adapter::create(library, ADAPTER_NAME, &ADAPTER_GUID)
@@ -429,11 +430,8 @@ impl WindowsTunnel {
     }
 
     /// Remove owned tunnel resources; keep the guard unless told to release.
-    fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
-        self.stop_names();
-        self.latency = None;
-        // Closing the adapter removes its addresses, routes and DNS settings.
-        self.adapter = None;
+    async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        interface_end::end(self).await?;
         if let Some(dns) = &self.dns {
             dns.confirm_gone()?;
             self.dns = None;
@@ -441,9 +439,6 @@ impl WindowsTunnel {
         // Learned direct routes are on the physical interface.
         names::remove_owned(&self.directory)?;
         self.handshake = None;
-        if let Some(guard) = self.guard.as_mut() {
-            guard.revoke_tunnel()?;
-        }
         if release_protection {
             // Without a guard object (a restarted service), only filters remain.
             super::lockdown::release_session(self.guard.take())?;
@@ -465,6 +460,20 @@ impl WindowsTunnel {
             journal.clear()?;
         }
         super::store::set_session_flag(false)
+    }
+}
+
+impl interface_end::Engine for WindowsTunnel {
+    fn withdraw_permits(&mut self) -> std::io::Result<()> {
+        self.guard.as_mut().map_or(Ok(()), Guard::revoke_tunnel)
+    }
+
+    async fn remove_interface(&mut self) -> std::io::Result<()> {
+        self.stop_names();
+        self.latency = None;
+        // Closing the adapter removes its addresses, routes and DNS settings.
+        self.adapter = None;
+        Ok(())
     }
 }
 
@@ -502,7 +511,7 @@ impl crate::executor::Platform for WindowsTunnel {
         cancel: watch::Receiver<bool>,
     ) -> Event {
         if let Action::CancelAndReconcile { release_protection } = effect.action {
-            return match self.reconcile(release_protection) {
+            return match self.reconcile(release_protection).await {
                 Ok(protection) => Event::Reconciled {
                     resources_removed: true,
                     protection,
