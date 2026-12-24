@@ -2,6 +2,20 @@
  *
  * THIS FILE IS THE SPECIFICATION. The service's side is written from it.
  *
+ * What the service must hold to, first of all:
+ *   - The helper's end of the control stream must be in BLOCKING mode on Unix.
+ *     Otherwise the helper takes the first empty read for the stream's end and
+ *     exits without a status.
+ *   - Send no packets before the tunnel's REPORT, and none longer than the
+ *     INTERNAL_IP4_MTU in it.
+ *   - On macOS every packet, both ways, carries a 4-byte big-endian address
+ *     family before it, 2 or 30, as on a utun device.
+ *   - The server may assign an MTU above the one asked for. The service decides
+ *     whether to accept it; packets follow the REPORT, not the START.
+ *   - On Windows, make both pipes with their DACL, start the helper, and put it
+ *     in its job BEFORE sending START. Without the job it answers
+ *     STATUS_NOT_CONFINED.
+ *
  * 1. Two connections
  * ------------------
  *   control   a byte stream both ways, with the messages of section 2.
@@ -22,8 +36,7 @@
  *   on close) before it sends START: the helper refuses to go on without it.
  *
  *   On Unix the service starts the helper as its own user, never root, which
- *   the helper refuses. The helper's end of the control stream must be in
- *   blocking mode. Descriptors 0 to 2 are /dev/null; every descriptor above
+ *   the helper refuses. Descriptors 0 to 2 are /dev/null; every descriptor above
  *   4 is closed.
  *
  * 2. Control messages
@@ -209,7 +222,8 @@ enum status {
 	/* It wants a web sign-in that was not chosen or that only an embedded
 	 * browser can do. [signInUnsupported] */
 	STATUS_WEB_SIGN_IN_UNSUPPORTED = 12,
-	/* Another program has [::1]:29786. [signInUnsupported] */
+	/* The helper could not listen on [::1]:29786, as when another program
+	 * does. It never tries another port. [signInUnsupported] */
 	STATUS_SIGN_IN_PORT_BUSY = 13,
 	/* It wants to run a program that inspects this computer.
 	 * [unsupportedConfiguration] */

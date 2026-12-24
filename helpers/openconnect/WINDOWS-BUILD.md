@@ -1,7 +1,7 @@
 # Building for Windows
 
 **Unverified.** No Windows build of this directory has been made: `platform_windows.c`, `trust_windows.c` and the Windows
-part of `patches/0001` have never been compiled. The steps are read from openconnect 9.21's `configure.ac` and sources.
+parts of patches 0001, 0005 and 0006 have never been compiled. The steps are read from openconnect 9.21's `configure.ac` and sources.
 
 MinGW-w64 is the only toolchain upstream supports. Output: `openconnect-helper.exe` and `libopenconnect-5.dll`, side by side.
 
@@ -30,6 +30,42 @@ MinGW-w64 is the only toolchain upstream supports. Output: `openconnect-helper.e
    ```
 
    `libssp` and `libwinpthread` must be linked statically if the toolchain brings them in.
-5. **Check on Windows**, in this order: the policies of `platform_confine()` with OpenSSL and CryptoAPI in use; the packet
-   pipe with packets both ways at once for minutes; a reconnect under load; closing each pipe; `system` trust with a public
-   server, a wrong name, an IP address as host, and an authority that Windows has not fetched yet (refused).
+
+## For the Windows tester
+
+**Policies.** `platform_confine()` sets them after START, so look while a session is up. In an elevated PowerShell:
+
+```powershell
+$id = (Get-CimInstance Win32_Service -Filter "Name='MasterVPNOpenConnect'").ProcessId
+$m = Get-ProcessMitigation -Id $id
+$m.DynamicCode; $m.ImageLoad; $m.ExtensionPoint; $m.ChildProcess
+```
+
+| Set by the helper | In `Get-ProcessMitigation` |
+| --- | --- |
+| `ProhibitDynamicCode` | `DynamicCode`: `BlockDynamicCode` ON |
+| `NoRemoteImages` | `ImageLoad`: `BlockRemoteImageLoads` ON |
+| `NoLowMandatoryLabelImages` | `ImageLoad`: `BlockLowLabelImageLoads` ON |
+| `PreferSystem32Images` | `ImageLoad`: `PreferSystem32` ON |
+| `DisableExtensionPoints` | `ExtensionPoint`: `DisableExtensionPoints` ON |
+| not set: the job forbids child processes | `ChildProcess`: `DisallowChildProcessCreation` not ON |
+
+The names in the right column are from the module's documentation, not from a run.
+
+**Process Explorer**, run as administrator:
+
+- Columns "User Name" (`NT SERVICE\MasterVPNOpenConnect`), "Integrity Level", "DEP Status" and "ASLR Enabled" (both on).
+- Properties, "Job": one active process at most, kill on job close.
+- Properties, "Security": only `SeChangeNotifyPrivilege`.
+
+**Behaviour**, in this order:
+
+1. A sign-in and a session with the policies set, with `system` trust and with a pin.
+2. Packets both ways at once for minutes; a reconnect under load; closing each pipe.
+3. `system` trust with a public server, a wrong name, an IP address as host, and an authority that Windows has not fetched
+   yet (refused).
+4. Browser sign-in: `Get-NetTCPConnection -LocalPort 29786 -State Listen` shows the helper alone. A second program that
+   binds `[::1]:29786` with `SO_REUSEADDR` gets an error. With the port taken first, the helper ends with status 13. Two
+   sign-ins in a row work: the first connection may hold the port for a while.
+5. A stop during a session logs out at the server. It goes through the library's command sockets, a loopback TCP pair, which
+   the network guard must let this process have.

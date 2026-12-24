@@ -1,0 +1,32 @@
+Subject: Windows: do not share the browser sign-in's port
+
+What: the listener on [::1]:29786 takes the port for itself
+(SO_EXCLUSIVEADDRUSE) instead of setting SO_REUSEADDR, and does not listen if
+that fails.
+Why: SO_REUSEADDR means something else on Windows: any program that sets it too
+can bind the same port at the same time, before or after, and get the browser's
+request. On other systems it only allows a port whose old connections linger,
+and stays.
+Not compiled or run yet.
+---
+ hpke.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/hpke.c b/hpke.c
+index 4c067af..fb9bfb4 100644
+--- a/hpke.c
++++ b/hpke.c
+@@ -143,7 +143,13 @@ int handle_external_browser(struct openconnect_info *vpninfo)
+ 	}
+ 
+ 	int optval = 1;
++#ifdef _WIN32
++	/* Without this another program could bind the same port and get the browser's request. */
++	if (setsockopt(listen_fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (void *)&optval, sizeof(optval)))
++		goto sockerr;
++#else
+ 	(void)setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (void *)&optval, sizeof(optval));
++#endif
+ 
+ 	if (bind(listen_fd, (void *)&sin6, sizeof(sin6)) < 0)
+ 		goto sockerr;

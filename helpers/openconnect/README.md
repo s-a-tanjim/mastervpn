@@ -27,4 +27,8 @@ What the helper gives up once it has read its options:
   forbids child processes. Not set: Microsoft-signed DLLs only (libopenconnect is not) and no win32k calls (untested with
   CryptoAPI).
 
+A browser sign-in listens on `[::1]:29786`, the only port Cisco's sign-in pages use. If another program has it, the
+attempt ends with a status of its own. Any local program, and perhaps a web page, can reach it and make the sign-in fail.
+The token itself is encrypted to a key made for the attempt, which exists only in the helper's memory.
+
 Linux builds are for tests: their interface option only prefers the interface. `WINDOWS-BUILD.md` covers Windows.

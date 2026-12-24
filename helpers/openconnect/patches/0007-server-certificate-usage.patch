@@ -1,0 +1,91 @@
+Subject: OpenSSL: a public call that refuses certificates not meant
+ for TLS servers
+
+What: after openconnect_require_server_usage() a chain is checked for the
+purpose "TLS server": a certificate whose extended key usage lacks serverAuth
+is refused. One without the extension is accepted.
+Why: upstream accepts any purpose, so whoever has a client's certificate from
+the same authority, with a server's name in it, could pose as the server.
+Without the call nothing changes. A certificate that the program accepts in its
+own callback, such as a pinned one, is not affected.
+---
+ libopenconnect.map.in  |  1 +
+ library.c              | 10 ++++++++++
+ openconnect-internal.h |  1 +
+ openconnect.h          |  4 ++++
+ openssl.c              |  2 +-
+ 5 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/libopenconnect.map.in b/libopenconnect.map.in
+index b713c2b..c11c59b 100644
+--- a/libopenconnect.map.in
++++ b/libopenconnect.map.in
+@@ -136,6 +136,7 @@ OPENCONNECT_MASTERVPN {
+  global:
+ 	openconnect_disable_external_auth;
+ 	openconnect_require_modern_tls;
++	openconnect_require_server_usage;
+ 	openconnect_set_ca_pem;
+ 	openconnect_set_client_cert_pem;
+ } OPENCONNECT_5_9;
+diff --git a/library.c b/library.c
+index e5ddad3..4ef6acf 100644
+--- a/library.c
++++ b/library.c
+@@ -1329,6 +1329,16 @@ int openconnect_set_ca_pem(struct openconnect_info *vpninfo, const char *cas)
+ #endif
+ }
+ 
++int openconnect_require_server_usage(struct openconnect_info *vpninfo)
++{
++#ifdef OPENCONNECT_OPENSSL
++	vpninfo->server_usage = 1;
++	return 0;
++#else
++	return -EOPNOTSUPP;
++#endif
++}
++
+ void openconnect_disable_external_auth(struct openconnect_info *vpninfo)
+ {
+ 	vpninfo->no_external_auth = 1;
+diff --git a/openconnect-internal.h b/openconnect-internal.h
+index 87072b0..f560aaf 100644
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -484,6 +484,7 @@ struct openconnect_info {
+ 	struct http_auth_state proxy_auth[MAX_AUTH_TYPES];
+ 	int no_external_auth;
+ 	int modern_tls;
++	int server_usage;
+ 	char *ca_pem;
+ 	char *key_pem; /* certinfo[0].cert is PEM text too when this is set */
+ 	const char *external_browser;
+diff --git a/openconnect.h b/openconnect.h
+index a2d2897..94b62e3 100644
+--- a/openconnect.h
++++ b/openconnect.h
+@@ -679,6 +679,10 @@ void openconnect_set_cert_expiry_warning(struct openconnect_info *vpninfo,
+ void openconnect_set_pfs(struct openconnect_info *vpninfo, unsigned val);
+ int openconnect_set_allow_insecure_crypto(struct openconnect_info *vpninfo, unsigned val);
+ 
++/* MasterVPN: a server's certificate must be one for TLS servers, if it says
++   what it is for. OpenSSL builds only. */
++int openconnect_require_server_usage(struct openconnect_info *vpninfo);
++
+ /* MasterVPN: the client's certificate, with any others of its chain after it,
+    and its unencrypted key, and the authorities to trust, as PEM text instead of
+    files. The library keeps copies, and wipes the key's. OpenSSL builds only. */
+diff --git a/openssl.c b/openssl.c
+index 1c9decb..cfe4165 100644
+--- a/openssl.c
++++ b/openssl.c
+@@ -1858,7 +1858,7 @@ int openconnect_install_ctx_verify(struct openconnect_info *vpninfo, SSL_CTX *ct
+ {
+ 	/* We've seen certificates in the wild which don't have the
+ 	   purpose fields filled in correctly */
+-	SSL_CTX_set_purpose(ctx, X509_PURPOSE_ANY);
++	SSL_CTX_set_purpose(ctx, vpninfo->server_usage ? X509_PURPOSE_SSL_SERVER : X509_PURPOSE_ANY);
+ 	SSL_CTX_set_cert_verify_callback(ctx, ssl_app_verify_callback,
+ 					 vpninfo);
+ 

@@ -46,7 +46,7 @@ PACKET = bytes([0x45]) + bytes(8) + b"\x11" + bytes(2) + ipaddress.ip_address("1
 
 # Certificates
 
-def certificate(name, issuer=None, digest=hashes.SHA256(), authority=False):
+def certificate(name, issuer=None, authority=False, usage=None):
     """(certificate, key), signed by `issuer` or by itself."""
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, name)])
@@ -57,7 +57,9 @@ def certificate(name, issuer=None, digest=hashes.SHA256(), authority=False):
                .add_extension(x509.BasicConstraints(ca=authority, path_length=None), critical=True))
     if not authority:
         builder = builder.add_extension(x509.SubjectAlternativeName([x509.DNSName(name)]), critical=False)
-    return builder.sign(issuer[1] if issuer else key, digest), key
+    if usage:
+        builder = builder.add_extension(x509.ExtendedKeyUsage(usage), critical=False)
+    return builder.sign(issuer[1] if issuer else key, hashes.SHA256()), key
 
 
 def pem(certificate_or_key):
@@ -392,6 +394,28 @@ def test_certificate_rules():
         assert helper.ended() == STOPPED
 
 
+def test_certificate_usage():
+    for_clients, for_servers = x509.ExtendedKeyUsageOID.CLIENT_AUTH, x509.ExtendedKeyUsageOID.SERVER_AUTH
+    for usage in ([for_clients], [x509.ExtendedKeyUsageOID.CODE_SIGNING]):
+        server = Server([LOGIN, SUCCESS], identity=certificate(HOST, AUTHORITY, usage=usage))
+        expect(CERTIFICATE_REJECTED, server, reached=False)
+        assert not server.requests, "the server got a request"
+    for usage in ([for_servers], [for_clients, for_servers]):
+        helper, _ = tunnel(Server([LOGIN, SUCCESS], identity=certificate(HOST, AUTHORITY, usage=usage)))
+        helper.stop()
+        assert helper.ended() == STOPPED
+
+
+def test_other_profile_authorities():
+    """A profile's CA may be an intermediate one, or the server's own certificate."""
+    between = certificate("Between", AUTHORITY, authority=True)
+    own = certificate(HOST)
+    for identity, trusted in ((certificate(HOST, between), between), (own, own)):
+        helper, _ = tunnel(Server([LOGIN, SUCCESS], identity=identity), ca=pem(trusted[0]))
+        helper.stop()
+        assert helper.ended() == STOPPED
+
+
 def test_another_certificate_on_reconnect():
     """Each connection is checked, not only the first."""
     server = Server([LOGIN, SUCCESS], drop_tunnels=1)
@@ -497,8 +521,9 @@ def test_http_sign_in_is_not_answered():
         question = f"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {scheme}\r\nContent-Length: 0\r\n\r\n".encode()
         server = Server([question] * 3)
         expect(SIGN_IN_ENDED, server, reached=True)
-        # The second is the offer to answer such a question.
-        assert not any("authorization" in headers or "x-support-http-auth" in headers for _, headers, _ in server.requests)
+        for _, headers, _ in server.requests:
+            assert "authorization" not in headers, f"the helper answered {scheme}"
+            assert "x-support-http-auth" not in headers, "the helper offers HTTP authentication"
 
 
 def test_addresses_and_interface():
@@ -568,6 +593,48 @@ def test_stop_and_end_while_waiting_for_the_browser():
     helper.report()
     helper.control.close()
     helper.gone()
+
+
+def test_other_connections_to_the_sign_in_port():
+    def connect(request):
+        page = socket.create_connection(("::1", 29786))
+        page.sendall(request)
+        return page
+    # What is no sign-in at all is turned away, and the browser still gets through.
+    server = Server([WEB, SUCCESS])
+    helper = Helper(server.port, **browser())
+    helper.report()
+    for request in (b"hello\r\n\r\n", b"GET / HTTP/1.1\r\n\r\n", b"GET /api/sso/*** HTTP/1.1\r\n\r\n"):
+        with connect(request) as page:
+            try:
+                assert b"302" not in page.recv(4096)
+            except ConnectionResetError:
+                pass
+    key = base64.b64decode(server.requests[0][1]["x-anyconnect-strap-dh-pubkey"])
+    blob = urllib.parse.quote(base64.b64encode(sealed("t0ken", key)).decode(), safe="")
+    with connect(f"GET /api/sso/{blob} HTTP/1.1\r\n\r\n".encode()) as page:
+        page.recv(4096)
+    assert helper.report().startswith("tunnel\n")
+    helper.stop()
+    helper.ended()
+    # A token that was not sealed for this attempt ends it, and the server gets nothing.
+    other = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    server = Server([WEB, SUCCESS])
+    helper = Helper(server.port, **browser())
+    helper.report()
+    blob = urllib.parse.quote(base64.b64encode(sealed("forged", other)).decode(), safe="")
+    with connect(f"GET /api/sso/{blob} HTTP/1.1\r\n\r\n".encode()) as page:
+        page.recv(4096)
+    assert helper.ended() == SIGN_IN_ENDED
+    assert len(server.requests) == 1, server.requests
+    # A silent one holds the browser up, but not a stop.
+    helper = Helper(Server([WEB]).port, **browser())
+    helper.report()
+    with connect(b""):
+        time.sleep(0.2)
+        helper.stop()
+        assert helper.ended() == STOPPED
 
 
 def test_browser_refusals():
@@ -682,17 +749,19 @@ def main():
     socket.setdefaulttimeout(20)
     warnings.simplefilter("ignore", DeprecationWarning)
     Helper.path = str(Path(sys.argv[1]).resolve())
-    failed = 0
+    passed = failed = 0
     for name, test in list(globals().items()):
         if not name.startswith("test_") or (sys.argv[2:] and name not in sys.argv[2:]):
             continue
         try:
             test()
+            passed += 1
             print("ok    ", name, flush=True)
         except Exception as error:  # a test's own failure must not hide the others'
             failed += 1
             print("FAILED", name, type(error).__name__, str(error)[:600], flush=True)
-    sys.exit(1 if failed else 0)
+    print(f"library: {passed} passed, {failed} FAILED" if failed else f"library: {passed} passed")
+    sys.exit(1 if failed or not passed else 0)
 
 
 if __name__ == "__main__":

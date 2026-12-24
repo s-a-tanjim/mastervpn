@@ -420,8 +420,11 @@ static void tunnel_callback(void *context)
 
 static bool set_trust(void)
 {
-	/* Never OpenSSL's built-in paths. */
+	/* Never OpenSSL's built-in paths, and never a certificate that is only for
+	 * clients. On Windows platform_trusts() asks for the same. */
 	openconnect_set_system_trust(vpn, 0);
+	if (openconnect_require_server_usage(vpn) != 0)
+		return false;
 	if (start.trust == TRUST_CA)
 		return openconnect_set_ca_pem(vpn, start.ca) == 0;
 	if (start.trust == TRUST_SYSTEM && platform_authorities())
@@ -450,7 +453,8 @@ static bool set_server(void)
 static bool configure(void)
 {
 	/* No HTTP sign-in: it would offer this account's own identity, and NTLM
-	 * starts a program. No DTLS or ESP, and no compression. */
+	 * starts a program. The browser callback below turns it off as well. No
+	 * DTLS or ESP, and no compression. */
 	if (openconnect_set_http_auth(vpn, "") != 0 || openconnect_disable_dtls(vpn) != 0 ||
 	    openconnect_set_compression_mode(vpn, OC_COMPRESSION_MODE_NONE) != 0 ||
 	    openconnect_set_localname(vpn, LOCAL_NAME) != 0 || !set_trust() || !set_server())
