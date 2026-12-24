@@ -8,8 +8,9 @@ Run as LocalSystem in the disposable Windows VM with the installed controller, d
     python other-vpn-matrix.py FILE --only "other full on off on"    # one row, as printed
     python other-vpn-matrix.py C:\\py\\lab\\tailscale.json --probes --output C:\\py\\out
 
-The rows are those of scripts/linux/other-vpn-matrix.py. The JSON file has the fields that
-describe() in scripts/linux/lab-headscale.py writes, with these differences:
+The rows are those of scripts/linux/other-vpn-matrix.py. other-vpn-lab.py makes the JSON files and
+what they name. They have the fields that describe() in scripts/linux/lab-headscale.py writes, with
+these differences:
 
 - "uplinks" is absent: every physical network adapter is captured (pktmon).
 - Commands are argument lists for this computer. The unknown VPN is a tunnel of WireGuard for
@@ -17,6 +18,10 @@ describe() in scripts/linux/lab-headscale.py writes, with these differences:
   NRPT rule (Add-DnsClientNrptRule) and "dnsOff" removes it.
 - "probes" holds "outside" ([address, port] of a page only the uplink or the tunnel reaches) and
   "dialled" (the name of a RAS connection the user has up, or null).
+
+The lab's default route must be this computer's only one: Windows calls a gateway dead that a session
+kept it from, and then sends direct traffic to another. A row that starts without it, or with the
+other VPN still up, fails as "Setup:" and says nothing about MasterVPN.
 
 --probes runs no row. In one full-tunnel session with Tailscale reachable it sends from a copy of
 curl.exe named tailscaled.exe, and connects with a RAS connection's name, which must be refused.
@@ -49,6 +54,7 @@ NAME_RULES = r"HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPo
 LOOKUP_PERMIT = "MasterVPN permit another VPN's DNS servers to Windows' DNS Client"
 PROBE_ZONE = "probe.example.com"
 DNS_PORTS = {53, 853, 5353, 5355}
+SSDP_ON_THE_LINK = "ff02::c", "udp", 1900
 DOCUMENTATION = [ipaddress.ip_network(net) for net in
                  ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")]
 
@@ -57,6 +63,45 @@ def run_all(commands, check=True):
     for command in commands:
         code, text = run_status(*command, timeout=60)
         expect(code == 0 or not check, f"{' '.join(command)}: {text.strip()[:200]}")
+
+
+def route_fault(routes):
+    """What is wrong with the default routes for a row, or None."""
+    lab = smoke.LAB_CARD, smoke.LAB_GATEWAY
+    if set(routes) == {lab}:
+        return None
+    others = "; ".join(f"route delete 0.0.0.0 mask 0.0.0.0 {gateway} (on {card})" for card, gateway in sorted(set(routes) - {lab}))
+    return " and ".join(filter(None, [
+        f"there is no default route to {lab[1]} on {lab[0]}" if lab not in routes else None,
+        f"the lab's default route must be the only one, so first: {others}" if others else None]))
+
+
+def networks_routed(lab):
+    """The routes into the other VPN's networks that are on its interface: none once it is down."""
+    networks = [ipaddress.ip_network(net) for net in lab["other"]["networks"]]
+    listed = powershell(f"Get-NetRoute -InterfaceAlias '{lab['other']['interface']}' -ErrorAction SilentlyContinue "
+                        "| ForEach-Object { $_.DestinationPrefix }").split()
+    return [prefix for prefix in listed
+            if any(net.version == (6 if ":" in prefix else 4) and ipaddress.ip_network(prefix, strict=False).subnet_of(net) for net in networks)]
+
+
+def stop_other(lab):
+    """The other VPN down. Its program fails when it is down already, so its routes are what counts."""
+    said = [text.strip()[:200] for code, text in (run_status(*command, timeout=60) for command in lab["other"]["down"]) if code]
+    deadline = time.monotonic() + 15
+    while routed := networks_routed(lab):
+        expect(time.monotonic() < deadline, f"Setup: the other VPN did not stop, routes {routed}: {said or 'its program reported no error'}")
+        time.sleep(1)
+
+
+def require_direct(lab):
+    """What every row starts from: one way out, which works."""
+    fault = route_fault(smoke.routes())
+    expect(not fault, f"Setup: {fault}")
+    for page, direct in zip(lab["internet"]["pages"], lab["internet"]["directExits"], strict=True):
+        got = fetch(page)
+        expect(got == direct, f"Setup: disconnected, {page} saw {got}, not {direct}: is the lab server up, "
+                              f"and does Get-NetRoute call {smoke.LAB_GATEWAY} dead?")
 
 
 # The controller.
@@ -174,6 +219,10 @@ def leaks(lab, seen, full, reachable):
         # Neighbour discovery and IGMP stay on the link; so does DHCP.
         if (protocol == "other" and (ip.is_link_local or ip.is_multicast)) or port in (67, 547):
             continue
+        # Windows' own search for devices (SSDP), to a group that no router passes on. The policy leaves the
+        # link's own multicast off the tunnel. SSDP over IPv4 (239.255.255.250) can be routed and is a leak.
+        if (address, protocol, port) == SSDP_ON_THE_LINK:
+            continue
         dns = port in DNS_PORTS
         if not dns and ip.is_private and not within(ip, DOCUMENTATION + protected):
             continue  # An attached local network: allowLan is on.
@@ -223,7 +272,8 @@ def settle(lab, exit_on):
 def row(lab, output, first, routing, dns, exit_node, reachable):
     other, full, allowed = lab["other"], routing == "full", reachable == "on"
     disconnect()
-    run_all(other["down"], check=False)
+    stop_other(lab)
+    require_direct(lab)
     prepare = other["dnsOn" if dns == "on" else "dnsOff"]
     if "exitOn" in other:
         prepare = prepare + other["exitOn" if exit_node == "on" else "exitOff"]
@@ -349,8 +399,17 @@ def main():
     lab = json.loads(arguments.lab.read_text())
     expect("otherVpns" in smoke.request({"type": "status"})["supportedFeatures"], "The controller does not report otherVpns")
     run_all(lab.get("prepare", []))
+    try:
+        disconnect()
+        stop_other(lab)
+        require_direct(lab)
+    except Failure as error:
+        sys.exit(f"Nothing was run. {error}")
     if arguments.probes:
-        results = probes(lab)
+        try:
+            results = probes(lab)
+        finally:
+            run_all(lab["other"]["down"], check=False)
         for what, held in results:
             print("HELD" if held else "FAIL", what, flush=True)
         return 0 if all(held for _, held in results) else 1

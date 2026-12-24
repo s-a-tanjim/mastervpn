@@ -9,6 +9,7 @@ import contextlib
 import ctypes
 from ctypes import wintypes
 import subprocess
+import time
 
 INTERACTIVE, NETWORK = 2, 3  # LOGON32_LOGON_*
 MAXIMUM_ALLOWED, IMPERSONATION = 0x02000000, 2
@@ -28,6 +29,11 @@ SHARE_READ_WRITE, SHARE_DELETE, BACKUP_SEMANTICS = 3, 4, 0x02000000
 DELETE, WRITE_DAC, WRITE_OWNER = 0x10000, 0x40000, 0x80000
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 NO_SESSION = 0xFFFFFFFF
+PIPE_BUSY = 231
+
+
+class Busy(RuntimeError):
+    """Every end of a pipe stayed in use. Not an OSError: a server is there, and it has refused nothing."""
 
 
 class Label(ctypes.Structure):
@@ -258,6 +264,21 @@ def ask_for(path, access):
 def open_pipe(path, level=IDENTIFICATION):
     """A client end of a pipe, with the rights its DACL gives ordinary users."""
     return open_file(path, GENERIC_READ | WRITE_DATA | WRITE_ATTRIBUTES, 0, SQOS_PRESENT | level)
+
+
+def open_when_free(path, level=IDENTIFICATION, patience=10):
+    """open_pipe, once an end is free: the service listens on one at a time, which another program that
+    asks at the same moment may have. Python's own open() says only "[Errno 22]" then."""
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            return open_pipe(path, level)
+        except OSError as error:
+            if error.winerror != PIPE_BUSY:
+                raise
+        if time.monotonic() >= deadline:
+            raise Busy(f"{path} was busy for {patience} s: every end of it is in use, and nothing was refused")
+        time.sleep(0.05)
 
 
 def hold(directory):

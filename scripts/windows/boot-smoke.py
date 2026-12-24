@@ -40,6 +40,7 @@ smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 Failure, Skip, expect, powershell = smoke.Failure, smoke.Skip, smoke.expect, smoke.powershell
 GUARD, LOCKDOWN, own_filters = smoke.GUARD_PROVIDER, smoke.LOCKDOWN_PROVIDER, smoke.own_filters
+routes = smoke.routes
 
 STATE = Path(r"C:\py\boot-state.json")
 # The lab's default route as it was before `arm`.
@@ -76,16 +77,6 @@ def load(text, booted):
     return state
 
 
-def default_routes(text):
-    """{(card, gateway): (route metric, interface metric)} of `CARD|GATEWAY|METRIC|METRIC` lines."""
-    found = {}
-    for line in text.splitlines():
-        parts = line.strip().split("|")
-        if len(parts) == 4 and parts[2].isdigit():
-            found[parts[0], parts[1]] = int(parts[2]), int(parts[3] or 0)
-    return found
-
-
 def wins(routes, route):
     """Whether Windows prefers `route` to every other default route: the lowest sum of metrics."""
     return route in routes and all(sum(routes[route]) < sum(metrics) for other, metrics in routes.items() if other != route)
@@ -93,11 +84,6 @@ def wins(routes, route):
 
 def lab_route():
     return smoke.LAB_CARD, smoke.LAB_GATEWAY
-
-
-def routes(store):
-    return default_routes(powershell(f"Get-NetRoute -DestinationPrefix 0.0.0.0/0 -PolicyStore {store} -ErrorAction SilentlyContinue | "
-                                     "ForEach-Object { \"$($_.InterfaceAlias)|$($_.NextHop)|$($_.RouteMetric)|$($_.InterfaceMetric)\" }"))
 
 
 def route_command(action, *more):
@@ -184,9 +170,8 @@ def failed_session(protocol):
     expect(now["lockdown"]["enforced"], "lockdown is not enforced after the kill")
     found = own_filters()
     expect(sum(found[GUARD]) and found[LOCKDOWN][0], f"filters once the service runs again: {found}")
-    # A RAS connection outlives the service.
-    page = smoke.fetch(smoke.INTERNET, 4)
-    expect(page.startswith(("ERR", smoke.TUNNEL_PREFIX[protocol])), f"traffic left once the service runs again: {page!r}")
+    # Not even through a RAS connection, which outlives the service: its permit went at the start.
+    blocked("once the service runs again")
     print(f"    after the kill: the session is offered to Disconnect; filters (persistent, other): {found}")
 
 

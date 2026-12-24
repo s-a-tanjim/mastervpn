@@ -59,6 +59,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "linux")]
 import anyconnect_cases  # noqa: E402
 import independent_servers  # noqa: E402
 import sign_in_cases  # noqa: E402
+import tokens  # noqa: E402
 import wfp  # noqa: E402
 
 PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\mastervpn-control"
@@ -217,20 +218,19 @@ def service_pid():
     return int(pid.group(1))
 
 
-def exact(stream, size):
-    data = b""
-    while len(data) < size:
-        chunk = stream.read(size - len(data))
-        if not chunk:
-            raise RuntimeError("Unexpected IPC end of stream.")
-        data += chunk
+def exact(pipe, size):
+    data = tokens.read(pipe, size)
+    if len(data) < size:
+        raise RuntimeError("Unexpected IPC end of stream.")
     return data
 
 
 def request(command):
+    """The service's answer. OSError: no service is there, or it refuses this program; tokens.Busy: it
+    is there and has no end of its pipe free; RuntimeError: it hung up or refused the command."""
     body = json.dumps({"protocolVersion": 36, "requestId": 19, "command": command}).encode()
-    with open(PIPE, "r+b", buffering=0) as pipe:
-        pipe.write(struct.pack(">I", len(body)) + body)
+    with tokens.owned(tokens.open_when_free(PIPE)) as pipe:
+        tokens.write(pipe, struct.pack(">I", len(body)) + body)
         length = struct.unpack(">I", exact(pipe, 4))[0]
         response = json.loads(exact(pipe, length))
     result = response["result"]
@@ -311,6 +311,22 @@ def fetch(url, timeout=6):
         return download(url, timeout).decode().strip()
     except Exception as error:  # noqa: BLE001
         return f"ERR {error}"
+
+
+def default_routes(text):
+    """{(card, gateway): (route metric, interface metric)} of `CARD|GATEWAY|METRIC|METRIC` lines."""
+    found = {}
+    for line in text.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) == 4 and parts[2].isdigit():
+            found[parts[0], parts[1]] = int(parts[2]), int(parts[3] or 0)
+    return found
+
+
+def routes(store="ActiveStore"):
+    """This computer's IPv4 default routes."""
+    return default_routes(powershell(f"Get-NetRoute -DestinationPrefix 0.0.0.0/0 -PolicyStore {store} -ErrorAction SilentlyContinue | "
+                                     "ForEach-Object { \"$($_.InterfaceAlias)|$($_.NextHop)|$($_.RouteMetric)|$($_.InterfaceMetric)\" }"))
 
 
 class Failure(Exception):
@@ -1240,21 +1256,39 @@ def case_disconnect_while_connecting(case):
     expect(fetch(INTERNET) == DIRECT_EXIT, "direct path did not return")
 
 
+def after_kill(case, checks=5, patience=90):
+    """Watches the internet page from the service's kill until `checks` pages after it answers again.
+    While it is down a connection of Windows' own may still carry them. A started service withdraws the
+    permits an earlier run left, so from its first answer nothing passes, not even through the tunnel."""
+    down, checked, deadline = set(), 0, time.time() + patience
+    while checked < checks:
+        expect(time.time() < deadline, f"the service did not start again within {patience} s")
+        # Asked before the page: what is fetched after an answer must be blocked.
+        try:
+            status()
+            answers = True
+        except (OSError, RuntimeError):
+            answers = False
+        page = fetch(INTERNET, 3)
+        found = "tunnel" if page.startswith(TUNNEL_PREFIX[case]) else "blocked" if page.startswith("ERR") else page
+        expect(found in ("tunnel", "blocked"), f"traffic left outside the tunnel after the service was killed: {page}")
+        if answers:
+            expect(found == "blocked", f"the service runs again, and traffic still passes through the tunnel: {page}")
+            checked += 1
+        else:
+            down.add(found)
+        time.sleep(1)
+    print(f"    traffic while the service was down: {sorted(down) or 'not seen'}; once it answered: blocked")
+
+
 def case_service_crash(case):
-    """Kill the service with everything selected: nothing leaves outside the tunnel while it is down
-    or recovering, and Disconnect then leaves a clean, open system."""
+    """Kill the service with everything selected: nothing leaves outside the tunnel while it is down,
+    nothing at all once it runs again, and Disconnect then leaves a clean, open system."""
     connected(case, everything_but_lan(), allow_lan=True)
     page = fetch(INTERNET)
     expect(page.startswith(TUNNEL_PREFIX[case]), f"not through the tunnel before the kill: {page!r}")
     run("taskkill", "/F", "/PID", str(service_pid()))
-    seen, deadline = set(), time.time() + 20
-    while time.time() < deadline:
-        page = fetch(INTERNET, 3)
-        seen.add("tunnel" if page.startswith(TUNNEL_PREFIX[case]) else page if page.startswith("exit=") else "blocked")
-        expect(not page.startswith("exit=") or page.startswith(TUNNEL_PREFIX[case]),
-               f"traffic left outside the tunnel after the service was killed: {page}")
-        time.sleep(1)
-    print(f"    traffic after the kill: {sorted(seen)}")
+    after_kill(case)
     current = status()
     print(f"    after the crash: phase={current['phase']} protection={current['protection']} failure={current['failure']}")
     recovered(current)

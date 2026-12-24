@@ -43,6 +43,8 @@ def load(name, directory=HERE):
 
 smoke, boot, attacks = load("remote-access-smoke"), load("boot-smoke"), load("local-attacks-smoke")
 installer = attacks.installer
+matrix, other_lab = load("other-vpn-matrix"), load("other-vpn-lab")
+other_server = load("other-vpn-server", HERE.parent / "linux")
 sign_in_peer = load("openvpn-sign-in-peer", HERE.parent / "linux")
 sso_peer = load("anyconnect-sso-peer", HERE.parent / "linux")
 
@@ -243,14 +245,14 @@ class Boot(unittest.TestCase):
     def test_the_labs_route_must_win(self):
         # Written by hand: the harness's own format, with metrics of the lab's VM.
         lab, other = ("Ethernet 2", "172.31.1.3"), ("Ethernet", "10.0.2.2")
-        found = boot.default_routes("Ethernet|10.0.2.2|0|25\r\nEthernet 2|172.31.1.3|1|5\r\n\r\nGet-NetRoute : nothing\r\n")
+        found = smoke.default_routes("Ethernet|10.0.2.2|0|25\r\nEthernet 2|172.31.1.3|1|5\r\n\r\nGet-NetRoute : nothing\r\n")
         self.assertEqual(found, {other: (0, 25), lab: (1, 5)})
         self.assertTrue(boot.wins(found, lab))
         self.assertFalse(boot.wins(found, other))
         self.assertFalse(boot.wins({**found, lab: (256, 5)}, lab))
         self.assertFalse(boot.wins({**found, lab: (20, 5)}, lab))
         self.assertFalse(boot.wins({other: (0, 25)}, lab))
-        self.assertEqual(boot.default_routes("Ethernet 2|172.31.1.3|1|"), {lab: (1, 0)})
+        self.assertEqual(smoke.default_routes("Ethernet 2|172.31.1.3|1|"), {lab: (1, 0)})
 
     def test_the_route_is_put_back_as_it_was(self):
         lab = (smoke.LAB_CARD, smoke.LAB_GATEWAY)
@@ -306,6 +308,361 @@ class Installer(unittest.TestCase):
         service = (HERE.parents[1] / "crates/service/src/windows/service.rs").read_text()
         offered = set(re.findall(r"Protocol::(\w+)", re.search(r"available: vec!\[(.*?)\]", service, re.DOTALL)[1]))
         self.assertEqual(offered | {"WireGuard", "OpenVPN"}, installer.OFFERED)
+
+
+class Pipe(unittest.TestCase):
+    """The control pipe, with a service made of what `tokens` is told."""
+
+    @staticmethod
+    def error(code):
+        error = OSError(f"Windows' error {code}")
+        error.winerror = code
+        return error
+
+    @contextlib.contextmanager
+    def ends(self, *opened):
+        """`opened`: what each attempt to open the pipe gives; the clock runs only while the harness sleeps."""
+        clock = [0.0]
+        with mock.patch.object(smoke.tokens, "open_pipe", side_effect=opened) as opening, \
+                mock.patch.object(smoke.tokens, "time", types.SimpleNamespace(
+                    monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))):
+            yield opening
+
+    def test_a_busy_pipe_is_waited_for(self):
+        with self.ends(self.error(231), self.error(231), "end") as opening:
+            self.assertEqual(smoke.tokens.open_when_free("pipe"), "end")
+            self.assertEqual(opening.call_count, 3)
+
+    def test_a_pipe_that_stays_busy_is_not_a_refusal(self):
+        with self.ends(*[self.error(231)] * 1000) as opening:
+            with self.assertRaisesRegex(smoke.tokens.Busy, "busy for 10 s.*nothing was refused"):
+                smoke.tokens.open_when_free("pipe")
+            self.assertLess(opening.call_count, 250)
+        # Nor is it a service that is down.
+        with self.ends(*[self.error(231)] * 1000), self.assertRaises(smoke.tokens.Busy):
+            smoke.phase()
+        self.assertFalse(issubclass(smoke.tokens.Busy, OSError))
+
+    def test_a_refusal_or_a_missing_service_is_told_at_once(self):
+        for code in (2, 5):
+            with self.ends(self.error(code)) as opening:
+                with self.assertRaises(OSError) as refusal:
+                    smoke.tokens.open_when_free("pipe")
+                self.assertEqual((refusal.exception.winerror, opening.call_count), (code, 1))
+            with self.ends(self.error(code)):
+                self.assertIsNone(smoke.phase())
+        with self.ends(self.error(5)):
+            self.assertEqual(attacks.ask(attacks.STATUS), "cannot open")
+
+    def test_a_request(self):
+        said = json.dumps({"result": {"Ok": {"data": {"connection": {"phase": "disconnected"}}}}}).encode()
+        reply, written, closed = io.BytesIO(len(said).to_bytes(4, "big") + said), [], []
+        with self.ends(self.error(231), "end"), mock.patch.multiple(
+                smoke.tokens, write=lambda _, data: written.append(data), read=lambda _, size: reply.read(size), close=closed.append):
+            self.assertEqual(smoke.phase(), "disconnected")
+        self.assertEqual(json.loads(written[0][4:])["command"], {"type": "status"})
+        self.assertEqual((int.from_bytes(written[0][:4], "big"), closed), (len(written[0]) - 4, ["end"]))
+        with self.ends("end"), mock.patch.multiple(smoke.tokens, write=mock.Mock(), read=lambda *_: b"", close=mock.Mock()), \
+                self.assertRaisesRegex(RuntimeError, "end of stream"):
+            smoke.request({"type": "status"})
+
+
+class AfterKill(unittest.TestCase):
+    """`answers`: whether the service answers, each time it is asked; `pages`: what the page then says."""
+
+    def watch(self, answers, pages):
+        clock, answers, pages = [0.0], iter(answers), iter(pages)
+
+        def status():
+            if not next(answers):
+                raise FileNotFoundError("no pipe")
+        with mock.patch.multiple(smoke, status=status, fetch=lambda *_: next(pages), time=types.SimpleNamespace(
+                time=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))), contextlib.redirect_stdout(io.StringIO()) as said:
+            smoke.after_kill("ikev2-eap")
+        return said.getvalue()
+
+    def test_a_connection_of_windows_own_may_go_on_until_the_service_answers(self):
+        self.assertIn("['blocked', 'tunnel']", self.watch([0, 0, 1, 1, 1, 1, 1], ["exit=10.201.0.5", *["ERR timed out"] * 6]))
+
+    def test_nothing_passes_once_it_answers(self):
+        with self.assertRaisesRegex(smoke.Failure, "still passes through the tunnel"):
+            self.watch([0, 1, 1], ["exit=10.201.0.5", "ERR", "exit=10.201.0.5"])
+
+    def test_nothing_ever_leaves_outside(self):
+        for answers in ([0], [1]):
+            with self.assertRaisesRegex(smoke.Failure, "outside the tunnel"):
+                self.watch(answers, [smoke.DIRECT_EXIT])
+
+    def test_a_service_that_stays_away_is_a_failure(self):
+        with self.assertRaisesRegex(smoke.Failure, "did not start again"):
+            self.watch([0] * 100, ["ERR"] * 100)
+
+
+NOTHING_RUNS = mock.patch.object(subprocess, "run", side_effect=AssertionError("a command of this computer"))
+
+
+@NOTHING_RUNS
+class OtherVpnMatrix(unittest.TestCase):
+    LAB = other_lab.describe(["100.64.0.1"])
+
+    def test_the_routes_a_row_needs(self, _):
+        lab, nat, exit_node = (smoke.LAB_CARD, smoke.LAB_GATEWAY), ("Ethernet", "10.0.2.2"), ("Tailscale", "0.0.0.0")
+        self.assertIsNone(matrix.route_fault({lab: (1, 5)}))
+        self.assertRegex(matrix.route_fault({lab: (1, 5), nat: (0, 25)}), r"must be the only one.*route delete 0\.0\.0\.0 mask 0\.0\.0\.0 10\.0\.2\.2 \(on Ethernet\)$")
+        self.assertRegex(matrix.route_fault({}), f"^there is no default route to {smoke.LAB_GATEWAY} on {smoke.LAB_CARD}$")
+        self.assertRegex(matrix.route_fault({nat: (0, 25), exit_node: (0, 5)}), "no default route .* and .*on Ethernet.*on Tailscale")
+
+    def test_a_dead_gateway_is_the_labs_fault(self, _):
+        lab = self.LAB["unknown.json"]
+        for page, fails in ((smoke.CLIENT, False), (None, True), ("10.204.0.2", True)):
+            with mock.patch.object(matrix.smoke, "routes", return_value={(smoke.LAB_CARD, smoke.LAB_GATEWAY): (1, 5)}), \
+                    mock.patch.object(matrix, "fetch", return_value=page):
+                if fails:
+                    with self.assertRaisesRegex(matrix.Failure, "^Setup: disconnected"):
+                        matrix.require_direct(lab)
+                else:
+                    matrix.require_direct(lab)
+
+    def test_the_other_vpn_is_down_when_its_routes_are_gone(self, _):
+        lab = self.LAB["tailscale.json"]
+        left = "169.254.0.0/16\n224.0.0.0/4\nfe80::/64\nff00::/8\n"
+        for listed, code, fails in ((left, 1, False), (left + "100.64.0.1/32\n", 0, True), (left + "fd7a:115c:a1e0::/48\n", 1, True)):
+            with mock.patch.multiple(matrix, powershell=lambda _, listed=listed: listed, run_status=lambda *_, code=code, **__: (code, "not yours"),
+                                     time=types.SimpleNamespace(monotonic=iter(range(0, 1000, 10)).__next__, sleep=lambda _: None)):
+                if fails:
+                    with self.assertRaisesRegex(matrix.Failure, "did not stop.*" + ("not yours" if code else "no error")):
+                        matrix.stop_other(lab)
+                else:
+                    matrix.stop_other(lab)
+
+    def test_only_windows_own_search_on_the_link_is_no_leak(self, _):
+        def leaks(*packet):
+            return matrix.leaks(self.LAB["tailscale.json"], {packet}, True, False)
+        self.assertEqual(leaks("ff02::c", "udp", 1900), [])
+        for packet in (("239.255.255.250", "udp", 1900), ("ff05::c", "udp", 1900), ("ff02::c", "udp", 3702), ("ff02::c", "tcp", 1900),
+                       ("ff02::fb", "udp", 5353), ("ff02::1:3", "udp", 5355), ("203.0.113.10", "udp", 1900)):
+            with self.subTest(packet=packet):
+                self.assertEqual(len(leaks(*packet)), 1)
+
+    def test_names_are_asked_for_without_the_hosts_file(self, _):
+        with mock.patch.object(matrix, "run"), mock.patch.object(matrix, "powershell", return_value="192.0.2.53\n") as asked:
+            self.assertEqual(matrix.resolve("app.corp.test"), ["192.0.2.53"])
+        self.assertIn(" -NoHostsFile ", asked.call_args.args[0])
+
+
+@NOTHING_RUNS
+class OtherVpnLab(unittest.TestCase):
+    CONTROL = "http://198.51.100.2:8080"
+    TOLD = {"control": CONTROL, "authKey": "key", "peer": ["100.64.0.1", "fd7a:115c:a1e0::1"], "tunnel": "[Interface]\n"}
+
+    def test_only_the_pinned_installers(self, _):
+        for program, (digest, signer, _) in other_lab.INSTALLERS.items():
+            self.assertRegex(digest, "^[0-9a-f]{64}$")
+            self.assertIsNone(other_lab.installer_fault(program, digest, "Valid", signer))
+            for wrong, said in ((("0" * 64, "Valid", signer), "SHA-256"), ((digest, "HashMismatch", signer), "HashMismatch"),
+                                ((digest, "NotSigned", ""), "NotSigned"), ((digest, "", ""), "unreadable"),
+                                ((digest, "Valid", signer + " Ltd"), "signed by"), ((digest, "Valid", ""), "nobody")):
+                self.assertIn(said, other_lab.installer_fault(program, *wrong))
+        self.assertIn("SHA-256", other_lab.installer_fault("Tailscale", other_lab.INSTALLERS["WireGuard"][0], "Valid", "WireGuard LLC"))
+
+    def test_what_windows_says_of_a_file(self, _):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "it's.msi")
+            path.write_bytes(b"installer")
+            pinned = {"WireGuard": (other_lab.hashlib.sha256(b"installer").hexdigest(), "WireGuard LLC", [])}
+            with mock.patch.object(other_lab, "INSTALLERS", pinned), mock.patch.object(other_lab, "powershell", return_value="Valid|WireGuard LLC\r\n") as asked:
+                other_lab.check_installer("WireGuard", path)
+                self.assertIn("it''s.msi'", asked.call_args.args[0])
+                asked.return_value = "Get-AuthenticodeSignature : not found"
+                with self.assertRaisesRegex(other_lab.Failure, "is not used"):
+                    other_lab.check_installer("WireGuard", path)
+
+    def test_the_hosts_section(self, _):
+        for before in ("", "# caf\xe9\r\n10.0.0.1 a.test\r\n", "10.0.0.1 a.test\n"):
+            marked = other_lab.with_section(before)
+            self.assertEqual(other_lab.with_section(marked), marked)
+            self.assertIn("\r\n0.0.0.0 controlplane.tailscale.com\r\n:: controlplane.tailscale.com\r\n", marked)
+            self.assertEqual(other_lab.without_section(marked, other_lab.OURS), before)
+            # What others add after it stays.
+            self.assertEqual(other_lab.without_section(marked + "10.0.0.2 b.test\r\n", other_lab.OURS), before + "10.0.0.2 b.test\r\n")
+        self.assertEqual(other_lab.without_section(other_lab.with_section("10.0.0.1 a.test"), other_lab.OURS), "10.0.0.1 a.test\r\n")
+        first, last = other_lab.OURS
+        for broken in (first, last, f"{last}\n{first}", f"{first}\n{first}\n{last}"):
+            with self.assertRaisesRegex(ValueError, "by hand"):
+                other_lab.without_section(broken, other_lab.OURS)
+
+    def test_tailscale_up_says_every_setting_again(self, _):
+        plain = other_lab.up_arguments({"CorpDNS": True, "ExitNodeID": "", "ExitNodeIP": ""}, self.CONTROL)
+        self.assertEqual(plain[:2], ["up", f"--login-server={self.CONTROL}"])
+        self.assertIn("--accept-dns=true", plain)
+        self.assertFalse([argument for argument in plain if "exit-node" in argument])
+        kept = other_lab.up_arguments({"CorpDNS": False, "ExitNodeID": "n1"}, self.CONTROL)
+        self.assertLessEqual({"--accept-dns=false", "--exit-node=ovpeer", "--exit-node-allow-lan-access"}, set(kept))
+
+    def test_only_the_labs_control_server(self, _):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "windows-lab.json")
+            path.write_text(json.dumps(self.TOLD))
+            self.assertEqual(other_lab.read_server_file(path), self.TOLD)
+            for control in ("https://controlplane.tailscale.com", "http://192.0.2.1:8080", "http://198.51.100.2.example.com", "198.51.100.2:8080"):
+                path.write_text(json.dumps({**self.TOLD, "control": control}))
+                with self.subTest(control=control), self.assertRaisesRegex(other_lab.Failure, "not the lab's control server"):
+                    other_lab.read_server_file(path)
+
+    def test_a_reply_to_another_request_is_none(self, _):
+        with tempfile.TemporaryDirectory() as directory:
+            request, reply = Path(directory, "request.json"), Path(directory, "reply.json")
+
+            def task(*command, **_):
+                if command[0] != "schtasks":
+                    return 3, f"ran {command[1:]}"
+                reply.write_text(json.dumps({"number": "an earlier one", "code": 0, "text": ""}))
+                if answers:
+                    other_lab.serve_request()
+                return 0, ""
+            with mock.patch.multiple(other_lab, REQUEST=request, REPLY=reply, run_status=task, time=types.SimpleNamespace(
+                    monotonic=iter(range(0, 1000, 10)).__next__, sleep=lambda _: None)):
+                answers = True
+                self.assertEqual(other_lab.as_user("set", "--exit-node="), (3, "ran ('set', '--exit-node=')"))
+                answers = False
+                with self.assertRaisesRegex(other_lab.Failure, "no answer"):
+                    other_lab.as_user("down")
+            self.assertFalse(request.exists(), "It can hold the key.")
+
+    def test_the_lab_files(self, _):
+        files = other_lab.describe(self.TOLD["peer"])
+        for name, lab in files.items():
+            json.dumps(lab)
+            self.assertEqual(lab["probes"]["outside"], ["203.0.113.10", 80], name)
+            self.assertLessEqual({"interface", "networks", "outer", "pages", "names", "up", "down", "dnsOn", "dnsOff"}, set(lab["other"]))
+            self.assertTrue(f"exit={lab['internet']['tunnelExits'][0]}".startswith(smoke.TUNNEL_PREFIX["wireguard"]), name)
+        self.assertEqual([name for name, lab in files.items() if lab["probes"]["dialled"]], ["tailscale-ras.json"])
+        self.assertEqual({lab["kind"] for lab in files.values()}, {"unknown", "tailscale"})
+
+    def test_the_server_agrees(self, _):
+        headscale = other_server.lab
+        self.assertEqual((headscale.CONTROL, headscale.PEER_NAME, headscale.CORP_NAME, headscale.PLAIN_NAME),
+                         (self.CONTROL, "ovpeer.tail.test", "app.corp.test", f"app.{other_lab.PLAIN_ZONE}"))
+        self.assertEqual(headscale.RECORDS["ovpeer"], {"app.corp.test": other_lab.CORP_ADDRESS, "app.plain.test": other_lab.PLAIN_ADDRESS})
+        self.assertEqual([other_server.SERVER, other_server.PEER], other_lab.OUTER)
+
+    @contextlib.contextmanager
+    def computer(self, traces=((), ()), fails=()):
+        """A computer with a DHCP route besides the lab's. Yields its directory and what was done to it."""
+        lab, nat = (smoke.LAB_CARD, smoke.LAB_GATEWAY), ("Ethernet", "10.0.2.2")
+        active, done, found = {lab: (1, 5), nat: (0, 25)}, [], iter(traces)
+
+        def step(name):
+            def run(*_):
+                done.append(name)
+                if name in fails:
+                    raise other_lab.Failure(f"{name} failed")
+            return run
+
+        def powershell(script):
+            if "Win32_ComputerSystem" in script:
+                return "LAB\\user\r\n"
+            if script.startswith("Remove-NetRoute"):
+                active.pop(nat)
+            elif script.startswith("New-NetRoute"):
+                active[nat] = (0, 25)
+            elif script.startswith("Stop-Service"):
+                return "Stopped Manual"
+            return ""
+        steps = ("check_installer", "install", "try_wireguard", "try_tailscale", "make_task", "remove_tunnel", "uninstall", "delete_folders")
+        with tempfile.TemporaryDirectory() as directory:
+            folder, hosts, server_file = (Path(directory, name) for name in ("lab", "hosts", "windows-lab.json"))
+            hosts.write_bytes(b"10.0.0.1 a.test\r\n")
+            server_file.write_text(json.dumps(self.TOLD))
+            with mock.patch.multiple(other_lab, LAB=folder, RECORD=folder / "added.json", CONFIG=folder / "wglab0.conf", powershell=powershell,
+                                     traces=lambda: list(next(found)), silence_vendor=lambda _: other_lab.change_hosts(other_lab.with_section),
+                                     **{name: step(name) for name in steps}), \
+                    mock.patch.multiple(other_lab.smoke, HOSTS=hosts, run=lambda *_: "", fetch=lambda *_: smoke.DIRECT_EXIT,
+                                        routes=lambda store="ActiveStore": dict(active) if store == "ActiveStore" else {}), \
+                    contextlib.redirect_stdout(io.StringIO()) as said:
+                yield types.SimpleNamespace(folder=folder, hosts=hosts, active=active, done=done, nat=nat, said=said,
+                                            up=lambda: other_lab.up(server_file, {"WireGuard": Path("w"), "Tailscale": Path("t")}))
+
+    def back_as_it_was(self, here):
+        self.assertEqual((here.hosts.read_bytes(), here.folder.exists(), here.nat in here.active), (b"10.0.0.1 a.test\r\n", False, True))
+
+    def test_up_and_down(self, _):
+        with self.computer() as here:
+            here.up()
+            self.assertEqual({path.name for path in here.folder.iterdir()}, {"added.json", "wglab0.conf", "unknown.json", "tailscale.json", "tailscale-ras.json"})
+            self.assertNotIn(here.nat, here.active)
+            self.assertIn(b"log.tailscale.io", here.hosts.read_bytes())
+            with self.assertRaisesRegex(other_lab.Failure, "already up"):
+                here.up()
+            self.assertEqual(other_lab.down(), [])
+            self.back_as_it_was(here)
+
+    def test_nothing_is_touched_before_the_checks(self, _):
+        for changed, said in (({"fails": ["check_installer"]}, "check_installer failed"), ({"traces": [["service Tailscale"]]}, "could not tell.*service Tailscale")):
+            with self.computer(**changed) as here:
+                with self.assertRaisesRegex(other_lab.Failure, said):
+                    here.up()
+                self.back_as_it_was(here)
+                self.assertEqual(other_lab.down(), [], "It removes nothing that `up` did not add.")
+                self.assertLessEqual(set(here.done), {"check_installer"})
+
+    def test_a_failed_up_is_taken_back(self, _):
+        with self.computer(fails=["try_tailscale"]) as here:
+            with self.assertRaisesRegex(other_lab.Failure, "try_tailscale failed"):
+                here.up()
+            self.back_as_it_was(here)
+
+    def test_what_cannot_be_removed_is_said_and_stops_nothing(self, _):
+        with self.computer(traces=[[], ["service Tailscale"]], fails=["uninstall"]) as here:
+            here.up()
+            self.assertEqual(other_lab.down(), ["uninstall failed", "uninstall failed", "service Tailscale"])
+            self.assertIn("NOT REMOVED", here.said.getvalue())
+            self.assertIn("delete_folders", here.done)
+            self.assertIn(here.nat, here.active)
+            self.assertTrue((here.folder / "added.json").exists(), "So that down can run again.")
+
+
+@NOTHING_RUNS
+class OtherVpnServer(unittest.TestCase):
+    def test_only_released_files_are_taken(self, _):
+        with tempfile.TemporaryDirectory() as directory:
+            given, state = Path(directory, "given"), Path(directory, "state")
+            given.mkdir()
+            state.mkdir()
+            (given / "headscale").write_text("under another name")
+            with mock.patch.object(other_server, "STATE", state):
+                with self.assertRaisesRegex(RuntimeError, "has none of headscale_"):
+                    other_server.take(given)
+                name = f"tailscale_{other_server.lab.TAILSCALE}_amd64.tgz"
+                (given / name).write_text("archive")
+                other_server.take(given)
+                self.assertEqual([path.name for path in (state / "downloads").iterdir()], [name])
+
+    def test_what_runs(self, _):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.multiple(other_server, STATE=Path(directory), CLIENT_FILE=Path(directory, "windows-lab.json")):
+            self.assertEqual(other_server.faults(), [*other_server.PROGRAMS, "windows-lab.json"])
+            start = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            Path(directory, "peer.pid").write_text(f"{os.getpid()} {start}")
+            Path(directory, "headscale.pid").write_text(f"{os.getpid()} {int(start) + 1}")
+            other_server.CLIENT_FILE.touch()
+            self.assertEqual(other_server.faults(), ["headscale", "serve-host", "serve-ovpeer"])
+
+    def test_down_removes_the_labs_things_alone(self, _):
+        commands = []
+
+        def run(*command, **_):
+            commands.append(command)
+            return "[]"
+        with tempfile.TemporaryDirectory() as directory, mock.patch.multiple(other_server, STATE=Path(directory), run=run), \
+                mock.patch.object(other_server.lab, "STATE", Path(directory)):
+            for name in ("lab", "windows-lab.json", "headscale.log"):
+                Path(directory, name).touch()
+            Path(directory, "sysctl.json").write_text('{"net.ipv4.ip_forward": "0"}')
+            Path(directory, "downloads").mkdir()
+            self.assertEqual(other_server.down(), [])
+            self.assertEqual({path.name for path in Path(directory).iterdir()}, {"headscale.log", "downloads"})
+        self.assertIn(("sysctl", "-qw", "net.ipv4.ip_forward=0"), commands)
+        self.assertFalse([command for command in commands if "flush" in command])
 
 
 class Machine(unittest.TestCase):
@@ -393,6 +750,19 @@ class LocalAttacks(unittest.TestCase):
             with self.assertRaisesRegex(attacks.Failure, "cleaning up: held"), attacks.without_data():
                 pass
             self.assertEqual(asked[-2:], ["unblock", "start"])
+
+    def test_which_cases_plant_before_an_installation(self):
+        planted, skipped = [name for name in attacks.CASES if name.startswith("planted-")], []
+        with mock.patch.object(attacks, "MSI", Path("new.msi")), mock.patch.object(attacks, "lab_token", side_effect=InterruptedError):
+            for name in planted:
+                try:
+                    attacks.CASES[name]()
+                except attacks.Skip:
+                    skipped.append(name)
+                except InterruptedError:
+                    pass
+        self.assertEqual(skipped, ["planted-children", "planted-held-open", "planted-restore", "planted-unreadable-restore"])
+        self.assertLessEqual({"planted-empty-locked", "planted-locked-directory"}, set(planted) - set(skipped))
 
     def test_a_refusal_must_be_for_want_of_access(self):
         def missing():
@@ -647,6 +1017,14 @@ class Harness(unittest.TestCase):
             self.assertEqual(smoke.server("0").strip(), "1766600000")
             with self.assertRaisesRegex(RuntimeError, "Permanently added"):
                 smoke.server("3")
+
+    def test_every_script_finds_its_modules_without_its_folder_on_the_path(self):
+        # Windows' embeddable Python does not add it; -I leaves it out here.
+        start = ("import runpy, sys, types; sys.modules.setdefault('winreg', types.ModuleType('winreg')); "
+                 "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        for name in ("remote-access-smoke.py", "boot-smoke.py", "installer-smoke.py", "local-attacks-smoke.py", "other-vpn-matrix.py", "other-vpn-lab.py"):
+            done = subprocess.run([sys.executable, "-I", "-c", start, HERE / name, "--help"], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, f"{name}: {done.stderr}")
 
     def test_the_files_beside_it(self):
         listed = subprocess.run([sys.executable, HERE / "remote-access-smoke.py", "--files"], capture_output=True, text=True, check=True).stdout.split()

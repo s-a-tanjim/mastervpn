@@ -10,11 +10,13 @@ lockdown off. No lab server is needed.
 
 The run makes an ordinary user, mvpn-lab, and removes it. tokens.py acts as that user, or as the one
 signed in, without starting programs of theirs. The planted-* cases put the service's data directory
-aside and back; with --msi they uninstall MasterVPN, plant, and install it. Whatever a case ends in,
-the filters of lockdown are then deleted from the filtering engine directly, so the VM stays
-reachable: run it as a scheduled task, which goes on when lockdown cuts SSH. pipe-console-user and
-pipe-low-integrity need somebody signed in at the VM's screen, pipe-rdp somebody signed in over
-Remote Desktop. Prints one PASS, FAIL or SKIP line per case, and what each refused caller got.
+aside and back; with --msi they uninstall MasterVPN, plant, and install it. Of these, --msi skips
+planted-children, planted-restore and planted-unreadable-restore, which change or run an installed
+program, and planted-held-open, as no installation succeeds while the service cannot start; the two
+locked directories run both ways. Whatever a case ends in, the filters of lockdown are then deleted
+from the filtering engine directly, so the VM stays reachable: run it as a scheduled task, which goes
+on when lockdown cuts SSH. pipe-console-user and pipe-low-integrity need somebody signed in at the
+VM's screen, pipe-rdp somebody signed in over Remote Desktop. Prints one PASS, FAIL or SKIP line per case, and what each refused caller got.
 Needs installer-smoke.py, remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
@@ -45,7 +47,7 @@ TARGET = Path(r"C:\py\planted-target")
 LOCAL_PIPES, OVER_SMB = "\\\\.\\pipe\\", "\\\\127.0.0.1\\pipe\\"
 STATUS, LOGS = {"type": "status"}, {"type": "logs"}  # Reading the log needs the right to connect.
 STATUS_ONLY_LIMIT = 16 * 1024
-REPARSE_POINT, ACCESS_DENIED, PIPE_BUSY = 0x400, 5, 231
+REPARSE_POINT, ACCESS_DENIED = 0x400, 5
 # Everything a start could act on: lockdown, a session to offer, a phonebook, the log.
 PLANTED = {
     "lockdown.json": '{"allowLan":false}',
@@ -69,18 +71,12 @@ def ask(command, token=None, level=tokens.IDENTIFICATION, path=smoke.PIPE, paddi
     """What a caller with this token gets: answer(), "cannot open" or "no answer"."""
     body = json.dumps({"protocolVersion": 36, "requestId": 19, "command": command}).encode() + b" " * padding
     with tokens.acting_as(token) if token else contextlib.nullcontext():
-        for _ in range(20):
-            try:
-                pipe = tokens.open_pipe(path, level)
-                break
-            except OSError as error:
-                if error.winerror == ACCESS_DENIED:
-                    return "cannot open"
-                if error.winerror != PIPE_BUSY:
-                    raise
-                time.sleep(0.1)
-        else:
-            raise Failure("the pipe stayed busy")
+        try:
+            pipe = tokens.open_when_free(path, level)
+        except OSError as error:
+            if error.winerror == ACCESS_DENIED:
+                return "cannot open"
+            raise
         with tokens.owned(pipe):
             try:
                 tokens.write(pipe, struct.pack(">I", len(body)) + body)
