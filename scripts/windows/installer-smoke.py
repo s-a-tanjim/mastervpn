@@ -11,8 +11,11 @@ failure; the run ends with --new installed. A third package, --new with a higher
 own product and package codes, stands in for the next release. Prints one PASS or FAIL per step.
 """
 import argparse
+import contextlib
+import ctypes
 import importlib.util
 import os
+import re
 import shutil
 import sys
 import time
@@ -164,7 +167,7 @@ def removed():
     expect(service() is None, f"the service remains: {service()}")
     expect(not session_flag(), "SessionActive remains")
     expect(event_source() is None, "the Event Log source remains")
-    left = smoke.leftovers()
+    left = smoke.leftovers() + openconnect_left()
     adapter = smoke.powershell("Get-NetAdapter -IncludeHidden -Name 'MasterVPN' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
     if adapter:
         left.append(f"adapter: {adapter}")
@@ -173,6 +176,138 @@ def removed():
     data = Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN")
     if data.exists():
         print(f"    kept: {sorted(path.name for path in data.iterdir())}")
+
+
+# The OpenConnect helper, which only some packages carry: packaging/windows/openconnect-fragment.wxs.
+
+HELPER = "MasterVPNOpenConnect"
+HELPER_SID = "S-1-5-80-1166542482-2928118301-2801507826-695346266-3300422865"
+LAB_ADMINISTRATOR = "mvpn-lab-admin"
+# LocalSystem has every right to the service; administrators read, and nobody else is listed.
+HELPER_ACCESS = {"SY": set("CC DC LC SW RP WP DT LO CR SD RC WD WO".split()), "BA": set("CC LC SW RC".split())}
+QUERY_CONFIG, CHANGE_CONFIG, QUERY_STATUS, START, STOP, WRITE_DAC = 0x1, 0x2, 0x4, 0x10, 0x20, 0x40000
+# SYSTEM, Administrators, TrustedInstaller; and who may have which rights besides them.
+WRITERS = {"SY", "BA", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
+READING = {"0x1200a9", "GXGR", "GRGX", "FRFX", "FXFR", "FR", "FX", "GR", "GX"}
+
+
+def allowed(sddl):
+    """(trustee, inheritance flags, rights) of each entry of a DACL; an entry that is not a plain "allow" fails."""
+    found = re.search(r"D:[A-Z]*((?:\([^)]*\))+)", sddl)
+    expect(found, f"no access list in {sddl.strip()[:200]!r}")
+    entries = [entry.split(";") for entry in re.findall(r"\(([^)]*)\)", found.group(1))]
+    expect(all(len(entry) == 6 and entry[0] == "A" for entry in entries), f"unexpected entries: {found.group(1)}")
+    return [(entry[5], entry[1], entry[2]) for entry in entries]
+
+
+def service_access(sddl):
+    """{trustee: set of two-letter rights} of a service's DACL."""
+    return {trustee: set(re.findall("..", rights)) for trustee, _, rights in allowed(sddl)}
+
+
+def other_writers(sddl):
+    """Trustees that may do more than read and run a file or directory, without WRITERS. CREATOR OWNER counts only for
+    what is made inside."""
+    return sorted({trustee for trustee, flags, rights in allowed(sddl) if trustee not in WRITERS and rights not in READING
+                   and not (trustee == "CO" and "IO" in flags)})
+
+
+def helper_profile():
+    """Whether Windows keeps a user profile of the helper's account."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{HELPER_SID}",
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY):
+            return True
+    except OSError:
+        return False
+
+
+def helper_directory():
+    return Path(service()["path"].split(".exe")[0].strip('" ')).parent / "openconnect"
+
+
+def service_right(token, name, right):
+    """What Windows answers a caller with this token that opens a service for `right`: 0, or an error code."""
+    import tokens
+    advapi = tokens.library("advapi32")
+    advapi.OpenSCManagerW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    advapi.OpenServiceW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    advapi.OpenSCManagerW.restype = advapi.OpenServiceW.restype = ctypes.c_void_p
+    advapi.CloseServiceHandle.argtypes = [ctypes.c_void_p]
+    with tokens.acting_as(token):
+        manager = tokens.check(advapi.OpenSCManagerW(None, None, 1), "OpenSCManager")  # SC_MANAGER_CONNECT
+        handle = advapi.OpenServiceW(manager, name, right)
+        error = 0 if handle else ctypes.get_last_error()
+        if handle:
+            advapi.CloseServiceHandle(handle)
+        advapi.CloseServiceHandle(manager)
+    return error
+
+
+@contextlib.contextmanager
+def lab_administrator():
+    """The token of a new administrator of this computer, with the administrator's rights in force."""
+    import tokens
+    password = f"Lab-{uuid.uuid4().hex[:6]}Aa1"
+    smoke.run("net", "user", LAB_ADMINISTRATOR, "/delete")
+    code, text = smoke.run_status("net", "user", LAB_ADMINISTRATOR, password, "/add")
+    expect(code == 0, f"could not add {LAB_ADMINISTRATOR}: {text.strip()[:200]}")
+    try:
+        text = smoke.powershell(f"Add-LocalGroupMember -SID S-1-5-32-544 -Member {LAB_ADMINISTRATOR}")
+        expect(not text.strip(), f"could not make {LAB_ADMINISTRATOR} an administrator: {text.strip()[:200]}")
+        with tokens.owned(tokens.log_on(LAB_ADMINISTRATOR, password, tokens.NETWORK)) as token:
+            yield token
+    finally:
+        smoke.run("net", "user", LAB_ADMINISTRATOR, "/delete")
+
+
+def check_openconnect():
+    """The helper's service, files and access rights, in a package that carries it."""
+    query = smoke.run("sc", "query", HELPER)
+    directory = helper_directory()
+    if "1060" in query:
+        expect(not directory.exists(), f"{directory} without the service {HELPER}")
+        print("    this package carries no OpenConnect helper")
+        return
+    config = smoke.run("sc", "qc", HELPER)
+    expect(rf"NT SERVICE\{HELPER}".lower() in config.lower(), f"the helper's account: {config}")
+    expect("DEMAND_START" in config and "WIN32_OWN_PROCESS" in config, f"the helper's configuration: {config}")
+    expect(str(directory / "openconnect-helper.exe").lower() in config.lower(), f"the helper's program: {config}")
+    privileges = re.findall(r"Se\w+Privilege", smoke.run("sc", "qprivs", HELPER))
+    expect(privileges == ["SeChangeNotifyPrivilege"], f"the helper's privileges: {privileges}")
+    sid_type = smoke.run("sc", "qsidtype", HELPER)
+    expect(re.search(r"SERVICE_SID_TYPE:\s*RESTRICTED", sid_type), f"the helper's SID type: {sid_type}")
+    failure = smoke.run("sc", "qfailure", HELPER)
+    expect("RESET_PERIOD" in failure and "FAILURE_ACTIONS" not in failure, f"the helper's failure actions: {failure}")
+    access = service_access(smoke.run("sc", "sdshow", HELPER))
+    expect(access == HELPER_ACCESS, f"who may use the helper's service: {access}")
+    for path in (directory, *sorted(directory.iterdir())):
+        writers = other_writers(smoke.powershell(f"(Get-Acl -LiteralPath '{path}').Sddl"))
+        expect(not writers, f"{path} can be changed by {writers}")
+    with lab_administrator() as token:
+        expect(service_right(token, SERVICE, START) == 0, "the test's administrator has no administrator's rights")
+        for right in (QUERY_CONFIG, QUERY_STATUS):
+            expect(service_right(token, HELPER, right) == 0, f"an administrator cannot query the helper ({right:#x})")
+        for right in (START, STOP, CHANGE_CONFIG, WRITE_DAC):
+            code = service_right(token, HELPER, right)
+            expect(code == 5, f"an administrator gets {code}, not \"access denied\", for right {right:#x} to the helper")
+    # LocalSystem may start it. Without a pipe to open it ends at once: the account can log on and the DLL loads.
+    code, text = smoke.run_status("sc", "start", HELPER)
+    expect(code == 0, f"LocalSystem cannot start the helper: {text.strip()[:300]}")
+    deadline = time.time() + 15
+    while "STOPPED" not in (state := smoke.run("sc", "query", HELPER)) and time.time() < deadline:
+        time.sleep(0.5)
+    expect(re.search(r"STOPPED[\s\S]*WIN32_EXIT_CODE\s*:\s*0\b", state), f"the helper did not end by itself: {state}")
+    print("    the OpenConnect helper is confined as intended")
+
+
+def openconnect_left():
+    """What an uninstall left of the helper."""
+    left = [] if "1060" in smoke.run("sc", "query", HELPER) else [f"the service {HELPER}"]
+    if helper_profile():
+        left.append("its account's user profile")
+    files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"), PRODUCT, "service", "openconnect")
+    return left + ([str(files)] if files.exists() else [])
 
 
 def msi_version(msi):
@@ -254,6 +389,7 @@ def main():
         expect(event.startswith("service: Starting version"), f"no start event in the Event Log: {event!r}")
         protocols = status.get("supportedProtocols", [])
         expect(len(protocols) == 5, f"offered protocols: {protocols}")
+        check_openconnect()
 
     def refused_while_connected():
         next_release(new, later)
@@ -272,6 +408,7 @@ def main():
         install(later, "upgrade-next")
         installed_as(NEXT_VERSION)
         expect(answering() is not None, "the upgraded service does not answer")
+        check_openconnect()
 
     def uninstall_while_connected(protocol):
         def step():
@@ -288,6 +425,7 @@ def main():
         install(new, "final")
         installed_as(new_version)
         expect(answering() is not None, "the service does not answer")
+        check_openconnect()
 
     steps = [("clean-start", clean_start), ("install", fresh_install), ("upgrade", upgrade_idle),
              ("refused-while-connected", refused_while_connected), ("upgrade-after-disconnect", upgrade_after_disconnect),

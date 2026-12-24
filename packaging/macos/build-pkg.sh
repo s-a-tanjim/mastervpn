@@ -21,6 +21,9 @@
 # With MASTERVPN_BUNDLE_OPENVPN=1 the controller component also carries the
 # OpenVPN engine, libmastervpn_openvpn.dylib (build-openvpn.sh), beside the
 # controller. Without it the controller does not offer OpenVPN.
+#
+# When build-openconnect.sh has left target/openconnect-stage, the package also
+# carries the OpenConnect helper, as its own component com.mastervpn.openconnect.
 set -eu
 
 if [ -z "${MASTERVPN_MACOS_CLIENT_REQUIREMENT:-}" ]; then
@@ -67,6 +70,28 @@ if [ "${MASTERVPN_BUNDLE_STRONGSWAN:-0}" = 1 ]; then
   strongswan_ref="<pkg-ref id=\"com.mastervpn.strongswan\" version=\"$version\">strongswan.pkg</pkg-ref>"
 fi
 
+# 1c. Optional: the OpenConnect helper, checked against what its build recorded.
+# Its preinstall is strongSwan's: no update under a live session.
+openconnect_choice=""
+openconnect_line=""
+openconnect_ref=""
+openconnect="$root/target/openconnect-stage"
+if [ -d "$openconnect" ]; then
+  python3 "$root/packaging/openconnect_payload.py" verify macos "$openconnect" ||
+    { echo "$openconnect cannot be packaged: build it again or delete it." >&2; exit 1; }
+  installed="$stage/openconnect/Library/PrivilegedHelperTools/mastervpn-openconnect"
+  mkdir -p "$installed" "$stage/openconnect-scripts"
+  install -m 755 "$openconnect/openconnect-helper" "$openconnect/libopenconnect.5.dylib" "$installed/"
+  install -m 644 "$openconnect"/*.txt "$installed/"
+  install -m 755 "$root/packaging/macos/strongswan-scripts/preinstall" \
+    "$root/packaging/macos/openconnect-scripts/postinstall" "$stage/openconnect-scripts/"
+  pkgbuild --root "$stage/openconnect" --identifier com.mastervpn.openconnect --version "$version" \
+    --scripts "$stage/openconnect-scripts" --install-location / "$stage/openconnect.pkg"
+  openconnect_line='<line choice="com.mastervpn.openconnect"/>'
+  openconnect_choice='<choice id="com.mastervpn.openconnect" visible="false"><pkg-ref id="com.mastervpn.openconnect"/></choice>'
+  openconnect_ref="<pkg-ref id=\"com.mastervpn.openconnect\" version=\"$version\">openconnect.pkg</pkg-ref>"
+fi
+
 # 2. The desktop app.
 (cd "$root" && npm ci && npm run tauri --workspace '@mastervpn/desktop' -- build --bundles app)
 app="$root/target/release/bundle/macos/MasterVPN.app"
@@ -89,13 +114,13 @@ cat > "$stage/distribution.xml" <<XML
 <installer-gui-script minSpecVersion="2">
   <title>MasterVPN</title>
   <options customize="never" require-scripts="true" hostArchitectures="$arch"/>
-  <choices-outline><line choice="default"><line choice="app.mastervpn.desktop"/>$strongswan_line<line choice="com.mastervpn.controller"/></line></choices-outline>
+  <choices-outline><line choice="default"><line choice="app.mastervpn.desktop"/>$strongswan_line$openconnect_line<line choice="com.mastervpn.controller"/></line></choices-outline>
   <choice id="default"/>
   <choice id="app.mastervpn.desktop" visible="false"><pkg-ref id="app.mastervpn.desktop"/></choice>
-  $strongswan_choice
+  $strongswan_choice$openconnect_choice
   <choice id="com.mastervpn.controller" visible="false"><pkg-ref id="com.mastervpn.controller"/></choice>
   <pkg-ref id="app.mastervpn.desktop" version="$version">app.pkg</pkg-ref>
-  $strongswan_ref
+  $strongswan_ref$openconnect_ref
   <pkg-ref id="com.mastervpn.controller" version="$version">controller.pkg</pkg-ref>
 </installer-gui-script>
 XML

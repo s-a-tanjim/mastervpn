@@ -17,6 +17,10 @@
 #
 # The OpenVPN engine (mastervpn_openvpn.dll) is built by build-openvpn.ps1, or
 # taken from MASTERVPN_OPENVPN_DLL when CI built it in an earlier job.
+#
+# The OpenConnect helper is optional: when build-openconnect.ps1 has left
+# target\openconnect-stage, the MSI carries it as a service of its own
+# (openconnect-fragment.wxs). This then needs Python 3 as `python`.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -104,6 +108,19 @@ Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-service.exe')
 Copy-Item (Join-Path $root 'target\release\mastervpn-service.exe') $stage
 Sign-File (Join-Path $stage 'mastervpn-service.exe')
 
+# 2b. Optional: the OpenConnect helper, checked against what its build recorded.
+#     The configuration adds its fragment to the MSI.
+$tauriOptions = @()
+$openconnect = Join-Path $root 'target\openconnect-stage'
+if (Test-Path $openconnect) {
+    python (Join-Path $root 'packaging\openconnect_payload.py') verify windows $openconnect
+    if ($LASTEXITCODE -ne 0) { throw 'target\openconnect-stage cannot be packaged: build it again or delete it.' }
+    Copy-Item -Recurse $openconnect (Join-Path $stage 'openconnect')
+    Sign-File (Join-Path $stage 'openconnect\openconnect-helper.exe')
+    Sign-File (Join-Path $stage 'openconnect\libopenconnect-5.dll')
+    $tauriOptions = @('--config', (Join-Path $PSScriptRoot 'openconnect.conf.json'))
+}
+
 # 3. Desktop app + MSI through Tauri, which includes service-fragment.wxs
 #    (bundle.windows.wix in tauri.conf.json). The fragment reads the staged files
 #    from target\windows-stage, relative to itself.
@@ -111,7 +128,7 @@ Push-Location $root
 try {
     npm ci
     if ($LASTEXITCODE -ne 0) { throw 'npm ci failed.' }
-    npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi
+    npm run tauri --workspace '@mastervpn/desktop' -- build --bundles msi @tauriOptions
     if ($LASTEXITCODE -ne 0) { throw 'tauri build failed.' }
 } finally { Pop-Location }
 Assert-StaticCrt (Join-Path $root 'target\release\mastervpn-desktop.exe')
