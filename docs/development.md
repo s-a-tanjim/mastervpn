@@ -78,7 +78,8 @@ New Tauri commands go in `apps/desktop/src-tauri/build.rs`, which generates thei
 | Fuzz replay | `fuzz/corpus`, `fuzz/regressions` | `cargo test -p mastervpn-fuzz-targets --locked` (part of the workspace tests) |
 | Frontend unit | `apps/desktop/src/*.test.ts(x)` | `npm test` |
 | Browser | `tests/ui` | `npm run test:e2e` |
-| Python fixtures and harness helpers | `scripts/test_*.py`, `scripts/linux/test_*.py`, `scripts/windows/test_*.py` | `python3 <file>` |
+| Python fixtures, packaging and harness helpers | `scripts/test_*.py`, `scripts/linux/test_*.py`, `scripts/windows/test_*.py` | `python3 <file>` |
+| OpenConnect helper | [`helpers/openconnect/tests`](../helpers/openconnect/README.md) | `make -C helpers/openconnect check`; `check-library` needs the built library and Python's `cryptography` |
 | Native OpenVPN | `experiments/openvpn` (CTest) | see below |
 | Privileged harnesses | `scripts/linux/*-smoke.sh`, `scripts/macos/*smoke.py` | disposable VM or CI only |
 
@@ -134,7 +135,7 @@ OpenVPN Core's own profile parser, the filter for pushed options and Core's read
 
 ## Privileged tests in a disposable VM
 
-The root harnesses change kernel networking. Run them only in a throwaway VM, never on a workstation: they refuse to start elsewhere (`systemd-detect-virt --vm`; on Windows the BIOS name) unless `MASTERVPN_LAB_ON_THIS_MACHINE=yes` is set. Setup and controller details: [Linux controller](linux-controller.md).
+The root harnesses change kernel networking. Run them only in a throwaway VM, never on a workstation: they refuse to start elsewhere (`systemd-detect-virt --vm`; on Windows the BIOS name) unless `MASTERVPN_LAB_ON_THIS_MACHINE=yes` is set (`sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes …`), as CI does on its throwaway runners. Setup and controller details: [Linux controller](linux-controller.md).
 
 Example VM: `multipass launch 24.04 --name mvpn-lab --cpus 8 --memory 12G --disk 40G`, then install the packages from the `linux-lab` job in `.github/workflows/check.yml`, plus `xvfb webkit2gtk-driver dbus-x11`, Rust and Node 24. Build inside the VM, not from a host `target/`.
 
@@ -193,8 +194,9 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | The same with `--server chr`, with `--router openwrt` and with both ([independent servers](remote-access.md#independent-servers)), on Linux and Windows | All |
 | [`openvpn-session-smoke.sh`](../scripts/linux/openvpn-session-smoke.sh) | `one-time-code-reneg-0` (`MASTERVPN_SMOKE_ONLY=advanced`); all web sign-in cases, a frozen controller among them (`MASTERVPN_SMOKE_ONLY=sign-in`) |
 | [`app-rules-smoke.py`](../scripts/linux/app-rules-smoke.py) (Linux) | All |
-| [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `neighbour`, `gateway-change`, `os-doh*` |
-| [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) (macOS CI) | The guard's rule for the tunnel's address, stateless passes, ending states on release, and recording host routes; in `smoke.py` also the Mac's own traffic to it |
+| [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py) (Windows) | `neighbour`, `gateway-change`, `os-doh*`, `sign-in-*`, and every AnyConnect case (the server VM needs `ocserv python3-cryptography`) |
+| [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) (macOS CI) | The guard's rule for the tunnel's address, stateless passes, ending states on release, and recording host routes; in `smoke.py` also the Mac's own traffic to it; in `openvpn-smoke.py` web sign-in |
+| [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py) (macOS CI) | All |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
 | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe and the data directory against other local users |
 
@@ -226,11 +228,12 @@ Changes to these need the platform's other smokes too, since every session uses 
 
 | Changed | Rerun |
 | --- | --- |
-| WFP filters or weights, name resolution rules (`windows/wfp.rs`, `windows/name_rules.rs`) | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py), every protocol and case, then with `--nat`; [`installer-smoke.py`](../scripts/windows/installer-smoke.py) for uninstall and upgrade; [`boot-smoke.py`](../scripts/windows/boot-smoke.py), every kind |
+| WFP filters or weights, name resolution rules, web sign-in (`windows/wfp.rs`, `windows/name_rules.rs`, `windows/sign_in.rs`) | [`remote-access-smoke.py`](../scripts/windows/remote-access-smoke.py), every protocol and case, then with `--nat`; [`installer-smoke.py`](../scripts/windows/installer-smoke.py) for uninstall and upgrade; [`boot-smoke.py`](../scripts/windows/boot-smoke.py), every kind |
 | Pipe, authorization, data directory (`windows/pipe.rs`, `windows/identity.rs`, `windows/authorization.rs`, `windows/store.rs`) | [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py), then its `planted-*` cases with `--msi` |
 | Linux routes, guard, split DNS, or what a session does when the network changes | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py), every protocol, the `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `split-dns*`, `router-*`, `roam-*`, `link-down-*` and `resume*` cases |
-| pf anchor, DNS entry (`macos/guard.rs`, `guard_macos.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
+| pf anchor, DNS entry (`macos/guard.rs`, `guard_macos.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
 | IKEv2 selectors (`remote_access_macos.rs`) | [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) |
+| OpenConnect helper or its channel (`helpers/openconnect`, `openconnect_channel.rs`, `openconnect_session.rs`) | `remote-access-smoke.py --protocol anyconnect` and `installer-smoke.py` on Windows; [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py) and [`package-smoke.sh`](../scripts/macos/package-smoke.sh) on macOS |
 
 **Interactive lab.** Runs the `linux-lab` desktop and a lab controller together in a NAT'd namespace. Start it as your ordinary user from the VM's graphical session; it asks for sudo. Quit disconnects and removes the namespace. Logs: `/var/tmp/mastervpn-desktop-lab/`.
 
@@ -244,6 +247,6 @@ bash scripts/linux/lab-bundle.sh   # target/mastervpn-lab.tar.gz for a VM on the
 
 | Workflow | Trigger | Does |
 | --- | --- | --- |
-| `check.yml` | pull requests (not docs), manual | Format, build, types, unit tests, Clippy, `npm audit --omit=dev` on Linux/Windows/macOS. Linux adds `linux-lab` desktop tests, dependency inventories, controller IPC smoke, package checks and Playwright. `windows-packages` builds the OpenVPN DLL and unsigned MSI when the engine, Windows packaging or release build inputs change (always on manual runs). `linux-lab` runs the privileged WireGuard and OpenVPN harnesses, fuzzing and sanitizers |
-| `macos-smoke.yml` | PRs touching controller code | `smoke`: `scripts/macos/smoke.py` under sudo against a loopback WireGuard peer, then package install/update/uninstall. `protocols`: builds the OpenVPN dylib and charon, then runs `openvpn-smoke.py`, `pptp-smoke.py` and `ikev2-smoke.py` in turn against loopback servers |
+| `check.yml` | pull requests (not docs), manual | Format, build, types, unit tests, Clippy, `npm audit --omit=dev` on Linux/Windows/macOS. Linux adds `linux-lab` desktop tests, dependency inventories, the packaging and harness helpers' own tests, controller IPC smoke, package checks and Playwright. `windows-packages` builds the OpenVPN DLL, the OpenConnect helper and the unsigned MSI when an engine, Windows packaging or release build inputs change (always on manual runs). `linux-lab` runs the privileged WireGuard and OpenVPN harnesses, fuzzing and sanitizers |
+| `macos-smoke.yml` | PRs touching controller code | `smoke`: `scripts/macos/smoke.py` under sudo against a loopback WireGuard peer, then the OpenConnect helper with its own tests and package install/update/uninstall. `protocols`: builds the OpenVPN dylib, charon and the OpenConnect helper, then runs `openvpn-smoke.py`, `pptp-smoke.py`, `openconnect-smoke.py` and `ikev2-smoke.py` in turn against loopback servers |
 | `release.yml` | `v*` tags, manual | Linux packages and APT repositories, macOS package, Windows MSI, install tests, signing, GitHub release |

@@ -25,11 +25,17 @@ What the inventories are not:
 
 - Not a list of code in a binary. Cargo's workspace resolution unifies features, and build dependencies and macros may not ship.
 - Not a license review. Declared SPDX expressions are copied; legacy `MIT/Apache-2.0` forms are marked for review; missing declarations stay missing.
-- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows and macOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library.
+- Not complete. OpenSSL, LZ4, Asio, system libraries, compiler runtimes, SDKs and drivers need separate evidence. On Windows and macOS, OpenSSL, LZ4 and Asio come from vcpkg at commit `9eec002df1cd109f8f104cd966a763daf9751489` (OpenSSL 3.6.5, LZ4 1.10.0, Asio 1.32.0) and are linked statically into the engine library. The [OpenConnect helper](#openconnect-helper-windows-macos) has its own.
 
 ## OpenVPN Core
 
 [`source-license.json`](../experiments/openvpn/source-license.json) records Core 3.11.8 at revision `4f3bdef73245d4ee9e8216c5d65baccc9568f6ef`, the archive SHA-256, the declared `AGPL-3.0-only OR MPL-2.0` license and the hash of its `LICENSE.md`. That file also grants an OpenSSL linking exception for AGPLv3. Generation fails if the CMake download pin no longer matches this record. When updating Core, verify the new archive and license, review the overlays, then update the record.
+
+## OpenConnect helper (Windows, macOS)
+
+[`helpers/openconnect`](../helpers/openconnect/README.md) links openconnect 9.21's library (LGPL-2.1) from `https://www.infradead.org/openconnect/download/openconnect-9.21.tar.gz`, SHA-256 `5b32369467db6e5f317aa1ed12cfcbb81ed00bdbc765450b6bfcbdc300944a58`, pinned in [`source.env`](../helpers/openconnect/source.env) and changed by [`patches/`](../helpers/openconnect/patches). It ships as a separate `libopenconnect-5.dll` or `libopenconnect.5.dylib` beside the helper, with its licence and a `SOURCE.txt` that names the source, the patches and the build script. No distribution updates it: watch openconnect's releases. Its signature is checked by hand when the pin changes.
+
+Inside the library, static, from the vcpkg commit above: OpenSSL 3.6.5 (Apache-2.0) and, on Windows, libxml2 2.15.4 (MIT) and zlib 1.3.2 (Zlib). macOS uses its own libxml2 and zlib. The Windows files are built with WinLibs GCC 16.2.0 and mingw-w64 14.0.0 (SHA-256 `3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1`) and contain parts of their runtimes, whose notices ship beside them.
 
 ## Bundled data
 

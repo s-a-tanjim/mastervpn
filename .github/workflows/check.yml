@@ -65,6 +65,15 @@ jobs:
           python3 scripts/dependency_inventory.py controller target/dependency-inventories/controller.cdx.json
           python3 scripts/dependency_inventory.py desktop target/dependency-inventories/desktop.cdx.json
           python3 scripts/dependency_inventory.py frontend target/dependency-inventories/frontend.cdx.json
+      - name: Test the packaging and lab scripts offline
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/test_openconnect_packaging.py
+          python3 scripts/linux/test_lab_machine.py
+          python3 scripts/linux/test_lab_cases.py
+          python3 scripts/linux/test_lab_capture.py
+          python3 scripts/linux/test_independent_servers.py
+          python3 scripts/windows/test_lab_helpers.py
       - name: Qualify Linux kernel notification subscription
         if: runner.os == 'Linux'
         run: |
@@ -90,11 +99,14 @@ jobs:
         run: |
           cargo test -p mastervpn-desktop --features linux-lab --locked
           cargo clippy -p mastervpn-desktop --all-targets --features linux-lab --locked -- -D warnings
+      # Root's lab scripts refuse a computer that does not say it is a virtual
+      # machine (scripts/linux/lab_machine.py). A hosted runner is thrown away
+      # whatever it says.
       - name: Build and qualify Linux controller authorization and startup coordination
         if: runner.os == 'Linux'
         run: |
           cargo build -p mastervpn-service --locked
-          sudo python3 scripts/linux/controller-smoke.py target/debug/mastervpn-service
+          sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes python3 scripts/linux/controller-smoke.py target/debug/mastervpn-service
       - name: Install browser test runtime
         if: runner.os == 'Linux'
         run: npx playwright install --with-deps chromium
@@ -119,18 +131,18 @@ jobs:
           done
 
   # Builds the OpenVPN 3 Core adapter with MSVC (static C runtime, pinned
-  # vcpkg), runs its ABI test and loads it from the service's Windows code, then
-  # builds the unsigned MSI around it. It proves the engine builds, its ABI
-  # matches and the MSI builds, not that it installs or connects
-  # (docs/windows.md).
+  # vcpkg), runs its ABI test and loads it from the service's Windows code,
+  # builds the OpenConnect helper with a pinned MinGW, then the unsigned MSI
+  # around both. It proves that they build and the engine's ABI matches, not
+  # that anything installs or connects (docs/windows.md).
   windows-packages:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Code that only compiles is already checked by the windows-latest leg
-      # of `check`, so on a pull request the engine and MSI are built only when
-      # the engine, the packaging or the release build inputs change.
-      - name: Check whether the engine or packaging changed
+      # of `check`, so on a pull request the engine, the helper and the MSI are
+      # built only when they, the packaging or the release build inputs change.
+      - name: Check whether the engine, the helper or packaging changed
         id: changes
         shell: bash
         env:
@@ -139,11 +151,11 @@ jobs:
           if [ -z "$BASE" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; exit 0; fi
           git fetch --depth=1 origin "$BASE"
           if git diff --name-only "$BASE" HEAD | grep -qE \
-            '^(packaging/windows/|experiments/openvpn/|crates/service/src/windows/|\.cargo/)|^(crates/service/Cargo\.toml|apps/desktop/src-tauri/(tauri\.conf\.json|Cargo\.toml|build\.rs)|apps/desktop/package\.json|package-lock\.json|Cargo\.lock|\.github/workflows/check\.yml)$'; then
+            '^(packaging/windows/|packaging/openconnect_payload\.py|helpers/openconnect/|experiments/openvpn/|crates/service/src/windows/|\.cargo/)|^(crates/service/Cargo\.toml|apps/desktop/src-tauri/(tauri\.conf\.json|Cargo\.toml|build\.rs)|apps/desktop/package\.json|package-lock\.json|Cargo\.lock|\.github/workflows/check\.yml)$'; then
             echo "build=true" >> "$GITHUB_OUTPUT"
           else
             echo "build=false" >> "$GITHUB_OUTPUT"
-            echo "No engine or packaging change; skipping the Windows packages." >> "$GITHUB_STEP_SUMMARY"
+            echo "No engine, helper or packaging change; skipping the Windows packages." >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.changes.outputs.build == 'true'
@@ -154,9 +166,9 @@ jobs:
         if: steps.changes.outputs.build == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.changes.outputs.build == 'true'
-      # vcpkg reuses the OpenSSL/LZ4/Asio packages it built before when their
-      # ABI (port versions, triplet, compiler) is unchanged. The runner image
-      # is in the key so a new MSVC saves a fresh set.
+      # vcpkg reuses the packages it built before when their ABI (port versions,
+      # triplet, compiler) is unchanged. The runner image is in the key so a new
+      # MSVC saves a fresh set.
       - name: Prepare the vcpkg binary cache
         if: steps.changes.outputs.build == 'true'
         id: vcpkg
@@ -171,7 +183,7 @@ jobs:
         if: steps.changes.outputs.build == 'true'
         with:
           path: ${{ steps.vcpkg.outputs.dir }}
-          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/windows/build-openvpn.ps1') }}
+          key: vcpkg-${{ steps.vcpkg.outputs.image }}-${{ hashFiles('packaging/windows/build-openvpn.ps1', 'packaging/windows/build-openconnect.ps1', 'packaging/windows/triplets/*') }}
           restore-keys: vcpkg-
       - name: Build and test the OpenVPN engine DLL
         if: steps.changes.outputs.build == 'true'
@@ -182,6 +194,25 @@ jobs:
       - name: Load the engine from the service
         if: steps.changes.outputs.build == 'true'
         run: cargo test -p mastervpn-service --lib --locked -- --ignored engine_dll
+      # The compiler, the shell and openconnect's source, each checked by
+      # SHA-256 on every build.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.changes.outputs.build == 'true'
+        with:
+          path: target/openconnect-downloads
+          key: openconnect-windows-${{ hashFiles('packaging/windows/build-openconnect.ps1', 'helpers/openconnect/source.env') }}
+      - name: Build the OpenConnect helper
+        id: openconnect
+        if: steps.changes.outputs.build == 'true'
+        shell: pwsh
+        run: ./packaging/windows/build-openconnect.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() && steps.openconnect.outcome == 'failure' }}
+        with:
+          name: openconnect-windows-build-logs
+          path: |
+            target/vcpkg/buildtrees/*/*.log
+            target/openconnect-windows/build/source/config.log
       - name: Build the unsigned MSI
         if: steps.changes.outputs.build == 'true'
         shell: pwsh
@@ -201,6 +232,7 @@ jobs:
 
   # Privileged Linux tunnel tests in private network and mount namespaces:
   # WireGuard first, then the native OpenVPN embedding and its live-server lab.
+  # Why their steps set MASTERVPN_LAB_ON_THIS_MACHINE: see the job `check`.
   linux-lab:
     runs-on: ubuntu-24.04
     steps:
@@ -233,7 +265,7 @@ jobs:
               output.write(f"MASTERVPN_SERVICE_TESTS={executables[0]}\n")
           PY
       - name: Test WireGuard in private network and mount namespaces
-        run: sudo /bin/bash scripts/linux/wireguard-smoke.sh target/debug/mastervpn-service "$MASTERVPN_SERVICE_TESTS"
+        run: sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes /bin/bash scripts/linux/wireguard-smoke.sh target/debug/mastervpn-service "$MASTERVPN_SERVICE_TESTS"
       - name: Build and test the pinned Core C and Rust boundary
         run: |
           cmake -S experiments/openvpn -B target/openvpn -DCMAKE_BUILD_TYPE=Debug
@@ -286,14 +318,14 @@ jobs:
       - name: Validate live-server fixtures without networking
         run: python3 scripts/linux/test_openvpn_session.py target/openvpn/libmastervpn_openvpn.so
       - name: Qualify real socket approval and TUN devices in private namespaces
-        run: sudo /bin/bash scripts/linux/openvpn-tun-smoke.sh target/openvpn/openvpn_tun_test
+        run: sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes /bin/bash scripts/linux/openvpn-tun-smoke.sh target/openvpn/openvpn_tun_test
       - name: Verify host protection before native OpenVPN approval
-        run: sudo /bin/bash scripts/linux/openvpn-guard-smoke.sh target/openvpn/openvpn_guard_lab
+        run: sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes /bin/bash scripts/linux/openvpn-guard-smoke.sh target/openvpn/openvpn_guard_lab
       - name: Qualify live OpenVPN authentication, hostname bootstrap, retry, traffic and recovery
         timeout-minutes: 30
         run: |
           cargo build -p mastervpn-service --locked
-          sudo /bin/bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-service
+          sudo env MASTERVPN_LAB_ON_THIS_MACHINE=yes /bin/bash scripts/linux/openvpn-session-smoke.sh target/openvpn/openvpn_guard_lab target/debug/mastervpn-service
       - name: Check native memory and undefined behavior
         run: |
           cmake -S experiments/openvpn -B target/openvpn-asan \
