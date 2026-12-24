@@ -53,6 +53,7 @@ mod ras;
 mod registry;
 mod remote;
 pub mod service;
+mod sign_in;
 pub mod store;
 mod tunnel;
 mod wfp;

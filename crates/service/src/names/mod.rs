@@ -1,6 +1,7 @@
 //! Name rules and split DNS, shared by the Linux, macOS and Windows
 //! controllers: the per-session state ([`state`]) and the DNS forwarder
-//! ([`forwarder`]). Each platform supplies a [`forwarder::Host`] for its
+//! ([`forwarder`]), and the resolver of a web sign-in ([`sign_in`]). Each
+//! platform supplies a [`forwarder::Host`] for its
 //! guard, routes and sockets.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{io, mem::size_of, os::fd::RawFd};
@@ -11,7 +12,7 @@ pub(crate) mod darwin;
 pub(crate) mod forwarder;
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) mod host_routes;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod sign_in;
 pub(crate) mod state;
 

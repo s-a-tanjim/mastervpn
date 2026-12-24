@@ -70,6 +70,10 @@ mod sstp;
 mod strongswan_vici;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_socket;
+/// How the Windows and macOS OpenVPN engines take a web sign-in, tested on
+/// every host.
+#[cfg(any(windows, target_os = "macos", test))]
+mod web_sign_in_step;
 #[cfg(target_os = "linux")]
 pub mod wireguard;
 #[cfg(target_os = "linux")]
@@ -110,6 +114,43 @@ pub struct Peer {
 
 /// Decides whether a peer may change networking. Status needs no decision.
 pub type Authorize = fn(Peer) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+/// How log lines name a caller, and what decides under [`Access::Shared`].
+struct Callers {
+    authority: &'static str,
+    /// What [`Peer::uid`] is here.
+    label: &'static str,
+}
+
+const LINUX_CALLERS: Callers = Callers {
+    authority: "polkit",
+    label: "UID",
+};
+/// `windows::authorization`. The label is the last part of the user's SID.
+const WINDOWS_CALLERS: Callers = Callers {
+    authority: "The rule for the console user and LocalSystem",
+    label: "RID",
+};
+/// `macos::authorization`.
+const MACOS_CALLERS: Callers = Callers {
+    authority: "The rule for the console user and root",
+    label: "UID",
+};
+const CALLERS: Callers = if cfg!(windows) {
+    WINDOWS_CALLERS
+} else if cfg!(target_os = "macos") {
+    MACOS_CALLERS
+} else {
+    LINUX_CALLERS
+};
+
+impl Callers {
+    fn decision(&self, authorized: bool, command: &str, caller: u32) -> String {
+        let Self { authority, label } = self;
+        let decision = if authorized { "authorized" } else { "refused" };
+        format!("{authority} {decision} {command} for {label} {caller}.")
+    }
+}
 
 /// Sessions under shared access belong to this principal rather than to the
 /// requesting user, so any authorized user can disconnect them, as with
@@ -428,14 +469,16 @@ impl Controller {
         let result = if !self.permits(peer.uid) {
             log_warn!(
                 "request",
-                "Refused a request from UID {}: not the allowed user.",
+                "Refused a request from {} {}: not the allowed user.",
+                CALLERS.label,
                 peer.uid
             );
             Err(ErrorCode::PermissionDenied)
         } else if request.protocol_version != PROTOCOL_VERSION {
             log_warn!(
                 "request",
-                "Refused a request from UID {}: protocol version {}, this controller speaks {}.",
+                "Refused a request from {} {}: protocol version {}, this controller speaks {}.",
+                CALLERS.label,
                 peer.uid,
                 request.protocol_version,
                 PROTOCOL_VERSION
@@ -453,21 +496,11 @@ impl Controller {
                     } else if authorize(peer).await {
                         // Log reads repeat every second while someone watches.
                         if !matches!(request.command, Command::Logs { .. }) {
-                            log_debug!(
-                                "request",
-                                "polkit authorized {} for UID {}.",
-                                command_name(&request.command),
-                                peer.uid
-                            );
+                            log_debug!("request", "{}", CALLERS.decision(true, name, peer.uid));
                         }
                         self.command(SHARED_OWNER, peer.uid, request.command).await
                     } else {
-                        log_warn!(
-                            "request",
-                            "polkit refused {} for UID {}.",
-                            command_name(&request.command),
-                            peer.uid
-                        );
+                        log_warn!("request", "{}", CALLERS.decision(false, name, peer.uid));
                         Err(ErrorCode::PermissionDenied)
                     }
                 }
@@ -1048,8 +1081,12 @@ fn parse_openvpn(
     caller: u32,
     app_rules: Option<SessionApps>,
 ) -> Result<OpenVpnConfiguration, Box<dyn std::error::Error>> {
-    let _ = (caller, app_rules);
-    OpenVpnConfiguration::parse_excluding(input, local)
+    let _ = app_rules;
+    let config = OpenVpnConfiguration::parse_excluding(input, local)?;
+    if let Some(sign_in) = config.sign_in() {
+        sign_in.started_by(caller);
+    }
+    Ok(config)
 }
 
 #[cfg(target_os = "linux")]
@@ -1153,6 +1190,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_log_names_what_decides_on_each_platform() {
+        for (callers, authorized, line) in [
+            (LINUX_CALLERS, true, "polkit authorized connect for UID 7."),
+            (LINUX_CALLERS, false, "polkit refused connect for UID 7."),
+            (
+                WINDOWS_CALLERS,
+                true,
+                "The rule for the console user and LocalSystem authorized connect for RID 7.",
+            ),
+            (
+                MACOS_CALLERS,
+                false,
+                "The rule for the console user and root refused connect for UID 7.",
+            ),
+        ] {
+            assert_eq!(callers.decision(authorized, "connect", 7), line);
+        }
+    }
+
     #[tokio::test]
     async fn the_log_is_read_by_authorized_users_only() {
         let controller = Controller::new(1000).unwrap();
@@ -1164,7 +1221,7 @@ mod tests {
         };
         assert!(batch.records.iter().any(|record| record.source == "request"
             && record.level == mastervpn_core::logs::LogLevel::Warn
-            && record.message.contains("UID 1001")));
+            && record.message.contains(&format!("{} 1001", CALLERS.label))));
         let next: u64 = batch.next.parse().unwrap();
         let Ok(Reply::Logs(later)) = controller.handle(1000, logs(Some(next))).await.result else {
             panic!("expected log records");

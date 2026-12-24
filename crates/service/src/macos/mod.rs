@@ -49,6 +49,7 @@ mod openvpn_engine;
 mod other_vpns;
 mod remote;
 pub mod service;
+mod sign_in;
 mod store;
 mod tunnel;
 mod utun;

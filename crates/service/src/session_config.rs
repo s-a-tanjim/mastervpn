@@ -457,6 +457,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_linux_offers_a_web_sign_in() {
+        for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
+            assert!(!supported.contains(&ControllerFeature::WebSignIn));
+            assert!(refuse_unsupported(supported, None, None, &[], true).is_err());
+        }
+        assert!(refuse_unsupported(ControllerFeature::ALL, None, None, &[], true).is_ok());
+    }
+
+    #[test]
     fn split_dns_and_blocked_app_dns_build_the_forwarders_state() {
         use mastervpn_core::model::DnsChoice;
         let parse = |source: Zeroizing<String>, dns: Option<DnsChoice>| {

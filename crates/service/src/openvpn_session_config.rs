@@ -2,8 +2,8 @@
 //! Linux has its own richer configuration (`wireguard/openvpn/configuration.rs`);
 //! this one is built for every target in tests so Linux CI checks its rules.
 //!
-//! Name rules (domain routing), split DNS, replacement DNS servers and
-//! names-only maps are refused unless the platform reports them
+//! Name rules (domain routing), split DNS, replacement DNS servers, names-only
+//! maps and web sign-in are refused unless the platform reports them
 //! (`session_config::FEATURES`), never ignored, exactly as for WireGuard.
 //! What the tunnel can carry is known only once the server assigns
 //! addresses, so the names state starts without it.
@@ -11,8 +11,9 @@
 
 use crate::{
     names::state::{DomainState, LookupPolicy},
-    openvpn_server::{Pin, Server},
+    openvpn_server::{Pin, Server, attempt_limit},
     other_vpns::OtherVpns,
+    sign_in::SignIn,
 };
 use ipnet::IpNet;
 use mastervpn_core::{
@@ -50,6 +51,8 @@ pub struct OpenVpnSession {
     password: Zeroizing<String>,
     /// A static-challenge answer is used once; a retry cannot replay it.
     response: Mutex<Option<Zeroizing<String>>>,
+    /// Present when the profile allows a web sign-in.
+    sign_in: Option<Arc<SignIn>>,
 }
 
 /// Replacement DNS servers, checked as on Linux: addresses, deduplicated,
@@ -172,7 +175,15 @@ impl OpenVpnSession {
             state.set_other_vpns(other_vpns.clone());
             state
         });
+        let sign_in = profile.advanced().web_sign_in.as_ref();
+        let sign_in = sign_in
+            .map(|allowed| {
+                let renewal = profile.advanced().renegotiate_seconds;
+                SignIn::new(&allowed.sites, attempt_limit(&profile), renewal).map(Arc::new)
+            })
+            .transpose()?;
         Ok(Self {
+            sign_in,
             profile,
             server,
             routes,
@@ -186,6 +197,9 @@ impl OpenVpnSession {
         })
     }
 
+    pub(crate) fn sign_in(&self) -> Option<&Arc<SignIn>> {
+        self.sign_in.as_ref()
+    }
     pub fn profile(&self) -> &OpenVpnProfile {
         &self.profile
     }
@@ -329,6 +343,40 @@ mod tests {
         let mut names_only = input(fixture());
         names_only.destinations.clear();
         assert!(OpenVpnSession::parse_excluding(names_only, &[]).is_err());
+    }
+
+    #[test]
+    fn a_web_sign_in_is_refused_here_and_carried_where_it_is_built() {
+        use crate::session_config::{MACOS_FEATURES, WINDOWS_FEATURES};
+        use mastervpn_core::{
+            model::OpenVpnWebSignIn,
+            openvpn::web_sign_in::{MAX_WINDOW, SignInPage},
+        };
+        let parse = |supported, sites: Option<&[&str]>, directives: &str| {
+            let mut request = input(&format!("{directives}{}", fixture()));
+            request.web_sign_in = sites.map(|sites| OpenVpnWebSignIn {
+                sites: sites.iter().map(ToString::to_string).collect(),
+            });
+            OpenVpnSession::parse_supported(supported, request, &[])
+        };
+        for supported in [WINDOWS_FEATURES, MACOS_FEATURES] {
+            assert!(parse(supported, Some(&[]), "").is_err());
+            assert!(parse(supported, None, "").unwrap().sign_in().is_none());
+        }
+        let all = mastervpn_ipc::ControllerFeature::ALL;
+        assert!(parse(all, None, "").unwrap().sign_in().is_none());
+        assert!(parse(all, Some(&["192.0.2.1"]), "").is_err());
+        // The profile's sites, and no longer than half the key renewal.
+        for (directives, limit) in [("", MAX_WINDOW.as_secs()), ("reneg-sec 300\n", 150)] {
+            let session = parse(all, Some(&["*.idp.example"]), directives).unwrap();
+            let sign_in = session.sign_in().unwrap();
+            let page = SignInPage::from_url("https://login.idp.example/").unwrap();
+            sign_in.begin(page, Some(MAX_WINDOW * 2)).unwrap();
+            let status = sign_in.status().unwrap();
+            assert_eq!((status.site_count, status.needs_approval), (1, false));
+            let left = u64::from(status.remaining_seconds);
+            assert!((limit - 5..=limit).contains(&left), "{left}");
+        }
     }
 
     #[test]

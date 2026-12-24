@@ -1,7 +1,7 @@
 //! One connection's web sign-in, shared by its engine, which learns the page
 //! and opens the window, and the executor, which shows it and passes on that
-//! the user wants it opened. Only Linux opens windows; elsewhere the shared
-//! executor never has one.
+//! the user wants it opened. Only Linux opens windows: the Windows and macOS
+//! engines refuse the sign-in.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use crate::{clock::boot_time, executor::Error};
 use mastervpn_core::{

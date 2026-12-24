@@ -1,7 +1,9 @@
 //! Lookups while a user signs in at a web page, before the tunnel exists: the
 //! page's host and the profile's sites are asked at this computer's own DNS
 //! servers, and their addresses pass the guard before the answer is given.
-//! Every other name fails, as it does without this.
+//! Every other name fails, as it does without this. The guard, the sockets and
+//! what makes the system ask here are the platform's.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use super::forwarder::{Answers, Host, Listener, Upstream, Work, directly, hedged};
 use crate::{other_vpns::OtherVpns, sign_in::Sites};
 use mastervpn_core::{
@@ -54,7 +56,8 @@ impl Drop for Resolver {
 }
 
 impl Resolver {
-    /// `index` is the interface whose resolver settings name `listen`.
+    /// `index` is the interface whose resolver settings name `listen`; the
+    /// loopback interface's where the settings are no interface's.
     pub async fn start<H: Host>(names: Names<H>, listen: IpAddr, index: u32) -> io::Result<Self> {
         let listener = Listener::bind(listen, index).await?;
         Ok(Self {
@@ -178,7 +181,7 @@ impl<H: Host> Window<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::names::forwarder::Apply;
+    use crate::names::forwarder::{Apply, RawSock};
     use mastervpn_core::domain::{DomainPattern, message::address_query};
     use std::{collections::HashMap, sync::Mutex as StdMutex};
 
@@ -202,7 +205,7 @@ mod tests {
     }
 
     impl Host for Network {
-        fn prepare_upstream(&self, _: std::os::fd::RawFd, _: &Upstream) -> io::Result<()> {
+        fn prepare_upstream(&self, _: RawSock, _: &Upstream) -> io::Result<()> {
             unreachable!("no real sockets")
         }
         async fn exchange(
