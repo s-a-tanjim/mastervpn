@@ -238,6 +238,10 @@ fn run_service() -> Result<(), Box<dyn Error>> {
             // First: a pass left by a crashed run must not outlive it.
             super::lockdown::start(directory.clone());
             super::sign_in::remove_left().await?;
+            // It ends with this service, and must not outlive a crash either.
+            if let Err(error) = super::openconnect::stop_service() {
+                crate::log_warn!("service", "An earlier OpenConnect helper did not stop: {error}");
+            }
             let journal = Journal::in_directory(&directory);
             let recovered = recover(&journal)?;
             // OpenVPN is offered only when its engine and Wintun load; the

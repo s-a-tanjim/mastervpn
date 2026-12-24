@@ -1,7 +1,8 @@
 //! Decisions of the Windows IKEv2, L2TP, PPTP and SSTP engine
 //! (`windows/remote.rs`) that need no Windows call: the phonebook entry, the
 //! name Windows dials, the guard's server permits, DNS and routes once
-//! connected, the hosts-file pin and the meaning of RAS error codes.
+//! connected, the hosts-file pin and the meaning of RAS error codes. Those of
+//! AnyConnect, GlobalProtect and Fortinet alone are in [`openconnect`].
 //!
 //! Compiled on every platform so its tests run on Linux. `windows/ras.rs`
 //! and `windows/remote.rs` check the constants below against `windows-sys` at
@@ -14,6 +15,8 @@ use mastervpn_core::{
     remote_access::{RemoteAccessProfile, RemoteProtocol, Server},
 };
 use std::{net::IpAddr, time::Duration};
+
+pub mod openconnect;
 
 /// The one entry of the service's private phonebook.
 pub const ENTRY: &str = "MasterVPN";
@@ -145,7 +148,7 @@ pub fn entry_plan(protocol: RemoteProtocol, phone: &str) -> Option<EntryPlan> {
             RASNP_IP,
             "(SSTP)",
         ),
-        // Windows has no client for them.
+        // Windows has no client for them: the helper connects.
         RemoteProtocol::AnyConnect | RemoteProtocol::GlobalProtect | RemoteProtocol::Fortinet => {
             return None;
         }
@@ -275,8 +278,8 @@ pub enum Carrier {
 /// protocol otherwise. Windows sends an IKEv2 tunnel's packets to the server
 /// as IP in IP (4 for an IPv4 packet, 41 for IPv6) before IPsec protects
 /// them, and the guard sees that first. L2TP adds its UDP 1701, which IPsec
-/// protects in transport mode; PPTP is TCP 1723 and GRE; SSTP is one TCP
-/// connection.
+/// protects in transport mode; PPTP is TCP 1723 and GRE; SSTP and the helper's
+/// protocols are one TCP connection.
 pub fn server_transports(profile: &RemoteAccessProfile) -> Vec<Carrier> {
     match profile.protocol() {
         RemoteProtocol::Ikev2 => vec![
@@ -293,11 +296,10 @@ pub fn server_transports(profile: &RemoteAccessProfile) -> Vec<Carrier> {
             Carrier::Udp(1701),
         ],
         RemoteProtocol::Pptp => vec![Carrier::Tcp(1723), Carrier::Ip(GRE)],
-        RemoteProtocol::Sstp => profile.tls_port().map(Carrier::Tcp).into_iter().collect(),
-        // Refused before a session exists; the guard would let nothing out.
-        RemoteProtocol::AnyConnect | RemoteProtocol::GlobalProtect | RemoteProtocol::Fortinet => {
-            Vec::new()
-        }
+        RemoteProtocol::Sstp
+        | RemoteProtocol::AnyConnect
+        | RemoteProtocol::GlobalProtect
+        | RemoteProtocol::Fortinet => profile.tls_port().map(Carrier::Tcp).into_iter().collect(),
     }
 }
 
@@ -759,6 +761,18 @@ mod tests {
             server_transports(&sstp("192.0.2.1", 8443)),
             &[Carrier::Tcp(8443)]
         );
+        // No UDP, so no DTLS or ESP either.
+        for protocol in ["AnyConnect", "GlobalProtect", "Fortinet"] {
+            let document = json!({
+                "format": "mastervpn-remote-access",
+                "version": 1,
+                "protocol": protocol,
+                "server": "192.0.2.1",
+                "openconnect": { "port": 8443, "signIn": "password" },
+            });
+            let profile = RemoteAccessProfile::parse(Zeroizing::new(document.to_string())).unwrap();
+            assert_eq!(server_transports(&profile), &[Carrier::Tcp(8443)]);
+        }
     }
 
     #[test]

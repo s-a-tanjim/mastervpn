@@ -1,12 +1,15 @@
 //! IKEv2, L2TP, PPTP and SSTP through Windows' own client, the Remote Access
-//! Service.
+//! Service; AnyConnect, GlobalProtect and Fortinet through the OpenConnect
+//! helper ([`super::openconnect`]).
 //!
 //! [`WindowsRemote`] implements the executor's `Platform` trait like
 //! [`super::openvpn::WindowsOpenVpn`], with RAS ([`super::ras`]) in place of
 //! an engine DLL. RAS creates and removes its own PPP or IKEv2 interface;
 //! this module adds the routes, DNS and guard permit on it through the same
 //! [`super::net`] and [`super::wfp`] code as the other engines. The decisions
-//! that need no Windows call are in `crate::remote_access_windows`.
+//! that need no Windows call are in `crate::remote_access_windows`. The
+//! OpenConnect helper takes RAS's place in the same sequence, with a Wintun
+//! adapter of ours: what differs is in [`super::openconnect`].
 //!
 //! Sequence per attempt:
 //!
@@ -36,10 +39,13 @@
 //! it up and removes the same pieces.
 use super::{
     names::{self, WinHost},
-    net, other_vpns,
+    net,
+    openconnect::{self, Assigned, Browser, Connection},
+    other_vpns,
     ras::{self, PublishedDns},
     store::{Journal, Record},
     wfp::{self, Endpoint, Guard, GuardError, Others, Persistence, Policy, Scope, Transport},
+    wintun,
 };
 use crate::{
     executor::Depth,
@@ -47,16 +53,19 @@ use crate::{
     names::{forwarder::Forwarder, state::DomainState},
     other_vpns::Yield,
     remote_access_windows::{self as plan, Carrier, DialTarget, Total},
+    session_config::FEATURES,
+    sign_in::SignIn,
 };
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::{
-        Action, CounterSample, Effect, Event, ProfileRef, Verification,
+        Action, CounterSample, Effect, Event, ProfileRef, RetryPolicy, Verification,
         model::{FailureCode, ProtectionState, ResolverActivity, SessionDns, SessionRouting},
     },
     domain::Carriable,
     remote_access::RemoteProtocol,
 };
+use mastervpn_ipc::ControllerFeature;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -75,15 +84,18 @@ use windows_sys::Win32::{
 
 pub type RemoteAccessConfiguration = crate::remote_access::Request;
 
+/// How long an attempt may take; the wait for a user who signs in on the
+/// server's page has its own limit.
+const ATTEMPT: Duration = Duration::from_secs(45);
 /// How long RAS gets to release a connection after `RasHangUpW`.
 const HANG_UP_WAIT: Duration = Duration::from_secs(5);
 
 /// The guard for one session: as for OpenVPN, with the server's transports
-/// permitted for `application`, or for any program without one.
+/// permitted for `owner`.
 fn policy(
     config: &RemoteAccessConfiguration,
     server: IpAddr,
-    application: Option<&[u8]>,
+    owner: &SocketOwner,
     others: Others,
 ) -> Policy {
     Policy {
@@ -111,8 +123,8 @@ fn policy(
                 Endpoint {
                     address: SocketAddr::new(server, port),
                     transport,
-                    application: application.map(<[u8]>::to_vec),
-                    account: None,
+                    application: owner.application.clone(),
+                    account: owner.account.clone(),
                 }
             })
             .collect(),
@@ -121,14 +133,34 @@ fn policy(
     }
 }
 
-/// The program whose sockets reach the server, where Windows names one:
-/// SSTP's service runs in `svchost.exe`. The other protocols' sockets belong
-/// to drivers as well.
-fn application(protocol: RemoteProtocol) -> std::io::Result<Option<Vec<u8>>> {
-    if protocol != RemoteProtocol::Sstp {
-        return Ok(None);
+/// Whose sockets reach the server, as [`Endpoint`] takes it; nothing means any.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SocketOwner {
+    application: Option<Vec<u8>>,
+    account: Option<Vec<u8>>,
+}
+
+/// SSTP's service runs in `svchost.exe`, and the OpenConnect helper is a
+/// program with an account of its own. The other protocols' sockets belong to
+/// drivers as well.
+fn socket_owner(protocol: RemoteProtocol) -> std::io::Result<SocketOwner> {
+    if protocol.is_openconnect() {
+        return Ok(SocketOwner {
+            application: Some(wfp::application_id(&openconnect::program()?)?),
+            account: Some(wfp::standing::account(plan::openconnect::ACCOUNT_SID)?),
+        });
     }
-    wfp::application_id(&ras::system_directory().join("svchost.exe")).map(Some)
+    let application = if protocol == RemoteProtocol::Sstp {
+        Some(wfp::application_id(
+            &ras::system_directory().join("svchost.exe"),
+        )?)
+    } else {
+        None
+    };
+    Ok(SocketOwner {
+        application,
+        account: None,
+    })
 }
 
 /// The connected interface and what was routed over it. Field order is drop order: the forwarder, which
@@ -153,7 +185,14 @@ impl Drop for Link {
 
 pub struct WindowsRemote {
     dial: Option<ras::Dial>,
+    // Before the connection whose adapter it uses.
     link: Option<Link>,
+    /// The attempt of a protocol the OpenConnect helper connects.
+    connection: Option<Connection>,
+    /// Its browser sign-in.
+    browser: Browser,
+    /// Loaded by the first such session.
+    wintun: Option<Arc<wintun::Library>>,
     guard: Option<Guard>,
     /// The DNS servers set on the tunnel's interface, until they are gone.
     dns: Option<PublishedDns>,
@@ -178,6 +217,9 @@ impl WindowsRemote {
         Self {
             dial: None,
             link: None,
+            connection: None,
+            browser: Browser::default(),
+            wintun: None,
             guard: None,
             dns: None,
             server: None,
@@ -234,26 +276,43 @@ impl WindowsRemote {
         config: &RemoteAccessConfiguration,
         cancel: &watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        let clean = self.guard.is_none() && self.dial.is_none() && self.link.is_none();
+        let clean = self.guard.is_none()
+            && self.dial.is_none()
+            && self.link.is_none()
+            && self.connection.is_none();
         if clean && wfp::retained().map_err(|_| FailureCode::EngineFailed)? {
             // An earlier session's guard is still installed: an explicit
             // Disconnect (or "Restore networking") must release it first.
             return Err(FailureCode::CleanupIncomplete);
+        }
+        if config.protocol().is_openconnect() {
+            self.prepare_helper(config)?;
         }
         other_vpns::pin_found(&config.other_vpns)?;
         let server = self.server(config, clean, cancel).await?;
         if self.server.is_some_and(|pinned| pinned != server) {
             return Err(FailureCode::CleanupIncomplete);
         }
-        let target = plan::dial_target(&config.profile, server).map_err(|reason| {
-            crate::log_warn!("engine", "{reason}");
-            FailureCode::UnsupportedConfiguration
-        })?;
+        let target = if config.protocol().is_openconnect() {
+            None
+        } else {
+            Some(
+                plan::dial_target(&config.profile, server).map_err(|reason| {
+                    crate::log_warn!("engine", "{reason}");
+                    FailureCode::UnsupportedConfiguration
+                })?,
+            )
+        };
         self.server = Some(server);
         if let Some(journal) = &self.journal {
             let record = Record::for_protocol(session, profile, config.protocol().model())
                 .map_err(|_| FailureCode::CleanupIncomplete)?
-                .with_hosts_pin(target.hosts_pin.as_ref().map(|(_, name)| name.clone()));
+                .with_hosts_pin(
+                    target
+                        .as_ref()
+                        .and_then(|target| target.hosts_pin.as_ref())
+                        .map(|(_, name)| name.clone()),
+                );
             journal
                 .write(&record)
                 .map_err(|_| FailureCode::CleanupIncomplete)?;
@@ -261,22 +320,44 @@ impl WindowsRemote {
             // service while it is set.
             super::store::set_session_flag(true).map_err(|_| FailureCode::CleanupIncomplete)?;
         }
-        self.target = Some(target);
+        self.target = target;
         Ok(Event::Prepared)
+    }
+
+    /// What a session of the OpenConnect helper needs, before anything of it
+    /// exists.
+    fn prepare_helper(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
+        let browser = FEATURES.contains(&ControllerFeature::WebSignIn);
+        if let Some((code, reason)) = plan::openconnect::refusal(config, browser) {
+            crate::log_warn!("engine", "{reason}");
+            return Err(code);
+        }
+        openconnect::check_installed().map_err(|unfit| {
+            crate::log_error!("engine", "{unfit}");
+            FailureCode::UnsupportedConfiguration
+        })?;
+        if self.wintun.is_none() {
+            let library = wintun::Library::load_beside_executable().map_err(|error| {
+                crate::log_error!("engine", "Wintun could not be loaded: {error}");
+                FailureCode::UnsupportedConfiguration
+            })?;
+            self.wintun = Some(library);
+        }
+        Ok(())
     }
 
     fn arm(&mut self, config: &RemoteAccessConfiguration) -> Result<Event, FailureCode> {
         if self.guard.is_none() {
             let server = self.server.ok_or(FailureCode::CleanupIncomplete)?;
-            let application = application(config.protocol()).map_err(|error| {
-                crate::log_error!("engine", "Naming the SSTP service failed: {error}");
+            let owner = socket_owner(config.protocol()).map_err(|error| {
+                crate::log_error!("engine", "Naming the VPN client's program failed: {error}");
                 FailureCode::EngineFailed
             })?;
             super::lockdown::arm_session(
                 &policy(
                     config,
                     server,
-                    application.as_deref(),
+                    &owner,
                     other_vpns::guarded(&config.other_vpns)?,
                 ),
                 self.persistence,
@@ -301,7 +382,11 @@ impl WindowsRemote {
         Ok(Event::ProtectionArmed)
     }
 
-    async fn start(&mut self, config: &RemoteAccessConfiguration) -> Result<Event, FailureCode> {
+    async fn start(
+        &mut self,
+        config: &RemoteAccessConfiguration,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Event, FailureCode> {
         if !self.guard_intact() {
             return Err(FailureCode::ProtectionLost);
         }
@@ -310,6 +395,11 @@ impl WindowsRemote {
             crate::log_error!("engine", "Removing the previous attempt failed: {error}");
             FailureCode::CleanupIncomplete
         })?;
+        if config.protocol().is_openconnect() {
+            let server = self.server.ok_or(FailureCode::EngineFailed)?;
+            self.connection = Some(Connection::start(config, server, cancel).await?);
+            return Ok(Event::TunnelStarted);
+        }
         let target = self.target.as_ref().ok_or(FailureCode::EngineFailed)?;
         let failed = |what: &'static str| {
             move |error: std::io::Error| {
@@ -346,15 +436,15 @@ impl WindowsRemote {
     }
 
     fn guard_intact(&self) -> bool {
-        match &self.guard {
-            Some(guard) => guard.verify(),
-            None => wfp::retained().unwrap_or(false),
-        }
+        intact(self.guard.as_ref())
     }
 
-    /// One poll of the dial: `Ok(true)` once connected. Errors are the
-    /// failure to report.
+    /// One poll of the dial or the helper: `Ok(true)` once connected. Errors
+    /// are the failure to report.
     fn progress(&self) -> Result<bool, FailureCode> {
+        if let Some(connection) = &self.connection {
+            return connection.progress();
+        }
         let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
         let failed = |code: u32| {
             crate::log_error!("engine", "RAS reported error {}.", plan::code_text(code));
@@ -390,19 +480,16 @@ impl WindowsRemote {
         }
     }
 
-    /// Routes, DNS and the guard permit on the connected interface.
-    async fn configure(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
-        if self.link.is_some() {
-            return Ok(());
-        }
+    /// The interface RAS connected and what the server assigned to it.
+    fn dialled_interface(
+        &self,
+        config: &RemoteAccessConfiguration,
+    ) -> Result<Assigned, FailureCode> {
         let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let server = self.server.ok_or(FailureCode::EngineFailed)?;
         let projected = dial.addresses().map_err(|error| {
             crate::log_error!("engine", "Reading the negotiated addresses failed: {error}");
             FailureCode::EngineFailed
         })?;
-        let ipv4 = projected.iter().any(IpAddr::is_ipv4);
-        let ipv6 = config.protocol().carries_ipv6() && projected.iter().any(IpAddr::is_ipv6);
         let refused = |what: &str| {
             crate::log_error!("engine", "{what}");
             FailureCode::PolicyVerificationFailed
@@ -417,9 +504,54 @@ impl WindowsRemote {
             .map(|index| &adapters[index])
             .ok_or_else(|| refused("The connection's network interface was not found."))?;
         let luid = adapter.luid();
+        if let Some(mtu) = config.profile.mtu() {
+            for (carried, family) in [
+                (projected.iter().any(IpAddr::is_ipv4), AF_INET),
+                (
+                    config.protocol().carries_ipv6() && projected.iter().any(IpAddr::is_ipv6),
+                    AF_INET6,
+                ),
+            ] {
+                if carried {
+                    net::set_mtu(luid, family, u32::from(mtu)).map_err(|error| {
+                        crate::log_error!("engine", "Setting the connection's MTU failed: {error}");
+                        FailureCode::PolicyVerificationFailed
+                    })?;
+                }
+            }
+        }
+        Ok(Assigned {
+            luid,
+            index: adapter.index,
+            addresses: projected,
+            dns: adapter.dns.clone(),
+            domains: Some(adapter.suffix.to_ascii_lowercase())
+                .filter(|suffix| !suffix.is_empty())
+                .into_iter()
+                .collect(),
+        })
+    }
+
+    /// Routes, DNS and the guard permit on the connected interface.
+    async fn configure(&mut self, config: &RemoteAccessConfiguration) -> Result<(), FailureCode> {
+        if self.link.is_some() {
+            return Ok(());
+        }
+        let server = self.server.ok_or(FailureCode::EngineFailed)?;
+        let assigned = match &mut self.connection {
+            Some(connection) => {
+                let library = self.wintun.clone().ok_or(FailureCode::EngineFailed)?;
+                connection.open_adapter(config, library)?
+            }
+            None => self.dialled_interface(config)?,
+        };
+        let Assigned { luid, index, .. } = assigned;
+        let ipv4 = assigned.addresses.iter().any(IpAddr::is_ipv4);
+        let ipv6 =
+            config.protocol().carries_ipv6() && assigned.addresses.iter().any(IpAddr::is_ipv6);
         let replacement = config.requested_dns();
         let servers =
-            plan::dns_servers(replacement, &adapter.dns, ipv4, ipv6).ok_or_else(|| {
+            plan::dns_servers(replacement, &assigned.dns, ipv4, ipv6).ok_or_else(|| {
                 crate::log_error!(
                     "engine",
                     "The server assigned no DNS server the tunnel carries."
@@ -447,13 +579,6 @@ impl WindowsRemote {
             crate::log_error!("engine", "Configuring the connection failed: {error}");
             FailureCode::PolicyVerificationFailed
         };
-        if let Some(mtu) = config.profile.mtu() {
-            for (carried, family) in [(ipv4, AF_INET), (ipv6, AF_INET6)] {
-                if carried {
-                    net::set_mtu(luid, family, u32::from(mtu)).map_err(failed)?;
-                }
-            }
-        }
         for destination in &routes {
             net::add_route(luid, *destination).map_err(failed)?;
         }
@@ -463,14 +588,19 @@ impl WindowsRemote {
                 crate::log_error!("engine", "The DNS forwarder could not start: {error}");
                 FailureCode::PolicyVerificationFailed
             };
-            let addresses: Vec<IpNet> = projected.iter().copied().map(IpNet::from).collect();
+            let addresses: Vec<IpNet> = assigned
+                .addresses
+                .iter()
+                .copied()
+                .map(IpNet::from)
+                .collect();
             state.set_carriable(Carriable::new(&addresses, None));
-            if !adapter.suffix.is_empty() {
-                state.set_vpn_names(vec![adapter.suffix.to_ascii_lowercase()]);
+            if !assigned.domains.is_empty() {
+                state.set_vpn_names(assigned.domains);
             }
             let host = WinHost::new(
                 luid,
-                adapter.index,
+                index,
                 (ipv4, ipv6),
                 names::application_id().map_err(logged)?,
                 self.persistence,
@@ -483,7 +613,8 @@ impl WindowsRemote {
                     .map_err(logged)?,
             );
             self.dns = Some(PublishedDns::set(luid, &[IpAddr::V4(names::LISTEN)]).map_err(failed)?);
-        } else if !replacement.is_empty() {
+        } else if !replacement.is_empty() || self.connection.is_some() {
+            // RAS sets the servers of its own connection itself.
             self.dns = Some(PublishedDns::set(luid, &servers).map_err(failed)?);
         }
         if let Some(dns) = &self.dns {
@@ -492,17 +623,18 @@ impl WindowsRemote {
         self.guard
             .as_mut()
             .ok_or(FailureCode::ProtectionLost)?
-            .permit_tunnel(luid, &projected, &yielded.dns_only())
+            .permit_tunnel(luid, &assigned.addresses, &yielded.dns_only())
             .map_err(|_| FailureCode::ProtectionLost)?;
         let priming = self.domains.clone().map(names::prime);
         self.link = Some(Link {
-            latency: Probe::start(adapter.index, &servers),
+            latency: Probe::start(index, &servers),
             forwarder,
             priming,
             luid,
             routes,
         });
-        Ok(())
+        // Last: packets pass only once the guard permits the adapter.
+        self.connection.as_mut().map_or(Ok(()), Connection::carry)
     }
 
     /// The forwarder runs and learned addresses are where their rules say.
@@ -542,6 +674,12 @@ impl WindowsRemote {
             );
             return Err(FailureCode::PolicyVerificationFailed);
         }
+        // The physical network changed under the helper: connect afresh.
+        if let Some(connection) = &self.connection
+            && !connection.network_kept()
+        {
+            return Err(FailureCode::Transport);
+        }
         Ok(())
     }
 
@@ -571,11 +709,17 @@ impl WindowsRemote {
     }
 
     fn sample(&mut self) -> Result<CounterSample, FailureCode> {
-        let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
-        let (received, sent) = dial.statistics().map_err(|_| FailureCode::EngineFailed)?;
+        let (received_bytes, sent_bytes) = match &self.connection {
+            Some(connection) => connection.traffic(),
+            None => {
+                let dial = self.dial.as_ref().ok_or(FailureCode::EngineFailed)?;
+                let (received, sent) = dial.statistics().map_err(|_| FailureCode::EngineFailed)?;
+                (self.received.advance(received), self.sent.advance(sent))
+            }
+        };
         Ok(CounterSample {
-            received_bytes: self.received.advance(received),
-            sent_bytes: self.sent.advance(sent),
+            received_bytes,
+            sent_bytes,
             handshake: None,
             latency: self
                 .link
@@ -591,9 +735,11 @@ impl WindowsRemote {
         config: &RemoteAccessConfiguration,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<Event, FailureCode> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+        let mut deadline = tokio::time::Instant::now() + ATTEMPT;
         loop {
             if self.progress()? {
+                let guard = self.guard.as_ref();
+                self.browser.leave(config, || intact(guard)).await?;
                 self.configure(config).await?;
                 self.verify_host()?;
                 self.check_names().await?;
@@ -609,6 +755,14 @@ impl WindowsRemote {
                     statistics: self.sample().ok(),
                 }));
             }
+            if let Some(page) = self.connection.as_ref().and_then(Connection::page) {
+                let guard = self.guard.as_ref();
+                self.browser.wait(config, page, || intact(guard)).await?;
+            }
+            if config.sign_in.as_ref().is_some_and(|it| it.waiting()) {
+                // It has its own limit; what follows starts anew.
+                deadline = tokio::time::Instant::now() + ATTEMPT;
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(FailureCode::PeerUnreachable);
             }
@@ -619,11 +773,31 @@ impl WindowsRemote {
         }
     }
 
-    /// Hangs up this session's connection and any other from the private
-    /// phonebook, waits until RAS has released them, then deletes the
+    /// What a failed attempt of the helper's means, and the end of its browser
+    /// sign-in, however it went.
+    async fn conclude(
+        &mut self,
+        config: &RemoteAccessConfiguration,
+        result: Result<Event, FailureCode>,
+    ) -> Result<Event, FailureCode> {
+        let Some(connection) = &self.connection else {
+            return result;
+        };
+        let result = result.map_err(|code| connection.settled(code));
+        let guard = self.guard.as_ref();
+        self.browser.end(config, result, || intact(guard)).await
+    }
+
+    /// Ends the helper and removes its adapter; hangs up this session's
+    /// connection and any other from the private phonebook, waits until RAS has released them, then deletes the
     /// phonebook, its pre-shared key and the hosts pin.
     async fn remove_connection(&mut self) -> std::io::Result<()> {
         self.link = None;
+        // Kept after an error, so that cleanup tries again.
+        if let Some(connection) = &mut self.connection {
+            connection.close().await?;
+            self.connection = None;
+        }
         let mut handles: Vec<_> = self
             .dial
             .take()
@@ -654,6 +828,8 @@ impl WindowsRemote {
 
     /// Remove owned connection resources; keep the guard unless told to release.
     async fn reconcile(&mut self, release_protection: bool) -> std::io::Result<ProtectionState> {
+        // Before the guard its filters are beside.
+        self.browser.close_window().await?;
         // Before anything that can fail: Windows may give the interface's
         // LUID to the next connection.
         if let Some(guard) = self.guard.as_mut() {
@@ -714,6 +890,14 @@ impl crate::executor::Platform for WindowsRemote {
         Some(routing)
     }
 
+    fn retry_policy(config: &RemoteAccessConfiguration) -> RetryPolicy {
+        config.retry_policy()
+    }
+
+    fn sign_in(config: &RemoteAccessConfiguration) -> Option<&SignIn> {
+        config.sign_in.as_deref()
+    }
+
     async fn execute(
         &mut self,
         effect: &Effect,
@@ -746,8 +930,11 @@ impl crate::executor::Platform for WindowsRemote {
                 }
             }
             Action::ArmProtection => self.arm(config),
-            Action::StartTunnel => self.start(config).await,
-            Action::VerifyPolicy => self.verify(config, cancel).await,
+            Action::StartTunnel => self.start(config, cancel).await,
+            Action::VerifyPolicy => {
+                let result = self.verify(config, cancel).await;
+                self.conclude(config, result).await
+            }
             // The executor owns timers and response dispatch.
             _ => Err(FailureCode::UnsupportedConfiguration),
         };
@@ -785,6 +972,15 @@ impl crate::executor::Platform for WindowsRemote {
             self.check_names().await?;
         }
         self.sample().map(Some)
+    }
+}
+
+/// The guard as armed; without a guard object (a restarted service), that
+/// filters remain.
+fn intact(guard: Option<&Guard>) -> bool {
+    match guard {
+        Some(guard) => guard.verify(),
+        None => wfp::retained().unwrap_or(false),
     }
 }
 
@@ -834,8 +1030,17 @@ mod tests {
         match protocol {
             "IKEv2" => document["ikev2"] = serde_json::json!({ "auth": "eapMschapv2" }),
             "L2TP" => document["l2tp"] = serde_json::json!({ "psk": "shared" }),
+            "Fortinet" => {
+                document["openconnect"] = serde_json::json!({ "port": 8443, "signIn": "password" });
+            }
             _ => {}
         }
+        // Windows still refuses what only the OpenConnect helper connects.
+        let platform = if protocol == "Fortinet" {
+            Platform::Linux
+        } else {
+            Platform::Windows
+        };
         let input = RemoteAccessInput {
             source: Zeroizing::new(document.to_string()),
             allow_bootstrap_dns: false,
@@ -851,7 +1056,7 @@ mod tests {
             password: Zeroizing::new("secret".into()),
             code: Zeroizing::default(),
         };
-        RemoteAccessConfiguration::parse(input, &[], Platform::Windows).unwrap()
+        RemoteAccessConfiguration::parse(input, &[], platform).unwrap()
     }
 
     #[test]
@@ -860,7 +1065,7 @@ mod tests {
         let pptp = policy(
             &config("PPTP", &["0.0.0.0/0", "::/0"]),
             server,
-            None,
+            &SocketOwner::default(),
             Others::default(),
         );
         assert_eq!(pptp.scope, Scope::Full);
@@ -884,7 +1089,7 @@ mod tests {
         let l2tp = policy(
             &config("L2TP", &["10.8.0.0/24", "2001:db8::/32"]),
             server,
-            None,
+            &SocketOwner::default(),
             Others::default(),
         );
         assert!(matches!(l2tp.scope, Scope::Protected(ref protected)
@@ -897,15 +1102,37 @@ mod tests {
     }
 
     #[test]
+    fn the_helpers_permit_names_its_program_account_and_one_port() {
+        let owner = SocketOwner {
+            application: Some(vec![1, 2]),
+            account: Some(wfp::standing::account(plan::openconnect::ACCOUNT_SID).unwrap()),
+        };
+        let config = config("Fortinet", &["0.0.0.0/0"]);
+        let server: IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(
+            policy(&config, server, &owner, Others::default()).endpoints,
+            vec![Endpoint {
+                address: "192.0.2.1:8443".parse().unwrap(),
+                transport: Transport::Tcp,
+                application: owner.application.clone(),
+                account: owner.account.clone(),
+            }]
+        );
+    }
+
+    #[test]
     fn the_sstp_permit_names_the_service_host() {
         let server: IpAddr = "192.0.2.1".parse().unwrap();
-        let svchost = application(RemoteProtocol::Sstp).unwrap();
-        assert!(svchost.is_some());
-        assert_eq!(application(RemoteProtocol::L2tp).unwrap(), None);
+        let svchost = socket_owner(RemoteProtocol::Sstp).unwrap();
+        assert!(svchost.application.is_some() && svchost.account.is_none());
+        assert_eq!(
+            socket_owner(RemoteProtocol::L2tp).unwrap(),
+            SocketOwner::default()
+        );
         let sstp = policy(
             &config("SSTP", &["0.0.0.0/0"]),
             server,
-            svchost.as_deref(),
+            &svchost,
             Others::default(),
         );
         assert_eq!(
@@ -913,7 +1140,7 @@ mod tests {
             vec![Endpoint {
                 address: "192.0.2.1:443".parse().unwrap(),
                 transport: Transport::Tcp,
-                application: svchost,
+                application: svchost.application,
                 account: None,
             }]
         );

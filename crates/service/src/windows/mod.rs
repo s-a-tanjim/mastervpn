@@ -14,6 +14,7 @@
 //! | polkit `allow_active` | [`authorization::decide`]: the console session's user, or LocalSystem |
 //! | kernel WireGuard + `wg` | `wireguard.dll` (WireGuardNT) through [`wireguard_nt`] |
 //! | OpenVPN 3 Core + TUN fd | `mastervpn_openvpn.dll` over `wintun.dll` ([`openvpn`]) |
+//! | `openconnect` as its own user | `openconnect-helper.exe` as a service with its own account ([`openconnect`]) |
 //! | strongSwan, xl2tpd, pppd | the built-in client, RAS ([`remote`]) |
 //! | netlink routes / addresses | IP Helper ([`net`]) |
 //! | systemd-resolved per-link DNS | `SetInterfaceDnsSettings` ([`net::set_dns`]) |
@@ -30,6 +31,8 @@
 //! Wintun adapter with the same guard, routes and DNS modules ([`openvpn`]).
 //! IKEv2, L2TP, PPTP and SSTP dial through Windows' own Remote Access Service
 //! with a private phonebook, and the same guard, routes and DNS ([`remote`]).
+//! AnyConnect, GlobalProtect and Fortinet run in the OpenConnect helper over a
+//! Wintun adapter ([`openconnect`]); `unsupported_on` still refuses them here.
 //!
 //! Name rules, split DNS and Block app DNS run the shared forwarder
 //! ([`names`]). A web sign-in for OpenVPN opens a window in the guard
@@ -46,6 +49,7 @@ pub(crate) mod lockdown;
 mod name_rules;
 mod names;
 mod net;
+mod openconnect;
 mod openvpn;
 mod openvpn_engine;
 mod other_vpns;

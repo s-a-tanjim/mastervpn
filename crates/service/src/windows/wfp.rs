@@ -24,6 +24,8 @@
 //! | 15 | permit | tunnel LUID, a session's resolver inside another VPN's network, port 53, UDP or TCP | all four |
 //! | 14 | block | tunnel LUID, such a resolver: anything but DNS is the other VPN's | all four |
 //! | 14 | permit | loopback flag | all four |
+//! | 15 | permit | for AnyConnect, GlobalProtect and Fortinet the server's one TCP port, `openconnect-helper.exe` under its own account only | connect of its family |
+//! | 14 | block | everything else of that account, not loopback, the tunnel included | all four |
 //! | 14 | block | local address = one of the tunnel's, interface index other than the tunnel's, not loopback | inbound IP packet v4/v6 |
 //! | 13 | permit | local interface = tunnel LUID | all four |
 //! | 13 | permit | each VPN server address:port: UDP (WireGuard, any program; OpenVPN UDP, the service only) or TCP (OpenVPN, the service only, outbound); for IKEv2, L2TP and PPTP the server's UDP/TCP ports, ESP and GRE, any program; for SSTP its one TCP port, `svchost.exe` only | connect (+ recv for UDP and IP protocols) of its family |
@@ -244,7 +246,8 @@ pub struct Endpoint {
     /// kernel sockets with no application, so WireGuard leaves this unset.
     pub application: Option<Vec<u8>>,
     /// When set, only sockets of this account, as a security descriptor only
-    /// it passes ([`standing::account`]).
+    /// it passes ([`standing::account`]). The account then reaches nothing but
+    /// this server and loopback, whatever else is let out.
     pub account: Option<Vec<u8>>,
 }
 
@@ -828,6 +831,15 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
     for layer in LAYERS {
         let v6 = layer.v6;
         rules.push(loopback_rule(layer));
+        for account in policy.endpoints.iter().filter_map(|e| e.account.as_ref()) {
+            rules.push(Rule {
+                name: "MasterVPN block all else of a VPN helper's account",
+                layer,
+                weight: 14,
+                action: FWP_ACTION_BLOCK,
+                conditions: vec![Condition::User(account.clone()), Condition::NotLoopback],
+            });
+        }
         for endpoint in policy
             .endpoints
             .iter()
@@ -855,7 +867,8 @@ fn base_rules(policy: &Policy) -> Vec<Rule> {
             rules.push(Rule {
                 name: "MasterVPN permit VPN server",
                 layer,
-                weight: 13,
+                // Above the block of all else of its account.
+                weight: if endpoint.account.is_some() { 15 } else { 13 },
                 action: FWP_ACTION_PERMIT,
                 conditions,
             });
@@ -1459,19 +1472,52 @@ mod tests {
             application: Some(vec![1, 2]),
             account: Some(user.clone()),
         };
-        let rules = endpoint_rules(&policy(vec![endpoint]));
-        assert_eq!(rules.len(), 1);
-        // Each on a field of its own, so all of them must hold.
-        assert_eq!(
-            rules[0].2,
-            vec![
-                Condition::RemoteNetwork("192.0.2.10/32".parse().unwrap()),
-                Condition::RemotePort(443),
-                Condition::Protocol(IPPROTO_TCP as u8),
-                Condition::Application(vec![1, 2]),
-                Condition::User(user),
-            ]
-        );
+        let split = Scope::Protected(vec!["198.51.100.0/24".parse().unwrap()]);
+        for scope in [Scope::Full, split] {
+            let rules = base_rules(&Policy {
+                scope,
+                local: vec!["203.0.113.0/24".parse().unwrap()],
+                ..policy(vec![endpoint.clone()])
+            });
+            let (above, below): (Vec<_>, Vec<_>) = rules
+                .iter()
+                .filter(|rule| rule.conditions.contains(&Condition::User(user.clone())))
+                .partition(|rule| rule.action == FWP_ACTION_PERMIT);
+            // Whatever is selected, nothing else leaves or reaches it, in any
+            // layer and over any protocol.
+            assert_eq!(below.len(), LAYERS.len());
+            for layer in LAYERS {
+                assert!(below.iter().any(|rule| {
+                    (rule.layer.v6, rule.layer.connect) == (layer.v6, layer.connect)
+                }));
+            }
+            assert!(below.iter().all(|rule| {
+                rule.weight == 14
+                    && rule.conditions == [Condition::User(user.clone()), Condition::NotLoopback]
+            }));
+            // Loopback aside, every other permit is below that block.
+            assert!(rules.iter().all(|rule| {
+                rule.action != FWP_ACTION_PERMIT
+                    || rule.weight < 14
+                    || rule.conditions == [Condition::Loopback]
+                    || rule.conditions.contains(&Condition::User(user.clone()))
+            }));
+            assert_eq!((above.len(), above[0].weight), (1, 15));
+            assert!(above[0].layer.connect && !above[0].layer.v6);
+            // Each on a field of its own, so all of them must hold.
+            assert_eq!(
+                above[0].conditions,
+                [
+                    Condition::RemoteNetwork("192.0.2.10/32".parse().unwrap()),
+                    Condition::RemotePort(443),
+                    Condition::Protocol(IPPROTO_TCP as u8),
+                    Condition::Application(vec![1, 2]),
+                    Condition::User(user.clone()),
+                ]
+            );
+        }
+        // Nor does what is permitted later: the tunnel, or a sign-in's pages.
+        assert!(tunnel_rules(7, &[]).iter().all(|rule| rule.weight < 14));
     }
 
     #[test]
