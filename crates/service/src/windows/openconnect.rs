@@ -16,7 +16,6 @@
 //! adapter goes.
 use super::{dll::beside_executable, net, pipe::Descriptor, wintun};
 use crate::{
-    openconnect_channel::{Message, Reader, STOP_WAIT},
     openconnect_session::{
         self, Link, log_replaced_settings, requested_mtu, start_message, unexplained_end,
     },
@@ -28,7 +27,10 @@ use crate::{
 use mastervpn_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
-    remote_access::openconnect::TunnelReport,
+    remote_access::openconnect::{
+        TunnelReport,
+        channel::{Message, Reader, STOP_WAIT},
+    },
 };
 use std::{
     ffi::c_void,

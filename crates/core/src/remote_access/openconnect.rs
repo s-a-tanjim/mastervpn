@@ -2,6 +2,8 @@
 //! (and ocserv), Palo Alto GlobalProtect and Fortinet SSL VPN. Here are their
 //! profile section, and the report `openconnect` sends the controller about
 //! the tunnel, every value of which the VPN server chose.
+pub mod channel;
+
 use super::{ImportError, RemoteProtocol, error, pem, trusted_authorities};
 use crate::{
     authentication::displayable,

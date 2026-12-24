@@ -10,7 +10,6 @@
 use super::Up;
 use crate::{
     macos::{net, utun::Utun},
-    openconnect_channel::STOP_WAIT,
     openconnect_session::start_message,
     remote_access::Request,
     remote_access_macos::openconnect::{self as plan, Account, AccountError, Client, Found, USER},
@@ -20,6 +19,7 @@ use mastervpn_core::{
     connection::model::FailureCode,
     model::UnavailableReason,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
+    remote_access::openconnect::channel::STOP_WAIT,
 };
 use std::{
     ffi::{CStr, CString},

@@ -2,8 +2,10 @@
 //! (`windows/openconnect.rs`) that need no Windows call: what the helper's
 //! service must be, its pipes, and the order of a start and of an end. What
 //! macOS decides alike is in [`crate::openconnect_session`].
-use crate::openconnect_channel::{STOP, STOP_WAIT};
-use mastervpn_core::connection::model::FailureCode;
+use mastervpn_core::{
+    connection::model::FailureCode,
+    remote_access::openconnect::channel::{STOP, STOP_WAIT},
+};
 use std::{io, time::Duration};
 
 /// The helper's Windows service, which the installer creates

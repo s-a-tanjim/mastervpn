@@ -109,6 +109,7 @@ Each target in `crates/fuzz-targets` feeds bytes to one entry point that reads u
 | `openvpn_tun_offer`, `openvpn_records` | What the engine reports: pushed settings, prompts, state, sockets |
 | `openvpn_sign_in` | The page a server asks the user to open for a web sign-in |
 | `openconnect_report` | What the relay beside `openconnect` reports: the server's settings and sign-in page |
+| `openconnect_channel` | The messages of the OpenConnect helper of Windows and macOS, its stream in any pieces |
 | `connect_map` | The routing map of a connect request: names, networks, resolvers and what is wired to them |
 | `host_edit` | The wanted settings of one of this computer's connections |
 | `claimed_names` | Domains that a VPN server, a DHCP server or another VPN claims |
@@ -233,7 +234,7 @@ Changes to these need the platform's other smokes too, since every session uses 
 | Linux routes, guard, split DNS, or what a session does when the network changes | [`remote-access-smoke.py`](../scripts/linux/remote-access-smoke.py), every protocol, the `neighbour`, `uplink-source`, `path-mtu-hints`, `ipv6-only`, `split-dns*`, `router-*`, `roam-*`, `link-down-*` and `resume*` cases |
 | pf anchor, DNS entry (`macos/guard.rs`, `guard_macos.rs`, `macos/net.rs`) | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py), [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py), [`package-smoke.sh`](../scripts/macos/package-smoke.sh): all of `macos-smoke.yml` |
 | IKEv2 selectors (`remote_access_macos.rs`) | [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) |
-| OpenConnect helper or its channel (`helpers/openconnect`, `openconnect_channel.rs`, `openconnect_session.rs`) | `remote-access-smoke.py --protocol anyconnect` and `installer-smoke.py` on Windows; [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py) and [`package-smoke.sh`](../scripts/macos/package-smoke.sh) on macOS |
+| OpenConnect helper or its channel (`helpers/openconnect`, `crates/core/src/remote_access/openconnect/channel.rs`, `openconnect_session.rs`) | `remote-access-smoke.py --protocol anyconnect` and `installer-smoke.py` on Windows; [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py) and [`package-smoke.sh`](../scripts/macos/package-smoke.sh) on macOS |
 
 **Interactive lab.** Runs the `linux-lab` desktop and a lab controller together in a NAT'd namespace. Start it as your ordinary user from the VM's graphical session; it asks for sudo. Quit disconnects and removes the namespace. Logs: `/var/tmp/mastervpn-desktop-lab/`.
 

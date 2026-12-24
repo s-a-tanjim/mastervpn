@@ -19,7 +19,7 @@ mod vici;
 pub use dns::{dns_answer, dns_query};
 pub use host_edit::host_edit;
 pub use ipc::{ipc_reply, ipc_request};
-pub use openconnect::openconnect_report;
+pub use openconnect::{openconnect_channel, openconnect_report};
 pub use openvpn_engine::{openvpn_records, openvpn_sign_in, openvpn_tun_offer};
 pub use ppp::ppp_link;
 pub use pptp::{pptp_control, pptp_packet, pptp_session};
@@ -52,6 +52,8 @@ macro_rules! targets {
 
 const PROFILE: usize = mastervpn_core::config::MAX_PROFILE_BYTES + 1;
 const MATERIAL: usize = 16 * 1024 + 1;
+/// A conversation of the OpenConnect helper with both reports at their limit.
+const CHANNEL: usize = 2 * mastervpn_core::remote_access::openconnect::MAX_REPORT + 64;
 const DNS: usize = mastervpn_core::domain::message::MAX_MESSAGE + 1;
 
 targets! {
@@ -65,6 +67,7 @@ targets! {
     host_edit: 64 * 1024,
     ipc_reply: 4 + mastervpn_ipc::frame::MAX_LOG_BYTES + 1,
     ipc_request: 4 + mastervpn_ipc::frame::MAX_MESSAGE_BYTES + 1,
+    openconnect_channel: CHANNEL,
     openconnect_report: mastervpn_core::remote_access::openconnect::MAX_REPORT + 1,
     openvpn_profile: PROFILE,
     openvpn_records: 1100,

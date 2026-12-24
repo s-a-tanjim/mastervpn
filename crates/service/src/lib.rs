@@ -37,8 +37,6 @@ pub mod lockdown;
 mod names;
 #[cfg(target_os = "linux")]
 mod network_changes;
-#[cfg(any(windows, target_os = "macos", test))]
-mod openconnect_channel;
 #[cfg(target_os = "linux")]
 pub mod openconnect_report;
 /// What the Windows and macOS OpenConnect engines decide alike.

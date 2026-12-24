@@ -8,16 +8,19 @@
 //! parses everything the server sends, as a user of its own. So nothing it
 //! says or carries is trusted: [`Reader`] checks its messages, and [`Link`]
 //! every packet, both ways.
-use crate::{
-    openconnect_channel::{Message, Reader, STOP, STOP_WAIT},
-    openconnect_session::{
-        Link, MTU, log_replaced_settings, requested_mtu, settled, unexplained_end,
-    },
+use crate::openconnect_session::{
+    Link, MTU, log_replaced_settings, requested_mtu, settled, unexplained_end,
 };
 use mastervpn_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
-    remote_access::{RemoteAccessProfile, openconnect::OpenConnectSignIn},
+    remote_access::{
+        RemoteAccessProfile,
+        openconnect::{
+            OpenConnectSignIn,
+            channel::{Message, Reader, STOP, STOP_WAIT},
+        },
+    },
 };
 use socket2::{Domain, Socket, Type};
 use std::{

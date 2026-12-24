@@ -5,13 +5,11 @@
 //! it says is trusted: [`Reader`] takes each message only in its turn and
 //! within its limit, and after the first error nothing more. The engines own
 //! the pipes and sockets, the time limits and the packets.
-use mastervpn_core::{
+use super::{MAX_REPORT, Report, TunnelReport};
+use crate::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage},
-    remote_access::{
-        RemoteProtocol,
-        openconnect::{MAX_REPORT, Report, TunnelReport},
-    },
+    remote_access::RemoteProtocol,
 };
 use std::{
     net::{IpAddr, Ipv6Addr},
@@ -55,11 +53,11 @@ const _: () = assert!(
 );
 
 /// Asks the helper to log out and end.
-pub(crate) const STOP: [u8; HEADER_SIZE] = header(STOP_TYPE, 0);
+pub const STOP: [u8; HEADER_SIZE] = header(STOP_TYPE, 0);
 
 /// `STOP_SECONDS` of `channel.h`: the helper has logged out and is gone by
 /// then, or it is killed.
-pub(crate) const STOP_WAIT: Duration = Duration::from_secs(3);
+pub const STOP_WAIT: Duration = Duration::from_secs(3);
 
 const fn header(kind: u16, length: u32) -> [u8; HEADER_SIZE] {
     let ([k0, k1], [l0, l1, l2, l3]) = (kind.to_be_bytes(), length.to_be_bytes());
@@ -68,7 +66,7 @@ const fn header(kind: u16, length: u32) -> [u8; HEADER_SIZE] {
 
 /// What one attempt starts the helper with. It has no `Debug`: it holds the
 /// user's secrets.
-pub(crate) struct Start<'a> {
+pub struct Start<'a> {
     pub protocol: RemoteProtocol,
     /// Proven by the certificate and sent as the server's name.
     pub host: &'a str,
@@ -86,7 +84,7 @@ pub(crate) struct Start<'a> {
     pub trust: Trust<'a>,
 }
 
-pub(crate) enum SignIn<'a> {
+pub enum SignIn<'a> {
     Password {
         username: &'a str,
         password: &'a str,
@@ -103,13 +101,13 @@ pub(crate) enum SignIn<'a> {
 
 /// The client's certificate and its unencrypted key, as PEM.
 #[derive(Clone, Copy)]
-pub(crate) struct Identity<'a> {
+pub struct Identity<'a> {
     pub certificate: &'a str,
     pub key: &'a str,
 }
 
 /// What the server's certificate must match.
-pub(crate) enum Trust<'a> {
+pub enum Trust<'a> {
     System,
     /// PEM authorities in place of the system's.
     Authorities(&'a str),
@@ -120,7 +118,7 @@ pub(crate) enum Trust<'a> {
 /// Names the field, never its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("The helper would refuse the {0}.")]
-pub(crate) struct Refused(pub &'static str);
+pub struct Refused(pub &'static str);
 
 /// The fields so far, in ascending order of their ids.
 struct Fields<'a>(Vec<(u16, &'a [u8])>);
@@ -287,7 +285,7 @@ fn message(fields: &[(u16, &[u8])]) -> Zeroizing<Vec<u8>> {
 /// Why the helper ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
-pub(crate) enum Status {
+pub enum Status {
     Stopped = 0,
     BadMessage,
     BadVersion,
@@ -404,7 +402,7 @@ impl Status {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Message {
+pub enum Message {
     /// A server proved itself. Credentials may have been sent from here on.
     Reached,
     /// The page to open, or why it is never opened.
@@ -422,7 +420,7 @@ pub(crate) enum Message {
 /// The helper broke the protocol: it must be ended. The attempt has failed as
 /// [`FailureCode::EngineFailed`], or as a lost connection once a tunnel was up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum Malformed {
+pub enum Malformed {
     #[error("The OpenConnect helper sent a message with a bad header.")]
     Header,
     #[error("The OpenConnect helper sent a message out of its turn.")]
@@ -447,7 +445,7 @@ enum Stage {
 }
 
 /// Reads the helper's messages from the pieces they arrive in.
-pub(crate) struct Reader {
+pub struct Reader {
     stage: Stage,
     /// The browser sign-in was chosen and no page has come.
     page_allowed: bool,
@@ -570,4 +568,4 @@ impl Reader {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

@@ -1,9 +1,8 @@
 use super::*;
 use crate::{
-    openconnect_channel::tests::vector,
     openconnect_session::{
         self,
-        tests::{ipv4, ipv6},
+        tests::{ipv4, ipv6, vector},
     },
     remote_access::Request,
 };

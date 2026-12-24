@@ -1,18 +1,18 @@
 //! What the OpenConnect engines of Windows and macOS decide alike: which
 //! sign-ins they refuse, what an attempt is started with, what the tunnel's
 //! link gets of the server's settings, which packets cross it, and what a
-//! failure means. The helper's messages are [`crate::openconnect_channel`]'s.
-use crate::{
-    openconnect_channel::{Identity, Refused, SignIn, Start, Trust},
-    remote_access::Request,
-};
+//! failure means. The helper's messages are [`channel`](mastervpn_core::remote_access::openconnect::channel)'s.
+use crate::remote_access::Request;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mastervpn_core::{
     connection::model::FailureCode,
     openvpn::web_sign_in::{PageRefusal, SignInPage, SignInRequest},
     remote_access::{
         RemoteAccessProfile,
-        openconnect::{OpenConnectSignIn, TunnelReport},
+        openconnect::{
+            OpenConnectSignIn, TunnelReport,
+            channel::{Identity, Refused, SignIn, Start, Trust},
+        },
         pem,
     },
 };

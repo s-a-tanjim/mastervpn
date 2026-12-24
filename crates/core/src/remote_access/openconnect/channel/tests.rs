@@ -2,9 +2,9 @@ use super::*;
 use std::fmt::Write as _;
 
 /// The helper's own messages, and STARTs its parser accepts.
-const VECTORS: &str = include_str!("../../../../tests/fixtures/openconnect-channel.txt");
+const VECTORS: &str = include_str!("../../../../../../tests/fixtures/openconnect-channel.txt");
 
-pub(crate) fn vector(name: &str) -> Vec<u8> {
+fn vector(name: &str) -> Vec<u8> {
     let hex = VECTORS
         .lines()
         .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))

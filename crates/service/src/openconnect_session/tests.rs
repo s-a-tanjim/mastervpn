@@ -1,11 +1,23 @@
 use super::*;
-use crate::openconnect_channel::tests::vector;
 use mastervpn_core::remote_access::{Platform, openconnect::Report};
 use mastervpn_ipc::RemoteAccessInput;
 use serde_json::json;
 
 const CERTIFICATE: &str = include_str!("../../../../tests/fixtures/openvpn/p256.crt");
 const KEY: &str = include_str!("../../../../tests/fixtures/openvpn/p256.key");
+/// The helper's own messages, and STARTs its parser accepts.
+const VECTORS: &str = include_str!("../../../../tests/fixtures/openconnect-channel.txt");
+
+pub(crate) fn vector(name: &str) -> Vec<u8> {
+    let hex = VECTORS
+        .lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no vector {name}"));
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
 
 /// A request as the controller reads it where these protocols are on.
 pub(crate) fn request(protocol: &str, section: serde_json::Value, mtu: Option<u16>) -> Request {
