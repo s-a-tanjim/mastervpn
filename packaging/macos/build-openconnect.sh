@@ -75,9 +75,13 @@ export PKG_CONFIG_LIBDIR PKG_CONFIG
 unset PKG_CONFIG_PATH
 
 # 3. The library, then the helper, which takes over the name the library gives
-# itself: beside the program that loads it.
+# itself: beside the program that loads it. strchrnul came with macOS 15.4:
+# configure finds it in the SDK, but calling it would crash on the older systems
+# this is built for, so the library uses its own. The compiler refuses any other
+# function that is too new.
 prefix="$work/prefix"
-"$helper/build-library.sh" "$work/source" "$prefix" CFLAGS="-O2 -fstack-protector-strong"
+"$helper/build-library.sh" "$work/source" "$prefix" ac_cv_func_strchrnul=no \
+  CFLAGS="-O2 -fstack-protector-strong -Werror=unguarded-availability-new"
 dylib="$prefix/lib/libopenconnect.5.dylib"
 install_name_tool -id @loader_path/libopenconnect.5.dylib "$dylib"
 # The change broke the linker's signature, without which arm64 loads nothing.

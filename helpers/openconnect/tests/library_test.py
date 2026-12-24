@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import warnings
 
@@ -41,6 +42,10 @@ FIELDS = {name: number for number, name in enumerate(
     "protocol host port path address interface mtu sign_in group username password code trust ca pin certificate key".split(), 1)}
 SIZES = {"protocol": 1, "port": 2, "interface": 4, "mtu": 2, "sign_in": 1, "trust": 1}
 STF = b"STF\x01"
+MACOS = sys.platform == "darwin"
+LOOPBACK = "lo0" if MACOS else "lo"
+# What precedes each packet on macOS (channel.h); the tests' packets are all IPv4.
+PACKET_FAMILY = struct.pack(">I", socket.AF_INET) if MACOS else b""
 PACKET = bytes([0x45]) + bytes(8) + b"\x11" + bytes(2) + ipaddress.ip_address("192.0.2.10").packed + ipaddress.ip_address("192.0.2.53").packed
 
 
@@ -109,6 +114,7 @@ class Server:
                  address="127.0.0.1"):
         self.answers, self.settings, self.drop_tunnels = list(answers), settings, drop_tunnels
         self.requests, self.tunnels, self.said_goodbye = [], 0, False
+        self.packets = []
         self.stream = None
         self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls.minimum_version, self.tls.maximum_version = versions or (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3)
@@ -155,7 +161,9 @@ class Server:
             if "/ssl-tunnel-connect.sslvpn" in line:
                 stream.sendall(b"START_TUNNEL")
                 while len(head := reader.read(16)) == 16:
-                    stream.sendall(head + reader.read(struct.unpack(">6xH8x", head)[0]))
+                    packet = reader.read(struct.unpack(">6xH8x", head)[0])
+                    self.packets.append(packet)
+                    stream.sendall(head + packet)
                 return
             answer = self.answers.pop(0) if self.answers else None
             if answer is None:
@@ -175,6 +183,7 @@ class Server:
             length, kind = struct.unpack(">HB", head[4:7])
             body = reader.read(length)
             if kind == 0:
+                self.packets.append(body)
                 stream.sendall(head + body)
             elif kind == 3:
                 stream.sendall(STF + struct.pack(">HBB", 0, 4, 0))
@@ -210,6 +219,7 @@ def message(kind, body=b""):
 
 class Helper:
     path = None
+    started = []
 
     def __init__(self, port=0, raw=None, **fields):
         self.control, control = socket.socketpair()
@@ -223,12 +233,13 @@ class Helper:
         self.process = subprocess.Popen(
             [self.path], pass_fds=(3, 4, *places), preexec_fn=lambda: [os.dup2(*place) for place in places.items()],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.started.append(self)
         control.close()
         packets.close()
         self.reached = False
         self.reports = []
         usual = {"protocol": ANYCONNECT, "host": HOST, "port": port, "address": ipaddress.ip_address("127.0.0.1").packed,
-                 "interface": socket.if_nametoindex("lo"), "mtu": 1400, "sign_in": PASSWORD, "username": "alice",
+                 "interface": socket.if_nametoindex(LOOPBACK), "mtu": 1400, "sign_in": PASSWORD, "username": "alice",
                  "password": "correct horse", "trust": CA, "ca": pem(AUTHORITY[0])}
         self.control.sendall(message(START, start_body({**usual, **fields})) if raw is None else raw)
 
@@ -282,6 +293,26 @@ class Helper:
     def stop(self):
         self.control.sendall(message(STOP))
 
+    def send_packet(self, packet):
+        self.packets.send(PACKET_FAMILY + packet)
+
+    def receive_packet(self):
+        framed = self.packets.recv(2000)
+        assert framed.startswith(PACKET_FAMILY), framed[:8]
+        return framed.removeprefix(PACKET_FAMILY)
+
+    def abandon(self):
+        """Ends what a failed test left running, and says how the process ended."""
+        if self.process.returncode is not None:
+            return f"exited with {self.process.returncode}"
+        try:
+            output, _ = self.process.communicate(timeout=1)
+            return f"exited with {self.process.returncode}, printed {output}"
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            output, _ = self.process.communicate()
+            return f"was still running, printed {output}"
+
 
 def tunnel(server, **fields):
     helper = Helper(server.port, **fields)
@@ -298,6 +329,22 @@ def expect(status, server, reached=None, **fields):
     return helper
 
 
+def wait_until(condition, what):
+    deadline = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < deadline, f"not in time: {what}"
+        time.sleep(0.05)
+
+
+unchecked = []
+
+
+def not_checked(what):
+    """Says that this system has no way to check something the test checks elsewhere."""
+    unchecked.append(what)
+    print("NOT CHECKED on this system:", what, flush=True)
+
+
 # Tests
 
 def test_password_and_packets():
@@ -305,14 +352,17 @@ def test_password_and_packets():
     helper, text = tunnel(server)
     assert text == "tunnel\nINTERNAL_IP4_ADDRESS=192.0.2.10\nINTERNAL_IP4_MTU=1300\n", text
     for _ in range(100):
-        helper.packets.send(PACKET)
-        assert helper.packets.recv(2000) == PACKET
-    helper.packets.send(PACKET.ljust(1300, b"x"))
-    assert helper.packets.recv(2000) == PACKET.ljust(1300, b"x")
+        helper.send_packet(PACKET)
+        assert helper.receive_packet() == PACKET
+    helper.send_packet(PACKET.ljust(1300, b"x"))
+    assert helper.receive_packet() == PACKET.ljust(1300, b"x")
+    # An echo alone would also bring back a family that the helper took for a part of the packet.
+    assert server.packets == [PACKET] * 100 + [PACKET.ljust(1300, b"x")], server.packets[-1][:8]
     started = time.monotonic()
     helper.stop()
     assert helper.ended() == STOPPED and time.monotonic() - started < 3
-    assert server.said_goodbye and server.submitted() == [{"username": "alice", "password": "correct horse"}]
+    wait_until(lambda: server.said_goodbye, "the server's end of the session")
+    assert server.submitted() == [{"username": "alice", "password": "correct horse"}]
     connect = next(headers for line, headers, _ in server.requests if line.startswith("CONNECT"))
     assert not [name for name in connect if "dtls" in name or "encoding" in name], connect
     assert connect["x-cstp-hostname"] == "localhost", connect
@@ -433,11 +483,9 @@ def test_another_certificate_on_reconnect():
 def test_reconnect():
     server = Server([LOGIN, SUCCESS], drop_tunnels=1)
     helper, _ = tunnel(server)
-    deadline = time.monotonic() + 15
-    while server.tunnels < 2 and time.monotonic() < deadline:
-        time.sleep(0.1)
-    helper.packets.send(PACKET)
-    assert helper.packets.recv(2000) == PACKET and server.tunnels == 2
+    wait_until(lambda: server.tunnels == 2, "the reconnect")
+    helper.send_packet(PACKET)
+    assert helper.receive_packet() == PACKET and server.tunnels == 2
     helper.stop()
     assert helper.ended() == STOPPED and not helper.reports
 
@@ -464,13 +512,12 @@ def test_forced_compression_on_reconnect():
             carry(stream, reader)
         server.carry = switch_on
         helper, _ = tunnel(server)
-        while server.tunnels < 2:
-            time.sleep(0.05)
+        wait_until(lambda: server.tunnels == 2, "the reconnect")
         # If it were accepted, this would go out compressed and come back.
         helper.packets.settimeout(1)
         try:
-            helper.packets.send(PACKET)
-            answer = helper.packets.recv(2000)
+            helper.send_packet(PACKET)
+            answer = helper.receive_packet()
         except OSError:  # the helper is gone, or silent
             answer = b""
         assert not answer, f"{header}: {encoding} was accepted on a reconnect"
@@ -480,8 +527,8 @@ def test_forced_compression_on_reconnect():
 def test_compressed_packet_out_of_the_blue():
     server = Server([LOGIN, SUCCESS])
     helper, _ = tunnel(server)
-    helper.packets.send(PACKET)
-    helper.packets.recv(2000)
+    helper.send_packet(PACKET)
+    helper.receive_packet()
     server.stream.sendall(STF + struct.pack(">HBB", 4, 8, 0) + b"\x22\x9d\xc6\x00")
     assert helper.ended() == SESSION_ENDED
 
@@ -489,8 +536,8 @@ def test_compressed_packet_out_of_the_blue():
 def test_session_ended_by_the_server():
     server = Server([LOGIN, SUCCESS])
     helper, _ = tunnel(server)
-    helper.packets.send(PACKET)
-    helper.packets.recv(2000)
+    helper.send_packet(PACKET)
+    helper.receive_packet()
     server.stream.sendall(STF + struct.pack(">HBB", 1, 5, 0) + b"\xb0")
     assert helper.ended() == SESSION_ENDED
 
@@ -703,9 +750,10 @@ def test_unreachable():
 def test_stop_while_connecting():
     with socket.create_server(("127.0.0.1", 0)) as listener:
         helper = Helper(listener.getsockname()[1])
-        listener.accept()
-        helper.stop()
-        assert helper.ended() == STOPPED
+        connection, _ = listener.accept()
+        with connection:
+            helper.stop()
+            assert helper.ended() == STOPPED
 
 
 def test_bad_starts():
@@ -726,14 +774,32 @@ def test_garbage_after_start():
     helper.gone()
 
 
+def open_files(process):
+    """{descriptor or "cwd": name}; the name of a file is its path."""
+    if MACOS:
+        listing = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(process), "-Ffn"], capture_output=True, text=True, timeout=20)
+        # A line for the process, then one for each file and one for its name.
+        names = dict(re.findall(r"^f(.+)\n(?:n(.*))?", listing.stdout, re.M))
+        files = {int(file) if file.isdecimal() else file: name for file, name in names.items() if file.isdecimal() or file == "cwd"}
+        assert "cwd" in files, (listing.returncode, listing.stdout, listing.stderr)
+        return files
+    directory = Path("/proc", str(process))
+    return {"cwd": os.readlink(directory / "cwd"), **{int(entry.name): os.readlink(entry) for entry in (directory / "fd").iterdir()}}
+
+
 def test_confinement():
+    # A tunnel also proves that every setrlimit() of platform_confine() succeeded: the helper ends otherwise.
     helper, _ = tunnel(Server([LOGIN, SUCCESS]))
-    process = Path("/proc", str(helper.process.pid))
-    limits = {line[:26].strip(): line[26:].split()[:2] for line in (process / "limits").read_text().splitlines()}
-    for name in ("Max core file size", "Max processes", "Max file size"):
-        assert limits[name] == ["0", "0"], limits
-    assert os.readlink(process / "cwd") == "/"
-    assert not [entry for entry in (process / "fd").iterdir() if os.readlink(entry).startswith("/") and os.readlink(entry) != "/dev/null"]
+    if MACOS:
+        not_checked("the helper's limits on core files, processes and file sizes: macOS shows no other process's limits")
+    else:
+        limits = {line[:26].strip(): line[26:].split()[:2] for line in Path("/proc", str(helper.process.pid), "limits").read_text().splitlines()}
+        for name in ("Max core file size", "Max processes", "Max file size"):
+            assert limits[name] == ["0", "0"], limits
+    files = open_files(helper.process.pid)
+    assert files.pop("cwd") == "/", files
+    assert {0, 1, 2, 3, 4} <= files.keys(), files
+    assert not [name for name in files.values() if name.startswith("/") and name != "/dev/null"], files
     helper.stop()
     helper.ended()
 
@@ -771,8 +837,8 @@ def test_globalprotect_tunnel():
     server = Server([PRELOGIN, GATEWAY_COOKIE, GATEWAY_SETTINGS, no_report])
     helper, text = tunnel(server, protocol=GLOBALPROTECT)
     assert "INTERNAL_IP4_ADDRESS=192.0.2.10\n" in text and "INTERNAL_IP4_DNS=192.0.2.53\n" in text, text
-    helper.packets.send(PACKET)
-    assert helper.packets.recv(2000) == PACKET
+    helper.send_packet(PACKET)
+    assert helper.receive_packet() == PACKET and server.packets == [PACKET], server.packets
     helper.stop()
     assert helper.ended() == STOPPED
 
@@ -806,7 +872,12 @@ def main():
         except Exception as error:  # a test's own failure must not hide the others'
             failed += 1
             print("FAILED", name, type(error).__name__, str(error)[:600], flush=True)
-    print(f"library: {passed} passed, {failed} FAILED" if failed else f"library: {passed} passed")
+            print("".join(traceback.format_tb(error.__traceback__)), end="")
+            for helper in Helper.started:
+                print("  a helper", helper.abandon(), flush=True)
+        Helper.started.clear()
+    print(f"library: {passed} passed" + (f", {failed} FAILED" if failed else "")
+          + (f", {len(unchecked)} check(s) not made on this system" if unchecked else ""))
     sys.exit(1 if failed or not passed else 0)
 
 
