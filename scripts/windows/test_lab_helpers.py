@@ -320,8 +320,18 @@ class Installer(unittest.TestCase):
         self.assertRegex(installer.offer_fault(status(installer.OFFERED), True), r"with the .* lacks AnyConnect \(no reason given\), Fortinet")
         self.assertRegex(installer.offer_fault(status(everything), False), "without the .* lacks nothing, and offers besides AnyConnect, Fortinet")
 
+    def test_which_rights_only_read(self):
+        for rights in ("0x100020", "0x120020", "0x1200a9", "0x120089", "0xa0000000", "FR", "FX", "GR", "GX", "FRFX", "GXGR"):
+            with self.subTest(rights=rights):
+                self.assertTrue(installer.only_reads(rights))
+        # Each right that changes something, alone; then the usual masks and names, and what is no known spelling.
+        changing = [f"{0x100020 | bit:#x}" for bit in (0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000, 0x10000000, 0x40000000)]
+        for rights in (*changing, "0x1301bf", "0x1f01ff", "FA", "FW", "GA", "GW", "DC", "SD", "WD", "WO", "FRFW", "GRSD", "FRW", ""):
+            with self.subTest(rights=rights):
+                self.assertFalse(installer.only_reads(rights))
+
     def test_a_profile_may_stay_only_while_loaded_and_closed_to_others(self):
-        closed = f"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{installer.HELPER_SID})(A;OICI;0x1200a9;;;S-1-15-3-1)"
+        closed = f"O:SYG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{installer.HELPER_SID})(A;;0x100020;;;S-1-15-3-65536-1)"
         self.assertIsNone(installer.profile_fault(f"True\r\n{closed}\r\n"))
         for state in (f"False\r\n{closed}", f"\r\n{closed}", "Get-CimInstance : Access denied", ""):
             with self.subTest(state=state):

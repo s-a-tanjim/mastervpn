@@ -204,11 +204,13 @@ LAB_ADMINISTRATOR = "mvpn-lab-admin"
 # LocalSystem has every right to the service; administrators read, and nobody else is listed.
 HELPER_ACCESS = {"SY": set("CC DC LC SW RP WP DT LO CR SD RC WD WO".split()), "BA": set("CC LC SW RC".split())}
 QUERY_CONFIG, CHANGE_CONFIG, QUERY_STATUS, START, STOP, WRITE_DAC = 0x1, 0x2, 0x4, 0x10, 0x20, 0x40000
-# SYSTEM, Administrators, TrustedInstaller; and who may have which rights besides them.
+# SYSTEM, Administrators, TrustedInstaller.
 WRITERS = {"SY", "BA", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
-READING = {"0x1200a9", "GXGR", "GRGX", "FRFX", "FXFR", "FR", "FX", "GR", "GX"}
 # Who may write to the user profile of the helper's account.
 PROFILE_WRITERS = {"SY", "BA", HELPER_SID}
+# The rights to a file or directory that change nothing: read data, extended attributes, attributes and permissions,
+# run or traverse, SYNCHRONIZE, generic read and execute.
+READING = 0x1 | 0x8 | 0x80 | 0x20000 | 0x20 | 0x100000 | 0x80000000 | 0x20000000
 
 
 def allowed(sddl):
@@ -225,10 +227,17 @@ def service_access(sddl):
     return {trustee: set(re.findall("..", rights)) for trustee, _, rights in allowed(sddl)}
 
 
+def only_reads(rights):
+    """Whether an entry's rights, a mask or two-letter names, let nobody do more than read and run a file or directory."""
+    if re.fullmatch("0x[0-9a-fA-F]+", rights):
+        return int(rights, 16) & ~READING == 0
+    return re.fullmatch("(FR|FX|GR|GX)+", rights) is not None
+
+
 def other_writers(sddl, writers=WRITERS):
     """Trustees that may do more than read and run a file or directory, without `writers`. CREATOR OWNER counts only for
     what is made inside."""
-    return sorted({trustee for trustee, flags, rights in allowed(sddl) if trustee not in writers and rights not in READING
+    return sorted({trustee for trustee, flags, rights in allowed(sddl) if trustee not in writers and not only_reads(rights)
                    and not (trustee == "CO" and "IO" in flags)})
 
 
