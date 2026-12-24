@@ -6,7 +6,7 @@
 #
 #   remote-access-peer.sh up      start the servers (state in /var/tmp/ra-peer); one that does not
 #                                 start fails it, and everything is taken down again
-#   remote-access-peer.sh down    stop them and remove every namespace and link
+#   remote-access-peer.sh down    stop them and remove every namespace and link; fails if a server stays
 #   remote-access-peer.sh outage on|off   the VPN servers go silent; the "internet" stays up
 #   remote-access-peer.sh nat on|off      the servers see the client as behind a NAT router
 #   remote-access-peer.sh rekey NAME      rekey connection NAME (eap, cert, psk, l2tp) from the server
@@ -105,11 +105,29 @@ fi
 
 in_srv() { if [[ $mode == ns ]]; then ip netns exec rasrv "$@"; else "$@"; fi; }
 in_net() { if [[ $mode == ns ]]; then ip netns exec rainet "$@"; else "$@"; fi; }
+# What tells a process from any other that has or had its pid: the boot, and its start in clock ticks since then.
+# A file's time would not do: the wall clock is adjusted, and a case sets it.
+identity() {
+  local fields
+  fields=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+  # The name, in parentheses, may hold spaces. The start is field 22, and what follows the name begins with 3.
+  read -ra fields <<<"${fields##*) }"
+  echo "$(</proc/sys/kernel/random/boot_id) ${fields[19]}"
+}
+# The pid of a service just started, for recorded_pid: a job of the calling shell, so nothing else has the pid yet.
+record() { echo "$2 $(identity "$2")" > "$dir/$1.pid"; }
+# The recorded pid, if that very process still runs. The folder outlives a reboot, and a pid its process.
+recorded_pid() {
+  local pid known
+  read -r pid known 2>/dev/null < "$dir/$1.pid" || return 1
+  [[ -n $known && $known == "$(identity "$pid")" ]] || return 1
+  echo "$pid"
+}
 # A recorded pid is the shell that ran in_srv or in_net in the background; the service is its child.
-kill_tree() {
+process_tree() {
   local child
-  for child in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$child"; done
-  kill "$1" 2>/dev/null || true
+  for child in $(pgrep -P "$1"); do process_tree "$child"; done
+  echo "$1"
 }
 
 # Ends `up`, which then takes down what it started: the log goes too, so its end is shown.
@@ -137,7 +155,7 @@ sstp_server() {
       -out "$dir/$name.pem" -days 30 -extfile "$dir/$name.ext" 2>/dev/null
     chmod 600 "$dir/$name.key"
   done
-  (in_srv python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" "${sstp_addrs[@]}" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
+  (in_srv python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" "${sstp_addrs[@]}" > "$dir/sstp.log" 2>&1 < /dev/null & record sstp $!)
 }
 
 # AnyConnect: an ocserv for each thing a server can ask or push, on TCP 4440 to 4446 and 4449. Clients get
@@ -181,15 +199,15 @@ CONF
 }
 
 ocserv_start() {
-  (in_srv ocserv --foreground --config "$dir/ocserv/$1.conf" --pid-file "$dir/ocserv/$1.pid" >> "$dir/ocserv/$1.log" 2>&1 < /dev/null &)
+  (in_srv ocserv --foreground --config "$dir/ocserv/$1.conf" >> "$dir/ocserv/$1.log" 2>&1 < /dev/null & record "ocserv/$1" $!)
 }
 
 ocserv_restart() {
-  local name=${1:?server name} pid
+  local name=${1:?server name}
+  local -A running=() identities=()
   [[ -f $dir/ocserv/$name.conf ]] || { echo "no ocserv $name" >&2; exit 2; }
-  pid=$(cat "$dir/ocserv/$name.pid")
-  kill "$pid"
-  for _ in $(seq 50); do [[ -d /proc/$pid ]] || break; sleep 0.1; done
+  end_server "ocserv/$name"
+  servers_gone || exit 1
   ocserv_start "$name"
 }
 
@@ -254,8 +272,8 @@ CONF
   ocserv_config compressing 9 "$plain"
   printf 'compression = true\nno-compress-limit = 0\n' >> "$dir/ocserv/compressing.conf"
   for name in main otp certificate split hostile other-name groups compressing; do ocserv_start "$name"; done
-  (in_srv python3 "$here/anyconnect-sso-peer.py" "$dir" vpn > "$dir/sso-vpn.log" 2>&1 < /dev/null & echo $! > "$dir/sso-vpn.pid")
-  (in_net python3 "$here/anyconnect-sso-peer.py" "$dir" page > "$dir/sso-page.log" 2>&1 < /dev/null & echo $! > "$dir/sso-page.pid")
+  (in_srv python3 "$here/anyconnect-sso-peer.py" "$dir" vpn > "$dir/sso-vpn.log" 2>&1 < /dev/null & record sso-vpn $!)
+  (in_net python3 "$here/anyconnect-sso-peer.py" "$dir" page > "$dir/sso-page.log" 2>&1 < /dev/null & record sso-page $!)
 }
 
 openvpn_ready() {
@@ -299,14 +317,13 @@ management-client-auth
 ca $dir/ca.pem
 cert $dir/server.pem
 key $dir/server.key
-writepid $dir/openvpn-sign-in.pid
 log $dir/openvpn-sign-in.log
 verb 3
 OVPN
-  openvpn --config "$dir/openvpn-sign-in.conf" --daemon
+  (openvpn --config "$dir/openvpn-sign-in.conf" >> "$dir/openvpn-sign-in.log" 2>&1 < /dev/null & record openvpn-sign-in $!)
   openvpn_ready openvpn-sign-in
   ip route replace 10.205.1.0/24 dev ovpn1 src 10.200.0.2
-  (python3 "$here/openvpn-sign-in-peer.py" "$dir" serve > "$dir/sign-in.log" 2>&1 < /dev/null & echo $! > "$dir/sign-in.pid")
+  (python3 "$here/openvpn-sign-in-peer.py" "$dir" serve > "$dir/sign-in.log" 2>&1 < /dev/null & record sign-in $!)
   sed 's/^\(remote .*\) 1194$/\1 1195/' "$dir/openvpn-client.ovpn" > "$dir/openvpn-sign-in.ovpn"
 }
 
@@ -347,7 +364,7 @@ up() {
   [[ -e $dir ]] && { echo "already up ($dir exists); run down first" >&2; exit 1; }
   # Any user can make names in /var/tmp: this fails if there is one, even a dangling link.
   mkdir -m 0755 -- "$dir"
-  trap down EXIT
+  trap 'down || true' EXIT
   install -d -m 0755 "$dir/swanctl/x509" "$dir/swanctl/x509ca" "$dir/swanctl/private" "$dir/www"
   modprobe ppp_mppe 2>/dev/null || true
   modprobe ppp_generic pppoe 2>/dev/null || true
@@ -421,17 +438,17 @@ NFT
   head -c 8388608 /dev/urandom > "$dir/www/big.bin"
   sha256sum < "$dir/www/big.bin" | cut -d' ' -f1 > "$dir/www/big.sha256"
   if [[ $mode == ns ]]; then
-    (in_srv python3 -m http.server 8080 --bind fdc0:200::2 --directory "$dir/www" > "$dir/inside6.log" 2>&1 & echo $! > "$dir/inside6.pid")
+    (in_srv python3 -m http.server 8080 --bind fdc0:200::2 --directory "$dir/www" > "$dir/inside6.log" 2>&1 & record inside6 $!)
   fi
-  (in_srv python3 -m http.server 8080 --bind 10.200.0.2 --directory "$dir/www" > "$dir/inside.log" 2>&1 & echo $! > "$dir/inside.pid")
+  (in_srv python3 -m http.server 8080 --bind 10.200.0.2 --directory "$dir/www" > "$dir/inside.log" 2>&1 & record inside $!)
   name "$server_ip"
   # In VM mode the Windows harness also asks the gateway address 172.31.1.3 directly (split DNS).
   if [[ $mode == ns ]]; then also=(--also 10.210.0.53 --also fdc0:210::53); else also=(--also 172.31.1.3); fi
-  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" --names "$dir/dns.names" --hosts "$dir/hosts" "${also[@]}" > "$dir/dns.log" 2>&1 & echo $! > "$dir/dns.pid")
+  (cd "$here" && in_srv python3 dns-fixture.py serve "$dir/dns.ready" --names "$dir/dns.names" --hosts "$dir/hosts" "${also[@]}" > "$dir/dns.log" 2>&1 & record dns $!)
   # The network's own DNS server gives the same answers: only who was asked tells them apart.
   if [[ $mode == ns ]]; then
     (cd "$here" && in_net python3 dns-fixture.py serve "$dir/network-dns.ready" --names "$dir/network-dns.names" --hosts "$dir/hosts" --also 203.0.113.53 \
-      > "$dir/network-dns.log" 2>&1 & echo $! > "$dir/network-dns.pid")
+      > "$dir/network-dns.log" 2>&1 & record network-dns $!)
   fi
   cat > "$dir/echo.py" <<'PY'
 import http.server, socket, socketserver, sys, threading
@@ -452,7 +469,7 @@ if len(sys.argv) > 1:
 V4(("203.0.113.10", 80), H).serve_forever()
 PY
   echo6=(); [[ $mode != ns ]] || echo6=(2001:db8:113::10)
-  (in_net python3 "$dir/echo.py" "${echo6[@]}" > "$dir/echo.log" 2>&1 & echo $! > "$dir/echo.pid")
+  (in_net python3 "$dir/echo.py" "${echo6[@]}" > "$dir/echo.log" 2>&1 & record echo $!)
 
   # Certificates: a CA, the server (name and address), a client.
   (
@@ -613,7 +630,7 @@ secrets {
 }
 CONF
   (cd "$dir" && STRONGSWAN_CONF="$dir/strongswan.conf" SWANCTL_DIR="$dir/swanctl" \
-    in_srv env STRONGSWAN_CONF="$dir/strongswan.conf" /usr/sbin/charon-systemd > "$dir/charon.log" 2>&1 < /dev/null & echo $! > "$dir/charon.pid")
+    in_srv env STRONGSWAN_CONF="$dir/strongswan.conf" /usr/sbin/charon-systemd > "$dir/charon.log" 2>&1 < /dev/null & record charon $!)
   for _ in $(seq 50); do [[ -S $dir/charon.vici ]] && break; sleep 0.2; done
   [[ -S $dir/charon.vici ]] || failed charon 'charon did not start'
   in_srv env SWANCTL_DIR="$dir/swanctl" swanctl --load-all --uri "unix://$dir/charon.vici"
@@ -659,7 +676,7 @@ name = lab
 pppoptfile = $dir/options.ppp
 length bit = yes
 CONF
-    (in_srv xl2tpd -D -c "$dir/$name.conf" -C "$dir/$name-control" -p "$dir/$name-own.pid" > "$dir/$name.log" 2>&1 < /dev/null & echo $! > "$dir/$name.pid")
+    (in_srv xl2tpd -D -c "$dir/$name.conf" -C "$dir/$name-control" -p "$dir/$name-own.pid" > "$dir/$name.log" 2>&1 < /dev/null & record "$name" $!)
     first=$((first + 20))
   done
   cat > "$dir/pptpd.conf" <<CONF
@@ -671,7 +688,7 @@ CONF
   # pppd reads its secrets from /etc/ppp/chap-secrets.
   cp -a /etc/ppp/chap-secrets "$dir/chap-secrets.orig" 2>/dev/null || true
   cp "$dir/chap-secrets" /etc/ppp/chap-secrets
-  (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd-own.pid" > "$dir/pptpd.log" 2>&1 < /dev/null & echo $! > "$dir/pptpd.pid")
+  (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd-own.pid" > "$dir/pptpd.log" 2>&1 < /dev/null & record pptpd $!)
   sstp_server
   if command -v ocserv >/dev/null; then anyconnect_servers; else echo 'no ocserv is installed: the lab has no AnyConnect server' >&2; fi
   sleep 1
@@ -743,7 +760,6 @@ tmp-dir $dir
 ca $dir/ca.pem
 cert $dir/server.pem
 key $dir/server.key
-writepid $dir/openvpn.pid
 log $dir/openvpn.log
 verb 3
 OVPN
@@ -757,7 +773,7 @@ push "dhcp-option DNS6 fdc0:200::2"
 push "dhcp-option DOMAIN corp.mastervpn.test"
 OVPN
     fi
-    in_srv openvpn --config "$dir/openvpn.conf" --daemon
+    (in_srv openvpn --config "$dir/openvpn.conf" >> "$dir/openvpn.log" 2>&1 < /dev/null & record openvpn $!)
     openvpn_ready openvpn
     in_srv ip route replace 10.205.0.0/24 dev ovpn0 src 10.200.0.2
     # Ahead of the route the address of ovpn0 brings (metric 256), which IPv6 keeps beside this one.
@@ -775,9 +791,8 @@ OVPN
 # Whether the service itself has the port: another program that took it would answer there too.
 holds_port() {
   local service=$1 place=$2 protocol=$3 port=$4 address=${5:-} pid sockets
-  [[ -s $dir/$service.pid ]] || return 1
+  pid=$(recorded_pid "$service") || return 1
   sockets=$("$place" ss -Hlnp "--$protocol" "sport = :$port${address:+ and src $address}")
-  pid=$(cat "$dir/$service.pid")
   for pid in "$pid" $(pgrep -P "$pid"); do
     [[ $sockets != *"pid=$pid,"* ]] || return 0
   done
@@ -789,7 +804,7 @@ servers_listen() {
   local deadline=$((SECONDS + 60)) service place protocol port address
   while read -r service place protocol port address; do
     until holds_port "$service" "$place" "$protocol" "$port" "$address"; do
-      if (( SECONDS >= deadline )) || { [[ -s $dir/$service.pid ]] && ! kill -0 "$(cat "$dir/$service.pid")" 2>/dev/null; }; then
+      if (( SECONDS >= deadline )) || ! recorded_pid "$service" > /dev/null; then
         failed "$service" "$service does not listen on $protocol port $port${address:+ of $address}"
       fi
       sleep 0.2
@@ -998,13 +1013,46 @@ spis() {
   echo
 }
 
+# Ends every process of a server that `up` recorded, children first, and keeps in `running` whose each was
+# and in `identities` which. By pid: a daemon may rewrite its command line, as ocserv does.
+end_server() {
+  local service=$1 pid
+  pid=$(recorded_pid "$service") || return 0
+  for pid in $(process_tree "$pid"); do
+    identities[$pid]=$(identity "$pid")
+    ! kill "$pid" 2>/dev/null || running[$pid]=${service%@*}
+  done
+}
+
+# Waits until the processes in `running` are gone, and with them their ports; names those that stay.
+servers_gone() {
+  local deadline=$((SECONDS + 15)) pid gone=0
+  for pid in "${!running[@]}"; do
+    while [[ -n ${identities[$pid]} && $(identity "$pid") == "${identities[$pid]}" ]]; do
+      if (( SECONDS >= deadline )); then
+        echo "${running[$pid]} (pid $pid) still runs; its ports:" \
+          "$(listeners | awk -v service="${running[$pid]}" '$1 == service { printf "%s %s ", $3, $4 }')" >&2
+        # For the next `down`: its parent may be gone.
+        echo "$pid ${identities[$pid]}" > "$dir/${running[$pid]}@$pid.pid"
+        gone=1
+        break
+      fi
+      sleep 0.2
+    done
+  done
+  return "$gone"
+}
+
 down() {
+  local file
+  local -A running=() identities=()
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
   outage off 2>/dev/null || true
   in_srv nft delete table ip ranat 2>/dev/null || true
   [[ $mode != ns ]] || router off 2>/dev/null || true
-  for name in inside inside6 dns network-dns echo charon sstp sso-vpn sso-page sign-in; do
-    [[ -f $dir/$name.pid ]] && kill_tree "$(cat "$dir/$name.pid")"
+  for file in "$dir"/*.pid "$dir"/ocserv/*.pid; do
+    file=${file#"$dir/"}
+    end_server "${file%.pid}"
   done
   if [[ $mode != ns ]]; then
     # Services an earlier down left running (it once killed only the wrapping shell), known by this
@@ -1013,10 +1061,6 @@ down() {
     pkill -f "$dir/echo.py" 2>/dev/null || true
     pkill -f "openvpn-sign-in-peer.py $dir serve" 2>/dev/null || true
     pkill -f "anyconnect-sso-peer.py $dir" 2>/dev/null || true
-    # Their devices go with them.
-    for pid in $(cat "$dir"/ocserv/*.pid 2>/dev/null); do kill "$pid" 2>/dev/null || true; done
-    pkill -f "ocserv --foreground --config $dir/ocserv/" 2>/dev/null || true
-    pkill -f "openvpn --config $dir/openvpn-sign-in.conf" 2>/dev/null || true
     pkill -f "http.server 8080 --bind 10.200.0.2 --directory $dir/www" 2>/dev/null || true
     for pid in $(pgrep -x charon-systemd); do
       tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qx "STRONGSWAN_CONF=$dir/strongswan.conf" && kill "$pid" || true
@@ -1033,9 +1077,6 @@ down() {
     ip link del rd0 2>/dev/null || true
     ip route del 203.0.113.0/24 2>/dev/null || true
   else
-    pkill -f "$dir/xl2tpd" 2>/dev/null || true
-    pkill -f "$dir/pptpd.conf" 2>/dev/null || true
-    if [[ -f $dir/openvpn.pid ]]; then kill "$(cat "$dir/openvpn.pid")" 2>/dev/null || true; fi
     ip link del wg0 2>/dev/null || true
     ip addr del 172.31.1.3/24 dev "$nic" 2>/dev/null || true
     sleep 0.5
@@ -1051,6 +1092,8 @@ down() {
     ip xfrm state flush 2>/dev/null || true
   fi
   if [[ -f $dir/chap-secrets.orig ]]; then cp "$dir/chap-secrets.orig" /etc/ppp/chap-secrets; fi
+  # The state stays while a server does: another `down` needs its pid file.
+  servers_gone || { echo "not all servers ended; $dir is kept: run down again" >&2; return 1; }
   rm -rf "$dir"
 }
 

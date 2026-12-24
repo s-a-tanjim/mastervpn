@@ -922,7 +922,7 @@ def sign_in_server():
     lines = [line for line in (PEER_STATE / "openvpn.conf").read_text().splitlines() if not line.startswith(own)]
     config = "\n".join([*lines, f"management {path} unix", "management-client-auth", 'push "dhcp-option DNS 10.200.0.2"', ""])
     for old, new in (("dev ovpn0", "dev ovpn1"), ("port 1194", "port 1195"), ("server 10.205.0.0", "server 10.205.1.0"),
-                     ("openvpn.pid", "sign-in.pid"), ("openvpn.log", "sign-in.log")):
+                     ("openvpn.log", "sign-in.log")):
         expect(old in config, f"{PEER_SCRIPT.name} no longer writes {old!r}")
         config = config.replace(old, new)
     (PEER_STATE / "sign-in.conf").write_text(config)
