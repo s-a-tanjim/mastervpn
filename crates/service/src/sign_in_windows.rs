@@ -335,10 +335,19 @@ impl<M: Machine> Window<M> {
         ends: Duration,
         clock: impl Fn() -> Option<Duration> + Send + 'static,
     ) -> Result<(), FailureCode> {
-        self.open_whole(sites, ends, clock).await.map_err(|error| {
+        let failed = |error: io::Error| {
             crate::log_error!("dns", "The sign-in window did not open: {error}");
             FailureCode::PolicyVerificationFailed
-        })
+        };
+        if self.machine.policy_rules().map_err(failed)? {
+            crate::log_error!(
+                "dns",
+                "The sign-in window did not open: a group policy holds this computer's name rules (NRPT), so Windows would ignore the one for the sign-in page."
+            );
+            // The computer's own state, which no other attempt changes.
+            return Err(FailureCode::UnsupportedConfiguration);
+        }
+        self.open_whole(sites, ends, clock).await.map_err(failed)
     }
 
     async fn open_whole(
@@ -349,11 +358,6 @@ impl<M: Machine> Window<M> {
     ) -> io::Result<()> {
         if self.open.is_some() {
             return Err(io::Error::other("another one is open"));
-        }
-        if self.machine.policy_rules()? {
-            return Err(io::Error::other(
-                "a group policy holds this computer's name rules (NRPT), so Windows would ignore the one for the sign-in page",
-            ));
         }
         let servers = self.machine.servers()?;
         if servers.is_empty() {
@@ -681,11 +685,18 @@ mod tests {
     async fn a_policy_or_a_network_without_dns_refuses_before_anything_opens() {
         let (mut window, seen) = window();
         seen.policy.store(true, Ordering::SeqCst);
-        assert!(open(&mut window, 60).await.is_err());
+        assert_eq!(
+            open(&mut window, 60).await,
+            Err(FailureCode::UnsupportedConfiguration)
+        );
         assert_eq!(seen.steps(), ["policy"]);
         seen.policy.store(false, Ordering::SeqCst);
         seen.no_server.store(true, Ordering::SeqCst);
-        assert!(open(&mut window, 60).await.is_err());
+        // As on Linux.
+        assert_eq!(
+            open(&mut window, 60).await,
+            Err(FailureCode::PolicyVerificationFailed)
+        );
         assert_eq!(seen.steps(), ["policy", "servers"]);
         assert!(window.open.is_none());
     }
