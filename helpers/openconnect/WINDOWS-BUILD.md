@@ -1,15 +1,17 @@
 # Building for Windows
 
-**Unverified.** No Windows build of this directory has been made: `platform_windows.c`, `trust_windows.c` and the Windows
-parts of patches 0001, 0005 and 0006 have never been compiled.
+**Unverified.** `platform_windows.c`, `trust_windows.c` and the patches compile on Windows; no DLL or helper has been
+linked or run there.
 
 [`packaging/windows/build-openconnect.ps1`](../../packaging/windows/build-openconnect.ps1) builds `openconnect-helper.exe` and
 `libopenconnect-5.dll` into `target\openconnect-stage`. It fetches the pinned MinGW-w64 GCC, the only kind of toolchain upstream
 supports, and a POSIX shell, builds the libraries with vcpkg, and runs
 [`build-openconnect.sh`](../../packaging/windows/build-openconnect.sh) for the library and the helper.
 
-- With this GCC, `-static-libgcc` leaves `libssp-0.dll` as a dependency. The script therefore links with `-static`, which
-  needs libopenconnect's import library by its path.
+- Both files link GCC's runtime (libgcc, libssp, winpthread) statically; `-static-libgcc` covers only the first. The library
+  is built with `CC="...-gcc --static"`, because libtool takes the spelling `-static` for itself and then makes an archive
+  instead of a DLL. The helper is linked without libtool, with `-static`, which needs the library's import library by its path.
+- `openconnect_payload.py record` ends the build if either file imports a DLL that is not part of Windows.
 - `build-openconnect.sh` has its own list of the helper's C files: add a new one there as well as in the `Makefile`.
 
 ## For the Windows tester

@@ -134,6 +134,13 @@ class Stage(unittest.TestCase):
                 (self.stage / "openconnect-helper.exe").write_bytes(content)
                 self.refused(reason, payload.record)
 
+    def test_a_library_that_needs_the_compilers_dlls_is_refused(self):
+        for name in ("libgcc_s_seh-1.dll", "libssp-0.dll", "libwinpthread-1.dll"):
+            with self.subTest(name=name):
+                self.fill("windows")
+                (self.stage / payload.LIBRARY).write_bytes(program("KERNEL32.dll", name))
+                self.refused(f"{payload.LIBRARY}: imports {name}", payload.record)
+
     def test_both_systems_take_openssl_from_one_vcpkg(self):
         self.assertEqual(payload.vcpkg_commit("windows"), payload.vcpkg_commit("macos"))
 

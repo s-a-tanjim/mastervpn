@@ -25,12 +25,13 @@ PKG_CONFIG="pkg-config --static"
 export PKG_CONFIG_LIBDIR PKG_CONFIG
 unset PKG_CONFIG_PATH
 
-# -static belongs to the compiler's name: as a linker flag libtool would take it
-# for itself, and libgcc, libssp and winpthread would stay DLLs. pass_all: libtool
+# --static makes GCC link libgcc, libssp and winpthread from their archives. It is
+# GCC's other name for -static, which libtool would take for itself wherever it
+# stands, in CC too, and then build an archive instead of a DLL. pass_all: libtool
 # otherwise drops a static library that a DLL needs. No iconv: the compiler's
 # archive could bring one that nothing here pins.
 "$helper/build-library.sh" "$work/source" "$work/prefix" --build="$host" --host="$host" \
-	CC="$host-gcc -static" CFLAGS="-O2 -fstack-protector-strong" LDFLAGS="$hardening" \
+	CC="$host-gcc --static" CFLAGS="-O2 -fstack-protector-strong" LDFLAGS="$hardening" \
 	lt_cv_deplibs_check_method=pass_all am_cv_func_iconv=no
 
 mkdir "$work/out"
