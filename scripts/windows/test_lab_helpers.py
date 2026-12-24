@@ -129,12 +129,14 @@ def wfp_filter(name="MasterVPN test", provider=wfp.GUARD, layer="FWPM_LAYER_ALE_
 
 def wfp_state(*filters):
     """What `netsh wfp show state` writes. What is around the filters is written by hand after
-    Microsoft's documentation, not recorded: providers, sublayers, and the filters inside their layers."""
+    Microsoft's documentation, not recorded: providers, sublayers, and the filters inside their layers. The second
+    root element is what Windows 11 build 26100 adds."""
     return ('\ufeff<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<wfpstate><timeStamp>2026-12-24T03:00:00.000Z</timeStamp>'
             f"<providers numItems=\"2\">{''.join(f'<item><providerKey>{{{key}}}</providerKey></item>' for key in (wfp.GUARD, wfp.LOCKDOWN))}</providers>"
             f"<subLayers numItems=\"1\"><item><subLayerKey>{{1}}</subLayerKey><providerKey>{{{wfp.GUARD}}}</providerKey></item></subLayers>"
             "<layers numItems=\"1\"><item><layer><layerKey>FWPM_LAYER_ALE_AUTH_CONNECT_V4</layerKey></layer><callouts numItems=\"0\"/>"
-            f"<filters>{''.join(filters)}</filters></item></layers></wfpstate>")
+            f"<filters>{''.join(filters)}</filters></item></layers></wfpstate>\n"
+            "<firewallState><dynamicKeywordAddresses/></firewallState>\n")
 
 
 class Filters(unittest.TestCase):
@@ -154,11 +156,24 @@ class Filters(unittest.TestCase):
         self.assertEqual(wfp.counts(wfp.parse(wfp_state(self.STRANGER))), {wfp.GUARD: [0, 0], wfp.LOCKDOWN: [0, 0]})
 
     def test_what_is_not_understood_is_no_absence(self):
-        for text, said in (("", "not XML"), ("<wfpstate><layers>", "not XML"), (wfp_state(), "listed no filters"),
+        for text, said in (("", "cut short"), ("<wfpstate><layers></wfpstate>", "not XML"), (wfp_state(), "listed no filters"),
                            (wfp_state(wfp_filter(number="")), "not understood"), (wfp_state(wfp_filter(layer="")), "not understood")):
             with self.subTest(said=said), self.assertRaisesRegex(ValueError, said):
                 wfp.parse(text)
         self.assertEqual(len(wfp.parse(wfp_state(self.STRANGER.replace("Boot", "\x01Boot")))), 1)
+
+    def test_only_the_state_is_read_and_all_of_it(self):
+        whole = wfp_state(RECORDED, self.STRANGER)
+        state, end, after = whole.partition("</wfpstate>")
+        self.assertIn("<firewallState>", after)
+        for rest in (after, "", "<firewallState><dynamic", f"<other>{wfp_filter()}</other>"):
+            with self.subTest(rest=rest):
+                self.assertEqual(wfp.parse(state + end + rest), wfp.parse(whole))
+                self.assertEqual(len(wfp.parse(state + end + rest)), 2)
+        # Cut short, it could lack a filter that is there, also when the second element follows.
+        for text in (state, state + after, state[:state.index(self.STRANGER)], state + end[:-1]):
+            with self.subTest(end=text[-40:]), self.assertRaisesRegex(ValueError, "cut short"):
+                wfp.parse(text)
 
     def test_only_a_permit_for_the_address_counts(self):
         permit, page = "FWP_ACTION_PERMIT", sign_in.PAGE_ADDRESS

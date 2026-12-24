@@ -21,8 +21,12 @@ Filter = collections.namedtuple("Filter", "name provider layer action persistent
 
 def parse(text):
     """Every filter in the output of `netsh wfp show state`; ValueError if it is not understood."""
+    # netsh writes more after the document, such as a <firewallState>, which makes the whole no XML.
+    state, end, _ = text.lstrip("\ufeff").partition("</wfpstate>")
+    if not end:
+        raise ValueError("netsh's list of filters is cut short: it has no </wfpstate>")
     try:
-        document = ElementTree.fromstring(NOT_XML.sub("", text.lstrip("\ufeff")))
+        document = ElementTree.fromstring(NOT_XML.sub("", state + end))
     except ElementTree.ParseError as error:
         raise ValueError(f"netsh's list of filters is not XML: {error}") from None
     found = []
