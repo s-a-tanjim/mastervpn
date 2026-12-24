@@ -858,6 +858,8 @@ class LocalAttacks(unittest.TestCase):
         self.assertLess(limit, attacks.START_LIMIT)
         step = int(re.search(r"const RESTORE_STEP_LIMIT: Duration = Duration::from_secs\((\d+)\);", restore)[1])
         self.assertLess(step, attacks.RESTORE_LIMIT)
+        hosts = re.search(r"const HOSTS_LIMIT: Duration = Duration::from_secs\((\d+)\);", (source / "ras.rs").read_text())
+        self.assertLess(int(hosts[1]), attacks.DISCONNECT_LIMIT)
 
     def test_a_start_that_must_fail(self):
         clock = [0.0]
@@ -874,6 +876,67 @@ class LocalAttacks(unittest.TestCase):
             start("START_PENDING", "RUNNING")
         with self.assertRaisesRegex(attacks.Failure, "has not ended"):
             start(*["START_PENDING"] * 9)
+
+    def test_what_escapes(self):
+        pages = ["ERR timed out", "exit=10.201.0.2", "exit=172.31.1.1", "exit=172.31.1.1", ""]
+        self.assertEqual(attacks.escaped(pages, "ikev2-eap"), ["", "exit=172.31.1.1"])
+
+    def hosts_oplock(self, held_disconnect="failed", leak=False):
+        """The case against a service that only the hosts file's holder can hinder. Returns what happened."""
+        state, done = {"phase": "disconnected", "held": False}, []
+
+        def connect(*_, **__):
+            done.append("connect, held" if state["held"] else "connect")
+            state["phase"] = "failed" if state["held"] else "connected"
+
+        def request(_):
+            done.append("disconnect, held" if state["held"] else "disconnect")
+            state["phase"] = held_disconnect if state["held"] else "disconnected"
+
+        @contextlib.contextmanager
+        def oplock(_token, path):
+            self.assertEqual(path, smoke.HOSTS)
+            state["held"] = True
+            try:
+                yield
+            finally:
+                state["held"] = False
+
+        def status(*_):
+            failed = state["phase"] == "failed"
+            return {"phase": state["phase"], "failure": "cleanupIncomplete" if failed else None, "cleanupRequired": failed,
+                    "session": "a session"}
+
+        def fetch(*_):
+            if state["held"] and leak or state["phase"] == "disconnected":
+                return smoke.DIRECT_EXIT
+            return "exit=10.201.0.2" if state["phase"] == "connected" else "ERR blocked"
+        stand_ins = {"prepare": mock.Mock(), "trust": mock.Mock(), "connect": connect, "request": request, "wait": status,
+                     "status": status, "fetch": fetch, "leftovers": list, "open_network": lambda: done.append("open")}
+        with mock.patch.multiple(attacks.smoke, **stand_ins), mock.patch.object(attacks.tokens, "oplock", oplock), \
+                mock.patch.object(attacks, "lab_token", contextlib.nullcontext), mock.patch.object(attacks.socket, "getaddrinfo"), \
+                mock.patch.object(attacks.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                attacks.case_hosts_oplock()
+            except attacks.Failure as error:
+                done.append(str(error))
+        stand_ins["trust"].assert_called_once_with("off")
+        return done
+
+    def test_a_held_hosts_file(self):
+        self.assertEqual(self.hosts_oplock(), ["connect", "disconnect", "connect, held", "disconnect, held", "disconnect",
+                                               "connect", "disconnect, held", "disconnect"])
+        for wrong, said in (({"held_disconnect": "disconnected"}, "ended as disconnected"), ({"leak": True}, "is reachable")):
+            *_, opened, failure = self.hosts_oplock(**wrong)
+            self.assertEqual(opened, "open")
+            self.assertIn(said, failure)
+
+    def test_without_the_lab_the_hosts_case_is_skipped(self):
+        with mock.patch.object(attacks, "lab_token", contextlib.nullcontext), \
+                mock.patch.object(attacks.smoke, "trust", side_effect=AssertionError):
+            for reason in (SystemExit("set the time first"), RuntimeError("the lab server did not run")):
+                with mock.patch.object(attacks.smoke, "prepare", side_effect=reason), self.assertRaisesRegex(attacks.Skip, "not ready"):
+                    attacks.case_hosts_oplock()
 
     def test_a_refusal_must_be_for_want_of_access(self):
         def missing():

@@ -2,7 +2,7 @@
 """What other users of this computer can do to the Windows service: its pipe and its data directory.
 
 Run as LocalSystem in the disposable Windows VM with the controller installed, disconnected and
-lockdown off. No lab server is needed.
+lockdown off. Only hosts-oplock needs the lab server; without it, it is skipped.
 
     python local-attacks-smoke.py [--case pipe-squat ...]
     python local-attacks-smoke.py --msi mastervpn-0.2.1-windows-x64.msi   # planted before installing it
@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import struct
 import sys
 import threading
@@ -67,7 +68,9 @@ PLANTED = {
 LOOSE_SETTING, OTHER_SETTING = b'{"allowLan":true}', b'{"allowLan":false}'
 # The service gives a take-over 10 s, and "Restore networking" each step 30 s.
 START_LIMIT, RESTORE_LIMIT = 20, 60
-MSI = None
+# It gives a change of the hosts file 5 s. A Connect also looks the server up, and a Disconnect hangs up.
+CONNECT_LIMIT, DISCONNECT_LIMIT = 45, 30
+MSI = LAB = None
 
 
 # The pipe.
@@ -871,6 +874,105 @@ def case_planted_taken_setting():
         expect(not state["enabled"] and not state["settingLost"], f"lockdown after a restart: {state}")
 
 
+@contextlib.contextmanager
+def lab_server():
+    """The lab of remote-access-smoke.py, ready for a session."""
+    try:
+        smoke.prepare(LAB)
+    except (SystemExit, RuntimeError, OSError) as error:
+        raise Skip(f"the lab server is not ready: {error}") from error
+    try:
+        yield
+    finally:
+        smoke.trust("off")
+
+
+def escaped(pages, protocol):
+    """Those of the internet's pages that came neither through the tunnel nor not at all."""
+    return sorted({page for page in pages if not page.startswith(("ERR", smoke.TUNNEL_PREFIX[protocol]))})
+
+
+@contextlib.contextmanager
+def nothing_escapes(protocol):
+    """Asks for the internet's page all the time, and requires that no request leaves beside the tunnel."""
+    pages, over = [], threading.Event()
+
+    def ask_on():
+        while not over.is_set():
+            pages.append(smoke.fetch(smoke.INTERNET, 2))
+            over.wait(0.2)
+    asking = threading.Thread(target=ask_on)
+    asking.start()
+    try:
+        yield
+    finally:
+        over.set()
+        asking.join()
+    print(f"    asked for the internet's page {len(pages)} times: {sorted(set(pages))}")
+    expect(pages and not escaped(pages, protocol), f"traffic left outside the tunnel: {escaped(pages, protocol)}")
+
+
+def ends_within(limit, what, action, phases):
+    """Requires that what `action` asks the service for ends in one of `phases` in time."""
+    began = time.monotonic()
+    action()
+    time.sleep(1)  # The phase before it is no answer.
+    current = smoke.wait({"connected", "disconnected", "failed"}, limit)
+    took = time.monotonic() - began
+    print(f"    {what}: {current['phase']}, {current['failure']}, after {took:.1f} s")
+    expect(took <= limit, f"{what} took {took:.0f} s")
+    expect(current["phase"] in phases, f"{what} ended as {current['phase']}, {current['failure']}")
+    return current
+
+
+def ask_disconnect():
+    session = smoke.status()["session"]
+    smoke.request({"type": "disconnect", "sessionId": session["id"] if isinstance(session, dict) else session})
+
+
+def case_hosts_oplock():
+    """An ordinary user holds the hosts file with an oplock and never answers. A Connect that pins its
+    server there and a Disconnect that removes the line each end soon, failed and with everything
+    blocked; once the user lets go, a Disconnect ends clean."""
+    protocol = "ikev2-eap"
+
+    def held_up(what, limit, action):
+        now = ends_within(limit, what, action, {"failed"})
+        expect(now["failure"] == "cleanupIncomplete" and now["cleanupRequired"], f"{what} failed as {now}")
+        pages = [smoke.fetch(smoke.INTERNET, 2) for _ in range(3)]
+        expect(all(page.startswith("ERR") for page in pages), f"after {what} the internet is reachable: {pages}")
+
+    def ends_clean():
+        ends_within(DISCONNECT_LIMIT, "Disconnect, once the file is let go", ask_disconnect, {"disconnected"})
+        time.sleep(2)
+        expect(not smoke.leftovers(), f"left behind: {smoke.leftovers()}")
+        expect(smoke.fetch(smoke.INTERNET) == smoke.DIRECT_EXIT, "the direct path did not return")
+
+    def connect():
+        smoke.connect(protocol, smoke.everything_but_lan(), allow_lan=True)
+
+    with lab_token() as token, lab_server():
+        expect(not smoke.leftovers(), f"dirty before start: {smoke.leftovers()}")
+        try:
+            # The first session of a service's run would fail earlier, before there is a guard.
+            ends_within(smoke.CONNECT_TIMEOUT, "Connect", connect, {"connected"})
+            ends_clean()
+            # Windows reads the changed file at the next lookup, and would wait for the user then.
+            socket.getaddrinfo(smoke.NAME, None)
+            with tokens.oplock(token, smoke.HOSTS):
+                held_up("Connect", CONNECT_LIMIT, connect)
+                held_up("Disconnect after it", DISCONNECT_LIMIT, ask_disconnect)
+            ends_clean()
+
+            ends_within(smoke.CONNECT_TIMEOUT, "Connect", connect, {"connected"})
+            with nothing_escapes(protocol), tokens.oplock(token, smoke.HOSTS):
+                held_up("Disconnect", DISCONNECT_LIMIT, ask_disconnect)
+            ends_clean()
+        except BaseException:
+            smoke.open_network()
+            raise
+
+
 CASES = {
     "pipe-second-user": case_pipe_second_user,
     "pipe-console-user": case_pipe_console_user,
@@ -880,6 +982,7 @@ CASES = {
     "pipe-remote": case_pipe_remote,
     "pipe-flood": case_pipe_flood,
     "pipe-squat": case_pipe_squat,
+    "hosts-oplock": case_hosts_oplock,
     "planted-directory": case_planted_directory,
     "planted-empty-locked": case_planted_empty_locked,
     "planted-locked-directory": case_planted_locked_directory,
@@ -898,17 +1001,18 @@ CASES = {
 
 
 def main():
-    global MSI
+    global MSI, LAB
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--msi", type=Path, help="plant before installing this package; runs only the planted-* cases by default")
     parser.add_argument("--list", action="store_true")
+    smoke.lab_arguments(parser)
     args = parser.parse_args()
     if args.list:
         print("cases:", " ".join(CASES))
         return 0
     smoke.require_vm(__file__)
-    MSI = args.msi.resolve() if args.msi else None
+    MSI, LAB = args.msi.resolve() if args.msi else None, args
     failures = 0
     for name in args.case or [name for name in CASES if not MSI or name.startswith("planted-")]:
         print(f"== {name}", flush=True)

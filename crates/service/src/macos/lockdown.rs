@@ -344,8 +344,8 @@ pub(crate) async fn lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>>
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
     }
-    let mut addresses =
-        crate::bootstrap::hosts_file_addresses(PathBuf::from("/etc/hosts"), host, None).await;
+    let read = || crate::bootstrap::read_hosts_file(Path::new("/etc/hosts"));
+    let mut addresses = crate::bootstrap::hosts_file_addresses(read, host, None).await?;
     if addresses.is_empty() {
         let (servers, _) = names::ordinary()?;
         addresses = crate::bootstrap::ask_servers(&servers, host, |socket, server, ipv6| {

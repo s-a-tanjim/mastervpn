@@ -199,7 +199,7 @@ Servers for every protocol, a router with two uplinks, and what their cases cove
 | [`smoke.py`](../scripts/macos/smoke.py), [`openvpn-smoke.py`](../scripts/macos/openvpn-smoke.py), [`pptp-smoke.py`](../scripts/macos/pptp-smoke.py), [`ikev2-smoke.py`](../scripts/macos/ikev2-smoke.py) (macOS CI) | The guard's rule for the tunnel's address, stateless passes, ending states on release, and recording host routes; in `smoke.py` also the Mac's own traffic to it; in `openvpn-smoke.py` web sign-in |
 | [`openconnect-smoke.py`](../scripts/macos/openconnect-smoke.py) (macOS CI) | All |
 | [`boot-smoke.py`](../scripts/windows/boot-smoke.py) (Windows) | All: `crash`, then `arm` and `after-boot` around a restart, Fast Startup and a power cut |
-| [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe and the data directory against other local users |
+| [`local-attacks-smoke.py`](../scripts/windows/local-attacks-smoke.py) (Windows) | All: the pipe, the data directory and the hosts file against other local users |
 
 **Independent servers.** On a Linux client VM, with `qemu-system-x86 freeradius openssh-client e2fsprogs wireguard-tools` installed and `freeradius` stopped:
 

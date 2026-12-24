@@ -24,7 +24,7 @@ use crate::names::{
     host_routes::{Step, plan},
     state::{DirectServer, DomainState, GuardSets},
 };
-use crate::store_windows::LEARNED_ROUTES;
+use crate::{bounded::within, store_windows::LEARNED_ROUTES};
 use ipnet::IpNet;
 use mastervpn_core::{
     connection::model::FailureCode,
@@ -55,8 +55,8 @@ const MAX_SERVERS: usize = 16;
 /// At most this many of this computer's search domains, as on Linux.
 const MAX_NAMES: usize = 256;
 
-/// The two commands of [`reread_rules`] end at once.
-const COMMAND_LIMIT: Duration = Duration::from_secs(10);
+/// Each command of Windows' own that the service runs ends at once.
+const COMMAND_LIMIT: Duration = Duration::from_secs(5);
 /// How long [`listener_gone`] waits.
 const LISTENER_LIMIT: Duration = Duration::from_secs(3);
 
@@ -624,12 +624,20 @@ fn flush_caches() -> io::Result<()> {
     run("ipconfig.exe", &["/flushdns"])
 }
 
-/// Runs one of Windows' own programs to its end.
-fn run(program: &str, arguments: &[&str]) -> io::Result<()> {
+/// Runs one of Windows' own programs to its end, for at most [`COMMAND_LIMIT`].
+fn run(program: &'static str, arguments: &'static [&'static str]) -> io::Result<()> {
+    within(COMMAND_LIMIT, super::store::interrupt, move || {
+        run_unbounded(program, arguments)
+    })
+}
+
+fn run_unbounded(program: &str, arguments: &[&str]) -> io::Result<()> {
     let system = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let status = std::process::Command::new(system.join("System32").join(program))
+    let path = system.join("System32").join(program);
+    let _kept = super::public_files::keep(&path)?;
+    let status = std::process::Command::new(&path)
         .args(arguments)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -647,7 +655,7 @@ fn run(program: &str, arguments: &[&str]) -> io::Result<()> {
 /// Makes Windows read the name rules again and forget what it looked up
 /// under the earlier ones.
 pub(super) async fn reread_rules() -> io::Result<()> {
-    let both = tokio::task::spawn_blocking(|| {
+    tokio::task::spawn_blocking(|| {
         if let Err(error) = run("sc.exe", &["control", "Dnscache", "paramchange"]) {
             crate::log_warn!(
                 "dns",
@@ -655,11 +663,9 @@ pub(super) async fn reread_rules() -> io::Result<()> {
             );
         }
         flush_caches()
-    });
-    tokio::time::timeout(COMMAND_LIMIT, both)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
-        .map_err(io::Error::other)?
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Waits until [`LISTEN`]'s DNS port is free: an answer under way holds the

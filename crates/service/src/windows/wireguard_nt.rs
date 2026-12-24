@@ -177,6 +177,7 @@ impl Library {
             ));
         }
         let wide = wide(path.as_os_str());
+        let _kept = super::public_files::keep(path)?;
         // SAFETY: NUL-terminated path; flags restrict dependency search.
         let module = unsafe {
             LoadLibraryExW(

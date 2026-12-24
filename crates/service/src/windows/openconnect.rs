@@ -581,6 +581,7 @@ impl plan::Helper for Process {
     fn start_service(&mut self) -> io::Result<u32> {
         let service = open_service(ServiceAccess::START | ServiceAccess::QUERY_STATUS)?
             .ok_or(io::ErrorKind::NotFound)?;
+        let _kept = super::public_files::keep(&self.program)?;
         service.start(&[&self.id]).map_err(from_service)?;
         let deadline = Instant::now() + START_WAIT;
         loop {

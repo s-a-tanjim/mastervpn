@@ -54,6 +54,7 @@ mod openvpn;
 mod openvpn_engine;
 mod other_vpns;
 mod pipe;
+mod public_files;
 mod ras;
 mod record;
 mod registry;

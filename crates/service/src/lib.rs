@@ -27,6 +27,8 @@ mod held_sign_in;
 #[cfg(target_os = "linux")]
 mod host_network;
 #[cfg(any(windows, test))]
+mod hosts_windows;
+#[cfg(any(windows, test))]
 mod interface_end;
 /// Tunnel latency, on the platforms that report it.
 #[cfg(any(target_os = "linux", windows))]

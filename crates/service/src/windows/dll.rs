@@ -50,6 +50,7 @@ impl Module {
             use std::os::windows::ffi::OsStrExt;
             OsStr::new(path).encode_wide().chain(Some(0)).collect()
         };
+        let _kept = super::public_files::keep(path)?;
         // SAFETY: NUL-terminated absolute path; flags restrict dependency search.
         let handle = unsafe {
             LoadLibraryExW(

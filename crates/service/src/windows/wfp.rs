@@ -84,6 +84,7 @@
 
 use super::net;
 use crate::{
+    bounded::within,
     left_permits,
     other_vpns::{Reachable, SystemLookups},
     remote_access_windows::DNS_CLIENT_SID,
@@ -96,6 +97,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
     ptr,
+    time::Duration,
 };
 use windows_sys::{
     Win32::{
@@ -266,9 +268,21 @@ impl Endpoint {
     }
 }
 
+/// The longest naming a program may take.
+const NAMING_LIMIT: Duration = Duration::from_secs(5);
+
 /// The WFP application ID of a program, for an endpoint permit scoped to it.
+/// Whether Windows opens the program for it, and so may wait for another
+/// user's oplock, is not documented.
 pub fn application_id(path: &Path) -> io::Result<Vec<u8>> {
     let name = wide(&path.to_string_lossy());
+    within(NAMING_LIMIT, super::store::interrupt, move || {
+        named_application(&name)
+    })
+}
+
+/// `name` must be NUL-terminated.
+fn named_application(name: &[u16]) -> io::Result<Vec<u8>> {
     let mut blob: *mut FWP_BYTE_BLOB = ptr::null_mut();
     // SAFETY: NUL-terminated path; the OS allocates `blob`, freed below.
     check(unsafe { FwpmGetAppIdFromFileName0(name.as_ptr(), &mut blob) })?;

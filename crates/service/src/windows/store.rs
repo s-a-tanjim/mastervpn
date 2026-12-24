@@ -26,6 +26,7 @@
 use super::{
     identity::{Handle, Impersonation},
     pipe::Descriptor,
+    public_files::open_now,
     record::{self, Fact},
 };
 use crate::{
@@ -44,18 +45,11 @@ use std::{
     time::{Duration, Instant},
 };
 use windows_sys::{
-    Wdk::{
-        Foundation::OBJECT_ATTRIBUTES,
-        Storage::FileSystem::{
-            FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT,
-            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-        },
-    },
+    Wdk::Storage::FileSystem::{FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT},
     Win32::{
         Foundation::{
             ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS,
-            GetLastError, HANDLE, LUID, NO_ERROR, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-            STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
+            GetLastError, HANDLE, LUID, NO_ERROR,
         },
         Security::{
             AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GetKernelObjectSecurity,
@@ -66,13 +60,11 @@ use windows_sys::{
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo,
-            GetFileInformationByHandle, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
-            WRITE_DAC,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_DATA, FILE_RENAME_INFO, FileRenameInfo,
+            GetFileInformationByHandle, READ_CONTROL, SetFileInformationByHandle, WRITE_DAC,
         },
         System::{
-            IO::{CancelSynchronousIo, IO_STATUS_BLOCK},
+            IO::CancelSynchronousIo,
             Registry::{
                 HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_VOLATILE,
                 RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
@@ -216,73 +208,23 @@ impl Files for Disk {
         Ok(())
     }
 
-    /// `CreateFileW` cannot ask not to wait for an oplock, so this is what it
-    /// calls itself.
     fn open(&self, path: &Path, purpose: Purpose) -> io::Result<Handle> {
         self.in_time()?;
-        // The path without Windows' own rewriting: it is absolute.
-        let mut name: Vec<u16> = r"\??\".encode_utf16().chain(wide(path)).collect();
-        let bytes = size_of_val(&name[..name.len() - 1]);
-        let length = u16::try_from(bytes).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let text = UNICODE_STRING {
-            Length: length,
-            MaximumLength: length,
-            Buffer: name.as_mut_ptr(),
-        };
-        let attributes = OBJECT_ATTRIBUTES {
-            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-            ObjectName: &text,
-            Attributes: OBJ_CASE_INSENSITIVE,
-            ..Default::default()
-        };
         // None of the rights to judge collides with how another program
         // shares the object; the rights to read or rename it do.
         let access = READ_CONTROL
-            | SYNCHRONIZE
-            | FILE_READ_ATTRIBUTES
             | match purpose {
                 Purpose::Judge => WRITE_DAC,
                 Purpose::Read => FILE_READ_DATA,
                 Purpose::Move => DELETE,
             };
-        let mut handle: HANDLE = ptr::null_mut();
-        let mut outcome = IO_STATUS_BLOCK::default();
         // With the backup and restore privileges, FILE_OPEN_FOR_BACKUP_INTENT
         // grants these whatever the access list says.
-        // SAFETY: `attributes` leads to `text` and `name`, which outlive the
-        // call; the other pointers are valid outputs or may be null.
-        let status = unsafe {
-            NtCreateFile(
-                &mut handle,
-                access,
-                &attributes,
-                &mut outcome,
-                ptr::null(),
-                0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_OPEN,
-                FILE_COMPLETE_IF_OPLOCKED
-                    | FILE_OPEN_FOR_BACKUP_INTENT
-                    | FILE_OPEN_REPARSE_POINT
-                    | FILE_SYNCHRONOUS_IO_NONALERT,
-                ptr::null(),
-                0,
-            )
-        };
-        if status < 0 {
-            // SAFETY: plain conversion of a number.
-            let code = unsafe { RtlNtStatusToDosError(status) };
-            return Err(io::Error::from_raw_os_error(code as i32));
-        }
-        let handle = Handle(handle);
-        if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
-            // The next call on the handle would wait.
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("a program holds {} with an oplock", path.display()),
-            ));
-        }
-        Ok(handle)
+        open_now(
+            path,
+            access,
+            FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+        )
     }
 
     fn describe(&self, object: &Handle) -> io::Result<Description> {
@@ -428,7 +370,8 @@ fn descriptor(object: &Handle) -> io::Result<Vec<u8>> {
     Ok(descriptor)
 }
 
-/// Ends the call that `thread` waits in; its next one in [`Disk`] is refused.
+/// Ends the call that `thread` waits in. What it does next must refuse to go
+/// on, as [`Disk`] does.
 pub(super) fn interrupt(thread: &JoinHandle<()>) {
     // SAFETY: a live thread handle. It fails when the thread waits in no call,
     // and then there is nothing to end.
@@ -536,7 +479,9 @@ mod tests {
     use std::{io::Write, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::{
         Foundation::{ERROR_IO_PENDING, STATUS_PENDING},
-        Storage::FileSystem::FILE_FLAG_OVERLAPPED,
+        Storage::FileSystem::{
+            FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
         System::{
             IO::{DeviceIoControl, OVERLAPPED},
             Ioctl::FSCTL_REQUEST_BATCH_OPLOCK,

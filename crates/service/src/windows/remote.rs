@@ -217,6 +217,8 @@ pub struct WindowsRemote {
     domains: Option<Arc<DomainState>>,
     /// Where learned direct routes are recorded.
     directory: PathBuf,
+    /// Whether the hosts file may hold our line: an earlier run's too.
+    pin_left: bool,
 }
 
 impl WindowsRemote {
@@ -241,6 +243,7 @@ impl WindowsRemote {
             sent: Total::default(),
             domains: None,
             directory: super::store::directory_path(),
+            pin_left: true,
         }
     }
 
@@ -297,6 +300,16 @@ impl WindowsRemote {
             self.prepare_helper(config)?;
         }
         other_vpns::pin_found(&config.other_vpns, self.guard.as_mut())?;
+        if clean {
+            // One that stayed would answer the lookup below.
+            self.clear_pin().await.map_err(|error| {
+                crate::log_error!(
+                    "engine",
+                    "The hosts file may hold an earlier session's line: {error}"
+                );
+                FailureCode::CleanupIncomplete
+            })?;
+        }
         let server = self.server(config, clean, cancel).await?;
         if self.server.is_some_and(|pinned| pinned != server) {
             return Err(FailureCode::CleanupIncomplete);
@@ -415,7 +428,10 @@ impl WindowsRemote {
             }
         };
         if let Some((address, name)) = &target.hosts_pin {
-            ras::pin_hosts(*address, name)
+            let (address, name) = (*address, name.clone());
+            self.pin_left = true;
+            off_thread(move || ras::pin_hosts(address, name))
+                .await
                 .map_err(failed("Pinning the server in the hosts file"))?;
         }
         let protocol = config.protocol();
@@ -855,6 +871,16 @@ impl WindowsRemote {
         Ok(ProtectionState::Off)
     }
 
+    /// Removes the hosts line that this session or an earlier run may have
+    /// left. Without one, nobody can hold a session up by holding the file.
+    async fn clear_pin(&mut self) -> std::io::Result<()> {
+        if self.pin_left {
+            off_thread(ras::unpin_hosts).await?;
+            self.pin_left = false;
+        }
+        Ok(())
+    }
+
     fn forget_session(&mut self) -> std::io::Result<()> {
         self.domains = None;
         self.server = None;
@@ -912,7 +938,7 @@ impl interface_end::Engine for WindowsRemote {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         ras::delete_phonebook(&self.phonebook)?;
-        ras::unpin_hosts()
+        self.clear_pin().await
     }
 }
 
@@ -1034,6 +1060,16 @@ impl crate::executor::Platform for WindowsRemote {
         }
         self.sample().map(Some)
     }
+}
+
+/// Runs what may wait on another program, while the service's other work goes
+/// on.
+async fn off_thread(
+    work: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// Whether a connection from the service's phonebook is up, as after a

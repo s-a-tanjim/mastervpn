@@ -6,14 +6,21 @@
 //! every attempt and deleted at cleanup, with the entry's pre-shared key.
 //! Connections are found again after a restart by that phonebook's path
 //! (`RasEnumConnectionsW`), never by entry name alone.
-use crate::remote_access_windows::{self as plan, AdapterView, EntryPlan, flags, hresult};
+use super::public_files;
+use crate::{
+    hosts_windows::{self, HostsFile, patiently},
+    remote_access_windows::{self as plan, AdapterView, EntryPlan, flags, hresult},
+};
 use std::{
     ffi::c_void,
     fs, io, mem,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     ptr,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -691,47 +698,76 @@ pub(super) fn system_directory() -> PathBuf {
 }
 
 /// `%SystemRoot%\System32\drivers\etc\hosts`.
-pub(super) fn hosts_path() -> PathBuf {
+fn hosts_path() -> PathBuf {
     system_directory().join(r"drivers\etc\hosts")
 }
 
-/// Replaces the hosts file through a file beside it, so a crash never
-/// leaves half a file.
-fn write_hosts(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let temporary = path.with_extension("mastervpn");
-    let result = (|| {
-        let mut file = fs::File::create(&temporary)?;
-        io::Write::write_all(&mut file, contents)?;
-        file.sync_all()?;
-        fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+/// The longest a change of the hosts file may take.
+const HOSTS_LIMIT: Duration = Duration::from_secs(5);
+/// Held by the change under way.
+static HOSTS_TURN: Mutex<()> = Mutex::new(());
+
+struct Hosts {
+    path: PathBuf,
+    /// No call begins after this.
+    until: Instant,
+}
+
+impl HostsFile for Hosts {
+    fn read(&self) -> io::Result<Option<Vec<u8>>> {
+        match public_files::read(&self.path, u64::MAX, self.until) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
     }
-    result
+
+    /// Through a file beside it, so a crash never leaves half a file. Whoever
+    /// has the hosts file open keeps the old one; if they do not share its
+    /// deletion, it cannot be replaced.
+    fn replace(&self, contents: &[u8]) -> io::Result<()> {
+        let temporary = self.path.with_extension("mastervpn");
+        let result = (|| {
+            let mut file = fs::File::create(&temporary)?;
+            io::Write::write_all(&mut file, contents)?;
+            file.sync_all()?;
+            drop(file);
+            patiently(self.until, public_files::irreplaceable, || {
+                fs::rename(&temporary, &self.path)
+            })
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
+    }
 }
 
-/// Pins `name` to `address` for the session (see `remote_access_windows::hosts_with_pin`).
-pub fn pin_hosts(address: IpAddr, name: &str) -> io::Result<()> {
-    let path = hosts_path();
-    let text = match fs::read(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
-    write_hosts(&path, &plan::hosts_with_pin(&text, address, name))
+fn change_hosts(work: impl FnOnce(&Hosts) -> io::Result<()> + Send + 'static) -> io::Result<()> {
+    hosts_windows::change(
+        &HOSTS_TURN,
+        HOSTS_LIMIT,
+        super::store::interrupt,
+        move |until| {
+            work(&Hosts {
+                path: hosts_path(),
+                until,
+            })
+        },
+    )
 }
 
-/// Removes MasterVPN's hosts lines, if any.
+/// Pins `name` to `address` for the session. Waits for [`HOSTS_LIMIT`] at most;
+/// after an error the line may still appear.
+pub fn pin_hosts(address: IpAddr, name: String) -> io::Result<()> {
+    change_hosts(move |hosts| hosts_windows::pin(hosts, address, &name))
+}
+
+/// Removes MasterVPN's hosts lines, if any, within the same time.
 pub fn unpin_hosts() -> io::Result<()> {
-    let path = hosts_path();
-    let text = match fs::read(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    match plan::hosts_without_pin(&text) {
-        Some(contents) => write_hosts(&path, &contents),
-        None => Ok(()),
-    }
+    change_hosts(hosts_windows::unpin)
+}
+
+/// The hosts file for a lookup of the service's own.
+pub(super) fn read_hosts(limit: u64) -> io::Result<Vec<u8>> {
+    public_files::read(&hosts_path(), limit, Instant::now() + HOSTS_LIMIT)
 }

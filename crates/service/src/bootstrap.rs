@@ -257,15 +257,10 @@ pub(crate) use direct::ask_servers;
 /// Reading the hosts file under lockdown, as the system resolver would
 /// first. Pure parsing is shared and tested on every host.
 mod hosts {
-    use std::{
-        fs::File,
-        io::{self, Read},
-        net::IpAddr,
-        path::Path,
-    };
+    use std::{io, net::IpAddr};
 
     /// A larger file is not read at all (large blocklists stay well under).
-    const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
     /// A longer line is skipped.
     const MAX_LINE_BYTES: usize = 1024;
     /// As many as one DNS answer may give.
@@ -323,58 +318,66 @@ mod hosts {
         ipv4
     }
 
-    /// The hosts file at `path`, `None` when it cannot be read or is not an
-    /// ordinary file of at most [`MAX_FILE_BYTES`]: then the lookup goes on
-    /// to DNS, as it would without the file.
-    fn read(path: &Path) -> io::Result<Vec<u8>> {
+    /// The hosts file at `path`, an ordinary file of at most
+    /// [`MAX_FILE_BYTES`].
+    #[cfg(unix)]
+    pub(crate) fn read(path: &std::path::Path) -> io::Result<Vec<u8>> {
+        use std::io::Read;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
         // A FIFO in its place must not hang the lookup.
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
-        let file: File = options.open(path)?;
+        let file = options.open(path)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
             return Err(io::Error::other("not an ordinary file of at most 16 MiB"));
         }
         let mut contents = Vec::new();
         file.take(MAX_FILE_BYTES + 1).read_to_end(&mut contents)?;
-        if contents.len() as u64 > MAX_FILE_BYTES {
-            return Err(io::Error::other("larger than 16 MiB"));
-        }
         Ok(contents)
     }
 
-    /// The addresses this computer's hosts file gives `hostname`; empty when
-    /// it names none or cannot be read.
+    /// The addresses this computer's hosts file gives `hostname`; empty when it
+    /// names none or `read` fails: the lookup then goes on to DNS, as it would
+    /// without the file. Not if a program holds the file (`WouldBlock` or
+    /// `TimedOut`), which would send a name that the file answers to DNS: that
+    /// is an error.
     pub(crate) async fn hosts_file_addresses(
-        path: std::path::PathBuf,
+        read: impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static,
         hostname: &str,
         ignored_suffix: Option<&'static str>,
-    ) -> Vec<IpAddr> {
+    ) -> io::Result<Vec<IpAddr>> {
         let hostname = hostname.to_owned();
-        let read = tokio::task::spawn_blocking(move || {
-            read(&path)
-                .map(|contents| addresses_for(&contents, &hostname, ignored_suffix))
-                .map_err(|error| (path, error))
-        })
-        .await;
-        match read {
-            Ok(Ok(addresses)) => addresses,
-            Ok(Err((path, error))) => {
-                crate::log_warn!(
-                    "lockdown",
-                    "The hosts file {} was not read ({error}); asking DNS.",
-                    path.display()
-                );
-                Vec::new()
+        let found = tokio::task::spawn_blocking(move || {
+            let contents = read()?;
+            if contents.len() as u64 > MAX_FILE_BYTES {
+                return Err(io::Error::other("larger than 16 MiB"));
             }
-            Err(_) => Vec::new(),
-        }
+            Ok(addresses_for(&contents, &hostname, ignored_suffix))
+        })
+        .await
+        .map_err(io::Error::other)?;
+        found.or_else(|error| {
+            let held = matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            );
+            let next = if held {
+                "the lookup ends"
+            } else {
+                "asking DNS"
+            };
+            crate::log_warn!("lockdown", "The hosts file was not read ({error}); {next}.");
+            if held { Err(error) } else { Ok(Vec::new()) }
+        })
     }
 }
+#[cfg(windows)]
+pub(crate) use hosts::MAX_FILE_BYTES;
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) use hosts::hosts_file_addresses;
+#[cfg(target_os = "macos")]
+pub(crate) use hosts::read as read_hosts_file;
 
 #[cfg(test)]
 mod tests {
@@ -430,6 +433,31 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_held_hosts_file_ends_the_lookup_and_an_unreadable_one_leads_to_dns() {
+        use io::ErrorKind::{NotFound, Other, PermissionDenied, TimedOut, WouldBlock};
+        let look = |read: fn() -> io::Result<Vec<u8>>| {
+            hosts::hosts_file_addresses(read, "vpn.example.test", None)
+        };
+        let found = look(|| Ok(b"192.0.2.10 vpn.example.test".to_vec())).await;
+        assert_eq!(found.unwrap().len(), 1);
+        for (read, held) in [
+            (
+                (|| Err(WouldBlock.into())) as fn() -> io::Result<Vec<u8>>,
+                true,
+            ),
+            (|| Err(TimedOut.into()), true),
+            (|| Err(NotFound.into()), false),
+            (|| Err(PermissionDenied.into()), false),
+            (|| Err(Other.into()), false),
+            (|| Ok(vec![b'#'; 16 * 1024 * 1024 + 1]), false),
+        ] {
+            let found = look(read).await;
+            assert_eq!(found.is_err(), held);
+            assert!(found.unwrap_or_default().is_empty());
+        }
     }
 
     #[test]
