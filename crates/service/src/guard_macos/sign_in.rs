@@ -27,9 +27,6 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
-/// Addresses of the page's sites, open on TCP 443 during a sign-in.
-pub(crate) const SIGN_IN_TABLE: &str = "mvpn_sign_in";
-
 /// How often the keeper looks at the clock, which also counts sleep, and how
 /// long it waits before it tries again to empty the table.
 const TICK: Duration = Duration::from_secs(1);

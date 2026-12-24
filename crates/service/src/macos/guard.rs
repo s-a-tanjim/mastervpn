@@ -18,9 +18,8 @@ use super::{
     store::write_private,
 };
 use crate::guard_macos::{
-    Anchor, evaluates_anchor, family, hosts_with_state, normalise, render,
-    sign_in::{Passes, SIGN_IN_TABLE},
-    without_tunnel, write_basic_rules, write_bonjour_rules,
+    Anchor, SIGN_IN_TABLE, evaluates_anchor, family, hosts_with_state, normalise, render,
+    sign_in::Passes, without_tunnel, write_basic_rules, write_bonjour_rules,
 };
 pub(super) use crate::guard_macos::{Names, Policy, Scope, Tunnel};
 use crate::names::{

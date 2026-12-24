@@ -15,8 +15,9 @@ use super::{
     names, net,
 };
 use crate::{
-    guard_macos::sign_in::{
-        Door, Ending, Keeper, Opening, Passes, SIGN_IN_TABLE, Table, close, end, open,
+    guard_macos::{
+        SIGN_IN_TABLE,
+        sign_in::{Door, Ending, Keeper, Opening, Passes, Table, close, end, open},
     },
     names::{
         darwin::{DNS_TABLE, LISTEN, TableVerb, table_commands},

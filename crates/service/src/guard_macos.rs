@@ -10,14 +10,18 @@
 use crate::names::darwin::{DIRECT_TABLE, DNS_TABLE, TUNNEL_TABLE};
 use crate::other_vpns::OtherVpn;
 use ipnet::IpNet;
-use sign_in::SIGN_IN_TABLE;
 use std::{
     collections::BTreeSet,
     fmt::Write as _,
     net::{IpAddr, SocketAddr},
 };
 
+/// Its sockets are Unix ones; Windows compiles this module for its tests only.
+#[cfg(unix)]
 pub(crate) mod sign_in;
+
+/// Addresses of the sign-in page's sites, open on TCP 443 during a sign-in.
+pub(crate) const SIGN_IN_TABLE: &str = "mvpn_sign_in";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
