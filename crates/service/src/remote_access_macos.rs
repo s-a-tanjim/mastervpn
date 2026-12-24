@@ -127,7 +127,7 @@ pub(crate) fn transport(
                 ..Default::default()
             }
         }
-        // OpenConnect without DTLS, which the bundled helper does not build.
+        // OpenConnect over TLS alone: the bundled helper turns DTLS and ESP off.
         RemoteProtocol::Sstp
         | RemoteProtocol::AnyConnect
         | RemoteProtocol::GlobalProtect

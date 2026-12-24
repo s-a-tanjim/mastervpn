@@ -82,8 +82,20 @@ pub enum Unfit {
     Unread(io::Error),
 }
 
+/// Why a step of [`Helper`] ended early: the user or the service gave the
+/// attempt up, which is no failure.
+#[derive(Debug, thiserror::Error)]
+#[error("it was given up")]
+pub struct GivenUp;
+
+fn is_given_up(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<GivenUp>())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NotStarted {
+    #[error("The OpenConnect helper was not started: the attempt was given up.")]
+    GivenUp,
     #[error(transparent)]
     Unfit(#[from] Unfit),
     #[error("The OpenConnect helper was not started: {0} failed: {1}")]
@@ -95,6 +107,7 @@ pub enum NotStarted {
 impl NotStarted {
     pub fn failure(&self) -> FailureCode {
         match self {
+            Self::GivenUp => FailureCode::ControllerStopped,
             Self::Unfit(_) => FailureCode::UnsupportedConfiguration,
             Self::Step(..) | Self::Stranger => FailureCode::EngineFailed,
         }
@@ -103,6 +116,12 @@ impl NotStarted {
 
 /// The helper of one attempt, as [`start`] and [`end`] handle it.
 pub trait Helper {
+    /// Waits, within limits, for a start of the service that is under way.
+    /// Fails with [`GivenUp`] if the attempt is given up meanwhile.
+    fn await_start(&mut self) -> io::Result<()>;
+    /// Whether Windows was asked to start the service for this attempt, so
+    /// that what runs may be the attempt's own.
+    fn started(&self) -> bool;
     /// Ends whatever runs as the helper's service and sees it stopped.
     fn stop_service(&mut self) -> io::Result<()>;
     fn check_service(&mut self) -> Result<(), Unfit>;
@@ -132,7 +151,9 @@ pub fn start(helper: &mut impl Helper, message: &[u8]) -> Result<(), NotStarted>
     let result = start_steps(helper, message);
     if result.is_err() {
         helper.close();
-        if let Err(error) = helper.stop_service() {
+        if let Err(error) = stop(helper)
+            && !is_given_up(&error)
+        {
             crate::log_error!("engine", "The OpenConnect helper did not stop: {error}");
         }
     }
@@ -140,10 +161,16 @@ pub fn start(helper: &mut impl Helper, message: &[u8]) -> Result<(), NotStarted>
 }
 
 fn start_steps(helper: &mut impl Helper, message: &[u8]) -> Result<(), NotStarted> {
-    let step = |name| move |error| NotStarted::Step(name, error);
-    helper
-        .stop_service()
-        .map_err(step("stopping an earlier one"))?;
+    let step = |name| {
+        move |error| {
+            if is_given_up(&error) {
+                NotStarted::GivenUp
+            } else {
+                NotStarted::Step(name, error)
+            }
+        }
+    };
+    stop(helper).map_err(step("stopping an earlier one"))?;
     helper.check_service()?;
     helper.create_pipes().map_err(step("making its pipes"))?;
     let process = helper
@@ -163,6 +190,21 @@ fn start_steps(helper: &mut impl Helper, message: &[u8]) -> Result<(), NotStarte
     helper.send(message).map_err(step("telling it what to do"))
 }
 
+/// Ends whatever runs as the helper's service, but lets a start that is under
+/// way come to its end first: Windows refuses to stop the service until then.
+///
+/// An attempt that is given up leaves such a start alone, with [`GivenUp`],
+/// unless it is its own. The installer's has no attempt's id, and one of a
+/// crashed run finds no pipes: either ends by itself, and a helper that is
+/// still starting was never sent anything.
+fn stop(helper: &mut impl Helper) -> io::Result<()> {
+    match helper.await_start() {
+        Err(error) if is_given_up(&error) && helper.started() => {}
+        waited => waited?,
+    }
+    helper.stop_service()
+}
+
 /// Ends the helper: it is asked to log out, killed when it takes too long, and
 /// seen stopped.
 pub fn end(helper: &mut impl Helper) -> io::Result<()> {
@@ -171,7 +213,7 @@ pub fn end(helper: &mut impl Helper) -> io::Result<()> {
         helper.wait_exit(STOP_WAIT);
     }
     helper.close();
-    helper.stop_service()
+    stop(helper)
 }
 
 #[cfg(test)]

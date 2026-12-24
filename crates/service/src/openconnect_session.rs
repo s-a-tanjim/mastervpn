@@ -55,8 +55,8 @@ pub(crate) fn requested_mtu(profile: &RemoteAccessProfile) -> u16 {
 /// The START message of an attempt at the pinned address `server`, through
 /// the physical `interface`. An error names a field, never a value.
 ///
-/// The helper has no DTLS, and START no field for it. A profile only allows
-/// DTLS, so it connects over TLS alone, which the log says.
+/// The helper turns DTLS off, and START has no field for it. A profile only
+/// allows DTLS, so it connects over TLS alone, which the log says.
 pub(crate) fn start_message(
     request: &Request,
     server: IpAddr,

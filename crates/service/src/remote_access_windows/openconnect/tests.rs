@@ -158,6 +158,12 @@ fn the_pipes_are_the_attempts_and_open_to_the_helper_alone() {
 struct Fake {
     steps: Vec<&'static str>,
     fails: Option<&'static str>,
+    /// The step at which the attempt is given up.
+    given_up: Option<&'static str>,
+    cancelled: bool,
+    /// The service is still starting.
+    pending: bool,
+    started: bool,
     clients: Option<[u32; 2]>,
     current: Option<u32>,
     sent: Vec<Vec<u8>>,
@@ -168,6 +174,10 @@ const PROCESS: u32 = 4242;
 impl Fake {
     fn step(&mut self, name: &'static str) -> io::Result<()> {
         self.steps.push(name);
+        if self.given_up == Some(name) {
+            self.cancelled = true;
+            return Err(io::Error::other(GivenUp));
+        }
         if self.fails != Some(name) {
             return Ok(());
         }
@@ -176,6 +186,15 @@ impl Fake {
 }
 
 impl Helper for Fake {
+    fn await_start(&mut self) -> io::Result<()> {
+        if self.pending && self.cancelled {
+            return Err(io::Error::other(GivenUp));
+        }
+        Ok(())
+    }
+    fn started(&self) -> bool {
+        self.started
+    }
     fn stop_service(&mut self) -> io::Result<()> {
         self.step("stop")
     }
@@ -186,7 +205,9 @@ impl Helper for Fake {
         self.step("pipes")
     }
     fn start_service(&mut self) -> io::Result<u32> {
-        self.step("start").map(|()| PROCESS)
+        self.step("start")?;
+        self.started = true;
+        Ok(PROCESS)
     }
     fn check_program(&mut self) -> io::Result<()> {
         self.step("program")
@@ -243,6 +264,49 @@ fn the_helper_hears_its_message_last_and_no_failure_leaves_it_running() {
         };
         assert_eq!(error.failure(), expected, "{step}");
     }
+}
+
+#[test]
+fn an_attempt_given_up_leaves_only_anothers_pending_start_alone() {
+    // It waits for that start before it does anything of its own.
+    let mut waiting = Fake {
+        cancelled: true,
+        pending: true,
+        ..Fake::default()
+    };
+    let error = start(&mut waiting, b"message").unwrap_err();
+    assert!(matches!(error, NotStarted::GivenUp));
+    assert_eq!(error.failure(), FailureCode::ControllerStopped);
+    assert_eq!(waiting.steps, ["close"]);
+
+    // Up to "start" the pending start is another's, which came first. After it
+    // the service was started for this attempt.
+    for (at, pending, cleanup) in [
+        (3, true, &["close"][..]),
+        (3, false, &["close", "stop"]),
+        (6, true, &["close", "stop"]),
+        (6, false, &["close", "stop"]),
+    ] {
+        let mut fake = Fake {
+            given_up: Some(START_ORDER[at]),
+            pending,
+            ..Fake::default()
+        };
+        let error = start(&mut fake, b"message").unwrap_err();
+        assert!(matches!(error, NotStarted::GivenUp));
+        assert_eq!(fake.steps[..=at], START_ORDER[..=at]);
+        assert_eq!(fake.steps[at + 1..], *cleanup, "{at} {pending}");
+        assert!(fake.sent.is_empty());
+    }
+
+    let mut own = Fake {
+        cancelled: true,
+        pending: true,
+        started: true,
+        ..Fake::default()
+    };
+    end(&mut own).unwrap();
+    assert_eq!(own.steps, ["send", "wait", "close", "stop"]);
 }
 
 #[test]

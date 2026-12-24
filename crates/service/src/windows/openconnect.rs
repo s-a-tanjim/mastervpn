@@ -21,7 +21,7 @@ use crate::{
     },
     remote_access::Request,
     remote_access_windows::openconnect::{
-        self as plan, Helper as _, Installed, NotStarted, SERVICE, Unfit,
+        self as plan, GivenUp, Helper as _, Installed, NotStarted, SERVICE, Unfit,
     },
 };
 use mastervpn_core::{
@@ -512,6 +512,8 @@ struct Process {
     /// The control and the packet pipe.
     pipes: Option<[Arc<Pipe>; 2]>,
     process: Option<Handle>,
+    /// Windows was asked to start the service with [`Self::id`].
+    started: bool,
     /// Closing it kills the helper, also when this service dies.
     job: Option<Handle>,
     /// The user or the service gives the attempt up.
@@ -530,6 +532,7 @@ impl Process {
             program: program()?,
             pipes: None,
             process: None,
+            started: false,
             job: None,
             cancel,
             halt: Arc::new(Event::new()?),
@@ -554,35 +557,39 @@ impl Process {
     /// Fails once the start took too long, was given up, or is for nothing.
     fn still_wanted(&self, deadline: Instant) -> io::Result<()> {
         if *self.cancel.borrow() {
-            Err(io::Error::other("it was given up"))
+            Err(io::Error::other(GivenUp))
         } else if Instant::now() >= deadline {
             Err(io::ErrorKind::TimedOut.into())
         } else {
             Ok(())
         }
     }
+}
 
-    /// Lets a start that is under way come to its end: Windows refuses to stop
-    /// a service until then, and killing it would only begin the check of its
-    /// files again.
-    fn let_start_end(&self) -> io::Result<()> {
+impl plan::Helper for Process {
+    /// Killing it instead would only begin the check of its files again.
+    fn await_start(&mut self) -> io::Result<()> {
         let Some(service) = open_service(ServiceAccess::QUERY_STATUS)? else {
             return Ok(());
         };
         let deadline = Instant::now() + FIRST_RUN_WAIT;
         while service.query_status().map_err(from_service)?.current_state
             == ServiceState::StartPending
-            && self.still_wanted(deadline).is_ok()
         {
+            match self.still_wanted(deadline) {
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => break,
+                wanted => wanted?,
+            }
             std::thread::sleep(LOOK_AGAIN);
         }
         Ok(())
     }
-}
 
-impl plan::Helper for Process {
+    fn started(&self) -> bool {
+        self.started
+    }
+
     fn stop_service(&mut self) -> io::Result<()> {
-        self.let_start_end()?;
         stop_service()
     }
 
@@ -614,7 +621,11 @@ impl plan::Helper for Process {
                 {
                     std::thread::sleep(LOOK_AGAIN);
                 }
-                result => break result?,
+                // After some errors, too, the helper may run.
+                result => {
+                    self.started = true;
+                    break result?;
+                }
             }
         }
         let deadline = Instant::now() + START_WAIT;
@@ -927,7 +938,10 @@ impl Connection {
         .await
         .map_err(|_| FailureCode::EngineFailed)?
         .map_err(|error| {
-            crate::log_error!("engine", "{error}");
+            match error {
+                NotStarted::GivenUp => crate::log_info!("engine", "{error}"),
+                _ => crate::log_error!("engine", "{error}"),
+            }
             error.failure()
         })?;
         Ok(Self {
