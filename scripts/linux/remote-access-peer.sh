@@ -13,6 +13,11 @@
 #   remote-access-peer.sh wg-peer         the WireGuard server forgets the client's last handshake
 #   remote-access-peer.sh mppe 128|40|none   the encryption the PPTP server takes from now on
 #   remote-access-peer.sh ocserv NAME restart   an AnyConnect server starts again and forgets its sessions
+#   remote-access-peer.sh compression cstp|dtls|off   the servers of anyconnect-sso-peer.py switch on, unasked,
+#                                         compression of the tunnel or of its DTLS from the next CONNECT on
+#   remote-access-peer.sh hang-up         they close the tunnel's connection; the client may come back
+#   remote-access-peer.sh files [chr]     the files this script needs beside it, itself included, to copy
+#                                         to a server VM; chr: also those of independent-peer.py. Runs anywhere
 #   remote-access-peer.sh name ADDRESS    the servers' name leads to ADDRESS in the lab's DNS
 #   remote-access-peer.sh sign-in expect SECONDS|hold SECONDS|approve|refuse|state
 #                                         VM mode: what the OpenVPN server that asks for a web sign-in does
@@ -28,7 +33,8 @@
 # are addresses of the server itself, so a direct page shows exit=172.31.1.1
 # and a page through a tunnel shows the client's address in a tunnel pool. A second OpenVPN
 # server there asks for a web sign-in; its page is on 203.0.113.20, and a site that no profile
-# lists on 203.0.113.21, both also addresses of the server.
+# lists on 203.0.113.21, both also addresses of the server. AnyConnect's servers run too, over IPv4
+# alone; the page of their browser sign-in, login.lab.test, is on 203.0.113.10.
 #
 # Topology (client is the VM's main namespace):
 #   main --ra0/ra1-- rasrv (VPN servers, 172.31.1.2; "inside": 10.200.0.2 HTTP+DNS)
@@ -84,6 +90,9 @@ v6_pool() { :; }
 # SSTP listens on every address of its namespace. In VM mode the pages need TCP 443 on theirs; the
 # relay among its servers reaches the first over loopback.
 sstp_addrs=()
+own_files=(remote-access-peer.sh lab_machine.py root_directory.py dns-fixture.py dns_counters.py sstp-peer.py
+  anyconnect-sso-peer.py openvpn-sign-in-peer.py)
+chr_files=(independent-peer.py independent_servers.py)
 if [[ $mode != ns ]]; then sstp_addrs=(127.0.0.1 "$server_ip" "$far_ip"); fi
 if [[ $mode == ns ]]; then
   ike_addrs+=", $far_ip6"
@@ -120,10 +129,11 @@ sstp_server() {
   (in_srv python3 "$here/sstp-peer.py" "$dir" "$dir/options.ppp" "${sstp_addrs[@]}" > "$dir/sstp.log" 2>&1 < /dev/null & echo $! > "$dir/sstp.pid")
 }
 
-# AnyConnect: an ocserv for each thing a server can ask or push, on TCP 4440 to 4446. Clients get
+# AnyConnect: an ocserv for each thing a server can ask or push, on TCP 4440 to 4446 and 4449. Clients get
 # addresses in 10.207.N.0/24 and fdc0:207:N::/64. UDP 443, the one DTLS port a client accepts,
-# belongs to the first; the server of pushed routes names another. anyconnect-sso-peer.py is the server
-# with browser sign-in, and one that refuses every password. Namespace mode only, as nothing but the Linux engine connects them.
+# belongs to the first; the server of pushed routes names another. anyconnect-sso-peer.py has the servers
+# with browser sign-in, the one that refuses every password and the one that takes it on 4452. UDP 443 stays
+# open for the clients without DTLS too: they must connect without it.
 ocserv_config() {
   local name=$1 number=$2 auth=$3 certificate=${4:-server}
   cat > "$dir/ocserv/$name.conf" <<CONF
@@ -196,15 +206,16 @@ SCRIPT
   ocserv_config hostile 4 "$plain"
   ocserv_config other-name 5 "$plain" other-name
   ocserv_config groups 6 "$plain"
-  # These carry IPv6 as well, and route everything.
+  # These route everything, and in namespace mode carry IPv6 as well.
   for number in 0 2; do
     name=main; [[ $number == 0 ]] || name=certificate
+    echo 'route = default' >> "$dir/ocserv/$name.conf"
+    [[ $mode == ns ]] || continue
     cat >> "$dir/ocserv/$name.conf" <<CONF
 ipv6-network = fdc0:207:$number::/64
 ipv6-subnet-prefix = 128
 dns = fdc0:200::2
 split-dns = corp.mastervpn.test
-route = default
 CONF
   done
   echo 'udp-port = 443' >> "$dir/ocserv/main.conf"
@@ -228,7 +239,10 @@ config-per-group = $dir/ocserv/groups
 CONF
   printf 'ipv4-network = 10.207.8.0\nipv4-netmask = 255.255.255.0\n' > "$dir/ocserv/groups/staff"
   touch "$dir/ocserv/groups/admins"
-  for name in main otp certificate split hostile other-name groups; do ocserv_start "$name"; done
+  # Compresses every packet of a client that can: ours says it cannot.
+  ocserv_config compressing 9 "$plain"
+  printf 'compression = true\nno-compress-limit = 0\n' >> "$dir/ocserv/compressing.conf"
+  for name in main otp certificate split hostile other-name groups compressing; do ocserv_start "$name"; done
   (in_srv python3 "$here/anyconnect-sso-peer.py" "$dir" vpn > "$dir/sso-vpn.log" 2>&1 < /dev/null & echo $! > "$dir/sso-vpn.pid")
   (in_net python3 "$here/anyconnect-sso-peer.py" "$dir" page > "$dir/sso-page.log" 2>&1 < /dev/null & echo $! > "$dir/sso-page.pid")
 }
@@ -277,8 +291,38 @@ OVPN
   sed 's/^\(remote .*\) 1194$/\1 1195/' "$dir/openvpn-client.ovpn" > "$dir/openvpn-sign-in.ovpn"
 }
 
+# What the servers of anyconnect-sso-peer.py add to their next answers to CONNECT.
+compression() {
+  local header
+  case $1 in
+  cstp) header=X-CSTP-Content-Encoding ;;
+  dtls) header=X-DTLS-Content-Encoding ;;
+  off) rm -f "$dir/sso/terms"; return ;;
+  esac
+  echo "$header: lzs" > "$dir/sso/terms.new"
+  mv "$dir/sso/terms.new" "$dir/sso/terms"
+}
+
+hang_up() { pkill -HUP -f "anyconnect-sso-peer.py $dir vpn"; }
+
+files() {
+  printf '%s\n' "${own_files[@]}"
+  if [[ ${1:-} == chr ]]; then printf '%s\n' "${chr_files[@]}"; fi
+}
+
 up() {
   [[ $EUID -eq 0 ]] || { echo 'run as root' >&2; exit 1; }
+  local file unit
+  for file in "${own_files[@]}"; do
+    [[ -f $here/$file ]] || { echo "$here lacks $file: copy every file that '$0 files' lists" >&2; exit 1; }
+  done
+  # The package's own server takes port 443, which the lab's namespace hides.
+  if [[ $mode != ns ]]; then
+    for unit in ocserv.service ocserv.socket; do
+      ! systemctl is-active --quiet "$unit" ||
+        { echo "$unit holds port 443: systemctl disable --now ocserv.service ocserv.socket" >&2; exit 1; }
+    done
+  fi
   [[ -e $dir ]] && { echo "already up ($dir exists); run down first" >&2; exit 1; }
   # Any user can make names in /var/tmp: this fails if there is one, even a dangling link.
   mkdir -m 0755 -- "$dir"
@@ -607,7 +651,7 @@ CONF
   cp "$dir/chap-secrets" /etc/ppp/chap-secrets
   (in_srv pptpd -f -c "$dir/pptpd.conf" -p "$dir/pptpd.pid" > "$dir/pptpd.log" 2>&1 < /dev/null &)
   sstp_server
-  if [[ $mode == ns ]] && command -v ocserv >/dev/null; then anyconnect_servers; fi
+  if command -v ocserv >/dev/null; then anyconnect_servers; else echo 'no ocserv is installed: the lab has no AnyConnect server' >&2; fi
   sleep 1
   in_srv ss -lntup | sed 's/^/  server: /'
   # A WireGuard server (wireguard-tools installed): the client configuration is
@@ -840,13 +884,13 @@ table inet raoutage {
     type filter hook input priority -300;
     meta l4proto { esp, gre } drop
     udp dport { 443, 500, 4500, 1701, 1194, 51820 } drop
-    tcp dport { 443, 1723, 4440-4447 } drop
+    tcp dport { 443, 1723, 4440-4452 } drop
   }
   chain out {
     type filter hook output priority -300;
     meta l4proto { esp, gre } drop
     udp sport { 443, 500, 4500, 1701, 1194, 51820 } drop
-    tcp sport { 443, 1723, 4440-4447 } drop
+    tcp sport { 443, 1723, 4440-4452 } drop
   }
 }
 NFT
@@ -912,6 +956,10 @@ down() {
     pkill -f "dns-fixture.py serve $dir/" 2>/dev/null || true
     pkill -f "$dir/echo.py" 2>/dev/null || true
     pkill -f "openvpn-sign-in-peer.py $dir serve" 2>/dev/null || true
+    pkill -f "anyconnect-sso-peer.py $dir" 2>/dev/null || true
+    # Their devices go with them.
+    for pid in $(cat "$dir"/ocserv/*.pid 2>/dev/null); do kill "$pid" 2>/dev/null || true; done
+    pkill -f "ocserv --foreground --config $dir/ocserv/" 2>/dev/null || true
     pkill -f "openvpn --config $dir/openvpn-sign-in.conf" 2>/dev/null || true
     pkill -f "http.server 8080 --bind 10.200.0.2 --directory $dir/www" 2>/dev/null || true
     for pid in $(pgrep -x charon-systemd); do
@@ -950,10 +998,17 @@ down() {
   rm -rf "$dir"
 }
 
-[[ $# == 0 ]] || python3 "$here/lab_machine.py" "${BASH_SOURCE[0]}" "$dir"
+[[ $# == 0 || $1 == files ]] || python3 "$here/lab_machine.py" "${BASH_SOURCE[0]}" "$dir"
 case ${1:-} in
 up) up ;;
 down) down ;;
+files) files "${2:-}" ;;
+compression)
+  [[ $EUID -eq 0 && ${2:-} =~ ^(cstp|dtls|off)$ && -d $dir/sso ]] ||
+    { echo "usage (as root, with ocserv installed): $0 compression cstp|dtls|off" >&2; exit 2; }
+  compression "$2"
+  ;;
+hang-up) hang_up ;;
 outage | nat | router)
   [[ $EUID -eq 0 && ${2:-} =~ ^(on|off)$ ]] || { echo "usage (as root): $0 $1 on|off" >&2; exit 2; }
   "$1" "$2"
@@ -984,5 +1039,5 @@ mppe)
   [[ $EUID -eq 0 && ${2:-} =~ ^(128|40|none)$ ]] || { echo "usage (as root): $0 mppe 128|40|none" >&2; exit 2; }
   mppe "$2"
   ;;
-*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|name ADDRESS|sign-in ORDER|ocserv NAME restart|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
+*) echo "usage: $0 up|down|outage on|off|nat on|off|rekey NAME|spis|name ADDRESS|sign-in ORDER|ocserv NAME restart|compression cstp|dtls|off|hang-up|files [chr]|router on|off|uplink a|b v4|v6|dual|none [HOST]|wg-peer|mppe 128|40|none" >&2; exit 2 ;;
 esac

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline checks of what the Windows harnesses conclude from evidence; runs on any system."""
+import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -23,7 +24,9 @@ except ImportError:
     sys.modules["winreg"] = types.ModuleType("winreg")
 
 
+import anyconnect_cases as anyconnect
 import browser
+import reach
 import sign_in_cases as sign_in
 
 
@@ -36,6 +39,7 @@ def load(name, directory=HERE):
 
 smoke, boot, attacks = load("remote-access-smoke"), load("boot-smoke"), load("local-attacks-smoke")
 sign_in_peer = load("openvpn-sign-in-peer", HERE.parent / "linux")
+sso_peer = load("anyconnect-sso-peer", HERE.parent / "linux")
 
 
 class Strays(unittest.TestCase):
@@ -212,6 +216,208 @@ class SignIn(unittest.TestCase):
             self.assertEqual(len(this.window()), count)
 
 
+# Written by hand after Microsoft's documentation and other filters' listings, not recorded on a computer.
+SC_RUNNING = """
+SERVICE_NAME: MasterVPNOpenConnect
+        TYPE               : 10  WIN32_OWN_PROCESS
+        STATE              : 4  RUNNING
+                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)
+        WIN32_EXIT_CODE    : 0  (0x0)
+        PID                : 4242
+        FLAGS              :
+"""
+SC_MISSING = "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\n\nThe specified service does not exist as an installed service.\n"
+SC_PRIVILEGES = """[SC] QueryServiceConfig2 SUCCESS
+
+SERVICE_NAME: MasterVPNOpenConnect
+        PRIVILEGES       : SeChangeNotifyPrivilege
+                         : SeImpersonatePrivilege
+"""
+MITIGATIONS = """DynamicCode.BlockDynamicCode=ON
+DynamicCode.AllowThreadsToOptOut=OFF
+ImageLoad.BlockRemoteImageLoads=ON
+ImageLoad.BlockLowLabelImageLoads=ON
+ImageLoad.PreferSystem32=ON
+ExtensionPoint.DisableExtensionPoints=ON
+ChildProcess.DisallowChildProcessCreation=OFF
+"""
+
+
+def named_filter(name, layer, action):
+    return (f"<item><filterKey>{{0}}</filterKey><displayData><name>{name}</name><description/></displayData>"
+            f"<layerKey>{layer}</layerKey><filterCondition numItems=\"1\"/><action><type>{action}</type></action></item>")
+
+
+class AnyConnect(unittest.TestCase):
+    def test_the_lab_agrees(self):
+        script = (HERE.parent / "linux/remote-access-peer.sh").read_text()
+        numbers = dict(re.findall(r"^  ocserv_config (\S+) (\d+) ", script, re.MULTILINE))
+        for name, port in (("main", anyconnect.MAIN), ("certificate", anyconnect.CERTIFICATE), ("split", anyconnect.SPLIT),
+                           ("hostile", anyconnect.HOSTILE), ("other-name", anyconnect.OTHER_NAME), ("groups", anyconnect.GROUPS)):
+            self.assertEqual(4440 + int(numbers[name]), port, name)
+        self.assertEqual((anyconnect.SSO, anyconnect.REFUSING, anyconnect.PASSWORDS),
+                         (sso_peer.PORT, sso_peer.REFUSING_PORT, sso_peer.PASSWORD_PORT))
+        self.assertEqual((anyconnect.PASSWORDS_INSIDE, anyconnect.LOGIN, anyconnect.LOGIN_ADDRESS),
+                         (sso_peer.PASSWORD_TUNNEL[1], sso_peer.PAGE_HOST, sso_peer.PAGE_ADDRESS))
+        self.assertEqual((smoke.USER, smoke.PASSWORD), (sso_peer.USER, sso_peer.PASSWORD))
+        self.assertIn(f":{browser.CALLBACK_PORT}/", sso_peer.CALLBACK)
+        self.assertIn(smoke.SERVER, anyconnect.ECHO)
+        compile(anyconnect.ECHO, "echo", "exec")
+
+    def test_the_product_agrees(self):
+        crates = HERE.parents[1] / "crates/service/src"
+        plan, engine, guard = (crates / name for name in ("remote_access_windows/openconnect.rs", "windows/openconnect.rs", "windows/wfp.rs"))
+        for file, texts in ((plan, (anyconnect.HELPER_SID, "has other privileges")), (engine, (f'"{anyconnect.ADAPTER}"', "The OpenConnect helper ended: ")),
+                            (guard, (anyconnect.BLOCK, anyconnect.PERMIT))):
+            for text in texts:
+                self.assertIn(text, file.read_text())
+
+    def test_a_profile(self):
+        with mock.patch.object(smoke, "pem", lambda name: name):
+            document = json.loads(anyconnect.anyconnect(smoke, anyconnect.REFUSING, mtu=1300, path="mute", caCertificates=None))
+            self.assertEqual((document["protocol"], document["server"], document["mtu"]), ("AnyConnect", smoke.NAME, 1300))
+            self.assertEqual(document["openconnect"], {"port": 4450, "signIn": "password", "path": "mute"})
+            document = json.loads(smoke.PROFILES["anyconnect-cert"]()[0])
+            self.assertEqual(document["openconnect"], {"port": 4442, "signIn": "certificate", "caCertificates": ["ca.pem"],
+                                                       "clientCertificate": "client.pem", "clientKey": "client.key"})
+
+    def test_which_cases_a_protocol_gets(self):
+        for case in (*anyconnect.CASES, "connect", "full", "neighbour", "service-crash", "wrong-secret", "permit"):
+            self.assertTrue(smoke.applies("anyconnect", case), case)
+        self.assertEqual([case for case in smoke.CASES if smoke.applies("anyconnect-cert", case)], ["connect", "full"])
+        for case in anyconnect.CASES:
+            self.assertEqual([protocol for protocol in smoke.PROFILES if smoke.applies(protocol, case)], ["anyconnect"], case)
+
+    def test_a_service_without_the_protocol_is_skipped(self):
+        offered = {"supportedProtocols": ["WireGuard"], "unavailableProtocols": [{"protocol": "AnyConnect", "reason": {"kind": "notInBuild"}}]}
+        with mock.patch.object(smoke, "request", lambda _: offered):
+            with self.assertRaisesRegex(smoke.Skip, "does not offer AnyConnect.*notInBuild"):
+                smoke.needs("anyconnect")
+            smoke.needs("wireguard")
+        self.assertIn("no reason given", anyconnect.lacks({"supportedProtocols": []}))
+        self.assertIsNone(anyconnect.lacks({"supportedProtocols": ["AnyConnect"]}))
+
+    def test_what_sc_says(self):
+        self.assertEqual(anyconnect.service_state(SC_RUNNING), ("RUNNING", 4242))
+        self.assertEqual(anyconnect.service_state(SC_RUNNING.replace("4  RUNNING", "1  STOPPED").replace("4242", "0")), ("STOPPED", 0))
+        self.assertEqual(anyconnect.service_state(SC_MISSING), ("MISSING", 0))
+        with self.assertRaises(ValueError):
+            anyconnect.service_state("TIMEOUT after 30s: sc queryex")
+        self.assertEqual(anyconnect.privileges(SC_PRIVILEGES), [anyconnect.PRIVILEGE, anyconnect.UNWANTED])
+        for text, left in ((SC_RUNNING, 1), (SC_MISSING, 0)):
+            self.assertEqual(len(anyconnect.leftovers(types.SimpleNamespace(run=lambda *_, text=text: text))), left)
+
+    def test_mitigations(self):
+        self.assertEqual(anyconnect.mitigation_faults(MITIGATIONS), [])
+        self.assertEqual(anyconnect.mitigation_faults(MITIGATIONS.replace("PreferSystem32=ON", "PreferSystem32=NOTSET")),
+                         ["ImageLoad.PreferSystem32 is NOTSET, expected ON"])
+        self.assertEqual(anyconnect.mitigation_faults(MITIGATIONS.replace("ProcessCreation=OFF", "ProcessCreation=ON")),
+                         ["ChildProcess.DisallowChildProcessCreation is ON, expected not ON"])
+        self.assertIn("not listed (of DynamicCode: ['AllowThreadsToOptOut'])",
+                      anyconnect.mitigation_faults(MITIGATIONS.split("\n", 1)[1])[0])
+        self.assertEqual(len(anyconnect.mitigation_faults("Get-ProcessMitigation : not recognized")), len(anyconnect.MITIGATIONS))
+
+    def test_filters_by_name(self):
+        name = "MasterVPN block all else of a VPN helper&apos;s account"
+        text = "".join(named_filter(name, layer, "FWP_ACTION_BLOCK") for layer in sorted(anyconnect.LAYERS)) \
+            + named_filter("MasterVPN permit VPN server", "FWPM_LAYER_ALE_AUTH_CONNECT_V4", "FWP_ACTION_PERMIT")
+        for written in (text, text.replace("&apos;", "'")):
+            found = anyconnect.named_filters(written, anyconnect.BLOCK)
+            self.assertEqual({(layer, action) for layer, action, _ in found}, {(layer, "FWP_ACTION_BLOCK") for layer in anyconnect.LAYERS})
+        self.assertEqual(len(anyconnect.named_filters(text, anyconnect.PERMIT)), 1)
+
+    def test_what_went_to_the_server(self):
+        seen = {(smoke.SERVER, "tcp", 4440), (smoke.SERVER, "tcp", 22), (smoke.SERVER, "udp", 443), ("198.51.100.1", "tcp", 80)}
+        self.assertEqual(anyconnect.to_the_server(seen, smoke.SERVER), {("tcp", 4440), ("udp", 443)})
+
+    def test_the_servers_count(self):
+        given = [{"path": "cookie", "fields": {"password": "secret"}}]
+        lab = types.SimpleNamespace(server=lambda _: "\n".join(map(json.dumps, given)), expect=smoke.expect)
+        with mock.patch("builtins.print"):
+            anyconnect.expect_one(lab, "cookie", password="secret")
+            for wrong in ({"password": "other"}, {"user": "alice"}):
+                with self.assertRaises(smoke.Failure):
+                    anyconnect.expect_one(lab, "cookie", **wrong)
+            given *= 2
+            anyconnect.expect_one(lab, "dropped", 2)
+            with self.assertRaisesRegex(smoke.Failure, "saw 2 sign-ins, expected 1"):
+                anyconnect.expect_one(lab, "cookie")
+            given.clear()
+            with self.assertRaisesRegex(smoke.Failure, "saw 0"):
+                anyconnect.expect_one(lab, "cookie")
+
+    def test_the_log_since(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(anyconnect, "LOG", Path(directory, "service.log")):
+            self.assertEqual(anyconnect.log_size(), 0)
+            anyconnect.LOG.write_text("before\n")
+            size = anyconnect.log_size()
+            anyconnect.LOG.write_text("before\nafter\n")
+            self.assertEqual(anyconnect.log_since(size), "after\n")
+            anyconnect.LOG.write_text("new\n")
+            self.assertEqual(anyconnect.log_since(size), "new\n")
+
+    def test_an_altered_install_is_restored_when_the_case_fails(self):
+        ran, given = [], [anyconnect.PRIVILEGE]
+
+        def run(*command, **_):
+            ran.append(command)
+            if command[1] == "privs":
+                given[:] = command[3].split("/")
+            return 0, " ".join(given)
+        lab = types.SimpleNamespace(run_status=run, run=lambda *command: run(*command)[1], expect=smoke.expect,
+                                    refused_with=mock.Mock(side_effect=smoke.Failure("connected")))
+        with self.assertRaisesRegex(smoke.Failure, "connected"):
+            anyconnect.case_altered_install(lab, "anyconnect")
+        self.assertIn(("sc", "privs", anyconnect.HELPER, f"{anyconnect.PRIVILEGE}/{anyconnect.UNWANTED}"), ran)
+        self.assertEqual(given, [anyconnect.PRIVILEGE])
+
+
+class Reach(unittest.TestCase):
+    def test_what_is_reached(self):
+        echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        with echo, socket.create_server(("127.0.0.1", 0)) as listener:
+            echo.bind(("127.0.0.1", 0))
+            threading.Thread(target=lambda: echo.sendto(*echo.recvfrom(512)), daemon=True).start()
+            with socket.create_server(("127.0.0.1", 0)) as closed:
+                nobody = closed.getsockname()[1]
+            targets = [f"tcp:127.0.0.1:{listener.getsockname()[1]}", f"tcp:127.0.0.1:{nobody}", f"udp:127.0.0.1:{echo.getsockname()[1]}",
+                       f"udp:127.0.0.1:{nobody}"]
+            self.assertEqual(reach.outcome(reach.main(targets), targets), dict(zip(targets, (True, False, True, False))))
+
+    def test_a_program_that_did_not_run_proves_nothing(self):
+        # Python's own error, a wrong use, a missing DLL, stopped after the time.
+        for status in (0, 1, 2, 0xC0000142, None):
+            self.assertIsNone(reach.outcome(status, ["tcp:127.0.0.1:1"]))
+        self.assertEqual(reach.main([]), 2)
+        self.assertEqual(reach.target("tcp:[::1]:29786"), ("tcp", "::1", 29786))
+
+
+class Harness(unittest.TestCase):
+    def test_what_ssh_remarks_is_no_answer(self):
+        script = "import sys; print('1766600000'); print('Warning: Permanently added', file=sys.stderr); sys.exit(int(sys.argv[1]))"
+        with mock.patch.object(smoke, "SSH", [sys.executable, "-c", script]):
+            self.assertEqual(smoke.server("0").strip(), "1766600000")
+            with self.assertRaisesRegex(RuntimeError, "Permanently added"):
+                smoke.server("3")
+
+    def test_the_files_beside_it(self):
+        listed = subprocess.run([sys.executable, HERE / "remote-access-smoke.py", "--files"], capture_output=True, text=True, check=True).stdout.split()
+        names = {Path(path).name for path in listed}
+        for path in map(Path, listed):
+            needed = {f"{module}.py" for module in re.findall(r"^\s*(?:import|from) (\w+)", path.read_text(), re.MULTILINE)}
+            self.assertLessEqual({name for name in needed if any((HERE.parent / place / name).exists() for place in ("windows", "linux"))}, names, path)
+        with tempfile.TemporaryDirectory() as directory:
+            for path in map(Path, listed):
+                if path.name != "reach.py":
+                    Path(directory, path.name).write_bytes(path.read_bytes())
+            command = [sys.executable, Path(directory, "remote-access-smoke.py"), "--list"]
+            done = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1)
+            self.assertRegex(done.stderr, "lacks reach.py: copy every file")
+            Path(directory, "reach.py").write_bytes((HERE / "reach.py").read_bytes())
+            self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+
 class Browser(unittest.TestCase):
     """browser.py against the server's own pages, on this computer."""
 
@@ -245,6 +451,58 @@ class Browser(unittest.TestCase):
         self.assertEqual(browser.visit("localhost", "127.0.0.1", port, self.trusted), browser.NO_CONNECTION)
         with mock.patch.object(browser.socket, "getaddrinfo", side_effect=socket.gaierror):
             self.assertEqual(browser.visit("localhost", None, self.port, self.trusted), browser.NO_NAME)
+
+
+class BrowserSignIn(unittest.TestCase):
+    """browser.py --sign-in against the lab's own page, and a listener in the place of the VPN client's."""
+
+    def test_the_page_sends_the_browser_on(self):
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+        except ImportError:
+            self.skipTest("python3-cryptography is not installed")
+        asked = []
+
+        class Listener(sso_peer.http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append((self.path, self.headers["Host"]))
+                self.send_response(302)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as folder:
+            certificate, key = Path(folder, "login.pem"), Path(folder, "login.key")
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", key, "-out", certificate,
+                            "-days", "2", "-subj", "/CN=lab", "-addext", "subjectAltName=DNS:localhost"], check=True, capture_output=True)
+            public = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            Path(folder, "0123456789abcdef.key").write_text(base64.b64encode(public).decode())
+            with mock.patch.object(sso_peer.Page, "shared", Path(folder)):
+                pages = sso_peer.PageServer(("127.0.0.1", 0), sso_peer.Page)
+                pages.socket = sso_peer.context(Path(folder), "login").wrap_socket(pages.socket, server_side=True)
+                client = sso_peer.PageServer(("127.0.0.1", 0), Listener)
+                for one in (pages, client):
+                    threading.Thread(target=one.serve_forever, daemon=True).start()
+                trusted = ssl.create_default_context(cafile=certificate)
+                trusted.verify_flags &= ~ssl.VERIFY_X509_STRICT
+                try:
+                    with mock.patch.object(browser, "CALLBACK", "127.0.0.1"):
+                        def sign_in_at(number, port):
+                            return browser.sign_in(f"https://localhost/sign-in?id={number}", pages.server_port, trusted, port)
+                        self.assertEqual(sign_in_at("0123456789abcdef", client.server_port), browser.LOADED)
+                        self.assertEqual(sign_in_at("0" * 16, client.server_port), browser.NO_REDIRECT)
+                        client.shutdown()
+                        client.server_close()
+                        self.assertEqual(sign_in_at("0123456789abcdef", client.server_port), browser.NOT_TAKEN)
+                finally:
+                    pages.shutdown()
+                    pages.server_close()
+        path, host = asked[0]
+        self.assertTrue(path.startswith("/api/sso/") and host == "localhost:29786", asked)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 """AnyConnect, for remote-access-smoke.py: what only the openconnect engine has.
 
 `lab` is that runner's module. The servers are the ocserv instances of remote-access-peer.sh, one
-for each thing a server can ask or push, and anyconnect-sso-peer.py, which has the browser
-sign-in ocserv lacks. GlobalProtect and Fortinet have no free server, so nothing here covers them."""
+for each thing a server can ask or push, and anyconnect-sso-peer.py, which has what ocserv lacks:
+the browser sign-in and compression nobody asked for. GlobalProtect and Fortinet have no free server, so nothing here covers them."""
 import base64
 import contextlib
 import hashlib
@@ -25,7 +25,10 @@ import split_dns_cases
 
 ANYCONNECT = {"anyconnect", "anyconnect-dtls", "anyconnect-cert"}
 MAIN, OTP, CERTIFICATE, SPLIT, HOSTILE, OTHER_NAME, GROUPS, SSO, HELLO = 4440, 4441, 4442, 4443, 4444, 4445, 4446, 4447, 4448
-REFUSING, WEAK = 4450, 4451
+COMPRESSING, REFUSING, WEAK, PASSWORDS = 4449, 4450, 4451, 4452
+# The tunnel of the server on PASSWORDS, which answers pings to its own end alone.
+PASSWORDS_INSIDE, PASSWORDS_NETWORK = "10.207.10.1", "10.207.10.0/24"
+SWITCHED_ON, NOT_SHOWN = "The server switched on compression.", "openconnect did not show the server's terms"
 DTLS_PORT = 443
 USER, OTP_SECRET = "mastervpn-openconnect", b"lab-otp-secret-1"
 LOGIN = "login.lab.test"
@@ -299,6 +302,90 @@ def case_server_restart(lab, case):
     lab.expect(not stray, f"traffic left outside the tunnel: {sorted(stray)}")
 
 
+def service_log(lab, since):
+    return lab.sh("journalctl", "-u", "mastervpn", "--since", f"@{int(since)}", "--no-pager", "-o", "cat")
+
+
+def pings(lab, seconds):
+    """Whether the server on PASSWORDS answers through the tunnel within this time."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if " 0% packet loss" in lab.sh("ping", "-n", "-c", "1", "-W", "2", PASSWORDS_INSIDE):
+            return True
+        time.sleep(1)
+    return False
+
+
+def refused_for_compression(lab, form, started):
+    """The server saw one sign-in, and the service says what ended it."""
+    given = submissions(lab)
+    lab.expect(len(given) == 1, f"{form}: the server saw {len(given)} sign-ins, expected 1")
+    lab.expect(SWITCHED_ON in (log := service_log(lab, started)), f"{form}: the service's log lacks {SWITCHED_ON!r}: {log[-600:]}")
+    print(f"    {form}: ended as unsupportedConfiguration after one sign-in")
+
+
+def case_compression_forced(lab, case):
+    """A server that switches on compression nobody offered ends the attempt, or the session when it
+    does so at a reconnect, after one sign-in: over TLS, for DTLS, and later on."""
+    source = anyconnect(lab, PASSWORDS)
+    try:
+        for form in ("cstp", "dtls"):
+            submissions(lab)
+            started = time.time()
+            lab.peer("compression", form)
+            lab.refused_with(case, "unsupportedConfiguration", source=source)
+            refused_for_compression(lab, form, started)
+        lab.peer("compression", "off")
+        started = time.time()
+        lab.connect(case, [PASSWORDS_NETWORK], source=source)
+        current = lab.wait({"connected", "failed"})
+        lab.expect(current["phase"] == "connected", f"without compression: phase {current['phase']} failure {current['failure']}")
+        lab.expect(pings(lab, 15), "no traffic before the reconnect")
+        lab.peer("compression", "cstp")
+        lab.peer("hang-up")
+        current = lab.wait({"failed", "disconnected"}, 90)
+        lab.expect(current["failure"] == "unsupportedConfiguration", f"at a reconnect: failure {current['failure']}, expected unsupportedConfiguration")
+        refused_for_compression(lab, "reconnect", started)
+    finally:
+        lab.peer("compression", "off")
+        lab.disconnect()
+    time.sleep(1)
+    lab.expect(not lab.leftovers(), f"left behind: {lab.leftovers()}")
+
+
+def case_terms_shown(lab, case):
+    """The installed openconnect prints the headers of every answer to CONNECT, or no session would
+    outlive its server's restart: a new sign-in at ocserv, then the old cookie at the other server."""
+    started = time.time()
+    with lab.session(case, ["10.200.0.0/24"]):
+        works(lab)
+        lab.peer("ocserv", "main", "restart")
+        deadline = time.time() + 180
+        while lab.fetch(lab.INSIDE, 3) != HELLO_TEXT:
+            current = lab.status()
+            lab.expect(current["phase"] != "failed" and time.time() < deadline,
+                       f"no traffic after the restart: {current['phase']} {current['failure']}; {service_log(lab, started)[-600:]}")
+            time.sleep(2)
+        lab.expect(lab.status()["phase"] == "connected", f"after the restart: {lab.status()['phase']}")
+    submissions(lab)
+    with lab.session(case, [PASSWORDS_NETWORK], source=anyconnect(lab, PASSWORDS)):
+        lab.expect(pings(lab, 15), "no traffic before the server hung up")
+        lab.peer("hang-up")
+        time.sleep(2)
+        lab.expect(pings(lab, 60), f"no traffic after the server hung up: {lab.status()['phase']} {lab.status()['failure']}")
+        lab.expect(len(given := submissions(lab)) == 1, f"the server saw {len(given)} sign-ins, expected 1")
+    lab.expect(NOT_SHOWN not in (log := service_log(lab, started)), f"the service's log says {NOT_SHOWN!r}: {log[-600:]}")
+
+
+def case_compressing_server(lab, case):
+    """A server that compresses whatever it may connects without compression: with it, the attempt
+    would end as in compression-forced."""
+    started = time.time()
+    with lab.session(case, ["10.200.0.0/24"], source=anyconnect(lab, COMPRESSING)):
+        works(lab)
+    lab.expect(SWITCHED_ON not in service_log(lab, started), "the server compressed")
+
+
 def visit(lab, url):
     """What the browser is told to load next; None when the page cannot be reached."""
     parts = urllib.parse.urlsplit(url)
@@ -395,6 +482,9 @@ CASES = {
     "tls-floor": case_tls_floor,
     "helper": case_helper,
     "server-restart": case_server_restart,
+    "terms-shown": case_terms_shown,
+    "compression-forced": case_compression_forced,
+    "compressing-server": case_compressing_server,
     "browser-sign-in": case_browser_sign_in,
 }
 APPLIES = {**dict.fromkeys(CASES, {"anyconnect"}), "helper": ANYCONNECT}

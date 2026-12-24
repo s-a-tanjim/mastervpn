@@ -9,6 +9,7 @@ up and its lab files in place, and two MSIs of different versions:
 Every installed MasterVPN is uninstalled first. The steps run in order and stop at the first
 failure; the run ends with --new installed. A third package, --new with a higher version and its
 own product and package codes, stands in for the next release. Prints one PASS or FAIL per step.
+Needs remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
 import contextlib
@@ -39,7 +40,7 @@ def load_smoke():
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             return module
-    sys.exit("remote-access-smoke.py is not beside this script")
+    sys.exit(f"{HERE} lacks remote-access-smoke.py: copy it with every file that its --files lists")
 
 
 smoke = load_smoke()
@@ -180,8 +181,7 @@ def removed():
 
 # The OpenConnect helper, which only some packages carry: packaging/windows/openconnect-fragment.wxs.
 
-HELPER = "MasterVPNOpenConnect"
-HELPER_SID = "S-1-5-80-1166542482-2928118301-2801507826-695346266-3300422865"
+HELPER, HELPER_SID = smoke.anyconnect_cases.HELPER, smoke.anyconnect_cases.HELPER_SID
 LAB_ADMINISTRATOR = "mvpn-lab-admin"
 # LocalSystem has every right to the service; administrators read, and nobody else is listed.
 HELPER_ACCESS = {"SY": set("CC DC LC SW RP WP DT LO CR SD RC WD WO".split()), "BA": set("CC LC SW RC".split())}
@@ -388,7 +388,8 @@ def main():
         event = started_event()
         expect(event.startswith("service: Starting version"), f"no start event in the Event Log: {event!r}")
         protocols = status.get("supportedProtocols", [])
-        expect(len(protocols) == 5, f"offered protocols: {protocols}")
+        helped = {"AnyConnect", "GlobalProtect", "Fortinet"} & set(protocols)
+        expect(len(protocols) - len(helped) == 5 and len(helped) in (0, 3), f"offered protocols: {protocols}")
         check_openconnect()
 
     def refused_while_connected():

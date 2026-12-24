@@ -20,6 +20,7 @@ C:\\py\\boot-state.json and shuts down.
              VBoxManage controlvm win-test reset
 
 The lab server records what reaches it from this computer all the while. Prints PASS, FAIL or SKIP.
+Needs remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
 import datetime

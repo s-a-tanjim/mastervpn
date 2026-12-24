@@ -21,6 +21,7 @@ describe() in scripts/linux/lab-headscale.py writes, with these differences:
 --probes runs no row. In one full-tunnel session with Tailscale reachable it sends from a copy of
 curl.exe named tailscaled.exe, and connects with a RAS connection's name, which must be refused.
 The filters of each session are kept in DIR as wfp-<row>.xml for review.
+Needs remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
 import importlib.util

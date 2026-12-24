@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify IKEv2, L2TP, PPTP, SSTP, WireGuard and OpenVPN on Windows against the lab server of
+"""Qualify IKEv2, L2TP, PPTP, SSTP, AnyConnect, WireGuard and OpenVPN on Windows against the lab server of
 scripts/linux/remote-access-peer.sh (RA_MODE=vm), which runs in its own VM.
 
 Run as LocalSystem (for example from a scheduled task) in the disposable Windows VM:
@@ -22,8 +22,10 @@ runs the cases against MikroTik CHR beside the lab server, and --router openwrt 
 VM's gateway (router-vms.py, ../linux/independent-peer.py). RouterOS's log of
 each case is kept in the lab directory.
 
-Every run needs sign_in_cases.py (the web sign-in, --protocol openvpn-sign-in), tokens.py, browser.py and
-../linux/independent_servers.py beside this file.
+The web sign-in's cases (--protocol openvpn-sign-in) are in sign_in_cases.py and AnyConnect's in anyconnect_cases.py.
+Every run, and every script that loads this one, needs the files in FILES. To copy them, all into one directory:
+
+    python remote-access-smoke.py --files    # their paths; runs on any system
 """
 import argparse
 import base64
@@ -45,7 +47,16 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# What this script loads or starts. The last one is in ../linux in the repository, and beside this file on the VM.
+FILES = [HERE / name for name in ("sign_in_cases.py", "anyconnect_cases.py", "tokens.py", "browser.py", "reach.py")]
+FILES.append(HERE / "independent_servers.py")
+if not FILES[-1].exists():
+    FILES[-1] = HERE.parent / "linux/independent_servers.py"
+if missing := [path.name for path in FILES if not path.exists()]:
+    sys.exit(f"{HERE} lacks {', '.join(missing)}: copy every file that `python scripts/windows/remote-access-smoke.py --files` "
+             "lists in the repository")
 sys.path[:0] = [str(HERE), str(HERE.parent / "linux")]
+import anyconnect_cases  # noqa: E402
 import independent_servers  # noqa: E402
 import sign_in_cases  # noqa: E402
 
@@ -80,7 +91,8 @@ FAR, FAR6 = "198.18.0.2", "2001:db8:98::2"
 CLIENT = "172.31.1.1"
 DIRECT_EXIT = f"exit={CLIENT}"
 TUNNEL_PREFIX = {"ikev2-eap": "exit=10.201.", "l2tp": "exit=10.202.", "pptp": "exit=10.203.", "wireguard": "exit=10.204.",
-                 "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205.", "openvpn-sign-in": "exit=10.205.", "sstp": "exit=10.206."}
+                 "openvpn": "exit=10.205.", "openvpn-crv1": "exit=10.205.", "openvpn-sign-in": "exit=10.205.", "sstp": "exit=10.206.",
+                 "anyconnect": "exit=10.207.0.", "anyconnect-cert": "exit=10.207.2."}
 # SSTP servers a client must refuse (sstp-peer.py): a certificate for another name, a relay with its
 # own valid certificate, and a certificate whose revocation nobody can check.
 SSTP_OTHER_NAME, SSTP_RELAY, SSTP_REVOCATION = 4431, 4432, 4433
@@ -133,6 +145,8 @@ PROFILES = {
     "l2tp": lambda: (profile("L2TP", l2tp={"psk": PSK}), USER, PASSWORD),
     "pptp": lambda: (profile("PPTP"), USER, PASSWORD),
     "sstp": lambda: (sstp(), USER, PASSWORD),
+    "anyconnect": lambda: (anyconnect_cases.anyconnect(names()), USER, PASSWORD),
+    "anyconnect-cert": lambda: (anyconnect_cases.certificate(names()), "", ""),
     # A wg-quick file from the lab server (wg-client.conf next to the certificates).
     "wireguard": lambda: ((LAB / "wg-client.conf").read_text(), "", ""),
     "openvpn": lambda: ((LAB / "openvpn-client.ovpn").read_text(), USER, PASSWORD),
@@ -142,18 +156,29 @@ PROFILES = {
 }
 
 
+def names():
+    """This module's names as they are now, for the modules with cases of one protocol."""
+    return types.SimpleNamespace(**globals())
+
+
 def by_name(case):
-    """Whether the profile names its server, which Windows then checks the certificate against."""
-    return case.startswith("ikev2") or case == "sstp"
+    """Whether the profile names its server, which the client then checks the certificate against."""
+    return case.startswith(("ikev2", "anyconnect")) or case == "sstp"
 
 
-def run_status(*command, timeout=30):
+def outputs(command, timeout):
+    """The exit status, what the program printed, and its errors."""
     try:
         # No inherited input: under a scheduled task ssh can otherwise wait on it.
         done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
-        return -1, f"TIMEOUT after {timeout}s: {' '.join(command)}"
-    return done.returncode, done.stdout + done.stderr
+        return -1, "", f"TIMEOUT after {timeout}s: {' '.join(command)}"
+    return done.returncode, done.stdout, done.stderr
+
+
+def run_status(*command, timeout=30):
+    code, text, errors = outputs(command, timeout)
+    return code, text + errors
 
 
 def run(*command, timeout=30):
@@ -349,9 +374,11 @@ def leftovers():
         problems.append(f"learned route to {RULED_ADDRESS} on {learned}")
     if Path(os.environ.get("ProgramData", r"C:\ProgramData"), "MasterVPN", "learned-routes").exists():
         problems.append("learned-routes record")
-    adapter = powershell("Get-NetAdapter -IncludeHidden -Name 'MasterVPN OpenVPN' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }").strip()
+    adapter = powershell(f"Get-NetAdapter -IncludeHidden -Name 'MasterVPN OpenVPN','{anyconnect_cases.ADAPTER}' -ErrorAction SilentlyContinue "
+                         "| ForEach-Object { $_.Name }").strip()
     if adapter:
         problems.append(f"adapter: {adapter}")
+    problems += anyconnect_cases.leftovers(names())
     pbk = powershell(r"Get-ChildItem -Recurse -Include *.pbk,*.psk -Path $env:ProgramData\MasterVPN -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }").split()
     if pbk:
         problems.append(f"phonebook files: {pbk}")
@@ -359,10 +386,11 @@ def leftovers():
 
 
 def server(command, timeout=30, check=True):
-    """Runs a shell command on the lab server. A command that did not run is an error, never a silent pass."""
-    code, text = run_status(*SSH, command, timeout=timeout)
+    """What a shell command on the lab server prints. A command that did not run is an error, never a silent pass."""
+    # ssh's own remarks, such as a host key it now knows, are among the errors: never part of an answer.
+    code, text, errors = outputs([*SSH, command], timeout)
     if check and code:
-        raise RuntimeError(f"the lab server did not run {command[:80]!r}: {text.strip()[:200]}")
+        raise RuntimeError(f"the lab server did not run {command[:80]!r}: {(errors + text).strip()[:200]}")
     return text
 
 
@@ -428,8 +456,8 @@ def name_capture(state, direct=()):
         name = queried(line)
         mac = re.match(r"\s*((?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}) > ", line)
         in_tunnel = not (mac and mac.group(1).upper() in physical)
-        # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.206).
-        in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-6]\.", source))
+        # Inside the tunnel a lookup also comes from the address the server assigned (10.201-10.207).
+        in_tunnel = in_tunnel and bool(re.match(r"10\.20[1-7]\.", source))
         if in_tunnel and destination == RESOLVER and port == "53":
             tunnel.append(name)
         elif in_tunnel and destination in ("224.0.0.252", "224.0.0.251") and port in ("5355", "5353"):
@@ -1063,10 +1091,11 @@ def reaches(address, port):
 
 
 def case_permit(case):
-    """The guard lets only Windows' SSTP service reach the server: this program cannot."""
-    expect(reaches(SERVER, 443), "the server is not reachable before the session")
+    """The guard lets only Windows' SSTP service or the OpenConnect helper reach the server: this program cannot."""
+    port = 443 if case == "sstp" else anyconnect_cases.MAIN
+    expect(reaches(SERVER, port), "the server is not reachable before the session")
     connected(case, everything_but_lan(), allow_lan=True)
-    expect(not reaches(SERVER, 443), "another program reached the server's port outside the tunnel")
+    expect(not reaches(SERVER, port), "another program reached the server's port outside the tunnel")
     final = disconnect()
     expect(final["phase"] == "disconnected", f"after disconnect: {final['phase']}")
     time.sleep(2)
@@ -1335,7 +1364,12 @@ def case_rekey(case):
 
 def case_sign_in(name, _):
     """The server holds the attempt until the user has signed in at a web page: see sign_in_cases.py."""
-    sign_in_cases.CASES[name](types.SimpleNamespace(**globals()))
+    sign_in_cases.CASES[name](names())
+
+
+def case_anyconnect(name, case):
+    """What only AnyConnect has: see anyconnect_cases.py."""
+    anyconnect_cases.CASES[name](names(), case)
 
 
 CASES = {
@@ -1368,27 +1402,40 @@ CASES = {
     "os-doh-tunnel": case_os_doh_tunnel,
     "neighbour": case_neighbour,
     **{name: functools.partial(case_sign_in, name) for name in sign_in_cases.CASES},
+    **{name: functools.partial(case_anyconnect, name) for name in anyconnect_cases.CASES},
 }
+SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "sstp", "wireguard", "openvpn", "anyconnect"}
 APPLIES = {
+    **dict.fromkeys(("connect", "full"), SUPPORTED | {"anyconnect-cert"}),
     "rekey": set(SERVER_CONNECTION),
-    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp", "openvpn"},
+    "wrong-secret": {"ikev2-eap", "l2tp", "pptp", "sstp", "openvpn", "anyconnect"},
     "challenge": {"openvpn-crv1"},
     "untrusted-ca": {"ikev2-eap", "sstp"},
     "other-name": {"sstp"},
     "revocation": {"sstp"},
     "relay": {"sstp"},
-    "permit": {"sstp"},
+    "permit": {"sstp", "anyconnect"},
     "unsupported": {"ikev2-cert", "ikev2-psk"},
     "far-server-v6": {"wireguard", "openvpn"},
     **dict.fromkeys(sign_in_cases.CASES, {sign_in_cases.PROTOCOL}),
+    **dict.fromkeys(anyconnect_cases.CASES, {"anyconnect"}),
 }
-SUPPORTED = {"ikev2-eap", "l2tp", "pptp", "sstp", "wireguard", "openvpn"}
 
 
 def applies(protocol, case):
     if case in APPLIES:
         return protocol in APPLIES[case]
     return protocol in SUPPORTED
+
+
+def needs(protocol):
+    """Raises Skip if the installed service or the lab server has no such protocol."""
+    if protocol not in anyconnect_cases.PROTOCOLS:
+        return
+    if reason := anyconnect_cases.lacks(request({"type": "status"})):
+        raise Skip(reason)
+    if not reaches(SERVER, anyconnect_cases.MAIN):
+        raise Skip(f"nothing listens on {SERVER} port {anyconnect_cases.MAIN}: is ocserv installed on the lab server?")
 
 
 def require_vm(script):
@@ -1410,7 +1457,7 @@ def require_vm(script):
 
 def lab_arguments(parser):
     parser.add_argument("--lab-dir", default=r"C:\py\lab")
-    parser.add_argument("--ssh", default=r"ssh -i C:\py\labkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o ConnectTimeout=8 -o BatchMode=yes lab@172.31.1.2")
+    parser.add_argument("--ssh", default=r"ssh -i C:\py\labkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR -o ConnectTimeout=8 -o BatchMode=yes lab@172.31.1.2")
     parser.add_argument("--peer", default="sudo RA_MODE=vm bash /home/lab/remote-access-peer.sh",
                         help="how the server runs remote-access-peer.sh or independent-peer.py")
     parser.add_argument("--server", choices=["peer", "chr"], default="peer", help="which servers independent-peer.py set up")
@@ -1470,7 +1517,11 @@ def main():
     parser.add_argument("--protocol", action="append", choices=list(PROFILES), help="default: all")
     parser.add_argument("--case", action="append", choices=list(CASES), help="default: all")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--files", action="store_true", help="the files to copy with this one, and it")
     args = parser.parse_args()
+    if args.files:
+        print(*[Path(__file__).resolve(), *FILES], sep="\n")
+        return 0
     if args.list:
         print("protocols:", *PROFILES)
         print("cases:", *CASES)
@@ -1496,6 +1547,7 @@ def main():
                     print("    (disconnecting a session left by an earlier run)")
                     disconnect()
                     time.sleep(2)
+                needs(protocol)
                 if SERVER_KIND == "chr":
                     peer(f"select {protocol} {case}")
                 CASES[case](protocol)

@@ -13,6 +13,7 @@ signed in, without starting programs of theirs. The planted-* cases put the serv
 aside and back; with --msi they uninstall MasterVPN, plant, and install it. pipe-console-user and
 pipe-low-integrity need somebody signed in at the VM's screen, pipe-rdp somebody signed in over
 Remote Desktop. Prints one PASS, FAIL or SKIP line per case, and what each refused caller got.
+Needs installer-smoke.py, remote-access-smoke.py and what that lists with --files beside it.
 """
 import argparse
 import contextlib
@@ -26,12 +27,12 @@ import sys
 import time
 from pathlib import Path
 
-import tokens
-
 spec = importlib.util.spec_from_file_location("installer", Path(__file__).with_name("installer-smoke.py"))
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 smoke = installer.smoke
+import tokens  # noqa: E402  Loading the smoke has checked that it is there.
+
 Failure, Skip, expect = smoke.Failure, smoke.Skip, smoke.expect
 
 LAB_USER = smoke.LAB_USER

@@ -7,6 +7,9 @@ import io
 import ipaddress
 import json
 from pathlib import Path
+import re
+import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -28,10 +31,11 @@ import openconnect_cases
 import router_cases
 import split_dns_cases as split_dns
 
+HERE = Path(__file__).resolve().parent
 
 
 def load(name, file):
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(file))
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parent / file)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
@@ -366,8 +370,10 @@ class AnyConnect(unittest.TestCase):
             self.assertEqual(openconnect_cases.submissions(lab), [])
             self.assertIn(b"<error>Cookie was rejected", server.form("cookie", answer))
             self.assertIsNone(server.form("silent", answer))
+            self.assertIsNone(server.form("mute", first))
             fields = {"note": "123456", "username": "alice", "password": "secret"}
-            self.assertEqual(openconnect_cases.submissions(lab), [{"path": path, "fields": fields} for path in ("cookie", "silent")])
+            self.assertEqual(openconnect_cases.submissions(lab), [{"path": path, "fields": fields} for path in ("cookie", "silent")]
+                             + [{"path": "mute", "fields": {}}])
             self.assertEqual(openconnect_cases.submissions(lab), [])
 
     def test_a_token_opens_with_the_attempts_key_alone_and_signs_in_once(self):
@@ -398,7 +404,7 @@ class AnyConnect(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             server = object.__new__(sso_peer.Server)
-            server.shared, server.cookies = Path(directory), set()
+            server.shared = Path(directory)
             with mock.patch.object(sso_peer, "log"):
                 body = '<config-auth type="init"><auth-method>single-sign-on-external-browser</auth-method>'
                 form = server.form({"x-anyconnect-strap-dh-pubkey": base64.b64encode(public).decode()}, body)
@@ -408,6 +414,188 @@ class AnyConnect(unittest.TestCase):
                     answer = server.form({}, f"<auth><sso-token>{token}</sso-token></auth>")
                     self.assertEqual(b'id="success"' in answer, accepted)
 
+
+class PasswordPeer(unittest.TestCase):
+    """anyconnect-sso-peer.py's server for a password, as a program, against a small client on loopback."""
+
+    CLIENT, SERVER = "198.51.100.2", "198.51.100.1"
+    FORM = ('<config-auth client="vpn" type="auth-reply"><auth><username>alice</username><password>{}</password></auth></config-auth>')
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2",
+                        "-keyout", self.directory / "server.key", "-out", self.directory / "server.pem", "-subj", "/CN=vpn.lab.test",
+                        "-addext", "subjectAltName=DNS:vpn.lab.test"], check=True, capture_output=True)
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            self.port = free.getsockname()[1]
+        self.start()
+        self.addCleanup(self.stop)
+
+    def start(self):
+        self.peer = subprocess.Popen([sys.executable, "-B", HERE / "anyconnect-sso-peer.py", self.directory, "password", "127.0.0.1",
+                                      str(self.port), self.CLIENT, self.SERVER], stdout=subprocess.PIPE, text=True)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            with contextlib.suppress(ConnectionRefusedError), socket.create_connection(("127.0.0.1", self.port)):
+                return
+            time.sleep(0.05)
+        self.fail("the peer does not listen")
+
+    def stop(self):
+        """Its log."""
+        if self.peer.stdout.closed:
+            return ""
+        self.peer.kill()
+        return self.peer.communicate()[0]
+
+    def call(self):
+        trust = ssl.create_default_context(cafile=self.directory / "server.pem")
+        stream = trust.wrap_socket(socket.create_connection(("127.0.0.1", self.port), timeout=10), server_hostname="vpn.lab.test")
+        self.addCleanup(stream.close)
+        return stream, stream.makefile("rb")
+
+    def ask(self, line, body="", **headers):
+        """The answer's headers, its body and the connection."""
+        stream, reader = self.call()
+        fields = "".join(f"{name}: {value}\r\n" for name, value in headers.items())
+        stream.sendall(f"{line} HTTP/1.1\r\n{fields}Content-Length: {len(body)}\r\n\r\n{body}".encode())
+        lines = []
+        while text := reader.readline().decode().strip():
+            lines.append(text)
+        size = next((int(text.split(":")[1]) for text in lines if text.startswith("Content-Length:")), 0)
+        return lines, reader.read(size).decode(), stream, reader
+
+    def tunnel(self, cookie):
+        lines, _, stream, reader = self.ask("CONNECT /CSCOSSLC/tunnel", Cookie=f"webvpn={cookie}")
+        return lines, stream, reader
+
+    def test_a_session_with_a_password(self):
+        self.assertIn('type="password"', self.ask("POST /", "<config-auth type=\"init\"/>")[1])
+        self.assertIn("Login failed.", self.ask("POST /", self.FORM.format("wrong"))[1])
+        cookie = re.search("<session-token>(.*)</session-token>", self.ask("POST /", self.FORM.format("lab-password-1"))[1])[1]
+        self.assertEqual([given["fields"]["password"] for given in openconnect_cases.submissions(mock.Mock(PEER=self.directory))],
+                         ["wrong", "lab-password-1"])
+        self.assertIn("401", self.tunnel("0" * 32)[0][0])
+
+        lines, stream, reader = self.tunnel(cookie)
+        self.assertIn(f"X-CSTP-Address: {self.CLIENT}", lines)
+        self.assertFalse([line for line in lines if "Encoding" in line])
+        ping = (bytes([0x45, 0, 0, 33, 0, 1, 0, 0, 64, 1, 0, 0]) + socket.inet_aton(self.CLIENT) + socket.inet_aton(self.SERVER)
+                + b"\x08\0\0\0\0\x07\0\x01" + b"hello")
+        # One to somebody else gets no answer.
+        for packet in (ping[:16] + socket.inet_aton("203.0.113.9") + ping[20:], ping):
+            stream.sendall(b"STF\x01" + struct.pack(">HBB", len(packet), 0, 0) + packet)
+        head = reader.read(8)
+        answer = reader.read(struct.unpack(">4xHBB", head)[0])
+        self.assertEqual((head[6], answer[12:16], answer[16:20]), (0, ping[16:20], ping[12:16]))
+        self.assertEqual((answer[20], answer[24:]), (0, ping[24:]))
+        self.assertEqual(sso_peer.checksum(answer[20:]), 0)
+        stream.sendall(b"STF\x01" + struct.pack(">HBB", 0, 5, 0))
+        self.assertEqual(reader.read(), b"")
+        self.assertIn("the client said goodbye", self.stop())
+
+    def test_compression_at_a_reconnect_and_over_dtls(self):
+        cookie = re.search("<session-token>(.*)</session-token>", self.ask("POST /", self.FORM.format("lab-password-1"))[1])[1]
+        lines, stream, reader = self.tunnel(cookie)
+        self.assertFalse([line for line in lines if "Encoding" in line])
+        time.sleep(0.2)
+        (self.directory / "sso/terms").write_text("X-CSTP-Content-Encoding: lzs\n")
+        self.peer.send_signal(signal.SIGHUP)
+        with contextlib.suppress(ssl.SSLError):
+            self.assertEqual(reader.read(8), b"")
+        self.assertIn("X-CSTP-Content-Encoding: lzs", self.tunnel(cookie)[0])
+        (self.directory / "sso/terms").write_text("X-DTLS-Content-Encoding: lzs\n")
+        self.assertIn("X-DTLS-Content-Encoding: lzs", self.tunnel(cookie)[0])
+        (self.directory / "sso/terms").unlink()
+        self.stop()
+        self.start()
+        lines = self.tunnel(cookie)[0]
+        self.assertTrue("200" in lines[0] and not [line for line in lines if "Encoding" in line], lines)
+        self.assertEqual(len(openconnect_cases.submissions(mock.Mock(PEER=self.directory))), 1)
+
+
+class MacOs(unittest.TestCase):
+    """What the macOS harnesses, which run in CI alone, conclude from evidence. The samples are written by hand, not recorded."""
+
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        with mock.patch.object(socket, "gethostbyname", side_effect=OSError), \
+                mock.patch.object(tempfile, "mkdtemp", lambda **_: directory.name):
+            cls.openvpn, cls.openconnect = (load(f"macos_{name}", f"../macos/{name}-smoke.py") for name in ("openvpn", "openconnect"))
+
+    def test_the_helpers_processes(self):
+        helper = f"{self.openconnect.HELPER}/openconnect-helper"
+        listing = f"  UID   PID STAT COMMAND\n    0     1 Ss   /sbin/launchd\n  450   812 S    {helper}\n  450   813 Z    (openconnect-helper)\n"
+        self.assertEqual(self.openconnect.of_user(listing, 450), {812: helper})
+        self.assertEqual(self.openconnect.of_user(listing.replace(" S    /L", " T    /L"), 450), {812: helper})
+        self.assertEqual(self.openconnect.of_user(listing, 451), {})
+
+    def test_the_rules_for_the_helpers_user(self):
+        first = "pass quick on lo0 all no state"
+        permit = "pass out quick inet proto tcp from any to 198.18.204.1 port = 4452 user = 450 flags S/SA keep state"
+        blocks = ["block drop out quick proto udp all user = 450", "block drop out quick proto tcp all user = 450"]
+        last = ["pass out quick proto udp from any port = 68 to any port = 67 no state", "block drop out quick all"]
+        for rules in ([first, permit, *blocks, *last], [line.replace("450", "_mastervpnoc") for line in (first, permit, *blocks, *last)]):
+            self.assertIsNone(self.openconnect.user_rules_fault("\n".join(rules), 450))
+        for wrong in ([permit, *last], [permit, blocks[0], *last], [permit, last[0], *blocks, last[1]], [last[0], permit, *blocks, last[1]],
+                      [permit.replace("4452 ", "443 "), *blocks, *last], [permit, blocks[0], blocks[0], *last], [permit.replace(" user = 450", ""), *blocks]):
+            with self.subTest(wrong=wrong):
+                self.assertIsNotNone(self.openconnect.user_rules_fault("\n".join([first, *wrong]), 450))
+
+    def test_the_probe_of_the_helpers_user(self):
+        if not shutil.which("perl"):
+            self.skipTest("perl is not installed")
+
+        def ends(*target):
+            return subprocess.run(["perl", "-e", self.openconnect.PROBE, *map(str, target)], capture_output=True).returncode
+        with socket.create_server(("::1", 0), family=socket.AF_INET6) as listener:
+            port = listener.getsockname()[1]
+            self.assertEqual(ends("tcp", "::1", port), 0)
+        self.assertEqual(ends("tcp", "::1", port), 1)
+        self.assertEqual(ends("udp", "127.0.0.1", 9), 0)
+
+    def test_whom_a_dns_entry_is_for(self):
+        entry = ("<dictionary> {{\n  ServerAddresses : <array> {{\n    0 : 127.77.77.53\n  }}\n"
+                 "  SupplementalMatchDomains : <array> {{\n    0 : {}\n  }}\n  SupplementalMatchDomainsNoSearch : 1\n}}")
+        self.assertEqual(self.openvpn.match_domains(entry.format("example.com")), ["example.com"])
+        self.assertEqual(self.openvpn.match_domains(entry.format("")), [""])
+        self.assertEqual(self.openvpn.match_domains("  No such key"), [])
+
+    def test_the_product_and_the_peer_agree(self):
+        version = re.search(r"PROTOCOL_VERSION: u16 = (\d+)", (HERE.parents[1] / "crates/ipc/src/lib.rs").read_text())[1]
+        self.assertIn(f'"protocolVersion": {version},', self.openvpn.OPEN_PAGE)
+        self.assertEqual((self.openconnect.USERNAME, self.openconnect.PASSWORD), (sso_peer.USER, sso_peer.PASSWORD))
+
+    def test_a_build_without_the_feature_is_a_skip_unless_it_is_expected(self):
+        with mock.patch.dict("os.environ", MASTERVPN_EXPECT_PROTOCOLS="", MASTERVPN_EXPECT_FEATURES=""):
+            self.openconnect.offered({"supportedProtocols": ["AnyConnect"]})
+            with self.assertRaises(self.openconnect.Skip):
+                self.openconnect.offered({"supportedProtocols": ["PPTP"]})
+            # Listed with a reason: the helper this script installed was refused.
+            with self.assertRaisesRegex(RuntimeError, "untrustedHelper"):
+                self.openconnect.offered({"supportedProtocols": [], "unavailableProtocols": [{"protocol": "AnyConnect", "reason": {"kind": "untrustedHelper"}}]})
+            with mock.patch.object(self.openvpn, "cli", lambda _: {"supportedFeatures": []}), mock.patch("builtins.print"):
+                self.assertEqual(self.openvpn.web_sign_in(7, "Disabled"), 7)
+        with mock.patch.dict("os.environ", MASTERVPN_EXPECT_PROTOCOLS="OpenVPN AnyConnect", MASTERVPN_EXPECT_FEATURES="webSignIn"):
+            with self.assertRaises(RuntimeError):
+                self.openconnect.offered({"supportedProtocols": ["PPTP"]})
+            with mock.patch.object(self.openvpn, "cli", lambda _: {"supportedFeatures": []}), self.assertRaises(RuntimeError):
+                self.openvpn.web_sign_in(7, "Disabled")
+
+
+class ServerFiles(unittest.TestCase):
+    def test_the_list_to_copy_is_complete(self):
+        for more in ([], ["chr"]):
+            listed = subprocess.run([HERE / "remote-access-peer.sh", "files", *more], capture_output=True, text=True, check=True).stdout.split()
+            for name in listed:
+                text = (HERE / name).read_text()
+                needed = {f"{module}.py" for module in re.findall(r"^\s*(?:import|from) (\w+)", text, re.MULTILINE)}
+                needed |= set(re.findall(r'\$here/([\w.-]+)', text))
+                self.assertLessEqual({file for file in needed if (HERE / file).exists()}, set(listed), name)
 
 class ServerName(unittest.TestCase):
     def test_a_nested_use_gives_back_the_name_and_only_the_outermost_the_resolver(self):
